@@ -176,6 +176,10 @@ jobs:
               fixedChecks.push(["Flyway migration sanity checks", "Flyway Migration Sanity Checks"],
                 ["gRPC transport configuration sanity checks", "gRPC Transport Configuration Sanity Checks"]);
             }
+            // Stacked PR quick checks add one compile job; older attempts have none.
+            const quickCompileJobs = jobs.filter(job => job.name === "Quick Compile (stacked PR)");
+            if (quickCompileJobs.length > 1) throw new Error("Duplicate Quick Compile (stacked PR) job");
+            if (quickCompileJobs.length === 1) fixedChecks.push(["Quick compile (stacked PR)", "Quick Compile (stacked PR)"]);
             const modules = new Set([
               "common-data-runtime", "common-platform-core", "common-saga", "common-temporal", "common-security",
               "common-test-support", "common-web-support", "account-service", "automation-scripting-service",

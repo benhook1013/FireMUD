@@ -63,6 +63,12 @@ A `develop` PR shows a pending `PR Smoke` status and no `Smoke Gate` until then,
 
 After a push to `develop` or `main`, [`smoke-full.yml`](../../.github/workflows/smoke-full.yml) runs the same proof on the exact image digests just built. The commit and branch tags are assigned only if both transports pass.
 
+## Stacked PR Quick Checks
+
+A same-repository PR whose base is another PR branch gets quick checks on each push (Ben, 24 Dec 2026): every CI job except the module test shards and coverage aggregates, plus `Quick Compile (stacked PR)`, which compiles the main and test sources of the modules it changes. The full tests run when the PR carries the `full-ci` label, which change detection reads live so a rerun picks it up, and on retarget to `develop` or `main`. FireController adds `full-ci` and reruns the PR's latest CI when its reviews close. A failed label lookup, a fork head or a moved base runs the full tests.
+
+Quick checks never count as a PR's full checks. The Validation Gate ends by setting the `Full CI` commit status on the PR head: pending after quick checks, and success or failure after a full run. Its description names the test merge it ran on (`merge <SHA>`). A stacked PR is not ready to merge until `Full CI` is green for its exact head and names the PR's current test merge: a push to the parent branch moves the base without a new head, and a green status for an older merge proves nothing about the new one. FireController treats such a status as pending and runs the full tests again once reviews are closed. `Full CI` covers the stacked scope, the modules the PR itself changes; it never stands in for `develop`'s checks, which run again in full when the PR retargets. A PR into `develop` always runs the full tests, so the required gates are unchanged.
+
 ## Develop Push Reuse
 
 Develop pushes currently run their own validation checks. The merge-push reuse helper ([develop-push-reuse.cjs](../../.github/scripts/develop-push-reuse.cjs)) declines reuse until an immutable source-run proof binds both the actual tested tree and all validation required for that push. A successful PR Validation Gate can cover only selected modules; matching merge parents, PR association, and a run creation time after a retarget do not establish the missing evidence.

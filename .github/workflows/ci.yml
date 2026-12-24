@@ -57,6 +57,8 @@ jobs:
       design_docs_changed: ${{ steps.compute.outputs.design_docs_changed }}
       validation_python_changed: ${{ steps.compute.outputs.validation_python_changed }}
       postgres_runtime_proof_changed: ${{ steps.compute.outputs.postgres_runtime_proof_changed }}
+      quick_checks: ${{ steps.compute.outputs.quick_checks }}
+      quick_compile_modules: ${{ steps.compute.outputs.quick_compile_modules }}
       lightweight_only: ${{ steps.compute.outputs.lightweight_only }}
     steps:
       - name: Check out change classifier
@@ -274,6 +276,41 @@ jobs:
                 postgres_runtime_proof_changed: true,
                 lightweight_only: false,
               };
+            }
+            // A stacked PR gets quick checks on each push: every check except the
+            // module test shards, plus a compile of the affected modules. It gets
+            // the full tests on retarget to develop or main, or when it carries the
+            // full-ci label, read live so a rerun picks it up (Ben, 24 Dec 2026;
+            // design/developer-workflows/validation-and-runtime-proof.md#stacked-pr-quick-checks).
+            outputs.quick_checks = false;
+            outputs.quick_compile_modules = [];
+            const stackedPr = context.payload?.pull_request;
+            if (context.eventName === "pull_request" && stackedPr &&
+                typeof stackedPr.base?.ref === "string" &&
+                !["main", "develop"].includes(stackedPr.base.ref) &&
+                typeof stackedPr.head?.repo?.full_name === "string" &&
+                stackedPr.head.repo.full_name === context.payload.repository?.full_name) {
+              let fullRequested = true;
+              try {
+                const { data: livePull } = await github.rest.pulls.get({
+                  ...context.repo,
+                  pull_number: stackedPr.number,
+                  request: { signal: AbortSignal.timeout(10000) },
+                });
+                fullRequested = livePull?.base?.ref !== stackedPr.base.ref ||
+                  !Array.isArray(livePull?.labels) ||
+                  livePull.labels.some(label => label?.name === "full-ci");
+              } catch (error) {
+                core.warning(`PR labels unavailable; running the full checks: ${error.message}`);
+              }
+              if (fullRequested) {
+                core.notice("Stacked PR with the full-ci label: running the full checks.");
+              } else if (outputs.affected_modules.length > 0) {
+                outputs.quick_checks = true;
+                outputs.quick_compile_modules = outputs.affected_modules;
+                outputs.affected_modules = [];
+                core.notice("Stacked PR: quick checks only. The module tests run when its reviews close, with the full-ci label, or after it retargets to develop.");
+              }
             }
             const slowServicePartitionCounts = { "account-service": 4, "game-session-service": 4, "world-management-service": 2 };
             outputs.module_check_matrix = outputs.affected_modules.flatMap((module) =>
@@ -1489,6 +1526,40 @@ jobs:
           module-label: World
 
   # Final gating and PR reporting
+  quick-compile:
+    name: Quick Compile (stacked PR)
+    needs: [changes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.quick_checks == 'true' }}
+    steps:
+      - name: ⬇️ Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Prepare Gradle module validation
+        uses: ./.github/actions/prepare-gradle-module
+        with:
+          java-version: 25
+
+      - name: Compile affected modules
+        env:
+          QUICK_COMPILE_MODULES: ${{ needs.changes.outputs.quick_compile_modules }}
+        run: |
+          mapfile -t tasks < <(jq -r '.[] | select(test("^[a-z0-9-]+$")) | ":\(.):testClasses"' <<<"$QUICK_COMPILE_MODULES")
+          if [[ "${#tasks[@]}" -eq 0 ]] || [[ "${#tasks[@]}" -ne "$(jq 'length' <<<"$QUICK_COMPILE_MODULES")" ]]; then
+            echo "Quick compile received an invalid module list: $QUICK_COMPILE_MODULES" >&2
+            exit 1
+          fi
+          bash ./dev-tools/validation/run-gradle-with-dependency-recovery.sh \
+            --runner ./gradlew -- \
+            --max-workers=4 \
+            '-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8' \
+            "${tasks[@]}"
+
   validation-gate:
     name: Validation Gate
     runs-on: ubuntu-latest
@@ -1506,7 +1577,7 @@ jobs:
       WORLD_MODULE_AFFECTED: ${{ contains(fromJSON(needs.changes.outputs.affected_modules || '[]'), 'world-management-service') }}
       GAME_SESSION_COVERAGE_AGGREGATE: ${{ needs.game-session-coverage-aggregate.result }}
       WORLD_COVERAGE_AGGREGATE: ${{ needs.world-coverage-aggregate.result }}
-    needs: [changes, postgres-runtime-upgrade-proof, buf-check, docker-lint, shellcheck, python-script-validation, dev-tool-contract-checks, dev-tool-validation-contracts, dev-tools-readme-contract, yaml-lint, metrics-cardinality-check, flyway-migration-sanity-checks, workflow-lint, helm-render-validation, helm-transaction-proof, docs-check, frontend-checks, build-and-test, build-and-test-account, build-and-test-game-session, build-and-test-world, account-coverage-aggregate, game-session-coverage-aggregate, world-coverage-aggregate]
+    needs: [changes, postgres-runtime-upgrade-proof, buf-check, docker-lint, shellcheck, python-script-validation, dev-tool-contract-checks, dev-tool-validation-contracts, dev-tools-readme-contract, yaml-lint, metrics-cardinality-check, flyway-migration-sanity-checks, workflow-lint, helm-render-validation, helm-transaction-proof, docs-check, frontend-checks, build-and-test, build-and-test-account, build-and-test-game-session, build-and-test-world, account-coverage-aggregate, game-session-coverage-aggregate, world-coverage-aggregate, quick-compile]
     if: ${{ always() }}
     steps:
       - name: Declare dev tool contract split
@@ -1573,6 +1644,7 @@ jobs:
           esac
 
       - name: Enforce validation success
+        id: enforce
         if: ${{ github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null }}
         env:
           DOCS_CHANGED: ${{ needs.changes.outputs.docs_changed }}
@@ -1611,6 +1683,8 @@ jobs:
           BUILD_AND_TEST_GAME_SESSION: ${{ needs.build-and-test-game-session.result }}
           BUILD_AND_TEST_WORLD: ${{ needs.build-and-test-world.result }}
           OTHER_MODULES_AFFECTED: ${{ needs.changes.outputs.other_module_check_matrix != '[]' }}
+          QUICK_CHECKS: ${{ needs.changes.outputs.quick_checks }}
+          QUICK_COMPILE: ${{ needs.quick-compile.result }}
         run: |
           is_acceptable_optional_result() {
             local result="$1"
@@ -1724,6 +1798,7 @@ jobs:
           require_matrix_group "Account matrix" "$ACCOUNT_MODULE_AFFECTED" "$BUILD_AND_TEST_ACCOUNT"
           require_matrix_group "Game Session matrix" "$GAME_SESSION_MODULE_AFFECTED" "$BUILD_AND_TEST_GAME_SESSION"
           require_matrix_group "World matrix" "$WORLD_MODULE_AFFECTED" "$BUILD_AND_TEST_WORLD"
+          require_matrix_group "Quick compile (stacked PR)" "$QUICK_CHECKS" "$QUICK_COMPILE"
 
           echo "Account Coverage Aggregate => $ACCOUNT_COVERAGE_AGGREGATE (account-affected=$ACCOUNT_MODULE_AFFECTED)"
           if [ "$ACCOUNT_MODULE_AFFECTED" = "true" ]; then
@@ -1756,3 +1831,32 @@ jobs:
             echo "Validation Gate failed because one or more required validation jobs did not succeed." >&2
             exit 1
           fi
+
+      # Quick checks on a stacked PR never count as its full checks: the head
+      # keeps a pending "Full CI" status until a full run passes
+      # (design/developer-workflows/validation-and-runtime-proof.md#stacked-pr-quick-checks).
+      - name: Publish full-checks status
+        if: ${{ always() && github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) && github.event.pull_request.head.repo.full_name == github.repository }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          QUICK_CHECKS: ${{ needs.changes.outputs.quick_checks }}
+          ENFORCE_OUTCOME: ${{ steps.enforce.outcome }}
+        with:
+          script: |
+            const quick = process.env.QUICK_CHECKS === "true";
+            const passed = process.env.ENFORCE_OUTCOME === "success";
+            const state = quick ? "pending" : (passed ? "success" : "failure");
+            // Name the exact test merge: a parent push can move the base without
+            // a new head, and the status then describes an older merge.
+            const merge = `merge ${context.sha}`;
+            const description = quick
+              ? `Quick checks only on ${merge}.`
+              : (passed ? `Full checks passed on ${merge}.` : `Full checks did not pass on ${merge}.`);
+            await github.rest.repos.createCommitStatus({
+              ...context.repo,
+              sha: context.payload.pull_request.head.sha,
+              state,
+              context: "Full CI",
+              description,
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });
