@@ -13,24 +13,43 @@ import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.DevOperatorTerminal;
 import net.firedevops.firemud.common.authoring.OrdinaryDevPreseededAssignmentWire;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorRequest;
 import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.FirstWalkLaunchReceiptReadServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.ReadFirstWalkLaunchReceiptRequest;
+import net.firedevops.firemud.gamesession.v1.ReadFirstWalkLaunchReceiptResponse;
 
 /** Only real authenticated target-owner readback can produce a terminal for settlement. */
 final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthority.TargetReadback {
   private static final String GDS = "spiffe://firemud/ns/playable-dev/sa/game-design-service";
   private static final String ENTITY =
       "spiffe://firemud/ns/playable-dev/sa/entity-management-service";
+  private static final String GAME_SESSION =
+      "spiffe://firemud/ns/playable-dev/sa/game-session-service";
+  private static final int LAUNCH_WIRE_BYTES =
+      OrdinaryFirstWalkLaunchResult.MAX_CANONICAL_BYTES + 128;
   private static final int ENTITY_WIRE_BYTES = 16 * 1024;
   private final DevInitialDraftCreationServiceGrpc.DevInitialDraftCreationServiceBlockingStub gds;
   private final OrdinaryDevPreseededActorAssignmentServiceGrpc
           .OrdinaryDevPreseededActorAssignmentServiceBlockingStub
       entity;
+  private final FirstWalkLaunchReceiptReadServiceGrpc.FirstWalkLaunchReceiptReadServiceBlockingStub
+      launches;
 
-  AccountDevOperatorTargetReadback(ManagedChannel gdsChannel, ManagedChannel entityChannel) {
+  AccountDevOperatorTargetReadback(
+      ManagedChannel gdsChannel, ManagedChannel entityChannel, ManagedChannel gameSessionChannel) {
+    launches =
+        FirstWalkLaunchReceiptReadServiceGrpc.newBlockingStub(
+                Objects.requireNonNull(gameSessionChannel))
+            .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(GAME_SESSION))
+            .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(GAME_SESSION))
+            .withMaxInboundMessageSize(LAUNCH_WIRE_BYTES)
+            .withMaxOutboundMessageSize(LAUNCH_WIRE_BYTES);
     gds =
         DevInitialDraftCreationServiceGrpc.newBlockingStub(Objects.requireNonNull(gdsChannel))
             .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(GDS))
@@ -52,6 +71,7 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
     switch (action.kind()) {
       case CREATE_DRAFT -> draft(action, canonicalRequest, ownerRequest);
       case ASSIGN_PRESEEDED -> assignment(action, canonicalRequest, ownerRequest);
+      case LAUNCH_FIRST_WALK -> launch(action, canonicalRequest, ownerRequest);
     }
   }
 
@@ -79,9 +99,47 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
             yield OrdinaryDevPreseededAssignmentWire.committedReceipt(
                 grant, canonicalRequest, original, response);
           }
+          case LAUNCH_FIRST_WALK -> {
+            var original = launch(action, canonicalRequest, ownerRequest);
+            var response =
+                launches
+                    .withDeadlineAfter(4, TimeUnit.SECONDS)
+                    .readFirstWalkLaunchReceipt(
+                        ReadFirstWalkLaunchReceiptRequest.newBuilder()
+                            .setSchemaVersion(1)
+                            .setOperatorOperationId(original.operatorOperationId().toString())
+                            .setRequestDigest(original.digest())
+                            .build());
+            yield launchReceipt(original, response);
+          }
         };
     // Missing, malformed or ambiguous response propagates as unavailable. No negative inference.
     return new DevOperatorTerminal(action, DevOperatorCustody.Outcome.COMMITTED, terminal);
+  }
+
+  private static OrdinaryFirstWalkLaunchRequest launch(
+      DevOperatorAction action, byte[] canonical, byte[] wire) {
+    var request = OrdinaryFirstWalkLaunchRequest.decode(wire);
+    if (!Arrays.equals(wire, canonical)
+        || !action.equals(
+            request.operatorAction(
+                action.tenantCreationOperationId(), action.tenantCreationReceiptDigest()))) {
+      throw invalid();
+    }
+    return request;
+  }
+
+  static byte[] launchReceipt(
+      OrdinaryFirstWalkLaunchRequest original, ReadFirstWalkLaunchReceiptResponse response) {
+    String operation = original.operatorOperationId().toString();
+    if (response.getSchemaVersion() != 1
+        || !response.getUnknownFields().asMap().isEmpty()
+        || !operation.equals(response.getOperatorOperationId())) throw invalid();
+    var receipt =
+        OrdinaryFirstWalkLaunchResult.decode(response.getCanonicalLaunchReceipt().toByteArray());
+    if (!original.operatorOperationId().equals(receipt.operatorOperationId())
+        || !original.digest().equals(receipt.requestDigest())) throw invalid();
+    return receipt.canonicalBytes();
   }
 
   private static DevInitialDraftCreationRequest draft(

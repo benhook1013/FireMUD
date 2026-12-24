@@ -1,6 +1,7 @@
 package net.firedevops.firemud.common.authoring;
 
 import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.UUID;
 import net.firedevops.firemud.common.operator.StartSessionOperatorAction;
@@ -62,7 +63,30 @@ public record OrdinaryFirstWalkLaunchRequest(
 
   /** The one Game Session control-plane request that this operator operation can ever own. */
   public String controlPlaneRequestId() {
+    return controlPlaneRequestId(operatorOperationId);
+  }
+
+  public static String controlPlaneRequestId(UUID operatorOperationId) {
     return CONTROL_PLANE_PREFIX + operatorOperationId;
+  }
+
+  /**
+   * The creator's operator action for exactly this request on the tenant that the given completed
+   * creation produced. Its target operation is derived, so one operator operation owns one launch.
+   */
+  public DevOperatorAction operatorAction(
+      UUID tenantCreationOperationId, String tenantCreationReceiptDigest) {
+    return new DevOperatorAction(
+        DevOperatorAction.Kind.LAUNCH_FIRST_WALK,
+        operatorOperationId,
+        UUID.nameUUIDFromBytes(controlPlaneRequestId().getBytes(StandardCharsets.US_ASCII)),
+        tenantCreationOperationId,
+        canonicalTenantId,
+        creatorAccountId,
+        null,
+        canonicalVersionId,
+        tenantCreationReceiptDigest,
+        digest());
   }
 
   /** The exact StartSession action that an authorization for this launch must carry. */

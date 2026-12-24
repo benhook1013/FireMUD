@@ -33,6 +33,7 @@ public final class GrpcDevOperatorCustodyClient {
         switch (kind) {
           case CREATE_DRAFT -> call.readDraft(req);
           case ASSIGN_PRESEEDED -> call.readPreseeded(req);
+          case LAUNCH_FIRST_WALK -> throw launchHasItsOwnClient();
         });
   }
 
@@ -49,6 +50,7 @@ public final class GrpcDevOperatorCustodyClient {
             switch (action.kind()) {
               case CREATE_DRAFT -> call.currentDraft(req);
               case ASSIGN_PRESEEDED -> call.currentPreseeded(req);
+              case LAUNCH_FIRST_WALK -> throw launchHasItsOwnClient();
             });
     if (result.outcome() != DevOperatorCustody.Outcome.HELD
         || System.currentTimeMillis() >= result.grant().validBeforeEpochMillis()) {
@@ -70,11 +72,17 @@ public final class GrpcDevOperatorCustodyClient {
             switch (action.kind()) {
               case CREATE_DRAFT -> call.settleDraft(req);
               case ASSIGN_PRESEEDED -> call.settlePreseeded(req);
+              case LAUNCH_FIRST_WALK -> throw launchHasItsOwnClient();
             });
     if (result.outcome() == DevOperatorCustody.Outcome.HELD) {
       throw new IllegalStateException("Developer operator terminal unavailable");
     }
     return result;
+  }
+
+  /** Launch custody is addressed by operator operation through its own Account service. */
+  private static IllegalArgumentException launchHasItsOwnClient() {
+    return new IllegalArgumentException("Launch custody does not use this client");
   }
 
   private static void outsideSql() {

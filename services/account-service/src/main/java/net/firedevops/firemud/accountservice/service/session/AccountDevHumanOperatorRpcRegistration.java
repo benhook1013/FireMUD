@@ -14,6 +14,8 @@ import java.util.UUID;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
+import net.firedevops.firemud.account.v1.DevHumanClaimFirstWalkLaunchRequest;
+import net.firedevops.firemud.account.v1.DevHumanClaimFirstWalkLaunchResponse;
 import net.firedevops.firemud.account.v1.DevHumanCommitReviewedDraftRequest;
 import net.firedevops.firemud.account.v1.DevHumanCommitReviewedDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanDeliverInitialDraftSourceRequest;
@@ -31,6 +33,7 @@ import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityGrpcCodec;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
@@ -79,6 +82,8 @@ final class AccountDevHumanOperatorRpcRegistration {
                 DevHumanAuthoringOperatorServiceGrpc.getCommitReviewedDraftMethod()
                     .getFullMethodName(),
                 DevHumanAuthoringOperatorServiceGrpc.getPublishCommittedDraftMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getClaimFirstWalkLaunchMethod()
                     .getFullMethodName()));
     factory.addService(ServerInterceptors.interceptForward(service, gate));
     return factory.createServer();
@@ -338,6 +343,40 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .addPublishOperationId(result.publishOperationId().toString())
                 .addOutcome(result.outcome().name())
                 .addPublishRequestId(result.publishRequestId())
+                .build());
+        out.onCompleted();
+      } catch (RuntimeException unresolved) {
+        unavailable(out);
+      }
+    }
+
+    @Override
+    public void claimFirstWalkLaunch(
+        DevHumanClaimFirstWalkLaunchRequest wire,
+        StreamObserver<DevHumanClaimFirstWalkLaunchResponse> out) {
+      if (!authorized(out)) return;
+      final DevInitialDraftCreationReceipt initial;
+      final AccountControlUiIssuanceService.Request login;
+      final OrdinaryFirstWalkLaunchRequest launch;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        initial = initialReceipt(single(wire.getInitialDraftReceiptList()));
+        launch =
+            OrdinaryFirstWalkLaunchRequest.decode(
+                single(wire.getCanonicalLaunchRequestList()).toByteArray());
+        login = selected(primary(single(wire.getPrimaryList())), initial.request());
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var held = runner.claimFirstWalkLaunch(login, initial, launch);
+        out.onNext(
+            DevHumanClaimFirstWalkLaunchResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addOperatorOperationId(launch.operatorOperationId().toString())
+                .addValidBeforeEpochMillis(held.grant().validBeforeEpochMillis())
+                .addOutcome(held.outcome().name())
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {

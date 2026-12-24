@@ -11,6 +11,7 @@ import java.util.UUID;
 import net.firedevops.firemud.account.v1.DevOperatorCustodyRequest;
 import net.firedevops.firemud.account.v1.DevOperatorCustodyResponse;
 import net.firedevops.firemud.account.v1.DevOperatorCustodyServiceGrpc;
+import net.firedevops.firemud.account.v1.FirstWalkLaunchAuthorizationServiceGrpc;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
 import net.firedevops.firemud.common.authoring.DevOperatorAction.Kind;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
@@ -147,6 +148,14 @@ final class AccountDevOperatorCustodyGrpcService
               .getFullMethodName()
               .equals(name)) {
         return Kind.ASSIGN_PRESEEDED;
+      }
+      if (FirstWalkLaunchAuthorizationServiceGrpc.getAuthorizeFirstWalkLaunchMethod()
+              .getFullMethodName()
+              .equals(name)
+          || FirstWalkLaunchAuthorizationServiceGrpc.getSettleFirstWalkLaunchMethod()
+              .getFullMethodName()
+              .equals(name)) {
+        return Kind.LAUNCH_FIRST_WALK;
       }
       return null;
     }

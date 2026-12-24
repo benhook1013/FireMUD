@@ -12,8 +12,10 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.operator.StartSessionAuthorityEvidenceBundle;
 import net.firedevops.firemud.common.operator.StartSessionAuthorityEvidenceBundle.BundleReference;
+import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
 import net.firedevops.firemud.common.operator.StartSessionPreAuthorizationReservationTuple;
 import org.jooq.DSLContext;
 import org.jooq.Record;
@@ -287,7 +289,11 @@ public class AccountStartSessionOperatorAuthorizationRepository {
           decodeTuple(issuance.preAuthorizationTuple());
       if (!issuance.controlPlaneRequestId().equals(tuple.controlPlaneRequestId())
           || !tuple.mutationDigest().equals(issuance.mutationDigest())
-          || !issuance.issuanceWorkloadUri().endsWith("/sa/logging-admin-service")
+          || !isIssuer(
+              issuance.issuanceWorkloadUri(),
+              tuple,
+              issuance.reservationOwnerId(),
+              issuance.reservationClaimFence())
           || issuance.reservationClaimFence() <= 0L
           || issuance.issuanceFence() <= 0L
           || !issuance.referenceExpiresAt().isAfter(issuance.issuedAt())
@@ -323,6 +329,23 @@ public class AccountStartSessionOperatorAuthorizationRepository {
     }
   }
 
+  /** Logging and Admin, or Game Session only for the launch its creator's operation reserves. */
+  private static boolean isIssuer(
+      String workloadUri,
+      StartSessionPreAuthorizationReservationTuple tuple,
+      UUID reservationOwnerId,
+      long reservationClaimFence) {
+    if (!StartSessionPostAuthorizationExecutionTuple.FIRST_WALK_LAUNCH_WORKLOAD.equals(
+        workloadUri)) {
+      return workloadUri.endsWith("/sa/logging-admin-service");
+    }
+    return OrdinaryFirstWalkLaunchRequest.NAMESPACE.equals(tuple.action().scope().targetNamespace())
+        && OrdinaryFirstWalkLaunchRequest.controlPlaneRequestId(reservationOwnerId)
+            .equals(tuple.controlPlaneRequestId())
+        && reservationClaimFence
+            == StartSessionPostAuthorizationExecutionTuple.FIRST_WALK_LAUNCH_CLAIM_FENCE;
+  }
+
   private static void validateCandidate(IssuanceCandidate candidate) {
     Objects.requireNonNull(candidate, "issuance candidate is required");
     StartSessionPreAuthorizationReservationTuple.requireCanonicalControlPlaneRequestId(
@@ -335,8 +358,10 @@ public class AccountStartSessionOperatorAuthorizationRepository {
     }
     requireDigest(candidate.mutationDigest());
     String issuer = requireWorkloadUri(candidate.issuanceWorkloadUri());
-    if (!issuer.endsWith("/sa/logging-admin-service")) {
-      throw new IllegalArgumentException("StartSession issuer must be Logging/Admin workload");
+    if (!isIssuer(
+        issuer, tuple, candidate.reservationOwnerId(), candidate.reservationClaimFence())) {
+      throw new IllegalArgumentException(
+          "StartSession issuer must be Logging/Admin or the exact playable-dev launch workload");
     }
     requireNonNilUuid(candidate.reservationOwnerId(), "reservationOwnerId");
     requirePositive(candidate.reservationClaimFence(), "reservationClaimFence");

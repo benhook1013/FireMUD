@@ -21,6 +21,10 @@ service DevHumanAuthoringOperatorService {
   // primary request id continue an interrupted publication.
   rpc PublishCommittedDraft(DevHumanPublishCommittedDraftRequest)
       returns (DevHumanPublishCommittedDraftResponse);
+  // Holds the creator's permission for one exact launch for at most 30 seconds. It launches
+  // nothing: Game Session's LaunchFirstWalkRealm must start within that time.
+  rpc ClaimFirstWalkLaunch(DevHumanClaimFirstWalkLaunchRequest)
+      returns (DevHumanClaimFirstWalkLaunchResponse);
 }
 
 // Repeated fields retain duplicate occurrence visibility. Human primary inputs are transient.
@@ -126,4 +130,19 @@ message DevHumanPublishCommittedDraftResponse {
   // PUBLISHED, ABORTED, or UNRESOLVED. Retry UNRESOLVED with the same operation id.
   repeated string outcome = 3;
   repeated string publish_request_id = 4;
+}
+
+message DevHumanClaimFirstWalkLaunchRequest {
+  repeated int32 schema_version = 1;
+  repeated DevHumanPrimary primary = 2;
+  repeated bytes initial_draft_receipt = 3;
+  // Canonical ordinary-first-walk-launch-request/v1 of the published world.
+  repeated bytes canonical_launch_request = 4;
+}
+message DevHumanClaimFirstWalkLaunchResponse {
+  repeated int32 schema_version = 1;
+  repeated string operator_operation_id = 2;
+  repeated int64 valid_before_epoch_millis = 3;
+  // HELD or COMMITTED.
+  repeated string outcome = 4;
 }

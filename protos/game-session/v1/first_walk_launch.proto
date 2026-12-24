@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package game_session.v1;
+
+option java_package = "net.firedevops.firemud.gamesession.v1";
+option java_multiple_files = true;
+option java_outer_classname = "FirstWalkLaunchProto";
+
+// Loopback playable-dev install-tool listener; dedicated operator mTLS only.
+service FirstWalkLaunchOperatorService {
+  // Launches, continues or reads back the one launch of a creator's LAUNCH_FIRST_WALK operation.
+  // Repeat it with the same operation id after an unknown outcome.
+  rpc LaunchFirstWalkRealm(LaunchFirstWalkRealmRequest) returns (LaunchFirstWalkRealmResponse);
+}
+
+message LaunchFirstWalkRealmRequest {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+}
+
+message LaunchFirstWalkRealmResponse {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+  // Canonical ordinary-first-walk-launch-result/v1.
+  bytes canonical_launch_receipt = 3;
+  string receipt_digest = 4;
+  string issuer_anchor_digest = 5;
+  string issuer_live_epoch = 6;
+}
+
+// Private launch read listener; Account peer only. It answers only for a finished launch.
+service FirstWalkLaunchReceiptReadService {
+  rpc ReadFirstWalkLaunchReceipt(ReadFirstWalkLaunchReceiptRequest)
+      returns (ReadFirstWalkLaunchReceiptResponse);
+}
+
+message ReadFirstWalkLaunchReceiptRequest {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+  string request_digest = 3;
+}
+
+message ReadFirstWalkLaunchReceiptResponse {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+  bytes canonical_launch_receipt = 3;
+}

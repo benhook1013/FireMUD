@@ -51,7 +51,8 @@ public record DevOperatorAction(
 
   public enum Kind {
     CREATE_DRAFT("game-design-service"),
-    ASSIGN_PRESEEDED("entity-management-service");
+    ASSIGN_PRESEEDED("entity-management-service"),
+    LAUNCH_FIRST_WALK("game-session-service");
 
     private final String targetService;
 
@@ -78,7 +79,11 @@ public record DevOperatorAction(
     if (kind == Kind.CREATE_DRAFT) {
       if (targetAccountId != null || targetVersionId != null) throw invalid();
     } else {
-      requireId(targetAccountId);
+      if (kind == Kind.LAUNCH_FIRST_WALK) {
+        if (targetAccountId != null) throw invalid();
+      } else {
+        requireId(targetAccountId);
+      }
       requireId(targetVersionId);
     }
     requireDigest(tenantCreationReceiptDigest);
