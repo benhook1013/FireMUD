@@ -13,6 +13,13 @@ import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalCli
 import net.firedevops.firemud.common.publication.AccountPublicationAuthorizationReadClient;
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionReadClient;
 import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
+import net.firedevops.firemud.worldmanagement.v1.WorldDraftTerminalReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldOriginalDraftGraphApplyServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldPublicationTerminalCompletionServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldPublicationTerminalReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldPublishedStartLocationReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldSelectedDraftPublicationFreezeServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldSelectedOwnerInventoryReadServiceGrpc;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -81,7 +88,15 @@ class WorldPlayableDevAuthoringManualFactoryTest {
         components.services().stream()
             .map(service -> service.bindService().getServiceDescriptor().getName())
             .toList();
-    assertThat(names).hasSize(7).doesNotHaveDuplicates();
+    assertThat(names)
+        .containsExactlyInAnyOrder(
+            WorldOriginalDraftGraphApplyServiceGrpc.SERVICE_NAME,
+            WorldDraftTerminalReadServiceGrpc.SERVICE_NAME,
+            WorldSelectedDraftPublicationFreezeServiceGrpc.SERVICE_NAME,
+            WorldSelectedOwnerInventoryReadServiceGrpc.SERVICE_NAME,
+            WorldPublishedStartLocationReadServiceGrpc.SERVICE_NAME,
+            WorldPublicationTerminalCompletionServiceGrpc.SERVICE_NAME,
+            WorldPublicationTerminalReadServiceGrpc.SERVICE_NAME);
     assertThat(names).noneMatch(name -> name.endsWith(".WorldManagementService"));
   }
 

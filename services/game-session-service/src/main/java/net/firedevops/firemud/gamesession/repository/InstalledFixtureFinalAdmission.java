@@ -43,7 +43,10 @@ import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
-/** Completes the original attempt using the isolated installation's actual admission owners. */
+/**
+ * Completes the original attempt using the isolated installation's actual admission owners. One
+ * successful fresh PLAY is supported per disposable fixture run; exact retries remain supported.
+ */
 @SuppressFBWarnings(
     value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
     justification = "The installed fixture pins its region and readiness owners to this mount.")
@@ -202,11 +205,14 @@ public final class InstalledFixtureFinalAdmission {
       Supplier<RuntimePlayerAdmissionEntitlementEvidence> currentEntitlement) {
     long finishingStarted = System.nanoTime();
     requireCurrent(transportIsCurrent);
+    attempt.requirePrepared(decision, placement);
     regionSource.awaitInitialProof(transportIsCurrent);
     var installation =
         attempt.regionInstallation(
             () -> bridge.installForTransition(decision.bindingDecisionId(), placement));
-    bridge.bridge(installation);
+    // Once FINAL commits, the provisional bridge cannot be run again. The
+    // coordinator below still independently validates all current owner evidence.
+    attempt.bridgeRegionInstallation(installation, () -> bridge.bridge(installation));
     requireCurrent(transportIsCurrent);
     LOG.info(
         "Installed fixture original NEW region bridge verified elapsed_ms={}",
