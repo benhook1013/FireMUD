@@ -712,22 +712,25 @@ class PreOpenCleanup:
         if failure is None or self.handed_off:
             return
         try:
-            if self.backing is not None:
-                self.backing.check_scope()
             owner = {"cluster": self.scope.name, "node": self.scope.node, "containerId": self.scope.container_id}
             retained_scope = pre_open_cleanup_context(self.scope.root, owner)
             if (retained_scope["nodeUid"] != self.scope.node_uid
                     or retained_scope["namespaceUid"] != self.scope.namespace_uid):
                 raise ValueError("Pre-OPEN cleanup differs from the live runner scope")
+            intent = {"scope": retained_scope, "eligible": True}
+            if self.backing is not None:
+                # Retain the original backing identity without a live API read.
+                intent["backingClusterUid"] = pre_open_backing_cluster_uid(
+                    self.backing, self.scope.root, retained_scope,
+                )
             # Eligibility is known only here, before handoff. Seal it before
-            # interruptible diagnostics or volume observation.
-            publish_cleanup_record(self.scope.root / PRE_OPEN_CLEANUP_INTENT,
-                                   {"scope": retained_scope, "eligible": True})
+            # interruptible diagnostics, scope reads or volume observation.
+            publish_cleanup_record(self.scope.root / PRE_OPEN_CLEANUP_INTENT, intent)
             try:
                 retain_pre_open_logs(self.scope)
             except Exception as log_error:  # noqa: BLE001 - missing logs must not leave the cluster running
                 failure.add_note(f"Pre-OPEN Pod logs could not be fully retained ({type(log_error).__name__}).")
-            complete_pre_open_cleanup(self.scope.root)
+            complete_pre_open_cleanup(self.scope.root, live_backing=self.backing)
         except Exception as cleanup_error:  # noqa: BLE001 - retain the original qualification failure
             failure.add_note(f"Pre-OPEN fixture disposal could not be confirmed ({type(cleanup_error).__name__}).")
         else:
@@ -1327,25 +1330,67 @@ def unfinished_cleanup_volume(root, intent, owner, pin_name, receipt_name, *, ca
     return pin["volume"]
 
 
-def read_pre_open_cleanup_intent(root, *, capture_missing=False):
+def require_pre_open_backing_uid(scope, cluster_uid):
+    if (not isinstance(cluster_uid, str) or str(UUID(cluster_uid)) != cluster_uid
+            or not UUID(cluster_uid).int or cluster_uid in (scope["nodeUid"], scope["namespaceUid"])):
+        raise ValueError("Pre-OPEN cleanup lacks the exact retained backing cluster UID")
+    return cluster_uid
+
+
+def pre_open_backing_cluster_uid(backing, root, scope):
+    if (backing.artifacts != root or backing.cluster != scope["cluster"]
+            or backing.node != scope["node"] or backing.docker_node_id != scope["containerId"]
+            or backing.node_uid != scope["nodeUid"] or backing.namespace_uid != scope["namespaceUid"]):
+        raise ValueError("Pre-OPEN cleanup backing differs from the retained run scope")
+    return require_pre_open_backing_uid(scope, backing.cluster_uid)
+
+
+def require_pre_open_live_backing(root, scope, cluster_uid, live_backing):
+    if live_backing is None:
+        # Its constructor rechecks the exact Docker node, original private
+        # kubeconfig and all retained Kubernetes UIDs. Only reads, no install.
+        from kind_native_backing import KindBacking
+
+        KindBacking(
+            HERE.parents[3], root, cluster=scope["cluster"], cluster_uid=cluster_uid,
+            namespace_uid=scope["namespaceUid"], node_uid=scope["nodeUid"],
+            docker_node_id=scope["containerId"],
+        )
+        return
+    if pre_open_backing_cluster_uid(live_backing, root, scope) != cluster_uid:
+        raise ValueError("Pre-OPEN cleanup backing cluster changed")
+    live_backing.check_scope()
+
+
+def read_pre_open_cleanup_intent(root, *, capture_missing=False, live_backing=None):
     intent = read_cleanup_record(root / PRE_OPEN_CLEANUP_INTENT)
     if (not isinstance(intent, dict) or not isinstance(intent.get("scope"), dict)
             or (set(intent) != {"scope", "volume"}
-                and not (set(intent) == {"scope", "eligible"} and intent["eligible"] is True))):
+                and not (set(intent) in ({"scope", "eligible"}, {"scope", "eligible", "backingClusterUid"})
+                         and intent["eligible"] is True))):
         raise ValueError("Pre-OPEN cleanup intent is not an exact retained disposal")
     owner = {key: intent["scope"].get(key) for key in ("cluster", "node", "containerId")}
-    if intent["scope"] != pre_open_cleanup_context(root, owner):
+    scope = pre_open_cleanup_context(root, owner)
+    if intent["scope"] != scope:
         raise ValueError("Pre-OPEN cleanup differs from its retained run scope")
+    if "backingClusterUid" in intent:
+        cluster_uid = require_pre_open_backing_uid(scope, intent["backingClusterUid"])
+        if capture_missing and not os.path.lexists(root / PRE_OPEN_CLEANUP_VOLUME):
+            # Check before the first volume pin. An interrupted deletion with
+            # a retained pin must remain resumable even if the node is gone.
+            if os.path.lexists(root / PRE_OPEN_CLEANUP_RECEIPT):
+                raise ValueError("Unfinished cleanup receipt has no retained volume pin")
+            require_pre_open_live_backing(root, scope, cluster_uid, live_backing)
     volume = unfinished_cleanup_volume(
         root, intent, owner, PRE_OPEN_CLEANUP_VOLUME, PRE_OPEN_CLEANUP_RECEIPT, capture_missing=capture_missing,
     )
     return owner, volume
 
-def complete_pre_open_cleanup(root):
+def complete_pre_open_cleanup(root, *, live_backing=None):
     """Resume only an intent published by the runner before the World handoff."""
     from kind_smoke_scope import delete_completed_smoke_scope, verify_smoke_scope_disposed
 
-    owner, volume = read_pre_open_cleanup_intent(root, capture_missing=True)
+    owner, volume = read_pre_open_cleanup_intent(root, capture_missing=True, live_backing=live_backing)
     path = root / PRE_OPEN_CLEANUP_RECEIPT
     receipt = {"owner": owner, "volume": volume, "disposed": True}
     if os.path.lexists(path):

@@ -6,6 +6,7 @@ import socket
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from threading import Event, Thread, Timer
@@ -184,7 +185,13 @@ def serve_coordination_during_play(endpoint, hold, *, exchange_seconds=20, wait_
             errors.append("Coordination receiver stopped during the player checks")
 
     endpoint.require_current()
-    server = Thread(target=serve, name="kind-protected-coordination-hold", daemon=True)
+    # The bounded caller's post-OPEN receiver and any tighter current-read
+    # deadline must reach every owner read (including nested worker reads).
+    # Thread context defaults differ across Python builds; never rely on them
+    # for the non-abandoning join's absolute bound.
+    context = copy_context() if wait_for_owner_completion else None
+    target = (lambda: context.run(serve)) if context is not None else serve
+    server = Thread(target=target, name="kind-protected-coordination-hold", daemon=True)
     server.start()
     try:
         yield

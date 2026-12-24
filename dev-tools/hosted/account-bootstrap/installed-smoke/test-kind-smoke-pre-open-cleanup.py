@@ -64,7 +64,11 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
         self.steps = Mock()
         self.volume = {"Name": "volume"}
         self.steps.capture.return_value = self.volume
-        self.backing = SimpleNamespace(check_scope=self.steps.check)
+        self.backing = SimpleNamespace(
+            check_scope=self.steps.check, artifacts=root, cluster=self.scope.name, node=self.scope.node,
+            docker_node_id=self.scope.container_id, node_uid=self.scope.node_uid,
+            namespace_uid=self.scope.namespace_uid, cluster_uid="00000000-0000-0000-0000-000000000003",
+        )
         cleanup = ModuleType("kind_smoke_scope")
         cleanup.capture_cleanup_volume = self.steps.capture
         cleanup.delete_completed_smoke_scope = self.steps.remove
@@ -269,6 +273,79 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
         self.assertIs(original, caught.exception)
         self.assertEqual(self.expected_cleanup, self.steps.mock_calls)
         self.assertIn("disposed before World owner hold", original.__notes__[0])
+
+    def test_backing_api_failure_retains_eligibility_and_resumes_same_backing(self):
+        original = ValueError("synthetic staging failure")
+        marker = self.scope.root / run_installed_smoke.PRE_OPEN_CLEANUP_INTENT
+        volume = self.scope.root / run_installed_smoke.PRE_OPEN_CLEANUP_VOLUME
+        scope = run_installed_smoke.read_cleanup_record(self.scope.root / "scope.json")
+        expected = {"scope": scope, "eligible": True, "backingClusterUid": self.backing.cluster_uid}
+
+        def unavailable():
+            self.assertEqual(run_installed_smoke.read_cleanup_record(marker), expected)
+            self.assertFalse(volume.exists())
+            raise RuntimeError("synthetic Kubernetes API outage")
+
+        self.steps.check.side_effect = unavailable
+        with self.assertRaises(ValueError) as caught:
+            self.stage(Mock(side_effect=original))
+        self.assertIs(original, caught.exception)
+        self.assertEqual(run_installed_smoke.read_cleanup_record(marker), expected)
+        self.steps.capture.assert_not_called()
+        self.steps.remove.assert_not_called()
+
+        # Resume must reconstruct the same backing, not trust a missing pin.
+        module = ModuleType("kind_native_backing")
+        module.KindBacking = Mock(side_effect=RuntimeError("synthetic retained API still unavailable"))
+        with patch.dict(sys.modules, {module.__name__: module}):
+            with self.assertRaises(RuntimeError):
+                run_installed_smoke.resume_cleanup(self.scope.root)
+            self.steps.capture.assert_not_called()
+            self.steps.remove.assert_not_called()
+            self.assertFalse(volume.exists())
+            with self.assertRaises(FileNotFoundError):
+                run_installed_smoke.verify_cleanup(self.scope.root)
+            module.KindBacking.assert_called_once_with(
+                run_installed_smoke.HERE.parents[3], self.scope.root,
+                cluster=self.scope.name, cluster_uid=self.backing.cluster_uid,
+                namespace_uid=self.scope.namespace_uid, node_uid=self.scope.node_uid,
+                docker_node_id=self.scope.container_id,
+            )
+            module.KindBacking.reset_mock()
+            module.KindBacking.side_effect = RuntimeError("synthetic replacement cluster UID")
+            with self.assertRaises(RuntimeError):
+                run_installed_smoke.resume_cleanup(self.scope.root)
+            self.steps.capture.assert_not_called()
+            self.steps.remove.assert_not_called()
+            module.KindBacking.side_effect = None
+            module.KindBacking.return_value = self.backing
+            module.KindBacking.reset_mock()
+            run_installed_smoke.resume_cleanup(self.scope.root)
+            module.KindBacking.assert_called_once_with(
+                run_installed_smoke.HERE.parents[3], self.scope.root,
+                cluster=self.scope.name, cluster_uid=self.backing.cluster_uid,
+                namespace_uid=self.scope.namespace_uid, node_uid=self.scope.node_uid,
+                docker_node_id=self.scope.container_id,
+            )
+            self.steps.capture.assert_called_once_with(self.owner)
+            self.steps.remove.assert_called_once_with(self.owner, self.volume)
+            self.assertEqual(run_installed_smoke.read_cleanup_record(volume),
+                             {"intent": expected, "volume": self.volume})
+            # Already-pinned disposal replay requires no new live API access.
+            module.KindBacking.reset_mock()
+            run_installed_smoke.resume_cleanup(self.scope.root)
+            module.KindBacking.assert_not_called()
+
+    def test_changed_backing_identity_never_records_eligibility(self):
+        self.backing.cluster = "different-cluster"
+        original = ValueError("synthetic staging failure")
+        with self.assertRaises(ValueError) as caught:
+            self.stage(Mock(side_effect=original))
+        self.assertIs(original, caught.exception)
+        self.assertFalse((self.scope.root / run_installed_smoke.PRE_OPEN_CLEANUP_INTENT).exists())
+        self.steps.check.assert_not_called()
+        self.steps.capture.assert_not_called()
+        self.steps.remove.assert_not_called()
 
     def test_disposal_stops_on_each_refusal_and_retains_the_staging_error(self):
         for count, step in enumerate(("check", "capture", "remove", "verify"), 1):
