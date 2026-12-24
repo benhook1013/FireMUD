@@ -14,6 +14,21 @@ option java_multiple_files = true;
 service RunOwnedFixtureLookEntityService {
   rpc ReadRunOwnedFixtureGround(ReadRunOwnedFixtureGroundRequest)
       returns (ReadRunOwnedFixtureGroundResponse);
+  // Installed-only, exact Game Logic peer; proves the same committed actor
+  // receipt used by World placement without granting general receipt authority.
+  rpc ReadRunOwnedFixtureActorReceipt(ReadRunOwnedFixtureActorReceiptRequest)
+      returns (ReadRunOwnedFixtureActorReceiptResponse);
+}
+
+message ReadRunOwnedFixtureActorReceiptRequest {
+  // Exact canonical ReadPreseededActorAssignmentReceiptRequest bytes. The
+  // separate assignment proto imports this file, so do not introduce a cycle.
+  bytes canonical_receipt_selector = 1;
+}
+
+message ReadRunOwnedFixtureActorReceiptResponse {
+  // Exact canonical ReadPreseededActorAssignmentReceiptResponse bytes.
+  bytes canonical_receipt = 1;
 }
 
 message ReadRunOwnedFixtureGroundRequest {

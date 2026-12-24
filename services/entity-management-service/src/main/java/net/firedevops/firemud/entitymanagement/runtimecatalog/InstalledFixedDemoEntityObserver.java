@@ -108,7 +108,8 @@ public final class InstalledFixedDemoEntityObserver {
             requiredEnvironment("FIREMUD_SMOKE_RUN_ID"),
             requiredEnvironment("FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH"),
             requiredEnvironment("FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH"),
-            requiredEnvironment("FIREMUD_SMOKE_GAME_LOGIC_LEAF_SHA256"));
+            requiredEnvironment("FIREMUD_SMOKE_GAME_LOGIC_LEAF_SHA256"),
+            receipts);
     return List.of(catalogs, actorService, look);
   }
 

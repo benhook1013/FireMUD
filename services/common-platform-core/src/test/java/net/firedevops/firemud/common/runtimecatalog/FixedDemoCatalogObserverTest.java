@@ -39,6 +39,8 @@ import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpect
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal;
 import net.firedevops.firemud.entitymanagement.v1.ReadEntityRuntimeFamilyCatalogRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadEntityRuntimeFamilyCatalogResponse;
+import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureActorReceiptRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureActorReceiptResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundResponse;
 import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServiceGrpc;
@@ -123,6 +125,51 @@ class FixedDemoCatalogObserverTest {
             callerClient.withDeadlineAfter(5, TimeUnit.SECONDS).readRunOwnedFixtureGround(request),
         Status.Code.PERMISSION_DENIED);
     assertThat(receivedLook.get()).isEqualTo(request);
+  }
+
+  @Test
+  void installedLookActorReceiptHasItsOwnPreparseBoundAndWorkloadOnlyGuard() throws Exception {
+    var calls = new AtomicInteger();
+    var look =
+        new RunOwnedFixtureLookEntityServiceGrpc.RunOwnedFixtureLookEntityServiceImplBase() {
+          @Override
+          public void readRunOwnedFixtureActorReceipt(
+              ReadRunOwnedFixtureActorReceiptRequest request,
+              StreamObserver<ReadRunOwnedFixtureActorReceiptResponse> observer) {
+            calls.incrementAndGet();
+            observer.onNext(ReadRunOwnedFixtureActorReceiptResponse.getDefaultInstance());
+            observer.onCompleted();
+          }
+        };
+    startObserver(List.of(catalog, look));
+    var client = RunOwnedFixtureLookEntityServiceGrpc.newBlockingStub(channel);
+    var within =
+        ReadRunOwnedFixtureActorReceiptRequest.newBuilder()
+            .setCanonicalReceiptSelector(ByteString.copyFrom(new byte[ASSIGNMENT_LIMIT - 3]))
+            .build();
+    assertThat(within.getSerializedSize()).isEqualTo(ASSIGNMENT_LIMIT);
+    assertThat(
+            client.withDeadlineAfter(5, TimeUnit.SECONDS).readRunOwnedFixtureActorReceipt(within))
+        .isEqualTo(ReadRunOwnedFixtureActorReceiptResponse.getDefaultInstance());
+    var oversized =
+        within.toBuilder()
+            .setCanonicalReceiptSelector(ByteString.copyFrom(new byte[ASSIGNMENT_LIMIT - 2]))
+            .build();
+    assertThat(oversized.getSerializedSize()).isEqualTo(ASSIGNMENT_LIMIT + 1);
+    assertStatus(
+        () ->
+            client
+                .withDeadlineAfter(5, TimeUnit.SECONDS)
+                .readRunOwnedFixtureActorReceipt(oversized),
+        Status.Code.RESOURCE_EXHAUSTED);
+    var header = new Metadata();
+    header.put(Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER), "Bearer test");
+    var caller = client.withInterceptors(MetadataUtils.newAttachHeadersInterceptor(header));
+    assertStatus(
+        () -> caller.withDeadlineAfter(5, TimeUnit.SECONDS).readRunOwnedFixtureActorReceipt(within),
+        Status.Code.PERMISSION_DENIED);
+    assertThat(calls).hasValue(1);
+    verifyCatalogBound();
   }
 
   @Test

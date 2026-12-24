@@ -240,12 +240,15 @@ public final class GrpcRequestBytePolicy {
   public static void configureFixedDemoObserver(
       NettyServerBuilder builder, List<ServerServiceDefinition> services) {
     var look = RunOwnedFixtureLookEntityServiceGrpc.getReadRunOwnedFixtureGroundMethod();
+    var lookActor = RunOwnedFixtureLookEntityServiceGrpc.getReadRunOwnedFixtureActorReceiptMethod();
     var assign = CanonicalPreseededActorAssignmentServiceGrpc.getAssignPreseededActorMethod();
     var bounds = new ArrayList<MethodBound>();
     for (ServerServiceDefinition service : services) {
       for (ServerMethodDefinition<?, ?> method : service.getMethods()) {
         if (method.getMethodDescriptor() == look) {
           bounds.add(new MethodBound(look, FIXED_DEMO_LOOK_MAXIMUM_BYTES));
+        } else if (method.getMethodDescriptor() == lookActor) {
+          bounds.add(new MethodBound(lookActor, FIXED_DEMO_ASSIGNMENT_MAXIMUM_BYTES));
         } else if (method.getMethodDescriptor() == assign) {
           bounds.add(new MethodBound(assign, FIXED_DEMO_ASSIGNMENT_MAXIMUM_BYTES));
         }
