@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -18,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
 
 import kind_initial_account_barrier_attestor as attestation
 import kind_installed_region_hold as region
+import kind_installed_region_incarnation as incarnation
 import kind_serial_hold
 from kind_initial_account_barrier_owner import _READ_CURRENT, OpenSqlSession
 from kind_installation_hold import KindInstallationHold
@@ -224,6 +226,41 @@ class PlayCheckWindowTest(unittest.TestCase):
             read_binding.return_value = {**binding, "attestorBinding": "replaced"}
             with self.assertRaisesRegex(RuntimeError, "deployment changed"):
                 self.window.close(Mock())
+
+    def test_region_cache_probe_timeout_refuses_context_exit(self):
+        (self.root / "coordination-hold").mkdir()
+        scope = Mock(root=self.root)
+        cache = Mock()
+        cache.name = "redis-cache"
+        reached = Event()
+        command = ["kubectl", "exec", "redis-cache", "redis-cli", "INFO", "SERVER"]
+        scope.kubectl.return_value = command
+        timeout = subprocess.TimeoutExpired(command, 5)
+
+        def expire(*args, **kwargs):
+            reached.set()
+            raise timeout
+
+        def read_cache(*args, **kwargs):
+            return incarnation._read_cache_work(scope, cache, lambda seconds: seconds, 1, 2)
+
+        token = kind_serial_hold._POST_OPEN_RECEIVER.set((time.monotonic() + 30, Future()))
+        self.addCleanup(kind_serial_hold._POST_OPEN_RECEIVER.reset, token)
+        with (
+            patch.dict(os.environ, {"FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT": "websocket"}),
+            patch.object(region.RetainedPod, "read", return_value=cache),
+            patch.object(region, "read_installed_fixture_actor", return_value={"actor": "exact"}),
+            patch.object(region, "_requested_region"),
+            patch.object(region, "_require_recovery_workers_absent"),
+            patch.object(region, "read_installed_region_observation", side_effect=read_cache),
+            patch.object(incarnation.subprocess, "run", side_effect=expire) as probe,
+            self.assertRaisesRegex(RuntimeError, "Installed first-region owner refused") as refused,
+            region.serve_installed_region_hold(scope, {}, Mock(), Mock(), Mock(), Mock()),
+        ):
+            self.assertTrue(reached.wait(5))
+        self.assertIs(refused.exception.__cause__, timeout)
+        probe.assert_called_once_with(command, input=b"", capture_output=True, check=False, timeout=5)
+        self.assertEqual(scope.kubectl.call_args.args[-2:], ("INFO", "SERVER"))
 
     def test_region_is_read_in_full_before_play_and_again_at_close(self):
         (self.root / "coordination-hold").mkdir()

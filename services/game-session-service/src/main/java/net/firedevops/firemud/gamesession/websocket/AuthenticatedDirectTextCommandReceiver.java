@@ -137,17 +137,41 @@ public final class AuthenticatedDirectTextCommandReceiver {
   }
 
   public TextCommandInterpretationResult receive(WebSocketSession socket, TextCommand command) {
+    final AuthenticatedDirectTextSessions.Connection connection;
+    final OrdinaryGameplayAdmissionOwner ordinary;
+    try {
+      connection = sessions.require(socket);
+      ordinary = ordinaryOwner();
+    } catch (RuntimeException unavailable) {
+      return failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
+    }
+    boolean serialize =
+        ordinary != null
+            || connection.joinedOrdinary != null
+            || connection.ordinaryAttempt != null;
+    if (serialize) {
+      // Ordinary admission already uses its exact per-connection fail-fast command lease.
+      return receiveCurrent(socket, command, connection, ordinary, true);
+    }
+    // The fixture and non-admitting route serialize commands, not the connection lifecycle.
+    // External close and generation replacement can still invalidate and drain borrowed LOGIN.
+    synchronized (connection) {
+      return receiveCurrent(socket, command, connection, ordinary, false);
+    }
+  }
+
+  private TextCommandInterpretationResult receiveCurrent(
+      WebSocketSession socket,
+      TextCommand command,
+      AuthenticatedDirectTextSessions.Connection connection,
+      OrdinaryGameplayAdmissionOwner ordinary,
+      boolean serialize) {
     boolean fixturePlay = false;
     try {
-      var connection = sessions.require(socket);
-      var ordinary = ordinaryOwner();
+      if (sessions.require(socket) != connection) throw new IllegalStateException();
       if (ordinary != null && !connection.isOrdinaryTransport()) {
         return failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
       }
-      boolean serialize =
-          ordinary != null
-              || connection.joinedOrdinary != null
-              || connection.ordinaryAttempt != null;
       if (serialize && !connection.beginCommand()) {
         return failure("UNAVAILABLE", "Another gameplay command is still running");
       }
