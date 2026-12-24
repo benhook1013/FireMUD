@@ -11,6 +11,7 @@ import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityEvidence;
+import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 
 /**
  * Explicit manual human authoring runner. No new receiver or login policy is introduced. It can run
@@ -68,8 +69,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
         if (id.equals(new UUID(0L, 0L))) throw unavailable();
       }
       if (consentStatementVersion <= 0 || !affirmativeConsent) throw unavailable();
-      Objects.requireNonNull(sourceGameTenantKey);
-      Objects.requireNonNull(name);
+      GameTenantCreationDigest.validateCandidateInputs(sourceGameTenantKey, name, description);
     }
   }
 
