@@ -15,6 +15,7 @@ import net.firedevops.firemud.common.security.OrdinaryDevPrivateListener;
 public final class FirstWalkListeners implements AutoCloseable {
   private final List<Server> servers = new ArrayList<>();
   private final List<AutoCloseable> owned = new ArrayList<>();
+  private final Object lock = new Object();
   private boolean started;
   private boolean closed;
 
@@ -43,14 +44,16 @@ public final class FirstWalkListeners implements AutoCloseable {
   }
 
   /** Binds every composed listener once. */
-  public synchronized void start() throws IOException {
-    if (closed || started) throw new IllegalStateException("First-walk listeners start once");
-    try {
-      for (var server : servers) server.start();
-      started = true;
-    } catch (IOException | RuntimeException failure) {
-      closeAfter(failure);
-      throw failure;
+  public void start() throws IOException {
+    synchronized (lock) {
+      if (closed || started) throw new IllegalStateException("First-walk listeners start once");
+      try {
+        for (var server : servers) server.start();
+        started = true;
+      } catch (IOException | RuntimeException failure) {
+        closeAfter(failure);
+        throw failure;
+      }
     }
   }
 
@@ -87,10 +90,12 @@ public final class FirstWalkListeners implements AutoCloseable {
     return client;
   }
 
-  public synchronized boolean running() {
-    return started
-        && !closed
-        && servers.stream().noneMatch(server -> server.isShutdown() || server.isTerminated());
+  public boolean running() {
+    synchronized (lock) {
+      return started
+          && !closed
+          && servers.stream().noneMatch(server -> server.isShutdown() || server.isTerminated());
+    }
   }
 
   /** The bound ports, in the order the listeners were added. */
@@ -99,25 +104,27 @@ public final class FirstWalkListeners implements AutoCloseable {
   }
 
   @Override
-  public synchronized void close() throws IOException {
-    if (closed) return;
-    closed = true;
-    servers.reversed().forEach(Server::shutdownNow);
-    IOException failure = null;
-    try {
-      for (var server : servers) server.awaitTermination(5, TimeUnit.SECONDS);
-    } catch (InterruptedException interrupted) {
-      Thread.currentThread().interrupt();
-    }
-    for (var resource : owned.reversed()) {
+  public void close() throws IOException {
+    synchronized (lock) {
+      if (closed) return;
+      closed = true;
+      servers.reversed().forEach(Server::shutdownNow);
+      IOException failure = null;
       try {
-        resource.close();
-      } catch (Exception closing) {
-        if (failure == null) failure = new IOException("First-walk listener close failed");
-        failure.addSuppressed(closing);
+        for (var server : servers) server.awaitTermination(5, TimeUnit.SECONDS);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
       }
+      for (var resource : owned.reversed()) {
+        try {
+          resource.close();
+        } catch (Exception closing) {
+          if (failure == null) failure = new IOException("First-walk listener close failed");
+          failure.addSuppressed(closing);
+        }
+      }
+      if (failure != null) throw failure;
     }
-    if (failure != null) throw failure;
   }
 
   @FunctionalInterface

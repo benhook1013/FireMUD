@@ -57,10 +57,6 @@ public final class AccountControlUiActorService {
   private final TransactionTemplate transaction;
   private final Clock clock;
 
-  @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification =
-          "Injected Draft fence repository is an internal Account owner transaction collaborator.")
   public AccountControlUiActorService(
       AccountControlUiIssuanceRepository operations,
       AccountControlUiAccountAuthority authority,
