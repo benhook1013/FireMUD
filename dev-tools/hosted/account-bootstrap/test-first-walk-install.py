@@ -479,7 +479,7 @@ class ObservationTest(unittest.TestCase):
 
         mine, java = self.observe(), json.loads(JAVA_ARTIFACT.read_text())
         self.assertEqual({k: shape(v) for k, v in mine.items()}, {k: shape(v) for k, v in java.items()})
-        self.assertEqual([row["name"] for row in mine["deployments"]], 
+        self.assertEqual([row["name"] for row in mine["deployments"]],
                          [row["name"] for row in java["deployments"] if row["name"] != "minio"])
         self.assertEqual({row["familyId"]: (row["state"], row.get("storeState"), row.get("gapId"), sorted(row))
                           for row in mine["families"]},
