@@ -23,8 +23,7 @@ A PR is ready for the user's merge decision when:
 
 - FireController shows its reviews finished, with no finding, routed finding or review thread still open. Reviews closed from the start (Renovate, tiny docs-only PRs) count as finished; reviews stopped early don't, unless the user waived Hosted;
 - required CI is green on the exact head. A stacked PR may have no required checks, so confirm the relevant workflows really ran, and that the branch contains any workflow changes it relies on;
-- the proof in [validation and runtime proof](./validation-and-runtime-proof.md) is complete, including focused tests for important changed behavior that patch coverage shows is untested;
-- the title and body are current.
+- the proof in [validation and runtime proof](./validation-and-runtime-proof.md) is complete.
 
 Check these before any merge or auto-merge the user asked for.
 
@@ -34,17 +33,10 @@ These aren't specific to FireMUD. Each line is deleted once FireController has i
 
 Good practice for any project:
 
-- Check a finding against the code before deciding it. Reject duplicates and ones already handled, and say which.
-- Always fix a defect the PR introduces in that PR. Don't route or defer work the PR needs to be correct or proven: fix it there or split the PR.
-- When findings keep hitting the same area, simplify or delete there instead of adding another special case.
 - If substantial new work lands after a PR's reviews finish, you may suggest another round to the user. Don't add one yourself, and don't hold the PR for it. Fixes to findings don't count.
 - Don't retarget a PR while its Hosted review is running.
-- After a parent merges, make sure its child targets the main branch before you push to the child.
-- When a finding or proof moves to another PR, note it in both PR bodies. A parent that needs behavior its child supplies isn't ready until that behavior lands.
 - Turn auto-merge off before pushing new functionality, and check the new head before turning it back on.
-- A review skipped for size isn't coverage. Don't drop needed changes, move code to the wrong owner or mix unrelated risk to fit under a file limit.
 - Never ask CodeRabbit for a review directly, and never enable paid review capacity.
-- Pass a PR body through a file or stdin, not literal `\n` strings.
 
 The user's preferences:
 
