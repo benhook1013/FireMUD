@@ -44,15 +44,15 @@ class CanonicalMovementDispatchClientTest {
     var selected = new CountDownLatch(1);
     var resume = new CountDownLatch(1);
     var request = CanonicalMovementDispatch.newBuilder().setSchemaVersion(1).build();
-    when(stub.withDeadlineAfter(5L, TimeUnit.SECONDS))
+    when(stub.withDeadlineAfter(5L, TimeUnit.SECONDS)).thenReturn(stub);
+    when(stub.withMaxOutboundMessageSize(2048)).thenReturn(stub);
+    when(stub.withMaxInboundMessageSize(1024)).thenReturn(stub);
+    when(stub.verifyPendingMovementDispatch(request))
         .thenAnswer(invocation -> {
           selected.countDown();
           assertThat(resume.await(5L, TimeUnit.SECONDS)).isTrue();
-          return stub;
+          return Empty.getDefaultInstance();
         });
-    when(stub.withMaxOutboundMessageSize(2048)).thenReturn(stub);
-    when(stub.withMaxInboundMessageSize(1024)).thenReturn(stub);
-    when(stub.verifyPendingMovementDispatch(request)).thenReturn(Empty.getDefaultInstance());
 
     try (var client =
             new CanonicalMovementDispatchClient(

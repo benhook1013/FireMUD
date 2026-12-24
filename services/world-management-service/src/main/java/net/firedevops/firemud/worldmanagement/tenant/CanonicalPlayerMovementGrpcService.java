@@ -85,6 +85,24 @@ final class CanonicalPlayerMovementGrpcService
                       .readMovementRoute(actor, request.getDirection())
                       .filter(candidate -> placed.equals(candidate.source())))
               .orElse(null);
+    } catch (StatusRuntimeException rejected) {
+      var code = rejected.getStatus().getCode();
+      observer.onError(
+          (code == Status.Code.FAILED_PRECONDITION || code == Status.Code.NOT_FOUND
+                  ? Status.FAILED_PRECONDITION
+                  : Status.UNAVAILABLE)
+              .withDescription("World movement route unavailable")
+              .asRuntimeException());
+      return;
+    } catch (WorldCanonicalInitialPlayerLocationRepository.OperationBindingConflictException
+        | WorldCanonicalInitialPlayerLocationRepository.InvalidInitialLocationEvidenceException
+        | WorldCanonicalInitialPlayerLocationRepository.InvalidInitialLocationReadbackException
+        | WorldCanonicalInitialAdmissionHoldRepository.InvalidHoldEvidenceException rejected) {
+      observer.onError(
+          Status.FAILED_PRECONDITION
+              .withDescription("Exact placement evidence is unavailable")
+              .asRuntimeException());
+      return;
     } catch (RuntimeException unavailable) {
       observer.onError(
           Status.UNAVAILABLE
