@@ -2286,13 +2286,14 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
                 patch.object(self.scope_module, "port_forward", return_value=nullcontext(Mock(port=6380))),
                 patch.object(coordination, "private_coordination_socket", return_value=nullcontext(Mock())),
             ):
-                for outcome in ("empty", "visible", "receiver-mismatch", "upstream-refusal", "placement-failure"):
+                for outcome in ("empty", "visible", "receiver-mismatch", "upstream-refusal", "placement-failure",
+                                "stopped"):
                     with self.subTest(outcome=outcome):
                         self._check_before_open_diagnostic(finish, smoke_world, outcome)
 
     def _check_before_open_diagnostic(self, finish, smoke_world, outcome):
         for name in ("first-open-terminal-receipt.json", "first-open-termination-receipt.json",
-                     "smoke-cleanup-intent.json", "smoke-cleanup-receipt.json"):
+                     "smoke-cleanup-intent.json", "smoke-cleanup-receipt.json", "stopped-cleanup-receipt.json"):
             (self.root / name).unlink(missing_ok=True)
         self.seal("authored-source-owner-receipt.json", {"sourceEvidence": {
             "tenantSlug": "fixture", "worldSlug": "exact-world",
@@ -2324,6 +2325,8 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             events.append("OPEN")
             self.seal("first-open-terminal-receipt.json", self.opened)
             after_terminal(self.opened)
+            if outcome == "stopped":
+                raise SystemExit(143)
             if outcome == "placement-failure":
                 self.seal("first-open-termination-receipt.json", {
                     **self.terminated, "placementCleanupRequired": True,
@@ -2363,6 +2366,19 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
                 self.assertFalse((self.root / "smoke-cleanup-intent.json").exists())
                 self.assertTrue((self.root / "first-open-termination-receipt.json").exists())
                 self.assertEqual(events, ["WORLDS", "handoff", "OPEN", "held-clients"])
+                return
+            if outcome == "stopped":
+                with (
+                    patch.dict(finish.__globals__, {"retain_pre_open_logs": Mock(side_effect=TimeoutError)}),
+                    self.assertRaises(SystemExit) as stopped,
+                ):
+                    finish(Path("/fixture"), self.scope, Mock(), Mock(), cleanup=cleanup)
+                self.assertEqual(stopped.exception.code, 143)
+                self.assertIn("its fixture was disposed", stopped.exception.__notes__[-1])
+                self.assertFalse((self.root / "smoke-cleanup-receipt.json").exists())
+                finish.__globals__["verify_cleanup"](self.root)
+                self.assertEqual(events, ["WORLDS", "handoff", "OPEN", "held-clients",
+                                          "authenticated-cleanup", "authenticated-cleanup"])
                 return
             finish(Path("/fixture"), self.scope, Mock(), Mock(), cleanup=cleanup)
 
