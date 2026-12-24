@@ -1321,8 +1321,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   @Test
   void anIssuerCutoffRefusesAnAdmittedPlayerWithoutTouchingTheRetainedFinal() throws Exception {
     try (Session session = session()) {
-      assertPhysicalSession(session.gs.physicalSession(), session.complete());
+      var admitted = session.complete();
       byte[] retained = session.gs.physicalSession();
+      assertPhysicalSession(retained, admitted);
       var cutoff = session.gs.issuerCutoff();
       String open = cutoff.readExistingOpen();
       assertThat(cutoff.readExistingOpen()).isEqualTo(open);
