@@ -180,8 +180,13 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
                 setattr(module, key, value)
             modules[name] = module
         held = modules["kind_smoke_world_hold"].hold_installed_world
-        if phase == "hold":
-            held.side_effect = original
+        if phase in ("prepublication", "publication"):
+            def fail_hold(*_args, **kwargs):
+                if phase == "publication":
+                    kwargs["before_publication"]()
+                raise original
+
+            held.side_effect = fail_hold
         scope_module = sys.modules["kind_smoke_scope"]
         scope_module.RetainedPod = SimpleNamespace(read=Mock())
         scope_module.port_forward = Mock(
@@ -204,11 +209,14 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
             )
         self.assertIs(original, caught.exception)
         authenticated.assert_not_called()
-        if phase == "hold":
+        if phase in ("prepublication", "publication"):
             held.assert_called_once()
             self.assertIs(held.call_args.kwargs["include_actor_placement"], include_actor_placement)
-            self.assertEqual([], self.steps.mock_calls)
-            self.assertFalse(hasattr(original, "__notes__"))
+            if phase == "prepublication":
+                self.assertEqual(self.expected_cleanup, self.steps.mock_calls)
+            else:
+                self.assertEqual([], self.steps.mock_calls)
+                self.assertFalse(hasattr(original, "__notes__"))
         else:
             held.assert_not_called()
             self.assertEqual(self.expected_cleanup, self.steps.mock_calls)
@@ -219,12 +227,15 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
     def test_pre_hold_transport_failure_disposes_exact_scope(self):
         self.finish_failure("transport")
 
+    def test_world_hold_prepublication_failure_disposes_exact_scope(self):
+        self.finish_failure("prepublication")
+
     def test_uncertain_hold_publication_retains_custody(self):
-        self.finish_failure("hold")
+        self.finish_failure("publication")
 
     def test_actor_join_grant_selection_reaches_the_world_hold(self):
         # The verifier uses this same retained selection, not a second environment lookup.
-        self.finish_failure("hold", include_actor_placement=True)
+        self.finish_failure("publication", include_actor_placement=True)
 
     def stage(self, install):
         with run_installed_smoke.PreOpenCleanup(self.scope) as cleanup:

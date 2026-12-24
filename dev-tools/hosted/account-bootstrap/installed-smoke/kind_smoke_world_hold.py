@@ -219,6 +219,7 @@ def _complete_with_held_client_check(serve, before_check_clients, after_terminal
 def hold_installed_world(
     repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None, held_login_storage=False,
     issuer_backing=None, include_actor_placement=False, include_game_logic=False,
+    before_publication,
 ):
     """Use actual installed owner evidence from this fresh run through first OPEN."""
     scope = json.loads((root / "scope.json").read_bytes())
@@ -1039,6 +1040,7 @@ def hold_installed_world(
                 (manifest.input_stage,),
                 declared_bytes,
                 socket_path=home / SOCKET_NAME,
+                before_publication=before_publication,
                 operation_id=operation,
                 verify_installation=verify_installation,
                 read_first_open_sql=pg,
