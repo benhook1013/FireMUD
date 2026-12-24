@@ -58,6 +58,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
   @Test
   void theWholeServiceStartsWithItsPrivateListeners() {
     assertThat(listeners.running()).isTrue();
-    assertThat(listeners.ports()).containsExactlyInAnyOrder(FirstWalkPorts.ENTITY_PUBLICATION);
+    assertThat(listeners.ports())
+        .containsExactlyInAnyOrder(FirstWalkPorts.ENTITY_PUBLICATION, FirstWalkPorts.ENTITY_LOOK);
   }
 }
