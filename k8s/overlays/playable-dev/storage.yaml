@@ -1,0 +1,123 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: playable-dev-postgres
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  storageClassName: playable-dev-static
+  # The world outlives Pods, Deployments and a PC restart. Deleting the Kind cluster destroys it.
+  persistentVolumeReclaimPolicy: Retain
+  capacity: {storage: 8Gi}
+  local: {path: /var/lib/firemud-playable-dev/postgres}
+  claimRef: {apiVersion: v1, kind: PersistentVolumeClaim, namespace: playable-dev, name: postgres-data}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [firemud-playable-dev-control-plane]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: playable-dev
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  storageClassName: playable-dev-static
+  volumeName: playable-dev-postgres
+  resources: {requests: {storage: 8Gi}}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: playable-dev-redis-coord
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  storageClassName: playable-dev-static
+  # The world outlives Pods, Deployments and a PC restart. Deleting the Kind cluster destroys it.
+  persistentVolumeReclaimPolicy: Retain
+  capacity: {storage: 1Gi}
+  local: {path: /var/lib/firemud-playable-dev/redis-coord}
+  claimRef: {apiVersion: v1, kind: PersistentVolumeClaim, namespace: playable-dev, name: redis-coord-data}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [firemud-playable-dev-control-plane]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-coord-data
+  namespace: playable-dev
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  storageClassName: playable-dev-static
+  volumeName: playable-dev-redis-coord
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: playable-dev-redis-coord-replica
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  storageClassName: playable-dev-static
+  # The world outlives Pods, Deployments and a PC restart. Deleting the Kind cluster destroys it.
+  persistentVolumeReclaimPolicy: Retain
+  capacity: {storage: 1Gi}
+  local: {path: /var/lib/firemud-playable-dev/redis-coord-replica}
+  claimRef: {apiVersion: v1, kind: PersistentVolumeClaim, namespace: playable-dev, name: redis-coord-replica-data}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [firemud-playable-dev-control-plane]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-coord-replica-data
+  namespace: playable-dev
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  storageClassName: playable-dev-static
+  volumeName: playable-dev-redis-coord-replica
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: playable-dev-redis-cache
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  storageClassName: playable-dev-static
+  # The world outlives Pods, Deployments and a PC restart. Deleting the Kind cluster destroys it.
+  persistentVolumeReclaimPolicy: Retain
+  capacity: {storage: 1Gi}
+  local: {path: /var/lib/firemud-playable-dev/redis-cache}
+  claimRef: {apiVersion: v1, kind: PersistentVolumeClaim, namespace: playable-dev, name: redis-cache-data}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [firemud-playable-dev-control-plane]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-cache-data
+  namespace: playable-dev
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  storageClassName: playable-dev-static
+  volumeName: playable-dev-redis-cache
+  resources: {requests: {storage: 1Gi}}

@@ -1,0 +1,107 @@
+# Private mTLS listeners (FirstWalkPorts). Operator ports 17619, 17669 and 17679 stay on Pod loopback
+# and must never be listed here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: account-service
+  namespace: firemud
+spec:
+  # Owners call each other while they start work.
+  publishNotReadyAddresses: true
+  ports:
+    - {name: http, port: 8080, targetPort: 8080, protocol: TCP}
+    - {name: grpc, port: 6565, targetPort: 6565, protocol: TCP}
+    - {name: first-walk-17660, port: 17660, targetPort: 17660, protocol: TCP}
+    - {name: first-walk-17661, port: 17661, targetPort: 17661, protocol: TCP}
+    - {name: first-walk-17662, port: 17662, targetPort: 17662, protocol: TCP}
+    - {name: first-walk-17663, port: 17663, targetPort: 17663, protocol: TCP}
+    - {name: first-walk-17664, port: 17664, targetPort: 17664, protocol: TCP}
+    - {name: first-walk-17665, port: 17665, targetPort: 17665, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: automation-scripting-service
+  namespace: firemud
+spec:
+  # Owners call each other while they start work.
+  publishNotReadyAddresses: true
+  ports:
+    - {name: http, port: 8080, targetPort: 8080, protocol: TCP}
+    - {name: grpc, port: 6565, targetPort: 6565, protocol: TCP}
+    - {name: first-walk-17640, port: 17640, targetPort: 17640, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: entity-management-service
+  namespace: firemud
+spec:
+  # Owners call each other while they start work.
+  publishNotReadyAddresses: true
+  ports:
+    - {name: http, port: 8080, targetPort: 8080, protocol: TCP}
+    - {name: grpc, port: 6565, targetPort: 6565, protocol: TCP}
+    - {name: first-walk-17630, port: 17630, targetPort: 17630, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: game-design-service
+  namespace: firemud
+spec:
+  # Owners call each other while they start work.
+  publishNotReadyAddresses: true
+  ports:
+    - {name: http, port: 8080, targetPort: 8080, protocol: TCP}
+    - {name: grpc, port: 6565, targetPort: 6565, protocol: TCP}
+    - {name: first-walk-17620, port: 17620, targetPort: 17620, protocol: TCP}
+    - {name: first-walk-17621, port: 17621, targetPort: 17621, protocol: TCP}
+    - {name: first-walk-17622, port: 17622, targetPort: 17622, protocol: TCP}
+    - {name: first-walk-17623, port: 17623, targetPort: 17623, protocol: TCP}
+    - {name: first-walk-17624, port: 17624, targetPort: 17624, protocol: TCP}
+    - {name: first-walk-17625, port: 17625, targetPort: 17625, protocol: TCP}
+    - {name: first-walk-17626, port: 17626, targetPort: 17626, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: game-logic-service
+  namespace: firemud
+spec:
+  # Owners call each other while they start work.
+  publishNotReadyAddresses: true
+  ports:
+    - {name: http, port: 8080, targetPort: 8080, protocol: TCP}
+    - {name: grpc, port: 6565, targetPort: 6565, protocol: TCP}
+    - {name: first-walk-17650, port: 17650, targetPort: 17650, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: game-session-service
+  namespace: firemud
+spec:
+  # Owners call each other while they start work.
+  publishNotReadyAddresses: true
+  ports:
+    - {name: http, port: 8080, targetPort: 8080, protocol: TCP}
+    - {name: grpc, port: 6565, targetPort: 6565, protocol: TCP}
+    - {name: first-walk-17670, port: 17670, targetPort: 17670, protocol: TCP}
+    - {name: gameplay-mtls, port: 8444, targetPort: 8444, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: world-management-service
+  namespace: firemud
+spec:
+  # Owners call each other while they start work.
+  publishNotReadyAddresses: true
+  ports:
+    - {name: http, port: 8080, targetPort: 8080, protocol: TCP}
+    - {name: grpc, port: 6565, targetPort: 6565, protocol: TCP}
+    - {name: first-walk-17610, port: 17610, targetPort: 17610, protocol: TCP}
+    - {name: first-walk-17611, port: 17611, targetPort: 17611, protocol: TCP}
+    - {name: first-walk-17612, port: 17612, targetPort: 17612, protocol: TCP}
+    - {name: first-walk-17613, port: 17613, targetPort: 17613, protocol: TCP}
