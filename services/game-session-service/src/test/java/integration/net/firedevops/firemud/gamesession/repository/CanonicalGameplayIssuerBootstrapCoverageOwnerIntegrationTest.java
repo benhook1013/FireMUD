@@ -615,7 +615,8 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
-  void openRecoveryRefusesAnInterveningMutationInAnAlreadyVerifiedPartition(boolean commitMutation) {
+  void openRecoveryRefusesAnInterveningMutationInAnAlreadyVerifiedPartition(
+      boolean commitMutation) {
     Fixture fixture = fixture(BigInteger.TWO, PARTITION_CAPACITY, 1);
     var current = currentState(fixture, stableIncarnation("intervening-open-recovery"));
     var installed =
@@ -662,8 +663,8 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
                 }),
             () -> current);
 
-    assertThatThrownBy(() ->
-            recovery.installInitialOpen(fixture.intent().operationId(), fixture.requestId()))
+    assertThatThrownBy(
+            () -> recovery.installInitialOpen(fixture.intent().operationId(), fixture.requestId()))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(
             commitMutation
@@ -672,7 +673,8 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
     assertThat(partitionObservations.get()).isEqualTo(4);
     assertThat(interveningPhysicalImage).hasSize(2);
     if (commitMutation) {
-      assertThat(interveningPhysicalImage.getFirst()).isNotEqualTo(originalPhysicalImage.getFirst());
+      assertThat(interveningPhysicalImage.getFirst())
+          .isNotEqualTo(originalPhysicalImage.getFirst());
     } else {
       assertThat(interveningPhysicalImage.getFirst()).isEqualTo(originalPhysicalImage.getFirst());
     }

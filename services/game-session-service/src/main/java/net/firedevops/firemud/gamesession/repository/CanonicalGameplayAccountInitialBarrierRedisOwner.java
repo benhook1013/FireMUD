@@ -174,7 +174,8 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     } catch (RuntimeException unavailable) {
       return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
     }
-    if (selected == null) return initializeOnce(original, login, tenantId, playableStateNamespaceId);
+    if (selected == null)
+      return initializeOnce(original, login, tenantId, playableStateNamespaceId);
     try {
       if (!accountId.equals(selected.accountId())
           || !tenantId.equals(selected.tenantId())
@@ -189,9 +190,11 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       // Re-read the original's live source before allowing beginOrRead to recheck it again.
       boolean resumable =
           selected.state()
-                  == CanonicalGameplayAccountInitialBarrierInitializerRepository.State.NEVER_DISPATCHED
+                  == CanonicalGameplayAccountInitialBarrierInitializerRepository.State
+                      .NEVER_DISPATCHED
               || selected.state()
-                  == CanonicalGameplayAccountInitialBarrierInitializerRepository.State.DISPATCH_POSSIBLE;
+                  == CanonicalGameplayAccountInitialBarrierInitializerRepository.State
+                      .DISPATCH_POSSIBLE;
       if (!resumable
           || !original.requestId().equals(selected.originalRequestId())
           || !original.callerContextId().equals(selected.originalCallerContextId())

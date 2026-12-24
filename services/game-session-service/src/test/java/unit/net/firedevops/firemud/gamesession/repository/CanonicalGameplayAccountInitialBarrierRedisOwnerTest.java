@@ -1026,7 +1026,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
                 accountId,
                 tenantId,
                 namespaceId,
-                CanonicalGameplayAccountInitialBarrierInitializerRepository.State.NEVER_DISPATCHED));
+                CanonicalGameplayAccountInitialBarrierInitializerRepository.State
+                    .NEVER_DISPATCHED));
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
     RedisClient redis = mock(RedisClient.class);

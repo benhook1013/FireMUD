@@ -446,7 +446,8 @@ class CanonicalGameplayAccountAdmissionBarrierRepositoryIntegrationTest {
               .beginOrRead(original, login, TENANT_ID, NAMESPACE_ID);
       assertThat(retry).isEqualTo(initializer);
       assertThat(
-              dsl.fetchSingle("SELECT count(*) FROM game_session_canonical_account_coverage_control")
+              dsl.fetchSingle(
+                      "SELECT count(*) FROM game_session_canonical_account_coverage_control")
                   .get(0, Long.class))
           .isEqualTo(1L);
       assertThat(
