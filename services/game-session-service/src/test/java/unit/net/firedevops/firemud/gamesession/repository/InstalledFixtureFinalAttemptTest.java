@@ -7,6 +7,7 @@ import static org.mockito.Mockito.mock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
@@ -30,6 +31,25 @@ class InstalledFixtureFinalAttemptTest {
       assertThatThrownBy(() -> finish(failures, leaseIsCurrent, expected)).isSameAs(expected);
     }
     assertThat(attempts).hasSize(expectedAttempts);
+  }
+
+  @Test
+  void leaseExpiresDuringFirstAttemptAndOriginalFailureIsNotRetried() {
+    var current = new AtomicBoolean(true);
+    var failure = new IllegalStateException("private detail");
+
+    assertThatThrownBy(
+            () ->
+                InstalledFixtureFinalAttempt.run(
+                    current::get,
+                    steps -> {
+                      attempts.add("attempt");
+                      steps.accept("original_source");
+                      current.set(false);
+                      throw failure;
+                    }))
+        .isSameAs(failure);
+    assertThat(attempts).hasSize(1);
   }
 
   @Test
