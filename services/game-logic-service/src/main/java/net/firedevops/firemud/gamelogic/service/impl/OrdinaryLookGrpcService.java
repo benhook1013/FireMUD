@@ -28,8 +28,8 @@ import net.firedevops.firemud.worldmanagement.v1.ReadOrdinaryLookRoomResponse;
 
 /**
  * Combines World and Entity into LOOK for one admitted first-walk player, answered only to Game
- * Session. World is read again after Entity, so a player who moved meanwhile is refused rather
- * than shown a mixed view.
+ * Session. World is read again after Entity, so a player who moved meanwhile is refused rather than
+ * shown a mixed view.
  */
 public final class OrdinaryLookGrpcService
     extends OrdinaryLookServiceGrpc.OrdinaryLookServiceImplBase {

@@ -3760,6 +3760,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               exerciseWorldLocalMovement(
                   gs,
                   world,
+                  worldLocationOwner,
                   locationClient,
                   live.placement(),
                   conflictingPlacement,
@@ -3784,6 +3785,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   private static void exerciseWorldLocalMovement(
       Database gs,
       Database world,
+      CanonicalInitialPlayerLocationService worldLocationOwner,
       CanonicalInitialPlayerLocationClient locationClient,
       CanonicalInitialPlayerLocationRequest placement,
       CanonicalInitialPlayerLocationRequest conflictingPlacement,
@@ -3821,6 +3823,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .isEqualTo("R-" + from.roomInstanceId());
     assertThat(initialRead.getOperationalRegionUuid()).isEqualTo(regionId.toString());
     assertThat(initialRead.getLocationVersion()).isEqualTo(from.version());
+    var startLook = ordinaryLook(world, worldLocationOwner, placement, regionId);
     assertThatThrownBy(() ->
             locationClient.readCurrentPlacedPlayerLocation(
                 placement.toBuilder()
@@ -4015,9 +4018,46 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("World movement effect differs");
     assertThat(movement.read(actor)).contains(current);
+    var movedLook = ordinaryLook(world, worldLocationOwner, placement, regionId);
     if (world.firstWalk() != null) {
+      var start = startLook.orElseThrow();
+      var moved = movedLook.orElseThrow();
+      assertThat(start.current()).isEqualTo(startingLocation);
+      assertThat(start.snapshot().roomInstanceRowId()).isEqualTo(from.roomInstanceId());
+      assertThat(start.snapshot().exits())
+          .anySatisfy(exit -> assertThat(exit.targetRoomInstanceRowId()).isEqualTo(destination));
+      assertThat(moved.current().location()).isEqualTo(current);
+      assertThat(moved.snapshot().roomInstanceRowId()).isEqualTo(destination);
+      assertThat(moved.snapshot().roomName())
+          .isNotBlank()
+          .isNotEqualTo(start.snapshot().roomName());
+      assertThat(ordinaryLook(world, worldLocationOwner, placement, UUID.randomUUID()))
+          .as("another region's binding")
+          .isEmpty();
+      assertThat(
+              ordinaryLook(
+                  world,
+                  worldLocationOwner,
+                  placement.toBuilder()
+                      .setPlacementOperationUuid(UUID.randomUUID().toString())
+                      .build(),
+                  regionId))
+          .as("a placement World never made")
+          .isEmpty();
+      assertThatThrownBy(() ->
+              ordinaryLook(
+                  world,
+                  worldLocationOwner,
+                  placement.toBuilder().setCharacterUuid(UUID.randomUUID().toString()).build(),
+                  regionId))
+          .as("another character on a real placement")
+          .isInstanceOf(RuntimeException.class);
+
       var registered = world.firstWalk().current().identity();
       world.firstWalk().revoke(registered.revision(), registered.digest());
+      assertThatThrownBy(() -> ordinaryLook(world, worldLocationOwner, placement, regionId))
+          .as("LOOK needs a current registration")
+          .isInstanceOf(WorldRuntimeInstallationRegistry.RegistryUnavailableException.class);
       assertThat(movement.commit(move).destination())
           .as("the exact retained MOVE stays readable")
           .isEqualTo(current);
@@ -4026,6 +4066,32 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           .isInstanceOf(WorldRuntimeInstallationRegistry.RegistryUnavailableException.class);
       world.firstWalk().register(firstWalkArtifact(UUID.randomUUID()));
     }
+  }
+
+  /** LOOK's World read with the real room tables; only the first-walk composition has it. */
+  private static Optional<WorldCanonicalInitialPlayerLocationRepository.OrdinaryLookRoom>
+      ordinaryLook(
+          Database world,
+          CanonicalInitialPlayerLocationService owner,
+          CanonicalInitialPlayerLocationRequest placement,
+          UUID regionId) {
+    var rooms =
+        new net.firedevops.firemud.worldmanagement.service.impl.RoomServiceImpl(
+            new net.firedevops.firemud.worldmanagement.repository.RoomInstanceRepository(
+                world.dsl()),
+            null,
+            null,
+            new net.firedevops.firemud.worldmanagement.config.WorldProperties(),
+            new net.firedevops.firemud.worldmanagement.repository.RoomInstanceExitRepository(
+                world.dsl()),
+            tools.jackson.databind.json.JsonMapper.builder().build());
+    if (world.firstWalk() == null) {
+      assertThatThrownBy(() -> owner.readOrdinaryLookRoom(placement, regionId, "", rooms))
+          .as("LOOK without the first-walk composition")
+          .isInstanceOf(IllegalStateException.class);
+      return Optional.empty();
+    }
+    return owner.readOrdinaryLookRoom(placement, regionId, "", rooms);
   }
 
   private static <T> T commitMovementBehindLifecycleGate(

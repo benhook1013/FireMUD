@@ -444,8 +444,7 @@ public final class GrpcRequestBytePolicy {
   /** Game Logic's first-walk LOOK, asked for by Game Session. */
   public static GrpcRequestBytePolicy ordinaryFirstWalkGameLogicLook() {
     return ordinaryFirstWalkLook(
-        net.firedevops.firemud.gamelogic.v1.OrdinaryLookServiceGrpc
-            .getResolveOrdinaryLookMethod());
+        net.firedevops.firemud.gamelogic.v1.OrdinaryLookServiceGrpc.getResolveOrdinaryLookMethod());
   }
 
   private static GrpcRequestBytePolicy ordinaryFirstWalkLook(MethodDescriptor<?, ?> method) {

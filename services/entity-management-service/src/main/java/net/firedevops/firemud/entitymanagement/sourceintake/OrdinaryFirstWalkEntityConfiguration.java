@@ -53,22 +53,22 @@ class OrdinaryFirstWalkEntityConfiguration {
       PlatformTransactionManager transactions)
       throws IOException {
     return FirstWalkListeners.start(listeners -> {
-        listeners.add(
-            OrdinaryDevEntityPublicationRegistration.createUnstarted(
-                true,
-                FirstWalkWorkload.NAMESPACE,
-                workload.address(FirstWalkPorts.ENTITY_PUBLICATION),
-                workload.keys(),
-                workload.trust(),
-                workload.logging(),
-                workload.metrics(),
-                workload.tracing(),
-                dsl,
-                meters,
-                FirstWalkWorkload.endpoint("account-service", FirstWalkPorts.ACCOUNT_PUBLICATION),
-                FirstWalkWorkload.endpoint(
-                    "world-management-service", FirstWalkPorts.WORLD_AUTHORING),
-                workload.tls()));
+      listeners.add(
+          OrdinaryDevEntityPublicationRegistration.createUnstarted(
+              true,
+              FirstWalkWorkload.NAMESPACE,
+              workload.address(FirstWalkPorts.ENTITY_PUBLICATION),
+              workload.keys(),
+              workload.trust(),
+              workload.logging(),
+              workload.metrics(),
+              workload.tracing(),
+              dsl,
+              meters,
+              FirstWalkWorkload.endpoint("account-service", FirstWalkPorts.ACCOUNT_PUBLICATION),
+              FirstWalkWorkload.endpoint(
+                  "world-management-service", FirstWalkPorts.WORLD_AUTHORING),
+              workload.tls()));
       listeners.add(
           OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
               true,

@@ -27,7 +27,9 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 import org.springframework.transaction.PlatformTransactionManager;
 
-/** Starts Game Logic's private publication and LOOK listeners in {@code playable-dev}. Default off. */
+/**
+ * Starts Game Logic's private publication and LOOK listeners in {@code playable-dev}. Default off.
+ */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = FirstWalkWorkload.ENABLED, havingValue = "true")
 class OrdinaryFirstWalkGameLogicConfiguration {
@@ -53,23 +55,23 @@ class OrdinaryFirstWalkGameLogicConfiguration {
       LookAggregationService look)
       throws IOException {
     return FirstWalkListeners.start(listeners -> {
-        listeners.add(
-            OrdinaryDevGameLogicPublicationRegistration.createUnstarted(
-                true,
-                FirstWalkWorkload.NAMESPACE,
-                workload.address(FirstWalkPorts.GAME_LOGIC_PUBLICATION),
-                workload.keys(),
-                workload.trust(),
-                workload.logging(),
-                workload.metrics(),
-                workload.tracing(),
-                dsl,
-                transactions,
-                meters,
-                FirstWalkWorkload.endpoint("account-service", FirstWalkPorts.ACCOUNT_PUBLICATION),
-                FirstWalkWorkload.endpoint(
-                    "game-design-service", FirstWalkPorts.GAME_DESIGN_PUBLICATION),
-                workload.tls()));
+      listeners.add(
+          OrdinaryDevGameLogicPublicationRegistration.createUnstarted(
+              true,
+              FirstWalkWorkload.NAMESPACE,
+              workload.address(FirstWalkPorts.GAME_LOGIC_PUBLICATION),
+              workload.keys(),
+              workload.trust(),
+              workload.logging(),
+              workload.metrics(),
+              workload.tracing(),
+              dsl,
+              transactions,
+              meters,
+              FirstWalkWorkload.endpoint("account-service", FirstWalkPorts.ACCOUNT_PUBLICATION),
+              FirstWalkWorkload.endpoint(
+                  "game-design-service", FirstWalkPorts.GAME_DESIGN_PUBLICATION),
+              workload.tls()));
       look(listeners, workload, look);
     });
   }

@@ -119,8 +119,7 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
               GrpcRequestBytePolicy.ordinaryFirstWalkGameSessionMovementDispatch();
           case WORLD_FIRST_WALK_LOOK -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldLook();
           case ENTITY_FIRST_WALK_LOOK -> GrpcRequestBytePolicy.ordinaryFirstWalkEntityLook();
-          case GAME_LOGIC_FIRST_WALK_LOOK ->
-              GrpcRequestBytePolicy.ordinaryFirstWalkGameLogicLook();
+          case GAME_LOGIC_FIRST_WALK_LOOK -> GrpcRequestBytePolicy.ordinaryFirstWalkGameLogicLook();
           case WORLD_FIRST_WALK_LAUNCH -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldLaunch();
           case GDS_FIRST_WALK_LAUNCH_READ ->
               GrpcRequestBytePolicy.ordinaryFirstWalkGameDesignLaunchReads();

@@ -31,4 +31,4 @@ Additional variables configure world-data caching and housekeeping:
 
 ## Ordinary First Walk
 
-The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) also needs `firemud.first-walk.cluster-uid`, `namespace-uid`, `generation`, `world-deployment-uid`, `world-image` and `target-sha256`, and the mounted `target/target.json`, which must belong to the same installation. `preparation-timeout` is optional (default two minutes, at most five). World's registration still decides every launch, placement and move; starting the listeners grants nothing.
+The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) also needs `firemud.first-walk.cluster-uid`, `namespace-uid`, `generation`, `world-deployment-uid`, `world-image` and `target-sha256`, and the mounted `target/target.json`, which must belong to the same installation. `preparation-timeout` is optional (default two minutes, at most five). World's registration still decides every launch, placement and move; starting the listeners grants nothing. Its private LOOK listener accepts only Game Logic.

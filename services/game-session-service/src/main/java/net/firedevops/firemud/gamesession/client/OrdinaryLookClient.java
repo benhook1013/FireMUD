@@ -28,7 +28,8 @@ public class OrdinaryLookClient
       ServiceEndpointsProperties endpoints,
       CommonGrpcClientProperties tls,
       GrpcChannelFactory channels) {
-    super(endpoints, requireFileBackedMtls(tls, "Ordinary LOOK"), channels, OrdinaryLookClient.class);
+    super(
+        endpoints, requireFileBackedMtls(tls, "Ordinary LOOK"), channels, OrdinaryLookClient.class);
   }
 
   public void init() throws IOException {

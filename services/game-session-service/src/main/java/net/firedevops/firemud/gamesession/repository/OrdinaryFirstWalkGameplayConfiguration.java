@@ -7,6 +7,7 @@ import io.lettuce.core.SslOptions;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.account.authority.AccountIssuerAuthoritySourceClient;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
@@ -192,17 +193,26 @@ class OrdinaryFirstWalkGameplayConfiguration {
     var endpoints = new ServiceEndpointsProperties();
     endpoints.setGameLogicService(
         FirstWalkWorkload.endpoint("game-logic-service", FirstWalkPorts.GAME_LOGIC_LOOK));
+    var clock = Clock.systemUTC();
     var admissions =
         new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
             dsl,
             firstWalkCoordinationRedis,
             new CanonicalGameplayTenantGameplayTagRepository(dsl, NS, 1),
             NS,
-            Clock.systemUTC());
+            clock);
     return new OrdinaryGameplayLook(
-        admission ->
-            admissions.readMovementBinding(
-                admission.originalTransitionId(), NS, admission.finalSessionSha256()),
+        (admission, deadline) ->
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                clock,
+                clock.millis() + Math.max(1, deadline.timeRemaining(TimeUnit.MILLISECONDS)),
+                deadline,
+                budget ->
+                    admissions.readMovementBinding(
+                        admission.originalTransitionId(),
+                        NS,
+                        admission.finalSessionSha256(),
+                        budget)),
         new OrdinaryLookClient(endpoints, workload.tls(), new GrpcChannelFactory()));
   }
 
