@@ -178,10 +178,17 @@ class MigrationDriverDeadlineTest(unittest.TestCase):
                              "labels": {"kubernetes.io/hostname": backing.node}}}
         caps = [8, 7, 6, 5, 4]
         cap = Mock(side_effect=caps)
-        with patch.object(backing_module, "run", side_effect=[json.dumps(v) for v in (inspect, anchor, namespace, node, {})]) as run:
+        # The namespace and node reads run in parallel, so answer each by what it asks for.
+        replies = {"kube-system": anchor, "dev": namespace, backing.node: node, backing.docker_node_id: inspect}
+
+        def reply(argv, **_):
+            return json.dumps(next((replies[word] for word in argv if word in replies), {}))
+
+        with patch.object(backing_module, "run", side_effect=reply) as run:
             backing.check_scope(cap_timeout=cap)
             backing.get_list("pods", cap_timeout=cap)
-        self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], caps)
+        timeouts = [call.kwargs["timeout"] for call in run.call_args_list]
+        self.assertEqual((timeouts[0], sorted(timeouts[1:4]), timeouts[4]), (8, [5, 6, 7], 4))
         self.assertEqual([call.args for call in cap.call_args_list], [(50,)] * 5)
 
 
