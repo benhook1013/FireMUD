@@ -20,8 +20,17 @@ import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleGrpcCodec;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
+import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
 import net.firedevops.firemud.entitymanagement.v1.EntityManagementServiceGrpc.EntityManagementServiceBlockingStub;
 import net.firedevops.firemud.entitymanagement.v1.ListRoomEntitiesResponse;
+import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
+import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePayload;
+import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
+import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentReceiptStatus;
+import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorAssignmentReceiptRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorAssignmentReceiptResponse;
+import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureActorReceiptRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureActorReceiptResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundResponse;
 import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServiceGrpc.RunOwnedFixtureLookEntityServiceBlockingStub;
@@ -60,42 +69,24 @@ class RunOwnedFixtureLookGrpcServiceTest {
   private static final String INSTALLED_LEAF =
       "b30e506dbd729220ca4db38e0584303854c5999d35b931488cdb4f9ed8814f6a";
 
-  private enum InstalledGuard {
-    MATCHING,
-    MISSING_CERTIFICATE,
-    WRONG_CERTIFICATE,
-    MISSING_PLACEMENT
-  }
-
   private enum Outcome {
     SUCCESS,
     POPULATED_GROUND,
-    CHANGED_WORLD
+    CHANGED_WORLD,
+    INSTALLED_SUCCESS,
+    INSTALLED_MISMATCH,
+    INSTALLED_CHANGED_RECEIPT,
+    INSTALLED_QUARANTINED,
+    INSTALLED_MISSING_CERTIFICATE,
+    INSTALLED_WRONG_CERTIFICATE,
+    INSTALLED_MISSING_PLACEMENT
   }
 
   @ParameterizedTest
   @EnumSource(Outcome.class)
   void requiresExactWorldEntityWorldObservationBeforeProjection(Outcome outcome) throws Exception {
-    exerciseLook(outcome, null);
-  }
-
-  @ParameterizedTest
-  @EnumSource(InstalledGuard.class)
-  void installedModeRequiresExactLeafAndActorPlacement(InstalledGuard guard) throws Exception {
-    exerciseLook(Outcome.SUCCESS, guard);
-  }
-
-  private void exerciseLook(Outcome outcome, InstalledGuard guard) throws Exception {
-    boolean installed = guard != null;
+    boolean installed = outcome.name().startsWith("INSTALLED_");
     String namespace = installed ? "dev" : "test";
-    var selectedService = service;
-    if (installed) {
-      var environment = new MockEnvironment().withProperty(PreV1GateWaivers.PROPERTY, "false");
-      environment.setActiveProfiles("installed-play-kind");
-      selectedService =
-          new RunOwnedFixtureLookGrpcService(
-              world, entity, look, environment, namespace, true, INSTALLED_LEAF);
-    }
     var selector =
         new WorldCanonicalInstanceLifecycleEvidence.Request(
             1,
@@ -126,51 +117,130 @@ class RunOwnedFixtureLookGrpcServiceTest {
             .setLifecycle(WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(selector))
             .setExpectedRoomInstanceKey(room.getRoomInstanceId())
             .setPreferredLocale("en");
-    // Game Logic checks presence and forwards the exact placement selector. The World owner
-    // validates its contents; this controlled orchestration test does not replace that proof.
-    if (installed && guard != InstalledGuard.MISSING_PLACEMENT) {
-      requestBuilder.setActorPlacement(
-          CanonicalInitialPlayerLocationRequest.newBuilder()
-              .setSchemaVersion(3)
-              .setPlacementOperationUuid("41000000-0000-4000-8000-000000000006"));
-    }
-    var request = requestBuilder.build();
-    var context =
+    var calls = new ArrayList<String>();
+    RunOwnedFixtureLookGrpcService receiver = service;
+    Context context =
         Context.ROOT.withValue(
             GrpcPeerIdentity.CONTEXT_KEY,
             new GrpcPeerIdentity(
                 "spiffe://firemud/ns/" + namespace + "/sa/game-session-service",
                 namespace,
                 "game-session-service"));
-    if (installed && guard != InstalledGuard.MISSING_CERTIFICATE) {
-      var leaf = mock(X509Certificate.class);
-      when(leaf.getEncoded())
-          .thenReturn(
-              (guard == InstalledGuard.WRONG_CERTIFICATE ? "other-leaf" : "fixture-leaf")
-                  .getBytes(StandardCharsets.UTF_8));
-      context =
-          context.withValue(
-              GrpcPeerCertificateEvidence.CONTEXT_KEY,
-              GrpcPeerCertificateEvidence.fromCertificate(leaf).orElseThrow());
+    if (installed) {
+      if (outcome != Outcome.INSTALLED_MISSING_CERTIFICATE) {
+        var certificate = mock(X509Certificate.class);
+        when(certificate.getEncoded())
+            .thenReturn(
+                (outcome == Outcome.INSTALLED_WRONG_CERTIFICATE ? "other-leaf" : "fixture-leaf")
+                    .getBytes(StandardCharsets.UTF_8));
+        var peer = GrpcPeerCertificateEvidence.fromCertificate(certificate).orElseThrow();
+        context = context.withValue(GrpcPeerCertificateEvidence.CONTEXT_KEY, peer);
+      }
+      var environment = new MockEnvironment().withProperty(PreV1GateWaivers.PROPERTY, "false");
+      environment.setActiveProfiles("installed-play-kind");
+      receiver =
+          new RunOwnedFixtureLookGrpcService(
+              world, entity, look, environment, namespace, true, INSTALLED_LEAF);
+      var target =
+          PreseededActorAssignmentExpectedTarget.newBuilder()
+              .setCanonicalTenantUuid(room.getTenantId())
+              .setGameInstanceId(room.getGameInstanceId())
+              .setCanonicalVersionUuid(selector.canonicalVersionId().toString())
+              .setPlayableStateNamespaceUuid(selector.playableStateNamespaceId().toString())
+              .setWorldSlug(selector.worldSlug())
+              .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+              .setFixturePolicySeal(
+                  net.firedevops.firemud.entitymanagement.v1
+                      .PreseededActorAssignmentFixturePolicySeal.newBuilder()
+                      .setOperationUuid(selector.readRequestId().toString())
+                      .setEvidenceDigest(digest('3')))
+              .build();
+      var actor =
+          CanonicalInitialPlayerLocationRequest.newBuilder()
+              .setSchemaVersion(3)
+              .setPlacementOperationUuid("41000000-0000-4000-8000-000000000006")
+              .setAssignmentUuid("41000000-0000-4000-8000-000000000007")
+              .setCanonicalAccountUuid("41000000-0000-4000-8000-000000000008")
+              .setCharacterUuid("41000000-0000-4000-8000-000000000009")
+              .setAssignmentIntentDigest("a".repeat(64))
+              .setTerminalProofDigest(digest('7'))
+              .setExpectedTarget(target)
+              .build();
+      if (outcome != Outcome.INSTALLED_MISSING_PLACEMENT) {
+        requestBuilder.setActorPlacement(actor);
+      }
+      if (outcome == Outcome.INSTALLED_MISSING_CERTIFICATE
+          || outcome == Outcome.INSTALLED_WRONG_CERTIFICATE
+          || outcome == Outcome.INSTALLED_MISSING_PLACEMENT) {
+        var guardedReceiver = receiver;
+        var rejected = new Result();
+        var rejectedRequest =
+            ResolveRunOwnedFixtureLookRequest.newBuilder().setRoom(requestBuilder).build();
+        context.run(() -> guardedReceiver.resolveRunOwnedFixtureLook(rejectedRequest, rejected));
+        assertThat(rejected.failure)
+            .isEqualTo(
+                outcome == Outcome.INSTALLED_MISSING_PLACEMENT
+                    ? Status.Code.INVALID_ARGUMENT
+                    : Status.Code.PERMISSION_DENIED);
+        assertThat(rejected.response).isNull();
+        assertThat(rejected.completed).isFalse();
+        verifyNoInteractions(world, entity, look);
+        return;
+      }
+      var receiptRequest =
+          ReadPreseededActorAssignmentReceiptRequest.newBuilder()
+              .setSchemaVersion(2)
+              .setPlacementOperationUuid(actor.getPlacementOperationUuid())
+              .setAssignmentUuid(actor.getAssignmentUuid())
+              .setCanonicalAccountUuid(actor.getCanonicalAccountUuid())
+              .setCharacterUuid(actor.getCharacterUuid())
+              .setIntentDigest(actor.getAssignmentIntentDigest())
+              .setExpectedTarget(target)
+              .build();
+      var receipt =
+          ReadPreseededActorAssignmentReceiptResponse.newBuilder()
+              .setSchemaVersion(2)
+              .setPlacementOperationUuid(receiptRequest.getPlacementOperationUuid())
+              .setAssignmentUuid(receiptRequest.getAssignmentUuid())
+              .setCanonicalAccountUuid(receiptRequest.getCanonicalAccountUuid())
+              .setCharacterUuid(receiptRequest.getCharacterUuid())
+              .setIntentDigest(receiptRequest.getIntentDigest())
+              .setExpectedTarget(target)
+              .setStatus(
+                  PreseededActorAssignmentReceiptStatus
+                      .PRESEEDED_ACTOR_ASSIGNMENT_RECEIPT_STATUS_ASSIGNED)
+              .setCorePayload(
+                  PreseededActorAssignmentCorePayload.newBuilder()
+                      .setActorKind(
+                          CanonicalGameplayRosterActorKind.CANONICAL_ROSTER_ACTOR_KIND_PLAYER)
+                      .setDisplayName("Actor"))
+              .setFixtureGameSessionOwnerProofDigest(actor.getTerminalProofDigest())
+              .build();
+      when(entity.readRunOwnedFixtureActorReceipt(
+              ReadRunOwnedFixtureActorReceiptRequest.newBuilder()
+                  .setCanonicalReceiptSelector(receiptRequest.toByteString())
+                  .build()))
+          .thenAnswer(ignored -> {
+            boolean before = calls.isEmpty();
+            calls.add("receipt");
+            if (outcome == Outcome.INSTALLED_MISMATCH) {
+              return actorWire(
+                  receipt.toBuilder().setFixtureGameSessionOwnerProofDigest(digest('8')).build());
+            }
+            if (!before && outcome == Outcome.INSTALLED_QUARANTINED) {
+              throw Status.FAILED_PRECONDITION.asRuntimeException();
+            }
+            if (!before && outcome == Outcome.INSTALLED_CHANGED_RECEIPT) {
+              return actorWire(
+                  receipt.toBuilder()
+                      .setCorePayload(
+                          receipt.getCorePayload().toBuilder().setDisplayName("Changed"))
+                      .build());
+            }
+            return actorWire(receipt);
+          });
     }
-    var result = new Result();
-    var activeService = selectedService;
-    Runnable resolve =
-        () ->
-            activeService.resolveRunOwnedFixtureLook(
-                ResolveRunOwnedFixtureLookRequest.newBuilder().setRoom(request).build(), result);
-    if (installed && guard != InstalledGuard.MATCHING) {
-      context.run(resolve);
-      assertThat(result.failure)
-          .isEqualTo(
-              guard == InstalledGuard.MISSING_PLACEMENT
-                  ? Status.Code.INVALID_ARGUMENT
-                  : Status.Code.PERMISSION_DENIED);
-      assertThat(result.response).isNull();
-      assertThat(result.completed).isFalse();
-      verifyNoInteractions(world, entity, look);
-      return;
-    }
+    var request = requestBuilder.build();
     String readFence =
         room.getTenantId() + ":" + room.getGameInstanceId() + ":" + room.getRoomInstanceId();
     var snapshot =
@@ -206,11 +276,10 @@ class RunOwnedFixtureLookGrpcServiceTest {
             .build();
     when(world.withDeadlineAfter(2, TimeUnit.SECONDS)).thenReturn(world);
     when(entity.withDeadlineAfter(2, TimeUnit.SECONDS)).thenReturn(entity);
-    var calls = new ArrayList<String>();
     when(world.readRunOwnedFixtureLookRoom(request))
         .thenAnswer(ignored -> {
           calls.add("world");
-          return calls.size() == 1 ? first : second;
+          return calls.stream().filter("world"::equals).count() == 1 ? first : second;
         });
     when(entity.readRunOwnedFixtureGround(groundRequest))
         .thenAnswer(ignored -> {
@@ -225,7 +294,7 @@ class RunOwnedFixtureLookGrpcServiceTest {
     var ordinaryEntity = mock(EntityManagementServiceBlockingStub.class);
     var projector =
         new LookAggregationService(ordinaryWorld, ordinaryEntity, new LookResultRenderer());
-    if (outcome == Outcome.SUCCESS) {
+    if (outcome == Outcome.SUCCESS || outcome == Outcome.INSTALLED_SUCCESS) {
       when(look.project(snapshot, entities))
           .thenAnswer(ignored -> {
             calls.add("project");
@@ -233,16 +302,29 @@ class RunOwnedFixtureLookGrpcServiceTest {
           });
     }
 
-    context.run(resolve);
+    var result = new Result();
+    var selectedReceiver = receiver;
+    context.run(() ->
+        selectedReceiver.resolveRunOwnedFixtureLook(
+            ResolveRunOwnedFixtureLookRequest.newBuilder().setRoom(request).build(), result));
 
     List<String> expected =
         switch (outcome) {
           case SUCCESS -> List.of("world", "entity", "world", "project");
           case POPULATED_GROUND -> List.of("world", "entity");
           case CHANGED_WORLD -> List.of("world", "entity", "world");
+          case INSTALLED_SUCCESS ->
+              List.of("receipt", "world", "entity", "world", "receipt", "project");
+          case INSTALLED_MISMATCH -> List.of("receipt");
+          case INSTALLED_CHANGED_RECEIPT, INSTALLED_QUARANTINED ->
+              List.of("receipt", "world", "entity", "world", "receipt");
+          case INSTALLED_MISSING_CERTIFICATE,
+              INSTALLED_WRONG_CERTIFICATE,
+              INSTALLED_MISSING_PLACEMENT ->
+              throw new AssertionError("rejected before dispatch");
         };
     assertThat(calls).containsExactlyElementsOf(expected);
-    if (outcome == Outcome.SUCCESS) {
+    if (outcome == Outcome.SUCCESS || outcome == Outcome.INSTALLED_SUCCESS) {
       assertThat(result.failure).isNull();
       assertThat(result.completed).isTrue();
       var projected = result.response.getLook();
@@ -273,6 +355,13 @@ class RunOwnedFixtureLookGrpcServiceTest {
     assertThat(result.response).isNull();
     assertThat(result.completed).isFalse();
     verifyNoInteractions(world, entity, look);
+  }
+
+  private static ReadRunOwnedFixtureActorReceiptResponse actorWire(
+      ReadPreseededActorAssignmentReceiptResponse receipt) {
+    return ReadRunOwnedFixtureActorReceiptResponse.newBuilder()
+        .setCanonicalReceipt(receipt.toByteString())
+        .build();
   }
 
   private static String digest(char digit) {
