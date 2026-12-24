@@ -44,8 +44,8 @@ import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * Completes the original attempt using the isolated installation's actual admission owners.
- * One successful fresh PLAY is supported per disposable fixture run; exact retries remain supported.
+ * Completes the original attempt using the isolated installation's actual admission owners. One
+ * successful fresh PLAY is supported per disposable fixture run; exact retries remain supported.
  */
 @SuppressFBWarnings(
     value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
