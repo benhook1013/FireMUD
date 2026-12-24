@@ -251,6 +251,11 @@ class PreOpenVerifyCleanupTest(unittest.TestCase):
         os.chmod(self.root, 0o700)
         self.owner = {"cluster": "firemud-play-abcdef01", "node": "firemud-play-abcdef01-control-plane",
                       "containerId": "b" * 64}
+        run_installed_smoke.publish_cleanup_record(self.root / "scope.json", {
+            **self.owner, "directory": str(self.root),
+            "nodeUid": "00000000-0000-0000-0000-000000000001",
+            "namespaceUid": "00000000-0000-0000-0000-000000000002",
+        })
 
     def fail_before_open(self):
         scope = SimpleNamespace(root=self.root, name=self.owner["cluster"], node=self.owner["node"],
@@ -290,6 +295,19 @@ class PreOpenVerifyCleanupTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_installed_smoke.verify_cleanup(self.root)
         self.verify.assert_not_called()
+
+    def test_an_internally_valid_disposal_for_another_run_is_refused(self):
+        other = {"cluster": "firemud-play-abcdef02", "node": "firemud-play-abcdef02-control-plane",
+                 "containerId": "c" * 64}
+        for receipt, stage in ((run_installed_smoke.PRE_OPEN_CLEANUP_RECEIPT, "first OPEN"),
+                               (run_installed_smoke.STOPPED_CLEANUP_RECEIPT, "World termination")):
+            with self.subTest(receipt=receipt):
+                run_installed_smoke.publish_cleanup_record(
+                    self.root / receipt, {"owner": other, "volume": {"Name": "volume"}, "disposed": True},
+                )
+                with self.assertRaisesRegex(ValueError, "differs from the retained run scope"):
+                    run_installed_smoke.verify_unfinished_cleanup(self.root, receipt, stage)
+                self.verify.assert_not_called()
 
     def test_first_open_receipts_keep_the_authenticated_path(self):
         self.fail_before_open()
