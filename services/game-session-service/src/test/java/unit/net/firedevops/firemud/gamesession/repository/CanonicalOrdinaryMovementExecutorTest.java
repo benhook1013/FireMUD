@@ -89,7 +89,9 @@ class CanonicalOrdinaryMovementExecutorTest {
         new Ledger(
             fixture.owner,
             new Snapshot(fixture.owner, -1, null, null, null),
-            PendingObservation.ABSENT, fixture.grantDeadline, Clock.systemUTC());
+            PendingObservation.ABSENT,
+            fixture.grantDeadline,
+            Clock.systemUTC());
     when(fixture.installation.observeMovementLedger(fixture.batches, Phase.READ, fixture.deadline))
         .thenReturn(clear, clear, fixture.ledger(fixture.staged, PendingObservation.STAGED));
     when(fixture.batches.prepare(fixture.owner, fixture.plan, fixture.command, "MOVE north"))
@@ -261,7 +263,9 @@ class CanonicalOrdinaryMovementExecutorTest {
               committedState ? batchId : null,
               batch,
               committedState ? batch : null),
-          pending, grantDeadline, Clock.systemUTC());
+          pending,
+          grantDeadline,
+          Clock.systemUTC());
     }
 
     private void stage(boolean advanced) {

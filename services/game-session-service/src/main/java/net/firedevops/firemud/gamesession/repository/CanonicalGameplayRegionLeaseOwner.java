@@ -1510,91 +1510,102 @@ final class CanonicalGameplayRegionLeaseOwner {
     }
     // The original preparation supplies historical evidence only. Do not request first-init
     // qualification again after a committed actor has started moving.
-    var ledger = CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
-        clock,
-        deadline,
-        budget -> {
-          CanonicalGameplayRegionExecutionCurrentness.requireSameAssignment(
-              source, placementSource.readCurrentRegion(source, grpcDeadline(deadline)));
-          var repository = statusRepository.forBudget(budget);
-          var owner = redisOwner.forInstallation(clock, budget);
-          var current =
-              repository.find(source).orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
-          requireCurrentSuccessorOwnerStatus(source, installation.status, current);
-          OperationDeadline transferFreshness = null;
-          if (installation.completedTransfer != null) {
-            // Keep the existing protected transfer currentness contract unchanged.
-            var verified =
-                recheckServingSuccessor(
-                    installation.completedTransfer, installation.grant, current, deadline, budget);
-            transferFreshness = deadline.withLimit(verified.freshness());
-            current = verified.status();
-            owner = owner.withGrantDeadline(clock, transferFreshness);
-          }
-          var currentIncarnation = readInstallationIncarnation(budget, source);
-          requireSameIncarnation(installation.incarnation, currentIncarnation);
-          var preparation =
-              repository
-                  .findTimelinePreparation(source)
-                  .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
-          if (!repository.matchesCurrentInstalledTimelineInitialization(
-              installation.preparation, preparation, source, currentIncarnation, current)) {
-            throw unavailable();
-          }
-          owner.requireGrantScope(installation.grant, source, regionEpoch, runtimeIdentity);
-          var initialGrantDeadline = owner.requireCurrentDeadline(installation.grant);
-          owner = owner.withGrantDeadline(clock, initialGrantDeadline);
-          owner.verifyInitializedTimeline(
-              installation.grant, preparation, current.lastCommittedTickId());
-          var durable = movementBatchOwner(current);
-          budget.check();
-          var boundedBatches = batches.forBudget(budget);
-          var before = boundedBatches.read(durable);
-          if (phase != CanonicalGameplayRegionExecutionCurrentness.Phase.READ
-              && (expected == null || !expected.equals(before.active()))) throw unavailable();
-          budget.check();
-          var pending =
-              switch (phase) {
-                case READ ->
-                    owner.readMovementPending(
+    var ledger =
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+            clock,
+            deadline,
+            budget -> {
+              CanonicalGameplayRegionExecutionCurrentness.requireSameAssignment(
+                  source, placementSource.readCurrentRegion(source, grpcDeadline(deadline)));
+              var repository = statusRepository.forBudget(budget);
+              var owner = redisOwner.forInstallation(clock, budget);
+              var current =
+                  repository
+                      .find(source)
+                      .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+              requireCurrentSuccessorOwnerStatus(source, installation.status, current);
+              OperationDeadline transferFreshness = null;
+              if (installation.completedTransfer != null) {
+                // Keep the existing protected transfer currentness contract unchanged.
+                var verified =
+                    recheckServingSuccessor(
+                        installation.completedTransfer,
                         installation.grant,
                         current,
-                        preparation.operationId(),
-                        preparation.sourceDigest(),
-                        before);
-                case STAGE ->
-                    owner.stageMovementPending(
-                        installation.grant,
-                        current,
-                        preparation.operationId(),
-                        preparation.sourceDigest(),
-                        before);
-                case CLEANUP ->
-                    owner.cleanupCommittedMovement(
-                        installation.grant,
-                        current,
-                        preparation.operationId(),
-                        preparation.sourceDigest(),
-                        before);
-              };
-          var after =
-              repository.find(source).orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
-          requireCurrentSuccessorOwnerStatus(source, current, after);
-          if (!durable.equals(movementBatchOwner(after))
-              || current.lastCommittedTickId() != after.lastCommittedTickId()
-              || !Objects.equals(
-                  current.lastCommittedTickBatchId(), after.lastCommittedTickBatchId())
-              || !before.equals(boundedBatches.read(durable))) throw unavailable();
-          requireSameIncarnation(currentIncarnation, readInstallationIncarnation(budget, source));
-          // The final exact-grant reply must still be live when its consumer receives it.
-          // The earlier observation bounds the whole Redis proof; neither sample renews custody.
-          var finalGrantDeadline = owner.requireCurrentDeadline(installation.grant);
-          requireLiveTransferFreshness(transferFreshness);
-          budget.check();
-          return new CanonicalGameplayRegionExecutionCurrentness.Ledger(
-              durable, before, pending, finalGrantDeadline, clock);
-        },
-        null);
+                        deadline,
+                        budget);
+                transferFreshness = deadline.withLimit(verified.freshness());
+                current = verified.status();
+                owner = owner.withGrantDeadline(clock, transferFreshness);
+              }
+              var currentIncarnation = readInstallationIncarnation(budget, source);
+              requireSameIncarnation(installation.incarnation, currentIncarnation);
+              var preparation =
+                  repository
+                      .findTimelinePreparation(source)
+                      .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+              if (!repository.matchesCurrentInstalledTimelineInitialization(
+                  installation.preparation, preparation, source, currentIncarnation, current)) {
+                throw unavailable();
+              }
+              owner.requireGrantScope(installation.grant, source, regionEpoch, runtimeIdentity);
+              var initialGrantDeadline = owner.requireCurrentDeadline(installation.grant);
+              owner = owner.withGrantDeadline(clock, initialGrantDeadline);
+              owner.verifyInitializedTimeline(
+                  installation.grant, preparation, current.lastCommittedTickId());
+              var durable = movementBatchOwner(current);
+              budget.check();
+              var boundedBatches = batches.forBudget(budget);
+              var before = boundedBatches.read(durable);
+              if (phase != CanonicalGameplayRegionExecutionCurrentness.Phase.READ
+                  && (expected == null || !expected.equals(before.active()))) throw unavailable();
+              budget.check();
+              var pending =
+                  switch (phase) {
+                    case READ ->
+                        owner.readMovementPending(
+                            installation.grant,
+                            current,
+                            preparation.operationId(),
+                            preparation.sourceDigest(),
+                            before);
+                    case STAGE ->
+                        owner.stageMovementPending(
+                            installation.grant,
+                            current,
+                            preparation.operationId(),
+                            preparation.sourceDigest(),
+                            before);
+                    case CLEANUP ->
+                        owner.cleanupCommittedMovement(
+                            installation.grant,
+                            current,
+                            preparation.operationId(),
+                            preparation.sourceDigest(),
+                            before);
+                  };
+              var after =
+                  repository
+                      .find(source)
+                      .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+              requireCurrentSuccessorOwnerStatus(source, current, after);
+              if (!durable.equals(movementBatchOwner(after))
+                  || current.lastCommittedTickId() != after.lastCommittedTickId()
+                  || !Objects.equals(
+                      current.lastCommittedTickBatchId(), after.lastCommittedTickBatchId())
+                  || !before.equals(boundedBatches.read(durable))) throw unavailable();
+              requireSameIncarnation(
+                  currentIncarnation, readInstallationIncarnation(budget, source));
+              // The final exact-grant reply must still be live when its consumer receives it.
+              // The earlier observation bounds the whole Redis proof; neither sample renews
+              // custody.
+              var finalGrantDeadline = owner.requireCurrentDeadline(installation.grant);
+              requireLiveTransferFreshness(transferFreshness);
+              budget.check();
+              return new CanonicalGameplayRegionExecutionCurrentness.Ledger(
+                  durable, before, pending, finalGrantDeadline, clock);
+            },
+            null);
     ledger.requireLive();
     return ledger;
   }

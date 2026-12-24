@@ -221,7 +221,9 @@ class CanonicalMovementReceivingOwnerTest {
             () -> receiver.executeOrdinaryDurable(command, parser, installation, batches))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining(
-            expiredReply ? "Exact canonical movement ledger unavailable" : "Controlled actual lease lost");
+            expiredReply
+                ? "Exact canonical movement ledger unavailable"
+                : "Controlled actual lease lost");
     assertThat(observedRootReads.get()).isEqualTo(2);
     assertThatThrownBy(() -> receiver.requireOrdinaryDispatch(move))
         .isInstanceOf(IllegalStateException.class)

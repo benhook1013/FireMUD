@@ -84,11 +84,19 @@ class CanonicalGameplayRegionExecutionCurrentnessTest {
     var empty = new Snapshot(owner, -1, null, null, null);
     assertThatThrownBy(() ->
             new CanonicalGameplayRegionExecutionCurrentness.Ledger(
-                owner, null, PendingObservation.ABSENT, mock(OperationDeadline.class), Clock.systemUTC()))
+                owner,
+                null,
+                PendingObservation.ABSENT,
+                mock(OperationDeadline.class),
+                Clock.systemUTC()))
         .isInstanceOf(NullPointerException.class);
     assertThatThrownBy(() ->
             new CanonicalGameplayRegionExecutionCurrentness.Ledger(
-                owner, empty, PendingObservation.STAGED, mock(OperationDeadline.class), Clock.systemUTC()))
+                owner,
+                empty,
+                PendingObservation.STAGED,
+                mock(OperationDeadline.class),
+                Clock.systemUTC()))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Exact canonical movement ledger unavailable");
   }

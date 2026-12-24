@@ -69,7 +69,9 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
             new Ledger(
                 absent.owner,
                 new Snapshot(absent.owner, -1, null, null, null),
-                PendingObservation.ABSENT, absent.grantDeadline, Clock.systemUTC()));
+                PendingObservation.ABSENT,
+                absent.grantDeadline,
+                Clock.systemUTC()));
     assertThatThrownBy(absent::recover).isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(absent.world);
     absent.requireNoMutation();
@@ -195,7 +197,9 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
           owner,
           new Snapshot(
               owner, terminal ? 0 : -1, terminal ? batchId : null, batch, terminal ? batch : null),
-          pending, grantDeadline, Clock.systemUTC());
+          pending,
+          grantDeadline,
+          Clock.systemUTC());
     }
 
     private void commitAndClean() {
