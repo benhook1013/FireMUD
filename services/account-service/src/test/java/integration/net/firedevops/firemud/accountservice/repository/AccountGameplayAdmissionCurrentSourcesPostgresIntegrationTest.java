@@ -277,6 +277,15 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         .isEqualTo(current.leaseSourceFields());
   }
 
+  /** Advances the Account authority generation through its closed security-state source. */
+  static void advanceAccountAuthority(Fixture caller) {
+    caller.transaction.executeWithoutResult(status ->
+        advanceControlledClosedAccountSource(
+            caller,
+            caller.sourceEvidence.readCurrentIssuerAccountSources(
+                "firemud-account-service", caller.account.getAccountUuid())));
+  }
+
   private static AccountAuthoritySourceEvidenceRepository.IssuerAccountSourceSnapshot
       advanceControlledClosedAccountSource(
           Fixture caller,
@@ -2757,9 +2766,10 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   Fixture newCapacityPlayerEntitlementFixture(
       AccountGameplayDelegationRedisClient redisClient,
       DriverManagerDataSource migratedDataSource,
-      String schema)
+      String schema,
+      boolean canonicalRoleBirth)
       throws Exception {
-    return seedFixture(migratedDataSource, schema, redisClient, true, true, false);
+    return seedFixture(migratedDataSource, schema, redisClient, true, true, canonicalRoleBirth);
   }
 
   private Fixture newFixture(
@@ -4424,6 +4434,19 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
     AccountGameplayDelegationRedisClient client() {
       return Objects.requireNonNull(accountClient, "Owned Account Redis client is unavailable");
+    }
+
+    /** Controlled registry loss: Account can no longer prove this token ACTIVE. */
+    void dropRegistryRecord(String tokenHash) {
+      try (var connection = bootstrapClient.connect(ByteArrayCodec.INSTANCE)) {
+        assertThat(
+                connection
+                    .sync()
+                    .del(
+                        (AccountGameplayDelegationRedisClient.TOKEN_KEY_PREFIX + tokenHash)
+                            .getBytes(StandardCharsets.US_ASCII)))
+            .isOne();
+      }
     }
 
     RedisClient issuerOwnerClient() {

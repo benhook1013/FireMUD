@@ -128,6 +128,7 @@ firemud:
         - account.v1.AccountGameplayAdmissionLeaseService/AbortGameplayAdmissionLease
         - account.v1.AccountGameplayAdmissionLeaseService/IssueOriginalNewGameplayCredential
         - account.v1.AccountGameplayAdmissionLeaseService/ConfirmOriginalNewGameplayAdmission
+        - account.v1.AccountGameplayAdmissionLeaseService/ReadActiveOriginalNewGameplayLineage
         - account.v1.RuntimeAccountIdentityService/ResolveRuntimeAccountIdentity
         - account.v1.AccountActorStagingEligibilityService/ResolvePreseededActorStagingEligibility
         - account.v1.StartSessionOperatorAuthorizationService/IssueHumanOperatorAuthorizationReference
