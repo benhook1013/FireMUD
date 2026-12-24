@@ -115,10 +115,13 @@ class RunOwnedIssuerBootstrapPlayScopeTest {
 
   @Test
   void aFailedClosingCheckRefusesACompletedPlay() {
-    doThrow(new IllegalStateException("closing check")).when(held).close();
+    doThrow(new IllegalStateException("closing check")).doNothing().when(held).close();
 
     assertThatThrownBy(() -> issuers.holdIssuerDuringPlay(() -> "admitted"))
         .hasMessage("closing check");
+    assertThat(issuers.holdIssuerDuringPlay(() -> "retry")).isEqualTo("retry");
+    verify(publisher, times(2)).holdCoordination(any(), any());
+    verify(held, times(2)).close();
   }
 
   @Test
@@ -132,6 +135,8 @@ class RunOwnedIssuerBootstrapPlayScopeTest {
         .isSameAs(failure);
     verify(held).close();
     assertThat(issuers.holdIssuerDuringPlay(() -> "retry")).isEqualTo("retry");
+    verify(publisher, times(2)).holdCoordination(any(), any());
+    verify(held, times(2)).close();
   }
 
   private Path readOnly(String name, byte[] bytes) throws Exception {
