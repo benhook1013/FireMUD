@@ -17,9 +17,10 @@ import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class VersionAssetPurgeWorkflowRepositoryPostgresIntegrationTest {
   private static final String SCHEMA = "purge_workflow_timestamp";
@@ -47,11 +48,13 @@ class VersionAssetPurgeWorkflowRepositoryPostgresIntegrationTest {
     postgres.stop();
   }
 
-  @Test
+  @ParameterizedTest
+  @ValueSource(ints = {10, 11})
   @ResourceLock(Resources.TIME_ZONE)
-  void roundTripsSuppliedWallTimeAcrossJvmTimeZones() throws SQLException {
-    // Explicit timezone-less timestamps, valid in both test JVM zones.
-    var requestedAt = LocalDateTime.of(2024, 3, 10, 1, 30, 0, 123_456_000);
+  void roundTripsSuppliedWallTimeAcrossJvmTimeZones(int day) throws SQLException {
+    // March 10 at 02:30 lies in the LA DST gap; March 11 is the ordinary control.
+    var requestedAt = LocalDateTime.of(2024, 3, day, 2, 30, 0, 123_456_000);
+    String workflowId = "timestamp-purge-" + day;
     var updatedAt = requestedAt.plusMinutes(2);
     var completedAt = requestedAt.plusMinutes(5);
 
@@ -61,7 +64,7 @@ class VersionAssetPurgeWorkflowRepositoryPostgresIntegrationTest {
       var workflow = new VersionAssetPurgeWorkflow();
       workflow.setTenantId("timestamp-tenant");
       workflow.setVersionId(7L);
-      workflow.setPurgeWorkflowId("timestamp-purge");
+      workflow.setPurgeWorkflowId(workflowId);
       workflow.setWorkflowStatus(VersionAssetPurgeWorkflowStatus.IN_PROGRESS);
       workflow.setStartedFromStateEpoch(1L);
       workflow.setRequestedAt(requestedAt);
@@ -82,7 +85,7 @@ class VersionAssetPurgeWorkflowRepositoryPostgresIntegrationTest {
       try (var connection = connection()) {
         var repository =
             new VersionAssetPurgeWorkflowRepository(DSL.using(connection, SQLDialect.POSTGRES));
-        var reloaded = read(repository);
+        var reloaded = read(repository, workflowId);
         assertThat(reloaded.getId()).isEqualTo(rowId);
         assertTimes(reloaded, requestedAt, updatedAt, null);
         reloaded.setWorkflowStatus(VersionAssetPurgeWorkflowStatus.SUCCEEDED);
@@ -96,7 +99,7 @@ class VersionAssetPurgeWorkflowRepositoryPostgresIntegrationTest {
       try (var connection = connection()) {
         var repository =
             new VersionAssetPurgeWorkflowRepository(DSL.using(connection, SQLDialect.POSTGRES));
-        var reloaded = read(repository);
+        var reloaded = read(repository, workflowId);
         assertThat(reloaded.getId()).isEqualTo(rowId);
         assertThat(reloaded.getWorkflowStatus())
             .isEqualTo(VersionAssetPurgeWorkflowStatus.SUCCEEDED);
@@ -122,9 +125,10 @@ class VersionAssetPurgeWorkflowRepositoryPostgresIntegrationTest {
     }
   }
 
-  private static VersionAssetPurgeWorkflow read(VersionAssetPurgeWorkflowRepository repository) {
+  private static VersionAssetPurgeWorkflow read(
+      VersionAssetPurgeWorkflowRepository repository, String workflowId) {
     return repository
-        .findByTenantIdAndVersionIdAndPurgeWorkflowId("timestamp-tenant", 7L, "timestamp-purge")
+        .findByTenantIdAndVersionIdAndPurgeWorkflowId("timestamp-tenant", 7L, workflowId)
         .orElseThrow();
   }
 
