@@ -331,6 +331,18 @@ public final class WorldPlayableDevAuthoringManualFactory {
                     boolean allowed;
                     try {
                       allowed = exactTarget.test(message);
+                    } catch (org.springframework.dao.DataAccessException
+                        | org.jooq.exception.DataAccessException storage) {
+                      refused = true;
+                      var code = WorldPreparationStorageFailureStatus.from(storage);
+                      // A failed read is not evidence that this peer or target was denied.
+                      // Never delegate unless the exact target has actually been verified.
+                      call.close(
+                          code == Status.Code.UNAVAILABLE || code == Status.Code.ABORTED
+                              ? Status.UNAVAILABLE
+                              : Status.INTERNAL,
+                          new Metadata());
+                      return;
                     } catch (RuntimeException invalid) {
                       allowed = false;
                     }

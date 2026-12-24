@@ -5,17 +5,29 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Context;
+import io.grpc.Metadata;
+import io.grpc.ServerCall;
+import io.grpc.ServerMethodDefinition;
+import io.grpc.Status;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.publication.AccountPublicationAuthorizationBinding;
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionBinding;
 import net.firedevops.firemud.common.publication.PublicationDigestRequestBinding;
+import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.worldmanagement.v1.GetDraftDesignDigestRequest;
+import net.firedevops.firemud.worldmanagement.v1.GetDraftDesignDigestResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
 import org.junit.jupiter.api.Test;
 
@@ -45,6 +57,51 @@ class WorldPlayableDevSelectedDigestTest {
     assertThat(service.getMethods()).hasSize(1);
     assertThat(service.getMethod(method.getFullMethodName()).getMethodDescriptor())
         .isSameAs(method);
+  }
+
+  @Test
+  void boundDigestRejectsNonGameDesignPeerAndCallerContextBeforeOwnerReads() {
+    for (var peer : List.of(
+        "spiffe://firemud/ns/playable-dev/sa/account-service",
+        "spiffe://firemud/ns/test/sa/game-design-service")) {
+      var call = boundCall(GrpcPeerIdentity.parseUri(peer).orElseThrow());
+      verify(call).close(eq(Status.PERMISSION_DENIED), any(Metadata.class));
+      verify(call, never()).sendMessage(any());
+    }
+    var unauthenticated = boundCall(null);
+    verify(unauthenticated).close(eq(Status.PERMISSION_DENIED), any(Metadata.class));
+    verify(unauthenticated, never()).sendMessage(any());
+    SessionContext.setContext(UUID.randomUUID().toString(), List.of(), Map.of());
+    try {
+      var caller = boundCall(gameDesign());
+      verify(caller).close(eq(Status.PERMISSION_DENIED), any(Metadata.class));
+      verify(caller, never()).sendMessage(any());
+    } finally {
+      SessionContext.clear();
+    }
+    verifyNoInteractions(identities, fence, authorization);
+  }
+
+  private static GrpcPeerIdentity gameDesign() {
+    return GrpcPeerIdentity.parseUri("spiffe://firemud/ns/playable-dev/sa/game-design-service")
+        .orElseThrow();
+  }
+
+  @SuppressWarnings("unchecked")
+  private ServerCall<GetDraftDesignDigestRequest, GetDraftDesignDigestResponse> boundCall(
+      GrpcPeerIdentity peer) {
+    var method = WorldManagementServiceGrpc.getGetDraftDesignDigestMethod();
+    var definition = (ServerMethodDefinition<GetDraftDesignDigestRequest, GetDraftDesignDigestResponse>)
+        digest.bind().getMethod(method.getFullMethodName());
+    var call = (ServerCall<GetDraftDesignDigestRequest, GetDraftDesignDigestResponse>)
+        mock(ServerCall.class);
+    when(call.getMethodDescriptor()).thenReturn(method);
+    Context.current().withValue(GrpcPeerIdentity.CONTEXT_KEY, peer).run(() -> {
+      var listener = definition.getServerCallHandler().startCall(call, new Metadata());
+      listener.onMessage(request());
+      listener.onHalfClose();
+    });
+    return call;
   }
 
   @Test
@@ -114,6 +171,9 @@ class WorldPlayableDevSelectedDigestTest {
     assertThat(response.getAppliedCommitId()).isEqualTo(commit.toString());
     assertThat(response.getContentDigest()).isEqualTo("b".repeat(64));
     assertThat(response.getDigestSchemaVersion()).isEqualTo(4);
+    var call = boundCall(gameDesign());
+    verify(call).sendMessage(response);
+    verify(call).close(eq(Status.OK), any(Metadata.class));
 
     when(fence.readCurrentSelectedDigestAttempt(any(), any()))
         .thenReturn(Optional.of(attempt), Optional.empty());

@@ -86,17 +86,8 @@ public final class WorldPlayableDevAuthoringRegistration {
                           WorldAuthoredSourceIntakeGrpcCodec.fromReadRequest(r).binding(),
                           target,
                           worldSlug);
-                  case ReadAuthoredWorldSourceIntakeByIdRequest r -> {
-                    var request = WorldAuthoredSourceIntakeGrpcCodec.fromReadByIdRequest(r);
-                    yield NS.equals(request.targetNamespace())
-                        && target.tenantId().equals(request.canonicalTenantId())
-                        && sources
-                            .read(NS, request.intakeRequestId())
-                            .filter(retained ->
-                                target.tenantId().equals(retained.canonicalTenantId())
-                                    && worldSlug.equals(retained.worldSlug()))
-                            .isPresent();
-                  }
+                  case ReadAuthoredWorldSourceIntakeByIdRequest r ->
+                      matchesSourceReadById(r, target, worldSlug, sources);
                   default -> false;
                 });
     var identity =
@@ -171,6 +162,23 @@ public final class WorldPlayableDevAuthoringRegistration {
               && target.gameDesignVersionRowId() == request.getGameDesignVersionId()
               && worldSlug.equals(request.getWorldSlug());
         });
+  }
+
+  static boolean matchesSourceReadById(
+      ReadAuthoredWorldSourceIntakeByIdRequest raw,
+      WorldPlayableDevAuthoringManualFactory.Target target,
+      String worldSlug,
+      WorldAuthoredSourceIntakeRepository sources) {
+    var request = WorldAuthoredSourceIntakeGrpcCodec.fromReadByIdRequest(raw);
+    return NS.equals(request.targetNamespace())
+        && target.tenantId().equals(request.canonicalTenantId())
+        && sources
+            .read(NS, request.intakeRequestId())
+            .filter(
+                retained ->
+                    target.tenantId().equals(retained.canonicalTenantId())
+                        && worldSlug.equals(retained.worldSlug()))
+            .isPresent();
   }
 
   private static boolean matches(
