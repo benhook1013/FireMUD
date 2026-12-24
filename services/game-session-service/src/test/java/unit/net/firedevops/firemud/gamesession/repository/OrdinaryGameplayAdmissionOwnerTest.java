@@ -52,8 +52,8 @@ import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionOwnerProof.Outcome;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionRequest.OriginKind;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
-import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginContextState;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
@@ -314,10 +314,11 @@ class OrdinaryGameplayAdmissionOwnerTest {
             },
             f.bridge,
             f.leases,
-            f.coordinator,
+            f.finalOwners,
             f.reader,
             clock,
-            60_000);
+            60_000,
+            (installation, served) -> {});
     var unstarted = owner.begin(f.join);
     when(clock.instant()).thenReturn(now.plusSeconds(29));
     assertThat(owner.cancelExpiredUnstartedAttempt(unstarted, selected, f.join.requestId()))

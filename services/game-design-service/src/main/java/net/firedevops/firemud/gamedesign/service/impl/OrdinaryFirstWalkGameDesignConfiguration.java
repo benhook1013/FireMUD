@@ -140,6 +140,9 @@ class OrdinaryFirstWalkGameDesignConfiguration {
               workload.address(FirstWalkPorts.GAME_DESIGN_INITIAL_DRAFT),
               workload.keys(),
               workload.trust(),
+              workload.logging(),
+              workload.metrics(),
+              workload.tracing(),
               dsl,
               transactions,
               custody));
