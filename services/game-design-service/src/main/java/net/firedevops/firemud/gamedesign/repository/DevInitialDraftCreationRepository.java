@@ -50,7 +50,7 @@ public final class DevInitialDraftCreationRepository {
         || !request.operatorOperationId().equals(row.get("operator_operation_id", UUID.class))
         || !request.digest().equals(row.get("request_digest", String.class))
         || !Arrays.equals(request.canonicalBytes(), row.get("request_bytes", byte[].class))) {
-      throw new IllegalStateException("Initial Draft request conflicts with immutable original");
+      throw new OriginalDraftConflictException();
     }
     var version =
         versions
@@ -76,6 +76,15 @@ public final class DevInitialDraftCreationRepository {
       throw new IllegalStateException("Original initial Draft receipt differs from owner readback");
     }
     return Optional.of(result);
+  }
+
+  /** Only the selected tenant's different immutable original, not a storage/readback failure. */
+  public static final class OriginalDraftConflictException extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private OriginalDraftConflictException() {
+      super("Initial Draft request conflicts with immutable original");
+    }
   }
 
   /** Reads the retained refusal of this exact request. */

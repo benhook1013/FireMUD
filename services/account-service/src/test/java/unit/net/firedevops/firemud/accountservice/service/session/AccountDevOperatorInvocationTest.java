@@ -134,6 +134,9 @@ class AccountDevOperatorInvocationTest {
             .build();
     for (var invalid :
         List.of(
+            valid.toBuilder()
+                .setReauthenticationRequestId(0, valid.getCreationOperationId(0))
+                .build(),
             valid.toBuilder().setSourceGameTenantKey(0, "").build(),
             valid.toBuilder().setSourceGameTenantKey(0, "k".repeat(37)).build(),
             valid.toBuilder().setName(0, "n".repeat(101)).build(),

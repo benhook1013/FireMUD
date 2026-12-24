@@ -68,6 +68,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
               consentOperationId)) {
         if (id.equals(new UUID(0L, 0L))) throw unavailable();
       }
+      if (reauthenticationRequestId.equals(creationOperationId)) throw unavailable();
       if (consentStatementVersion <= 0 || !affirmativeConsent) throw unavailable();
       GameTenantCreationDigest.validateCandidateInputs(sourceGameTenantKey, name, description);
     }
@@ -76,8 +77,12 @@ final class AccountDevHumanAuthoringPhaseRunner {
   /**
    * Account-scope primary sign-in and separately actual recent reauthentication. The second secret
    * is a new human-authorized input (e.g. separately issued OTP), never assumed reusable. Account
-   * and creation identity are verified before source effects. Only the phase receipt returns;
-   * neither primary input nor issued token is stored in this runner.
+   * and creation identity are verified before source effects. If completion is uncertain, an exact
+   * retry requires the same original reauthentication request ID and secret; a fresh secret or
+   * request ID cannot recover that creation through this runner. Retry only while the original
+   * inputs are available in the protected caller's transient invocation; never persist or log the
+   * secret. If it is no longer available, this runner has no fresh-identity recovery path. Only the
+   * phase receipt returns; neither primary input nor issued token is stored in this runner.
    */
   AccountDevAuthoringPhaseDriver.TenantPhase createTenant(
       AccountControlUiIssuanceService.AccountSignInRequest signIn,
