@@ -3741,6 +3741,13 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .isInstanceOfSatisfying(
             StatusRuntimeException.class,
             failure ->
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT));
+    var wrongAuditEvent =
+        placement.toBuilder().setAuditEventId(placement.getAuditEventId() + 1).build();
+    assertThatThrownBy(() -> mover.readRoute(wrongAuditEvent, regionId, "east"))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
                 assertThat(failure.getStatus().getCode())
                     .isEqualTo(Status.Code.FAILED_PRECONDITION));
     assertThatThrownBy(() -> otherCaller.readRoute(placement, regionId, "east"))
