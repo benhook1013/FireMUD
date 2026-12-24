@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.config;
 
+import net.firedevops.firemud.account.v1.AccountJwtSignerMaterializationServiceGrpc;
 import net.firedevops.firemud.accountservice.service.session.AccountDeployedSignerReadinessScope;
 import net.firedevops.firemud.accountservice.service.session.AccountInstalledFixtureReadiness;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
@@ -50,6 +51,13 @@ public class AccountSignerLifecycleConfiguration {
   AccountSignerReadinessPeerInterceptor accountSignerReadinessPeers(
       AccountInstalledFixtureReadiness readiness) {
     return new AccountSignerReadinessPeerInterceptor(readiness);
+  }
+
+  @Bean
+  WorkloadGrpcMethods accountSignerMaterializerWorkloadMethods() {
+    // AccountJwtSignerMaterializerTlsInterceptor admits only the pinned materializer.
+    return WorkloadGrpcMethods.ofServices(
+        AccountJwtSignerMaterializationServiceGrpc.getServiceDescriptor());
   }
 
   @Bean

@@ -31,7 +31,18 @@ class AccountSignerLifecycleConfigurationTest {
           assertThat(names(context, AccountJwtSignerBootstrapCoordinator.class)).hasSize(1);
           assertThat(names(context, BindableService.class)).hasSize(3);
           assertThat(names(context, AccountSignerReadinessPeerInterceptor.class)).hasSize(1);
-          assertThat(context.getBean(WorkloadGrpcMethods.class).fullMethodNames())
+          assertThat(
+                  context
+                      .getBean(
+                          "accountSignerMaterializerWorkloadMethods", WorkloadGrpcMethods.class)
+                      .fullMethodNames())
+              .hasSize(6)
+              .allMatch(
+                  name -> name.startsWith("account.v1.AccountJwtSignerMaterializationService/"));
+          assertThat(
+                  context
+                      .getBean("accountSignerReadinessWorkloadMethods", WorkloadGrpcMethods.class)
+                      .fullMethodNames())
               .hasSize(4)
               .allMatch(AccountSignerReadinessPeerInterceptor::protects);
         });

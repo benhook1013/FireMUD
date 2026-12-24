@@ -4,9 +4,14 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import javax.crypto.spec.SecretKeySpec;
 import javax.sql.DataSource;
+import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountIssuerAuthoritySourceServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountPlayerAdmissionEntitlementReadServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountServiceGrpc;
 import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding;
 import net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBinding;
 import net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorPartyRepository;
@@ -19,6 +24,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountOperatorAuth
 import net.firedevops.firemud.accountservice.service.session.AccountOperatorAuthorizationFingerprintKeyring.OwnerKeySource;
 import net.firedevops.firemud.accountservice.service.session.AccountOperatorAuthorizationFingerprintKeyring.Snapshot;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
+import net.firedevops.firemud.common.security.WorkloadGrpcMethods;
 import org.jooq.DSLContext;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
@@ -122,6 +128,26 @@ class OrdinaryFirstWalkAccountOwners {
   }
 
   /** Reads the mounted key afresh each time, so withdrawing it takes effect at once. */
+  /** Receivers the first walk needs on 6565; each handler authenticates its calling workload. */
+  @Bean
+  WorkloadGrpcMethods firstWalkWorkloadMethods() {
+    var methods =
+        new HashSet<>(
+            WorkloadGrpcMethods.ofServices(
+                    AccountGameplayAdmissionLeaseServiceGrpc.getServiceDescriptor(),
+                    AccountIssuerAuthoritySourceServiceGrpc.getServiceDescriptor(),
+                    AccountPlayerAdmissionEntitlementReadServiceGrpc.getServiceDescriptor())
+                .fullMethodNames());
+    // AccountService also has player methods, so only its tenant-capacity ones are named.
+    methods.add(AccountServiceGrpc.getCommitTenantCapacityAdmissionMethod().getFullMethodName());
+    methods.add(
+        AccountServiceGrpc.getReadTenantCapacityAdmissionOutcomeMethod().getFullMethodName());
+    methods.add(
+        AccountServiceGrpc.getReadTenantCapacityAdmissionReservationMethod().getFullMethodName());
+    methods.add(AccountServiceGrpc.getRetireFinalizedTenantCapacityMethod().getFullMethodName());
+    return new WorkloadGrpcMethods(methods);
+  }
+
   @Bean
   OwnerKeySource firstWalkStartSessionFingerprintKey(FirstWalkWorkload workload) {
     OwnerKeySource source =

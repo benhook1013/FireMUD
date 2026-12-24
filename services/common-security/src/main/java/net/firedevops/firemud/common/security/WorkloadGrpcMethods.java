@@ -5,6 +5,7 @@ import io.grpc.ServiceDescriptor;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.springframework.beans.factory.ObjectProvider;
 
 /**
@@ -17,9 +18,10 @@ public record WorkloadGrpcMethods(Set<String> fullMethodNames) {
     fullMethodNames = Set.copyOf(fullMethodNames);
   }
 
-  public static WorkloadGrpcMethods ofService(ServiceDescriptor service) {
+  public static WorkloadGrpcMethods ofServices(ServiceDescriptor... services) {
     return new WorkloadGrpcMethods(
-        service.getMethods().stream()
+        Stream.of(services)
+            .flatMap(service -> service.getMethods().stream())
             .map(MethodDescriptor::getFullMethodName)
             .collect(Collectors.toUnmodifiableSet()));
   }
