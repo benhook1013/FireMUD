@@ -149,6 +149,19 @@ runs:
         if-no-files-found: warn
         retention-days: 14
 
+    # A compile error fails every shard of this module the same way and ends
+    # the run's verdict, so stop the rest of this PR run instead of letting
+    # unrelated shards finish (design/developer-workflows/validation-and-runtime-proof.md#stop-a-pr-run-on-a-compile-error).
+    # Test and check failures never stop the run, and push runs are never stopped.
+    - name: Stop the rest of this PR run after a compile error
+      if: ${{ failure() && steps.checks.outcome == 'failure' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        MODULE: ${{ inputs.module }}
+      run: bash ./.github/scripts/stop-run-on-compile-error.sh "build/reports/compile-failure/$MODULE/manifest.json"
+
     - name: Upload Gradle Task Profile
       if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

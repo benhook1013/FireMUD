@@ -362,8 +362,7 @@ class VersionAssetArtifactServiceImplTest {
             "tenant-1", 7L, "retained-purge"))
         .thenReturn(Optional.of(workflow));
 
-    var finished =
-        service.finalizePurgeVersionAssets("tenant-1", 7L, "retained-purge", 6L);
+    var finished = service.finalizePurgeVersionAssets("tenant-1", 7L, "retained-purge", 6L);
 
     assertEquals(VersionAssetPurgeWorkflowStatus.SUCCEEDED.name(), finished.workflowStatus());
     org.mockito.Mockito.verifyNoInteractions(versionRepository);
