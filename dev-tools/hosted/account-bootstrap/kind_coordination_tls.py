@@ -256,6 +256,88 @@ def _encode_installed_ca(pem: bytes) -> str:
     return encoded.decode("ascii")
 
 
+def game_session_selectors(*, initial_account_barrier, original_new_provisional, original_new_final):
+    """Game Session's issuer, barrier and admission key grants, beside its LOGIN keys."""
+    issuer_key = installed_issuer_partition_key()
+    # A separate selector keeps issuer hash operations off the LOGIN keys.
+    # Only partition zero is declared, with no key wildcard.
+    selectors = f" (~{issuer_key} +evalsha +type +pttl +hlen +hgetall +hset)"
+    if initial_account_barrier:
+        # The new tenant, account and state IDs are selected by real
+        # owners after Redis startup. The service only receives barrier
+        # hash operations for that key family in its dedicated Redis.
+        selectors += f" (~{_INITIAL_ACCOUNT_BARRIER_GLOB} +evalsha +type +pttl +hlen +hgetall +hset)"
+    string_keys = " ".join(_ORIGINAL_NEW_STRING_KEYS)
+    tenant_set_keys = " ".join(_ORIGINAL_NEW_TENANT_SET_KEYS)
+    if original_new_provisional:
+        # The local issuer projection reads the target fields inside its mutation script.
+        selectors += f" (~{issuer_key} +hget)"
+        # EVALSHA must cover all four candidate keys in one selector.
+        # Script subcommands and physical reads stay scoped to their key types.
+        selectors += (
+            f" ({string_keys} {tenant_set_keys} +evalsha)"
+            f" ({string_keys} +type +pttl +get +set)"
+            f" ({tenant_set_keys} +type +pttl +sismember +sadd)"
+            f" ({_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} +evalsha +type +pttl +sismember +sadd)"
+        )
+    if original_new_final:
+        # Outer EVALSHA must authorize all keys in one selector. Scope each
+        # Lua read or write to the corresponding key family.
+        region_bindings = " ".join(_REGION_BINDING_KEYS)
+        account_barrier = f"~{_INITIAL_ACCOUNT_BARRIER_GLOB}"
+        selectors += (
+            f" ({_REGION_LEASE_KEY} {_REGION_META_KEY} {region_bindings} +evalsha +time)"
+            f" ({_REGION_LEASE_KEY} +type +pttl +get +set +pexpire)"
+            f" ({_REGION_META_KEY} +type +pttl +hget +hset)"
+            f" ({region_bindings} +type +pttl +hlen +hget +hset)"
+            f" ({string_keys} {tenant_set_keys} {account_barrier} {_ISSUER_ADMISSION_KEY}"
+            f" {_CAPACITY_EXECUTION_KEY} {_CAPACITY_ORIGIN_KEY} +evalsha)"
+            f" ({account_barrier} +hlen +hget)"
+            f" ({_ISSUER_ADMISSION_KEY} +type +pttl +hlen +hget +hgetall +hset)"
+            f" ({_CAPACITY_EXECUTION_KEY} {_CAPACITY_ORIGIN_KEY} +type +pttl +hlen +hget +hgetall +hset)"
+        )
+    return selectors
+
+
+def login_acl(principal, credential_hash):
+    """The LOGIN grants of one Coordination client, without any selector."""
+    _, _, keys = _CLIENTS[principal]
+    return " ".join(("user", principal, "reset", "on", f"#{credential_hash}", "resetchannels", *keys, *_COMMANDS))
+
+
+def ops_acl(credential_hash):
+    return " ".join((
+        "user", OPS_PRINCIPAL, "reset", "on", f"#{credential_hash}", "resetchannels",
+        *KEY_PATTERNS, *("+" + command.lower() for command in ALLOW_COMMANDS),
+    ))
+
+
+def replica_acl_user(credential_hash):
+    return f"user {REPLICA_PRINCIPAL} reset on #{credential_hash} resetchannels +ping +replconf +psync"
+
+
+def migration_observer_acl(credential_hash):
+    return f"user {MIGRATION_OBSERVER} reset on #{credential_hash} resetchannels {_MIGRATION_READ_COMMANDS}"
+
+
+def server_config(base, *, protected_mode):
+    """The TLS-only, synchronous-AOF configuration of either Coordination member."""
+    return base.replace(b"appendfsync everysec\n", b"appendfsync always\n") + (
+        f"port 0\ntls-port {REDIS_PORT}\n{'protected-mode yes' + chr(10) if protected_mode else ''}"
+        f"tls-cert-file {REDIS_ROOT / 'tls.crt'}\ntls-key-file {REDIS_ROOT / 'tls.key'}\n"
+        f"tls-ca-cert-file {REDIS_ROOT / 'ca.crt'}\ntls-auth-clients no\ntls-replication yes\n"
+        f"tls-protocols \"TLSv1.2 TLSv1.3\"\naclfile {REDIS_ROOT / 'users.acl'}\n"
+    ).encode()
+
+
+def replica_config(common, password):
+    return common + (
+        f"bind 127.0.0.1\nreplicaof {PRIMARY_HOST} {REDIS_PORT}\nreplica-read-only yes\n"
+        f"tls-expected-peer-name {PRIMARY_HOST}\nmasteruser {REPLICA_PRINCIPAL}\n"
+        f"masterauth {password}\n"
+    ).encode("ascii")
+
+
 def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client_uris: dict[str, str],
            command_timeout_ms: int, acknowledgement_timeout_ms: int,
            owner_probe: OwnerProbeInput | None = None,
@@ -327,50 +409,14 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
 
     acl = ["user default reset off"]
     env = {}
-    for principal, (service, prefix, keys) in _CLIENTS.items():
-        credential_hash = sha256(credentials[principal]).hexdigest()
-        acl.append(" ".join(("user", principal, "reset", "on", f"#{credential_hash}",
-                             "resetchannels", *keys, *_COMMANDS)))
+    for principal, (service, prefix, _) in _CLIENTS.items():
+        acl.append(login_acl(principal, sha256(credentials[principal]).hexdigest()))
         if installed_issuer_bootstrap and service == "game-session-service":
-            # A separate selector keeps issuer hash operations off the LOGIN keys.
-            # Only Demo partition zero is declared, with no key wildcard.
-            acl[-1] += (
-                f" (~{installed_issuer_partition_key()} +evalsha +type +pttl +hlen +hgetall +hset)"
+            acl[-1] += game_session_selectors(
+                initial_account_barrier=installed_initial_account_barrier,
+                original_new_provisional=installed_original_new_provisional,
+                original_new_final=installed_original_new_final,
             )
-            if installed_initial_account_barrier:
-                # The new tenant, account and state IDs are selected by real
-                # owners after Redis startup. The service only receives barrier
-                # hash operations for that key family in this disposable Redis.
-                acl[-1] += f" (~{_INITIAL_ACCOUNT_BARRIER_GLOB} +evalsha +type +pttl +hlen +hgetall +hset)"
-            if installed_original_new_provisional:
-                # The local issuer projection reads the target fields inside its mutation script.
-                acl[-1] += f" (~{installed_issuer_partition_key()} +hget)"
-                string_keys = " ".join(_ORIGINAL_NEW_STRING_KEYS)
-                tenant_set_keys = " ".join(_ORIGINAL_NEW_TENANT_SET_KEYS)
-                # EVALSHA must cover all four candidate keys in one selector.
-                # Script subcommands and physical reads stay scoped to their key types.
-                acl[-1] += (
-                    f" ({string_keys} {tenant_set_keys} +evalsha)"
-                    f" ({string_keys} +type +pttl +get +set)"
-                    f" ({tenant_set_keys} +type +pttl +sismember +sadd)"
-                    f" ({_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} +evalsha +type +pttl +sismember +sadd)"
-                )
-            if installed_original_new_final:
-                # Outer EVALSHA must authorize all keys in one selector. Scope each
-                # Lua read or write to the corresponding key family.
-                region_bindings = " ".join(_REGION_BINDING_KEYS)
-                account_barrier = f"~{_INITIAL_ACCOUNT_BARRIER_GLOB}"
-                acl[-1] += (
-                    f" ({_REGION_LEASE_KEY} {_REGION_META_KEY} {region_bindings} +evalsha +time)"
-                    f" ({_REGION_LEASE_KEY} +type +pttl +get +set +pexpire)"
-                    f" ({_REGION_META_KEY} +type +pttl +hget +hset)"
-                    f" ({region_bindings} +type +pttl +hlen +hget +hset)"
-                    f" ({string_keys} {tenant_set_keys} {account_barrier} {_ISSUER_ADMISSION_KEY}"
-                    f" {_CAPACITY_EXECUTION_KEY} {_CAPACITY_ORIGIN_KEY} +evalsha)"
-                    f" ({account_barrier} +hlen +hget)"
-                    f" ({_ISSUER_ADMISSION_KEY} +type +pttl +hlen +hget +hgetall +hset)"
-                    f" ({_CAPACITY_EXECUTION_KEY} {_CAPACITY_ORIGIN_KEY} +type +pttl +hlen +hget +hgetall +hset)"
-                )
         env[service] = {
             f"{prefix}URI": client_uris[principal],
             f"{prefix}COMMAND_TIMEOUT_MILLIS": str(command_timeout_ms),
@@ -385,7 +431,7 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
         f"{GAME_SESSION_PREFIX}PROFILE": "REPLICATED",
     })
     replica_credential = sha256(replica.password.encode("ascii")).hexdigest()
-    acl.append(f"user {REPLICA_PRINCIPAL} reset on #{replica_credential} resetchannels +ping +replconf +psync")
+    acl.append(replica_acl_user(replica_credential))
     replica_acl = ["user default reset off"]
     if owner_probe is not None:
         primary_digest = sha256(owner_probe.primary_password.encode("ascii")).hexdigest()
@@ -402,12 +448,8 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
         replica_acl.append(f"user {OWNER_PRINCIPAL} reset on #{replica_digest} resetchannels {owner_commands}")
     if installed_issuer_bootstrap:
         ops_digest = sha256(owner_probe.ops_password.encode("ascii")).hexdigest()
-        ops_acl = " ".join((
-            "user", OPS_PRINCIPAL, "reset", "on", f"#{ops_digest}", "resetchannels",
-            *KEY_PATTERNS, *("+" + command.lower() for command in ALLOW_COMMANDS),
-        ))
-        acl.append(ops_acl)
-        replica_acl.append(ops_acl)
+        acl.append(ops_acl(ops_digest))
+        replica_acl.append(ops_acl(ops_digest))
     if migration_observer_password is not None:
         used = {*credentials.values(), replica.password.encode("ascii")}
         if owner_probe is not None:
@@ -419,26 +461,15 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
                 or migration_observer_password.encode("ascii") in used):
             raise ValueError("Migration requires a separate read-only Coordination credential")
         observer_digest = sha256(migration_observer_password.encode("ascii")).hexdigest()
-        acl.append(f"user {MIGRATION_OBSERVER} reset on #{observer_digest} resetchannels {_MIGRATION_READ_COMMANDS}")
-    protected_mode = "protected-mode yes\n" if installed_issuer_bootstrap else ""
-    common_config = files["redis.conf"].replace(b"appendfsync everysec\n", b"appendfsync always\n") + (
-        f"port 0\ntls-port {REDIS_PORT}\n{protected_mode}"
-        f"tls-cert-file {REDIS_ROOT / 'tls.crt'}\ntls-key-file {REDIS_ROOT / 'tls.key'}\n"
-        f"tls-ca-cert-file {REDIS_ROOT / 'ca.crt'}\ntls-auth-clients no\ntls-replication yes\n"
-        f"tls-protocols \"TLSv1.2 TLSv1.3\"\naclfile {REDIS_ROOT / 'users.acl'}\n"
-    ).encode()
-    replica_config = common_config + (
-        f"bind 127.0.0.1\nreplicaof {PRIMARY_HOST} {REDIS_PORT}\nreplica-read-only yes\n"
-        f"tls-expected-peer-name {PRIMARY_HOST}\nmasteruser {REPLICA_PRINCIPAL}\n"
-        f"masterauth {replica.password}\n"
-    ).encode("ascii")
+        acl.append(migration_observer_acl(observer_digest))
+    common_config = server_config(files["redis.conf"], protected_mode=installed_issuer_bootstrap)
     primary_files = {
         "ca.crt": files["ca.crt"], "tls.crt": files["tls.crt"], "tls.key": files["tls.key"],
         "redis.conf": common_config, "users.acl": ("\n".join(acl) + "\n").encode(),
     }
     replica_files = {
         "ca.crt": files["ca.crt"], "tls.crt": files["replica.crt"], "tls.key": files["replica.key"],
-        "redis.conf": replica_config, "users.acl": ("\n".join(replica_acl) + "\n").encode(),
+        "redis.conf": replica_config(common_config, replica.password), "users.acl": ("\n".join(replica_acl) + "\n").encode(),
     }
     return CoordinationTransport(
         REDIS_IMAGE, ("redis-server", str(REDIS_ROOT / "redis.conf")), pins.sha256_by_name["ca.crt"],
