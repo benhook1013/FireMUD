@@ -891,7 +891,7 @@ class CaptureTests(unittest.TestCase):
                     (root / "dev-tools/validation/run-locked-gradle.sh").write_text(
                         '#!/bin/bash\nexec "$(dirname "$0")/../../gradlew" "$@"\n'
                     )
-                    def marker(kind):
+                    def marker(kind, module=module):
                         if kind == "compile":
                             return f"echo '> Task :{module}:compileTestJava FAILED'\n"
                         if kind == "test":
