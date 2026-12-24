@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.websocket;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -12,6 +13,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BiFunction;
 import java.util.stream.Stream;
 import net.firedevops.firemud.account.v1.JoinPublicProductionMembershipResponse;
@@ -34,6 +39,7 @@ import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthentic
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
@@ -164,6 +170,75 @@ class AuthenticatedDirectTextCommandReceiverTest {
     assertThat(fixture.connection.selectedScope).isSameAs(replacement);
     assertThat(fixture.connection.joinedFixture).isNull();
     assertThat(fixture.connection.admittedFixture).isNull();
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = TextCommandType.class,
+      names = {"JOIN", "PLAY"})
+  void concurrentLobbyOrPlayCommandCannotCrossAnInFlightRealmChange(TextCommandType next)
+      throws Exception {
+    var fixture = fixture();
+    var originalScope = fixture.connection.selectedScope;
+    var originalJoin =
+        new AuthenticatedDirectTextSessions.JoinedFixture(
+            originalScope, CanonicalInitialPlayerLocationRequest.getDefaultInstance());
+    fixture.connection.joinedFixture = originalJoin;
+    var replacement = mock(DirectTextAuthenticatedLobbyScope.class);
+    when(replacement.publicTarget()).thenReturn(originalScope.publicTarget());
+    when(replacement.publicTarget().realmDisplayName()).thenReturn("Replacement realm");
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    when(fixture.lobby.realms(null, null, fixture.connection, fixture.connection.menu, "demo"))
+        .thenAnswer(invocation -> {
+          entered.countDown();
+          assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+          return replacement;
+        });
+    when(fixture.lobby.join(null, null, fixture.connection))
+        .thenReturn(
+            new DirectTextAuthenticatedLobbyOwner.Observation(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING,
+                Optional.of(JoinPublicProductionMembershipResponse.getDefaultInstance())));
+    var started = new CountDownLatch(1);
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      var realms =
+          executor.submit(() ->
+              fixture.receiver.receive(
+                  fixture.socket,
+                  new TextCommand(TextCommandType.REALMS, List.of("demo"), "REALMS demo")));
+      try {
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        var concurrent =
+            executor.submit(() -> {
+              started.countDown();
+              return fixture.receiver.receive(
+                  fixture.socket, new TextCommand(next, List.of("demo"), next + " demo"));
+            });
+        assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThatThrownBy(() -> concurrent.get(200, TimeUnit.MILLISECONDS))
+            .isInstanceOf(TimeoutException.class);
+        verify(fixture.lobby, never()).join(null, null, fixture.connection);
+        assertThat(fixture.connection.selectedScope).isSameAs(originalScope);
+        assertThat(fixture.connection.joinedFixture).isSameAs(originalJoin);
+
+        release.countDown();
+        assertThat(realms.get(5, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
+        var result = concurrent.get(5, TimeUnit.SECONDS).commandResult();
+        assertThat(fixture.connection.selectedScope).isSameAs(replacement);
+        assertThat(fixture.connection.joinedFixture).isNull();
+        if (next == TextCommandType.JOIN) {
+          assertThat(result.accepted()).isTrue();
+          verify(fixture.lobby).join(null, null, fixture.connection);
+        } else {
+          assertThat(result.errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
+        }
+      } finally {
+        release.countDown();
+      }
+    }
   }
 
   @Test

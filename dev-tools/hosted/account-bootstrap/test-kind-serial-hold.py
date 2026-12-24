@@ -386,24 +386,23 @@ class SerialHoldTest(unittest.TestCase):
                 failure = ValueError("controlled " + phase + " failure")
                 seen = []
 
-                def verify_installation(*_args):
+                def verify_installation(*_args, pin=pin, seen=seen, phase=phase, failure=failure):
                     self.assertFalse(pin.exists())
                     seen.append("seal")
                     if phase == "seal":
                         raise failure
 
-                def handoff():
+                def handoff(pin=pin, seen=seen):
                     self.assertFalse(pin.exists())
                     seen.append("handoff")
 
-                def publish(*_args):
+                def publish(*_args, seen=seen, phase=phase, failure=failure):
                     self.assertEqual(seen, ["seal", "handoff"])
                     seen.append("publish")
                     if phase == "publish":
                         raise failure
-                    return None
 
-                def serve(*_args, **_kwargs):
+                def serve(*_args, seen=seen, failure=failure, **_kwargs):
                     seen.append("serve")
                     raise failure
 

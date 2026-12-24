@@ -34,7 +34,6 @@ stage=$1
 run_directory=$2
 shift 2
 root=$(git rev-parse --show-toplevel)
-cd "$root"
 docker_selection=${FIREMUD_PLAY_DOCKER:-docker}
 tools=${FIREMUD_PLAY_TOOLS:-$HOME/.local/state/firemud-gameplay/installed-smoke}
 label=net.firedevops.firemud.play.source
@@ -48,6 +47,11 @@ fail() {
     printf 'play-proof: %s\n' "$1" >&2
     exit 1
 }
+
+# Resolve relative RUN_DIR against the caller's directory before changing to
+# the checkout root. require_output_directory still rechecks its safety.
+run_directory=$(realpath -m -- "$run_directory") || fail "cannot resolve RUN_DIR"
+cd "$root"
 
 # Installed native proof, image checks, and Kind use the same fixed local daemon.
 # Reject inconsistent settings before any output, resource queue, or Docker work.
