@@ -315,6 +315,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
       return failure(
           "ADMISSION_RECOVERY_REQUIRED",
           "Original gameplay admission is unresolved; its owner must recover it");
+    } catch (AuthenticatedDirectTextSessions.FixtureAdmissionRecoveryRequiredException pending) {
+      return failure("ADMISSION_RECOVERY_REQUIRED", pending.getMessage());
     } catch (AuthenticatedDirectTextSessions.GameplayReloginUnavailableException unavailable) {
       return failure(
           "LOGIN_UNAVAILABLE",

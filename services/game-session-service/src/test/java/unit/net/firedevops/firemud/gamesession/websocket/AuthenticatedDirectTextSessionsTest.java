@@ -428,6 +428,73 @@ class AuthenticatedDirectTextSessionsTest {
   }
 
   @Test
+  void unresolvedFixtureAttemptRefusesLoginAndLogoutWhileRetainingOriginalRetry() throws Exception {
+    var socket = socket();
+    sessions.open(socket);
+    var first = fixture();
+    var replacement = fixture();
+    var connection = sessions.require(socket);
+    connection.login(first.owner(), "player@example.test", "secret".toCharArray());
+    connection.menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
+    var selection = mock(DirectTextAuthenticatedLobbyScope.class);
+    when(selection.publicTarget()).thenReturn(mock(CanonicalPlayableTarget.class));
+    connection.selectedScope = selection;
+    connection.joinedFixture =
+        new AuthenticatedDirectTextSessions.JoinedFixture(
+            selection, CanonicalInitialPlayerLocationRequest.getDefaultInstance());
+    var attempt = connection.fixtureAttempt(connection.joinedFixture);
+    var retainedMenu = connection.menu;
+    var retainedJoin = connection.joinedFixture;
+    assertThat(connection.admittedFixture).isNull();
+
+    char[] secret = "replacement-secret".toCharArray();
+    assertThatThrownBy(() -> connection.login(replacement.owner(), "other@example.test", secret))
+        .isInstanceOf(
+            AuthenticatedDirectTextSessions.FixtureAdmissionRecoveryRequiredException.class);
+    assertThat(secret).containsOnly('\0');
+    assertThatThrownBy(connection::logout)
+        .isInstanceOf(
+            AuthenticatedDirectTextSessions.FixtureAdmissionRecoveryRequiredException.class);
+    var beans = new StaticListableBeanFactory(Map.of("login", replacement.owner()));
+    var receiver =
+        new AuthenticatedDirectTextCommandReceiver(
+            sessions,
+            beans.getBeanProvider(InitialGameplayLoginOwner.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class),
+            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class));
+    for (var command :
+        List.of(
+            new TextCommand(
+                TextCommandType.LOGIN,
+                List.of("player@example.test", "replacement-secret"),
+                "LOGIN player@example.test replacement-secret"),
+            new TextCommand(TextCommandType.LOGOUT, List.of(), "LOGOUT"))) {
+      var refused = receiver.receive(socket, command).commandResult();
+      assertThat(refused.accepted()).isFalse();
+      assertThat(refused.errorCode()).isEqualTo("ADMISSION_RECOVERY_REQUIRED");
+      assertThat(refused.errorMessage())
+          .contains("Original fixture PLAY")
+          .doesNotContain("replacement-secret");
+      assertThat(sessions.require(socket)).isSameAs(connection);
+      assertThat(connection.menu).isSameAs(retainedMenu);
+      assertThat(connection.selectedScope).isSameAs(selection);
+      assertThat(connection.joinedFixture).isSameAs(retainedJoin);
+      assertThat(connection.admittedFixture).isNull();
+      assertThat(connection.hasFixtureAttempt()).isTrue();
+      assertThat(connection.fixtureAttempt(retainedJoin)).isSameAs(attempt);
+      assertThat(
+              connection.<Boolean>withLogin((original, result) ->
+                  original.equals(first.original()) && result == first.result()))
+          .isTrue();
+      verify(first.cleanup(), never()).abandonAndRetire(first.original());
+      verify(replacement.owner(), never()).receive(any());
+    }
+    // Physical disconnect is still local cleanup, not a durable recovery or logout receipt.
+    sessions.close(socket, CloseStatus.NORMAL);
+    verify(first.cleanup()).abandonAndRetire(first.original());
+  }
+
+  @Test
   void nonAdmittingReloginRetiresPreviousLoginAndInstallsNewOriginal() throws Exception {
     var socket = socket();
     sessions.open(socket);
