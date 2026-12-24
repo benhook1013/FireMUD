@@ -9,12 +9,14 @@ import io.grpc.ServerInterceptors;
 import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.TlsServerCredentials;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import java.util.List;
 import java.util.Objects;
 import java.util.regex.Pattern;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftPhaseCredentials;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
@@ -22,6 +24,7 @@ import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
+import org.springframework.grpc.server.ServerBuilderCustomizer;
 
 /** Explicit default-off private authoring listener; no public discovery or listener startup. */
 public final class OrdinaryDevAuthoringPrivateServerFactory {
@@ -29,7 +32,9 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     WORLD,
     GDS_TENANT_CREATION,
     GDS_DRAFT_SOURCE_DELIVERY,
-    GDS_SOURCE_READ
+    GDS_SOURCE_READ,
+    GDS_REVIEWED_DRAFT,
+    ACCOUNT_DRAFT_ORDER
   }
 
   private static final Pattern ADDRESS =
@@ -89,12 +94,24 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
           case GDS_DRAFT_SOURCE_DELIVERY ->
               GrpcRequestBytePolicy.ordinaryDevGdsDraftSourceDelivery();
           case GDS_SOURCE_READ -> GrpcRequestBytePolicy.ordinaryDevGdsSourceReads();
+          case GDS_REVIEWED_DRAFT -> GrpcRequestBytePolicy.ordinaryDevGdsReviewedDraft();
+          case ACCOUNT_DRAFT_ORDER -> GrpcRequestBytePolicy.ordinaryDevAccountDraftOrder();
+        };
+    // Only these two purposes carry a creator credential in protected metadata; every other
+    // private listener keeps the transport's smaller default.
+    List<ServerBuilderCustomizer<NettyServerBuilder>> customizers =
+        switch (purpose) {
+          case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER ->
+              List.of(builder ->
+                  builder.maxInboundMetadataSize(
+                      DevReviewedDraftPhaseCredentials.MAX_METADATA_BYTES));
+          default -> List.of();
         };
     policy.requireExactlyRegistered(exactMethods);
     var factory =
         new BoundedGrpcServerFactory(
             address,
-            List.of(),
+            customizers,
             keys,
             trust,
             TlsServerCredentials.ClientAuth.REQUIRE,

@@ -47,17 +47,7 @@ public final class OrdinaryDevGdsTenantCreationRegistration {
       CommonGrpcClientProperties tls)
       throws IOException {
     OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(enabled, namespace, address);
-    if (accountAuthorizationEndpoint == null
-        || !accountAuthorizationEndpoint.matches(
-            "(?:localhost|127\\.0\\.0\\.1|account-service"
-                + "(?:\\.playable-dev(?:\\.svc(?:\\.cluster\\.local)?)?)?):[1-9][0-9]{0,4}")
-        || Integer.parseInt(
-                accountAuthorizationEndpoint.substring(
-                    accountAuthorizationEndpoint.lastIndexOf(':') + 1))
-            > 65535) {
-      throw new IllegalArgumentException(
-          "Explicit private Account tenant authorization endpoint required");
-    }
+    requireAccountEndpoint(accountAuthorizationEndpoint);
     Objects.requireNonNull(dsl);
     Objects.requireNonNull(transactions);
     var endpoints = new ServiceEndpointsProperties();
@@ -109,6 +99,16 @@ public final class OrdinaryDevGdsTenantCreationRegistration {
         failure.addSuppressed(cleanup);
       }
       throw failure;
+    }
+  }
+
+  static void requireAccountEndpoint(String endpoint) {
+    if (endpoint == null
+        || !endpoint.matches(
+            "(?:localhost|127\\.0\\.0\\.1|account-service"
+                + "(?:\\.playable-dev(?:\\.svc(?:\\.cluster\\.local)?)?)?):[1-9][0-9]{0,4}")
+        || Integer.parseInt(endpoint.substring(endpoint.lastIndexOf(':') + 1)) > 65535) {
+      throw new IllegalArgumentException("Explicit private Account authoring endpoint required");
     }
   }
 

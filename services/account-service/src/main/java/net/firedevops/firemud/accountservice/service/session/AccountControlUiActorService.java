@@ -8,6 +8,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Function;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority;
@@ -15,6 +16,7 @@ import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthori
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceIdentity;
@@ -30,6 +32,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * closed.
  */
 public final class AccountControlUiActorService {
+  private static final String INITIAL_DRAFT_EPOCH = "0";
   private static final AccountAsymmetricJwtVerifier.ExplicitRouteProfilePolicy POLICY =
       new AccountAsymmetricJwtVerifier.ExplicitRouteProfilePolicy(
           "account-internal-creator-draft",
@@ -153,6 +156,52 @@ public final class AccountControlUiActorService {
             throw io.grpc.Status.FAILED_PRECONDITION.asRuntimeException();
           return true;
         }));
+  }
+
+  /** The exact original operation already retained under this ID; absence proves no reservation. */
+  Optional<DraftAuthorizationFenceBinding> readRetainedOriginalDraft(UUID operationId) {
+    outsideSql();
+    return Objects.requireNonNull(
+        transaction.execute(ignored -> fences.readOriginalBinding(operationId)));
+  }
+
+  /**
+   * Builds and reserves one original Draft operation from the current creator's own Account sources
+   * in the transaction that captured them. The operation is only reserved here; its commit order is
+   * claimed later by the authenticated Game Design owner.
+   */
+  DraftAuthorizationFenceBinding reserveOriginalDraft(
+      String compactJwt,
+      UUID operationId,
+      DraftCommitBinding reviewed,
+      CapturedEnvironmentBoundary environment) {
+    Objects.requireNonNull(operationId);
+    Objects.requireNonNull(reviewed);
+    return withCurrent(
+        compactJwt,
+        reviewed.target().canonicalTenantId(),
+        environment,
+        current -> {
+          var original =
+              new DraftAuthorizationFenceBinding(
+                      operationId,
+                      reviewed.requestId(),
+                      reviewed.commitId(),
+                      UUID.randomUUID(),
+                      current.stored.accountId,
+                      reviewed.target().canonicalTenantId(),
+                      reviewed.target().canonicalVersionId(),
+                      reviewed.baseCommitId(),
+                      INITIAL_DRAFT_EPOCH,
+                      reviewed.canonicalBytes(),
+                      reviewed.canonicalBytes(),
+                      reviewed.digest(),
+                      current.source.sources())
+                  .withRequiredOwners();
+          fences.lockProducerSourcesNowait(current.source.sources());
+          fences.reserve(original);
+          return original;
+        });
   }
 
   /** No transport or World mutation: original Account reservation/order is the only effect. */

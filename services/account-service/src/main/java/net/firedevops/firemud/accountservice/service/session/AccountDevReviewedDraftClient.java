@@ -1,0 +1,96 @@
+package net.firedevops.firemud.accountservice.service.session;
+
+import io.grpc.Channel;
+import io.grpc.CompositeCallCredentials;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitRequest;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftPhaseCredentials;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
+import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+/**
+ * Account's private calls to Game Design's reviewed Draft listener, over a non-retrying channel.
+ */
+final class AccountDevReviewedDraftClient {
+  private static final String GDS = "spiffe://firemud/ns/playable-dev/sa/game-design-service";
+  // Covers Game Design's own three bounded five-second owner calls and its short transactions.
+  private static final long COMMIT_DEADLINE_SECONDS = 45;
+  private static final long PROPOSAL_DEADLINE_SECONDS = 20;
+  private final DevReviewedDraftProposalServiceGrpc.DevReviewedDraftProposalServiceBlockingStub
+      proposals;
+  private final DevReviewedDraftPhaseServiceGrpc.DevReviewedDraftPhaseServiceBlockingStub phases;
+
+  AccountDevReviewedDraftClient(Channel channel) {
+    Objects.requireNonNull(channel);
+    var peer = new GrpcServerPeerIdentityClientInterceptor(GDS);
+    proposals =
+        DevReviewedDraftProposalServiceGrpc.newBlockingStub(channel)
+            .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(GDS))
+            .withInterceptors(peer)
+            .withMaxInboundMessageSize(DevReviewedDraftGrpcCodec.MAX_PROPOSAL_RESPONSE_WIRE_BYTES);
+    phases =
+        DevReviewedDraftPhaseServiceGrpc.newBlockingStub(channel)
+            .withInterceptors(peer)
+            .withMaxInboundMessageSize(DevReviewedDraftGrpcCodec.MAX_COMMIT_RESPONSE_WIRE_BYTES);
+  }
+
+  DraftCommitBinding propose(ProposalRequest request) {
+    outsideSql();
+    var wire = DevReviewedDraftGrpcCodec.toRequest(request);
+    try {
+      return DevReviewedDraftGrpcCodec.fromResponse(
+          request,
+          proposals
+              .withDeadlineAfter(PROPOSAL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+              .prepareReviewedDraft(wire));
+    } catch (StatusRuntimeException failure) {
+      throw sanitized(failure);
+    }
+  }
+
+  /** A failure is always an unknown outcome; the caller settles from durable owner readbacks. */
+  void commit(CommitRequest request, String creatorCredential) {
+    outsideSql();
+    var wire = DevReviewedDraftGrpcCodec.toRequest(request);
+    var credentials =
+        new CompositeCallCredentials(
+            new GrpcServerPeerIdentityCallCredentials(GDS),
+            DevReviewedDraftPhaseCredentials.forCall(
+                DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod(),
+                request.operationId(),
+                request.digest(),
+                creatorCredential));
+    try {
+      DevReviewedDraftGrpcCodec.verifyResponse(
+          request,
+          phases
+              .withCallCredentials(credentials)
+              .withDeadlineAfter(COMMIT_DEADLINE_SECONDS, TimeUnit.SECONDS)
+              .commitReviewedDraft(wire));
+    } catch (StatusRuntimeException failure) {
+      throw sanitized(failure);
+    }
+  }
+
+  private static StatusRuntimeException sanitized(StatusRuntimeException failure) {
+    return Status.fromCode(failure.getStatus().getCode())
+        .withDescription("Exact reviewed Draft phase unavailable")
+        .asRuntimeException();
+  }
+
+  private static void outsideSql() {
+    if (TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isSynchronizationActive()) {
+      throw new IllegalStateException("Reviewed Draft RPC requires no ambient transaction");
+    }
+  }
+}

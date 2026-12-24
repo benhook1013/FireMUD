@@ -15,8 +15,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
+import net.firedevops.firemud.account.v1.AccountDraftCommitOrderReadServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountOriginalDraftOrderServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountStartSessionAdmissionProtectionServiceGrpc;
 import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DraftTerminalReadGrpcLimits;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
@@ -27,6 +30,8 @@ import net.firedevops.firemud.common.publication.SelectedOwnerWorldInventoryRead
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldVersionStateServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftSourceDeliveryServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.GameDesignDraftTerminalReadServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.OriginalTenantCreationOutcomeReadServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.TenantCreationServiceGrpc;
@@ -71,10 +76,20 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                       case GDS_TENANT_CREATION -> 4096;
                       case GDS_DRAFT_SOURCE_DELIVERY ->
                           DevInitialDraftSourceDeliveryGrpcCodec.MAX_REQUEST_WIRE_BYTES;
-                      case GDS_SOURCE_READ -> DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES;
+                      case GDS_SOURCE_READ, ACCOUNT_DRAFT_ORDER ->
+                          DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES;
+                      case GDS_REVIEWED_DRAFT ->
+                          DevReviewedDraftGrpcCodec.MAX_COMMIT_REQUEST_WIRE_BYTES;
                     };
                 assertThat(actual.transportMaximumBytes()).isEqualTo(maximum);
                 assertThat(arguments.get(6)).isEqualTo(maximum);
+                // Only the creator-credential listeners widen the transport's metadata bound.
+                assertThat((List<?>) arguments.get(1))
+                    .hasSize(
+                        switch (purpose) {
+                          case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER -> 1;
+                          default -> 0;
+                        });
                 when(factory.createServer()).thenReturn(server);
               })) {
         assertThat(create(purpose, definitions(exact))).isSameAs(server);
@@ -127,6 +142,14 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               OriginalTenantCreationOutcomeReadServiceGrpc
                   .getResolveOriginalTenantCreationOutcomeMethod(),
               GameDesignDraftTerminalReadServiceGrpc.getReadGameDesignDraftTerminalOutcomeMethod());
+      case GDS_REVIEWED_DRAFT ->
+          List.of(
+              DevReviewedDraftProposalServiceGrpc.getPrepareReviewedDraftMethod(),
+              DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod());
+      case ACCOUNT_DRAFT_ORDER ->
+          List.of(
+              AccountOriginalDraftOrderServiceGrpc.getClaimOriginalDraftMethod(),
+              AccountDraftCommitOrderReadServiceGrpc.getReadHeldOriginalCommitOrderMethod());
     };
   }
 

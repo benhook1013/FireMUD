@@ -68,12 +68,35 @@ public final class DevInitialDraftCreationManualFactory {
     return factory.createServer();
   }
 
+  /** Reads committed initial Drafts only; creation is refused because no order reader exists. */
+  static DevInitialDraftCreationService createCommittedReader(
+      boolean enabled, String namespace, DSLContext dsl, PlatformTransactionManager transactions) {
+    return createOwner(
+        enabled,
+        namespace,
+        dsl,
+        transactions,
+        action -> {
+          throw new IllegalStateException("Committed initial Draft reader cannot create a Draft");
+        });
+  }
+
   static DevInitialDraftCreationService createOwner(
       boolean enabled,
       String namespace,
       DSLContext dsl,
       PlatformTransactionManager transactions,
       GrpcDevOperatorCustodyClient account) {
+    Objects.requireNonNull(account);
+    return createOwner(enabled, namespace, dsl, transactions, account::requireCurrent);
+  }
+
+  private static DevInitialDraftCreationService createOwner(
+      boolean enabled,
+      String namespace,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      DevInitialDraftCreationService.ProtectedCurrentOrderReader account) {
     if (!enabled || !"playable-dev".equals(namespace)) {
       throw new IllegalArgumentException("Explicit dedicated dev initial Draft owner required");
     }
@@ -92,7 +115,7 @@ public final class DevInitialDraftCreationManualFactory {
         games,
         versions,
         new DevInitialDraftCreationRepository(dsl, versions, sources),
-        account::requireCurrent,
+        account,
         transactions);
   }
 }

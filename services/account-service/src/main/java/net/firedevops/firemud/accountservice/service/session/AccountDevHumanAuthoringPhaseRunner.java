@@ -10,6 +10,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountTenantCreati
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityEvidence;
 
 /**
@@ -174,6 +175,35 @@ final class AccountDevHumanAuthoringPhaseRunner {
   WorldAuthoredVersionIdentityEvidence.Result deliverInitialDraftSource(
       AccountControlUiIssuanceService.Request selectedSignIn,
       DevInitialDraftCreationReceipt initial) {
+    return selectedInitial(
+        selectedSignIn, initial, token -> phases.deliverInitialDraftSource(token, initial));
+  }
+
+  DraftCommitBinding prepareReviewedDraft(
+      AccountControlUiIssuanceService.Request selectedSignIn,
+      DevInitialDraftCreationReceipt initial,
+      UUID commitOperationId) {
+    return selectedInitial(
+        selectedSignIn,
+        initial,
+        token -> phases.prepareReviewedDraft(token, initial, commitOperationId));
+  }
+
+  AccountDevReviewedDraftPhase.Result commitReviewedDraft(
+      AccountControlUiIssuanceService.Request selectedSignIn,
+      DevInitialDraftCreationReceipt initial,
+      UUID commitOperationId,
+      String reviewedDigest) {
+    return selectedInitial(
+        selectedSignIn,
+        initial,
+        token -> phases.commitReviewedDraft(token, initial, commitOperationId, reviewedDigest));
+  }
+
+  private <T> T selectedInitial(
+      AccountControlUiIssuanceService.Request selectedSignIn,
+      DevInitialDraftCreationReceipt initial,
+      Function<String, T> localPhase) {
     AccountDevOperatorInvocation.requireCurrent();
     Objects.requireNonNull(initial);
     if (initial.schemaVersion() != 2) throw unavailable();
@@ -181,7 +211,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
         selectedSignIn,
         initial.target().canonicalTenantId(),
         initial.request().action().actorAccountId(),
-        token -> phases.deliverInitialDraftSource(token, initial));
+        localPhase);
   }
 
   private <T> T selected(

@@ -9,6 +9,7 @@ import javax.net.ssl.SSLException;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.AccountDraftSourceCompositionService;
+import net.firedevops.firemud.accountservice.authordraft.AccountDraftTerminalReconciliationService;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.client.GameDesignOriginalTenantCreationOutcomeClient;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
@@ -95,24 +96,28 @@ final class AccountDevHumanIssuerManualFactory {
   }
 
   record HumanListener(
-      Server unstartedServer, ManagedChannel initialDraftChannel, ManagedChannel deliveryChannel)
+      Server unstartedServer,
+      ManagedChannel initialDraftChannel,
+      ManagedChannel deliveryChannel,
+      ManagedChannel reviewedDraftChannel)
       implements AutoCloseable {
     @Override
     public void close() {
       try {
         unstartedServer.shutdownNow();
       } finally {
-        try {
-          initialDraftChannel.shutdownNow();
-        } finally {
-          deliveryChannel.shutdownNow();
-        }
+        shutdown(initialDraftChannel, deliveryChannel, reviewedDraftChannel);
       }
     }
   }
 
+  private static void shutdown(ManagedChannel... channels) {
+    for (var channel : channels) if (channel != null) channel.shutdownNow();
+  }
+
   /**
-   * Actual initial human phases only; explicit unstarted listener and file-backed owner channels.
+   * Actual human authoring phases; explicit unstarted listener and file-backed owner channels. The
+   * supplied reconciliation service owns the Game Design and World terminal readbacks.
    */
   static HumanListener openUnstarted(
       boolean enabled,
@@ -132,7 +137,9 @@ final class AccountDevHumanIssuerManualFactory {
       GrpcChannelFactory channels,
       CommonGrpcClientProperties accountWorkloadMtls,
       String initialDraftEndpoint,
-      String deliveryEndpoint)
+      String deliveryEndpoint,
+      String reviewedDraftEndpoint,
+      AccountDraftTerminalReconciliationService reconciliation)
       throws SSLException {
     OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
         enabled, namespace, privateAddress);
@@ -140,6 +147,9 @@ final class AccountDevHumanIssuerManualFactory {
         enabled, namespace, initialDraftEndpoint);
     OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
         enabled, namespace, deliveryEndpoint);
+    OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
+        enabled, namespace, reviewedDraftEndpoint);
+    Objects.requireNonNull(reconciliation);
     var mtls =
         FileBackedGrpcMtlsPolicy.require(
             accountWorkloadMtls,
@@ -151,8 +161,10 @@ final class AccountDevHumanIssuerManualFactory {
     ManagedChannel initial =
         channels.buildChannelWithoutRetries(initialDraftEndpoint, 6565, mtls, true);
     ManagedChannel delivery = null;
+    ManagedChannel reviewed = null;
     try {
       delivery = channels.buildChannelWithoutRetries(deliveryEndpoint, 6565, mtls, true);
+      reviewed = channels.buildChannelWithoutRetries(reviewedDraftEndpoint, 6565, mtls, true);
       var driver =
           new AccountDevAuthoringPhaseDriver(
               enabled,
@@ -166,6 +178,13 @@ final class AccountDevHumanIssuerManualFactory {
               operator,
               new AccountDevInitialDraftClient(initial),
               new AccountDevInitialDraftSourceDeliveryClient(delivery),
+              new AccountDevReviewedDraftPhase(
+                  enabled,
+                  namespace,
+                  owners.actors(),
+                  terms,
+                  new AccountDevReviewedDraftClient(reviewed),
+                  reconciliation),
               dsl,
               transactions);
       var runner =
@@ -174,10 +193,9 @@ final class AccountDevHumanIssuerManualFactory {
       var server =
           AccountDevHumanOperatorRpcRegistration.createUnstarted(
               enabled, namespace, privateAddress, keys, dedicatedOperatorOnlyTrust, runner);
-      return new HumanListener(server, initial, delivery);
+      return new HumanListener(server, initial, delivery, reviewed);
     } catch (SSLException | RuntimeException | Error failure) {
-      if (delivery != null) delivery.shutdownNow();
-      initial.shutdownNow();
+      shutdown(initial, delivery, reviewed);
       throw failure;
     }
   }
