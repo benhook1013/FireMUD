@@ -150,14 +150,29 @@ public final class FirstWalkWorkload {
     return tracing;
   }
 
-  /** Trust in only the install tool's CA, which must not be the workload CA. */
-  public TrustManagerFactory operatorTrust() {
+  /** The CA that issued this workload's own certificate. */
+  public X509Certificate workloadCa() {
+    return workloadCa;
+  }
+
+  /** The install tool's own CA, which must not be the workload CA. */
+  public X509Certificate operatorCa() {
     try {
       var ca = single(FirstWalkFiles.read(root, "operator", "ca.crt", MAX_CERTIFICATE_BYTES));
       requireCa(ca);
       if (ca.getPublicKey().equals(workloadCa.getPublicKey())) {
         throw refused("the operator CA is the workload CA");
       }
+      return ca;
+    } catch (GeneralSecurityException invalid) {
+      throw refused("operator/ca.crt is not one valid CA certificate");
+    }
+  }
+
+  /** Trust in only {@link #operatorCa}. */
+  public TrustManagerFactory operatorTrust() {
+    var ca = operatorCa();
+    try {
       var store = KeyStore.getInstance(KeyStore.getDefaultType());
       store.load(null, null);
       store.setCertificateEntry("first-walk-operator", ca);
@@ -165,7 +180,7 @@ public final class FirstWalkWorkload {
       operator.init(store);
       return operator;
     } catch (IOException | GeneralSecurityException invalid) {
-      throw refused("operator/ca.crt is not one valid CA certificate");
+      throw refused("operator/ca.crt cannot be trusted");
     }
   }
 

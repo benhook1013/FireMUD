@@ -17,6 +17,7 @@ public final class FirstWalkPorts {
   public static final int GAME_DESIGN_PUBLICATION = 17625;
   public static final int GAME_DESIGN_LAUNCH_READ = 17626;
   public static final int ENTITY_PUBLICATION = 17630;
+  public static final int ENTITY_ASSIGNMENT = 17631;
   public static final int AUTOMATION_PUBLICATION = 17640;
   public static final int GAME_LOGIC_PUBLICATION = 17650;
   public static final int ACCOUNT_DRAFT_ORDER = 17660;
@@ -27,6 +28,12 @@ public final class FirstWalkPorts {
   public static final int ACCOUNT_OPERATOR = 17669;
   public static final int GAME_SESSION_LAUNCH_READ = 17670;
   public static final int GAME_SESSION_MOVEMENT_DISPATCH = 17671;
+  public static final int GAME_SESSION_ROSTER_READ = 17672;
+  public static final int GAME_SESSION_ASSIGNMENT_SOURCE = 17673;
+
+  /** Loopback only, like every operator port. */
+  public static final int GAME_SESSION_ASSIGNMENT_OPERATOR = 17678;
+
   public static final int GAME_SESSION_OPERATOR = 17679;
 
   private FirstWalkPorts() {}

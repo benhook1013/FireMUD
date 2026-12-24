@@ -9,6 +9,7 @@ import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthori
 import net.firedevops.firemud.accountservice.authordraft.AccountDraftSourceCompositionService;
 import net.firedevops.firemud.accountservice.authordraft.AccountDraftTerminalReconciliationService;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
+import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
 import net.firedevops.firemud.accountservice.client.GameDesignAuthorizedTenantCreationClient;
 import net.firedevops.firemud.accountservice.client.GameDesignOriginalTenantCreationOutcomeClient;
 import net.firedevops.firemud.accountservice.config.AccountProtectedJwksSourceConfiguration;
@@ -417,6 +418,10 @@ class OrdinaryFirstWalkAccountConfiguration {
               FirstWalkWorkload.endpoint(GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_SOURCE_READ));
           terminals.setWorldManagementService(
               FirstWalkWorkload.endpoint(WORLD, FirstWalkPorts.WORLD_AUTHORING));
+          var assignmentSource = new ServiceEndpointsProperties();
+          assignmentSource.setGameSessionService(
+              FirstWalkWorkload.endpoint(
+                  GAME_SESSION, FirstWalkPorts.GAME_SESSION_ASSIGNMENT_SOURCE));
           var tls = workload.tls();
           var channels = new GrpcChannelFactory();
           var outcomes =
@@ -471,7 +476,10 @@ class OrdinaryFirstWalkAccountConfiguration {
                               new WorldDraftTerminalReadClient(terminals, tls, channels, NS),
                               WorldDraftTerminalReadClient::init),
                           NS),
-                      null));
+                      composed.open(
+                          new CanonicalGameplayAdmissionDecisionReadClient(
+                              assignmentSource, tls, channels, NS),
+                          CanonicalGameplayAdmissionDecisionReadClient::init)));
           composed.add(human.unstartedServer());
         });
     try {
