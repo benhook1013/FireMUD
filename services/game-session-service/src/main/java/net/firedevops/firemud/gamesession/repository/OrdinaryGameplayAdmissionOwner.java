@@ -35,9 +35,8 @@ public final class OrdinaryGameplayAdmissionOwner {
   private final PreparationOwner preparation;
   private final CanonicalGameplayRegionBindingBridgeOwner bridge;
   private final AccountGameplayAdmissionLeaseClient leases;
-  private final CanonicalGameplayOriginalNewFinalAdmissionCoordinator finalAdmission;
+  private final FinalOwners owners;
   private final CanonicalGameplayOriginalNewFinalAdmissionReadRepository reader;
-  private final CanonicalGameplayIssuerAdmissionBarrierRedisOwner issuerBarrier;
   private final Clock clock;
   private final long sessionDurationMillis;
 
@@ -45,17 +44,15 @@ public final class OrdinaryGameplayAdmissionOwner {
       PreparationOwner preparation,
       CanonicalGameplayRegionBindingBridgeOwner bridge,
       AccountGameplayAdmissionLeaseClient leases,
-      CanonicalGameplayOriginalNewFinalAdmissionCoordinator finalAdmission,
+      FinalOwners owners,
       CanonicalGameplayOriginalNewFinalAdmissionReadRepository reader,
-      CanonicalGameplayIssuerAdmissionBarrierRedisOwner issuerBarrier,
       Clock clock,
       long sessionDurationMillis) {
     this.preparation = Objects.requireNonNull(preparation);
     this.bridge = Objects.requireNonNull(bridge);
     this.leases = Objects.requireNonNull(leases);
-    this.finalAdmission = Objects.requireNonNull(finalAdmission);
+    this.owners = Objects.requireNonNull(owners);
     this.reader = Objects.requireNonNull(reader);
-    this.issuerBarrier = Objects.requireNonNull(issuerBarrier);
     this.clock = Objects.requireNonNull(clock);
     if (sessionDurationMillis <= 0
         || sessionDurationMillis
@@ -77,6 +74,14 @@ public final class OrdinaryGameplayAdmissionOwner {
         CurrentJoin join,
         CanonicalGameplayLoginResult login,
         BooleanSupplier current);
+  }
+
+  /** The FINAL coordinator and issuer barrier that currently serve one exact public target. */
+  interface FinalOwners {
+    CanonicalGameplayOriginalNewFinalAdmissionCoordinator finalAdmission(
+        CanonicalPlayableTarget target);
+
+    CanonicalGameplayIssuerAdmissionBarrierRedisOwner issuerBarrier(CanonicalPlayableTarget target);
   }
 
   record PreparedOriginal(
@@ -206,13 +211,15 @@ public final class OrdinaryGameplayAdmissionOwner {
   private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult
       completeOriginal(Attempt attempt, String jwt) {
     var decision = attempt.prepared.decision();
-    return finalAdmission.completeOriginalNew(
-        decision,
-        jwt,
-        attempt.prepared.regionInstallation(),
-        sessionDurationMillis,
-        decision.leaseExpiresAtEpochMillis().longValueExact(),
-        attempt.capacity);
+    return owners
+        .finalAdmission(attempt.target)
+        .completeOriginalNew(
+            decision,
+            jwt,
+            attempt.prepared.regionInstallation(),
+            sessionDurationMillis,
+            decision.leaseExpiresAtEpochMillis().longValueExact(),
+            attempt.capacity);
   }
 
   /**
@@ -288,7 +295,7 @@ public final class OrdinaryGameplayAdmissionOwner {
         || !actual.identity().equals(attempt.prepared.decision().candidate())) {
       throw unavailable();
     }
-    requireIssuerOpen(actual, original.continuityExpiresAtMillis());
+    requireIssuerOpen(attempt.target, actual, original.continuityExpiresAtMillis());
     // Retained Game Session state cannot show an Account revocation, so ask Account every time.
     leases.requireActiveOriginalNewLineage(original.lineage());
     if (clock.millis() >= original.continuityExpiresAtMillis()) throw unavailable();
@@ -302,13 +309,16 @@ public final class OrdinaryGameplayAdmissionOwner {
    * epoch never reopens, so OPEN observed after the final read also held during it.
    */
   private void requireIssuerOpen(
+      CanonicalPlayableTarget target,
       CanonicalGameplayOriginalNewFinalAdmissionReadRepository.OrdinaryAdmissionRead actual,
       long continuityExpiresAtMillis) {
     long cutoff =
         Math.min(Math.addExact(clock.millis(), ISSUER_READ_MILLIS), continuityExpiresAtMillis);
     var open =
-        issuerBarrier.readExistingOpen(
-            actual.issuerOperationId(), clock, OperationDeadline.start(clock, cutoff));
+        owners
+            .issuerBarrier(target)
+            .readExistingOpen(
+                actual.issuerOperationId(), clock, OperationDeadline.start(clock, cutoff));
     if (!open.tenantId().equals(actual.identity().tenantId())
         || !open.playableStateNamespaceId().equals(actual.identity().playableStateNamespaceId())) {
       throw unavailable();
@@ -354,8 +364,7 @@ public final class OrdinaryGameplayAdmissionOwner {
         || decision.expectedOldBindingGeneration() != null
         || !candidate.accountId().toString().equals(placement.getCanonicalAccountUuid())
         || !candidate.characterId().toString().equals(placement.getCharacterUuid())
-        || placement.getSchemaVersion() != 2
-        || !placement.hasPlayerCreatedOrigin()
+        || !supportedPlacement(attempt.target, placement)
         || placement.getExpectedTarget().hasFixturePolicySeal()
         || placement.getExpectedTarget().getPublishedReleaseBundleRef().isBlank()
         || !installation.transitionId.equals(attempt.transitionId)
@@ -367,6 +376,20 @@ public final class OrdinaryGameplayAdmissionOwner {
         || installation.status.regionEpoch() != candidate.regionEpoch().longValueExact()) {
       throw unavailable();
     }
+  }
+
+  /**
+   * An assigned character uses schema 1 and a player-created one schema 2; neither is a fixture.
+   */
+  private static boolean supportedPlacement(
+      CanonicalPlayableTarget target, CanonicalInitialPlayerLocationRequest placement) {
+    return switch (placement.getSchemaVersion()) {
+      case 1 ->
+          "PRESEEDED_ONLY".equals(target.characterCreationPolicy())
+              && !placement.hasPlayerCreatedOrigin();
+      case 2 -> placement.hasPlayerCreatedOrigin();
+      default -> false;
+    };
   }
 
   private static void requireCapacity(Attempt attempt, TenantCapacityAdmission.Request capacity) {
@@ -488,6 +511,13 @@ public final class OrdinaryGameplayAdmissionOwner {
      */
     public synchronized Optional<UUID> possiblyAdmittedTransition() {
       return finalDispatchStarted ? Optional.of(transitionId) : Optional.empty();
+    }
+
+    void requireJoin(CurrentJoin join) {
+      if (originalScope != join.scope() && !scopeRecordId.equals(join.scope().recordId())
+          || !joinRequestId.equals(join.requestId())
+          || !target.equals(join.scope().publicTarget())
+          || !accountId.equals(join.scope().evidence().accountId())) throw unavailable();
     }
 
     UUID requestId() {

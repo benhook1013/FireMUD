@@ -65,6 +65,22 @@ class OrdinaryGameplayAdmissionOwnerTest {
         mock(CanonicalGameplayOriginalNewFinalAdmissionReadRepository.class);
     final CanonicalGameplayIssuerAdmissionBarrierRedisOwner issuer =
         mock(CanonicalGameplayIssuerAdmissionBarrierRedisOwner.class);
+    final OrdinaryGameplayAdmissionOwner.FinalOwners finalOwners =
+        new OrdinaryGameplayAdmissionOwner.FinalOwners() {
+          @Override
+          public CanonicalGameplayOriginalNewFinalAdmissionCoordinator finalAdmission(
+              CanonicalPlayableTarget requested) {
+            assertThat(requested).isSameAs(target);
+            return coordinator;
+          }
+
+          @Override
+          public CanonicalGameplayIssuerAdmissionBarrierRedisOwner issuerBarrier(
+              CanonicalPlayableTarget requested) {
+            assertThat(requested).isSameAs(target);
+            return issuer;
+          }
+        };
     final UUID issuerOperation = UUID.randomUUID();
     final UUID account = UUID.randomUUID();
 
@@ -96,7 +112,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
 
     OrdinaryGameplayAdmissionOwner owner(OrdinaryGameplayAdmissionOwner.PreparationOwner prepare) {
       return new OrdinaryGameplayAdmissionOwner(
-          prepare, bridge, leases, coordinator, reader, issuer, Clock.systemUTC(), 60_000);
+          prepare, bridge, leases, finalOwners, reader, Clock.systemUTC(), 60_000);
     }
   }
 
@@ -128,9 +144,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
             },
             f.bridge,
             f.leases,
-            f.coordinator,
+            f.finalOwners,
             f.reader,
-            f.issuer,
             clock,
             60_000);
     var attempt = owner.begin(f.join);
@@ -171,9 +186,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
             },
             f.bridge,
             f.leases,
-            f.coordinator,
+            f.finalOwners,
             f.reader,
-            f.issuer,
             clock,
             60_000);
     var attempt = owner.begin(f.join);
@@ -268,9 +282,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
             },
             f.bridge,
             f.leases,
-            f.coordinator,
+            f.finalOwners,
             f.reader,
-            f.issuer,
             clock,
             60_000);
     var attempt = owner.begin(f.join);
@@ -334,9 +347,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
             },
             f.bridge,
             f.leases,
-            f.coordinator,
+            f.finalOwners,
             f.reader,
-            f.issuer,
             clock,
             60_000);
     var attempt = owner.begin(f.join);
@@ -499,9 +511,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
               },
               f.bridge,
               f.leases,
-              f.coordinator,
+              f.finalOwners,
               f.reader,
-              f.issuer,
               clock,
               60_000);
       attempt = owner.begin(f.join);
