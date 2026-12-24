@@ -1208,6 +1208,139 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
+  void aLostFinalReplyIsRecoveredWithoutItsLoginAndTheCharacterPlaysAgain() throws Exception {
+    try (Session session = new Session(CLOCK, 2, 4, true)) {
+      assertThatThrownBy(() ->
+              session.gs.completeWithLostOriginalAdmissionCommit(
+                  session.client,
+                  session.jwks,
+                  session.jwt,
+                  System.currentTimeMillis() + 10_000L,
+                  session.capacityClient,
+                  session.capacityRequest))
+          .hasRootCauseMessage("Controlled loss of original admission SQL commit reply");
+      byte[] applied = session.gs.physicalSession();
+      assertThat(session.transitionStatus()).isEqualTo("PROVISIONAL");
+      assertThatThrownBy(() -> session.gs.prepareReturningAdmission("unsettled"))
+          .isInstanceOf(RuntimeException.class);
+      session.restartCapacityServerWithRetirement();
+
+      // A restarted process holds no connection, credential or attempt, only durable state.
+      var restarted = session.gs.teardown(session.accountRetirement(), CLOCK, true);
+      assertThat(restarted.resumeUnfinished()).isZero();
+      assertThat(session.transitionStatus()).isEqualTo("COMMITTED");
+      assertThat(session.gs.physicalSession()).containsExactly(applied);
+      // The recovered admission still occupies its character until its continuity is over.
+      assertThatThrownBy(() -> session.gs.prepareReturningAdmission("still-admitted"))
+          .isInstanceOf(RuntimeException.class);
+
+      var later = Clock.offset(CLOCK, Duration.ofHours(1));
+      assertThat(
+              session.gs.teardown(session.accountRetirement(), later, true).resumeUnfinished())
+          .isZero();
+      assertThat(session.teardownState(session.gs.decisionId())).isEqualTo("RETIRED");
+      assertThat(session.gs.servingIndexImage()).isEmpty();
+      assertThat(session.capacityUnits()).containsExactly(0L, 0L);
+
+      var second = session.gs.prepareReturningAdmission("returning");
+      var secondRequest = session.prepareSecondCapacityRequest(second);
+      var returned = completeSecond(session, second, secondRequest);
+      assertPhysicalSession(second.physicalSession(), returned);
+    }
+  }
+
+  @Test
+  void logoutOfAnAppliedFinalWhoseReplyWasLostReallyEndsIt() throws Exception {
+    try (Session session = new Session(CLOCK, 2, 4, true)) {
+      assertThatThrownBy(() ->
+              session.gs.completeWithLostOriginalAdmissionCommit(
+                  session.client,
+                  session.jwks,
+                  session.jwt,
+                  System.currentTimeMillis() + 10_000L,
+                  session.capacityClient,
+                  session.capacityRequest))
+          .hasRootCauseMessage("Controlled loss of original admission SQL commit reply");
+      session.restartCapacityServerWithRetirement();
+
+      assertThat(
+              session
+                  .gs
+                  .teardown(session.accountRetirement(), CLOCK, true)
+                  .end(session.gs.decisionId()))
+          .isEqualTo(
+              net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown.Outcome.ENDED);
+      assertThat(session.gs.servingIndexImage()).isEmpty();
+      assertThat(session.gs.prepareReturningAdmission("returning").generation())
+          .isGreaterThan(session.gs.generation());
+    }
+  }
+
+  @Test
+  void aFinalThatNeverRanIsClosedOnlyAfterItsLeaseAndNeverCountsAsAdmitted() throws Exception {
+    try (Session session = new Session(CLOCK, 2, 4, true)) {
+      byte[] candidate = session.gs.physicalSession();
+      assertThatThrownBy(() ->
+              session.gs.completeWithCallerLostBeforeFinalRan(
+                  session.client,
+                  session.jwks,
+                  session.jwt,
+                  System.currentTimeMillis() + 10_000L,
+                  session.capacityClient,
+                  session.capacityRequest))
+          .hasStackTraceContaining("Controlled loss of the caller before FINAL");
+      assertThat(session.executionStatus()).isEqualTo("AUTHORIZED");
+      UUID original = session.gs.decisionId();
+
+      // While the original lease lives its caller may still finish it, so nothing is decided.
+      // The lease lives at most fifteen seconds, so a slow run may not see it alive.
+      var early = Clock.offset(CLOCK, Duration.ofMinutes(-1));
+      var beforeExpiry = session.gs.teardown(session.accountRetirement(), early, true);
+      assertThatThrownBy(() -> beforeExpiry.end(original)).isInstanceOf(RuntimeException.class);
+      assertThat(beforeExpiry.resumeUnfinished()).isOne();
+      assertThat(session.executionStatus()).isEqualTo("AUTHORIZED");
+
+      var later = Clock.offset(CLOCK, Duration.ofHours(1));
+      var afterExpiry = session.gs.teardown(session.accountRetirement(), later, true);
+      assertThat(afterExpiry.resumeUnfinished()).isZero();
+      assertThat(session.executionStatus()).isEqualTo("CLOSED");
+      assertThat(session.transitionStatus()).isEqualTo("PROVISIONAL");
+      assertThat(session.gs.physicalSession()).containsExactly(candidate);
+      assertThat(afterExpiry.end(original))
+          .isEqualTo(
+              net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown.Outcome
+                  .NOT_ADMITTED);
+      // A delayed caller can no longer admit it.
+      assertThatThrownBy(session::complete).isInstanceOf(RuntimeException.class);
+      assertThat(session.gs.physicalSession()).containsExactly(candidate);
+      // Account has not aborted the original, so its character stays fenced.
+      assertThatThrownBy(() -> session.gs.prepareReturningAdmission("no-abort-proof"))
+          .isInstanceOf(RuntimeException.class);
+    }
+  }
+
+  @Test
+  void anIssuerCutoffRefusesAnAdmittedPlayerWithoutTouchingTheRetainedFinal() throws Exception {
+    try (Session session = session()) {
+      assertPhysicalSession(session.gs.physicalSession(), session.complete());
+      byte[] retained = session.gs.physicalSession();
+      var cutoff = session.gs.issuerCutoff();
+      String open = cutoff.readExistingOpen();
+      assertThat(cutoff.readExistingOpen()).isEqualTo(open);
+      assertThatThrownBy(cutoff::readExistingOpenWithoutRedis).isInstanceOf(RuntimeException.class);
+      assertThat(cutoff.readExistingOpen()).isEqualTo(open);
+
+      // The issuer-wide control moves first; this admission's own barrier is still physically OPEN.
+      cutoff.begin();
+      assertThatThrownBy(cutoff::readExistingOpen).isInstanceOf(RuntimeException.class);
+      cutoff.closeEveryTarget();
+      assertThatThrownBy(cutoff::readExistingOpen).isInstanceOf(RuntimeException.class);
+      assertThat(session.gs.physicalSession()).containsExactly(retained);
+      assertThat(session.transitionStatus()).isEqualTo("COMMITTED");
+    }
+  }
+
+  @Test
   void historicalFinalReceiptSettlesTheSameHoldAfterPhysicalFinalAndPreCommitSqlFailure()
       throws Exception {
     try (Session session = session()) {
@@ -3857,6 +3990,31 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               capacityRequest.identity().tenantId());
       return java.util.List.of(
           usage.get("held_units", Long.class), usage.get("used_units", Long.class));
+    }
+
+    private net.firedevops.firemud.gamesession.repository.CanonicalGameplayAdmittedTeardownOwner
+            .ReceiptDelivery
+        accountRetirement() {
+      return receipt ->
+          capacityClient.retireFinalized(
+              receipt,
+              net.firedevops.firemud.gamesession.OperationDeadline.start(
+                  CLOCK, CLOCK.millis() + 10_000L));
+    }
+
+    private String transitionStatus() {
+      return status("game_session_canonical_binding_transition");
+    }
+
+    private String executionStatus() {
+      return status("game_session_original_new_capacity_execution");
+    }
+
+    private String status(String table) {
+      return gs.dsl()
+          .fetchSingle(
+              "SELECT status FROM " + table + " WHERE transition_id = ?", gs.decisionId())
+          .get(0, String.class);
     }
 
     private String teardownState(UUID transitionId) {

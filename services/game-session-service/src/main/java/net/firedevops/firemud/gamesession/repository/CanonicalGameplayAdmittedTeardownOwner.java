@@ -74,7 +74,11 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
   @Override
   public Outcome end(UUID transitionId) {
     Work work = teardowns.read(transitionId);
-    if (work == null) return Outcome.NOT_ADMITTED;
+    if (work == null) {
+      if (!resolveFinal(transitionId)) return Outcome.NOT_ADMITTED;
+      work = teardowns.read(transitionId);
+      if (work == null) throw new IllegalStateException("Recovered FINAL has no retained admission");
+    }
     if (work.logoutId() == null) {
       // One admission has one logout identity, so concurrent LOGOUT, close and expiry agree.
       intents.prepare(
@@ -106,11 +110,37 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
   }
 
   /**
-   * Resumes every unfinished teardown and starts one for each admission whose session continuity is
-   * over. One stuck admission never holds back the others. Returns how many are left.
+   * Settles a dispatched FINAL whose caller, connection or process was lost, from the original's
+   * own retained identity and without its LOGIN credential. An applied FINAL is retained as the
+   * admission it already was. Only after the original lease has ended may the irreversible close be
+   * attempted; its owner refuses if FINAL ran, so a missing receipt never counts as a refusal.
+   * Returns true only for an admission. An outcome that is still unknown is thrown.
+   */
+  private boolean resolveFinal(UUID transitionId) {
+    var original = teardowns.readUnresolvedFinal(transitionId);
+    if (original == null || original.closed()) return false;
+    var request = original.execution().request();
+    var reservation = original.execution().reservation();
+    try {
+      sessions.retainCommittedBeforeCleanup(
+          request, reservation, clock.millis() + FENCE_LIMIT.toMillis());
+      return true;
+    } catch (RuntimeException notObserved) {
+      long now = clock.millis();
+      if (now < leaseExpiry(original.candidate())
+          || now < reservation.expiresAt().toEpochMilli()) throw notObserved;
+    }
+    sessions.closeOriginalAttempt(request, reservation);
+    return false;
+  }
+
+  /**
+   * Settles every lost FINAL, resumes every unfinished teardown, and starts one for each admission
+   * whose session continuity is over. One stuck original never holds back the others. Returns how
+   * many are left.
    */
   public int resumeUnfinished() {
-    int remaining = 0;
+    int remaining = resolveLostFinals();
     UUID after = new UUID(0, 0);
     while (true) {
       var page = teardowns.unfinished(clock.millis(), after, PAGE);
@@ -122,6 +152,28 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
         } catch (RuntimeException unresolved) {
           remaining++;
           LOG.warn("Admitted gameplay teardown will be retried", unresolved);
+        }
+      }
+      if (page.size() < PAGE) return remaining;
+      after = page.getLast();
+    }
+  }
+
+  private static long leaseExpiry(CanonicalGameplayOriginalNewCandidate candidate) {
+    return Long.parseLong((String) candidate.leaseEvidence().carrier().get("expiresAt"));
+  }
+
+  private int resolveLostFinals() {
+    int remaining = 0;
+    UUID after = new UUID(0, 0);
+    while (true) {
+      var page = teardowns.unresolvedFinals(after, PAGE);
+      for (UUID transitionId : page) {
+        try {
+          resolveFinal(transitionId);
+        } catch (RuntimeException unresolved) {
+          remaining++;
+          LOG.warn("Unresolved original FINAL will be retried", unresolved);
         }
       }
       if (page.size() < PAGE) return remaining;

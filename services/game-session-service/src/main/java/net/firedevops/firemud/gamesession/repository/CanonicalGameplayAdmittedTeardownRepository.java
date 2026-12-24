@@ -119,6 +119,64 @@ final class CanonicalGameplayAdmittedTeardownRepository {
   }
 
   /**
+   * The execution of an original whose dispatched FINAL has no retained outcome yet, or null. Its
+   * rows prove neither that FINAL ran nor that it did not.
+   */
+  @Nullable UnresolvedFinal readUnresolvedFinal(UUID transitionId) {
+    noAmbientTransaction();
+    Record row =
+        dsl.fetchOne(
+            """
+            SELECT t.original_new_candidate_bytes, e.canonical_execution, e.execution_digest,
+                   e.status
+              FROM game_session_canonical_binding_transition t
+              JOIN game_session_original_new_capacity_execution e
+                ON e.transition_id = t.transition_id
+             WHERE t.transition_id = ? AND t.admission_lease_kind = 'NEW_BINDING'
+               AND (e.status = 'CLOSED' OR (e.status <> 'COMMITTED' AND t.status = 'PROVISIONAL')
+                    OR (e.status = 'COMMITTED' AND t.status <> 'COMMITTED'))
+            """,
+            transitionId);
+    if (row == null) return null;
+    var candidate =
+        CanonicalGameplayOriginalNewCandidate.parseCanonical(
+            row.get("original_new_candidate_bytes", byte[].class));
+    var execution =
+        CanonicalGameplayRegionOwnerTransferRepository.decode(
+            row.get("canonical_execution", byte[].class));
+    if (!candidate.bindingDecisionId().equals(transitionId)
+        || !execution.transitionId().equals(transitionId)
+        || !execution.digest().equals(row.get("execution_digest", String.class))) {
+      throw conflict();
+    }
+    return new UnresolvedFinal(
+        candidate, execution, "CLOSED".equals(row.get("status", String.class)));
+  }
+
+  record UnresolvedFinal(
+      CanonicalGameplayOriginalNewCandidate candidate,
+      OriginalNewCapacityExecution execution,
+      boolean closed) {}
+
+  /** Keyset page of originals whose dispatched FINAL still has no retained outcome. */
+  List<UUID> unresolvedFinals(UUID after, int limit) {
+    noAmbientTransaction();
+    return dsl.fetch(
+            """
+            SELECT t.transition_id
+              FROM game_session_canonical_binding_transition t
+              JOIN game_session_original_new_capacity_execution e
+                ON e.transition_id = t.transition_id
+             WHERE t.status = 'PROVISIONAL' AND t.admission_lease_kind = 'NEW_BINDING'
+               AND e.status NOT IN ('COMMITTED', 'CLOSED') AND t.transition_id > ?
+             ORDER BY t.transition_id LIMIT ?
+            """,
+            after,
+            limit)
+        .getValues("transition_id", UUID.class);
+  }
+
+  /**
    * Keyset page of admissions still to end: closed ones whose receipt Account has not acknowledged,
    * and open ones whose session continuity is over.
    */
