@@ -37,6 +37,10 @@ final class FirstWalkFiles {
   /** Names the mounted path only, never its content. */
   private static IllegalStateException refused(String directory, String name) {
     return new IllegalStateException(
-        "First-walk file " + directory + "/" + name + " is missing, too large or outside its mount");
+        "First-walk file "
+            + directory
+            + "/"
+            + name
+            + " is missing, too large or outside its mount");
   }
 }

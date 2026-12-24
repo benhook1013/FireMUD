@@ -18,7 +18,9 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 
-/** Starts Automation Scripting's private publication listener in {@code playable-dev}. Default off. */
+/**
+ * Starts Automation Scripting's private publication listener in {@code playable-dev}. Default off.
+ */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = FirstWalkWorkload.ENABLED, havingValue = "true")
 class OrdinaryFirstWalkAutomationConfiguration {
@@ -51,9 +53,9 @@ class OrdinaryFirstWalkAutomationConfiguration {
                 workload.tracing(),
                 dsl,
                 meters,
+                FirstWalkWorkload.endpoint("account-service", FirstWalkPorts.ACCOUNT_PUBLICATION),
                 FirstWalkWorkload.endpoint(
-                    "account-service", FirstWalkPorts.ACCOUNT_PUBLICATION),
-                FirstWalkWorkload.endpoint("world-management-service", FirstWalkPorts.WORLD_AUTHORING),
+                    "world-management-service", FirstWalkPorts.WORLD_AUTHORING),
                 workload.tls())));
   }
 

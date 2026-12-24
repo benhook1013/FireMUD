@@ -423,7 +423,12 @@ public final class GrpcRequestBytePolicy {
   /** Game Session's read of the original movement dispatch, asked for by World before a move. */
   public static GrpcRequestBytePolicy ordinaryFirstWalkGameSessionMovementDispatch() {
     return new GrpcRequestBytePolicy(
-        net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatchReadServiceGrpc
+        net
+            .firedevops
+            .firemud
+            .gamesession
+            .v1
+            .CanonicalMovementDispatchReadServiceGrpc
             .getServiceDescriptor()
             .getMethods()
             .stream()

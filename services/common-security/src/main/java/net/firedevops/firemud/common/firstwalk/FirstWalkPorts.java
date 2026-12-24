@@ -1,6 +1,8 @@
 package net.firedevops.firemud.common.firstwalk;
 
-/** Fixed private listener ports of the playable-dev first walk; the installer uses the same table. */
+/**
+ * Fixed private listener ports of the playable-dev first walk; the installer uses the same table.
+ */
 public final class FirstWalkPorts {
   public static final int WORLD_AUTHORING = 17610;
   public static final int WORLD_LAUNCH = 17611;

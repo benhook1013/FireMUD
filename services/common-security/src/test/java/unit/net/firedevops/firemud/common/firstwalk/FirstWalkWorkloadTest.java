@@ -53,8 +53,9 @@ class FirstWalkWorkloadTest {
             if (pair[0].equals("spring.profiles.active")) environment.setActiveProfiles(pair[1]);
             else environment.setProperty(pair[0], pair[1]);
           }
-          assertThatThrownBy(() -> require(environment, WORLD)).as(name).isInstanceOf(
-              RuntimeException.class);
+          assertThatThrownBy(() -> require(environment, WORLD))
+              .as(name)
+              .isInstanceOf(RuntimeException.class);
         });
     var disabled = environment();
     disabled.setProperty(FirstWalkWorkload.ENABLED, "false");

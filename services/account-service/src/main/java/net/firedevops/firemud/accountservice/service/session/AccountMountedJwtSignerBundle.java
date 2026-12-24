@@ -67,8 +67,6 @@ public final class AccountMountedJwtSignerBundle {
   private static final int CHALLENGE_NONCE_BYTES = 32;
   private static final SecureRandom CHALLENGE_RANDOM = new SecureRandom();
   private static final String ALGORITHM = "RS256";
-  private static final Path PRIVATE_BUNDLE_FILE = Path.of("current.key");
-  private static final Path PUBLIC_JWKS_FILE = Path.of("jwks.json");
   static final String READINESS_CANARY_PROFILE = "account-jwt-readiness-canary";
   static final String READINESS_CANARY_TYPE = "account_jwt_readiness_canary";
   static final String READINESS_CANARY_AUDIENCE = "firemud-account-jwt-readiness";
@@ -648,30 +646,6 @@ public final class AccountMountedJwtSignerBundle {
       }
     }
     return value;
-  }
-
-  /** Loads and proves one mounted signer by its own recorded identity; it signs nothing. */
-  static LoadedSignerMaterial load(Path privateMountRoot, Path publicMountRoot) {
-    byte[] privateBytes = null;
-    try {
-      privateBytes =
-          readBounded(
-              resolveMountedFile(privateMountRoot, PRIVATE_BUNDLE_FILE), MAX_PRIVATE_BUNDLE_BYTES);
-      var identity = parsePrivateBundle(privateBytes).identity();
-      var verified =
-          readAndVerifyMounted(
-              privateMountRoot, PRIVATE_BUNDLE_FILE, publicMountRoot, PUBLIC_JWKS_FILE, identity);
-      return new LoadedSignerMaterial(
-          identity,
-          verified.privateKey(),
-          verified.publicKey(),
-          privateMountRoot,
-          publicMountRoot);
-    } catch (IOException unreadable) {
-      throw invalid();
-    } finally {
-      wipe(privateBytes);
-    }
   }
 
   private static VerifiedMountedSigner readAndVerifyMounted(

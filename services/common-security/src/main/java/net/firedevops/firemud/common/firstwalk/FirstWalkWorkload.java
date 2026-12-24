@@ -173,8 +173,7 @@ public final class FirstWalkWorkload {
   public FirstWalkAuthoredTarget target() {
     var target =
         FirstWalkAuthoredTarget.parse(
-            FirstWalkFiles.read(
-                root, "target", "target.json", FirstWalkAuthoredTarget.MAX_BYTES),
+            FirstWalkFiles.read(root, "target", "target.json", FirstWalkAuthoredTarget.MAX_BYTES),
             setting("target-sha256"));
     if (!target.clusterUid().equals(uuidSetting("cluster-uid"))
         || !target.namespaceUid().equals(uuidSetting("namespace-uid"))
@@ -215,6 +214,30 @@ public final class FirstWalkWorkload {
     return directory;
   }
 
+  /**
+   * The password of one mounted ACL user, only when {@code username} beside it is exactly {@code
+   * expectedUser}. The caller wipes it.
+   */
+  public char[] password(String directory, String expectedUser) {
+    if (!expectedUser.equals(
+        new String(file(directory, "username", 128), StandardCharsets.US_ASCII))) {
+      throw refused(directory + "/username is not " + expectedUser);
+    }
+    byte[] raw = file(directory, "password", 4096);
+    var password = new char[raw.length];
+    boolean printable = raw.length > 0;
+    for (int i = 0; i < raw.length; i++) {
+      printable &= raw[i] > 32 && raw[i] < 127;
+      password[i] = (char) raw[i];
+    }
+    Arrays.fill(raw, (byte) 0);
+    if (!printable) {
+      Arrays.fill(password, '\0');
+      throw refused(directory + "/password must be printable ASCII without spaces");
+    }
+    return password;
+  }
+
   /** This Pod's UID from the Downward API. */
   public UUID podUid() {
     return uuid(new String(file("pod", "uid", 36), StandardCharsets.US_ASCII), "pod/uid");
@@ -250,8 +273,7 @@ public final class FirstWalkWorkload {
 
   private static X509Certificate single(byte[] pem) throws GeneralSecurityException {
     var certificates =
-        CertificateFactory.getInstance("X.509")
-            .generateCertificates(new ByteArrayInputStream(pem));
+        CertificateFactory.getInstance("X.509").generateCertificates(new ByteArrayInputStream(pem));
     if (certificates.size() != 1
         || !(certificates.iterator().next() instanceof X509Certificate certificate)) {
       throw new GeneralSecurityException("Exactly one certificate required");

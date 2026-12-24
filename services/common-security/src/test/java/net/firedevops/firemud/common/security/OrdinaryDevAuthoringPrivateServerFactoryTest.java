@@ -81,6 +81,9 @@ import net.firedevops.firemud.gamelogic.v1.GameLogicGameplayRuleIntakeTerminalRe
 import net.firedevops.firemud.gamelogic.v1.GameLogicServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.AccountInitialAdmissionSettlementReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalInitialAdmissionOwnerProofReadServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatchReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalPlayerMovementServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.HistoricalOriginalStartSessionOwnerEvidenceReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.OriginalStartSessionCurrentAttemptReadServiceGrpc;
@@ -130,7 +133,10 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                       case GDS_TENANT_CREATION -> 4096;
                       case GDS_DRAFT_SOURCE_DELIVERY ->
                           DevInitialDraftSourceDeliveryGrpcCodec.MAX_REQUEST_WIRE_BYTES;
-                      case WORLD_FIRST_WALK_READ, GDS_FIRST_WALK_LAUNCH_READ ->
+                      case WORLD_FIRST_WALK_READ,
+                          WORLD_FIRST_WALK_PLAYER,
+                          GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH,
+                          GDS_FIRST_WALK_LAUNCH_READ ->
                           GrpcRequestBytePolicy.ORDINARY_MAXIMUM_BYTES;
                       case WORLD_FIRST_WALK_LAUNCH ->
                           WorldOriginalStartSessionActivationTerminalReadGrpcCodec
@@ -219,6 +225,20 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               WorldFirstWalkInstanceReadServiceGrpc.getReadCurrentFirstWalkInstanceMethod(),
               WorldFirstWalkIssuerCohortReadServiceGrpc
                   .getReadCurrentFirstWalkIssuerCohortMethod());
+      case WORLD_FIRST_WALK_PLAYER ->
+          List.of(
+              CanonicalInitialPlayerLocationServiceGrpc.getPlaceInitialPlayerMethod(),
+              CanonicalInitialPlayerLocationServiceGrpc.getReadInitialPlayerLocationMethod(),
+              CanonicalInitialPlayerLocationServiceGrpc.getReadInitialPlayerLocationRegionMethod(),
+              CanonicalInitialPlayerLocationServiceGrpc
+                  .getReadCurrentPlacedPlayerLocationMethod(),
+              CanonicalPlayerMovementServiceGrpc.getReadMovementRouteMethod(),
+              CanonicalPlayerMovementServiceGrpc.getReadMovementReceiptMethod(),
+              CanonicalPlayerMovementServiceGrpc.getCommitMovementMethod());
+      case GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH ->
+          List.of(
+              CanonicalMovementDispatchReadServiceGrpc
+                  .getVerifyPendingMovementDispatchMethod());
       case WORLD_FIRST_WALK_LAUNCH ->
           List.of(
               WorldCanonicalInstancePreparationServiceGrpc.getPrepareCanonicalWorldInstanceMethod(),

@@ -51,9 +51,9 @@ class OrdinaryFirstWalkEntityConfiguration {
                 workload.tracing(),
                 dsl,
                 meters,
+                FirstWalkWorkload.endpoint("account-service", FirstWalkPorts.ACCOUNT_PUBLICATION),
                 FirstWalkWorkload.endpoint(
-                    "account-service", FirstWalkPorts.ACCOUNT_PUBLICATION),
-                FirstWalkWorkload.endpoint("world-management-service", FirstWalkPorts.WORLD_AUTHORING),
+                    "world-management-service", FirstWalkPorts.WORLD_AUTHORING),
                 workload.tls())));
   }
 

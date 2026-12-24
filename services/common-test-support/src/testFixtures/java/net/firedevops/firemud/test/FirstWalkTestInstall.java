@@ -108,7 +108,7 @@ public final class FirstWalkTestInstall {
   /** One RSA signer in the mounted {@code account-signer} layout. */
   public FirstWalkTestInstall accountSigner(String kid) throws Exception {
     var generator = KeyPairGenerator.getInstance("RSA");
-    generator.initialize(2048);
+    generator.initialize(3072);
     var pair = generator.generateKeyPair();
     write("account-signer/kid", kid);
     write("account-signer/private.pem", pem("PRIVATE KEY", pair.getPrivate().getEncoded()));
@@ -151,8 +151,7 @@ public final class FirstWalkTestInstall {
         "the fixture as well", List.of("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true"));
     changes.put(
         "a run-owned profile", List.of("spring.profiles.active=run-owned-kind-runtime-catalog"));
-    changes.put(
-        "a test data seeder", List.of("firemud.smoke.seed-demo-runtime.enabled=true"));
+    changes.put("a test data seeder", List.of("firemud.smoke.seed-demo-runtime.enabled=true"));
     return changes;
   }
 
