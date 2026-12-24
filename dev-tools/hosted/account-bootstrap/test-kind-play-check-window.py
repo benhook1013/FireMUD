@@ -296,7 +296,16 @@ class PlayCheckWindowTest(unittest.TestCase):
     def test_region_is_read_in_full_before_play_and_again_at_close(self):
         (self.root / "coordination-hold").mkdir()
         actor, provisional = {"actor": "exact"}, Event()
-        observed = Mock()
+        tag = "r1-" + "-".join(("1" * 32, "2" * 32, "3" * 32))
+        observed = Mock(
+            coordination_key_types=((f"tick:{{{tag}}}:meta", "none"),
+                                    (f"tick-executor-lease:{{{tag}}}", "none"),
+                                    (f"tick:{{{tag}}}:session-binding:42", "none")),
+            cache_key_types=tuple((key, "none") for key in (
+                "queue", "pending", "command-index", "command-index-ready", "mutation-lock", "lock",
+            )),
+            durable_work=(("commands", False),),
+        )
 
         def receipt(*_):
             if not provisional.is_set():
