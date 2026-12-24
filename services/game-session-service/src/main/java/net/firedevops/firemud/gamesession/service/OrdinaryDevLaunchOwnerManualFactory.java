@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.service;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -52,6 +53,9 @@ public final class OrdinaryDevLaunchOwnerManualFactory {
    * Where each owner's closed private listener for this launch is. World's registration reads and
    * Account's operator authority are separate listeners from the other calls to the same service.
    */
+  @SuppressFBWarnings(
+      value = {"EI_EXPOSE_REP", "EI_EXPOSE_REP2"},
+      justification = "Bound Spring endpoint settings are shared by reference and only read here.")
   public record Endpoints(
       ServiceEndpointsProperties gameDesign,
       ServiceEndpointsProperties world,

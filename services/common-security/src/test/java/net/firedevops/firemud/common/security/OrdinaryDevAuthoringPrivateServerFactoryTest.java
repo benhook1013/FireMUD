@@ -44,6 +44,7 @@ import net.firedevops.firemud.common.account.startsession.AccountStartSessionAct
 import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DraftTerminalReadGrpcLimits;
+import net.firedevops.firemud.common.authoring.OrdinaryDevPreseededAssignmentWire;
 import net.firedevops.firemud.common.automation.sourceintake.AutomationSelectedSourceIntakeCommandGrpcCodec;
 import net.firedevops.firemud.common.entity.sourceintake.EntitySelectedSourceIntakeCommandGrpcCodec;
 import net.firedevops.firemud.common.gamelogic.GameLogicIntakeRetainProtoCodec;
@@ -55,10 +56,14 @@ import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.publication.AccountSelectedPublicationSettlementGrpcCodec;
 import net.firedevops.firemud.common.publication.SelectedOwnerWorldInventoryReadEvidence;
+import net.firedevops.firemud.common.world.CanonicalGameplayRosterReferenceEvidence;
 import net.firedevops.firemud.common.world.WorldOriginalStartSessionActivationTerminalReadGrpcCodec;
+import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignmentServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.EntityManagementServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.EntitySelectedSourceIntakeCommandServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.EntitySelectedSourceIntakeTerminalReadServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldVersionStateServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftSourceDeliveryServiceGrpc;
@@ -80,6 +85,8 @@ import net.firedevops.firemud.gamelogic.v1.GameLogicGameplayRuleIntakeServiceGrp
 import net.firedevops.firemud.gamelogic.v1.GameLogicGameplayRuleIntakeTerminalReadServiceGrpc;
 import net.firedevops.firemud.gamelogic.v1.GameLogicServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.AccountInitialAdmissionSettlementReadServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.CanonicalGameplayAdmissionDecisionReadServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.CanonicalGameplayRosterOwnerReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalInitialAdmissionOwnerProofReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatchReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
@@ -158,6 +165,11 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                           EntitySelectedSourceIntakeCommandGrpcCodec.MAX_REQUEST_WIRE_BYTES;
                       case AUTOMATION_PUBLICATION ->
                           AutomationSelectedSourceIntakeCommandGrpcCodec.MAX_REQUEST_WIRE_BYTES;
+                      case ENTITY_PRESEEDED_ASSIGNMENT ->
+                          OrdinaryDevPreseededAssignmentWire.MAX_WIRE_BYTES;
+                      case GAME_SESSION_PRESEEDED_ROSTER_READ ->
+                          CanonicalGameplayRosterReferenceEvidence.MAX_REQUEST_BYTES;
+                      case GAME_SESSION_ASSIGNMENT_SOURCE_READ -> 16 * 1024;
                     };
                 assertThat(actual.transportMaximumBytes()).isEqualTo(maximum);
                 assertThat(arguments.get(6)).isEqualTo(maximum);
@@ -357,6 +369,32 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               AutomationSelectedSourceIntakeTerminalReadServiceGrpc
                   .getReadSelectedSourceIntakeTerminalMethod(),
               AutomationScriptingServiceGrpc.getGetDraftDesignDigestMethod());
+      case ENTITY_PRESEEDED_ASSIGNMENT ->
+          List.of(
+              OrdinaryDevPreseededActorAssignmentServiceGrpc.getAssignPreseededActorMethod(),
+              OrdinaryDevPreseededActorAssignmentServiceGrpc.getReadAssignmentReceiptMethod(),
+              OrdinaryDevPreseededActorAssignmentServiceGrpc.getResolveExpiredAssignmentMethod(),
+              OrdinaryDevPreseededActorAssignmentServiceGrpc.getReadAssignmentOutcomeMethod(),
+              CanonicalPreseededActorAssignmentServiceGrpc
+                  .getReadPreseededActorRuntimeReferenceMethod(),
+              CanonicalPreseededActorAssignmentServiceGrpc
+                  .getReadPreseededActorAssignmentReceiptMethod(),
+              CanonicalGameplayRosterServiceGrpc.getListPreseededRosterMethod(),
+              CanonicalGameplayRosterServiceGrpc.getReadSelectedPreseededAssignmentMethod());
+      case GAME_SESSION_PRESEEDED_ROSTER_READ ->
+          List.of(
+              CanonicalGameplayRosterOwnerReadServiceGrpc
+                  .getGetCanonicalGameplayRosterOwnerReadMethod(),
+              CanonicalGameplayRosterOwnerReadServiceGrpc
+                  .getGetPreseededActorAssignmentOwnerReadMethod(),
+              CanonicalGameplayRosterOwnerReadServiceGrpc
+                  .getGetCanonicalGameplayRosterReferenceMethod());
+      case GAME_SESSION_ASSIGNMENT_SOURCE_READ ->
+          List.of(
+              CanonicalGameplayAdmissionDecisionReadServiceGrpc
+                  .getListVisiblePublicProductionAdmissionTargetsMethod(),
+              CanonicalGameplayAdmissionDecisionReadServiceGrpc
+                  .getGetPublishedRealmAdmissionOwnerReadMethod());
     };
   }
 

@@ -61,7 +61,7 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
   }
 
   @SuppressFBWarnings(
-      value = {"EI_EXPOSE_REP2", "CT_CONSTRUCTOR_THROW"},
+      value = "EI_EXPOSE_REP2",
       justification = "The installation owns and shares the Redis client; the class is final.")
   OrdinaryFirstWalkIssuerCurrentness(CohortSource world, PinnedRedisClient redis, Path podUid) {
     this.world = Objects.requireNonNull(world);

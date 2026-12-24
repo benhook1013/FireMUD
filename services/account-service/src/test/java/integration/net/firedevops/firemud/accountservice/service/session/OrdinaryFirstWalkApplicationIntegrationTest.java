@@ -6,7 +6,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import net.firedevops.firemud.accountservice.AccountServiceApplication;
 import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding;
-import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
 import net.firedevops.firemud.test.FirstWalkTestInstall;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
@@ -69,7 +68,8 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
   }
 
   @MockitoBean private AccountControlUiSignerOwner controlUiSigner;
-  @MockitoBean private AccountHostedTermsService terms;
+  @MockitoBean(answers = org.mockito.Answers.RETURNS_DEEP_STUBS)
+  private AccountDevCreatorTermsInstallation creatorTerms;
   @MockitoBean private AccountCredentialAbuseService abuse;
   @MockitoBean private AccountTenantCreationAdmissionCoordinationQualification qualification;
   @MockitoBean private AccountStartSessionOperatorAuthorizationService startSession;

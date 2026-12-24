@@ -1,6 +1,5 @@
 package net.firedevops.firemud.gamesession.repository;
 
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -69,9 +68,6 @@ final class OrdinaryFirstWalkInitialAccountBarrierObservationSource {
    * @param privateOwner the private directory with {@code coordination.sock}, {@code trust.json}
    *     and {@code expected-digest}
    */
-  @SuppressFBWarnings(
-      value = "CT_CONSTRUCTOR_THROW",
-      justification = "The class is final and holds no partially constructed authority.")
   OrdinaryFirstWalkInitialAccountBarrierObservationSource(
       String namespace,
       DSLContext dsl,

@@ -38,7 +38,7 @@ public final class OrdinaryFirstWalkIssuerBootstrap {
    * @param account Account's issuer source client for the {@code playable-dev} workload
    */
   @SuppressFBWarnings(
-      value = {"EI_EXPOSE_REP2", "CT_CONSTRUCTOR_THROW"},
+      value = "EI_EXPOSE_REP2",
       justification = "The injected DSL context owns the issuer transactions; the class is final.")
   public OrdinaryFirstWalkIssuerBootstrap(
       String namespace,

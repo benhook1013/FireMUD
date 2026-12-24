@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.service;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -78,6 +79,10 @@ public final class OrdinaryDevLaunchOwner {
       new GameSessionWorldCanonicalLifecycleVerifier();
 
   /** Game Session's own owners and local services. */
+  @SuppressFBWarnings(
+      value = {"EI_EXPOSE_REP", "EI_EXPOSE_REP2"},
+      justification =
+          "The carried owners are shared services; the launch owner uses these instances.")
   public record Repositories(
       OrdinaryFirstWalkLaunchRepository launches,
       GameSessionStartSessionOperatorAttemptRepository attempts,
@@ -92,6 +97,10 @@ public final class OrdinaryDevLaunchOwner {
       ProtectedCanonicalInitialAdmissionCoordinator admissions) {}
 
   /** Pinned clients of the other owners. */
+  @SuppressFBWarnings(
+      value = {"EI_EXPOSE_REP", "EI_EXPOSE_REP2"},
+      justification =
+          "The carried owners are shared services; the launch owner uses these instances.")
   public record Clients(
       AuthoredWorldSourceClient sources,
       GameDesignFreshTenantCreationClient tenants,
