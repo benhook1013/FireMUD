@@ -494,15 +494,48 @@ class AccountTenantCreationCompletionOwnerTest {
             Mockito.eq(f.receipt));
     verify(refusals).provision(f.tenant, 16);
     verifyNoInteractions(f.owners);
-    clearInvocations(demos, refusals);
-    assertThat(f.completeDev(policy).payload()).isEqualTo(result.payload());
-    verifyNoInteractions(demos, refusals, f.owners);
+    clearInvocations(
+        demos,
+        refusals,
+        f.identities,
+        f.generations,
+        f.bootstraps,
+        f.parties,
+        f.owners,
+        f.reauth,
+        f.audits,
+        f.actors);
+    var replay = f.completeDev(policy);
+    assertThat(replay.state()).isEqualTo(AccountTenantCreationCompletionOwner.State.COMPLETED);
+    assertThat(replay.payload()).isEqualTo(result.payload());
+    assertThat(replay.digest()).isEqualTo(result.digest());
+    verifyNoInteractions(
+        demos,
+        refusals,
+        f.identities,
+        f.generations,
+        f.bootstraps,
+        f.parties,
+        f.owners,
+        f.reauth,
+        f.audits,
+        f.actors);
     var changed =
         new AccountDevNonpaidCompletionPolicy(true, "playable-dev", quotas, 16, demos, refusals)
             .operation(UUID.randomUUID(), f.operation);
     assertThatThrownBy(() -> f.completeDev(changed)).isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(f::complete).isInstanceOf(IllegalStateException.class);
-    verifyNoInteractions(demos, refusals, f.owners);
+    verifyNoInteractions(
+        demos,
+        refusals,
+        f.identities,
+        f.generations,
+        f.bootstraps,
+        f.parties,
+        f.owners,
+        f.reauth,
+        f.audits,
+        f.actors);
   }
 
   @Test
