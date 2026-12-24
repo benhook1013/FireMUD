@@ -99,6 +99,7 @@ public final class InstalledFixtureOriginalNewCandidate {
         || !login.evidence().accountId().toString().equals(placement.getCanonicalAccountUuid())) {
       throw unavailable();
     }
+    attempt.requireOriginalScope(target, placement);
     if (attempt.prepared != null) {
       if (!placement.equals(attempt.preparedPlacement)
           || !target.equals(attempt.prepared.targetEvidence())
@@ -250,6 +251,8 @@ public final class InstalledFixtureOriginalNewCandidate {
     private final UUID sessionId = UUID.randomUUID();
     private final UUID capacityAttemptId = UUID.randomUUID();
     private TenantCapacityAdmission.Request capacity;
+    private CanonicalPlayableTarget originalTarget;
+    private CanonicalInitialPlayerLocationRequest originalPlacement;
 
     private CanonicalGameplayRegionLeaseOwner.Installation installation;
     private CanonicalGameplayAdmissionDecision prepared;
@@ -265,6 +268,26 @@ public final class InstalledFixtureOriginalNewCandidate {
 
     public static Attempt create() {
       return new Attempt();
+    }
+
+    /**
+     * Pins the original PLAY before its first owner request. Even an unavailable reply might have
+     * left effects, so a changed selection cannot replace or reuse these request identities.
+     */
+    public synchronized void requireOriginalScope(
+        CanonicalPlayableTarget target, CanonicalInitialPlayerLocationRequest placement) {
+      Objects.requireNonNull(target);
+      Objects.requireNonNull(placement);
+      if (originalTarget == null) {
+        originalTarget = target;
+        originalPlacement = placement;
+      } else if (!originalTarget.equals(target) || !originalPlacement.equals(placement)) {
+        throw unavailable();
+      }
+    }
+
+    public synchronized boolean matchesOriginalTarget(CanonicalPlayableTarget target) {
+      return originalTarget == null || originalTarget.equals(target);
     }
 
     public UUID requestId() {
