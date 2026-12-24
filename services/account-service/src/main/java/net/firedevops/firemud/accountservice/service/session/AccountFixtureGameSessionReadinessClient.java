@@ -137,7 +137,7 @@ public final class AccountFixtureGameSessionReadinessClient
       var result =
           GameSessionJwtReadinessReceiverServiceGrpc.newBlockingStub(channel)
               // A run-owned receiver reads current Pod and JWKS evidence before replying.
-              .withDeadlineAfter(10, TimeUnit.SECONDS)
+              .withDeadlineAfter(20, TimeUnit.SECONDS)
               .receiveReadinessProbe(
                   ReceiveReadinessProbeRequest.newBuilder()
                       .setSchemaVersion(1)
@@ -146,7 +146,9 @@ public final class AccountFixtureGameSessionReadinessClient
                       .build());
       return acceptance(invocation, coordinates, result);
     } catch (RuntimeException | javax.net.ssl.SSLException unavailable) {
-      throw new ReceiverUnavailableException();
+      var failure = new ReceiverUnavailableException();
+      failure.initCause(unavailable);
+      throw failure;
     } finally {
       if (channel != null) {
         channel.shutdownNow();

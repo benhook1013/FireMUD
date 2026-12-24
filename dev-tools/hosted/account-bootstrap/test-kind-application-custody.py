@@ -1,6 +1,5 @@
 import hashlib
 import threading
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -20,6 +19,24 @@ ARTIFACT = b'{"disposableTest":true}\n'
 PIN = "sha256:" + hashlib.sha256(ARTIFACT).hexdigest()
 NS = "run-fixture"
 IMAGE = "example.invalid/fixture@" + PIN
+
+
+class ObservedLock:
+    """Report when enough callers have reached a lock; require_current notes its asking time before that."""
+
+    def __init__(self, lock, expected, reached):
+        self.lock, self.expected, self.reached = lock, expected, reached
+        self.count, self.count_lock = 0, threading.Lock()
+
+    def __enter__(self):
+        with self.count_lock:
+            self.count += 1
+            if self.count == self.expected:
+                self.reached.set()
+        return self.lock.__enter__()
+
+    def __exit__(self, *exc):
+        return self.lock.__exit__(*exc)
 
 
 class FixtureApplicationCustodyTest(unittest.TestCase):
@@ -187,16 +204,13 @@ class FixtureApplicationCustodyTest(unittest.TestCase):
                 with ThreadPoolExecutor(max_workers=4) as callers:
                     first = callers.submit(custody.require_current)
                     self.assertTrue(running.wait(5))
-                    asked = threading.Barrier(4)
-
-                    def ask(*, together=asked, owner=custody):
-                        together.wait(5)
-                        owner.require_current()
-
-                    queued = [callers.submit(ask) for _ in range(3)]
-                    asked.wait(5)
-                    time.sleep(0.1)
-                    release.set()
+                    registered = threading.Event()
+                    custody._lock = ObservedLock(custody._lock, 3, registered)
+                    try:
+                        queued = [callers.submit(custody.require_current) for _ in range(3)]
+                        self.assertTrue(registered.wait(5))
+                    finally:
+                        release.set()
                     first.result(5)
                     refused = [type(call.exception(5)) for call in queued]
                 self.assertEqual(len(checks), 3)

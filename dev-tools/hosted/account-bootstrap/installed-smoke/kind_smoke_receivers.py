@@ -1120,6 +1120,13 @@ def deliver():
         raise RuntimeError("The authenticated delivery did not retain both real validator receipts")
 
 
+def readiness_failure_details(logs):
+    """Keep only Account's bounded failure fields, never arbitrary log contents."""
+    return list(dict.fromkeys(re.findall(
+        r"Installed readiness ((?:delivery failed phase=[a-z-]+ error=[A-Za-z][A-Za-z0-9_.$]+)"
+        r"|(?:probe failed validator=[a-z-]+ status=[A-Za-z_]+ elapsed_ms=[0-9]+))", logs)))
+
+
 def report_readiness_delivery_failure(sql, plan, name, before):
     operation = UUID(plan["operation_id"])
     digest = plan["plan_digest"]
@@ -1148,11 +1155,9 @@ def report_readiness_delivery_failure(sql, plan, name, before):
         if (current["metadata"]["uid"], container.get("containerID")) != before:
             print("The exact Account receiver changed during readiness delivery.", file=sys.stderr)
             return
-        logs = run(kube + ["-n", ns, "logs", name, "--since=2m", "--limit-bytes=32768"])
-        # Keep Account's bounded exception class without replaying arbitrary log contents.
-        failures = re.findall(r"Installed readiness delivery failed: ([A-Za-z][A-Za-z0-9_.$]+)", logs)
-        if failures:
-            print("Account readiness delivery failure types: " + ", ".join(dict.fromkeys(failures)), file=sys.stderr)
+        logs = run(kube + ["-n", ns, "logs", name, "--since=2m", "--tail=400"])
+        for detail in readiness_failure_details(logs):
+            print(f"Account readiness {detail}", file=sys.stderr)
     except (RuntimeError, subprocess.TimeoutExpired):
         print("The exact Account readiness failure log was unavailable.", file=sys.stderr)
 
