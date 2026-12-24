@@ -200,6 +200,16 @@ public final class WorldCanonicalInstancePreparationService {
           "Canonical World preparation has no authenticated Account participation verifier");
     }
     operationInput.requireMatches(input, input.gameSessionReadEvidence().targetNamespace());
+    if (settlement != null) {
+      // Account closes the participation as soon as this preparation commits, so a lost reply can
+      // never acquire it again. The retained operation is settled and read back instead, after the
+      // same authenticated Account and Game Session recovery reads as any other terminal read.
+      var retained = repository.readRetainedCommittedIdentity(input, operationInput);
+      if (retained.isPresent()) {
+        settlePrepared(retained.orElseThrow());
+        return repository.readCommittedResult(input, retained.orElseThrow());
+      }
+    }
     // This candidate only skips preflight, never Account authentication or the exact retained read.
     if (!repository.hasRetainedCommittedCandidate(input, operationInput)) {
       if (firstWalkRegistry != null) {

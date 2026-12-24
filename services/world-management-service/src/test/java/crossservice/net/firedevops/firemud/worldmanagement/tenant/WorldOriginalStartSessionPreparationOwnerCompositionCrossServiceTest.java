@@ -5477,7 +5477,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           "registry/world-management-service@sha256:" + "a".repeat(64),
           UUID.fromString("00000000-0000-0000-0000-0000000001f4"));
 
-  private static byte[] firstWalkArtifact(UUID artifactId) {
+  static byte[] firstWalkArtifact(UUID artifactId) {
     try (var input =
         WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.class
             .getResourceAsStream("/controlled-first-walk-installation.json")) {

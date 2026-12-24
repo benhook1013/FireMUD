@@ -4,6 +4,7 @@ import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSe
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.controlledSource;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.database;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.digestService;
+import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.firstWalkArtifact;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.publishWorld;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.rows;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.templateRead;
@@ -49,6 +50,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiOriginalOrderFixture;
 import net.firedevops.firemud.accountservice.service.session.AccountOrdinaryDevLaunchProtectionRegistration;
@@ -242,6 +244,53 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       launch.assertCommitted(result);
       assertThat(launch.owner().continueRetained(launch.request)).isEqualTo(result);
     }
+  }
+
+  /**
+   * Restarting before the template pin leaves only the live claim able to continue, and without the
+   * current World registration no instance starts, activates or opens.
+   */
+  @Test
+  void launchRefusesALostClaimAndAMissingRegistrationWithoutOpeningAnything() throws Exception {
+    var channels = new LossyChannels();
+    try (var launch = new Composition(temporary, channels)) {
+      channels.loseFirstReplyOf("ReadStartSessionTemplateAssociation");
+      assertThatThrownBy(() -> launch.owner().launch(launch.claim, launch.request))
+          .hasMessageContaining("reply lost");
+      launch.restartGameSession();
+      assertThatThrownBy(() -> launch.owner().continueRetained(launch.request))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("reconciliation only");
+
+      launch.revokeRegistration();
+      assertThatThrownBy(() -> launch.owner().launch(launch.claim, launch.request))
+          .isInstanceOf(RuntimeException.class);
+      assertThat(count(launch.gameSession, "game_instances")).isZero();
+      assertThat(count(launch.world, "world_instance")).isZero();
+
+      launch.world.firstWalk().register(firstWalkArtifact(UUID.randomUUID()));
+      channels.loseFirstReplyOf("PrepareCanonicalWorldInstance");
+      assertThatThrownBy(() -> launch.owner().launch(launch.claim, launch.request))
+          .hasMessageContaining("reply lost");
+      launch.revokeRegistration();
+      assertThatThrownBy(() -> launch.owner().continueRetained(launch.request))
+          .isInstanceOf(RuntimeException.class);
+      assertThat(
+              launch
+                  .world
+                  .dsl()
+                  .fetchSingle("SELECT status FROM world_instance")
+                  .get(0, String.class))
+          .isNotEqualTo("ACTIVE");
+      assertThat(count(launch.gameSession, "gameplay_admission_pointer")).isZero();
+
+      launch.world.firstWalk().register(firstWalkArtifact(UUID.randomUUID()));
+      launch.assertCommitted(launch.owner().continueRetained(launch.request));
+    }
+  }
+
+  private static long count(Database database, String table) {
+    return database.dsl().fetchSingle("SELECT count(*) FROM " + table).get(0, Long.class);
   }
 
   private static final Set<String> REMOTE_STEPS =
@@ -611,6 +660,11 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           activationSettlement);
     }
 
+    private void revokeRegistration() {
+      var current = world.firstWalk().current().identity();
+      world.firstWalk().revoke(current.revision(), current.digest());
+    }
+
     private boolean templatePinned() {
       return count(gameSession, "game_session_start_session_template_association_pin") == 1L;
     }
@@ -674,10 +728,6 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                   "game_session_ordinary_first_walk_launch"));
       result.putAll(rows(world.dsl(), "world_instance", "initial_admission_bind_hold"));
       return result;
-    }
-
-    private static long count(Database database, String table) {
-      return database.dsl().fetchSingle("SELECT count(*) FROM " + table).get(0, Long.class);
     }
 
     private CommonGrpcClientProperties client(String service) throws Exception {
@@ -959,10 +1009,14 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    */
   private static final class LossyChannels extends GrpcChannelFactory {
     private final Set<String> lost = ConcurrentHashMap.newKeySet();
-    private volatile boolean losing;
+    private volatile Predicate<String> losing = method -> false;
 
     private void loseFirstReplies() {
-      losing = true;
+      losing = method -> true;
+    }
+
+    private void loseFirstReplyOf(String chosen) {
+      losing = chosen::equals;
     }
 
     @Override
@@ -1052,7 +1106,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                   public void onClose(Status status, Metadata trailers) {
                     if (reply != null
                         && status.isOk()
-                        && losing
+                        && losing.test(method.getBareMethodName())
                         && lost.add(method.getBareMethodName())) {
                       super.onClose(
                           Status.UNAVAILABLE.withDescription("reply lost"), new Metadata());
