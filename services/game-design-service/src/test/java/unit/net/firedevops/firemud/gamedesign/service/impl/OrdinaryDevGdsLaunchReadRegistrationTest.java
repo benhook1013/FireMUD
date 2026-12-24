@@ -69,12 +69,13 @@ class OrdinaryDevGdsLaunchReadRegistrationTest {
   @Test
   void onlyWorldReachesTheGuardedCompleteBindingAndGameSessionReadsItsOwnLaunch() throws Exception {
     var stub = GameDesignServiceGrpc.newBlockingStub(channel());
-    doAnswer(call -> {
-          StreamObserver<GetCompleteLaunchBindingResponse> observer = call.getArgument(1);
-          observer.onNext(GetCompleteLaunchBindingResponse.getDefaultInstance());
-          observer.onCompleted();
-          return null;
-        })
+    doAnswer(
+            call -> {
+              StreamObserver<GetCompleteLaunchBindingResponse> observer = call.getArgument(1);
+              observer.onNext(GetCompleteLaunchBindingResponse.getDefaultInstance());
+              observer.onCompleted();
+              return null;
+            })
         .when(gameDesign)
         .getCompleteLaunchBinding(any(), any());
 

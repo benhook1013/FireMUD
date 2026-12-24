@@ -22,6 +22,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
+import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
@@ -134,6 +135,43 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
   }
 
   @Test
+  void anAdmittedPlayersMoveIsRetainedOnceAndRunOnlyByItsRegionExecutor() {
+    var admission = admission();
+    var target = target();
+    try (var executor = executor(regionBinding.installation(), () -> {})) {
+      java.util.function.Predicate<UUID> serving =
+          region ->
+              executor.running() && regionBinding.installation().status.regionId().equals(region);
+      var owner = commandOwner(serving, Duration.ofSeconds(20));
+      var hasty = commandOwner(region -> true, Duration.ZERO);
+
+      assertThat(owner.move(admission, target, move("north"), () -> true))
+          .isEqualTo(OrdinaryGameplayCommandOwner.MoveOutcome.REGION_UNAVAILABLE);
+      assertThat(commands.hasUnsettledCanonicalMove(admission.originalTransitionId())).isFalse();
+
+      // Before the executor runs, the retained move waits and is not joined by a second one.
+      assertThat(hasty.move(admission, target, move("north"), () -> true))
+          .isEqualTo(OrdinaryGameplayCommandOwner.MoveOutcome.PENDING);
+      assertThat(hasty.move(admission, target, move("north"), () -> true))
+          .isEqualTo(OrdinaryGameplayCommandOwner.MoveOutcome.EARLIER_MOVE_PENDING);
+      executor.start();
+      Awaitility.await()
+          .atMost(Duration.ofSeconds(20))
+          .until(() -> !commands.hasUnsettledCanonicalMove(admission.originalTransitionId()));
+      verify(world, times(1)).commit(any(), any());
+
+      assertThat(owner.move(admission, target, move("south"), () -> true))
+          .isEqualTo(OrdinaryGameplayCommandOwner.MoveOutcome.NOT_APPLIED);
+      verify(world, times(1)).commit(any(), any());
+
+      // The database, not only the caller, refuses a move of any other admission.
+      when(admission.finalSessionSha256()).thenReturn("0".repeat(64));
+      assertThatThrownBy(() -> owner.move(admission, target, move("north"), () -> true))
+          .hasStackTraceContaining("exact active original NEW final receipt");
+    }
+  }
+
+  @Test
   void restartSettlesTheMoveThatWasPendingWithoutSendingItAgain() throws Exception {
     var command = queue("move north");
     loseWorldAnswers.set(true);
@@ -234,6 +272,41 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
     } catch (NoSuchMethodException missing) {
       throw new AssertionError(missing);
     }
+  }
+
+  private OrdinaryGameplayCommandOwner commandOwner(
+      java.util.function.Predicate<UUID> serving, Duration wait) {
+    return new OrdinaryGameplayCommandOwner(commands, serving, null, wait, CLOCK);
+  }
+
+  private static net.firedevops.firemud.gamesession.command.text.TextCommand move(
+      String direction) {
+    return builtInParser().parse("move " + direction);
+  }
+
+  private OrdinaryGameplayAdmissionOwner.VerifiedAdmission admission() {
+    var identity = committed.candidate().bindingIdentity();
+    var admission = mock(OrdinaryGameplayAdmissionOwner.VerifiedAdmission.class);
+    when(admission.accountId()).thenReturn(identity.accountId());
+    when(admission.regionId()).thenReturn(identity.regionId());
+    when(admission.regionEpoch()).thenReturn(identity.regionEpoch().longValueExact());
+    when(admission.playableStateScope()).thenReturn(identity.playableStateScope());
+    when(admission.originalTransitionId()).thenReturn(fixture.transitionId());
+    when(admission.finalSessionSha256())
+        .thenReturn(committed.finalReceipt().orElseThrow().finalSessionSha256());
+    return admission;
+  }
+
+  private CanonicalPlayableTarget target() {
+    var identity = committed.candidate().bindingIdentity();
+    var retained = committed.candidate().targetEvidence();
+    var target = mock(CanonicalPlayableTarget.class);
+    when(target.gameSessionTenantId()).thenReturn(retained.gameSessionTenantId());
+    when(target.gameInstanceId()).thenReturn(identity.runtimeGameInstanceId());
+    when(target.worldSlug()).thenReturn(retained.worldSlug());
+    when(target.realmSlug()).thenReturn(retained.realmSlug());
+    when(target.pointerVersion()).thenReturn(retained.pointerVersion());
+    return target;
   }
 
   private GameplayCommand queue(String text) {

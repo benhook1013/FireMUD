@@ -14,6 +14,7 @@ import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
+import net.firedevops.firemud.common.authoring.PreseededAssignmentOperationCodec;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityEvidence;
 
 /**
@@ -29,6 +30,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
   private final AccountHostedTermsService terms;
   private final AccountDevCreatorTermsInstallation creatorTerms;
   private final AccountDevAuthoringPhaseDriver phases;
+  private final AccountDevFirstWalkAssignmentOwner assignment;
 
   AccountDevHumanAuthoringPhaseRunner(
       boolean enabled,
@@ -37,12 +39,25 @@ final class AccountDevHumanAuthoringPhaseRunner {
       AccountRecentReauthenticationService reauthentication,
       AccountDevCreatorTermsInstallation creatorTerms,
       AccountDevAuthoringPhaseDriver phases) {
+    this(enabled, namespace, issuer, reauthentication, creatorTerms, phases, null);
+  }
+
+  /** A null assignment owner keeps the first-character methods unregistered. */
+  AccountDevHumanAuthoringPhaseRunner(
+      boolean enabled,
+      String namespace,
+      AccountControlUiIssuanceService issuer,
+      AccountRecentReauthenticationService reauthentication,
+      AccountDevCreatorTermsInstallation creatorTerms,
+      AccountDevAuthoringPhaseDriver phases,
+      AccountDevFirstWalkAssignmentOwner assignment) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) throw unavailable();
     this.issuer = Objects.requireNonNull(issuer);
     this.reauthentication = Objects.requireNonNull(reauthentication);
     this.creatorTerms = Objects.requireNonNull(creatorTerms);
     this.terms = Objects.requireNonNull(creatorTerms.hostedTerms());
     this.phases = Objects.requireNonNull(phases);
+    this.assignment = assignment;
   }
 
   /** Caller retains these original nonsecret inputs across an incomplete creation. */
@@ -121,7 +136,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
       UUID account = credential.accountId();
       if (!account.equals(original.expectedCreatorAccountId())) throw unavailable();
       var recent =
-          reauthentication.reauthenticate(
+          reauthentication.reauthenticateDevOperator(
               new AccountRecentReauthenticationService.Request(
                   original.reauthenticationRequestId(),
                   account,
@@ -258,6 +273,40 @@ final class AccountDevHumanAuthoringPhaseRunner {
         initial.target().canonicalTenantId(),
         initial.request().action().actorAccountId(),
         localPhase);
+  }
+
+  boolean assignmentAvailable() {
+    return assignment != null;
+  }
+
+  /**
+   * A new or held assignment reuses the operation's own sign-in identities, so an expired held
+   * order is never renewed: Entity first confirms or permanently refuses it. A settled receipt
+   * needs only a fresh sign-in by the same creator.
+   */
+  PreseededAssignmentOperationCodec.Result assignPreseeded(
+      UUID operation, String choice, String email, String secret) {
+    AccountDevOperatorInvocation.requireCurrent();
+    if (assignment == null) throw unavailable();
+    var prepared = assignment.settleExpired(assignment.prepare(operation, choice));
+    var signIn =
+        new AccountControlUiIssuanceService.Request(
+            prepared.committed() ? UUID.randomUUID() : prepared.primaryRequestId(),
+            email,
+            secret,
+            prepared.action().tenantId(),
+            prepared.committed() ? UUID.randomUUID() : prepared.primaryContextId());
+    return selected(
+        signIn,
+        prepared.action().tenantId(),
+        prepared.action().actorAccountId(),
+        token -> assignment.claimOrRead(token, prepared));
+  }
+
+  PreseededAssignmentOperationCodec.Result readPreseededReceipt(UUID operation) {
+    AccountDevOperatorInvocation.requireCurrent();
+    if (assignment == null) throw unavailable();
+    return assignment.readCommitted(operation);
   }
 
   private <T> T selected(

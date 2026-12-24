@@ -65,7 +65,7 @@ def _private_pem(key):
 
 
 def _new_key():
-    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return rsa.generate_private_key(public_exponent=65537, key_size=3072)
 
 
 def _certificate(subject, key, issuer, issuer_key, *, sans=(), uri=None, usages=(), authority=False):

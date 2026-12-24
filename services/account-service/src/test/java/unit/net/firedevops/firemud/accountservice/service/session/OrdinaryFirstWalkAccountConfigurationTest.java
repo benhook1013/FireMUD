@@ -68,7 +68,7 @@ class OrdinaryFirstWalkAccountConfigurationTest {
   private static final List<Class<?>> EXTERNAL_OWNERS =
       List.of(
           AccountControlUiSignerOwner.class,
-          AccountHostedTermsService.class,
+          AccountDevCreatorTermsInstallation.class,
           AccountCredentialAbuseService.class,
           AccountTenantCreationAdmissionCoordinationQualification.class,
           AccountStartSessionOperatorAuthorizationService.class);
@@ -148,7 +148,7 @@ class OrdinaryFirstWalkAccountConfigurationTest {
               .rootCause()
               .hasMessageContaining("the ordinary Account signer")
               .hasMessageContaining("the committed Control UI signer")
-              .hasMessageContaining("hosted terms")
+              .hasMessageContaining("the installed creator terms")
               .hasMessageContaining("the credential abuse policy")
               .hasMessageContaining("Coordination qualification")
               .hasMessageContaining("StartSession operator authorization");
@@ -177,7 +177,14 @@ class OrdinaryFirstWalkAccountConfigurationTest {
   private ApplicationContextRunner runner(List<Class<?>> owners, boolean signer) {
     var runner = FirstWalkStartupContract.runner();
     for (var type : ORDINARY_BEANS) runner = withMock(runner, type);
-    for (var type : owners) runner = withMock(runner, type);
+    for (var type : owners) {
+      runner =
+          type == AccountDevCreatorTermsInstallation.class
+              ? runner.withBean(
+                  AccountDevCreatorTermsInstallation.class,
+                  OrdinaryFirstWalkAccountConfigurationTest::installedTerms)
+              : withMock(runner, type);
+    }
     if (signer) {
       runner =
           runner.withBean(
@@ -215,6 +222,13 @@ class OrdinaryFirstWalkAccountConfigurationTest {
             OrdinaryFirstWalkAccountConfigurationTest::nothingPublishedYet)
         .withAllowBeanDefinitionOverriding(true)
         .withUserConfiguration(OrdinaryFirstWalkAccountConfiguration.class);
+  }
+
+  private static AccountDevCreatorTermsInstallation installedTerms() {
+    var terms = mock(AccountHostedTermsService.class);
+    var installation = mock(AccountDevCreatorTermsInstallation.class);
+    when(installation.hostedTerms()).thenReturn(terms);
+    return installation;
   }
 
   private static AccountJwtJwksTrustedSource nothingPublishedYet() {

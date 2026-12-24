@@ -47,7 +47,10 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     GDS_PUBLICATION,
     GAME_LOGIC_PUBLICATION,
     ENTITY_PUBLICATION,
-    AUTOMATION_PUBLICATION
+    AUTOMATION_PUBLICATION,
+    ENTITY_PRESEEDED_ASSIGNMENT,
+    GAME_SESSION_PRESEEDED_ROSTER_READ,
+    GAME_SESSION_ASSIGNMENT_SOURCE_READ
   }
 
   private static final Pattern ADDRESS =
@@ -118,6 +121,12 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
               GrpcRequestBytePolicy.ordinaryFirstWalkGameSessionLaunchReads();
           case ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION ->
               GrpcRequestBytePolicy.ordinaryFirstWalkAccountLaunchProtections();
+          case ENTITY_PRESEEDED_ASSIGNMENT ->
+              GrpcRequestBytePolicy.ordinaryDevEntityPreseededAssignment();
+          case GAME_SESSION_PRESEEDED_ROSTER_READ ->
+              GrpcRequestBytePolicy.ordinaryDevGameSessionPreseededRosterReads();
+          case GAME_SESSION_ASSIGNMENT_SOURCE_READ ->
+              GrpcRequestBytePolicy.ordinaryDevGameSessionAssignmentSource();
           case GDS_REVIEWED_DRAFT -> GrpcRequestBytePolicy.ordinaryDevGdsReviewedDraft();
           case ACCOUNT_DRAFT_ORDER -> GrpcRequestBytePolicy.ordinaryDevAccountDraftOrder();
           case ACCOUNT_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.account();

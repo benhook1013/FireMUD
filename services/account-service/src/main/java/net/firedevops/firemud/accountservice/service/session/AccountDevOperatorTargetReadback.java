@@ -76,9 +76,21 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
     }
   }
 
+  /** Entity records the decision in its own transaction; the caller still reads it back. */
+  @Override
+  public void resolveExpiredAssignment(
+      DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest) {
+    var original = assignment(grant.action(), canonicalRequest, ownerRequest);
+    OrdinaryDevPreseededAssignmentWire.terminal(
+        grant,
+        canonicalRequest,
+        original,
+        entity.withDeadlineAfter(10, TimeUnit.SECONDS).resolveExpiredAssignment(original));
+  }
+
   /**
-   * A missing, malformed or ambiguous response propagates as unavailable. Only the retained Game
-   * Design refusal means that a Draft was not applied; expiry or absence never does.
+   * A missing, malformed or ambiguous response propagates as unavailable. Only the target owner's
+   * retained refusal means that a request was not applied; expiry or absence never does.
    */
   @Override
   public DevOperatorTerminal readOriginal(
@@ -102,12 +114,9 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
       case ASSIGN_PRESEEDED -> {
         var original = assignment(action, canonicalRequest, ownerRequest);
         var response =
-            entity.withDeadlineAfter(4, TimeUnit.SECONDS).readAssignmentReceipt(original);
-        yield new DevOperatorTerminal(
-            action,
-            DevOperatorCustody.Outcome.COMMITTED,
-            OrdinaryDevPreseededAssignmentWire.committedReceipt(
-                grant, canonicalRequest, original, response));
+            entity.withDeadlineAfter(4, TimeUnit.SECONDS).readAssignmentOutcome(original);
+        yield OrdinaryDevPreseededAssignmentWire.terminal(
+            grant, canonicalRequest, original, response);
       }
       case LAUNCH_FIRST_WALK -> {
         var original = launch(action, canonicalRequest, ownerRequest);
@@ -121,9 +130,7 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
                         .setRequestDigest(original.digest())
                         .build());
         yield new DevOperatorTerminal(
-            action,
-            DevOperatorCustody.Outcome.COMMITTED,
-            launchReceipt(original, response));
+            action, DevOperatorCustody.Outcome.COMMITTED, launchReceipt(original, response));
       }
     };
   }

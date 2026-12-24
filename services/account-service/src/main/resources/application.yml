@@ -118,6 +118,7 @@ firemud:
         - account.v1.AccountService/CommitTenantCapacityAdmission
         - account.v1.AccountService/ReadTenantCapacityAdmissionOutcome
         - account.v1.AccountService/ReadTenantCapacityAdmissionReservation
+        - account.v1.AccountService/RetireFinalizedTenantCapacity
         - account.v1.AccountPlayerAdmissionEntitlementReadService/ReadPlayerAdmissionEntitlement
         - account.v1.AccountIssuerAuthoritySourceService/ReadCurrentIssuerAuthoritySource
         - account.v1.AccountIssuerAuthoritySourceService/ReadExactIssuerAuthorityEvent
@@ -128,6 +129,7 @@ firemud:
         - account.v1.AccountGameplayAdmissionLeaseService/AbortGameplayAdmissionLease
         - account.v1.AccountGameplayAdmissionLeaseService/IssueOriginalNewGameplayCredential
         - account.v1.AccountGameplayAdmissionLeaseService/ConfirmOriginalNewGameplayAdmission
+        - account.v1.AccountGameplayAdmissionLeaseService/ReadActiveOriginalNewGameplayLineage
         - account.v1.RuntimeAccountIdentityService/ResolveRuntimeAccountIdentity
         - account.v1.AccountActorStagingEligibilityService/ResolvePreseededActorStagingEligibility
         - account.v1.StartSessionOperatorAuthorizationService/IssueHumanOperatorAuthorizationReference

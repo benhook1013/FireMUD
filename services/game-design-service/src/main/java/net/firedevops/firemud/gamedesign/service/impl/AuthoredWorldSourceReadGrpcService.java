@@ -56,7 +56,9 @@ public final class AuthoredWorldSourceReadGrpcService
       responseObserver.onError(
           Status.PERMISSION_DENIED
               .withDescription(
-                  "Verified same-namespace " + readerService + " workload identity without caller "
+                  "Verified same-namespace "
+                      + readerService
+                      + " workload identity without caller "
                       + "context is required")
               .asRuntimeException());
       return;
@@ -157,8 +159,7 @@ public final class AuthoredWorldSourceReadGrpcService
     GrpcPeerIdentity peer = GrpcPeerIdentity.current();
     return peer != null
         && GrpcPeerIdentity.isValidNamespace(workloadNamespace)
-        && peer.uri()
-            .equals("spiffe://firemud/ns/" + workloadNamespace + "/sa/" + readerService);
+        && peer.uri().equals("spiffe://firemud/ns/" + workloadNamespace + "/sa/" + readerService);
   }
 
   static boolean hasConnectionFailureSqlState(Throwable failure) {

@@ -125,7 +125,7 @@ spec:
             - name: FIREMUD_FIRST_WALK_POD_IP
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
             - name: FIREMUD_FIRST_WALK_PUBLIC_ASSET_ORIGIN
-              value: https://assets.playable-dev.invalid
+              value: https://assets.playable-dev.invalid/assets
           volumeMounts:
             - {name: tmp, mountPath: /tmp}
             - {name: redis-trust, mountPath: /run/firemud/redis-trust, readOnly: true}

@@ -14,7 +14,6 @@ import net.firedevops.firemud.accountservice.client.GameDesignOriginalTenantCrea
 import net.firedevops.firemud.accountservice.config.AccountProtectedJwksSourceConfiguration;
 import net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorPartyRepository;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
-import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
 import net.firedevops.firemud.accountservice.repository.AccountAuditOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository;
@@ -114,7 +113,7 @@ class OrdinaryFirstWalkAccountConfiguration {
     var owners = new TreeMap<String, Class<?>>();
     owners.put("the ordinary Account signer", AccountOrdinarySignerStarter.class);
     owners.put("the committed Control UI signer", AccountControlUiSignerOwner.class);
-    owners.put("hosted terms", AccountHostedTermsService.class);
+    owners.put("the installed creator terms", AccountDevCreatorTermsInstallation.class);
     owners.put("the credential abuse policy", AccountCredentialAbuseService.class);
     owners.put(
         "the tenant creation Coordination qualification",
@@ -177,7 +176,7 @@ class OrdinaryFirstWalkAccountConfiguration {
       FreshTenantIdentityAssociationRepository identities,
       AccountTenantCreationBootstrapOperationRepository bootstrapOperations,
       AccountTenantCreationBootstrapService bootstraps,
-      AccountHostedTermsService terms,
+      AccountDevCreatorTermsInstallation creatorTerms,
       DSLContext dsl,
       AccountControlUiIssuanceRepository issuances,
       AccountControlUiSignerOwner signers,
@@ -186,6 +185,7 @@ class OrdinaryFirstWalkAccountConfiguration {
       AccountCredentialAbuseService abuse,
       PlatformTransactionManager transactions) {
     var clock = Clock.systemUTC();
+    var terms = creatorTerms.hostedTerms();
     var fences = new DraftAuthorizationFenceRepository(dsl);
     var parties = new IndividualCreatorPartyRepository(dsl, identities, bootstrapOperations);
     var recent = new AccountRecentReauthenticationRepository(dsl);
@@ -248,7 +248,7 @@ class OrdinaryFirstWalkAccountConfiguration {
       AccountControlUiCoordination registry,
       LettuceAccountCoordinationPinnedConnectionProvider firstWalkCoordinationConnections,
       AccountTenantCreationAdmissionCoordinationQualification qualification,
-      AccountHostedTermsService terms,
+      AccountDevCreatorTermsInstallation creatorTerms,
       AccountStartSessionOperatorAuthorizationService startSession,
       FreshTenantIdentityAssociationRepository identities,
       AccountAuthorityGenerationRepository generations,
@@ -259,6 +259,7 @@ class OrdinaryFirstWalkAccountConfiguration {
       DSLContext dsl,
       PlatformTransactionManager transactions)
       throws IOException {
+    var terms = creatorTerms.hostedTerms();
     var material = LoadedSignerMaterial.load(workload);
     var clock = Clock.systemUTC();
     var actors = sources.owners().actors();
@@ -444,7 +445,7 @@ class OrdinaryFirstWalkAccountConfiguration {
                       workload.keys(),
                       workload.operatorTrust(),
                       sources.owners(),
-                      terms,
+                      creatorTerms,
                       tenants,
                       policy,
                       dispatches,
@@ -469,7 +470,8 @@ class OrdinaryFirstWalkAccountConfiguration {
                           composed.open(
                               new WorldDraftTerminalReadClient(terminals, tls, channels, NS),
                               WorldDraftTerminalReadClient::init),
-                          NS)));
+                          NS),
+                      null));
           composed.add(human.unstartedServer());
         });
     try {

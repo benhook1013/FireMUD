@@ -30,6 +30,12 @@ service DevHumanAuthoringOperatorService {
   // nothing: Game Session's LaunchFirstWalkRealm must start within that time.
   rpc ClaimFirstWalkLaunch(DevHumanClaimFirstWalkLaunchRequest)
       returns (DevHumanClaimFirstWalkLaunchResponse);
+  // The one authored first-walk character, for the original creator. Registered only when the
+  // published-realm source is supplied.
+  rpc AssignPreseeded(DevHumanAssignPreseededRequest)
+      returns (DevHumanAssignPreseededResponse);
+  rpc ReadPreseededReceipt(DevHumanReadPreseededReceiptRequest)
+      returns (DevHumanAssignPreseededResponse);
 }
 
 // Repeated fields retain duplicate occurrence visibility. Human primary inputs are transient.
@@ -187,4 +193,28 @@ message DevHumanClaimFirstWalkLaunchResponse {
   repeated int64 valid_before_epoch_millis = 3;
   // HELD or COMMITTED.
   repeated string outcome = 4;
+}
+
+// The fixed first-walk choice, the creator's transient primary sign-in and the original operation
+// id. Account derives the tenant, version, account, assignment id and target from owner records.
+message DevHumanAssignPreseededRequest {
+  repeated int32 schema_version = 1;
+  repeated string operator_operation_id = 2;
+  repeated string character_choice = 3;
+  repeated string primary_email = 4;
+  repeated string primary_secret = 5;
+}
+
+message DevHumanAssignPreseededResponse {
+  repeated int32 schema_version = 1;
+  repeated string operator_operation_id = 2;
+  repeated string outcome = 3;
+  repeated bytes committed_receipt = 4;
+  repeated string committed_receipt_digest = 5;
+}
+
+// Reads one settled receipt. It takes no sign-in and issues no grant.
+message DevHumanReadPreseededReceiptRequest {
+  repeated int32 schema_version = 1;
+  repeated string operator_operation_id = 2;
 }

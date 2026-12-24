@@ -34,6 +34,7 @@ public final class CanonicalGameplayRosterOwnerReadGrpcAdapter
   private final ObjectProvider<CanonicalPublishedPlayerRouteReadService> sourceReaderProvider;
   private final CanonicalGameplayRosterOwnerReadWorkloadGuard workloadGuard;
   private final boolean fixtureAssignmentEnabled;
+  private final boolean ordinaryPreseededOnly;
   private final ObjectProvider<
           net.firedevops.firemud.gamesession.service.CanonicalGameplayRosterReferenceOwner>
       referenceOwnerProvider;
@@ -79,10 +80,45 @@ public final class CanonicalGameplayRosterOwnerReadGrpcAdapter
               net.firedevops.firemud.gamesession.service.CanonicalGameplayRosterReferenceOwner>
           referenceOwnerProvider,
       boolean fixtureAssignmentEnabled) {
+    this(
+        sourceReaderProvider,
+        workloadNamespace,
+        referenceOwnerProvider,
+        fixtureAssignmentEnabled,
+        false);
+  }
+
+  private CanonicalGameplayRosterOwnerReadGrpcAdapter(
+      ObjectProvider<CanonicalPublishedPlayerRouteReadService> sourceReaderProvider,
+      String workloadNamespace,
+      ObjectProvider<
+              net.firedevops.firemud.gamesession.service.CanonicalGameplayRosterReferenceOwner>
+          referenceOwnerProvider,
+      boolean fixtureAssignmentEnabled,
+      boolean ordinaryPreseededOnly) {
+    this.ordinaryPreseededOnly = ordinaryPreseededOnly;
     this.fixtureAssignmentEnabled = fixtureAssignmentEnabled;
     this.sourceReaderProvider = sourceReaderProvider;
     this.workloadGuard = new CanonicalGameplayRosterOwnerReadWorkloadGuard(workloadNamespace);
     this.referenceOwnerProvider = referenceOwnerProvider;
+  }
+
+  /**
+   * Explicit ordinary private read definition uses actual owners only, never legacy fixture mode.
+   */
+  public static CanonicalGameplayRosterOwnerReadGrpcAdapter ordinaryPreseeded(
+      CanonicalPublishedPlayerRouteReadService route,
+      net.firedevops.firemud.gamesession.service.CanonicalGameplayRosterReferenceOwner references) {
+    var owners = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+    owners.addBean("route", java.util.Objects.requireNonNull(route));
+    owners.addBean("references", java.util.Objects.requireNonNull(references));
+    return new CanonicalGameplayRosterOwnerReadGrpcAdapter(
+        owners.getBeanProvider(CanonicalPublishedPlayerRouteReadService.class),
+        "playable-dev",
+        owners.getBeanProvider(
+            net.firedevops.firemud.gamesession.service.CanonicalGameplayRosterReferenceOwner.class),
+        false,
+        true);
   }
 
   @Override
@@ -218,6 +254,19 @@ public final class CanonicalGameplayRosterOwnerReadGrpcAdapter
       net.firedevops.firemud.common.world.CanonicalGameplayRosterReferenceEvidence.requireRequest(
           request);
       workloadGuard.requireConfiguredTargetNamespace(request.getTargetNamespace());
+      if (ordinaryPreseededOnly) {
+        var target =
+            net.firedevops.firemud.common.world.CanonicalGameplayRosterReferenceEvidence.target(
+                request);
+        if (target.getEntryPolicy()
+                != net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterEntryPolicy
+                    .CANONICAL_ROSTER_ENTRY_POLICY_PRESEEDED_ONLY
+            || target.getPlayableStateScope()
+                != net.firedevops.firemud.entitymanagement.v1.PlayableStateScope
+                    .PLAYABLE_STATE_SCOPE_SHARED) {
+          throw new AdminAuthorizationException("Ordinary PRESEEDED roster reference required");
+        }
+      }
     } catch (AdminAuthorizationException denied) {
       observer.onError(
           Status.PERMISSION_DENIED

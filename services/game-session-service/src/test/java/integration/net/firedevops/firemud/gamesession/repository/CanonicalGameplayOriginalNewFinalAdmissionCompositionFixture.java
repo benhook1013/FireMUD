@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Candidate;
@@ -104,6 +105,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private CanonicalGameplayRegionLeaseOwner.Installation regionInstallation;
   private CanonicalGameplayOriginalNewCandidateRedisOwner.Installation candidateInstallation;
   private CanonicalGameplayAdmissionDecision decision;
+  private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult lastResult;
   private String initialBarrierKey;
   private Server server;
   private volatile boolean originReceivingEnabled;
@@ -157,6 +159,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                 .addCommand(CommandType.ACL, CommandKeyword.WHOAMI)
                 .addCommand(CommandType.SCRIPT, CommandKeyword.LOAD)
                 .addCommand(CommandType.EVALSHA)
+                .addCommand(CommandType.EVALSHA_RO)
+                .addCommand(CommandType.DEL)
+                .addCommand(CommandType.SREM)
                 .addCommand(CommandType.TYPE)
                 .addCommand(CommandType.PTTL)
                 .addCommand(CommandType.GET)
@@ -668,10 +673,68 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         throw new IllegalStateException("Second admission has already been prepared");
       }
       secondAdmissionClaimed = true;
-      var admission = new SecondAdmission();
+      var admission = new SecondAdmission(SECOND_ADMISSION_SEED, false);
       requestIds.add(admission.requestId());
       return admission;
     }
+  }
+
+  /** A new PLAY of the original character, refused while its earlier binding still occupies it. */
+  public SecondAdmission prepareReturningAdmission(String seed) {
+    var admission = new SecondAdmission(seed, true);
+    requestIds.add(admission.requestId());
+    return admission;
+  }
+
+  /** A separately composed owner stands for a restarted process: it shares no memory. */
+  public CanonicalGameplayAdmittedTeardownOwner teardown(
+      CanonicalGameplayAdmittedTeardownOwner.ReceiptDelivery account,
+      Clock clock,
+      boolean withRegionRetirement) {
+    var contributions =
+        new java.util.ArrayList<
+            net.firedevops.firemud.common.redis.contracts.RedisScriptContribution>(
+            List.of(
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayOriginalNewAdmittedLogoutRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayIssuerBindingLocalRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayIssuerBindingLocalReleaseRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayIssuerBindingLocalRetirementRedisScriptContribution()));
+    if (withRegionRetirement) {
+      contributions.add(
+          new net.firedevops.firemud.gamesession.service
+              .CanonicalGameplayAdmittedRegionBindingRetireRedisScriptContribution());
+    }
+    return new CanonicalGameplayAdmittedTeardownOwner(
+        binding.dsl(),
+        coordination,
+        RedisScriptCatalog.fromContributions(contributions),
+        tags,
+        binding.currentIssuerSource(),
+        account,
+        clock);
+  }
+
+  /** The current Account members and region bindings, for exact index assertions. */
+  public Set<String> servingIndexImage() {
+    var commands = administration.sync();
+    Set<String> image = new java.util.TreeSet<>();
+    for (byte[] key : commands.keys("session:game:index:account:*")) {
+      commands
+          .smembers(key)
+          .forEach(member -> image.add("account:" + new String(member, StandardCharsets.UTF_8)));
+    }
+    for (byte[] key : commands.keys("tick:*:session-binding:*")) {
+      image.add(
+          "region:"
+              + new String(commands.hget(key, ascii("session_id")), StandardCharsets.US_ASCII));
+    }
+    return image;
   }
 
   public final class SecondAdmission {
@@ -683,12 +746,18 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     private CanonicalGameplayOriginalNewCandidateRedisOwner.Installation
         secondCandidateInstallation;
 
-    private SecondAdmission() {
+    private final String seed;
+
+    private SecondAdmission(String seed, boolean sameCharacter) {
+      this.seed = seed;
       // Request and transition IDs must be high-entropy UUIDv4 values; name-based (v3) seed IDs
       // are refused by the admission contract, so they stay random here.
-      binding.prepareOtherControllerNew(
-          SECOND_ADMISSION_SEED, UUID.randomUUID(), UUID.randomUUID());
-      operation = binding.otherOperation(SECOND_ADMISSION_SEED);
+      if (sameCharacter) {
+        binding.prepareReturningControllerNew(seed, UUID.randomUUID(), UUID.randomUUID());
+      } else {
+        binding.prepareOtherControllerNew(seed, UUID.randomUUID(), UUID.randomUUID());
+      }
+      operation = binding.otherOperation(seed);
       var other = operation.request().candidate();
       candidate =
           new Candidate(
@@ -708,7 +777,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
               other.issuerIndexPartitionCount(),
               other.issuerIndexPartitionCapacity());
       worldRequest = sources.registerSecondPlacement(other.characterId());
-      binding.projectOtherControllerNew(SECOND_ADMISSION_SEED);
+      binding.projectOtherControllerNew(seed);
     }
 
     public UUID requestId() {
@@ -732,7 +801,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       secondCandidateInstallation = installCandidateAndRepairAccountMember(secondDecision);
       new CanonicalGameplayIssuerBindingLocalAcknowledgementRepository(
               binding.dsl(), binding.currentIssuerSource())
-          .acknowledge(binding.projectOtherControllerNew(SECOND_ADMISSION_SEED));
+          .acknowledge(binding.projectOtherControllerNew(seed));
       secondRegionInstallation =
           region.installForTransition(regionInstallation, decisionId(), worldRequest);
       region.bridge(secondRegionInstallation);
@@ -761,6 +830,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         capacityClient,
         capacityRequest,
         CLOCK);
+  }
+
+  /** Lineage retained by Game Session from the latest actual coordinator result. */
+  public OriginalNewLineage lastLineage() {
+    return lastResult.lineage();
   }
 
   public Receipt completeWithCoordinatorClock(
@@ -846,6 +920,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         coordinator(account, jwks, capacityClient, coordinatorClock)
             .completeOriginalNew(
                 admission, originalLoginJwt, installation, 120_000L, deadline, capacityRequest);
+    lastResult = result;
     return new Receipt(
         result.transitionId(),
         result.admissionAtMillis(),
@@ -966,6 +1041,94 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         injected.get()
             ? "Controlled loss of original admission SQL commit reply"
             : "Original admission SQL commit fault was not reached");
+  }
+
+  /** The caller is lost after FINAL's execution was authorized and before Redis ever saw FINAL. */
+  public void completeWithCallerLostBeforeFinalRan(
+      AccountGameplayAdmissionLeaseClient account,
+      AccountPublicJwksCache jwks,
+      String originalLoginJwt,
+      long deadline,
+      net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient capacityClient,
+      net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request
+          capacityRequest) {
+    coordinator(account, jwks, capacityClient, CLOCK)
+        .reportingSteps(step -> {
+          if ("capacity_authorize".equals(step)) {
+            throw new IllegalStateException("Controlled loss of the caller before FINAL");
+          }
+        })
+        .completeOriginalNew(
+            decision, originalLoginJwt, regionInstallation, 120_000L, deadline, capacityRequest);
+  }
+
+  /** The issuer owners as ordinary admission composes them, for this admission's own barrier. */
+  public IssuerCutoff issuerCutoff() {
+    return new IssuerCutoff();
+  }
+
+  public final class IssuerCutoff {
+    private final CanonicalGameplayIssuerAdmissionBarrierRepository repository =
+        new CanonicalGameplayIssuerAdmissionBarrierRepository(
+            binding.dsl(), tags, binding.currentIssuerSource());
+    private final UUID admissionOperationId =
+        binding
+            .dsl()
+            .fetchSingle(
+                "SELECT operation_id FROM game_session_canonical_issuer_binding_local_acknowledgement WHERE transition_id = ?",
+                decisionId())
+            .get(0, UUID.class);
+    private final UUID cutoffOperationId = UUID.randomUUID();
+
+    private CanonicalGameplayIssuerAdmissionBarrierRedisOwner owner(RedisClient client) {
+      return new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
+          client, scripts, repository, binding.currentIssuerSource());
+    }
+
+    /** The exact read that every ordinary command repeats. */
+    public String readExistingOpen() {
+      return readExistingOpen(coordination);
+    }
+
+    private String readExistingOpen(RedisClient client) {
+      return owner(client)
+          .readExistingOpen(
+              admissionOperationId,
+              CLOCK,
+              net.firedevops.firemud.gamesession.OperationDeadline.start(
+                  CLOCK, CLOCK.millis() + 2_000L))
+          .exactDigest();
+    }
+
+    public String readExistingOpenWithoutRedis() {
+      var unreachable =
+          PinnedRedisClient.create(
+              RedisURI.builder()
+                  .withHost("127.0.0.1")
+                  .withPort(1)
+                  .withTimeout(java.time.Duration.ofMillis(500))
+                  .build());
+      try {
+        return readExistingOpen(unreachable);
+      } finally {
+        unreachable.shutdown();
+      }
+    }
+
+    public void begin() {
+      repository.beginCutoff(cutoffOperationId, UUID.randomUUID());
+    }
+
+    public void closeEveryTarget() {
+      for (var target : repository.readPreparedCutoffTargets(cutoffOperationId)) {
+        owner(coordination)
+            .closeAndRead(
+                cutoffOperationId,
+                target.closedValue().tenantId(),
+                target.closedValue().playableStateNamespaceId());
+      }
+      repository.completeCutoff(cutoffOperationId);
+    }
   }
 
   /** Performs the real Account fence acquisition, retaining any exact physical pre-intent FINAL. */

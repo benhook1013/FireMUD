@@ -17,6 +17,8 @@ import net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequ
 import net.firedevops.firemud.account.v1.FinalizeGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.IssueOriginalNewGameplayCredentialRequest;
 import net.firedevops.firemud.account.v1.OriginalNewAdmissionConfirmationResponse;
+import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageRequest;
+import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageResponse;
 import net.firedevops.firemud.account.v1.ReadGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionLeaseOwner;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwner;
@@ -233,6 +235,38 @@ public final class AccountGameplayAdmissionLeaseGrpcService
     }
     observer.onNext(response);
     observer.onCompleted();
+  }
+
+  @Override
+  public void readActiveOriginalNewGameplayLineage(
+      ReadActiveOriginalNewGameplayLineageRequest request,
+      StreamObserver<ReadActiveOriginalNewGameplayLineageResponse> observer) {
+    receive(
+        request,
+        observer,
+        AccountGameplayAdmissionLeaseGrpcCodec.MAX_LINEAGE_WIRE_BYTES,
+        () -> {
+          var lineage =
+              AccountGameplayAdmissionLeaseGrpcCodec.parseReadActiveOriginalNewLineageRequest(
+                  request);
+          if (originalNewCredentialOwner == null) throw Status.UNAVAILABLE.asRuntimeException();
+          return () -> {
+            try {
+              originalNewCredentialOwner.requireActiveLineage(lineage);
+            } catch (
+                AccountOriginalNewBoundGameplayCredentialOwner.LineageNotActiveException
+                    notActive) {
+              throw Status.FAILED_PRECONDITION.asRuntimeException();
+            } catch (StatusRuntimeException denied) {
+              throw denied;
+            } catch (RuntimeException unknown) {
+              // An unreadable owner is unknown state, never evidence of an ACTIVE lineage.
+              throw Status.UNAVAILABLE.asRuntimeException();
+            }
+            return AccountGameplayAdmissionLeaseGrpcCodec.toReadActiveOriginalNewLineageResponse(
+                lineage);
+          };
+        });
   }
 
   private <T, R> void receive(

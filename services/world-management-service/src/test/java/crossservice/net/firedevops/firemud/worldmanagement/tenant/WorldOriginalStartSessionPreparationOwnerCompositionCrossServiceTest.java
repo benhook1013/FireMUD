@@ -3558,6 +3558,40 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                           .CANONICAL_INITIAL_PLAYER_LOCATION_OUTCOME_APPLIED);
               var placementRetry = initialLocationClient.placeInitialPlayer(placementRequest);
               assertThat(placementRetry.toByteArray()).containsExactly(placed.toByteArray());
+              var conflictingPlacement =
+                  placementRequest.toBuilder()
+                      .setPlacementOperationUuid(UUID.randomUUID().toString())
+                      .build();
+              assertThat(
+                      initialLocationClient.placeInitialPlayer(conflictingPlacement).getOutcome())
+                  .isEqualTo(
+                      net.firedevops.firemud.worldmanagement.v1
+                          .CanonicalInitialPlayerLocationOutcome
+                          .CANONICAL_INITIAL_PLAYER_LOCATION_OUTCOME_CONFLICT);
+
+              var unavailableEntity =
+                  Mockito.mock(CanonicalInitialPlayerLocationService.EntityReceiptReader.class);
+              when(unavailableEntity.read(Mockito.any()))
+                  .thenThrow(Status.UNAVAILABLE.asRuntimeException());
+              var movementLocationOwner =
+                  new CanonicalInitialPlayerLocationService(
+                      NAMESPACE,
+                      associationRepository,
+                      holdRepository,
+                      locationRepository,
+                      gsOwnerClient,
+                      unavailableEntity);
+              // Non-MOVE reads still require the real Entity receipt.
+              assertThatThrownBy(() ->
+                      movementLocationOwner.read(
+                          CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(
+                              placementRequest)))
+                  .isInstanceOfSatisfying(
+                      StatusRuntimeException.class,
+                      failure ->
+                          assertThat(failure.getStatus().getCode())
+                              .isEqualTo(Status.Code.UNAVAILABLE));
+              Mockito.clearInvocations(unavailableEntity);
 
               var regionResolver =
                   new CanonicalInitialPlayerLocationRegionResolver(
@@ -3594,12 +3628,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                           exerciseAuthenticatedMovement(
                               gs,
                               world,
-                              worldLocationOwner,
+                              movementLocationOwner,
                               initialLocationClient,
                               placementRequest,
+                              conflictingPlacement,
                               worldPki,
                               channels,
                               dispatch));
+              Mockito.verifyNoInteractions(unavailableEntity);
               var regionProof = regionProofs.first();
               var secondRegionProof = regionProofs.second();
               assertThat(regionProof.operationalRegionId())
@@ -3679,6 +3715,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       CanonicalInitialPlayerLocationService worldLocationOwner,
       CanonicalInitialPlayerLocationClient locationClient,
       CanonicalInitialPlayerLocationRequest placement,
+      CanonicalInitialPlayerLocationRequest conflictingPlacement,
       WorldOriginalStartSessionPreparationProofPki pki,
       GrpcChannelFactory channels,
       CanonicalGameplayRegionOwnerCompositionFixture.LiveMovementDispatch live) {
@@ -3725,6 +3762,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                   world,
                   locationClient,
                   live.placement(),
+                  conflictingPlacement,
                   live.regionId(),
                   live.regionEpoch(),
                   live.executorFence(),
@@ -3748,6 +3786,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       Database world,
       CanonicalInitialPlayerLocationClient locationClient,
       CanonicalInitialPlayerLocationRequest placement,
+      CanonicalInitialPlayerLocationRequest conflictingPlacement,
       UUID regionId,
       long regionEpoch,
       long executorFence,
@@ -3802,6 +3841,27 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var wrongPlacement =
         placement.toBuilder().setPlacementOperationUuid(UUID.randomUUID().toString()).build();
     assertThat(mover.readRoute(wrongPlacement, regionId, "east")).isEmpty();
+    assertThat(mover.readRoute(conflictingPlacement, regionId, "east")).isEmpty();
+    var wrongAssignment =
+        placement.toBuilder().setAssignmentUuid(UUID.randomUUID().toString()).build();
+    assertThatThrownBy(() -> mover.readRoute(wrongAssignment, regionId, "east"))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode())
+                    .isEqualTo(Status.Code.FAILED_PRECONDITION));
+    var wrongDigest =
+        placement.toBuilder()
+            .setAssignmentIntentDigest(
+                ("a".equals(placement.getAssignmentIntentDigest().substring(0, 1)) ? "b" : "a")
+                    + placement.getAssignmentIntentDigest().substring(1))
+            .build();
+    assertThatThrownBy(() -> mover.readRoute(wrongDigest, regionId, "east"))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode())
+                    .isEqualTo(Status.Code.FAILED_PRECONDITION));
     var wrongPointer =
         placement.toBuilder()
             .setCommittedPointerVersion(placement.getCommittedPointerVersion() + 1)

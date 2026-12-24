@@ -328,6 +328,18 @@ public class GameplayCommandRepository {
         .fetchOptional(this::toEntity);
   }
 
+  /** Whether this admission still has a MOVE that is neither applied nor refused. */
+  public boolean hasUnsettledCanonicalMove(UUID transitionId) {
+    return dsl.fetchExists(
+        dsl.selectOne()
+            .from(GAMEPLAY_COMMAND)
+            .where(
+                GAMEPLAY_COMMAND
+                    .ORIGINAL_MOVE_TRANSITION_ID
+                    .eq(transitionId)
+                    .and(GAMEPLAY_COMMAND.COMPLETED_AT.isNull())));
+  }
+
   /** The exact retained command selected by a canonical movement batch. */
   public Optional<GameplayCommand> findCanonicalMove(
       long rowId, UUID transitionId, String finalSessionSha256) {

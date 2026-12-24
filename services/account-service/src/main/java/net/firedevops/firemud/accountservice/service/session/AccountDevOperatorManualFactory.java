@@ -59,7 +59,7 @@ final class AccountDevOperatorManualFactory {
             Objects.requireNonNull(keys),
             Objects.requireNonNull(trust),
             TlsServerCredentials.ClientAuth.REQUIRE,
-            GrpcRequestBytePolicy.ordinary(),
+            GrpcRequestBytePolicy.devOperatorCustody(),
             DevOperatorCustodyGrpcCodec.MAX_WIRE_BYTES);
     factory.addService(
         ServerInterceptors.interceptForward(

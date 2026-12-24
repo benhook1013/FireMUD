@@ -1441,6 +1441,75 @@ final class CanonicalGameplayRegionLeaseOwner {
   }
 
   /**
+   * Extends the exact live private grant between player operations. The durable owner, epoch, fence
+   * and storage incarnation must still match; a lapsed or replaced grant is refused. A paused
+   * region keeps its grant so that resuming needs no owner transfer. This is custody only: every
+   * later install, bridge, FINAL and movement repeats its own checks, including the pause.
+   */
+  void renewRegionGrant(Installation installation) {
+    requireNoAmbientTransaction();
+    Objects.requireNonNull(installation, "installation");
+    if (installation.owner != this) throw unavailable();
+    var source = installation.source;
+    var deadline = OperationDeadline.start(clock, Long.MAX_VALUE);
+    CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+        clock,
+        deadline,
+        budget -> {
+          var current =
+              statusRepository
+                  .forBudget(budget)
+                  .find(source)
+                  .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+          var held = installation.status;
+          if (current.regionEpoch() != held.regionEpoch()
+              || !current.executorFence().equals(held.executorFence())
+              || !current.leaseTokenCorrelation().equals(held.leaseTokenCorrelation())
+              || !current.ownerService().equals(held.ownerService())
+              || !current.ownerInstanceId().equals(held.ownerInstanceId())) {
+            throw unavailable();
+          }
+          requireSameIncarnation(
+              installation.incarnation, readInstallationIncarnation(budget, source));
+          var owner = redisOwner.forInstallation(clock, budget);
+          owner.requireGrantScope(
+              installation.grant, source, installation.status.regionEpoch(), runtimeIdentity);
+          if (installation.completedTransfer == null) {
+            owner.renew(installation.grant, leaseTtl);
+          } else {
+            var verified =
+                recheckServingSuccessor(
+                    installation.completedTransfer, installation.grant, current, deadline, budget);
+            owner.renew(
+                installation.grant, leaseTtl, clock, deadline.withLimit(verified.freshness()));
+          }
+          return null;
+        },
+        null);
+  }
+
+  /**
+   * Reads whether the exact grant is still live. An unreachable Redis throws, so only an actual
+   * negative read may be treated as loss.
+   */
+  boolean isRegionGrantLive(Installation installation) {
+    if (Objects.requireNonNull(installation, "installation").owner != this) throw unavailable();
+    return redisOwner.isCurrent(installation.grant);
+  }
+
+  /** Reads whether an interrupted transfer still holds the exact grant it must resume with. */
+  boolean isRegionGrantLive(TransferCompletionUnconfirmed interrupted) {
+    var pending = Objects.requireNonNull(interrupted, "interrupted").pending;
+    if (pending == null || pending.owner() != this) throw unavailable();
+    return redisOwner.isCurrent(pending.grant());
+  }
+
+  /** Leaves two further attempts before a grant can lapse after one failed renewal. */
+  Duration regionGrantRenewalInterval() {
+    return leaseTtl.dividedBy(3);
+  }
+
+  /**
    * Revalidates the same SQL source, World assignment and acquired lease before any later bridge.
    */
   void revalidateBeforeBridge(Installation installation) {
@@ -1532,8 +1601,11 @@ final class CanonicalGameplayRegionLeaseOwner {
     long expectedFence = installation.status.executorFence().longValueExact();
     requireNoAmbientTransaction();
     var source = installation.source;
+    // The installation is region custody, not actor authority: an ordinary first or later player's
+    // installation keeps the provisional evidence it was installed with. The receiving owner and
+    // the
+    // batch repository separately require the moving actor's own COMMITTED original.
     if (installation.owner != this
-        || installation.evidence != null
         || source.runOwnedFixture()
         || !source.tenantId().equals(tenantId)
         || !source.gameInstanceId().equals(gameInstanceId)

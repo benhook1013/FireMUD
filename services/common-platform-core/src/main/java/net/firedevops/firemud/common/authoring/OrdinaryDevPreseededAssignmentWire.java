@@ -8,6 +8,7 @@ import java.util.Arrays;
 import java.util.UUID;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorRequest;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
+import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentOutcome;
 import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentReceipt;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 
@@ -24,6 +25,25 @@ public final class OrdinaryDevPreseededAssignmentWire {
 
   /** The original published PRESEEDED v4 intent preimage, not the protobuf transport bytes. */
   public static byte[] canonicalIntent(AssignPreseededActorRequest request) {
+    byte[] preimage = intentPreimage(request);
+    if (!DevOperatorAction.sha256(preimage).equals("sha256:" + request.getMutationIntentDigest()))
+      throw invalid();
+    return preimage;
+  }
+
+  /** Builds a digest only from a fully shaped owner-produced request with no prior digest. */
+  public static AssignPreseededActorRequest bindIntent(AssignPreseededActorRequest original) {
+    if (original == null || !original.getMutationIntentDigest().isEmpty()) throw invalid();
+    var request =
+        original.toBuilder()
+            .setMutationIntentDigest(
+                DevOperatorAction.sha256(intentPreimage(original)).substring(7))
+            .build();
+    canonicalIntent(request);
+    return request;
+  }
+
+  private static byte[] intentPreimage(AssignPreseededActorRequest request) {
     if (request == null
         || request.getSerializedSize() > MAX_WIRE_BYTES
         || request.getSchemaVersion() != 1
@@ -68,9 +88,6 @@ public final class OrdinaryDevPreseededAssignmentWire {
             target.getPublishedReleaseBundleRef(),
             "SHARED",
             "PRESEEDED_ONLY");
-    if (!DevOperatorAction.sha256(preimage).equals("sha256:" + request.getMutationIntentDigest())) {
-      throw invalid();
-    }
     return preimage;
   }
 
@@ -101,14 +118,26 @@ public final class OrdinaryDevPreseededAssignmentWire {
       byte[] canonicalRequest,
       AssignPreseededActorRequest expected,
       OrdinaryDevPreseededActorAssignmentReceipt receipt) {
-    requireAction(grant.action(), canonicalRequest, expected);
-    if (receipt == null
+    return committedReceipt(grant.action(), grant.digest(), canonicalRequest, expected, receipt);
+  }
+
+  /** Verify immutable Account-settled receipt with an independently retained grant digest only. */
+  public static byte[] committedReceipt(
+      DevOperatorAction action,
+      String originalGrantDigest,
+      byte[] canonicalRequest,
+      AssignPreseededActorRequest expected,
+      OrdinaryDevPreseededActorAssignmentReceipt receipt) {
+    requireAction(action, canonicalRequest, expected);
+    if (originalGrantDigest == null
+        || !originalGrantDigest.matches("sha256:[0-9a-f]{64}")
+        || receipt == null
         || receipt.getSerializedSize() > MAX_WIRE_BYTES
         || receipt.getSchemaVersion() != 1
         || !receipt.getUnknownFields().asMap().isEmpty()
         || !receipt.hasIntent()
         || !receipt.getIntent().equals(expected)
-        || !grant.digest().equals(receipt.getOriginalGrantDigest())
+        || !originalGrantDigest.equals(receipt.getOriginalGrantDigest())
         || !rawDigest(receipt.getPublishedOwnerProofDigest())
         || !rawDigest(receipt.getAccountStagingEvidenceDigest())
         || !rawDigest(receipt.getAccountAuthoritySnapshotDigest())
@@ -117,6 +146,42 @@ public final class OrdinaryDevPreseededAssignmentWire {
     }
     uuid(receipt.getCharacterUuid());
     return receipt.toByteArray();
+  }
+
+  /** Entity's exact outcome under the original order; anything incomplete is refused as invalid. */
+  public static DevOperatorTerminal terminal(
+      DevOperatorGrant grant,
+      byte[] canonicalRequest,
+      AssignPreseededActorRequest expected,
+      OrdinaryDevPreseededActorAssignmentOutcome outcome) {
+    if (outcome == null
+        || outcome.getSerializedSize() > MAX_WIRE_BYTES
+        || outcome.getSchemaVersion() != 1
+        || !outcome.getUnknownFields().asMap().isEmpty()) {
+      throw invalid();
+    }
+    return switch (outcome.getResultCase()) {
+      case COMMITTED ->
+          new DevOperatorTerminal(
+              grant.action(),
+              DevOperatorCustody.Outcome.COMMITTED,
+              committedReceipt(grant, canonicalRequest, expected, outcome.getCommitted()));
+      case REFUSED -> {
+        var refused = outcome.getRefused();
+        requireAction(grant.action(), canonicalRequest, expected);
+        if (refused.getSchemaVersion() != 1
+            || !refused.getUnknownFields().asMap().isEmpty()
+            || !refused.hasIntent()
+            || !refused.getIntent().equals(expected)
+            || !grant.digest().equals(refused.getOriginalGrantDigest())
+            || grant.validBeforeEpochMillis() != refused.getExpiredGrantEpochMillis()) {
+          throw invalid();
+        }
+        yield new DevOperatorTerminal(
+            grant.action(), DevOperatorCustody.Outcome.NOT_APPLIED, refused.toByteArray());
+      }
+      case RESULT_NOT_SET -> throw invalid();
+    };
   }
 
   private static byte[] frame(String... fields) {
