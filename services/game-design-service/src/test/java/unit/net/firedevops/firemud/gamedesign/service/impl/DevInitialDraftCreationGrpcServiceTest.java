@@ -30,6 +30,8 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
 import net.firedevops.firemud.common.authoring.GrpcDevOperatorCustodyClient;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
+import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
+import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
@@ -113,8 +115,10 @@ final class DevInitialDraftCreationGrpcServiceTest {
   }
 
   @Test
-  void exactReceiptRoundTripReadAndMutationRemainSeparate() {
-    var original = original();
+  void exactSourceBoundReceiptRoundTripReadAndMutationRemainSeparate() {
+    var original = sourceBoundOriginal();
+    assertEquals(2, original.schemaVersion());
+    assertEquals(2, original.action().schemaVersion());
     var grant =
         new DevOperatorGrant(
             original.action(), UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L);
@@ -134,16 +138,28 @@ final class DevInitialDraftCreationGrpcServiceTest {
     var committed = new Collector();
     asPeer(ACCOUNT_PEER, () -> receiver.createInitialDraft(request, committed));
     verify(owner).create(original);
-    assertEquals(
-        expected,
-        DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, committed.value));
+    var created =
+        DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, committed.value);
+    assertEquals(expected, created);
+    assertEquals(2, created.schemaVersion());
+    assertEquals(expected.source(), created.source());
+    assertEquals(original.registrationRequestId(), created.source().registrationRequestId());
+    assertEquals(expected.worldIntakeRequestId(), created.worldIntakeRequestId());
+    assertEquals(expected.digest(), created.digest());
     assertArrayEquals(
         expected.canonicalBytes(), committed.value.getCanonicalReceipt().toByteArray());
     when(owner.readCommitted(original)).thenReturn(Optional.of(expected));
     var history = new Collector();
     asPeer(ACCOUNT_PEER, () -> receiver.readInitialDraftReceipt(request, history));
-    assertEquals(
-        expected, DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, history.value));
+    var historical =
+        DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, history.value);
+    assertEquals(expected, historical);
+    assertEquals(created.source(), historical.source());
+    assertEquals(created.worldIntakeRequestId(), historical.worldIntakeRequestId());
+    assertArrayEquals(
+        committed.value.getCanonicalReceipt().toByteArray(),
+        history.value.getCanonicalReceipt().toByteArray());
+    verify(owner, times(2)).readCommitted(original);
     verify(account).settle(original.action());
     assertThrows(
         IllegalArgumentException.class,
@@ -157,7 +173,7 @@ final class DevInitialDraftCreationGrpcServiceTest {
 
   @Test
   void committedCreationResponseRequiresExactAccountSettlementEvenOnRetry() {
-    var original = original();
+    var original = sourceBoundOriginal();
     var grant =
         new DevOperatorGrant(
             original.action(), UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L);
@@ -183,10 +199,37 @@ final class DevInitialDraftCreationGrpcServiceTest {
     }
     var recovered = new Collector();
     asPeer(ACCOUNT_PEER, () -> receiver.createInitialDraft(request, recovered));
-    assertEquals(
-        actual, DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, recovered.value));
+    var committed =
+        DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, recovered.value);
+    assertEquals(actual, committed);
+    assertEquals(actual.source(), committed.source());
+    assertEquals(actual.worldIntakeRequestId(), committed.worldIntakeRequestId());
+    assertEquals(actual.digest(), committed.digest());
     verify(owner, times(4)).create(original);
     verify(account, times(4)).settle(original.action());
+  }
+
+  @Test
+  void historicalV1ReceiptRemainsReadableWithoutCreationOrSettlement() {
+    var legacy = original();
+    assertEquals(1, legacy.schemaVersion());
+    var expected = receipt(legacy, DIGEST);
+    var callId = UUID.randomUUID();
+    when(owner.readCommitted(legacy)).thenReturn(Optional.of(expected));
+    var history = new Collector();
+    asPeer(
+        ACCOUNT_PEER,
+        () ->
+            receiver.readInitialDraftReceipt(
+                DevInitialDraftCreationGrpcCodec.request(callId, legacy), history));
+    var actual = DevInitialDraftCreationGrpcCodec.verifyResponse(callId, legacy, history.value);
+    assertEquals(expected, actual);
+    assertEquals(1, actual.schemaVersion());
+    assertEquals(null, actual.source());
+    assertEquals(null, actual.worldIntakeRequestId());
+    verify(owner).readCommitted(legacy);
+    verify(owner, org.mockito.Mockito.never()).create(legacy);
+    verifyNoInteractions(account);
   }
 
   @Test
@@ -274,22 +317,76 @@ final class DevInitialDraftCreationGrpcServiceTest {
         "Initial Draft");
   }
 
+  private static DevInitialDraftCreationRequest sourceBoundOriginal() {
+    var legacy = original();
+    return new DevInitialDraftCreationRequest(
+        legacy.operatorOperationId(),
+        legacy.targetOperationId(),
+        legacy.tenantOriginal(),
+        legacy.tenantReceipt(),
+        legacy.accountTenantCreationReceiptDigest(),
+        legacy.notes(),
+        UUID.randomUUID(),
+        "dev-tenant",
+        "two-room",
+        "Two Room");
+  }
+
   private static DevInitialDraftCreationReceipt receipt(
       DevInitialDraftCreationRequest original, String grantDigest) {
-    var source = original.tenantReceipt();
-    return new DevInitialDraftCreationReceipt(
-        original,
+    var tenant = original.tenantReceipt();
+    var target =
         new TargetProof(
-            source.canonicalTenantId(),
+            tenant.canonicalTenantId(),
             UUID.randomUUID(),
             2L,
-            source.sourceGameTenantKey(),
-            source.sourceGameRowId(),
-            source.sourceGameTenantKey(),
-            source.provenanceKind()),
-        UUID.randomUUID(),
-        DIGEST,
-        grantDigest);
+            tenant.sourceGameTenantKey(),
+            tenant.sourceGameRowId(),
+            tenant.sourceGameTenantKey(),
+            tenant.provenanceKind());
+    UUID genesis = UUID.randomUUID();
+    if (original.schemaVersion() == 1) {
+      return new DevInitialDraftCreationReceipt(original, target, genesis, DIGEST, grantDigest);
+    }
+    // Controlled owner evidence uses the same canonical tuple/digests as the real source
+    // registration and retained delivery claim. The adapter is not a database or socket proof.
+    UUID sourceOperation = UUID.randomUUID();
+    String requestDigest =
+        AuthoredWorldSourceDigest.requestDigest(
+            tenant.targetNamespace(),
+            original.registrationRequestId(),
+            tenant.canonicalTenantId(),
+            original.tenantSlug(),
+            original.worldSlug(),
+            original.worldDisplayName());
+    var source =
+        new AuthoredWorldSourceEvidence(
+            1,
+            tenant.targetNamespace(),
+            original.registrationRequestId(),
+            sourceOperation,
+            requestDigest,
+            tenant.canonicalTenantId(),
+            original.tenantSlug(),
+            original.worldSlug(),
+            original.worldDisplayName(),
+            tenant.sourceGameRowId(),
+            tenant.sourceGameTenantKey(),
+            tenant.provenanceKind(),
+            AuthoredWorldSourceDigest.evidenceDigest(
+                tenant.targetNamespace(),
+                original.registrationRequestId(),
+                sourceOperation,
+                requestDigest,
+                tenant.canonicalTenantId(),
+                original.tenantSlug(),
+                original.worldSlug(),
+                original.worldDisplayName(),
+                tenant.sourceGameRowId(),
+                tenant.sourceGameTenantKey(),
+                tenant.provenanceKind()));
+    return new DevInitialDraftCreationReceipt(
+        original, target, genesis, DIGEST, grantDigest, source, UUID.randomUUID());
   }
 
   private static void asPeer(String uri, Runnable call) {
