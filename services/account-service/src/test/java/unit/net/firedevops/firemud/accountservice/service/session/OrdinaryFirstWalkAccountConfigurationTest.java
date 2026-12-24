@@ -40,6 +40,9 @@ import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.boot.health.contributor.Status;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.AbstractPlatformTransactionManager;
+import org.springframework.transaction.support.DefaultTransactionStatus;
 
 /** The signer, terms and database owners are mocks: this proves startup, not signing. */
 class OrdinaryFirstWalkAccountConfigurationTest {
@@ -54,7 +57,6 @@ class OrdinaryFirstWalkAccountConfigurationTest {
   private static final List<Class<?>> ORDINARY_BEANS =
       List.of(
           DSLContext.class,
-          PlatformTransactionManager.class,
           AccountServiceImpl.class,
           AccountRepository.class,
           AccountAuthoritySourceEvidenceRepository.class,
@@ -162,6 +164,7 @@ class OrdinaryFirstWalkAccountConfigurationTest {
     var limits = mock(AccountFirstWalkCredentialAbuse.class);
     runner =
         runner
+            .withBean(PlatformTransactionManager.class, NoDatabaseTransactions::new)
             .withBean(
                 "firstWalkCreatorTerms",
                 AccountDevCreatorTermsInstallation.class,
@@ -189,6 +192,23 @@ class OrdinaryFirstWalkAccountConfigurationTest {
             OrdinaryFirstWalkAccountConfigurationTest::nothingPublishedYet)
         .withAllowBeanDefinitionOverriding(true)
         .withUserConfiguration(OrdinaryFirstWalkAccountConfiguration.class);
+  }
+
+  /** Marks a transaction as active, as the owners check, without a database behind it. */
+  private static final class NoDatabaseTransactions extends AbstractPlatformTransactionManager {
+    @Override
+    protected Object doGetTransaction() {
+      return this;
+    }
+
+    @Override
+    protected void doBegin(Object transaction, TransactionDefinition definition) {}
+
+    @Override
+    protected void doCommit(DefaultTransactionStatus status) {}
+
+    @Override
+    protected void doRollback(DefaultTransactionStatus status) {}
   }
 
   private static AccountDevCreatorTermsInstallation installedTerms() {
