@@ -21,6 +21,7 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEv
 import net.firedevops.firemud.accountservice.repository.AccountCapacityRefusalBudgetRepository;
 import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
+import net.firedevops.firemud.accountservice.repository.AccountFreshEnrollmentPolicySource;
 import net.firedevops.firemud.accountservice.repository.AccountInitialTenantBillingOwnerRepository;
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionBirthRepository;
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository;
@@ -160,7 +161,8 @@ class OrdinaryFirstWalkAccountConfiguration {
       AccountRecentReauthenticationRepository recent,
       AccountRecentReauthenticationPolicyRepository recentPolicies,
       AccountControlUiAuthority authority,
-      AccountDevHumanIssuerManualFactory.Owners owners) {}
+      AccountDevHumanIssuerManualFactory.Owners owners,
+      AccountDevFirstHumanOwner firstHuman) {}
 
   @Bean
   @DependsOnDatabaseInitialization
@@ -231,7 +233,19 @@ class OrdinaryFirstWalkAccountConfiguration {
         recent,
         recentPolicies,
         new AccountControlUiAuthority(drafts, accounts, upstream, restrictions, dsl),
-        owners);
+        owners,
+        new AccountDevFirstHumanOwner(
+            true,
+            NS,
+            primary,
+            accounts,
+            restrictions,
+            // Kubernetes swaps mounted files behind this link; its target is the protected folder.
+            () ->
+                new AccountFreshEnrollmentPolicySource(
+                    workload.directory("account-enrollment-policy").resolve("..data")),
+            dsl,
+            transactions));
   }
 
   @Bean
@@ -445,6 +459,7 @@ class OrdinaryFirstWalkAccountConfiguration {
                       workload.keys(),
                       workload.operatorTrust(),
                       sources.owners(),
+                      sources.firstHuman(),
                       creatorTerms,
                       tenants,
                       policy,

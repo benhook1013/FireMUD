@@ -83,6 +83,8 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRe
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
 import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.repository.AccountEmailLoginChallengeRepository;
+import net.firedevops.firemud.accountservice.repository.AccountFreshEnrollmentRepository;
+import net.firedevops.firemud.accountservice.repository.AccountFreshEnrollmentRequest;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionCurrentReceipt;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ReadFence;
@@ -138,6 +140,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -294,13 +297,58 @@ public class AccountServiceImpl implements AccountService {
       throw new AccountAlreadyExistsException(ex);
     }
     AccountDto accountDto = accountMapper.toDto(saved);
+    auditRegistration(accountDto.id());
+    return accountDto;
+  }
+
+  private void auditRegistration(String accountUuid) {
     accountAuditOutboxRepository.append(
         UUID.randomUUID(),
         "platform",
         null,
         "ACCOUNT_REGISTERED",
-        "{\"accountId\":\"" + accountDto.id() + "\"}");
-    return accountDto;
+        "{\"accountId\":\"" + accountUuid + "\"}");
+  }
+
+  /**
+   * {@link #createAccount} for a caller that owns an enrollment ID: the same verifier, uniqueness,
+   * unverified email and audit, plus the certified restriction results that every protected sign-in
+   * reads. A repeat must present the original details, including the password, and returns the
+   * original account.
+   */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public UUID registerFreshEnrollment(
+      UUID enrollmentId,
+      CreateAccountRequest request,
+      AccountFreshEnrollmentRepository enrollments) {
+    Optional<UUID> original = enrollments.originalAccount(enrollmentId);
+    String verifier =
+        original
+            .map(accountUuid ->
+                accountRepository
+                    .findByAccountUuid(accountUuid)
+                    .map(Account::getPasswordHash)
+                    .filter(stored -> verifyPassword(request.password(), stored))
+                    .orElseThrow(() ->
+                        new AccountAuthorityOutboxRepository.IdempotencyConflictException(
+                            "Registration input changed")))
+            .orElseGet(() -> hashPassword(request.password()));
+    var enrollment =
+        new AccountFreshEnrollmentRequest(
+            enrollmentId,
+            request.username(),
+            request.email(),
+            verifier,
+            false,
+            AccountLoginAuthModes.DEFAULT_SERIALIZED);
+    final UUID accountUuid;
+    try {
+      accountUuid = enrollments.enroll(enrollment).accountUuid();
+    } catch (IntegrityConstraintViolationException | DataIntegrityViolationException ex) {
+      throw new AccountAlreadyExistsException(ex);
+    }
+    if (original.isEmpty()) auditRegistration(accountUuid.toString());
+    return accountUuid;
   }
 
   @Override
