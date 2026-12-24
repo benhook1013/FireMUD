@@ -21,9 +21,7 @@ This applies only when the human sets up an Overseer.
 - When a worker's behavior or understanding of its authority is wrong, the Overseer gives a direct, bounded correction and checks it took effect.
 - Workers own routine choices within accepted design, including fixes, retries, and test failures. They escalate only a real conflict with accepted design, a change to authority, priority, or scope, or a blocker that needs the Overseer, with a short evidence pointer and a proposed next step. They do not send debugging noise or ask permission for authorized steps.
 - The Overseer may fix small agent-process documentation (delegating the edit, checking the result, and opening or updating the PR) without routine human approval; merging still follows [PR lifecycle](./pr-lifecycle.md#review-completion-criteria). This does not cover product, architecture, or design documents or consequential decisions, and does not widen merge or closure authority.
-- Lanes contact each other only when the human allows it and there is a real coordination need (a shared resource, a review-slot claim, a dependency). Keep such messages to a sentence or two. No acknowledgement loops or status polling.
 - Keep track of where instructions came from. Do not claim "the human said" something without a traceable source, and do not let an old message override a later direction.
-- Task briefs hold durable goals and constraints; progress records hold the current phase, next step, and blocker. Replace stale state rather than appending.
 
 ## General Delegation Rules
 
@@ -37,7 +35,6 @@ This applies only when the human sets up an Overseer.
 - Validation in a subagent is limited to the commands named. No substitutes, approximations, or extra checks.
 - A delegated task ends when its edits and named checks are done. No self-chosen extra passes. Discovery and review assignments finish their declared scope; if blocked, they report what was covered, what was not, and why.
 - Reuse a finished subagent only for a direct continuation of the same task. Unrelated work gets a fresh, descriptively named subagent.
-- Prefer native background waits that report back to the parent. One observer per transition; no duplicate polling.
 
 **Standard limits block** (paste into every delegation prompt):
 
@@ -56,5 +53,5 @@ The orchestrator may lift part of that block for a specific task by naming the e
 - Routine PR review runs through FireController's Hosted and CLI channels. Do not spawn subagents to review or re-review fix batches during normal PR polishing.
 - Commission a model-based review only for: a consequential check before the controller is available, a risk the controller cannot cover, a fresh whole-domain assessment, a deliberate audit, or an explicit request from the human or Overseer. Use a fresh-context reviewer, preferably from a different model family than the author, given the governing authority, the exact artifact and scope, and necessary facts, but not earlier findings or a desired conclusion.
 - An exhaustive audit requires per-item coverage, the sources read, and an explicit statement of anything not covered. "No findings" without that is not evidence.
-- Record commissioned review passes, findings, decisions, and fixes in FireController with the `firecontroller-reviews` skill (`reviews subagent-record`). Do not keep parallel ledgers or status files. Scratch notes are fine but are not the record. If the controller is unavailable, keep the evidence and report the recording gap.
+- Record commissioned reviews in FireController (`reviews subagent-record`), not in parallel ledgers or status files.
 - A completed review of a declared scope does not claim more than that scope.
