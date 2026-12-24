@@ -211,7 +211,8 @@ class AuthenticatedDirectTextSessionsTest {
     for (var type : List.of(TextCommandType.REALMS, TextCommandType.JOIN)) {
       for (String selector : List.of("demo", "other")) {
         var refusal =
-            receiver.receive(socket, new TextCommand(type, List.of(selector), type + " " + selector));
+            receiver.receive(
+                socket, new TextCommand(type, List.of(selector), type + " " + selector));
         assertThat(refusal.commandResult().errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
         assertThat(refusal.commandResult().errorMessage()).contains("original fixture PLAY");
         assertThat(connection.menu).isSameAs(retainedMenu);
@@ -244,24 +245,28 @@ class AuthenticatedDirectTextSessionsTest {
     assertThatThrownBy(first.result()::compactJwtBytes).isInstanceOf(IllegalStateException.class);
     for (var type : List.of(TextCommandType.REALMS, TextCommandType.JOIN)) {
       assertThat(
-              receiver.receive(socket, new TextCommand(type, List.of("demo"), type + " demo"))
-                  .commandResult().errorCode())
+              receiver
+                  .receive(socket, new TextCommand(type, List.of("demo"), type + " demo"))
+                  .commandResult()
+                  .errorCode())
           .isEqualTo("LOGIN_REQUIRED");
     }
     assertThat(receiver.receive(socket, logout).commandResult().accepted()).isTrue();
     verify(first.cleanup()).abandonAndRetire(first.original());
     assertThat(
-            receiver.receive(
+            receiver
+                .receive(
                     socket,
                     new TextCommand(
                         TextCommandType.LOGIN,
                         List.of("player@example.test", "new-secret"),
                         "LOGIN player@example.test new-secret"))
-                .commandResult().accepted())
+                .commandResult()
+                .accepted())
         .isTrue();
     assertThat(
-            connection.<Boolean>withLogin((original, result) ->
-                original.equals(next.original()) && result == next.result()))
+            connection.<Boolean>withLogin(
+                (original, result) -> original.equals(next.original()) && result == next.result()))
         .isTrue();
     sessions.close(socket, CloseStatus.NORMAL);
     verify(next.cleanup()).abandonAndRetire(next.original());

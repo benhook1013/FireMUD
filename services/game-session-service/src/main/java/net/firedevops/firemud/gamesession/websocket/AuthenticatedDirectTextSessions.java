@@ -14,7 +14,6 @@ import java.util.function.Function;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
-import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
@@ -237,11 +236,6 @@ public final class AuthenticatedDirectTextSessions {
 
     boolean hasFixtureAttempt() {
       return fixtureAttempt.get() != null;
-    }
-
-    boolean matchesFixtureTarget(CanonicalPlayableTarget target) {
-      var attempt = fixtureAttempt.get();
-      return attempt == null || attempt.matchesOriginalTarget(target);
     }
 
     InstalledFixtureOriginalNewCandidate.Attempt fixtureAttempt(JoinedFixture joined) {

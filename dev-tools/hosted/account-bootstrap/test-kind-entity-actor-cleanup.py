@@ -155,12 +155,12 @@ class Retirement(unittest.TestCase):
                     runner.publish_cleanup_record(root / "entity-actor-cleanup-proof.json", proof)
                 volume = {"Name": "inert"}
 
-                def capture(expected):
+                def capture(expected, root=root, scope=scope, proof=proof, volume=volume):
                     self.assertEqual(expected, scope)
                     self.assertEqual(runner.read_cleanup_record(root / "entity-actor-cleanup-proof.json"), proof)
                     return volume
 
-                def dispose(expected, pin):
+                def dispose(expected, pin, root=root, scope=scope, volume=volume):
                     self.assertEqual((expected, pin), (scope, volume))
                     self.assertEqual(runner.read_cleanup_record(root / "smoke-cleanup-intent.json")["volume"], volume)
 
