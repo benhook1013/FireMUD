@@ -235,6 +235,18 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
    */
   Optional<InitializerSnapshot> readInstalledOpenForTarget(
       UUID accountId, UUID tenantId, UUID playableStateNamespaceId) {
+    return readTarget(accountId, tenantId, playableStateNamespaceId, false);
+  }
+
+  /** Fixture-only lookup of the unique actual target, including a current original pending row. */
+  Optional<InitializerSnapshot> readInstalledFixtureTarget(
+      UUID accountId, UUID tenantId, UUID playableStateNamespaceId) {
+    if (!installedFixtureBirth) throw conflict("Installed fixture target read is unavailable");
+    return readTarget(accountId, tenantId, playableStateNamespaceId, true);
+  }
+
+  private Optional<InitializerSnapshot> readTarget(
+      UUID accountId, UUID tenantId, UUID playableStateNamespaceId, boolean includePending) {
     requireNonNil(accountId, "accountId");
     requireNonNil(tenantId, "tenantId");
     requireNonNil(playableStateNamespaceId, "playableStateNamespaceId");
@@ -262,7 +274,7 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
                   + " AND t.original_request_id = i.original_request_id"
                   + " WHERE i.account_id = ? AND t.account_id = ? AND t.tenant_id = ?"
                   + " AND t.playable_state_namespace_id = ?"
-                  + " AND t.target_state = 'OPEN_INSTALLED'"
+                  + (includePending ? "" : " AND t.target_state = 'OPEN_INSTALLED'")
                   + " ORDER BY i.initializer_id, t.target_ordinal",
               accountId,
               accountId,
@@ -279,7 +291,7 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
             "Multiple retained installed INITIAL OPEN targets match the exact account scope");
       }
       InitializerSnapshot snapshot = toSnapshot(rows.get(0));
-      if (snapshot.state() != State.OPEN_INSTALLED
+      if ((!includePending && snapshot.state() != State.OPEN_INSTALLED)
           || !accountId.equals(snapshot.accountId())
           || !tenantId.equals(snapshot.tenantId())
           || !playableStateNamespaceId.equals(snapshot.playableStateNamespaceId())) {
@@ -287,6 +299,9 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
       }
       AccountControlSource current = readCurrentNoActiveControl(transaction, accountId);
       requireSameCurrentSource(snapshot, current);
+      if (snapshot.state() != State.OPEN_INSTALLED) {
+        requireOriginalJournalStillCurrent(transaction, snapshot);
+      }
       return Optional.of(snapshot);
     });
   }
