@@ -56,6 +56,7 @@ import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuse
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Outcome;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Transport;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
+import net.firedevops.firemud.test.FiremudAuthTestProperties;
 import net.firedevops.firemud.test.FirstWalkTestInstall;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -392,6 +393,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
     arguments.add("--spring.profiles.active=prod");
     arguments.add("--spring.main.allow-bean-definition-overriding=true");
     arguments.add("--spring.grpc.server.port=" + grpcPort);
+    arguments.add("--" + FiremudAuthTestProperties.JWT_SECRET);
     arguments.add("--server.port=0");
     arguments.add("--firemud.mail.verification-url=https://account.test/verify-email?token=%s");
     running =
