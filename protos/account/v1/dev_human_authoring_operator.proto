@@ -58,8 +58,15 @@ message DevHumanInitialDraftRequest {
   repeated bytes initial_draft_request = 3;
 }
 message DevHumanInitialDraftResponse {
+  enum Refusal {
+    REFUSAL_UNSPECIFIED = 0;
+    NOT_APPLIED = 1;
+  }
   repeated int32 schema_version = 1;
+  // Exactly one receipt OR one NOT_APPLIED refusal, never both.
+  // A refused original will never create a Draft; a new request needs new operation ids.
   repeated bytes initial_draft_receipt = 2;
+  repeated Refusal refusal = 3;
 }
 
 
