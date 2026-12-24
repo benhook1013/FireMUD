@@ -2,12 +2,6 @@
 
 What FireMUD adds to FireController's own guidance on PRs, reviews and CI. FireController runs reviews and is the official record of them. Its `firecontroller-reviews` skill covers the queue, deciding and routing findings, review threads, pushing during a review, stack updates and CI waits; follow it. [AGENTS.md](../../AGENTS.md) has the rules on merging, closing and draft.
 
-## Review And Status
-
-- Review channels: Hosted is CodeRabbit on GitHub, CLI is the CodeRabbit CLI run by FireController. FireController starts both from its queue; CodeRabbit's own automatic reviews are off. Never ask CodeRabbit for a review directly.
-- The user's holds, pauses and review limits on a PR stand until the user changes them. Only the user adds rounds beyond a cap. Never enable paid review capacity.
-- Don't loop on `gh` for CI status: every agent shares one GitHub rate limit.
-
 ## Finding Triage
 
 The skill defines accept, route, defer and reject. FireMUD's fix policy:
@@ -19,10 +13,8 @@ The skill defines accept, route, defer and reject. FireMUD's fix policy:
 
 ## Review Orchestration
 
-- Run focused checks of the changed behavior before marking a PR ready.
 - Finished reviews still count after the head moves, so FireController won't ask for another look at later code. New functionality, a changed contract, materially broader risk, or a base change that alters the PR's own diff needs another round; if none are left, ask the user. Fixes and restacks that do none of these don't.
 - Don't retarget a PR while its Hosted review is running.
-- Subagent review isn't part of normal PR work and never replaces a Hosted review; [when to use it](./ai-delegation-and-review.md#independent-review-evidence).
 
 ## Review Completion Criteria
 
