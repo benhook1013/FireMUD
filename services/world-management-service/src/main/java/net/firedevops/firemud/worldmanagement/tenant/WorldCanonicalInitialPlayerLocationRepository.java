@@ -288,6 +288,53 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
   }
 
   /**
+   * Reads an exact retained placement and its current same-region route in one read-only World
+   * snapshot. The original placement validated the Entity receipt before retaining its operation
+   * and immutable assignment intent digest; MOVE must not synchronously re-read Entity.
+   */
+  Optional<WorldPlayerMovementRepository.MovementRoute> readMovementRoute(
+      RequestSelector selector,
+      PreseededActorAssignmentFixturePolicySeal seal,
+      String targetNamespace,
+      String direction) {
+    Objects.requireNonNull(selector, "selector");
+    requireNoActiveTransaction("World movement route read");
+    return Optional.ofNullable(
+        readTransaction.execute(status -> {
+          requireReadOnlyRepeatableReadTransaction();
+          Record operation = readOperation(selector.operationId());
+          if (operation == null) return null;
+          Request retainedRequest = retainedRequest(operation, selector.operationId());
+          ParsedRequest parsed = parseRequest(retainedRequest);
+          selector.requireMatches(parsed);
+          requireSameFixtureSeal(parsed, seal);
+          if (!parsed.lifecycleRequest().targetNamespace().equals(targetNamespace)) {
+            throw invalidReadback("World movement placement differs from the workload namespace");
+          }
+          Result placement =
+              readInOwnerTransaction(retainedRequest)
+                  .orElseThrow(() ->
+                      invalidReadback(
+                          "Retained World initial-location operation disappeared during movement read"));
+          if (placement.outcome() != Outcome.APPLIED) return null;
+          var actor =
+              new WorldPlayerMovementRepository.Actor(
+                  new WorldPlayerMovementRepository.Scope(
+                      selector.canonicalTenantId(),
+                      selector.canonicalGameInstanceId(),
+                      selector.playableStateNamespaceId(),
+                      selector.playableStateScope()),
+                  selector.characterId());
+          return readCurrentPlacedLocation(selector)
+              .flatMap(placed ->
+                  movementRepository
+                      .readMovementRoute(actor, direction)
+                      .filter(candidate -> placed.equals(candidate.source())))
+              .orElse(null);
+        }));
+  }
+
+  /**
    * Stores an exact APPLIED operation and location atomically, then performs an independent
    * retained readback. A missing or mismatched World owner tuple returns UNREGISTERED and writes
    * nothing. Exact retries return the unchanged durable operation result.
