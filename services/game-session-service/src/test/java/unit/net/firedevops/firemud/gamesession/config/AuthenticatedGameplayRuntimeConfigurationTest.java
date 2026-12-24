@@ -64,6 +64,32 @@ class AuthenticatedGameplayRuntimeConfigurationTest {
   }
 
   @Test
+  void installedInitialAccountOwnsARetireableRestrictedPool() {
+    var config =
+        new AuthenticatedGameplayRuntimeConfiguration.InstalledIssuerBootstrapConfiguration();
+    HikariDataSource pool;
+    try (var sql = config.installedFixtureInitialAccountSql("a".repeat(64))) {
+      var provider =
+          (DataSourceConnectionProvider) sql.context().configuration().connectionProvider();
+      pool = (HikariDataSource) provider.dataSource();
+      assertThat(pool.getUsername()).isEqualTo("game_session_fixture_initial_account");
+      assertThat(pool.getPoolName()).isEqualTo("installed-fixture-initial-account");
+      assertThat(pool.getMinimumIdle()).isZero();
+      assertThat(pool.getMaximumPoolSize()).isEqualTo(4);
+      assertThat(pool.getConnectionTimeout()).isEqualTo(5_000);
+      assertThat(pool.getJdbcUrl())
+          .contains(
+              "currentSchema=game_session_service",
+              "connectTimeout=5",
+              "loginTimeout=10",
+              "socketTimeout=30",
+              "statement_timeout%3D20000");
+      assertThat(pool.isClosed()).isFalse();
+    }
+    assertThat(pool.isClosed()).isTrue();
+  }
+
+  @Test
   void installedIssuerUsesFiniteDedicatedPostgresBudgets() {
     var source =
         AuthenticatedGameplayRuntimeConfiguration.InstalledIssuerBootstrapConfiguration
@@ -107,6 +133,8 @@ class AuthenticatedGameplayRuntimeConfigurationTest {
                   AuthenticatedGameplayRuntimeConfiguration.InstalledFixturePlacementConfiguration
                       .class,
                   AuthenticatedGameplayRuntimeConfiguration.InstalledIssuerBootstrapConfiguration
+                      .class,
+                  AuthenticatedGameplayRuntimeConfiguration.InstalledIssuerBootstrapConfiguration
                       .InstalledFinalAdmissionConfiguration.class)
               .withInitializer(
                   context -> context.getEnvironment().setActiveProfiles("installed-play-kind"))
@@ -123,6 +151,7 @@ class AuthenticatedGameplayRuntimeConfigurationTest {
       runner.run(context -> {
         assertThat(context).hasNotFailed();
         assertThat(context).doesNotHaveBean("installedFixtureActorPlacement");
+        assertThat(context).doesNotHaveBean("installedFixtureInitialAccountSql");
         assertThat(context).doesNotHaveBean("installedFixtureFinalAdmissionSql");
       });
     }
