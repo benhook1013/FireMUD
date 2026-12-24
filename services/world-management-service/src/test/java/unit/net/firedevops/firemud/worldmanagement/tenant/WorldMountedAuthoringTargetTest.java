@@ -149,12 +149,15 @@ class WorldMountedAuthoringTargetTest {
           var wrongWorld = mock(WorldAuthoredSourceIntakeReceipt.class);
           when(wrongWorld.canonicalTenantId()).thenReturn(tenant);
           when(wrongWorld.worldSlug()).thenReturn("other-room");
+          var matching = mock(WorldAuthoredSourceIntakeReceipt.class);
+          when(matching.canonicalTenantId()).thenReturn(tenant);
+          when(matching.worldSlug()).thenReturn("two-room");
           when(sources.read("playable-dev", intake))
               .thenThrow(
                   new org.jooq.exception.DataAccessException(
                       "connection failed", new SQLException("offline", "08006")))
               .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("offline"))
-              .thenReturn(Optional.empty(), Optional.of(wrongWorld));
+              .thenReturn(Optional.empty(), Optional.of(wrongWorld), Optional.of(matching));
           for (var expected :
               List.of(
                   Status.UNAVAILABLE,
@@ -173,7 +176,17 @@ class WorldMountedAuthoringTargetTest {
             verify(call).close(eq(expected), any(Metadata.class));
             verify(call, never()).sendMessage(any());
           }
+          verify(delegate, never()).readAuthoredWorldSourceIntakeById(any(), any());
+          var call =
+              (ServerCall<
+                      ReadAuthoredWorldSourceIntakeByIdRequest,
+                      ReadAuthoredWorldSourceIntakeByIdResponse>)
+                  mock(ServerCall.class);
+          when(call.getMethodDescriptor()).thenReturn(descriptor);
+          var listener = definition.getServerCallHandler().startCall(call, new Metadata());
+          listener.onMessage(request);
+          listener.onHalfClose();
         });
-    verify(delegate, never()).readAuthoredWorldSourceIntakeById(any(), any());
+    verify(delegate).readAuthoredWorldSourceIntakeById(eq(request), any());
   }
 }

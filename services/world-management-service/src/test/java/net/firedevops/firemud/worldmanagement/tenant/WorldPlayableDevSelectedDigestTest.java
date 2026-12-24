@@ -220,9 +220,12 @@ class WorldPlayableDevSelectedDigestTest {
     verify(call).sendMessage(response);
     verify(call).close(eq(Status.OK), any(Metadata.class));
 
+    var changedAttempt = mock(WorldDesignPublicationFenceEvidence.FrozenAttempt.class);
     when(fence.readCurrentSelectedDigestAttempt(any(), any()))
-        .thenReturn(Optional.of(attempt), Optional.empty());
-    assertThatThrownBy(() -> digest.readExact(request())).isInstanceOf(RuntimeException.class);
+        .thenReturn(Optional.of(attempt), Optional.of(changedAttempt));
+    assertThatThrownBy(() -> digest.readExact(request()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Retained World checkpoint differs from original Account selection");
   }
 
   private GetDraftDesignDigestRequest request() {
