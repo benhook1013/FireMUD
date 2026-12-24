@@ -1,0 +1,28 @@
+{
+  "scriptId": "game-session.admitted-region-binding-retire.v1",
+  "resourcePath": "redis/lua/game-session-admitted-region-binding-retire.lua",
+  "sha256": "2d785342852fbfc7903c9ecd584d93b1c30077ecf36c460a663578ee75970860",
+  "owner": "game-session-service",
+  "principal": "gamesession_coord_app",
+  "role": "COORDINATION",
+  "keys": [
+    {"name": "regionSessionBinding", "ownedPrefix": "tick:", "hashTagDeclaration": "REQUIRED"}
+  ],
+  "arguments": [
+    {"name": "sessionId"},
+    {"name": "bindingGeneration"}
+  ],
+  "category": "TICK_LOCK",
+  "outcomes": [
+    {"code": "BINDING_RETIRED", "category": "SUCCESS", "effect": "MUTATING"},
+    {"code": "BINDING_ALREADY_GONE", "category": "REPLAY", "effect": "NON_MUTATING"},
+    {"code": "CONFLICT", "category": "STALE", "effect": "NON_MUTATING"},
+    {"code": "INVALID_ARGS", "category": "VALIDATION_FAILURE", "effect": "NON_MUTATING"}
+  ],
+  "resetSensitivity": "REGION",
+  "lossClass": "STAGED_EFFECT_OR_RETRY",
+  "tailLossBehavior": "Only the admitted teardown owner calls this, after its durable logout closed serving and every selected effect settled. A lost reply or a lost deletion is repeated with the same session and generation. Absence or a later generation is the settled state. A malformed or unrelated binding is preserved and refused.",
+  "compatibilityLevel": "COMPATIBLE",
+  "supportedCoexistence": [{"callerVersion": "v1", "payloadVersion": "none"}],
+  "legacyPayloadShape": null
+}

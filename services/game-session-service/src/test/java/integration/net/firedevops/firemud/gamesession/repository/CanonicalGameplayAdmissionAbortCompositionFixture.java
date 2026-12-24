@@ -1261,6 +1261,19 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
   }
 
   UUID prepareOtherControllerNew(String seed, UUID requestId, UUID transitionId) {
+    return prepareControllerNew(seed, requestId, transitionId, UUID::randomUUID);
+  }
+
+  /** Another NEW for the original character, which its retained original may still refuse. */
+  UUID prepareReturningControllerNew(String seed, UUID requestId, UUID transitionId) {
+    return prepareControllerNew(seed, requestId, transitionId, identity::characterId);
+  }
+
+  private UUID prepareControllerNew(
+      String seed,
+      UUID requestId,
+      UUID transitionId,
+      java.util.function.Supplier<UUID> characterId) {
     CanonicalGameplayBindingIdentity other;
     do {
       other =
@@ -1268,7 +1281,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
               identity.accountId(),
               identity.tenantId(),
               identity.playableStateNamespaceId(),
-              UUID.randomUUID(),
+              characterId.get(),
               identity.playableStateScope(),
               identity.gameInstanceId(),
               identity.runtimeGameInstanceId(),

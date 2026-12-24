@@ -157,6 +157,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                 .addCommand(CommandType.ACL, CommandKeyword.WHOAMI)
                 .addCommand(CommandType.SCRIPT, CommandKeyword.LOAD)
                 .addCommand(CommandType.EVALSHA)
+                .addCommand(CommandType.EVALSHA_RO)
+                .addCommand(CommandType.DEL)
+                .addCommand(CommandType.SREM)
                 .addCommand(CommandType.TYPE)
                 .addCommand(CommandType.PTTL)
                 .addCommand(CommandType.GET)
@@ -668,10 +671,66 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         throw new IllegalStateException("Second admission has already been prepared");
       }
       secondAdmissionClaimed = true;
-      var admission = new SecondAdmission();
+      var admission = new SecondAdmission(SECOND_ADMISSION_SEED, false);
       requestIds.add(admission.requestId());
       return admission;
     }
+  }
+
+  /** A new PLAY of the original character, refused while its earlier binding still occupies it. */
+  public SecondAdmission prepareReturningAdmission(String seed) {
+    var admission = new SecondAdmission(seed, true);
+    requestIds.add(admission.requestId());
+    return admission;
+  }
+
+  /** A separately composed owner stands for a restarted process: it shares no memory. */
+  public CanonicalGameplayAdmittedTeardownOwner teardown(
+      CanonicalGameplayAdmittedTeardownOwner.ReceiptDelivery account,
+      Clock clock,
+      boolean withRegionRetirement) {
+    var contributions =
+        new java.util.ArrayList<
+            net.firedevops.firemud.common.redis.contracts.RedisScriptContribution>(
+            List.of(
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayOriginalNewAdmittedLogoutRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayIssuerBindingLocalRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayIssuerBindingLocalReleaseRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayIssuerBindingLocalRetirementRedisScriptContribution()));
+    if (withRegionRetirement) {
+      contributions.add(
+          new net.firedevops.firemud.gamesession.service
+              .CanonicalGameplayAdmittedRegionBindingRetireRedisScriptContribution());
+    }
+    return new CanonicalGameplayAdmittedTeardownOwner(
+        binding.dsl(),
+        coordination,
+        RedisScriptCatalog.fromContributions(contributions),
+        tags,
+        binding.currentIssuerSource(),
+        account,
+        clock);
+  }
+
+  /** The current Account members and region bindings, for exact index assertions. */
+  public Set<String> servingIndexImage() {
+    var commands = administration.sync();
+    Set<String> image = new java.util.TreeSet<>();
+    for (byte[] key : commands.keys("session:game:index:account:*")) {
+      commands
+          .smembers(key)
+          .forEach(member -> image.add("account:" + new String(member, StandardCharsets.UTF_8)));
+    }
+    for (byte[] key : commands.keys("tick:*:session-binding:*")) {
+      image.add(
+          "region:"
+              + new String(commands.hget(key, ascii("session_id")), StandardCharsets.US_ASCII));
+    }
+    return image;
   }
 
   public final class SecondAdmission {
@@ -683,12 +742,18 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     private CanonicalGameplayOriginalNewCandidateRedisOwner.Installation
         secondCandidateInstallation;
 
-    private SecondAdmission() {
+    private final String seed;
+
+    private SecondAdmission(String seed, boolean sameCharacter) {
+      this.seed = seed;
       // Request and transition IDs must be high-entropy UUIDv4 values; name-based (v3) seed IDs
       // are refused by the admission contract, so they stay random here.
-      binding.prepareOtherControllerNew(
-          SECOND_ADMISSION_SEED, UUID.randomUUID(), UUID.randomUUID());
-      operation = binding.otherOperation(SECOND_ADMISSION_SEED);
+      if (sameCharacter) {
+        binding.prepareReturningControllerNew(seed, UUID.randomUUID(), UUID.randomUUID());
+      } else {
+        binding.prepareOtherControllerNew(seed, UUID.randomUUID(), UUID.randomUUID());
+      }
+      operation = binding.otherOperation(seed);
       var other = operation.request().candidate();
       candidate =
           new Candidate(
@@ -708,7 +773,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
               other.issuerIndexPartitionCount(),
               other.issuerIndexPartitionCapacity());
       worldRequest = sources.registerSecondPlacement(other.characterId());
-      binding.projectOtherControllerNew(SECOND_ADMISSION_SEED);
+      binding.projectOtherControllerNew(seed);
     }
 
     public UUID requestId() {
@@ -732,7 +797,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       secondCandidateInstallation = installCandidateAndRepairAccountMember(secondDecision);
       new CanonicalGameplayIssuerBindingLocalAcknowledgementRepository(
               binding.dsl(), binding.currentIssuerSource())
-          .acknowledge(binding.projectOtherControllerNew(SECOND_ADMISSION_SEED));
+          .acknowledge(binding.projectOtherControllerNew(seed));
       secondRegionInstallation =
           region.installForTransition(regionInstallation, decisionId(), worldRequest);
       region.bridge(secondRegionInstallation);

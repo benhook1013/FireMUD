@@ -1,0 +1,151 @@
+package net.firedevops.firemud.gamesession.repository;
+
+import io.lettuce.core.RedisClient;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.Objects;
+import java.util.UUID;
+import net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt;
+import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayAdmittedTeardownRepository.State;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayAdmittedTeardownRepository.Work;
+import org.jooq.DSLContext;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Ends one admitted original NEW binding, in an order that every process can resume from the
+ * retained rows alone: close it with the durable intent, let selected effects settle, replace the
+ * serving session, retire the account, region and issuer indexes, free the character together with
+ * its terminal receipt, and deliver that receipt until Account acknowledges it.
+ */
+public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGameplayTeardown {
+  private static final Logger LOG =
+      LoggerFactory.getLogger(CanonicalGameplayAdmittedTeardownOwner.class);
+  private static final Duration FENCE_LIMIT = Duration.ofSeconds(10);
+  private static final int PAGE = 50;
+
+  /** Returns only after Account's exact acknowledgement; anything else is redelivered. */
+  @FunctionalInterface
+  public interface ReceiptDelivery {
+    void deliver(FinalizedCapacityTerminalReceipt receipt);
+  }
+
+  private final CanonicalGameplayAdmittedTeardownRepository teardowns;
+  private final CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository intents;
+  private final CanonicalGameplayAdmittedTeardownRedisOwner physical;
+  private final CanonicalGameplayOriginalNewCapacityExecutionOwner sessions;
+  private final CanonicalGameplayIssuerBindingLocalReleaseOperationRepository releases;
+  private final CanonicalGameplayIssuerBindingLocalReleaseRedisOwner releaseRedis;
+  private final CanonicalGameplayIssuerBindingLocalRetirementOperationRepository retirements;
+  private final CanonicalGameplayIssuerBindingLocalRetirementRedisOwner retirementRedis;
+  private final ReceiptDelivery account;
+  private final Clock clock;
+
+  CanonicalGameplayAdmittedTeardownOwner(
+      DSLContext dsl,
+      RedisClient redis,
+      RedisScriptCatalog scripts,
+      CanonicalGameplayTenantGameplayTagRepository tags,
+      CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource issuerSource,
+      ReceiptDelivery account,
+      Clock clock) {
+    this.teardowns = new CanonicalGameplayAdmittedTeardownRepository(dsl);
+    this.intents = new CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository(dsl);
+    this.physical = new CanonicalGameplayAdmittedTeardownRedisOwner(redis, scripts, tags);
+    this.sessions =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(dsl, redis, scripts, clock, tags);
+    var projections =
+        new CanonicalGameplayIssuerBindingLocalProjectionRepository(dsl, issuerSource);
+    this.releases =
+        new CanonicalGameplayIssuerBindingLocalReleaseOperationRepository(dsl, issuerSource);
+    this.releaseRedis =
+        new CanonicalGameplayIssuerBindingLocalReleaseRedisOwner(
+            redis, scripts, projections, issuerSource);
+    this.retirements =
+        new CanonicalGameplayIssuerBindingLocalRetirementOperationRepository(dsl, issuerSource);
+    this.retirementRedis =
+        new CanonicalGameplayIssuerBindingLocalRetirementRedisOwner(
+            redis, scripts, projections, retirements, issuerSource);
+    this.account = Objects.requireNonNull(account);
+    this.clock = Objects.requireNonNull(clock);
+  }
+
+  @Override
+  public Outcome end(UUID transitionId) {
+    Work work = teardowns.read(transitionId);
+    if (work == null) return Outcome.NOT_ADMITTED;
+    if (work.logoutId() == null) {
+      // One admission has one logout identity, so concurrent LOGOUT, close and expiry agree.
+      intents.prepare(
+          UUID.nameUUIDFromBytes(work.execution().canonicalBytes()),
+          work.candidate(),
+          work.finalSessionSha256(),
+          work.execution(),
+          physical.readSession(work));
+      work = required(transitionId);
+    }
+    if (work.state() == State.OPEN) {
+      if (teardowns.effectsUnsettled(transitionId)) return Outcome.CLOSING;
+      sessions.installAdmittedLogoutFence(
+          work.logoutId(), work.execution(), clock.millis() + FENCE_LIMIT.toMillis());
+      if (!teardowns.settle(work)) return Outcome.CLOSING;
+      work = required(transitionId);
+    }
+    if (work.state() == State.SETTLING) {
+      physical.retireRegionBinding(work);
+      physical.retireAccountMember(work);
+      var release = releases.prepareOrResume(transitionId);
+      releases.completeWithReadback(release, releaseRedis.releaseAndRead(release));
+      retirementRedis.retireAndRead(retirements.prepareOrResume(transitionId));
+      teardowns.complete(work);
+      work = required(transitionId);
+    }
+    if (work.state() == State.TERMINAL) deliver(work);
+    return Outcome.ENDED;
+  }
+
+  /**
+   * Resumes every unfinished teardown and starts one for each admission whose session continuity is
+   * over. One stuck admission never holds back the others. Returns how many are left.
+   */
+  public int resumeUnfinished() {
+    int remaining = 0;
+    UUID after = new UUID(0, 0);
+    while (true) {
+      var page = teardowns.unfinished(clock.millis(), after, PAGE);
+      for (UUID transitionId : page) {
+        try {
+          end(transitionId);
+          var work = teardowns.read(transitionId);
+          if (work != null && work.state() != State.RETIRED) remaining++;
+        } catch (RuntimeException unresolved) {
+          remaining++;
+          LOG.warn("Admitted gameplay teardown will be retried", unresolved);
+        }
+      }
+      if (page.size() < PAGE) return remaining;
+      after = page.getLast();
+    }
+  }
+
+  /** The character is already free, so an unavailable Account only delays its own usage. */
+  private void deliver(Work work) {
+    var receipt = teardowns.retainedReceipt(work);
+    try {
+      account.deliver(receipt);
+    } catch (RuntimeException unacknowledged) {
+      LOG.warn("Account has not acknowledged a terminal receipt; it will be redelivered");
+      return;
+    }
+    teardowns.retire(work);
+  }
+
+  private Work required(UUID transitionId) {
+    var work = teardowns.read(transitionId);
+    if (work == null || work.logoutId() == null) {
+      throw new IllegalStateException("Admitted teardown lost its retained progress");
+    }
+    return work;
+  }
+}

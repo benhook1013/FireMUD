@@ -11,6 +11,7 @@ import java.util.UUID;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
+import net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Evidence;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Identity;
@@ -303,6 +304,65 @@ public final class AccountTenantCapacityRepository {
             request.context().owner().service(),
             revision);
     if (updated != 1) throw unavailable();
+  }
+
+  /** True only for this exact retained receipt; any other coverage of its identities conflicts. */
+  public boolean isRetired(FinalizedCapacityTerminalReceipt receipt) {
+    transaction();
+    var retained =
+        dsl.fetch(
+            "SELECT canonical_receipt FROM account_finalized_capacity_retirements WHERE receipt_id = ? OR reservation_id = ? OR transition_id = ? OR lease_id = ?",
+            receipt.receiptId(),
+            receipt.execution().reservation().reservationId(),
+            receipt.execution().transitionId(),
+            receipt.leaseId());
+    if (retained.isEmpty()) return false;
+    if (retained.size() != 1
+        || !Arrays.equals(
+            receipt.canonicalBytes(), retained.getFirst().get("canonical_receipt", byte[].class)))
+      throw conflict();
+    return true;
+  }
+
+  /** The receipt insert triggers reconcile used units as finalized minus retired coverage. */
+  public void retire(FinalizedCapacityTerminalReceipt receipt) {
+    transaction();
+    var request = receipt.execution().request();
+    Record lineage =
+        dsl.fetchOne(
+            "SELECT account_uuid, lease_fence, evidence_sha256, binding_decision_id, status FROM account_gameplay_admission_lease_operations WHERE lease_id = ? FOR SHARE",
+            receipt.leaseId());
+    if (lineage == null
+        || !(request.context() instanceof TenantCapacityAdmission.PlayerContext player)
+        || !player.accountId().equals(lineage.get("account_uuid", UUID.class))
+        || !"COMMITTED".equals(lineage.get("status", String.class))
+        || !receipt
+            .execution()
+            .transitionId()
+            .equals(lineage.get("binding_decision_id", UUID.class))
+        || receipt.leaseFence().bitLength() > 63
+        || receipt.leaseFence().longValueExact() != number(lineage, "lease_fence")
+        || !receipt.leaseEvidenceSha256().equals(lineage.get("evidence_sha256", String.class)))
+      throw conflict();
+    Record usage = usage(request);
+    updateUsage(
+        request,
+        usage,
+        number(usage, "held_units"),
+        Math.subtractExact(number(usage, "used_units"), receipt.retiredUnits()));
+    int retained =
+        dsl.execute(
+            "INSERT INTO account_finalized_capacity_retirements (receipt_id, reservation_id, transition_id, lease_id, tenant_uuid, owner_service, retired_units, receipt_digest, canonical_receipt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            receipt.receiptId(),
+            receipt.execution().reservation().reservationId(),
+            receipt.execution().transitionId(),
+            receipt.leaseId(),
+            request.identity().tenantId(),
+            request.context().owner().service(),
+            receipt.retiredUnits(),
+            receipt.digest(),
+            receipt.canonicalBytes());
+    if (retained != 1) throw unavailable();
   }
 
   public Result result(Record row) {
