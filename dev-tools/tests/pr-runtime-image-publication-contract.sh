@@ -475,8 +475,9 @@ case "${2:-}" in
       if [[ "$common" == "$base" ]]; then
         status=ahead
       fi
-      jq -n --arg base "$base" --arg common "$common" --arg status "$status" \
-        '{status:$status,base_commit:{sha:$base},merge_base_commit:{sha:$common}}'
+      tree="$(git -C "$SYNTHETIC_GIT_DIR" rev-parse "$base^{tree}")"
+      jq -n --arg base "$base" --arg tree "$tree" --arg common "$common" --arg status "$status" \
+        '{status:$status,base_commit:{sha:$base,commit:{tree:{sha:$tree}}},merge_base_commit:{sha:$common}}'
     else
       cat "$FIXTURE_DIR/compare.json"
     fi
@@ -631,9 +632,10 @@ try:
             ["git", "-C", str(graph), *args], input=content, env=git_env, text=True
         ).strip()
 
-    tree = git("mktree")
-
-    def commit(message, *parents):
+    def commit(message, *parents, content=None):
+        # Each commit has its own tree unless it names another commit's content.
+        blob = git("hash-object", "-w", "--stdin", content=content or message)
+        tree = git("mktree", content=f"100644 blob {blob}\tfile\n")
         args = [argument for parent in parents for argument in ("-p", parent)]
         return git("commit-tree", tree, *args, content=message)
 
@@ -644,6 +646,11 @@ try:
     sibling = commit("other branch", event_base)
     pr_head = commit("PR head", earlier)
     other_head = commit("different head", earlier)
+    # GitHub can keep a test merge on an earlier base after a retarget. One
+    # whose base has the event base's tree and the same merge base with the
+    # head is the same comparison; the same tree with another merge base is not.
+    same_content = commit("parent merged elsewhere", earlier, content="event base")
+    other_merge_base = commit("same tree, other merge base", pr_head, content="event base")
     graph_request = {
         **request,
         "base": {**request["base"], "sha": event_base},
@@ -655,6 +662,8 @@ try:
         ("event base", (event_base, pr_head), True),
         ("advanced base", (advanced, pr_head), True),
         ("older retarget merge", (earlier, pr_head), False),
+        ("same-content earlier base", (same_content, pr_head), True),
+        ("same tree, other merge base", (other_merge_base, pr_head), False),
         ("base on another branch", (sibling, pr_head), False),
         ("different head", (advanced, other_head), False),
         ("reversed parents", (pr_head, advanced), False),
