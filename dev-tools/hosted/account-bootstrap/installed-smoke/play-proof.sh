@@ -174,6 +174,7 @@ run() {
             number=$((number + 1))
         done
         [[ ${#attempt} -le 54 ]] || fail "$run_directory is too long for the proof's sockets; use a shorter RUN_DIR"
+        [[ $(clean_head) == "$head" ]] || fail "the checkout moved before starting a player proof attempt"
         printf 'Player proof attempt for %s: %s\n' "$transport" "$attempt"
         export FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT="$transport"
         result=0
@@ -190,14 +191,27 @@ run() {
         fi
         [[ $result -eq 0 ]] || exit "$result"
         test -s "$attempt/positive-$transport-player-receipt.json"
+        [[ $(clean_head) == "$head" ]] || fail "the checkout moved during the player proof attempt"
         # The images must still be the built ones after each cluster.
         check_build "$head"
     done
+    [[ $(clean_head) == "$head" ]] || fail "the checkout moved before reporting the player proof"
     printf 'Player proof passed for %s on %s\n' "$head" "${transports[*]}"
 }
 
 case $stage in
-    build) [[ $# -eq 0 ]] || usage; build ;;
+    build)
+        ci=${CI:-}
+        [[ $# -eq 0 ]] || usage
+        # Own one local resource session for Gradle AND Docker. An inherited
+        # descriptor must be verified, never accepted as an environment flag.
+        if [[ -n ${FIREMUD_LOCAL_RESOURCE_SESSION_FD+x} ]]; then
+            python3 "$root/dev-tools/validation/gradle-run-supervisor.py" --verify-resource-session
+        elif [[ $ci != 1 && ${ci,,} != true ]]; then
+            exec bash "$root/dev-tools/validation/run-locked-gradle.sh" --resource-session \
+                bash "$root/dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh" build "$run_directory"
+        fi
+        build ;;
     run) run "$@" ;;
     *) usage ;;
 esac

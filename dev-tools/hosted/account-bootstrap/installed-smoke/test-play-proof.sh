@@ -10,10 +10,17 @@ trap 'rm -rf "$scratch"' EXIT
 repo=$scratch/repo
 mkdir -p "$repo/dev-tools/hosted/account-bootstrap/installed-smoke"
 cp "$here/play-proof.sh" "$repo/dev-tools/hosted/account-bootstrap/installed-smoke/"
+# Never join this computer's real job queue or its build lock.
+unset HEAVY_JOB_RUNNER
+export FIREMUD_LOCK_GRADLE_RESOURCE_DIR=$scratch/resource-lock
 git -C "$repo" init -q
 git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m one
 mkdir -p "$repo/config"
 printf "KIND_NODE_IMAGE_VERSION=v1\nKIND_NODE_IMAGE_DIGEST=sha256:fixture\n" > "$repo/config/workflow-tool-versions.env"
+mkdir -p "$repo/dev-tools/validation" "$repo/docker" "$repo/services"
+cp "$here"/../../../validation/{run-locked-gradle.sh,heavy-job-runner.sh,gradle-run-supervisor.py} "$repo/dev-tools/validation/"
+printf 'FROM fixture\n' > "$repo/docker/base.Dockerfile"
+printf '.gradle/\n' > "$repo/.gitignore"
 git -C "$repo" add -A
 git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q -m two
 head=$(git -C "$repo" rev-parse HEAD)
@@ -23,6 +30,17 @@ cat > "$scratch/docker" <<'EOF'
 #!/usr/bin/env bash
 # fake: "image inspect REF --format ..." prints "ID SOURCE" from images.db
 [[ $1 != ps ]] || exit 0
+if [[ $1 == buildx ]]; then
+    python3 dev-tools/validation/gradle-run-supervisor.py --verify-resource-session || exit 24
+    printf 'docker %s\n' "$FIREMUD_LOCAL_RESOURCE_SESSION_OWNER" >> "$FAKE_SESSION_LOG"
+    for ((i=1; i<$#; i++)); do
+        if [[ ${!i} == --tag ]]; then
+            j=$((i+1)); ref=${!j}; break
+        fi
+    done
+    printf '%s sha256:built %s\n' "$ref" "${ref##*:}" >> "$FAKE_IMAGES"
+    exit 0
+fi
 [[ $1 == image && $2 == inspect ]] || exit 1
 line=$(grep -m1 -F -- "$3 " "$FAKE_IMAGES") || exit 1
 printf '%s\n' "${line#* }"
@@ -122,6 +140,7 @@ if [[ $transport == websocket && -e $FAKE_FAIL ]]; then
     exit 37
 fi
 printf '%s\n' "$transport" > "$path/positive-$transport-player-receipt.json"
+if [[ -n ${FAKE_MUTATE:-} && -e $FAKE_MUTATE ]]; then touch checkout-changed; fi
 EOF
 chmod +x "$FIREMUD_PLAY_TOOLS/python-3.15.3/bin/python"
 build_dir "$scratch/retry"
@@ -158,5 +177,60 @@ set -e
 [[ $status -eq 37 && $out == *"attempt cleanup is not verified"* ]]
 expect "prior attempt cleanup" "$scratch/unclean" websocket
 [[ $(wc -l < "$FAKE_RUNS") -eq 6 ]]
+
+# A real isolated supervisor owns both Gradle invocations and all image
+# builds. Fake executables verify the actual inherited session, not a flag.
+unset FIREMUD_LOCAL_RESOURCE_SESSION_FD FIREMUD_LOCAL_RESOURCE_SESSION_PID FIREMUD_LOCAL_RESOURCE_SESSION_START FIREMUD_LOCAL_RESOURCE_SESSION_OWNER
+unset CI
+export FAKE_SESSION_LOG=$scratch/session.log FIREMUD_LOCK_GRADLE_EXEC=$scratch/gradle
+cat > "$scratch/gradle" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+python3 dev-tools/validation/gradle-run-supervisor.py --verify-resource-session
+printf 'gradle %s\n' "$FIREMUD_LOCAL_RESOURCE_SESSION_OWNER" >> "$FAKE_SESSION_LOG"
+EOF
+cat > "$scratch/queue" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'queue\n' >> "$FAKE_SESSION_LOG"
+exec "$@"
+EOF
+chmod +x "$scratch/gradle" "$scratch/queue"
+export HEAVY_JOB_RUNNER=$scratch/queue
+export FIREMUD_PLAY_BASE_IMAGE=ghcr.io/benhook1013/firemud-base@sha256:fixture FIREMUD_PLAY_BASE_SOURCE=$head
+printf '%s sha256:base %s\n' "$FIREMUD_PLAY_BASE_IMAGE" "$head" > "$images"
+(cd "$repo" && bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build "$scratch/qualified")
+[[ $(grep -c '^queue$' "$FAKE_SESSION_LOG") -eq 1 ]]
+[[ $(grep -c '^gradle ' "$FAKE_SESSION_LOG") -eq 2 ]]
+[[ $(grep -c '^docker ' "$FAKE_SESSION_LOG") -eq 11 ]]
+[[ $(awk 'NF == 2 {print $2}' "$FAKE_SESSION_LOG" | sort -u | wc -l) -eq 1 ]]
+[[ $(cat "$scratch/qualified/build.json") == "$head" ]]
+unset HEAVY_JOB_RUNNER
+
+# A counterfeit inherited flag must not start the build.
+before=$(wc -l < "$FAKE_SESSION_LOG")
+if (cd "$repo" && FIREMUD_LOCAL_RESOURCE_SESSION_FD=999 bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build "$scratch/forged"); then
+    echo "FAIL: forged resource session accepted" >&2; exit 1
+fi
+[[ $(wc -l < "$FAKE_SESSION_LOG") -eq $before && ! -e $scratch/forged ]]
+
+# Changes while a cluster runs must not prevent exact cleanup, but must stop
+# the next transport and any positive checkout-keyed result.
+rm "$FAKE_FAIL" "$FAKE_UNCLEAN"
+export FAKE_MUTATE=$scratch/mutate
+touch "$FAKE_MUTATE"
+build_dir "$scratch/changed"
+before=$(wc -l < "$FAKE_RUNS")
+expect "checkout moved during the player proof attempt" "$scratch/changed"
+[[ $(wc -l < "$FAKE_RUNS") -eq $((before+1)) ]]
+grep -Fxq "$scratch/changed/telnet" "$FAKE_CLEANUPS"
+rm "$repo/checkout-changed" "$FAKE_MUTATE"
+
+# The same rule applies to the last (or only) transport.
+touch "$FAKE_MUTATE"
+build_dir "$scratch/last"
+expect "checkout moved during the player proof attempt" "$scratch/last" websocket
+grep -Fxq "$scratch/last/websocket" "$FAKE_CLEANUPS"
+rm "$repo/checkout-changed" "$FAKE_MUTATE"
 
 echo "play-proof checks passed"
