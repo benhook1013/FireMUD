@@ -1629,6 +1629,14 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       assertThat(movementBinding.identity()).isEqualTo(source.candidate().bindingIdentity());
       assertThat(movementBinding.requirePlacementRequest())
           .isEqualTo(regionBinding.installation().worldRequest);
+      Clock operationClock = Clock.systemUTC();
+      var boundedMovementBinding = CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+          operationClock, OperationDeadline.start(operationClock, Long.MAX_VALUE),
+          budget -> activeReader.readMovementBinding(transitionId, "test", actual.finalSessionSha256(), budget),
+          null);
+      assertThat(boundedMovementBinding.identity()).isEqualTo(movementBinding.identity());
+      assertThat(boundedMovementBinding.requirePlacementRequest())
+          .isEqualTo(movementBinding.requirePlacementRequest());
       assertThatThrownBy(
               () -> activeReader.readMovementBinding(transitionId, "test", "0".repeat(64)))
           .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
@@ -1844,22 +1852,26 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             102);
     var batches = new CanonicalMovementBatchRepository(dsl);
     var roots = new CanonicalMovementRootRepository(dsl);
-    assertThat(batches.read(owner).lastCommittedTickId()).isEqualTo(-1L);
-    assertThat(batches.read(owner).active()).isNull();
+    var planningSnapshot = batches.read(owner);
+    assertThat(planningSnapshot.lastCommittedTickId()).isEqualTo(-1L);
+    assertThat(planningSnapshot.active()).isNull();
     var wrongRef =
         new CanonicalMovementBatchRepository.CommandRef(
             command.getId(), transitionId, "0".repeat(64));
-    assertThatThrownBy(() -> batches.prepare(owner, plan, wrongRef, command.getCommandText()))
+    assertThatThrownBy(() ->
+            batches.prepare(owner, planningSnapshot, plan, wrongRef, command.getCommandText()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(roots.readRetained(plan)).isEmpty();
-    assertThatThrownBy(() -> batches.prepare(owner, plan, ref, "move south"))
+    assertThatThrownBy(() -> batches.prepare(owner, planningSnapshot, plan, ref, "move south"))
         .isInstanceOf(IllegalStateException.class);
-    var prepared = batches.prepare(owner, plan, ref, command.getCommandText());
+    var prepared =
+        batches.prepare(owner, planningSnapshot, plan, ref, command.getCommandText());
     assertThat(prepared.state()).isEqualTo(CanonicalMovementBatchRepository.State.PREPARED);
     assertThat(prepared.tickId()).isZero();
     assertThat(roots.readRetained(plan).orElseThrow().effectId()).isEqualTo(prepared.effectId());
     assertThat(batches.read(owner).active()).isEqualTo(prepared);
-    assertThat(batches.prepare(owner, plan, ref, command.getCommandText())).isEqualTo(prepared);
+    assertThat(batches.prepare(owner, planningSnapshot, plan, ref, command.getCommandText()))
+        .isEqualTo(prepared);
     var commands = new GameplayCommandRepository(dsl);
     var legacy = new GameplayCommand();
     legacy.setCommandId("legacy-move-" + UUID.randomUUID());
@@ -1964,7 +1976,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThat(snapshot.active()).isEqualTo(committed);
     assertThat(snapshot.owner()).isEqualTo(owner);
     assertThat(snapshot.lastCommitted()).isEqualTo(committed);
-    assertThatThrownBy(() -> batches.prepare(owner, plan, ref, command.getCommandText()))
+    assertThatThrownBy(() ->
+            batches.prepare(owner, planningSnapshot, plan, ref, command.getCommandText()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(batches.commit(owner, staged, plan, receipt)).isEqualTo(committed);
     // The actual Redis owner must prove this cleanup outside this isolated database test.
@@ -1975,8 +1988,91 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThat(cleared.lastCommitted().cleared()).isTrue();
     assertThat(cleared.lastCommitted().requestDigest()).isEqualTo(plan.digest());
     assertThat(batches.readRetained(owner, plan, ref)).isEqualTo(cleared.lastCommitted());
-    assertThatThrownBy(() -> batches.prepare(owner, plan, ref, command.getCommandText()))
+    assertThatThrownBy(() ->
+            batches.prepare(owner, planningSnapshot, plan, ref, command.getCommandText()))
         .isInstanceOf(IllegalStateException.class);
+
+    // A second independently accepted command could have planned before the
+    // first command committed and cleared. Its old watermark cannot reserve
+    // a fresh effect even though the active slot is now empty.
+    var next = new GameplayCommand();
+    next.setCommandId("move-" + UUID.randomUUID());
+    next.setCommandName(command.getCommandName());
+    next.setCommandText(command.getCommandText());
+    next.setSanitizedCommandText(command.getSanitizedCommandText());
+    next.setTenantId(command.getTenantId());
+    next.setGameInstanceId(command.getGameInstanceId());
+    next.setSessionId(command.getSessionId());
+    next.setAccountUuid(command.getAccountUuid());
+    next.setRegionId(command.getRegionId());
+    next.setRegionEpoch(command.getRegionEpoch());
+    next.setPlayableStateScope(command.getPlayableStateScope());
+    next.setWorldSlug(command.getWorldSlug());
+    next.setRealmSlug(command.getRealmSlug());
+    next.setPointerVersion(command.getPointerVersion());
+    next.setExecutionOutcome("ACCEPTED");
+    next.setGameplayResult("PENDING");
+    next.setAcceptedAt(command.getAcceptedAt().plusMillis(1));
+    next.setOriginalMoveTransitionId(transitionId);
+    next.setOriginalMoveFinalSessionSha256(sessionSha256);
+    var nextCommand = commands.save(next);
+    var nextRef =
+        new CanonicalMovementBatchRepository.CommandRef(
+            nextCommand.getId(), transitionId, sessionSha256);
+    var stalePlan =
+        new CanonicalMovementPlan(
+            owner.tenantId(),
+            owner.gameInstanceId(),
+            identity.playableStateNamespaceId(),
+            identity.playableStateScope(),
+            identity.characterId(),
+            owner.regionId(),
+            owner.regionEpoch(),
+            owner.executorFence(),
+            nextCommand.getCommandId(),
+            101,
+            4,
+            102);
+    assertThatThrownBy(() ->
+            batches.prepare(
+                owner, planningSnapshot, stalePlan, nextRef, nextCommand.getCommandText()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(roots.readRetained(stalePlan)).isEmpty();
+    assertThat(batches.read(owner)).isEqualTo(cleared);
+    assertThat(
+            commands
+                .findByTenantIdAndGameInstanceIdAndCommandId(
+                    nextCommand.getTenantId(),
+                    nextCommand.getGameInstanceId(),
+                    nextCommand.getCommandId())
+                .orElseThrow()
+                .getExecutionOutcome())
+        .isEqualTo("ACCEPTED");
+
+    var replanned =
+        new CanonicalMovementPlan(
+            owner.tenantId(),
+            owner.gameInstanceId(),
+            identity.playableStateNamespaceId(),
+            identity.playableStateScope(),
+            identity.characterId(),
+            owner.regionId(),
+            owner.regionEpoch(),
+            owner.executorFence(),
+            nextCommand.getCommandId(),
+            102,
+            5,
+            103);
+    var nextPrepared =
+        batches.prepare(owner, cleared, replanned, nextRef, nextCommand.getCommandText());
+    assertThat(nextPrepared.tickId()).isEqualTo(1L);
+    var nextStaged = batches.markStaged(owner, nextPrepared).batch();
+    var nextReceipt =
+        new CanonicalMovementRootRepository.WorldReceipt(
+            nextPrepared.effectId(), nextPrepared.requestDigest(), 103, 6);
+    var nextCommitted = batches.commit(owner, nextStaged, replanned, nextReceipt);
+    batches.markCleared(owner, nextCommitted);
+    assertThat(batches.read(owner).active()).isNull();
   }
 
   @Test
@@ -2664,6 +2760,60 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               () -> reader().readActualOriginalFinalAdmission(credential.selector(), "test"))
           .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
           .hasMessage("Original NEW transition is not final-readable");
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void boundedMovementAdmissionEndsWhileTableOrConnectionPoolRemainsBlocked(boolean exhaustPool)
+      throws Exception {
+    String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
+    var released = new java.util.concurrent.CountDownLatch(1);
+    try (var pool = new HikariDataSource();
+        var blocker = java.sql.DriverManager.getConnection(
+            databaseSettings().url(), databaseSettings().username(), databaseSettings().password())) {
+      pool.setPoolName("movement-admission-" + UUID.randomUUID());
+      pool.setJdbcUrl(databaseSettings().url());
+      pool.setUsername(databaseSettings().username());
+      pool.setPassword(databaseSettings().password());
+      pool.setSchema(schema);
+      pool.setMaximumPoolSize(1);
+      pool.setMinimumIdle(1);
+      // Warm the actual pool before the caller starts its operation deadline.
+      try (var warm = pool.getConnection()) {
+        assertThat(warm.isClosed()).isFalse();
+      }
+      var sql = DSL.using(new TransactionAwareDataSourceProxy(pool), SQLDialect.POSTGRES);
+      var boundedReader = new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
+          sql, ownerClient, new CanonicalGameplayTenantGameplayTagRepository(sql, "test", 1),
+          "test", CLOCK);
+      blocker.setSchema(schema);
+      blocker.setAutoCommit(false);
+      try (var pinned = exhaustPool ? pool.getConnection() : null) {
+        if (!exhaustPool) {
+          try (var statement = blocker.createStatement()) {
+            statement.execute("LOCK TABLE game_session_canonical_binding_transition IN ACCESS EXCLUSIVE MODE");
+          }
+        }
+        Clock operationClock = Clock.systemUTC();
+        long started = System.nanoTime();
+        var movementDeadline = OperationDeadline.start(operationClock, operationClock.millis() + 1000L);
+        assertThatThrownBy(() -> CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+                operationClock, movementDeadline,
+                budget -> boundedReader.readMovementBinding(fixture.transitionId(), "test", "a".repeat(64), budget),
+                released::countDown))
+            .isInstanceOf(RuntimeException.class);
+        long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        assertThat(elapsed).isBetween(500L, 2500L);
+        // The caller returned before releasing either actual blocker. Late resources remain
+        // owned by the existing budget until the capped worker has physically finished.
+      } finally {
+        blocker.rollback();
+      }
+      assertThat(released.await(10, TimeUnit.SECONDS)).isTrue();
+      try (var loan = pool.getConnection()) {
+        assertThat(loan.isClosed()).isFalse();
+      }
     }
   }
 

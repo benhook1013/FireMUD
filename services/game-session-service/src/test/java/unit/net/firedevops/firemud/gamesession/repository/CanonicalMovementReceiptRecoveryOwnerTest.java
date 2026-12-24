@@ -219,7 +219,7 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     private void requireNoDispatchOrStage() {
       verify(world, never()).commit(any(), any());
       verify(batches, never()).markStaged(any(), any());
-      verify(batches, never()).prepare(any(), any(), any(), any());
+      verify(batches, never()).prepare(any(), any(), any(), any(), any());
     }
 
     private void requireNoMutation() {

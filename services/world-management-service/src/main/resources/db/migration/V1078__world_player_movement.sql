@@ -104,6 +104,26 @@ DECLARE
     location character_location%ROWTYPE;
     instance world_instance%ROWTYPE;
 BEGIN
+    -- A retained effect is immutable and may replay without current lifecycle authority.
+    -- Fresh effects follow placement's lifecycle-before-character serialization order.
+    IF NOT EXISTS (
+        SELECT 1 FROM world_player_movement_receipt
+        WHERE canonical_tenant_id = p_tenant AND canonical_game_instance_id = p_instance
+            AND effect_id = p_effect
+    ) THEN
+        SELECT w.* INTO STRICT instance
+        FROM world_instance w
+        JOIN world_canonical_instance_association a ON a.world_instance_id = w.id
+        JOIN character_location l ON l.world_instance_id = w.id
+        WHERE l.canonical_tenant_id = p_tenant AND l.canonical_game_instance_id = p_instance
+            AND l.playable_state_namespace_id = p_namespace AND l.playable_state_scope = p_scope
+            AND l.character_id = p_character
+            AND a.canonical_tenant_id = p_tenant AND a.canonical_game_instance_id = p_instance
+            AND a.playable_state_namespace_id = p_namespace AND a.playable_state_scope = p_scope
+            AND a.canonical_version_id = l.canonical_version_id
+        FOR SHARE OF w;
+    END IF;
+
     SELECT l.* INTO STRICT location
     FROM character_location l
     WHERE l.canonical_tenant_id = p_tenant AND l.canonical_game_instance_id = p_instance
@@ -131,15 +151,20 @@ BEGIN
         RAISE EXCEPTION 'World movement source location is stale' USING ERRCODE = '23514';
     END IF;
 
-    SELECT w.* INTO STRICT instance
-    FROM world_instance w
-    JOIN world_canonical_instance_association a ON a.world_instance_id = w.id
-    WHERE w.id = location.world_instance_id AND w.status = 'ACTIVE'
-        AND w.lifecycle_epoch = location.active_lifecycle_epoch
-        AND a.canonical_tenant_id = p_tenant AND a.canonical_game_instance_id = p_instance
-        AND a.playable_state_namespace_id = p_namespace AND a.playable_state_scope = p_scope
-        AND a.canonical_version_id = location.canonical_version_id
-    FOR SHARE OF w;
+    -- Recheck the source identity now that both rows are locked. A concurrent
+    -- exact receipt, checked above, does not depend on this current lifecycle.
+    IF instance.id IS DISTINCT FROM location.world_instance_id
+        OR instance.status IS DISTINCT FROM 'ACTIVE'
+        OR instance.lifecycle_epoch IS DISTINCT FROM location.active_lifecycle_epoch
+        OR NOT EXISTS (
+            SELECT 1 FROM world_canonical_instance_association a
+            WHERE a.world_instance_id = instance.id
+                AND a.canonical_tenant_id = p_tenant AND a.canonical_game_instance_id = p_instance
+                AND a.playable_state_namespace_id = p_namespace AND a.playable_state_scope = p_scope
+                AND a.canonical_version_id = location.canonical_version_id
+        ) THEN
+        RAISE EXCEPTION 'World movement requires its current active lifecycle' USING ERRCODE = 'P0002';
+    END IF;
 
     -- This local move owner accepts an edge wholly within the current operational region.
     -- Cross-region moves require the documented origin/target effect flow.

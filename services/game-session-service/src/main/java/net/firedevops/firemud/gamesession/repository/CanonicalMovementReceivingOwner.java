@@ -90,6 +90,7 @@ final class CanonicalMovementReceivingOwner {
       TextCommandParser parser,
       Installation installation,
       CanonicalMovementBatchRepository batches) {
+    OperationDeadline deadline = installation.movementDeadline();
     // Reparse the exact retained command, rather than trusting caller-supplied direction fields.
     var parsed = Objects.requireNonNull(parser).parse(command.getCommandText());
     if (!"PLAYER".equals(command.getSourceType())
@@ -109,8 +110,10 @@ final class CanonicalMovementReceivingOwner {
             .direction();
     var transitionId = command.getOriginalMoveTransitionId();
     var binding =
-        admissions.readMovementBinding(
-            transitionId, workloadNamespace, command.getOriginalMoveFinalSessionSha256());
+        installation.withMovementBudget(
+            deadline,
+            budget -> admissions.readMovementBinding(
+                transitionId, workloadNamespace, command.getOriginalMoveFinalSessionSha256(), budget));
     var identity = binding.identity();
     if (!identity.accountId().equals(command.getAccountUuid())
         || !Long.valueOf(identity.runtimeGameInstanceId()).equals(command.getGameInstanceId())
@@ -129,7 +132,6 @@ final class CanonicalMovementReceivingOwner {
             .commandId();
     var reference =
         new CommandRef(command.getId(), transitionId, command.getOriginalMoveFinalSessionSha256());
-    OperationDeadline deadline = installation.movementDeadline();
     return executor.executeOrdinaryAdmitted(
         binding,
         installation,

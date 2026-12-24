@@ -3774,7 +3774,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                         assertThat(failure.getStatus().getCode())
                             .isEqualTo(Status.Code.PERMISSION_DENIED));
             assertThat(movement.read(actor)).contains(from);
-            committed.set(mover.commit(root));
+            committed.set(
+                commitMovementBehindLifecycleGate(world, move, () -> mover.commit(root)));
             throw new IllegalStateException("Controlled lost World reply");
           }
 
@@ -3869,6 +3870,55 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("World movement effect differs");
     assertThat(movement.read(actor)).contains(current);
+  }
+
+  private static <T> T commitMovementBehindLifecycleGate(
+      Database world,
+      WorldPlayerMovementRepository.Move move,
+      java.util.concurrent.Callable<T> commit) {
+    var actor = move.actor();
+    var scope = actor.scope();
+    var workers = Executors.newSingleThreadExecutor();
+    try (Connection gate = dataSource(world.dsl()).getConnection()) {
+      gate.setAutoCommit(false);
+      try {
+        DSLContext gateSql = DSL.using(gate, SQLDialect.POSTGRES);
+        int gatePid = gateSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+        gateSql.fetchSingle(
+            "SELECT w.id FROM world_instance w JOIN character_location l ON l.world_instance_id=w.id"
+                + " WHERE l.canonical_tenant_id=? AND l.canonical_game_instance_id=?"
+                + " AND l.playable_state_namespace_id=? AND l.character_id=? FOR UPDATE OF w",
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            scope.namespaceId(),
+            actor.characterId());
+        Future<T> pending = workers.submit(commit);
+        int movePid = awaitAcquisitionBlockedBy(world.dsl(), gatePid, pending);
+        assertThat(
+                world.dsl()
+                    .fetchSingle("SELECT query FROM pg_stat_activity WHERE pid=?", movePid)
+                    .get(0, String.class))
+            .contains("world_commit_player_movement");
+        // Placement owns lifecycle first and can still lock the character to record
+        // its conflict. The old reversed MOVE order fails immediately with 55P03 here.
+        gateSql.fetchSingle(
+            "SELECT 1 FROM character_location WHERE canonical_tenant_id=?"
+                + " AND canonical_game_instance_id=? AND playable_state_namespace_id=?"
+                + " AND character_id=? FOR UPDATE NOWAIT",
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            scope.namespaceId(),
+            actor.characterId());
+        gate.commit();
+        return pending.get(20, TimeUnit.SECONDS);
+      } finally {
+        gate.rollback();
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("World movement lifecycle-first lock proof failed", failure);
+    } finally {
+      workers.shutdownNow();
+    }
   }
 
   /**

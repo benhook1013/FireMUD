@@ -30,6 +30,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec;
@@ -82,6 +83,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
   private final CanonicalGameplayTenantGameplayTagRepository tenantTags;
   private final String workloadNamespace;
   private final Clock clock;
+  private final CanonicalGameplayOriginalNewCapacityExecutionBudget budget;
 
   public CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
       DSLContext dsl,
@@ -89,6 +91,17 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
       CanonicalGameplayTenantGameplayTagRepository tenantTags,
       String workloadNamespace,
       Clock clock) {
+    this(dsl, redisClient, tenantTags, workloadNamespace, clock, null);
+  }
+
+  private CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
+      DSLContext dsl,
+      RedisClient redisClient,
+      CanonicalGameplayTenantGameplayTagRepository tenantTags,
+      String workloadNamespace,
+      Clock clock,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    this.budget = budget;
     this.dsl = Objects.requireNonNull(dsl, "Game Session DSLContext required");
     this.redisClient = Objects.requireNonNull(redisClient, "Coordination Redis client required");
     this.tenantTags = Objects.requireNonNull(tenantTags, "Persisted tenant-tag owner required");
@@ -155,6 +168,19 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
                         source.movementPlacementRequest())));
   }
 
+  /** The ordinary receiving owner supplies its already-started, nonrenewable MOVE budget. */
+  MovementBinding readMovementBinding(
+      UUID transitionId,
+      String requestedNamespace,
+      String confirmedSessionSha256,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget operationBudget) {
+    Objects.requireNonNull(operationBudget, "Movement budget required");
+    operationBudget.check();
+    return new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
+            operationBudget.sql(dsl), redisClient, tenantTags, workloadNamespace, clock, operationBudget)
+        .readMovementBinding(transitionId, requestedNamespace, confirmedSessionSha256);
+  }
+
   private <T> T readVerifiedFinalAdmission(
       UUID transitionId,
       String requestedNamespace,
@@ -172,7 +198,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
     try {
       // readCurrentSource has proved the immutable mapping already exists. This call only resolves
       // that persisted row; a missing mapping fails before the tag owner can allocate anything.
-      assignment = tenantTags.assignmentForTransition(transitionId);
+      assignment = budget == null
+          ? tenantTags.assignmentForTransition(transitionId)
+          : tenantTags.existingAssignmentForTransition(transitionId, budget);
     } catch (RuntimeException unavailable) {
       throw conflict("Persisted tenant gameplay-tag assignment is unavailable");
     }
@@ -199,6 +227,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
         dsl.transactionResult(configuration -> {
           DSLContext tx = DSL.using(configuration);
           tx.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+          if (budget != null) budget.boundPostgresReadTransaction(tx);
           Record transition =
               tx.fetchOne("SELECT * FROM " + TRANSITION + " WHERE transition_id = ?", transitionId);
           if (transition == null) throw conflict("Original NEW transition is unavailable");
@@ -899,23 +928,25 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
             assignment, candidate.bindingIdentity().bindingRef());
     if (textKey.length() > 512) throw conflict("Canonical session key exceeds its bound");
     byte[] key = textKey.getBytes(StandardCharsets.UTF_8);
-    try (StatefulRedisConnection<byte[], byte[]> connection =
-        redisClient.connect(ByteArrayCodec.INSTANCE)) {
-      RedisAsyncCommands<byte[], byte[]> commands = requireCommands(connection);
-      requirePrincipal(await(commands.aclWhoami()));
-      if (!"string".equals(await(commands.type(key)))
-          || !Long.valueOf(-1L).equals(await(commands.pttl(key)))) {
+    byte[] physical = null;
+    try (var owned = new OwnedSessionConnection(connectForRead(), budget)) {
+      RedisAsyncCommands<byte[], byte[]> commands = requireCommands(owned.connection());
+      requirePrincipal(await(commands::aclWhoami));
+      if (!"string".equals(await(() -> commands.type(key)))
+          || !Long.valueOf(-1L).equals(await(() -> commands.pttl(key)))) {
         throw conflict("Finalized canonical session is absent, non-string, or expiring");
       }
-      byte[] physical = await(commands.get(key));
+      physical = await(() -> commands.get(key));
       if (physical == null || physical.length == 0 || physical.length > MAX_SESSION_BYTES) {
         wipe(physical);
         throw conflict("Finalized canonical session is absent or exceeds its bound");
       }
       return physical;
     } catch (CanonicalGameplayBindingInventoryConflictException conflict) {
+      wipe(physical);
       throw conflict;
     } catch (RuntimeException unavailable) {
+      wipe(physical);
       throw unavailable("Finalized canonical session Redis readback is unavailable", unavailable);
     } finally {
       wipe(key);
@@ -1053,7 +1084,26 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
     }
   }
 
-  private static <T> T await(RedisFuture<T> future) {
+  private StatefulRedisConnection<byte[], byte[]> connectForRead() {
+    return budget == null
+        ? redisClient.connect(ByteArrayCodec.INSTANCE)
+        : CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(redisClient, budget);
+  }
+
+  private record OwnedSessionConnection(
+      StatefulRedisConnection<byte[], byte[]> connection,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) implements AutoCloseable {
+    @Override
+    public void close() {
+      if (budget == null) connection.close();
+      else budget.awaitAsyncClose(
+          CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
+    }
+  }
+
+  private <T> T await(Supplier<RedisFuture<T>> command) {
+    if (budget != null) budget.check();
+    RedisFuture<T> future = command.get();
     try {
       long timeoutMillis = REDIS_TIMEOUT_MILLIS;
       Deadline requestDeadline = Context.current().getDeadline();
@@ -1062,7 +1112,17 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
         if (remainingMillis <= 0L) throw unavailable("Original NEW final read deadline expired");
         timeoutMillis = Math.min(timeoutMillis, remainingMillis);
       }
-      return future.get(timeoutMillis, TimeUnit.MILLISECONDS);
+      if (budget == null) return future.get(timeoutMillis, TimeUnit.MILLISECONDS);
+      T result = future.get(
+          Math.min(TimeUnit.MILLISECONDS.toNanos(timeoutMillis), budget.remainingNanos()),
+          TimeUnit.NANOSECONDS);
+      try {
+        budget.check();
+      } catch (RuntimeException expired) {
+        if (result instanceof byte[] bytes) wipe(bytes);
+        throw expired;
+      }
+      return result;
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       future.cancel(true);

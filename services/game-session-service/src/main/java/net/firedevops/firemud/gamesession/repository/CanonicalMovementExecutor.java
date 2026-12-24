@@ -185,6 +185,7 @@ final class CanonicalMovementExecutor {
       checked.requireSameActive(batch);
     } else {
       checked.requireClear();
+      var planningSnapshot = checked.snapshot();
       requireLiveDeadline(deadline);
       var scope =
           switch (identity.playableStateScope()) {
@@ -229,13 +230,17 @@ final class CanonicalMovementExecutor {
               route.getFromLocationVersion(),
               destination);
       checked = installation.observeMovementLedger(batches, Phase.READ, deadline);
-      if (!owner.equals(checked.owner())) throw unavailable();
+      if (!owner.equals(checked.owner()) || !planningSnapshot.equals(checked.snapshot())) {
+        throw unavailable();
+      }
       checked.requireClear();
       batch =
           installation.withMovementBudget(
               deadline,
               budget ->
-                  batches.forBudget(budget).prepare(owner, plan, commandRef, exactCommandText));
+                  batches
+                      .forBudget(budget)
+                      .prepare(owner, planningSnapshot, plan, commandRef, exactCommandText));
     }
     var move =
         installation

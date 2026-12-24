@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -122,6 +123,34 @@ class CanonicalMovementReceivingOwnerTest {
     verifyNoInteractions(executor, planner, world);
   }
 
+  @Test
+  void ordinaryAdmissionRefusalUsesTheOriginalMovementBudgetBeforeDispatch() {
+    var command = durableCommand();
+    command.setId(9L);
+    command.setSourceType("PLAYER");
+    var parser = mock(TextCommandParser.class);
+    when(parser.parse(command.getCommandText()))
+        .thenReturn(new TextCommand(TextCommandType.MOVE, List.of("north"), command.getCommandText()));
+    var batches = mock(CanonicalMovementBatchRepository.class);
+    var deadline = mock(OperationDeadline.class);
+    var budget = mock(CanonicalGameplayOriginalNewCapacityExecutionBudget.class);
+    when(installation.movementDeadline()).thenReturn(deadline);
+    when(installation.withMovementBudget(eq(deadline), any()))
+        .thenAnswer(call -> call.<Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, ?>>getArgument(1)
+            .apply(budget));
+    when(admissions.readMovementBinding(TRANSITION, NAMESPACE, SESSION_DIGEST, budget))
+        .thenThrow(new IllegalStateException("Controlled admission deadline"));
+
+    assertThatThrownBy(() -> receiver.executeOrdinaryDurable(command, parser, installation, batches))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Controlled admission deadline");
+    var ordered = inOrder(installation, admissions);
+    ordered.verify(installation).movementDeadline();
+    ordered.verify(installation).withMovementBudget(eq(deadline), any());
+    ordered.verify(admissions).readMovementBinding(TRANSITION, NAMESPACE, SESSION_DIGEST, budget);
+    verifyNoInteractions(executor, planner, world, batches);
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void ordinaryWorldCallbackRefusesLeaseLostDuringItsExactRootRead(boolean expiredReply) {
@@ -137,6 +166,8 @@ class CanonicalMovementReceivingOwnerTest {
     var deadline = mock(OperationDeadline.class);
     when(installation.movementDeadline()).thenReturn(deadline);
     when(batches.forBudget(budget)).thenReturn(batches);
+    when(admissions.readMovementBinding(TRANSITION, NAMESPACE, SESSION_DIGEST, budget))
+        .thenReturn(binding);
     when(installation.withMovementBudget(eq(deadline), any()))
         .thenAnswer(call ->
             call.<Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, ?>>getArgument(1)

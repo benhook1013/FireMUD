@@ -96,7 +96,8 @@ class CanonicalOrdinaryMovementExecutorTest {
     doReturn(clear, clear, fixture.ledger(fixture.staged, PendingObservation.STAGED))
         .when(fixture.installation)
         .observeMovementLedger(fixture.batches, Phase.READ, fixture.deadline);
-    when(fixture.batches.prepare(fixture.owner, fixture.plan, fixture.command, "MOVE north"))
+    when(fixture.batches.prepare(
+            fixture.owner, clear.snapshot(), fixture.plan, fixture.command, "MOVE north"))
         .thenReturn(fixture.initial);
     when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.empty());
     when(fixture.dispatch.apply(fixture.staged, fixture.move)).thenReturn(fixture.receipt);
@@ -105,12 +106,62 @@ class CanonicalOrdinaryMovementExecutorTest {
     var order = inOrder(fixture.batches, fixture.installation, fixture.dispatch);
     order
         .verify(fixture.batches)
-        .prepare(fixture.owner, fixture.plan, fixture.command, "MOVE north");
+        .prepare(fixture.owner, clear.snapshot(), fixture.plan, fixture.command, "MOVE north");
     order
         .verify(fixture.installation)
         .observeMovementLedger(fixture.batches, Phase.STAGE, fixture.initial, fixture.deadline);
     order.verify(fixture.batches).markStaged(fixture.owner, fixture.initial);
     order.verify(fixture.dispatch).apply(fixture.staged, fixture.move);
+  }
+
+  @Test
+  void planningCannotReserveAfterAnotherBatchCommitsAndClears() {
+    var fixture = new Fixture(7, State.PREPARED);
+    var placement = CanonicalInitialPlayerLocationRequest.getDefaultInstance();
+    var route =
+        CanonicalWorldMovementRoute.newBuilder()
+            .setFromRoomInstanceId(10)
+            .setFromLocationVersion(1)
+            .setToRoomInstanceId(11)
+            .build();
+    when(fixture.binding.requirePlacementRequest()).thenReturn(placement);
+    when(fixture.world.readRoute(placement, fixture.region, "north", fixture.deadline))
+        .thenReturn(Optional.of(route));
+    when(fixture.planner.planCanonicalMove(eq("dev"), any(), eq(fixture.deadline))).thenReturn(11L);
+    when(fixture.batches.readRoot(fixture.owner, fixture.actor)).thenReturn(Optional.empty());
+    var cleared =
+        new Batch(
+            UUID.randomUUID(),
+            0,
+            7,
+            fixture.originalToken,
+            UUID.randomUUID(),
+            "d".repeat(64),
+            new CommandRef(10, UUID.randomUUID(), "b".repeat(64)),
+            State.COMMITTED,
+            true);
+    var before =
+        new Ledger(
+            fixture.owner,
+            new Snapshot(fixture.owner, -1, null, null, null),
+            PendingObservation.ABSENT,
+            fixture.grantDeadline,
+            Clock.systemUTC());
+    var after =
+        new Ledger(
+            fixture.owner,
+            new Snapshot(fixture.owner, 0, cleared.batchId(), null, cleared),
+            PendingObservation.ABSENT,
+            fixture.grantDeadline,
+            Clock.systemUTC());
+    doReturn(before, after)
+        .when(fixture.installation)
+        .observeMovementLedger(fixture.batches, Phase.READ, fixture.deadline);
+
+    assertThatThrownBy(fixture::execute).isInstanceOf(IllegalStateException.class);
+    verify(fixture.batches, never()).prepare(any(), any(), any(), any(), any());
+    verify(fixture.batches, never()).markStaged(any(), any());
+    verifyNoInteractions(fixture.dispatch);
   }
 
   @Test

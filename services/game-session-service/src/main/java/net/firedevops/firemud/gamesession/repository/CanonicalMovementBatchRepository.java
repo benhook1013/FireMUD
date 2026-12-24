@@ -205,8 +205,15 @@ final class CanonicalMovementBatchRepository {
 
   /** Reserve the existing effect identity and selected batch in ONE durable region transaction. */
   Batch prepare(
-      Owner owner, CanonicalMovementPlan plan, CommandRef command, String exactCommandText) {
-    if (!owner.matches(plan)
+      Owner owner,
+      Snapshot planningSnapshot,
+      CanonicalMovementPlan plan,
+      CommandRef command,
+      String exactCommandText) {
+    if (planningSnapshot == null
+        || !planningSnapshot.owner().equals(owner)
+        || planningSnapshot.active() != null
+        || !owner.matches(plan)
         || owner.executorFence() != plan.executorFence()
         || exactCommandText == null
         || exactCommandText.isBlank()
@@ -237,7 +244,12 @@ final class CanonicalMovementBatchRepository {
             == null) throw unavailable();
         return active;
       }
-      if (before.lastCommittedTickId() == Long.MAX_VALUE) throw unavailable();
+      // The region row is locked by snapshot(). A different batch could
+      // have committed and cleared while this command planned its World route.
+      // Refuse before reserving any new root, even if the active slot is empty.
+      if (!planningSnapshot.equals(before) || before.lastCommittedTickId() == Long.MAX_VALUE) {
+        throw unavailable();
+      }
       requireAcceptedOriginal(tx, plan, command, exactCommandText);
       var root =
           roots
