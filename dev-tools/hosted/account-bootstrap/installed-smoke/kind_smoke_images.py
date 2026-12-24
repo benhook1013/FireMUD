@@ -151,7 +151,7 @@ def _import_owned_archive(export, command, *, import_timeout, export_timeout, er
         raise
 
 
-def install_smoke_image(scope, reference, source_commit):
+def install_smoke_image(scope, reference, source_commit, *, repository="docker.io/library/firemud-run-owned-smoke"):
     """Resolve an image built by the existing runtime build, with no implicit registry pull."""
     if not _valid_local_tagged_reference(reference) or not re.fullmatch(r"[0-9a-f]{40}", source_commit):
         raise ValueError("A local Smoke image and exact source commit are required")
@@ -242,7 +242,7 @@ def install_smoke_image(scope, reference, source_commit):
             check=True,
             timeout=15,
         )
-    pinned = f"docker.io/library/firemud-run-owned-smoke@{source}"
+    pinned = f"{repository}@{source}"
     if _native_reference(ctr, pinned) is None:
         subprocess.run((*ctr, "images", "tag", tag, pinned), stdout=subprocess.DEVNULL, check=True, timeout=15)
     if _native_reference(ctr, pinned) != source:

@@ -36,7 +36,13 @@ spec:
         - {name: operator-ca, configMap: {name: playable-dev-operator-ca}}
         - {name: account-signer, secret: {secretName: account-signer, defaultMode: 0440}}
         - {name: account-coordination, secret: {secretName: account-coordination, defaultMode: 0440}}
-        - {name: control-ui-keyring, secret: {secretName: control-ui-keyring, defaultMode: 0440}}
+        - name: control-ui-keyring
+          secret:
+            secretName: control-ui-keyring
+            defaultMode: 0440
+            items:
+              - {key: encryption, path: encryption/keyring}
+              - {key: request-mac, path: request-mac/keyring}
         - {name: account-abuse-hmac, secret: {secretName: account-abuse-hmac, defaultMode: 0440}}
 ---
 apiVersion: apps/v1
