@@ -1044,7 +1044,7 @@ class PreseededActorAssignmentIntegrationTest {
       var dsl = DSL.using(connection, SQLDialect.POSTGRES);
       assertThat(
               dsl.fetchSingle(
-                      "SELECT (to_jsonb(a) - 'fixture_source_bytes' - 'fixture_owner_proof_digest')::text AS image FROM entity_preseeded_actor_assignment_operations a WHERE assignment_uuid = ?",
+                      "SELECT (to_jsonb(a) - 'fixture_source_bytes' - 'fixture_owner_proof_digest' - 'original_grant_digest' - 'original_grant_valid_before_epoch_millis')::text AS image FROM entity_preseeded_actor_assignment_operations a WHERE assignment_uuid = ?",
                       assignmentUuid)
                   .get("image", String.class))
           .isEqualTo(retainedAssignment);

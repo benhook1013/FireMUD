@@ -63,7 +63,7 @@ BEGIN
     -- Both exact history verification and canonical catalog facts derive from this registry.
     SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installers()')::regprocedure)
         INTO STRICT definition;
-    original := $needle$        ('1078','V1078__retain_canonical_move_admission.sql');$needle$;
+    original := $needle$        ('1079','V1079__original_new_admitted_teardown.sql');$needle$;
     replacement := left(original,-1)||E',\n'||$entry$        ('1090','V1090__retain_ordinary_first_walk_launch.sql');$entry$;
     IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
         RAISE EXCEPTION 'Expected exact predecessor catalog installer registry'; END IF;
