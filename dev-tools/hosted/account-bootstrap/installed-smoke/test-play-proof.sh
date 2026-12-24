@@ -33,7 +33,11 @@ cat > "$scratch/docker" <<'EOF'
 [[ $1 == --host && $2 == unix:///var/run/docker.sock &&
    ${DOCKER_HOST:-} == unix:///var/run/docker.sock && ! -v DOCKER_CONTEXT ]] || exit 25
 shift 2
-[[ $1 != ps ]] || exit 0
+if [[ $1 == ps ]]; then
+    [[ ${FAKE_DOCKER_PS_FAIL:-} != 1 ]] || exit 42
+    if [[ -n ${FAKE_DOCKER_PS_NAMES:-} ]]; then printf '%s\n' "$FAKE_DOCKER_PS_NAMES"; fi
+    exit 0
+fi
 if [[ $1 == buildx ]]; then
     python3 dev-tools/validation/gradle-run-supervisor.py --verify-resource-session || exit 24
     printf 'docker %s\n' "$FIREMUD_LOCAL_RESOURCE_SESSION_OWNER" >> "$FAKE_SESSION_LOG"
@@ -151,6 +155,27 @@ printf '%s\n' "$transport" > "$path/positive-$transport-player-receipt.json"
 if [[ -n ${FAKE_MUTATE:-} && -e $FAKE_MUTATE ]]; then touch checkout-changed; fi
 EOF
 chmod +x "$FIREMUD_PLAY_TOOLS/python-3.15.3/bin/python"
+
+# A failed observation is not an empty/clean observation. The mock runner
+# must not start or dispose anything when either prerequisite is unavailable.
+mkdir -p "$scratch/git-bin"
+export FAKE_REAL_GIT
+FAKE_REAL_GIT=$(command -v git)
+cat > "$scratch/git-bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ $1 == status && $2 == --porcelain && ${FAKE_GIT_STATUS_FAIL:-} == 1 ]]; then exit 42; fi
+exec "$FAKE_REAL_GIT" "$@"
+EOF
+chmod +x "$scratch/git-bin/git"
+build_dir "$scratch/status"
+PATH="$scratch/git-bin:$PATH" FAKE_GIT_STATUS_FAIL=1 expect "cannot verify checkout status" "$scratch/status" telnet
+[[ ! -e $FAKE_RUNS && ! -e $FAKE_CLEANUPS && ! -e $scratch/status/telnet ]]
+build_dir "$scratch/ps"
+FAKE_DOCKER_PS_FAIL=1 expect "cannot verify prior isolated fixtures" "$scratch/ps" telnet
+[[ ! -e $FAKE_RUNS && ! -e $FAKE_CLEANUPS && ! -e $scratch/ps/telnet ]]
+FAKE_DOCKER_PS_NAMES=firemud-play-fixture expect "a prior isolated fixture needs its disposal verified" "$scratch/ps" telnet
+[[ ! -e $FAKE_RUNS && ! -e $FAKE_CLEANUPS && ! -e $scratch/ps/telnet ]]
+
 build_dir "$scratch/retry"
 touch "$FAKE_FAIL"
 set +e

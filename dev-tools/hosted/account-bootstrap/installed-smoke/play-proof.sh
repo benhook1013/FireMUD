@@ -84,7 +84,9 @@ require_output_directory() {
 }
 
 clean_head() {
-    [[ -z $(git status --porcelain) ]] || fail "the checkout has uncommitted changes"
+    local status
+    status=$(git status --porcelain) || fail "cannot verify checkout status"
+    [[ -z $status ]] || fail "the checkout has uncommitted changes"
     git rev-parse HEAD
 }
 
@@ -161,7 +163,7 @@ check_build() {
 }
 
 run() {
-    local head transports=("$@") transport result cleanup_result python kind version digest prior attempt number attempt_bytes
+    local head transports=("$@") transport result cleanup_result python kind version digest prior attempt number attempt_bytes fixtures
     [[ ${#transports[@]} -gt 0 ]] || transports=(telnet websocket)
     head=$(clean_head)
     check_build "$head"
@@ -194,8 +196,9 @@ run() {
     done
     # A refusal ends this attempt after its disposal is verified.
     for transport in "${transports[@]}"; do
-        [[ -z $("${docker_cmd[@]}" ps --filter name=firemud-play --format '{{.Names}}') ]] \
-            || fail "a prior isolated fixture needs its disposal verified before starting this run"
+        fixtures=$("${docker_cmd[@]}" ps --filter name=firemud-play --format '{{.Names}}') \
+            || fail "cannot verify prior isolated fixtures"
+        [[ -z $fixtures ]] || fail "a prior isolated fixture needs its disposal verified before starting this run"
         # First attempt: telnet; retries: telnet.2, telnet.3. The names stay short
         # because the runner binds Unix sockets below them, which allow 107 bytes.
         # The runner creates the directory and refuses one that exists.

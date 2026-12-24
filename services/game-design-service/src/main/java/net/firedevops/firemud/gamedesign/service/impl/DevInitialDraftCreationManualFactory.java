@@ -9,6 +9,9 @@ import java.util.Objects;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DevOperatorCustody;
+import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.GrpcDevOperatorCustodyClient;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
@@ -92,7 +95,18 @@ public final class DevInitialDraftCreationManualFactory {
         games,
         versions,
         new DevInitialDraftCreationRepository(dsl, versions, sources),
-        account::requireCurrent,
+        new DevInitialDraftCreationService.ProtectedCurrentOrderReader() {
+          @Override
+          public DevOperatorGrant readCurrent(DevOperatorAction action) {
+            return account.requireCurrent(action);
+          }
+
+          @Override
+          public DevOperatorCustody readOriginal(DevOperatorAction action) {
+            return account.readCustody(
+                action.kind(), action.targetOperationId(), action.requestDigest());
+          }
+        },
         transactions);
   }
 }

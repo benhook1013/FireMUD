@@ -8,6 +8,21 @@ from unittest.mock import Mock, patch
 
 
 class InstalledRegionCacheReadTest(unittest.TestCase):
+    def test_legacy_locks_use_exact_string_template_wire_keys(self):
+        tools = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(tools), *sys.path]):
+            import kind_installed_region_incarnation as region
+
+        keys = dict(region._legacy_tick_keys(27, 638))
+        self.assertEqual(set(keys), {"queue", "pending", "command-index", "command-index-ready",
+                                    "mutation-lock", "lock"})
+        for role, wire in keys.items():
+            raw = f"gamesession:tick:{role}:27:638".encode("ascii")
+            expected = raw if role in ("lock", "mutation-lock") else (
+                b"\xac\xed\x00\x05\x74" + len(raw).to_bytes(2, "big") + raw
+            )
+            self.assertEqual(wire, expected, role)
+
     def test_all_types_are_read_between_exact_process_and_pod_checks(self):
         tools = Path(__file__).with_name("installed-smoke")
         with patch.object(sys, "path", [str(tools), *sys.path]):

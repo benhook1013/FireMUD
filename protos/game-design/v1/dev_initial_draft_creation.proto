@@ -13,6 +13,13 @@ service DevInitialDraftCreationService {
   // Absent exact receipt is unresolved (NOT_FOUND), not a definitive negative terminal.
   rpc ReadInitialDraftReceipt(DevInitialDraftCreationRpcRequest)
       returns (DevInitialDraftCreationRpcResponse);
+  // After the Account grant expired: returns the committed receipt, or durably refuses the request
+  // so it can never be applied later. A current grant is refused with FAILED_PRECONDITION.
+  rpc ResolveExpiredInitialDraft(DevInitialDraftCreationRpcRequest)
+      returns (DevInitialDraftOutcomeRpcResponse);
+  // Reads the retained receipt or refusal. NOT_FOUND is still unresolved.
+  rpc ReadInitialDraftOutcome(DevInitialDraftCreationRpcRequest)
+      returns (DevInitialDraftOutcomeRpcResponse);
 }
 
 message DevInitialDraftCreationRpcRequest {
@@ -25,6 +32,14 @@ message DevInitialDraftCreationRpcResponse {
   int32 schema_version = 1;
   string rpc_request_id = 2;
   bytes canonical_receipt = 3;
+}
+
+// Exactly one of the two canonical results is present.
+message DevInitialDraftOutcomeRpcResponse {
+  int32 schema_version = 1;
+  string rpc_request_id = 2;
+  bytes canonical_receipt = 3;
+  bytes canonical_refusal = 4;
 }
 
 // Separate explicitly enabled Account-workload source delivery. No new Draft or grant is created.
