@@ -4,6 +4,7 @@ import io.lettuce.core.RedisURI;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
+import java.util.UUID;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
@@ -51,6 +52,7 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
       CanonicalGameplayRegionIncarnationSource incarnations) {}
 
   private final OrdinaryGameplayRegionCustody custody;
+  private final OrdinaryFirstWalkRegionServing serving;
   private final OrdinaryGameplayAdmissionOwner admission;
 
   OrdinaryFirstWalkAdmission(
@@ -62,6 +64,7 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
       AccountSources account,
       WorldSources world,
       RegistrationSources registration,
+      OrdinaryFirstWalkRegionExecutors executors,
       Clock clock) {
     if (!NAMESPACE.equals(namespace)) {
       throw new IllegalStateException("Ordinary first-walk admission runs only in playable-dev");
@@ -98,8 +101,10 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
             tags,
             account.jwks(),
             clock);
-    // Without a transfer protocol, a region whose grant was lost refuses instead of moving.
-    custody = new OrdinaryGameplayRegionCustody(regionLeases, null, clock);
+    custody =
+        new OrdinaryGameplayRegionCustody(
+            regionLeases, restartTransfer(dsl, redis, tags, clock), clock);
+    serving = new OrdinaryFirstWalkRegionServing(custody::serving, executors);
     admission =
         new OrdinaryGameplayAdmissionOwner(
             new OrdinaryDevAdmissionPreparationOwner(
@@ -123,11 +128,38 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
             new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
                 dsl, redis, tags, namespace, clock),
             clock,
-            SESSION_MILLIS);
+            SESSION_MILLIS,
+            serving::admitted);
+  }
+
+  /**
+   * Moves a region from an earlier Game Session process to this one under a strictly newer fence.
+   * Only the empty case works here: no attested incarnation observation is composed, so a transfer
+   * that still has an unfinished admission to carry over is refused.
+   */
+  private static CanonicalGameplayRegionOwnerTransferCoordinator restartTransfer(
+      DSLContext dsl,
+      PinnedRedisClient redis,
+      CanonicalGameplayTenantGameplayTagRepository tags,
+      Clock clock) {
+    var transfers = new CanonicalGameplayRegionOwnerTransferRepository(dsl, clock, tags);
+    return new CanonicalGameplayRegionOwnerTransferCoordinator(
+        dsl,
+        clock,
+        transfers,
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            dsl, redis, RedisScriptCatalog.fromContributions(List.of()), clock, tags),
+        CanonicalGameplayProtectedIncarnationReceiver.forRegionOwnerTransfer(
+            transfers, tags, null, null, clock));
   }
 
   OrdinaryGameplayAdmissionOwner admission() {
     return admission;
+  }
+
+  /** Whether MOVE can run here: this process holds that region's grant and executes it. */
+  boolean serves(UUID regionId) {
+    return serving.serves(regionId);
   }
 
   /** The region executor borrows its installation here and renews nothing itself. */
@@ -137,6 +169,8 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
 
   @Override
   public void close() {
+    // Execution ends before renewal does, so no move runs under a lapsing grant.
+    serving.close();
     custody.close();
   }
 }

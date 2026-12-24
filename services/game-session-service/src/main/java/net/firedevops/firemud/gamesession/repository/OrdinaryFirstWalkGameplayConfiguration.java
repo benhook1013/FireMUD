@@ -23,6 +23,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.transaction.PlatformTransactionManager;
 
 /**
@@ -41,6 +42,11 @@ class OrdinaryFirstWalkGameplayConfiguration {
   private static final String REDIS_MOUNT = "game-session-coordination";
   private static final Duration REDIS_TIMEOUT = Duration.ofSeconds(1);
   private static final Duration REGION_IDLE_WAIT = Duration.ofMillis(250);
+
+  @Bean
+  static OrdinaryFirstWalkPlaySwitches firstWalkPlaySwitches(Environment environment) {
+    return new OrdinaryFirstWalkPlaySwitches(environment);
+  }
 
   /** Connects only when an owner first needs it. */
   @Bean(destroyMethod = "shutdown")
@@ -200,6 +206,19 @@ class OrdinaryFirstWalkGameplayConfiguration {
       MeterRegistry meters)
       throws IOException {
     return new OrdinaryFirstWalkPlayerSources(workload, dsl, transactions, pointerEvents, meters);
+  }
+
+  /** The ordinary initial-admission owner reads its realm and pointer through these two. */
+  @Bean
+  GameSessionCanonicalRealmCatalogRepository firstWalkRealmCatalogs(
+      OrdinaryFirstWalkPlayerSources players) {
+    return players.catalogs();
+  }
+
+  @Bean
+  GameSessionCanonicalAdmissionPointerRepository firstWalkAdmissionPointers(
+      OrdinaryFirstWalkPlayerSources players) {
+    return players.pointers();
   }
 
   static ServiceEndpointsProperties world(int port) {
