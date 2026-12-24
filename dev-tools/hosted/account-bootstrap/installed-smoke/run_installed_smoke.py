@@ -659,6 +659,7 @@ def retain_pre_open_logs(scope, *, budget_seconds=60):
 
 PRE_OPEN_CLEANUP_RECEIPT = "pre-open-cleanup-receipt.json"
 STOPPED_CLEANUP_RECEIPT = "stopped-cleanup-receipt.json"
+STOPPED_CLEANUP_INTENT = "stopped-cleanup-intent.json"
 
 
 def dispose_stopped_run(scope, failure):
@@ -667,7 +668,7 @@ def dispose_stopped_run(scope, failure):
     Nothing can terminate it once the hold has ended, so keeping the cluster only leaks it.
     The record proves disposal, never an authenticated termination.
     """
-    from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope, verify_smoke_scope_disposed
+    from kind_smoke_scope import capture_cleanup_volume
 
     try:
         retain_pre_open_logs(scope)
@@ -675,12 +676,15 @@ def dispose_stopped_run(scope, failure):
         failure.add_note(f"Stopped run Pod logs could not be fully retained ({type(log_error).__name__}).")
     try:
         owner = {"cluster": scope.name, "node": scope.node, "containerId": scope.container_id}
+        opened, retained_scope = stopped_cleanup_context(scope.root, owner)
+        if (retained_scope["nodeUid"] != scope.node_uid
+                or retained_scope["namespaceUid"] != scope.namespace_uid):
+            raise ValueError("Stopped cleanup differs from the live runner scope")
         volume = capture_cleanup_volume(owner)
-        delete_completed_smoke_scope(owner, volume)
-        verify_smoke_scope_disposed(owner, volume)
         publish_cleanup_record(
-            scope.root / STOPPED_CLEANUP_RECEIPT, {"owner": owner, "volume": volume, "disposed": True},
+            scope.root / STOPPED_CLEANUP_INTENT, {"owner": owner, "volume": volume, "firstOpen": opened},
         )
+        complete_stopped_cleanup(scope.root)
     except Exception as cleanup_error:  # noqa: BLE001 - retain the original qualification failure
         failure.add_note(f"Stopped run fixture disposal could not be confirmed ({type(cleanup_error).__name__}).")
     else:
@@ -802,7 +806,8 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
 
     include_game_logic = os.environ.get("FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK") == "true"
     final_admission = os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL") == "true"
-    if include_game_logic and os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") != "true":
+    include_actor_placement = os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true"
+    if include_game_logic and not include_actor_placement:
         raise ValueError("Installed LOOK requires the real actor placement owner")
     if final_admission and (
         not include_game_logic or os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL") != "true"
@@ -834,7 +839,8 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         if include_game_logic:
             migrate_game_logic_owner(repo, root)
         provision_restricted_first_open_role(backing)
-        enable_held_login_storage(backing, positive_join=final_admission)
+        # Actor placement follows a successful protected JOIN, even before FINAL is enabled.
+        enable_held_login_storage(backing, positive_join=include_actor_placement)
         provision_first_open_lifecycle_role(backing)
         if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
             from kind_installed_issuer_storage import provision_issuer_storage
@@ -929,11 +935,14 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         wait_for(matured_plan, 410, "Account's exact readiness plan and its cache-age interval")
         stage_script(repo, root, "kind_smoke_receivers.py", "deliver", seconds=150)
         finish_installed_smoke(
-            repo, scope, backing, redis_installation, cleanup=cleanup, include_game_logic=include_game_logic,
+            repo, scope, backing, redis_installation, cleanup=cleanup,
+            include_actor_placement=include_actor_placement, include_game_logic=include_game_logic,
         )
 
 
-def finish_installed_smoke(repo, scope, backing, redis_installation, *, cleanup, include_game_logic=False):
+def finish_installed_smoke(
+    repo, scope, backing, redis_installation, *, cleanup, include_actor_placement=False, include_game_logic=False,
+):
     from kind_coordination_tls import REDIS_PORT
     from kind_live_coordination_owner import build_coordination_owner
     from kind_login_coordination_hold import private_coordination_socket
@@ -1027,7 +1036,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation, *, cleanup,
                 coordinate=bind_coordination,
                 held_login_storage=True,
                 issuer_backing=backing,
-                include_actor_placement=os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true",
+                include_actor_placement=include_actor_placement,
                 include_game_logic=include_game_logic,
                 after_terminal=check_clients,
             )
@@ -1188,8 +1197,10 @@ def read_cleanup_volume(intent, owner):
 def complete_cleanup(root, *, live_scope=None):
     from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope, verify_smoke_scope_disposed
 
-    owner = cleanup_owner(root, entity_proof_pending=True)
-    scope = owner["scope"]
+    if os.path.lexists(root / STOPPED_CLEANUP_INTENT):
+        raise ValueError("Authenticated cleanup conflicts with a stopped disposal intent")
+    pending_owner = cleanup_owner(root, entity_proof_pending=True)
+    scope = pending_owner["scope"]
     path = root / "smoke-cleanup-intent.json"
     if live_scope is not None and scope != {
         "cluster": live_scope.name,
@@ -1203,8 +1214,6 @@ def complete_cleanup(root, *, live_scope=None):
     if os.path.lexists(root / "entity-actor-state-intent.json"):
         state_intent = read_cleanup_record(root / "entity-actor-state-intent.json")
         if not os.path.lexists(root / "entity-actor-cleanup-proof.json"):
-            if live_scope is None:
-                raise PlacementCleanupPending("Installed Entity actor proof must be completed on its retained live owner")
             from kind_entity_actor_cleanup import fence_entity
 
             end = time.monotonic() + 60
@@ -1214,6 +1223,10 @@ def complete_cleanup(root, *, live_scope=None):
                     raise PlacementCleanupPending("Installed Entity writer sessions did not drain")
                 return min(cap, budget)
             try:
+                if live_scope is None:
+                    from kind_entity_actor_cleanup import recover_entity_cleanup_scope
+
+                    live_scope = recover_entity_cleanup_scope(root, scope, state_intent, remaining)
                 proof = fence_entity(live_scope, state_intent, remaining)
                 publish_cleanup_record(root / "entity-actor-cleanup-proof.json", proof)
             except PlacementCleanupPending:
@@ -1221,11 +1234,33 @@ def complete_cleanup(root, *, live_scope=None):
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as failure:
                 raise PlacementCleanupPending("Installed Entity actor cleanup proof is pending") from failure
     owner = cleanup_owner(root)
+    if any(owner[key] != pending_owner[key] for key in ("scope", "firstOpen", "world")):
+        raise PlacementCleanupPending("Installed Smoke cleanup owner changed during its proof")
     try:
         intent = read_cleanup_record(path)
     except FileNotFoundError:
         if live_scope is None:
-            raise ValueError("Installed Smoke recovery requires a retained cleanup-only intent") from None
+            # A previous invocation may have published the Entity proof just
+            # before interruption. Re-observe the exact live owner before the
+            # first volume capture; an already-pinned volume needs no live node.
+            if "entity" not in owner:
+                raise ValueError("Installed Smoke recovery requires a retained cleanup-only intent") from None
+            from kind_entity_actor_cleanup import recover_entity_cleanup_scope
+
+            end = time.monotonic() + 60
+
+            def remaining(cap):
+                budget = end - time.monotonic()
+                if budget <= 0:
+                    raise PlacementCleanupPending("Installed Entity cleanup owner read exceeded its budget")
+                return min(cap, budget)
+
+            try:
+                live_scope = recover_entity_cleanup_scope(root, scope, owner["entity"]["intent"], remaining)
+            except PlacementCleanupPending:
+                raise
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as failure:
+                raise PlacementCleanupPending("Installed Entity actor cleanup owner is unavailable") from failure
         intent = {**owner, "volume": capture_cleanup_volume(scope)}
         publish_cleanup_record(path, intent)
     volume = read_cleanup_volume(intent, owner)
@@ -1234,25 +1269,9 @@ def complete_cleanup(root, *, live_scope=None):
     publish_cleanup_record(root / "smoke-cleanup-receipt.json", cleanup_receipt(owner))
 
 
-def verify_unfinished_cleanup(root, receipt, stage):
-    """A run that failed before World termination: re-verify its recorded fixture disposal.
-
-    The smoke step has already failed; this only proves nothing was left running.
-    """
-    from kind_smoke_scope import verify_smoke_scope_disposed
-
-    try:
-        record = read_cleanup_record(root / receipt)
-    except FileNotFoundError:
-        raise ValueError(
-            f"Installed Smoke failed before {stage} and retained no fixture disposal record"
-        ) from None
-    owner = record.get("owner") if isinstance(record, dict) else None
+def require_unfinished_cleanup_scope(root, owner):
     if (
-        not isinstance(record, dict)
-        or set(record) != {"owner", "volume", "disposed"}
-        or record["disposed"] is not True
-        or not isinstance(owner, dict)
+        not isinstance(owner, dict)
         or set(owner) != {"cluster", "node", "containerId"}
         or not re.fullmatch(r"firemud-play-[0-9a-f]{8}", str(owner["cluster"]))
         or owner["node"] != owner["cluster"] + "-control-plane"
@@ -1275,6 +1294,88 @@ def verify_unfinished_cleanup(root, receipt, stage):
         or any(scope[key] != value for key, value in owner.items())
     ):
         raise ValueError("Installed Smoke unfinished-run disposal differs from the retained run scope")
+    return scope
+
+
+def stopped_cleanup_context(root, owner):
+    scope = require_unfinished_cleanup_scope(root, owner)
+    if any(os.path.lexists(root / name) for name in (
+        "first-open-termination-receipt.json", "first-open-placement-cleanup-receipt.json",
+        "smoke-cleanup-intent.json", "smoke-cleanup-receipt.json", PRE_OPEN_CLEANUP_RECEIPT,
+    )):
+        raise ValueError("Stopped cleanup conflicts with another disposal or World termination")
+    opened = read_cleanup_record(root / "first-open-terminal-receipt.json")
+    if (
+        not isinstance(opened, dict)
+        or set(opened) != {"operation", "artifactDigest", "fixture", "outcome"}
+        or opened["fixture"] != owner["cluster"]
+        or opened["outcome"] != "committed"
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(opened["artifactDigest"]))
+        or any(str(UUID(value)) != value or not UUID(value).int
+               for value in (opened["operation"], scope["nodeUid"], scope["namespaceUid"]))
+        or scope["nodeUid"] == scope["namespaceUid"]
+    ):
+        raise ValueError("Stopped cleanup lacks the exact retained first OPEN")
+    return opened, scope
+
+
+def read_stopped_cleanup_intent(root):
+    intent = read_cleanup_record(root / STOPPED_CLEANUP_INTENT)
+    if not isinstance(intent, dict) or set(intent) != {"owner", "volume", "firstOpen"}:
+        raise ValueError("Stopped cleanup intent is not an exact retained disposal")
+    owner = intent["owner"]
+    opened, _ = stopped_cleanup_context(root, owner)
+    if intent["firstOpen"] != opened:
+        raise ValueError("Stopped cleanup intent differs from its original first OPEN")
+    return intent
+
+
+def complete_stopped_cleanup(root):
+    """Only resume a durable stopped-run disposal, without inferring a missing volume pin."""
+    from kind_smoke_scope import delete_completed_smoke_scope, verify_smoke_scope_disposed
+
+    intent = read_stopped_cleanup_intent(root)
+    owner = intent["owner"]
+    receipt = {"owner": owner, "volume": intent["volume"], "disposed": True}
+    path = root / STOPPED_CLEANUP_RECEIPT
+    if os.path.lexists(path):
+        if read_cleanup_record(path) != receipt:
+            raise ValueError("Stopped cleanup receipt differs from its exact intent")
+        verify_smoke_scope_disposed(owner, intent["volume"])
+        return
+    delete_completed_smoke_scope(owner, intent["volume"])
+    verify_smoke_scope_disposed(owner, intent["volume"])
+    publish_cleanup_record(path, receipt)
+
+
+def resume_cleanup(root):
+    if os.path.lexists(root / STOPPED_CLEANUP_INTENT):
+        complete_stopped_cleanup(root)
+    else:
+        complete_cleanup(root)
+
+
+def verify_unfinished_cleanup(root, receipt, stage):
+    """A run that failed before World termination: re-verify its recorded fixture disposal.
+
+    The smoke step has already failed; this only proves nothing was left running.
+    """
+    from kind_smoke_scope import verify_smoke_scope_disposed
+
+    try:
+        record = read_cleanup_record(root / receipt)
+    except FileNotFoundError:
+        raise ValueError(
+            f"Installed Smoke failed before {stage} and retained no fixture disposal record"
+        ) from None
+    if (
+        not isinstance(record, dict)
+        or set(record) != {"owner", "volume", "disposed"}
+        or record["disposed"] is not True
+    ):
+        raise ValueError("Installed Smoke unfinished-run disposal record is not an exact owner scope")
+    owner = record["owner"]
+    require_unfinished_cleanup_scope(root, owner)
     verify_smoke_scope_disposed(owner, record["volume"])
     print(
         f"Installed Smoke failed before {stage}; fixture {owner['cluster']} was disposed and that is verified.",
@@ -1286,6 +1387,14 @@ def verify_cleanup(root):
     """Verify retained physical disposal, never infer missing legacy placement proof."""
     from kind_smoke_scope import verify_smoke_scope_disposed
 
+    if os.path.lexists(root / STOPPED_CLEANUP_INTENT):
+        stopped = read_stopped_cleanup_intent(root)
+        if read_cleanup_record(root / STOPPED_CLEANUP_RECEIPT) != {
+            "owner": stopped["owner"], "volume": stopped["volume"], "disposed": True,
+        }:
+            raise ValueError("Stopped cleanup receipt differs from its exact intent")
+        verify_unfinished_cleanup(root, STOPPED_CLEANUP_RECEIPT, "World termination")
+        return
     if not any((root / name).exists() for name in (
         "first-open-terminal-receipt.json", "first-open-termination-receipt.json",
         "smoke-cleanup-intent.json", "smoke-cleanup-receipt.json",
@@ -1349,7 +1458,9 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] in {"--verify-cleanup", "--resume-cleanup"}:
         root = Path(sys.argv[2]).resolve(strict=True)
         if sys.argv[1] == "--resume-cleanup":
-            complete_cleanup(root)
+            # The same source-local owner modules as normal installed Smoke.
+            sys.path[:0] = [str(HERE.parent), str(HERE.parents[2] / "smoke")]
+            resume_cleanup(root)
         else:
             verify_cleanup(root)
         return

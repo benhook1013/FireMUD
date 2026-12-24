@@ -178,6 +178,49 @@ class HeldEdgeOwnerDeadlineTest(unittest.TestCase):
             child.stdout.close.assert_called_once_with()
 
 
+    def test_default_proxy_readiness_has_a_total_budget_even_on_trickling_reply(self):
+        kind = held._Kind.__new__(held._Kind)
+        kind.timeout = 20
+        kind.cap_timeout = None
+        remaining = 1.25
+        # A trickling peer may keep the old socket inactivity timeout alive. The
+        # bounded curl process must time out even if bytes have already arrived.
+        partial = b'{"status":'
+        with (
+            patch(
+                "held_admission_qualification.http.client.HTTPConnection",
+                side_effect=AssertionError("unbounded socket path must not be used"),
+            ) as raw_http,
+            patch.object(
+                held.subprocess, "run",
+                side_effect=subprocess.TimeoutExpired("curl", remaining, output=partial),
+            ) as run,
+            self.assertRaisesRegex(held.QualificationFailure, "readiness failed to complete"),
+        ):
+            held._proxy_readiness(kind, 31999, remaining)
+
+        raw_http.assert_not_called()
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        self.assertEqual(command[:2], ["curl", "--disable"])
+        self.assertEqual(command[command.index("--max-time") + 1], str(remaining))
+        self.assertEqual(command[command.index("--max-filesize") + 1], str(held.MAX_HTTP_RESPONSE_BYTES))
+        self.assertEqual(command[command.index("--noproxy") + 1], "*")
+        self.assertEqual(command[-1], "http://127.0.0.1:31999/actuator/health/readiness")
+        self.assertEqual(run.call_args.kwargs["timeout"], remaining)
+
+    def test_default_proxy_readiness_keeps_held_and_positive_statuses(self):
+        kind = held._Kind.__new__(held._Kind)
+        kind.timeout = 20
+        kind.cap_timeout = None
+        for code, body in ((503, b'{"status":"OUT_OF_SERVICE"}'), (200, b'{"status":"UP"}')):
+            with self.subTest(code=code), patch.object(
+                held.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0, body + b"\n" + str(code).encode()),
+            ) as run:
+                self.assertEqual(held._proxy_readiness(kind, 31999), (code, body))
+                self.assertEqual(run.call_args.kwargs["timeout"], kind.timeout)
+
     def test_positive_telnet_waits_for_pinned_proxy_readiness_before_connecting(self):
         events = []
         proxy = held.PodIdentity("proxy", "fixture-proxy", "container-proxy")

@@ -189,11 +189,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
               if (connection.menu == null)
                 return failure("INVALID_ARGUMENT", "Run WORLDS before REALMS <world>");
               if (serialize) connection.requireNoOrdinaryAttempt();
-              if (connection.hasFixtureAttempt()
-                  && !connection.matchesFixtureTarget(
-                      required(selections)
-                          .resolve(connection.menu, request.worldSelector())
-                          .orElseThrow())) {
+              if (connection.hasFixtureAttempt()) {
                 return originalFixturePlayRequired();
               }
               var replacement =
@@ -218,6 +214,9 @@ public final class AuthenticatedDirectTextCommandReceiver {
               if (connection.menu == null || connection.selectedScope == null)
                 return failure(
                     "INVALID_ARGUMENT", "Run WORLDS and REALMS <world> before JOIN <world>");
+              if (connection.hasFixtureAttempt()) {
+                return originalFixturePlayRequired();
+              }
               var selected =
                   required(selections)
                       .resolve(connection.menu, request.worldSelector())
@@ -226,9 +225,6 @@ public final class AuthenticatedDirectTextCommandReceiver {
                 return failure(
                     "INVALID_ARGUMENT", "Use REALMS <world> before JOIN of a different world");
               if (serialize) connection.requireNoOrdinaryAttempt();
-              if (connection.hasFixtureAttempt() && !connection.matchesFixtureTarget(selected)) {
-                return originalFixturePlayRequired();
-              }
               connection.joinedFixture = null;
               connection.admittedFixture = null;
               connection.joinedOrdinary = null;
@@ -285,12 +281,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
               yield failure(
                   "ADMISSION_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
             }
-            if (ordinary != null || connection.joinedOrdinary != null) {
-              connection.logoutUnadmittedOrdinary();
-            }
-            connection.joinedOrdinary = null;
-            connection.joinedFixture = null;
-            connection.admittedFixture = null;
+            connection.logout();
             yield success("Logged out");
           }
           default -> failure("FEATURE_UNAVAILABLE", "Command unavailable");

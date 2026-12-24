@@ -1044,7 +1044,7 @@ def hold_installed_world(
                 read_first_open_sql=pg,
                 read_first_open_sql_until=lambda deadline, *args: pg(*args, deadline=deadline),
                 held_login_storage=held_login_storage,
-                positive_join_storage=os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL") == "true",
+                positive_join_storage=include_actor_placement,
                 read_game_session_runtime_sql=lambda *args: pg(
                     *args, restricted=True, deadline=current_read_deadline(),
                 ),
