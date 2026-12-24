@@ -4546,16 +4546,21 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .build();
   }
 
-  private static WorldCanonicalInstancePreparation.Input preparationInputs(
+  /** One authored graph committed, frozen and published through World's own owners. */
+  record PublishedWorld(
+      AuthoredWorldSourceEvidence source,
+      WorldAuthoredSourceIntakeReceipt intake,
+      WorldAuthoredVersionIdentityReceipt version,
+      WorldCanonicalFrozenTopology captured,
+      RealmPolicyPublishedEvidence.PublishedSet publishedSet) {}
+
+  static PublishedWorld publishWorld(
       Database world,
-      Database gs,
-      StartSessionPostAuthorizationExecutionTuple tuple,
-      GameSessionStartSessionOperatorAttemptRepository.AttemptClaim claim,
-      UUID tenant,
-      boolean playerCreatedPlacement,
-      AtomicReference<RealmPolicyPublishedEvidence.PublishedSet> createdPublication,
-      AuthoredWorldSourceEvidence source)
+      UUID publicationActorId,
+      AuthoredWorldSourceEvidence source,
+      String characterCreationPolicy)
       throws Exception {
+    UUID tenant = source.canonicalTenantId();
     var intakeRepository = new WorldAuthoredSourceIntakeRepository(world.dsl());
     var versionRepository = new WorldAuthoredVersionIdentityRepository(world.dsl());
     var intake =
@@ -4589,7 +4594,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     // The earlier Draft/publication issuer is controlled, not this proof's Account StartSession
     // authority. World graph application, qualified first freeze, terminal, and selector readback
     // below use their actual current owners.
-    var application = application(plan);
+    var application = application(plan, publicationActorId);
     var applied =
         new WorldDraftGraphApplicationService(
                 applications,
@@ -4740,6 +4745,63 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 .readCommitted(captureRequest)
                 .orElseThrow());
 
+    // The published policy only takes its public realm values from this request.
+    var catalogRequest =
+        new CreateCanonicalRealmCatalogRequest(
+            UUID.randomUUID(),
+            NAMESPACE,
+            tenant,
+            source.operationId(),
+            source.worldSlug(),
+            source.worldDisplayName(),
+            true,
+            true,
+            "SHARED",
+            characterCreationPolicy,
+            null,
+            null);
+    var publishedSet =
+        publishedSet(
+            catalogRequest,
+            source,
+            version.canonicalVersionId(),
+            42L,
+            publicationId,
+            "controlled-immutable-release",
+            "controlled-generation-free",
+            2L,
+            selector,
+            inventoryEvidence);
+    assertThat(
+            GameDesignPublicationOperationBinding.fromStored(publishedSet.operationBytes())
+                .account()
+                .canonicalBytes())
+        .containsExactly(publicationAccountBinding.canonicalBytes());
+    commitControlledPublicationTerminal(world, publishedSet);
+    return new PublishedWorld(source, intake, version, captured, publishedSet);
+  }
+
+  private static WorldCanonicalInstancePreparation.Input preparationInputs(
+      Database world,
+      Database gs,
+      StartSessionPostAuthorizationExecutionTuple tuple,
+      GameSessionStartSessionOperatorAttemptRepository.AttemptClaim claim,
+      UUID tenant,
+      boolean playerCreatedPlacement,
+      AtomicReference<RealmPolicyPublishedEvidence.PublishedSet> createdPublication,
+      AuthoredWorldSourceEvidence source)
+      throws Exception {
+    var published =
+        publishWorld(
+            world,
+            UUID.randomUUID(),
+            source,
+            playerCreatedPlacement ? "PLAYER_CREATED" : "PRESEEDED_ONLY");
+    var intake = published.intake();
+    var version = published.version();
+    var captured = published.captured();
+    var publishedSet = published.publishedSet();
+    if (playerCreatedPlacement) createdPublication.set(publishedSet);
     var gsSources = new GameSessionAuthoredWorldSourceRepository(gs.dsl());
     var gsReceipt =
         Objects.requireNonNull(
@@ -4768,25 +4830,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             playerCreatedPlacement ? "PLAYER_CREATED" : "PRESEEDED_ONLY",
             null,
             null);
-    var publishedSet =
-        publishedSet(
-            catalogRequest,
-            source,
-            version.canonicalVersionId(),
-            42L,
-            publicationId,
-            "controlled-immutable-release",
-            "controlled-generation-free",
-            2L,
-            selector,
-            inventoryEvidence);
-    if (playerCreatedPlacement) createdPublication.set(publishedSet);
-    assertThat(
-            GameDesignPublicationOperationBinding.fromStored(publishedSet.operationBytes())
-                .account()
-                .canonicalBytes())
-        .containsExactly(publicationAccountBinding.canonicalBytes());
-    commitControlledPublicationTerminal(world, publishedSet);
     var catalog = new GameSessionCanonicalRealmCatalogRepository(gs.dsl());
     var preparedCatalog = catalog.prepareInitialPublicProduction(catalogRequest, publishedSet);
     gs.write().executeWithoutResult(s -> catalog.createInitialPublicProduction(preparedCatalog));
@@ -4906,7 +4949,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         WorldCanonicalInstanceTopologyPlan.create(captured));
   }
 
-  private static WorldDraftDesignDigestServiceImpl digestService(DSLContext dsl) {
+  static WorldDraftDesignDigestServiceImpl digestService(DSLContext dsl) {
     return new WorldDraftDesignDigestServiceImpl(
         new RegionRepository(dsl),
         new ZoneRepository(dsl),
@@ -5085,7 +5128,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     return new DataSourceTransactionManager(Objects.requireNonNull(source.getTargetDataSource()));
   }
 
-  private static void shutdown(Server server) throws InterruptedException {
+  static void shutdown(Server server) throws InterruptedException {
     server.shutdownNow();
     assertThat(server.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
   }
@@ -5107,7 +5150,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .isZero();
   }
 
-  private static Map<String, List<String>> rows(DSLContext dsl, String... tables) {
+  static Map<String, List<String>> rows(DSLContext dsl, String... tables) {
     var result = new TreeMap<String, List<String>>();
     for (String table : tables)
       result.put(
@@ -5131,7 +5174,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     return (CharacterRepository) proxy.getProxy();
   }
 
-  private static Database database(PostgreSQLContainer<?> postgres, String service, boolean saga) {
+  static Database database(PostgreSQLContainer<?> postgres, String service, boolean saga) {
     String schema = "original_prepare_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
@@ -5320,7 +5363,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     return JSON.writeValueAsBytes(artifact);
   }
 
-  private record Database(
+  record Database(
       String schema,
       DSLContext dsl,
       DataSourceTransactionManager manager,
@@ -5729,7 +5772,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .setScopeId(regionId.toString());
   }
 
-  private static AuthoredWorldSourceEvidence controlledSource(String label, UUID canonicalTenant) {
+  static AuthoredWorldSourceEvidence controlledSource(String label, UUID canonicalTenant) {
     UUID registration = UUID.randomUUID();
     UUID operation = UUID.randomUUID();
     String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
@@ -5768,10 +5811,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             "NEW_GAME_ROW"));
   }
 
-  private static WorldDraftGraphApplication application(WorldDraftTopologyCommitPlan plan) {
+  private static WorldDraftGraphApplication application(
+      WorldDraftTopologyCommitPlan plan, UUID actorId) {
     UUID operationId = UUID.randomUUID();
     UUID authorizationFenceId = UUID.randomUUID();
-    UUID actorId = UUID.randomUUID();
     DraftCommitBinding binding = plan.binding();
     byte[] accountBytes =
         new DraftAuthorizationFenceBinding(
@@ -6130,7 +6173,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     return committed;
   }
 
-  private static net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence
+  static net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence
       completeBinding(
           net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence descriptor,
           RealmPolicyPublishedEvidence.PublishedSet publishedSet) {
@@ -6178,18 +6221,16 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         descriptor, evidence);
   }
 
-  private static void pinLaunch(
-      DSLContext dsl,
-      TransactionTemplate transactions,
-      StartSessionPostAuthorizationExecutionTuple tuple,
-      AuthoredWorldSourceEvidence source,
-      RealmPolicyPublishedEvidence.PublishedSet publishedSet,
-      CompleteLaunchBindingEvidence binding,
-      GameSessionStartSessionOperatorAttemptRepository.AttemptClaim claim,
-      WorldAuthoredSourceIntakeReceipt intake) {
-    var attempts = new GameSessionStartSessionOperatorAttemptRepository(dsl, Duration.ofMinutes(5));
-    var selections = new GameSessionStartSessionTemplateAssociationRepository(dsl, attempts);
-    var descriptors = new GameSessionStartSessionLaunchDescriptorRepository(dsl, selections);
+  /** Game Design's configured template selection for one published world, as its reader sends it. */
+  static net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence.Result
+      templateRead(
+          net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
+                  .Request
+              request,
+          AuthoredWorldSourceEvidence source,
+          RealmPolicyPublishedEvidence.PublishedSet publishedSet,
+          WorldAuthoredSourceIntakeReceipt intake,
+          AuthoredWorldLaunchDescriptorEvidence descriptor) {
     var terminal =
         GameDesignPublicationTerminalEvidence.fromStored(publishedSet.terminalEvidenceBytes());
     var release = terminal.releaseContent();
@@ -6212,7 +6253,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
             .Association(
             source.canonicalTenantId(),
-            binding.descriptor().gameTemplateId(),
+            descriptor.gameTemplateId(),
             publishedSet.target().canonicalVersionId(),
             publishedSet.sourceCommitId(),
             publishedSet.publishWorkflowId(),
@@ -6232,14 +6273,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 .ByIdReadRequest(
                 1,
                 source.targetNamespace(),
-                id("world-source-read:" + tuple.controlPlaneRequestId()),
+                id("world-source-read:" + descriptor.controlPlaneRequestId()),
                 worldRequest.intakeRequestId(),
                 source.canonicalTenantId()),
             receipt);
     var proto =
         net.firedevops.firemud.gamedesign.v1.PublishedReleaseBundle.newBuilder()
-            .setId(binding.descriptor().releaseBundleId())
-            .setVersionId(binding.descriptor().versionId())
+            .setId(descriptor.releaseBundleId())
+            .setVersionId(descriptor.versionId())
             .setVersionNumber(release.versionNumber())
             .setAttestationSchemaVersion(release.attestationSchemaVersion())
             .setPublishWorkflowId(release.publishWorkflowId())
@@ -6263,6 +6304,23 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             item.setAbilitySchemaDigest(participant.abilitySchemaDigest());
           proto.addParticipantDigests(item);
         });
+    return new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
+        .Result(
+        request, selected, proto.build(), world, publishedSet.publicationVersionStateEpoch());
+  }
+
+  private static void pinLaunch(
+      DSLContext dsl,
+      TransactionTemplate transactions,
+      StartSessionPostAuthorizationExecutionTuple tuple,
+      AuthoredWorldSourceEvidence source,
+      RealmPolicyPublishedEvidence.PublishedSet publishedSet,
+      CompleteLaunchBindingEvidence binding,
+      GameSessionStartSessionOperatorAttemptRepository.AttemptClaim claim,
+      WorldAuthoredSourceIntakeReceipt intake) {
+    var attempts = new GameSessionStartSessionOperatorAttemptRepository(dsl, Duration.ofMinutes(5));
+    var selections = new GameSessionStartSessionTemplateAssociationRepository(dsl, attempts);
+    var descriptors = new GameSessionStartSessionLaunchDescriptorRepository(dsl, selections);
     var initialRequest =
         new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
             .Request(
@@ -6275,13 +6333,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
                 .InitialConfigured());
     var initial =
-        new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
-            .Result(
-            initialRequest,
-            selected,
-            proto.build(),
-            world,
-            publishedSet.publicationVersionStateEpoch());
+        templateRead(initialRequest, source, publishedSet, intake, binding.descriptor());
+    var selected = initial.association();
     transactions.execute(status -> selections.pinInitialOrValidateExactReplay(claim, initial));
     var replayRequest =
         new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
@@ -6299,8 +6352,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 selected.publishWorkflowId(),
                 selected.associationDigest()));
     var replay =
-        new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
-            .Result(replayRequest, selected, proto.build(), world, initial.phaseEpoch());
+        templateRead(replayRequest, source, publishedSet, intake, binding.descriptor());
     var resolved =
         new net.firedevops.firemud.common.gamedesign.StartSessionLaunchDescriptorGrpcCodec.Resolved(
             replay,

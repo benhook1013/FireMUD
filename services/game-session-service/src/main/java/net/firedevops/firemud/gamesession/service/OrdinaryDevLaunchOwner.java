@@ -19,21 +19,21 @@ import net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationR
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationReadEvidence;
 import net.firedevops.firemud.common.gamesession.OriginalStartSessionCurrentAttemptEvidence;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
-import net.firedevops.firemud.gamesession.client.GameDesignPublishedRealmPolicyClient;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceGrpcCodec;
-import net.firedevops.firemud.gamesession.client.GameDesignFreshTenantCreationClient;
 import net.firedevops.firemud.common.world.CanonicalWorldInstancePreparationClient;
 import net.firedevops.firemud.common.world.CanonicalWorldInstancePreparationGrpcCodec;
 import net.firedevops.firemud.common.world.FirstWalkIssuerCohortSourceCodec;
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
 import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
-import net.firedevops.firemud.gamesession.client.WorldCanonicalInitialAdmissionHoldClient;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceActivation;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldOriginalStartSessionActivationTerminalEvidence;
 import net.firedevops.firemud.common.world.WorldOriginalStartSessionProtectedActivationClient;
+import net.firedevops.firemud.gamesession.client.GameDesignFreshTenantCreationClient;
+import net.firedevops.firemud.gamesession.client.GameDesignPublishedRealmPolicyClient;
+import net.firedevops.firemud.gamesession.client.WorldCanonicalInitialAdmissionHoldClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionOwnerProof;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionRequest;
 import net.firedevops.firemud.gamesession.dto.CreateCanonicalLaunchPreparationRequest;
@@ -304,8 +304,8 @@ public final class OrdinaryDevLaunchOwner {
             null,
             false,
             null,
-            false,
-            null);
+            true,
+            GameSessionCanonicalLaunchPreparationService.EMPTY_RUNTIME_FLAGS);
     if (claim == null) requireLiveOriginalAttempt(original);
     var binding =
         repositories

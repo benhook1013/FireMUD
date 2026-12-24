@@ -19,7 +19,7 @@ import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalAdmissi
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCatalogRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository;
 import net.firedevops.firemud.gamesession.repository.GameplayAdmissionPointerEventRepository;
-import net.firedevops.firemud.gamesession.security.CanonicalInitialAdmissionOwnerReadWorkloadGuard;
+import net.firedevops.firemud.gamesession.service.impl.CanonicalInitialAdmissionOwnerReadWorkloadGuard;
 import net.firedevops.firemud.gamesession.service.AccountInitialAdmissionSettlementReadService;
 import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
 import org.jooq.DSLContext;
