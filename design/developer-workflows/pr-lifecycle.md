@@ -37,7 +37,6 @@ Good practice for any project:
 - Check a finding against the code before deciding it. Reject duplicates and ones already handled, and say which.
 - Always fix a defect the PR introduces in that PR. Don't route or defer work the PR needs to be correct or proven: fix it there or split the PR.
 - When findings keep hitting the same area, simplify or delete there instead of adding another special case.
-- Finished reviews still count after new commits, so nothing asks for another look. New functionality, a changed contract, broader risk, or a base change that alters the PR's own diff needs another round. Direct fixes and plain restacks don't.
 - Don't retarget a PR while its Hosted review is running.
 - After a parent merges, make sure its child targets the main branch before you push to the child.
 - When a finding or proof moves to another PR, note it in both PR bodies. A parent that needs behavior its child supplies isn't ready until that behavior lands.
@@ -51,5 +50,5 @@ The user's preferences:
 - Plan feature PRs at around 80 files, to leave room for fixes under the 100-file limit.
 - Prefer the fewest PRs that stay reviewable: group related or small changes, even across domains, and split only for unrelated risk or when a PR gets hard to review.
 - Workers may split, add or retarget their own PRs within assigned work without asking. Take a much more fragmented stack, or an unclear owner, to the coordinator.
-- Only the user adds rounds beyond a cap, removes a PR from the queue, or waives Hosted review. The waiver is for one oversized PR whose feature work CodeRabbit has already substantially covered; record the waived review as not run.
+- Only the user adds rounds beyond a cap, removes a PR from the queue, or waives Hosted review. The waiver is for one oversized PR whose feature work CodeRabbit has already substantially covered; record the waived review as not run. Agents can suggest more rounds to the user.
 - The Overseer or the user reviews routed findings at milestones so they don't pile up unowned, and may prioritize deferred ones later.
