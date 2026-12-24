@@ -10,6 +10,9 @@ import net.firedevops.firemud.common.security.PublicationReadGuard;
 import net.firedevops.firemud.worldmanagement.v1.GetDraftDesignDigestRequest;
 import net.firedevops.firemud.worldmanagement.v1.GetDraftDesignDigestResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
+import org.jooq.exception.DataAccessException;
+import org.jooq.exception.TooManyRowsException;
+import org.springframework.transaction.CannotCreateTransactionException;
 
 /**
  * Exact selected World publication digest from actual immutable owner freeze, not local-key lookup.
@@ -56,6 +59,15 @@ final class WorldPlayableDevSelectedDigest {
     try {
       observer.onNext(readExact(request));
       observer.onCompleted();
+    } catch (CannotCreateTransactionException unavailable) {
+      observer.onError(Status.UNAVAILABLE.asRuntimeException());
+    } catch (TooManyRowsException inconsistent) {
+      observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+    } catch (DataAccessException | org.springframework.dao.DataAccessException storageFailure) {
+      observer.onError(
+          Status.fromCode(WorldPreparationStorageFailureStatus.from(storageFailure))
+              .withDescription("Selected World digest storage operation failed")
+              .asRuntimeException());
     } catch (RuntimeException unresolved) {
       observer.onError(
           Status.FAILED_PRECONDITION

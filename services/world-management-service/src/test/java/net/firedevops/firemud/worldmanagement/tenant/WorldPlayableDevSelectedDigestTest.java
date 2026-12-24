@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -15,6 +16,7 @@ import io.grpc.Metadata;
 import io.grpc.ServerCall;
 import io.grpc.ServerMethodDefinition;
 import io.grpc.Status;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -29,7 +31,11 @@ import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.worldmanagement.v1.GetDraftDesignDigestRequest;
 import net.firedevops.firemud.worldmanagement.v1.GetDraftDesignDigestResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
+import org.jooq.exception.DataAccessException;
+import org.jooq.exception.TooManyRowsException;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.transaction.CannotCreateTransactionException;
 
 class WorldPlayableDevSelectedDigestTest {
   private static final String SHA = "sha256:" + "a".repeat(64);
@@ -107,6 +113,40 @@ class WorldPlayableDevSelectedDigestTest {
           listener.onHalfClose();
         });
     return call;
+  }
+
+  @Test
+  void boundDigestDistinguishesStorageFailuresFromUnresolvedEvidence() {
+    var failures =
+        Map.<RuntimeException, Status.Code>of(
+            new DataAccessException("private storage detail"),
+            Status.Code.UNAVAILABLE,
+            new DataAccessException("private storage detail", new SQLException("test", "08006")),
+            Status.Code.UNAVAILABLE,
+            new DataAccessException("private storage detail", new SQLException("test", "40001")),
+            Status.Code.ABORTED,
+            new DataAccessException("private storage detail", new SQLException("test", "42000")),
+            Status.Code.INTERNAL,
+            new DataAccessException("private storage detail", new SQLException("test", "23503")),
+            Status.Code.FAILED_PRECONDITION,
+            new CannotCreateTransactionException("private storage detail"),
+            Status.Code.UNAVAILABLE,
+            new TooManyRowsException("private storage detail"),
+            Status.Code.FAILED_PRECONDITION,
+            new IllegalStateException("private unresolved detail"),
+            Status.Code.FAILED_PRECONDITION);
+    for (var failure : failures.entrySet()) {
+      doThrow(failure.getKey())
+          .when(identities)
+          .readByCanonicalTarget("playable-dev", tenant, version, 7L);
+      var call = boundCall(gameDesign());
+      var status = ArgumentCaptor.forClass(Status.class);
+      verify(call).close(status.capture(), any(Metadata.class));
+      assertThat(status.getValue().getCode()).isEqualTo(failure.getValue());
+      assertThat(String.valueOf(status.getValue().getDescription())).doesNotContain("private");
+      verify(call, never()).sendMessage(any());
+    }
+    verifyNoInteractions(fence, authorization);
   }
 
   @Test
