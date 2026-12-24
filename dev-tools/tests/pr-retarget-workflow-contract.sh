@@ -352,14 +352,19 @@ for filename in ("ci.yml", "security.yml", "license-scan.yml", "codeql.yml"):
         raise SystemExit(f"{filename} PR triggers must not filter base branches or paths")
     if set(pr["types"]) != {"opened", "synchronize", "reopened", "edited"}:
         raise SystemExit(f"{filename} must cover opens, new commits, reopenings, and base/metadata edits")
-    expected_push = ["main"] if filename == "codeql.yml" else ["main", "develop"]
+    expected_push = ["main", "develop"]
     if events["push"] != {"branches": expected_push}:
         raise SystemExit(f"{filename} must retain its trusted push scope")
     expected_events = {"push", "pull_request", "workflow_dispatch"}
     if filename == "codeql.yml":
         expected_events.add("schedule")
-        if events["schedule"] != [{"cron": "0 0 * * 0"}]:
-            raise SystemExit("CodeQL must retain its weekly full-analysis schedule")
+        if events["schedule"] != [{"cron": "0 0 * * *"}]:
+            raise SystemExit("CodeQL must retain its nightly full-analysis schedule")
+        compute = next(step for step in workflow["jobs"]["changes"]["steps"] if step.get("id") == "compute")["with"]["script"]
+        if ('const javaAllowed = context.payload.pull_request.base?.ref === "develop";' not in compute
+                or "const runJava = javaAllowed && files.some(" not in compute
+                or "const fallback = javaAllowed" not in compute):
+            raise SystemExit("CodeQL must analyse Java only on PRs into develop, including the incomplete file-list fallback")
         if workflow["jobs"]["codeql-gate"]["if"] != "${{ always() && github.event_name == 'pull_request' }}":
             raise SystemExit("CodeQL Gate must cover every PR base and remain PR-only")
     if set(events) != expected_events:

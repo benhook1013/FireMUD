@@ -25,11 +25,6 @@ jobs:
       artifact_name: ${{ steps.resolve.outputs.artifact_name }}
       merge_sha: ${{ steps.resolve.outputs.merge_sha }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Resolve successful exact source run
         id: resolve
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
@@ -162,11 +157,6 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Check out trusted workflow source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

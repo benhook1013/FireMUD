@@ -35,9 +35,11 @@ import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignm
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePayload;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
+import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceResponse;
 import net.firedevops.firemud.gamesession.OperationDeadline;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -321,6 +323,9 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
             base.toBuilder().setProjectionGeneration(0).build(),
             base.toBuilder().setProjectionFence(0).build(),
             base.toBuilder().setPublishedOwnerProofDigest("sha256:" + "b".repeat(64)).build(),
+            base.toBuilder()
+                .setFixtureGameSessionOwnerProofDigest("sha256:" + "c".repeat(64))
+                .build(),
             base.toBuilder().clearCorePayload().build(),
             base.toBuilder()
                 .setCorePayload(base.getCorePayload().toBuilder().setUnknownFields(unknown))
@@ -337,6 +342,66 @@ class CanonicalPreseededActorRuntimeReferenceClientTest {
         when(stub.readPreseededActorRuntimeReference(request())).thenReturn(response);
         assertThatThrownBy(() -> client.read(request())).isInstanceOf(IllegalStateException.class);
       }
+    }
+  }
+
+  @Test
+  void sealedFixtureTargetUsesSchemaTwoAndOnlyItsFixtureProof() throws Exception {
+    var published = request();
+    var sealed =
+        published.toBuilder()
+            .setSchemaVersion(2)
+            .setExpectedTarget(
+                published.getExpectedTarget().toBuilder()
+                    .clearPublishedReleaseBundleRef()
+                    .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+                    .setFixturePolicySeal(
+                        PreseededActorAssignmentFixturePolicySeal.newBuilder()
+                            .setOperationUuid("88888888-8888-4888-8888-888888888888")
+                            .setEvidenceDigest("sha256:" + "b".repeat(64))))
+            .build();
+    var exact =
+        assignedResponse(sealed).toBuilder()
+            .setSchemaVersion(2)
+            .clearPublishedOwnerProofDigest()
+            .setFixtureGameSessionOwnerProofDigest("sha256:" + "c".repeat(64))
+            .build();
+    var world =
+        CanonicalInitialPlayerLocationRequest.newBuilder()
+            .setSchemaVersion(3)
+            .setAssignmentUuid(sealed.getAssignmentUuid())
+            .setAssignmentIntentDigest(sealed.getIntentDigest())
+            .setCanonicalAccountUuid(sealed.getCanonicalAccountUuid())
+            .setCharacterUuid(sealed.getCharacterUuid())
+            .setExpectedTarget(sealed.getExpectedTarget())
+            .build();
+    var stub = stub();
+    try (var client = client(stub)) {
+      when(stub.readPreseededActorRuntimeReference(sealed)).thenReturn(exact);
+      var reference = client.read(sealed);
+      assertThat(reference.matchesWorldRequest(world)).isTrue();
+      assertThat(reference.matchesWorldRequest(world.toBuilder().setSchemaVersion(1).build()))
+          .isFalse();
+      for (var malformed :
+          List.of(
+              exact.toBuilder().setSchemaVersion(1).build(),
+              exact.toBuilder().setPublishedOwnerProofDigest("c".repeat(64)).build(),
+              exact.toBuilder().clearFixtureGameSessionOwnerProofDigest().build(),
+              exact.toBuilder().setFixtureGameSessionOwnerProofDigest("c".repeat(64)).build())) {
+        when(stub.readPreseededActorRuntimeReference(sealed)).thenReturn(malformed);
+        assertThatThrownBy(() -> client.read(sealed)).isInstanceOf(IllegalStateException.class);
+      }
+      for (var target :
+          List.of(
+              sealed.getExpectedTarget().toBuilder().setPublishedReleaseBundleRef("release"),
+              sealed.getExpectedTarget().toBuilder()
+                  .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_ISOLATED),
+              sealed.getExpectedTarget().toBuilder().setFrozenPolicyDigest("d".repeat(64)))) {
+        assertThatThrownBy(() -> client.read(sealed.toBuilder().setExpectedTarget(target).build()))
+            .isInstanceOf(IllegalArgumentException.class);
+      }
+      assertThatThrownBy(() -> client.read(sealed.toBuilder().setSchemaVersion(1).build()))
+          .isInstanceOf(IllegalArgumentException.class);
     }
   }
 

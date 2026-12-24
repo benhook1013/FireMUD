@@ -29,11 +29,6 @@ jobs:
       head_sha: ${{ steps.derive.outputs.head_sha }}
       telnet_port: ${{ steps.derive.outputs.telnet_port }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Derive dev-demo target
         id: derive
         env:

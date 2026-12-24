@@ -24,7 +24,6 @@ import org.springframework.stereotype.Component;
 public final class GatewayGameplayReadinessProbe implements AutoCloseable {
   private static final Logger logger = LoggerFactory.getLogger(GatewayGameplayReadinessProbe.class);
   private static final Duration POLL_INTERVAL = Duration.ofSeconds(1);
-  private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(2);
 
   private final GatewayWebSocketClient gatewayWebSocketClient;
   private final PollState pollState;
@@ -37,12 +36,7 @@ public final class GatewayGameplayReadinessProbe implements AutoCloseable {
 
   @Autowired
   public GatewayGameplayReadinessProbe(GatewayWebSocketClient gatewayWebSocketClient) {
-    this(gatewayWebSocketClient, POLL_INTERVAL, REQUEST_TIMEOUT);
-  }
-
-  GatewayGameplayReadinessProbe(
-      GatewayWebSocketClient gatewayWebSocketClient, Duration pollInterval) {
-    this(gatewayWebSocketClient, pollInterval, REQUEST_TIMEOUT);
+    this(gatewayWebSocketClient, POLL_INTERVAL, gatewayWebSocketClient.readinessTimeout());
   }
 
   GatewayGameplayReadinessProbe(
@@ -92,7 +86,8 @@ public final class GatewayGameplayReadinessProbe implements AutoCloseable {
   }
 
   public boolean isReady() {
-    return pollState.isReady();
+    // A pending network poll must not keep new-session admission ready after local TLS failure.
+    return pollState.isReady() && gatewayWebSocketClient.isLocallyReady();
   }
 
   public URI readinessUri() {

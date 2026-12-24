@@ -9,7 +9,7 @@ ZAP_WORKFLOW="$ROOT_DIR/.github/workflows/zap-baseline.yml"
 CLASSIFIER="$ROOT_DIR/.github/scripts/classify-change-scope.cjs"
 MODULE_CHECK_WRAPPER="$ROOT_DIR/.github/scripts/run-gradle-module-checks.sh"
 
-node --test "$ROOT_DIR/.github/scripts/classify-change-scope.test.cjs"
+node --test "$ROOT_DIR/.github/scripts/classify-change-scope.test.cjs" "$ROOT_DIR/.github/scripts/develop-push-reuse.test.cjs"
 
 GITHUB_WORKSPACE="$ROOT_DIR" node - "$CI_WORKFLOW" "$CLASSIFIER" <<'JS_SCOPE'
 const assert = require("node:assert/strict");
@@ -824,6 +824,10 @@ if "matrix." in recipe_text or "needs." in recipe_text:
 for step in module_action["runs"]["steps"]:
     if "run" in step and step.get("shell") != "bash":
         raise SystemExit("Composite run steps need explicit Bash")
+# A shard runs PR code, so it never holds Actions write: GitHub grants it to
+# the whole job, not one step. Nothing in the recipe cancels the run.
+if "/actions/runs/" in recipe_text or "GH_TOKEN" in recipe_text:
+    raise SystemExit("Module recipe must not control workflow runs")
 # Compare the extracted recipe with the existing exact command/artifact contracts
 # after substituting only its explicit caller-input boundary.
 normalized_recipe = recipe_text.replace("inputs.java-version", "matrix.java-version").replace("inputs.module", "matrix.module").replace("inputs.partition", "matrix.partition").replace("inputs.bootable-modules", "needs.changes.outputs.bootable_modules")
@@ -859,6 +863,7 @@ for job_id, (output, module) in groups.items():
     require_equal(job, ("strategy", "fail-fast"), "false", job_id)
     require_equal(job, ("strategy", "matrix"), {"include": "${{ fromJSON(needs.changes.outputs." + output + ") }}"}, job_id)
     require_contains(job, ("if",), "needs.changes.outputs." + output + " != '[]'", job_id)
+    # A shard runs PR code: no Actions write.
     require_equal(job, ("permissions",), {"contents": "read", "id-token": "write"}, job_id)
     call = find_step(ci, job_id, "Validate module and retain proof", "ci workflow")
     require_equal(call, ("uses",), "./.github/actions/check-gradle-module", job_id)
@@ -1188,18 +1193,18 @@ for module, job_id, display, prefix in (
     require_equal(aggregate_job, ("permissions",), {"actions": "read", "contents": "read"}, "ci workflow")
     require_equal(aggregate_job, ("timeout-minutes",), "30", "ci workflow")
     steps = aggregate_job["steps"]
-    if len(steps) != 3 or "harden-runner@" not in steps[0].get("uses", ""):
-        raise SystemExit("coverage jobs must harden, check out, then aggregate")
-    checkout = steps[1]
+    if len(steps) != 2:
+        raise SystemExit("coverage jobs must check out, then aggregate")
+    checkout = steps[0]
     if "actions/checkout@" not in checkout.get("uses", ""):
         raise SystemExit("coverage checkout must precede the local composite")
     require_equal(checkout, ("with", "ref"), "${{ github.sha }}", "ci workflow")
     require_equal(checkout, ("with", "persist-credentials"), "false", "ci workflow")
     require_equal(checkout, ("with", "fetch-depth"), "2", "ci workflow")
-    require_equal(steps[2], ("uses",), "./.github/actions/aggregate-slow-service-coverage", "ci workflow")
-    require_equal(steps[2], ("with",), {"module": module, "module-label": display}, "ci workflow")
+    require_equal(steps[1], ("uses",), "./.github/actions/aggregate-slow-service-coverage", "ci workflow")
+    require_equal(steps[1], ("with",), {"module": module, "module-label": display}, "ci workflow")
     recipe = json.dumps(aggregate_steps).replace("${{ inputs.module }}", module).replace("${{ inputs.module-label }}", display)
-    aggregate_ci["jobs"][job_id]["steps"] = steps[:2] + json.loads(recipe)
+    aggregate_ci["jobs"][job_id]["steps"] = steps[:1] + json.loads(recipe)
     aggregate_java = find_step(aggregate_ci, job_id, f"Set Up Java for {display} Coverage Aggregation", "ci workflow")
     require_equal(aggregate_java, ("with", "java-version"), "25", "ci workflow")
     require_equal(aggregate_java, ("with", "distribution"), "temurin", "ci workflow")
@@ -1856,7 +1861,8 @@ if "showStandardStreams = true" in test_logging_settings:
 require_equal(
     ci,
     ("jobs", "changes", "permissions"),
-    {"contents": "read"},
+    # Reads only: the develop merge push looks up the PR run it may reuse.
+    {"contents": "read", "actions": "read", "pull-requests": "read"},
     "ci workflow",
 )
 ci_classifier_checkout = find_step(

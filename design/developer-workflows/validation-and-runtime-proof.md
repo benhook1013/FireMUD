@@ -44,6 +44,14 @@ SIGKILL, WSL shutdown, unresponsive Docker, and cleanup exceeding the cancellati
 - Changes affecting runtime behavior, startup, authentication, wiring, migrations, or packaged artifacts require proof that rebuilds and boots fresh images rather than reusing containers or images.
 - Treat `77.42.29.156` (`firemud`, runner label `preview`) as preview infrastructure; check live host or runner state before heavier use.
 
+## PR Smoke Pause
+
+Until `PLAY` is built, PR runtime Smoke runs only for PRs into `main` and PRs labelled `preview:priority` (Ben, 24 Dec 2026). It almost never passed before then. PRs with qualifying runtime-image changes still build their images while paused, but publish none: preview images are published only after Smoke runs and passes for that comparison. To resume a paused PR into `develop`, add `preview:priority` and use **Re-run all jobs** on the substantive Build Runtime Images PR run for its current head/base/merge, or push an updated PR head. Adding the label alone does not start a native runtime build for a PR into `develop`; the label-only build exception applies to eligible same-repository stacked PRs. The `image-meta` job reads the PR's base and labels live, turns runtime Smoke off with a notice, and the Smoke Gate summary says Smoke was skipped without changing the gate's result. If the label lookup fails, Smoke runs. Remove the pause once `PLAY` is built.
+
+## Develop Push Reuse
+
+Develop pushes currently run their own validation checks. The merge-push reuse helper ([develop-push-reuse.cjs](../../.github/scripts/develop-push-reuse.cjs)) declines reuse until an immutable source-run proof binds both the actual tested tree and all validation required for that push. A successful PR Validation Gate can cover only selected modules; matching merge parents, PR association, and a run creation time after a retarget do not establish the missing evidence.
+
 ## Diagnostics
 
 - If a heavy Gradle run becomes quiet after test execution, use `dev-tools/validation/inspect-test-results.sh <service>` to inspect fresh parsed XML. It is diagnostic evidence, not proof that the task completed cleanly.

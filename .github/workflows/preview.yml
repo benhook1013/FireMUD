@@ -47,11 +47,6 @@ jobs:
       eligible: ${{ steps.eligibility.outputs.eligible }}
       eligibility_reason: ${{ steps.eligibility.outputs.reason }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Check out trusted default branch for preview plan
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -424,11 +419,6 @@ jobs:
       contents: write
       pull-requests: read
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Dispatch exact current-base runtime refresh when event metadata is stale
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
@@ -519,11 +509,6 @@ jobs:
       group: preview-readonly-render-${{ needs.preview-plan.outputs.pr_number }}
       cancel-in-progress: true
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       # A manual dispatch is a trusted event: never execute candidate scripts or
       # local actions in that context. Candidate Helm templates are data only.
       - name: Check out trusted default branch render tools
@@ -674,11 +659,6 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Write destroy intent
         env:
           PR_NUMBER: ${{ needs.preview-plan.outputs.pr_number }}

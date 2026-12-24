@@ -1443,6 +1443,211 @@ class CanonicalGameplayOriginalNewCapacityExecutionBudgetTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "success",
+        "principal",
+        "script",
+        "callback",
+        "close",
+        "callback-close",
+        "expired"
+      })
+  void regionCheckOwnsOneConnectionAcrossCommandsAndDisposal(String outcome) throws Exception {
+    RedisClient redis = mock();
+    StatefulRedisConnection<byte[], byte[]> connection = mock();
+    RedisAsyncCommands<byte[], byte[]> commands = mock();
+    RedisFuture<String> principal = mock();
+    RedisFuture<String> loaded = mock();
+    RedisFuture<Long> evaluated = mock();
+    var catalog =
+        RedisScriptCatalog.fromContributions(
+            List.of(new CanonicalGameplayRegionLeaseRedisScriptContribution()));
+    var owner =
+        new CanonicalGameplayRegionLeaseRedisOwner(
+            redis, RedisURI.create("redis://localhost:6379"), catalog);
+    var source = mock(CanonicalGameplayRegionRuntimeStatusRepository.Source.class);
+    when(source.tenantId()).thenReturn(UUID.randomUUID());
+    when(source.gameInstanceId()).thenReturn(UUID.randomUUID());
+    when(source.regionId()).thenReturn(UUID.randomUUID());
+    var identity =
+        new RuntimeIdentity(
+            "game-session-service",
+            "controlled-instance",
+            "localhost",
+            CLOCK.instant(),
+            "controlled-test",
+            "controlled-sha",
+            "controlled-image");
+    var acquireScript =
+        regionScript(
+            catalog, CanonicalGameplayRegionLeaseRedisScriptContribution.BOUNDED_ACQUIRE_ID);
+    var readScript =
+        regionScript(catalog, CanonicalGameplayRegionLeaseRedisScriptContribution.READ_ID);
+    String acquireSha =
+        HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(acquireScript));
+    String readSha =
+        HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(readScript));
+    when(redis.connectAsync(eq(ByteArrayCodec.INSTANCE), any(RedisURI.class)))
+        .thenReturn(
+            ConnectionFuture.from(
+                new InetSocketAddress("localhost", 6379),
+                CompletableFuture.completedFuture(connection)));
+    when(connection.getOptions()).thenReturn(ClientOptions.builder().autoReconnect(false).build());
+    when(connection.async()).thenReturn(commands);
+    when(commands.aclWhoami()).thenReturn(principal);
+    when(principal.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
+        .thenReturn(
+            "gamesession_coord_app",
+            outcome.equals("principal") ? "wrong" : "gamesession_coord_app");
+    when(commands.scriptLoad(any(byte[].class))).thenReturn(loaded);
+    when(loaded.get(anyLong(), eq(TimeUnit.MILLISECONDS)))
+        .thenReturn(acquireSha, outcome.equals("script") ? "0".repeat(40) : readSha);
+    stubRedisTime(commands);
+    when(commands.<Long>evalsha(any(), any(), any(byte[][].class), any(byte[][].class)))
+        .thenReturn(evaluated);
+    when(evaluated.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(1L);
+    boolean closePending = outcome.equals("close") || outcome.equals("callback-close");
+    CompletableFuture<Void> close =
+        closePending
+            ? new CompletableFuture<>() {
+              @Override
+              public Void get(long timeout, TimeUnit unit) throws TimeoutException {
+                throw new TimeoutException("close still pending");
+              }
+            }
+            : CompletableFuture.completedFuture(null);
+    when(connection.closeAsync()).thenReturn(close);
+    var primary = new IllegalArgumentException("controlled callback failure");
+    var elapsedMillis = new AtomicLong();
+    var expiredCommand = new AtomicReference<Throwable>();
+    int before = operationPermits().availablePermits();
+    try {
+      Throwable failure =
+          catchThrowable(() -> {
+            var result =
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                    CLOCK,
+                    testDeadline(elapsedMillis::get),
+                    budget ->
+                        owner.onOneConnection(
+                            CLOCK,
+                            budget,
+                            scoped -> {
+                              var grant =
+                                  scoped.acquire(source, 1L, Duration.ofSeconds(30), identity);
+                              verify(connection, never()).closeAsync();
+                              if (outcome.equals("expired")) {
+                                elapsedMillis.set(OperationDeadline.MAX_MILLIS);
+                                Throwable rejected =
+                                    catchThrowable(() -> scoped.requireCurrent(grant));
+                                expiredCommand.set(rejected);
+                                assertThat(rejected)
+                                    .isInstanceOf(
+                                        CanonicalGameplayOriginalNewCapacityExecutionBudget
+                                            .BudgetUnavailable.class);
+                                // Keep the original failure on the callback while disposal is
+                                // attempted.
+                                throw (RuntimeException) rejected;
+                              }
+                              scoped.requireCurrent(grant);
+                              verify(connection, never()).closeAsync();
+                              if (outcome.startsWith("callback")) throw primary;
+                              return "checked";
+                            }));
+            assertThat(result).isEqualTo("checked");
+          });
+      if (outcome.equals("success")) {
+        assertThat(failure).isNull();
+      } else if (outcome.startsWith("callback")) {
+        assertThat(failure).isSameAs(primary);
+        if (closePending) {
+          assertThat(failure.getSuppressed())
+              .singleElement()
+              .isInstanceOf(
+                  CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+        } else {
+          assertThat(failure.getSuppressed()).isEmpty();
+        }
+      } else if (outcome.equals("close") || outcome.equals("expired")) {
+        assertThat(failure)
+            .isInstanceOf(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      } else {
+        assertThat(failure)
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("Canonical Game Session region lease is unavailable");
+      }
+      // The caller can time out before the resource worker finishes its finally block.
+      verify(connection, timeout(1000).times(1)).closeAsync();
+      if (outcome.equals("expired")) {
+        assertThat(expiredCommand.get())
+            .isInstanceOf(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
+      }
+      verify(redis, times(1)).connectAsync(eq(ByteArrayCodec.INSTANCE), any(RedisURI.class));
+      verify(connection, never()).close();
+      int reads = outcome.equals("expired") ? 1 : 2;
+      int loads = outcome.equals("principal") || outcome.equals("expired") ? 1 : 2;
+      verify(commands, times(reads)).aclWhoami();
+      var scripts = ArgumentCaptor.forClass(byte[].class);
+      verify(commands, times(loads)).scriptLoad(scripts.capture());
+      assertThat(scripts.getAllValues().getFirst()).isEqualTo(acquireScript);
+      if (loads == 2) assertThat(scripts.getAllValues().getLast()).isEqualTo(readScript);
+      verify(commands)
+          .evalsha(
+              eq(acquireSha),
+              eq(ScriptOutputType.INTEGER),
+              any(byte[][].class),
+              any(byte[][].class));
+      boolean readDispatched = !List.of("principal", "script", "expired").contains(outcome);
+      verify(commands, times(readDispatched ? 1 : 0))
+          .evalsha(
+              eq(readSha), eq(ScriptOutputType.INTEGER), any(byte[][].class), any(byte[][].class));
+      verify(commands, times(readDispatched ? 2 : 1))
+          .evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
+      var order = inOrder(commands, connection);
+      order.verify(commands).aclWhoami();
+      order.verify(commands).scriptLoad(any(byte[].class));
+      order
+          .verify(commands)
+          .evalsha(
+              eq(acquireSha),
+              eq(ScriptOutputType.INTEGER),
+              any(byte[][].class),
+              any(byte[][].class));
+      if (reads == 2) order.verify(commands).aclWhoami();
+      if (loads == 2) order.verify(commands).scriptLoad(any(byte[].class));
+      if (readDispatched) {
+        order
+            .verify(commands)
+            .evalsha(
+                eq(readSha),
+                eq(ScriptOutputType.INTEGER),
+                any(byte[][].class),
+                any(byte[][].class));
+      }
+      order.verify(connection).closeAsync();
+      if (closePending) {
+        assertThat(close).isNotDone();
+        assertThat(operationPermits().availablePermits()).isEqualTo(before - 1);
+      }
+    } finally {
+      close.complete(null);
+    }
+  }
+
+  private static byte[] regionScript(RedisScriptCatalog catalog, String id) throws Exception {
+    try (var stream =
+        CanonicalGameplayRegionLeaseRedisOwner.class
+            .getClassLoader()
+            .getResourceAsStream(catalog.require(id).resourcePath())) {
+      assertThat(stream).isNotNull();
+      return stream.readAllBytes();
+    }
+  }
+
   private static void stubRedisTime(RedisAsyncCommands<byte[], byte[]> commands) throws Exception {
     RedisFuture<List<byte[]>> redisTime = mock();
     when(commands.time()).thenReturn(redisTime);
