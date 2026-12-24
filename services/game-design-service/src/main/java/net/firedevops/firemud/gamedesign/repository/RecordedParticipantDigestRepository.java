@@ -38,11 +38,11 @@ public class RecordedParticipantDigestRepository {
   private static final Field<String> RECORDED_FROM_PUBLISH_WORKFLOW_ID =
       DSL.field(DSL.name("recorded_from_publish_workflow_id"), String.class);
   private static final Field<LocalDateTime> RECORDED_AT =
-      DSL.field(DSL.name("recorded_at"), LocalDateTime.class);
+      DSL.field(DSL.name("recorded_at"), PostgresLocalDateTimeBinding.DATA_TYPE);
   private static final Field<String> LAST_VERIFIED_PUBLISH_WORKFLOW_ID =
       DSL.field(DSL.name("last_verified_publish_workflow_id"), String.class);
   private static final Field<LocalDateTime> LAST_VERIFIED_AT =
-      DSL.field(DSL.name("last_verified_at"), LocalDateTime.class);
+      DSL.field(DSL.name("last_verified_at"), PostgresLocalDateTimeBinding.DATA_TYPE);
 
   private final DSLContext dsl;
 
@@ -61,7 +61,21 @@ public class RecordedParticipantDigestRepository {
     var baseCondition =
         baseVersionId == null ? BASE_VERSION_ID.isNull() : BASE_VERSION_ID.eq(baseVersionId);
     return Optional.ofNullable(
-        dsl.selectFrom(TABLE_REF)
+        dsl.select(
+                ID,
+                TENANT_ID,
+                PUBLISH_TYPE,
+                PARTICIPANT_KEY,
+                SCOPE_VALUE,
+                BASE_VERSION_ID,
+                APPLIED_COMMIT_ID,
+                CONTENT_DIGEST,
+                DIGEST_SCHEMA_VERSION,
+                RECORDED_FROM_PUBLISH_WORKFLOW_ID,
+                RECORDED_AT,
+                LAST_VERIFIED_PUBLISH_WORKFLOW_ID,
+                LAST_VERIFIED_AT)
+            .from(TABLE_REF)
             .where(
                 TENANT_ID
                     .eq(tenantId)
@@ -154,9 +168,9 @@ public class RecordedParticipantDigestRepository {
     digest.setContentDigest(record.get(CONTENT_DIGEST));
     digest.setDigestSchemaVersion(record.get(DIGEST_SCHEMA_VERSION));
     digest.setRecordedFromPublishWorkflowId(record.get(RECORDED_FROM_PUBLISH_WORKFLOW_ID));
-    digest.setRecordedAt(record.get(RECORDED_AT, LocalDateTime.class));
+    digest.setRecordedAt(record.get(RECORDED_AT));
     digest.setLastVerifiedPublishWorkflowId(record.get(LAST_VERIFIED_PUBLISH_WORKFLOW_ID));
-    digest.setLastVerifiedAt(record.get(LAST_VERIFIED_AT, LocalDateTime.class));
+    digest.setLastVerifiedAt(record.get(LAST_VERIFIED_AT));
     return digest;
   }
 }
