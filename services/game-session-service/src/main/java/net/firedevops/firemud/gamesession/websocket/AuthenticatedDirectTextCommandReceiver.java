@@ -145,6 +145,13 @@ public final class AuthenticatedDirectTextCommandReceiver {
           yield connection.withLogin((original, result) -> {
             if (connection.menu == null)
               return failure("INVALID_ARGUMENT", "Run WORLDS before REALMS <world>");
+            if (connection.hasFixtureAttempt()
+                && !connection.matchesFixtureTarget(
+                    required(selections)
+                        .resolve(connection.menu, request.worldSelector())
+                        .orElseThrow())) {
+              return originalFixturePlayRequired();
+            }
             var replacement =
                 required(lobbies)
                     .realms(original, result, connection, connection.menu, request.worldSelector());
@@ -172,6 +179,9 @@ public final class AuthenticatedDirectTextCommandReceiver {
             if (!selected.equals(connection.selectedScope.publicTarget()))
               return failure(
                   "INVALID_ARGUMENT", "Use REALMS <world> before JOIN of a different world");
+            if (connection.hasFixtureAttempt() && !connection.matchesFixtureTarget(selected)) {
+              return originalFixturePlayRequired();
+            }
             connection.joinedFixture = null;
             connection.admittedFixture = null;
             var observation = required(lobbies).join(original, result, connection);
@@ -272,6 +282,12 @@ public final class AuthenticatedDirectTextCommandReceiver {
     }
   }
 
+  private static TextCommandInterpretationResult originalFixturePlayRequired() {
+    return failure(
+        "ADMISSION_UNAVAILABLE",
+        "Retry the original fixture PLAY. Change worlds only after owner recovery.");
+  }
+
   private TextCommandInterpretationResult verifyInstalledFixtureEntitlement(
       AuthenticatedDirectTextSessions.Connection connection,
       TextCommand command,
@@ -318,7 +334,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
               finish.requireAdmitted(admitted, current);
               return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
             }
-            var attempt = provisional == null ? null : connection.fixtureAttempt();
+            var attempt = provisional == null ? null : connection.fixtureAttempt(joined);
             var evidence =
                 entitlements.read(
                     joined.scope(),
