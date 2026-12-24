@@ -824,16 +824,10 @@ if "matrix." in recipe_text or "needs." in recipe_text:
 for step in module_action["runs"]["steps"]:
     if "run" in step and step.get("shell") != "bash":
         raise SystemExit("Composite run steps need explicit Bash")
-stop_steps = [step for step in module_action["runs"]["steps"]
-              if step.get("name") == "Stop the rest of this PR run after a compile error"]
-if len(stop_steps) != 1:
-    raise SystemExit("Module recipe must stop a PR run once on a compile error")
-stop_step = stop_steps[0]
-# Only a failed Gradle check on a same-repository PR run may stop the run; the
-# script then stops only when the compile-failure manifest exists.
-require_equal(stop_step, ("if",), "${{ failure() && steps.checks.outcome == 'failure' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}", "compile-error stop")
-require_equal(stop_step, ("continue-on-error",), "true", "compile-error stop")
-require_equal(stop_step, ("run",), 'bash ./.github/scripts/stop-run-on-compile-error.sh "build/reports/compile-failure/$MODULE/manifest.json"', "compile-error stop")
+# A shard runs PR code, so it never holds Actions write: GitHub grants it to
+# the whole job, not one step. Nothing in the recipe cancels the run.
+if "/actions/runs/" in recipe_text or "GH_TOKEN" in recipe_text:
+    raise SystemExit("Module recipe must not control workflow runs")
 # Compare the extracted recipe with the existing exact command/artifact contracts
 # after substituting only its explicit caller-input boundary.
 normalized_recipe = recipe_text.replace("inputs.java-version", "matrix.java-version").replace("inputs.module", "matrix.module").replace("inputs.partition", "matrix.partition").replace("inputs.bootable-modules", "needs.changes.outputs.bootable_modules")
@@ -869,8 +863,8 @@ for job_id, (output, module) in groups.items():
     require_equal(job, ("strategy", "fail-fast"), "false", job_id)
     require_equal(job, ("strategy", "matrix"), {"include": "${{ fromJSON(needs.changes.outputs." + output + ") }}"}, job_id)
     require_contains(job, ("if",), "needs.changes.outputs." + output + " != '[]'", job_id)
-    # actions: write only lets a PR run stop itself after a compile error.
-    require_equal(job, ("permissions",), {"contents": "read", "id-token": "write", "actions": "write"}, job_id)
+    # A shard runs PR code: no Actions write.
+    require_equal(job, ("permissions",), {"contents": "read", "id-token": "write"}, job_id)
     call = find_step(ci, job_id, "Validate module and retain proof", "ci workflow")
     require_equal(call, ("uses",), "./.github/actions/check-gradle-module", job_id)
     require_equal(call, ("id",), "validate-primary-module", job_id)
@@ -2545,30 +2539,5 @@ for event in ("push", "pull_request"):
             "ZAP workflow",
         )
 PY
-
-# The compile-error stop cancels only a PR run whose shard left a
-# compile-failure manifest; anything else leaves the run alone.
-stop_dir="$(mktemp -d)"
-trap 'rm -rf -- "$stop_dir"' EXIT
-mkdir -p "$stop_dir/bin" "$stop_dir/work"
-printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/gh.calls"\n' "$stop_dir" > "$stop_dir/bin/gh"
-chmod +x "$stop_dir/bin/gh"
-run_stop() {
-  (cd "$stop_dir/work" && PATH="$stop_dir/bin:$PATH" GITHUB_REPOSITORY=o/r GITHUB_RUN_ID=42 \
-    GITHUB_STEP_SUMMARY=/dev/null GITHUB_EVENT_NAME="$1" \
-    bash "$ROOT_DIR/.github/scripts/stop-run-on-compile-error.sh" "$2" >/dev/null)
-}
-run_stop pull_request "$stop_dir/work/missing.json"
-touch "$stop_dir/work/manifest.json"
-run_stop push "$stop_dir/work/manifest.json"
-if [[ -e "$stop_dir/gh.calls" ]]; then
-  echo "compile-error stop cancelled a run it must leave alone" >&2
-  exit 1
-fi
-run_stop pull_request "$stop_dir/work/manifest.json"
-if [[ "$(cat "$stop_dir/gh.calls")" != "api -X POST repos/o/r/actions/runs/42/cancel" ]]; then
-  echo "compile-error stop did not cancel exactly its own PR run" >&2
-  exit 1
-fi
 
 echo "CI lightweight scope contract passed"
