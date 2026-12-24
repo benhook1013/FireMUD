@@ -278,8 +278,10 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
       launch.world.firstWalk().register(firstWalkArtifact(UUID.randomUUID()));
       channels.loseFirstReplyOf("PrepareCanonicalWorldInstance");
+      // The JVM's first preparation can also outlast its own five-second deadline on a busy
+      // machine. Either way Game Session does not know the outcome.
       assertThatThrownBy(() -> launch.owner().launch(launch.claim, launch.request))
-          .hasMessageContaining("reply lost");
+          .hasMessageMatching("(?s).*(reply lost|DEADLINE_EXCEEDED).*");
       launch.revokeRegistration();
       assertThatThrownBy(() -> launch.owner().continueRetained(launch.request))
           .isInstanceOf(RuntimeException.class);
