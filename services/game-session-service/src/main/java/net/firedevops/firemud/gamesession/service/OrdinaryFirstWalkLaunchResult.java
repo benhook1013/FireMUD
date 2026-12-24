@@ -3,7 +3,6 @@ package net.firedevops.firemud.gamesession.service;
 import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
 import java.util.UUID;
-import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 
@@ -47,7 +46,9 @@ public record OrdinaryFirstWalkLaunchResult(
           admissionTerminalProofDigest,
           accountSettlementDigest
         }) {
-      DevOperatorAction.requireDigest(digest);
+      if (digest == null || !digest.matches("sha256:[0-9a-f]{64}")) {
+        throw new IllegalArgumentException("Exact ordinary launch result digest required");
+      }
     }
   }
 

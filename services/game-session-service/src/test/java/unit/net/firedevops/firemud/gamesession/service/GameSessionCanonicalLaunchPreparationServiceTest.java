@@ -438,8 +438,7 @@ class GameSessionCanonicalLaunchPreparationServiceTest {
         .isInstanceOf(LaunchPreparationConflictException.class)
         .hasMessageContaining("does not authorize launch descriptor overrides");
     assertThatThrownBy(() ->
-            authorizedService.prepareAuthorized(
-                claim, withRuntimeFlags(request, "{\"pvp\":true}")))
+            authorizedService.prepareAuthorized(claim, withRuntimeFlags(request, "{\"pvp\":true}")))
         .isInstanceOf(LaunchPreparationConflictException.class)
         .hasMessageContaining("does not authorize launch descriptor overrides");
 
