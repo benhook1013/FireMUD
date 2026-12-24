@@ -62,9 +62,9 @@ import org.springframework.transaction.annotation.Transactional;
     value = "EI_EXPOSE_REP2",
     justification = "Injected repositories and collaborators remain internal service dependencies.")
 public class VersionServiceImpl implements VersionService {
-  // The candidate release readers remain denied until owner read authority is designed.
-  // A fresh replacement must not mark the previous version SUPERSEDED in the meantime.
-  static final boolean CANDIDATE_RELEASE_READ_HOLD = true;
+  // Keep replacement publication held pending qualified release reads and activation.
+  // This local publication guard is not transport read authorization.
+  private static final boolean PLUGIN_REPLACEMENT_PUBLICATION_HOLD = true;
 
   private static final int DEFAULT_PLUGIN_VERSION_STATUS_LIMIT = 100;
   private static final int MAX_PLUGIN_VERSION_STATUS_LIMIT = 200;
@@ -587,7 +587,7 @@ public class VersionServiceImpl implements VersionService {
           "PLUGIN_VERSION_IMMUTABLE: terminal plugin version cannot be republished; create a new plugin version");
     }
 
-    if (CANDIDATE_RELEASE_READ_HOLD
+    if (PLUGIN_REPLACEMENT_PUBLICATION_HOLD
         && publishedPluginVersionRepository
             .findAllByTenantIdAndPluginIdAndPublicationState(
                 tenantId, pluginId, VersionLifecycleState.PUBLISHED)

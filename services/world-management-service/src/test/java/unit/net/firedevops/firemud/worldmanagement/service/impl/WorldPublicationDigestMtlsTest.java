@@ -327,7 +327,8 @@ class WorldPublicationDigestMtlsTest {
   }
 
   @Test
-  void worldGrpcYamlLimitsBearerExemptionsToPingAndPeerAuthenticatedOwnerMethods() throws Exception {
+  void worldGrpcYamlLimitsBearerExemptionsToPingAndPeerAuthenticatedOwnerMethods()
+      throws Exception {
     assertThat(publicMethods("application.yml"))
         .containsExactlyInAnyOrder(
             WorldManagementServiceGrpc.getPingMethod().getFullMethodName(),
