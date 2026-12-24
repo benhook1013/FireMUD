@@ -1,6 +1,7 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -420,7 +421,9 @@ class WorldCanonicalInitialAdmissionHoldGrpcServiceTest {
         .run(() -> {
           assertThat(callAcquire(service, acquire(request), sessionPeer).error)
               .isEqualTo(Status.Code.FAILED_PRECONDITION);
-          verifyNoInteractions(owner);
+          verify(owner).readIdentity(request);
+          verify(owner, never()).acquire(any(), any());
+          verify(owner, never()).replayAcquire(any(), any());
           var valid = callAcquire(service, acquire(request), sessionPeer);
           assertThat(valid.error).isNull();
           assertThat(valid.value.getHoldIdentityBytes().toByteArray())
@@ -451,7 +454,44 @@ class WorldCanonicalInitialAdmissionHoldGrpcServiceTest {
         .run(() ->
             assertThat(callAcquire(service, acquire(fixtureHoldRequest()), sessionPeer).error)
                 .isEqualTo(code));
-    verifyNoInteractions(owner);
+    verify(owner).readIdentity(fixtureHoldRequest());
+    verify(owner, never()).acquire(any(), any());
+    verify(owner, never()).replayAcquire(any(), any());
+  }
+
+  @Test
+  void exactFixtureAcquireReplayDoesNotRequireFreshStartingAllocation() throws Exception {
+    var owner = mock(WorldCanonicalInitialAdmissionHoldOwner.class);
+    var sources = mock(RunOwnedCanonicalWorldLaunchEvidenceProvider.class);
+    var service = new WorldCanonicalInitialAdmissionHoldGrpcService(owner, NAMESPACE, sources);
+    var sessionPeer = peer("game-session-service", NAMESPACE);
+    var leaf = certificateEvidence((byte) 1);
+    var receipt = fixtureReceipt(leaf, sessionPeer);
+    Request request = fixtureHoldRequest();
+    var lifecycle = lifecycleRequest(request, READ_ID);
+    var identity = new HoldIdentity(request, HOLD_ID, HOLD_FENCE);
+    when(sources.requireConfiguredFixtureReceipt()).thenReturn(receipt);
+    when(owner.readIdentity(request)).thenReturn(Optional.of(identity));
+    when(owner.replayAcquire(request, lifecycle)).thenReturn(identity);
+
+    Context.current()
+        .withValue(GrpcPeerCertificateEvidence.CONTEXT_KEY, leaf)
+        .run(() -> {
+          var result = callAcquire(service, acquire(request), sessionPeer);
+          assertThat(result.error).isNull();
+          assertThat(result.value.getHoldIdentityBytes().toByteArray())
+              .isEqualTo(identity.canonicalBytes());
+          // Losing the retained owner after lookup cannot fall through to fresh acquisition.
+          when(owner.replayAcquire(request, lifecycle))
+              .thenThrow(
+                  new WorldCanonicalInitialAdmissionHoldRepository.InvalidHoldEvidenceException(
+                      "Exact retained World hold is unavailable for replay"));
+          assertThat(callAcquire(service, acquire(request), sessionPeer).error)
+              .isEqualTo(Status.Code.FAILED_PRECONDITION);
+        });
+    verify(owner, times(2)).replayAcquire(request, lifecycle);
+    verify(owner, never()).acquire(any(), any());
+    verify(sources, never()).requireAuthenticatedEvidence();
   }
 
   private static SourceReceipt fixtureReceipt(

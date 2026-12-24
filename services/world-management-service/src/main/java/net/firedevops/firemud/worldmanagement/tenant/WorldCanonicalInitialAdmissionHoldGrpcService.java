@@ -124,17 +124,15 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
 
     Request holdRequest;
     WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest;
+    SourceReceipt fixture;
     try {
-      SourceReceipt fixture = requireConfiguredFixturePeer();
+      fixture = requireConfiguredFixturePeer();
       requireNoUnknownFields(request, "AcquireCanonicalInitialAdmissionHoldRequest");
       holdRequest = decodeHoldRequest(request.getCanonicalHoldRequestBytes());
       lifecycleRequest = decodeLifecycleRequest(request.getCanonicalLifecycleReadRequestBytes());
       requireTrustedNamespace(holdRequest.targetNamespace());
       requireSameTarget(holdRequest, lifecycleRequest);
       requireFixtureTarget(fixture, holdRequest, lifecycleRequest);
-      if (fixture != null) {
-        requireFreshFixtureAllocation(fixture, holdRequest);
-      }
     } catch (StatusRuntimeException rejected) {
       responseObserver.onError(rejected);
       return;
@@ -148,12 +146,24 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
 
     try {
       requireEligibleAssociation(holdRequest);
-      HoldIdentity identity = owner.acquire(holdRequest, lifecycleRequest);
+      HoldIdentity identity;
+      if (fixture != null && owner.readIdentity(holdRequest).isPresent()) {
+        // The exact authenticated fixture receipt and retained request select replay only.
+        // The owner still rechecks the lifecycle association and hold under its write lock.
+        identity = owner.replayAcquire(holdRequest, lifecycleRequest);
+      } else {
+        if (fixture != null) {
+          requireFreshFixtureAllocation(fixture, holdRequest);
+        }
+        identity = owner.acquire(holdRequest, lifecycleRequest);
+      }
       responseObserver.onNext(
           AcquireCanonicalInitialAdmissionHoldResponse.newBuilder()
               .setHoldIdentityBytes(ByteString.copyFrom(identity.canonicalBytes()))
               .build());
       responseObserver.onCompleted();
+    } catch (StatusRuntimeException rejected) {
+      responseObserver.onError(rejected);
     } catch (WorldCanonicalInitialAdmissionHoldRepository.HoldConflictException conflict) {
       fail(
           responseObserver,

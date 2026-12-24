@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from threading import Event, Thread
@@ -252,7 +253,14 @@ def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, requir
             yield
         finally:
             stop.set()
-            worker.join(post_open_read_seconds(10))
-            require(not worker.is_alive(), "Installed region owner did not release its scoped wait")
+            # Cleanup must still join after the post-OPEN receiver has stopped or expired.
+            failure = sys.exc_info()[1]
+            worker.join(10)
+            if worker.is_alive():
+                message = "Installed region owner did not release its scoped wait"
+                if failure is not None:
+                    failure.add_note(message)
+                else:
+                    require(False, message)
     if failures:
         raise RuntimeError("Installed first-region owner refused its current native qualification") from failures[0]

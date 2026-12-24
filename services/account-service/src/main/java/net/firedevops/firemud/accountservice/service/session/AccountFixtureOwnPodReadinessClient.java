@@ -52,7 +52,8 @@ final class AccountFixtureOwnPodReadinessClient {
     try {
       var result =
           AccountFixtureJwtReadinessReceiverServiceGrpc.newBlockingStub(channel)
-              .withDeadlineAfter(5, TimeUnit.SECONDS)
+              // The receiver re-reads Pod evidence, and one Kubernetes read may take 8 seconds.
+              .withDeadlineAfter(15, TimeUnit.SECONDS)
               .withCallCredentials(
                   new PodPin(uri, target.podLeafSpkiSha256().orElseThrow()).credentials())
               .receiveOwnPodReadinessProbe(request);

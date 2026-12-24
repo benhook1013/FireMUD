@@ -27,9 +27,11 @@ import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.presentation.TextPlayerOutputRenderer;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -121,6 +123,47 @@ class AuthenticatedDirectTextCommandReceiverTest {
     assertThat(result.commandResult().errorCode()).isEqualTo("INVALID_ARGUMENT");
     assertThat(result.commandResult().errorMessage())
         .isEqualTo("Unknown or ambiguous world selector. Run WORLDS and choose a listed selector.");
+  }
+
+  @Test
+  void rejectedRealmSelectorPreservesAdmissionUntilReplacementSucceeds() {
+    var fixture = fixture();
+    var priorScope = fixture.connection.selectedScope;
+    var joined =
+        new AuthenticatedDirectTextSessions.JoinedFixture(
+            priorScope, CanonicalInitialPlayerLocationRequest.getDefaultInstance());
+    var admitted = mock(InstalledFixtureFinalAdmission.Admitted.class);
+    fixture.connection.joinedFixture = joined;
+    fixture.connection.admittedFixture = admitted;
+    when(fixture.lobby.realms(null, null, fixture.connection, fixture.connection.menu, "missing"))
+        .thenThrow(new UnknownWorldSelectorException());
+
+    var rejected =
+        fixture.receiver.receive(
+            fixture.socket,
+            new TextCommand(TextCommandType.REALMS, List.of("missing"), "REALMS missing"));
+
+    assertThat(rejected.commandResult().errorCode()).isEqualTo("INVALID_ARGUMENT");
+    assertThat(fixture.connection.selectedScope).isSameAs(priorScope);
+    assertThat(fixture.connection.joinedFixture).isSameAs(joined);
+    assertThat(fixture.connection.admittedFixture).isSameAs(admitted);
+
+    var replacement = mock(DirectTextAuthenticatedLobbyScope.class);
+    var target = mock(CanonicalPlayableTarget.class);
+    when(replacement.publicTarget()).thenReturn(target);
+    when(target.realmDisplayName()).thenReturn("Replacement realm");
+    when(fixture.lobby.realms(null, null, fixture.connection, fixture.connection.menu, "other"))
+        .thenReturn(replacement);
+
+    var accepted =
+        fixture.receiver.receive(
+            fixture.socket,
+            new TextCommand(TextCommandType.REALMS, List.of("other"), "REALMS other"));
+
+    assertThat(accepted.commandResult().accepted()).isTrue();
+    assertThat(fixture.connection.selectedScope).isSameAs(replacement);
+    assertThat(fixture.connection.joinedFixture).isNull();
+    assertThat(fixture.connection.admittedFixture).isNull();
   }
 
   @Test
@@ -297,6 +340,26 @@ class AuthenticatedDirectTextCommandReceiverTest {
     when(connection.beginCommand()).thenReturn(false);
     assertThat(receiver.receive(socket, command).commandResult().errorCode())
         .isEqualTo("UNAVAILABLE");
+    verify(connection, never()).endCommand();
+    verifyNoInteractions(ordinary);
+
+    when(connection.beginCommand()).thenReturn(true);
+    when(connection.withLogin(any()))
+        .thenAnswer(invocation -> {
+          BiFunction<InitialGameplayLoginAttemptCoordinates, CanonicalGameplayLoginResult, Object>
+              action = invocation.getArgument(0);
+          return action.apply(null, null);
+        });
+    assertThat(connection.joinedOrdinary).isNull();
+
+    var unjoined = receiver.receive(socket, command);
+
+    assertThat(unjoined.commandResult().accepted()).isFalse();
+    assertThat(unjoined.commandResult().errorCode()).isEqualTo("INVALID_ARGUMENT");
+    assertThat(unjoined.commandResult().errorMessage())
+        .isEqualTo("Run JOIN <world> before PLAY <world>");
+    verify(connection).withLogin(any());
+    verify(connection).endCommand();
     verifyNoInteractions(ordinary);
   }
 

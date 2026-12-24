@@ -8,6 +8,7 @@ import static org.mockito.Mockito.when;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
@@ -65,6 +66,9 @@ class RunOwnedFixtureLookGrpcServiceTest {
           false,
           "");
 
+  private static final String INSTALLED_LEAF =
+      "b30e506dbd729220ca4db38e0584303854c5999d35b931488cdb4f9ed8814f6a";
+
   private enum Outcome {
     SUCCESS,
     POPULATED_GROUND,
@@ -72,7 +76,10 @@ class RunOwnedFixtureLookGrpcServiceTest {
     INSTALLED_SUCCESS,
     INSTALLED_MISMATCH,
     INSTALLED_CHANGED_RECEIPT,
-    INSTALLED_QUARANTINED
+    INSTALLED_QUARANTINED,
+    INSTALLED_MISSING_CERTIFICATE,
+    INSTALLED_WRONG_CERTIFICATE,
+    INSTALLED_MISSING_PLACEMENT
   }
 
   @ParameterizedTest
@@ -120,15 +127,20 @@ class RunOwnedFixtureLookGrpcServiceTest {
                 namespace,
                 "game-session-service"));
     if (installed) {
-      var certificate = mock(X509Certificate.class);
-      when(certificate.getEncoded()).thenReturn(new byte[] {1, 2, 3});
-      var peer = GrpcPeerCertificateEvidence.fromCertificate(certificate).orElseThrow();
-      context = context.withValue(GrpcPeerCertificateEvidence.CONTEXT_KEY, peer);
+      if (outcome != Outcome.INSTALLED_MISSING_CERTIFICATE) {
+        var certificate = mock(X509Certificate.class);
+        when(certificate.getEncoded())
+            .thenReturn(
+                (outcome == Outcome.INSTALLED_WRONG_CERTIFICATE ? "other-leaf" : "fixture-leaf")
+                    .getBytes(StandardCharsets.UTF_8));
+        var peer = GrpcPeerCertificateEvidence.fromCertificate(certificate).orElseThrow();
+        context = context.withValue(GrpcPeerCertificateEvidence.CONTEXT_KEY, peer);
+      }
       var environment = new MockEnvironment().withProperty(PreV1GateWaivers.PROPERTY, "false");
       environment.setActiveProfiles("installed-play-kind");
       receiver =
           new RunOwnedFixtureLookGrpcService(
-              world, entity, look, environment, namespace, true, peer.leafSha256());
+              world, entity, look, environment, namespace, true, INSTALLED_LEAF);
       var target =
           PreseededActorAssignmentExpectedTarget.newBuilder()
               .setCanonicalTenantUuid(room.getTenantId())
@@ -154,7 +166,27 @@ class RunOwnedFixtureLookGrpcServiceTest {
               .setTerminalProofDigest(digest('7'))
               .setExpectedTarget(target)
               .build();
-      requestBuilder.setActorPlacement(actor);
+      if (outcome != Outcome.INSTALLED_MISSING_PLACEMENT) {
+        requestBuilder.setActorPlacement(actor);
+      }
+      if (outcome == Outcome.INSTALLED_MISSING_CERTIFICATE
+          || outcome == Outcome.INSTALLED_WRONG_CERTIFICATE
+          || outcome == Outcome.INSTALLED_MISSING_PLACEMENT) {
+        var guardedReceiver = receiver;
+        var rejected = new Result();
+        var rejectedRequest =
+            ResolveRunOwnedFixtureLookRequest.newBuilder().setRoom(requestBuilder).build();
+        context.run(() -> guardedReceiver.resolveRunOwnedFixtureLook(rejectedRequest, rejected));
+        assertThat(rejected.failure)
+            .isEqualTo(
+                outcome == Outcome.INSTALLED_MISSING_PLACEMENT
+                    ? Status.Code.INVALID_ARGUMENT
+                    : Status.Code.PERMISSION_DENIED);
+        assertThat(rejected.response).isNull();
+        assertThat(rejected.completed).isFalse();
+        verifyNoInteractions(world, entity, look);
+        return;
+      }
       var receiptRequest =
           ReadPreseededActorAssignmentReceiptRequest.newBuilder()
               .setSchemaVersion(2)
@@ -272,9 +304,10 @@ class RunOwnedFixtureLookGrpcServiceTest {
 
     var result = new Result();
     var selectedReceiver = receiver;
-    context.run(() ->
-        selectedReceiver.resolveRunOwnedFixtureLook(
-            ResolveRunOwnedFixtureLookRequest.newBuilder().setRoom(request).build(), result));
+    context.run(
+        () ->
+            selectedReceiver.resolveRunOwnedFixtureLook(
+                ResolveRunOwnedFixtureLookRequest.newBuilder().setRoom(request).build(), result));
 
     List<String> expected =
         switch (outcome) {
@@ -286,6 +319,8 @@ class RunOwnedFixtureLookGrpcServiceTest {
           case INSTALLED_MISMATCH -> List.of("receipt");
           case INSTALLED_CHANGED_RECEIPT, INSTALLED_QUARANTINED ->
               List.of("receipt", "world", "entity", "world", "receipt");
+          case INSTALLED_MISSING_CERTIFICATE, INSTALLED_WRONG_CERTIFICATE,
+              INSTALLED_MISSING_PLACEMENT -> throw new AssertionError("rejected before dispatch");
         };
     assertThat(calls).containsExactlyElementsOf(expected);
     if (outcome == Outcome.SUCCESS || outcome == Outcome.INSTALLED_SUCCESS) {
