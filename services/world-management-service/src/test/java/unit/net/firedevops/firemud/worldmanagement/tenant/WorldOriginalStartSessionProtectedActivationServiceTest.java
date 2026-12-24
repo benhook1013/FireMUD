@@ -79,11 +79,16 @@ class WorldOriginalStartSessionProtectedActivationServiceTest {
     when(proof.accountProtectionFence()).thenReturn(7L);
     when(terminal.canonicalBytes()).thenReturn(new byte[] {1, 2, 3});
     when(terminal.outcome()).thenReturn(WorldCanonicalInstanceActivation.Outcome.COMMITTED);
-    when(repository.readProtectedActivationByAcquisitionInput(input)).thenReturn(
-        Optional.of(new WorldCanonicalInstanceActivationRepository.ProtectedActivationReadback(false, terminal)));
-    var ordinary = new WorldOriginalStartSessionProtectedActivationService(
-        repository, activation, account, "world-runtime", settlement);
-    when(settlement.settle(any())).thenThrow(new IllegalStateException("response lost"))
+    when(repository.readProtectedActivationByAcquisitionInput(input))
+        .thenReturn(
+            Optional.of(
+                new WorldCanonicalInstanceActivationRepository.ProtectedActivationReadback(
+                    false, terminal)));
+    var ordinary =
+        new WorldOriginalStartSessionProtectedActivationService(
+            repository, activation, account, "world-runtime", settlement);
+    when(settlement.settle(any()))
+        .thenThrow(new IllegalStateException("response lost"))
         .thenAnswer(call -> {
           AccountStartSessionActivationProtectionSettlementInput exact = call.getArgument(0);
           assertThat(exact.accountProtectionId()).isEqualTo(id);
@@ -110,17 +115,23 @@ class WorldOriginalStartSessionProtectedActivationServiceTest {
     when(terminal.canonicalBytes()).thenReturn(new byte[] {1, 2, 3});
     when(different.canonicalBytes()).thenReturn(new byte[] {9});
     when(different.outcome()).thenReturn(WorldCanonicalInstanceActivation.Outcome.COMMITTED);
-    when(repository.readProtectedActivationByAcquisitionInput(input)).thenReturn(
-        Optional.of(new WorldCanonicalInstanceActivationRepository.ProtectedActivationReadback(false, terminal)));
-    when(settlement.settle(any())).thenAnswer(call -> {
-      AccountStartSessionActivationProtectionSettlementInput exact = call.getArgument(0);
-      return new AccountStartSessionActivationProtectionSettlementEvidence(
-          exact.settlementRequestId(), different, Instant.EPOCH);
-    });
-    var ordinary = new WorldOriginalStartSessionProtectedActivationService(
-        repository, activation, account, "world-runtime", settlement);
+    when(repository.readProtectedActivationByAcquisitionInput(input))
+        .thenReturn(
+            Optional.of(
+                new WorldCanonicalInstanceActivationRepository.ProtectedActivationReadback(
+                    false, terminal)));
+    when(settlement.settle(any()))
+        .thenAnswer(call -> {
+          AccountStartSessionActivationProtectionSettlementInput exact = call.getArgument(0);
+          return new AccountStartSessionActivationProtectionSettlementEvidence(
+              exact.settlementRequestId(), different, Instant.EPOCH);
+        });
+    var ordinary =
+        new WorldOriginalStartSessionProtectedActivationService(
+            repository, activation, account, "world-runtime", settlement);
     assertThatThrownBy(() -> ordinary.activate(input))
-        .isInstanceOf(WorldOriginalStartSessionProtectedActivationService.PendingActivationException.class);
+        .isInstanceOf(
+            WorldOriginalStartSessionProtectedActivationService.PendingActivationException.class);
     verifyNoInteractions(account, activation);
   }
 

@@ -69,7 +69,8 @@ public final class GrpcAccountStartSessionAdmissionProtectionSettlementClient
             .settleOriginalStartSessionAdmissionProtection(
                 AccountStartSessionAdmissionProtectionSettlementGrpcCodec.toRequest(input));
     try {
-      return AccountStartSessionAdmissionProtectionSettlementGrpcCodec.fromResponse(input, response);
+      return AccountStartSessionAdmissionProtectionSettlementGrpcCodec.fromResponse(
+          input, response);
     } catch (IllegalArgumentException invalid) {
       throw new IllegalStateException(
           "Account returned invalid original StartSession Admission protection settlement evidence",

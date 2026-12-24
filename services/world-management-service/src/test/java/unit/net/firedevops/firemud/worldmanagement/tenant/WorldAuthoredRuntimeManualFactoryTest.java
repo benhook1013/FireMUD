@@ -100,17 +100,53 @@ class WorldAuthoredRuntimeManualFactoryTest {
     var clients = clients();
     var participation = mock(AccountStartSessionWorldParticipationSettlementClient.class);
     var activation = mock(AccountStartSessionActivationProtectionSettlementClient.class);
-    assertThatThrownBy(() -> WorldAuthoredRuntimeManualFactory.createOrdinaryDev("dev", dsl, tx,
-        Duration.ofSeconds(2), topologies, registry, clients, participation, activation))
+    assertThatThrownBy(() ->
+            WorldAuthoredRuntimeManualFactory.createOrdinaryDev(
+                "dev",
+                dsl,
+                tx,
+                Duration.ofSeconds(2),
+                topologies,
+                registry,
+                clients,
+                participation,
+                activation))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> WorldAuthoredRuntimeManualFactory.createOrdinaryDev("playable-dev", dsl, tx,
-        Duration.ofSeconds(2), topologies, registry, clients, null, activation))
+    assertThatThrownBy(() ->
+            WorldAuthoredRuntimeManualFactory.createOrdinaryDev(
+                "playable-dev",
+                dsl,
+                tx,
+                Duration.ofSeconds(2),
+                topologies,
+                registry,
+                clients,
+                null,
+                activation))
         .isInstanceOf(NullPointerException.class);
-    assertThatThrownBy(() -> WorldAuthoredRuntimeManualFactory.createOrdinaryDev("playable-dev", dsl, tx,
-        Duration.ofSeconds(2), topologies, registry, clients, participation, null))
+    assertThatThrownBy(() ->
+            WorldAuthoredRuntimeManualFactory.createOrdinaryDev(
+                "playable-dev",
+                dsl,
+                tx,
+                Duration.ofSeconds(2),
+                topologies,
+                registry,
+                clients,
+                participation,
+                null))
         .isInstanceOf(NullPointerException.class);
-    var ordinary = WorldAuthoredRuntimeManualFactory.createOrdinaryDev("playable-dev", dsl, tx,
-        Duration.ofSeconds(2), topologies, registry, clients, participation, activation);
+    var ordinary =
+        WorldAuthoredRuntimeManualFactory.createOrdinaryDev(
+            "playable-dev",
+            dsl,
+            tx,
+            Duration.ofSeconds(2),
+            topologies,
+            registry,
+            clients,
+            participation,
+            activation);
     assertThat(ordinary.preparationTerminal()).isNotNull();
     assertThat(ordinary.activationTerminal()).isNotNull();
     verifyNoInteractions(dsl, tx, topologies, registry, participation, activation);

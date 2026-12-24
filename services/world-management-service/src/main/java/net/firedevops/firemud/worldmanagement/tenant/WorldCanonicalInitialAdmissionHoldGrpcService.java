@@ -427,12 +427,10 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     } catch (StatusRuntimeException unavailable) {
       fail(responseObserver, Status.UNAVAILABLE, "Game Session admission terminal is unavailable");
       return;
-    } catch (
-        WorldCanonicalInitialAdmissionHoldRepository.InvalidHoldEvidenceException
+    } catch (WorldCanonicalInitialAdmissionHoldRepository.InvalidHoldEvidenceException
         | WorldCanonicalInstanceAssociationRepository.InvalidAssociationEvidenceException
         | WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException
-        | TooManyRowsException
-        invalid) {
+        | TooManyRowsException invalid) {
       fail(
           responseObserver,
           Status.FAILED_PRECONDITION,

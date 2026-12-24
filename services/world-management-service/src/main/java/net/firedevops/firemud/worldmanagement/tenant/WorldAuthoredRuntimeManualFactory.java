@@ -5,9 +5,9 @@ import java.time.Duration;
 import java.util.Objects;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementClient;
-import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationSettlementClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationHistoricalReadClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationSettlementClient;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
@@ -74,8 +74,16 @@ public final class WorldAuthoredRuntimeManualFactory {
       WorldCanonicalFrozenTopologyRepository frozenTopologies,
       WorldRuntimeInstallationRegistry installationRegistry,
       OwnerClients clients) {
-    return createInternal(namespace, dsl, transactions, preparationTimeout, frozenTopologies,
-        installationRegistry, clients, null, null);
+    return createInternal(
+        namespace,
+        dsl,
+        transactions,
+        preparationTimeout,
+        frozenTopologies,
+        installationRegistry,
+        clients,
+        null,
+        null);
   }
 
   /**
@@ -96,8 +104,15 @@ public final class WorldAuthoredRuntimeManualFactory {
     if (!DevOperatorAction.NAMESPACE.equals(namespace)) {
       throw new IllegalArgumentException("Ordinary dev launch requires its dedicated namespace");
     }
-    return createInternal(namespace, dsl, transactions, preparationTimeout, frozenTopologies,
-        installationRegistry, clients, Objects.requireNonNull(preparationSettlement),
+    return createInternal(
+        namespace,
+        dsl,
+        transactions,
+        preparationTimeout,
+        frozenTopologies,
+        installationRegistry,
+        clients,
+        Objects.requireNonNull(preparationSettlement),
         Objects.requireNonNull(activationSettlement));
   }
 
@@ -173,7 +188,10 @@ public final class WorldAuthoredRuntimeManualFactory {
         new WorldCanonicalInstanceActivationService(activation, installationRegistry);
     var protectedActivation =
         new WorldOriginalStartSessionProtectedActivationService(
-            activation, activationOwner, clients.activationProtection(), namespace,
+            activation,
+            activationOwner,
+            clients.activationProtection(),
+            namespace,
             activationSettlement);
     var holds =
         new WorldCanonicalInitialAdmissionHoldRepository(

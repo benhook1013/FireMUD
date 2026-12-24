@@ -107,8 +107,13 @@ public final class WorldCanonicalInstancePreparationService {
       OriginalOperationRecoveryVerifier recoveryVerifier,
       WorldRuntimeInstallationRegistry installationRegistry,
       boolean ownerTypedConstructor) {
-    this(repository, originalOperationVerifier, recoveryVerifier, installationRegistry,
-        ownerTypedConstructor, null);
+    this(
+        repository,
+        originalOperationVerifier,
+        recoveryVerifier,
+        installationRegistry,
+        ownerTypedConstructor,
+        null);
   }
 
   /** Ordinary preparation that also settles the original Account participation it commits. */
@@ -118,8 +123,13 @@ public final class WorldCanonicalInstancePreparationService {
       OriginalOperationRecoveryVerifier recoveryVerifier,
       WorldRuntimeInstallationRegistry installationRegistry,
       AccountStartSessionWorldParticipationSettlementClient settlement) {
-    this(repository, Objects.requireNonNull(verifier), recoveryVerifier,
-        Objects.requireNonNull(installationRegistry), true, Objects.requireNonNull(settlement));
+    this(
+        repository,
+        Objects.requireNonNull(verifier),
+        recoveryVerifier,
+        Objects.requireNonNull(installationRegistry),
+        true,
+        Objects.requireNonNull(settlement));
   }
 
   private WorldCanonicalInstancePreparationService(
@@ -213,8 +223,9 @@ public final class WorldCanonicalInstancePreparationService {
         prepared = retained.orElseThrow();
       } else {
         requireInstallationRegistry();
-        prepared = installationRegistry.withLaunchOwners(
-            input.canonicalGameInstanceId(), () -> repository.materialize(input, held));
+        prepared =
+            installationRegistry.withLaunchOwners(
+                input.canonicalGameInstanceId(), () -> repository.materialize(input, held));
       }
     }
     if (settlement != null) {
@@ -226,18 +237,25 @@ public final class WorldCanonicalInstancePreparationService {
   private void settlePrepared(WorldCanonicalInstanceExecutionIdentity identity) {
     // Account independently calls the existing authenticated World terminal reader. No local
     // return value, timeout, or installation CLOSE can substitute for this durable settlement.
-    var terminal = recoverExactTerminal(identity).orElseThrow(() ->
-        new PreparationDeniedException("Exact World preparation terminal is unavailable"));
+    var terminal =
+        recoverExactTerminal(identity)
+            .orElseThrow(() ->
+                new PreparationDeniedException("Exact World preparation terminal is unavailable"));
     if (terminal.outcome() != WorldStartSessionExecutionTerminal.Outcome.COMMITTED) {
       throw new PreparationDeniedException("World preparation has not committed");
     }
-    var request = new AccountStartSessionWorldParticipationSettlementInput(
-        identity.targetNamespace(), UUID.randomUUID(), identity.accountWorldParticipationId(),
-        identity.accountWorldParticipationFence());
+    var request =
+        new AccountStartSessionWorldParticipationSettlementInput(
+            identity.targetNamespace(),
+            UUID.randomUUID(),
+            identity.accountWorldParticipationId(),
+            identity.accountWorldParticipationFence());
     var settled = settlement.settle(request);
-    if (settled == null || !request.settlementRequestId().equals(settled.settlementRequestId())
+    if (settled == null
+        || !request.settlementRequestId().equals(settled.settlementRequestId())
         || !Arrays.equals(terminal.canonicalBytes(), settled.terminal().canonicalBytes())) {
-      throw new PreparationDeniedException("Account settlement differs from exact World preparation");
+      throw new PreparationDeniedException(
+          "Account settlement differs from exact World preparation");
     }
   }
 

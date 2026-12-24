@@ -103,13 +103,18 @@ public final class WorldOriginalStartSessionProtectedActivationService {
     if (settlement == null) return terminal;
     requireNoAmbientTransaction();
     var protection = terminal.accountProtectionEvidence();
-    var request = new AccountStartSessionActivationProtectionSettlementInput(
-        trustedNamespace, UUID.randomUUID(), protection.accountProtectionId(),
-        protection.accountProtectionFence());
+    var request =
+        new AccountStartSessionActivationProtectionSettlementInput(
+            trustedNamespace,
+            UUID.randomUUID(),
+            protection.accountProtectionId(),
+            protection.accountProtectionFence());
     var settled = settlement.settle(request);
-    if (settled == null || !request.settlementRequestId().equals(settled.settlementRequestId())
+    if (settled == null
+        || !request.settlementRequestId().equals(settled.settlementRequestId())
         || !Arrays.equals(terminal.canonicalBytes(), settled.terminal().canonicalBytes())) {
-      throw new PendingActivationException("Account settlement differs from exact World activation");
+      throw new PendingActivationException(
+          "Account settlement differs from exact World activation");
     }
     return terminal;
   }
