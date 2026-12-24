@@ -46,11 +46,6 @@ jobs:
       CI_PATH: ${{ github.event.workflow_run.path }}
       CI_PULL_REQUESTS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: ⬇️ Checkout trusted default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

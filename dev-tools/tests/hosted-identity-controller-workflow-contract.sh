@@ -176,6 +176,9 @@ assert image_meta["outputs"]["runtime_smoke_required"] == (
 assert image_meta["outputs"]["controller_smoke_required"] == (
     "${{ steps.smoke_scope.outputs.controller_smoke_required }}"
 )
+assert image_meta["outputs"]["runtime_smoke_paused"] == (
+    "${{ steps.smoke_scope.outputs.runtime_smoke_paused }}"
+)
 assert image_meta["permissions"]["pull-requests"] == "read"
 smoke_scope = next(
     step
@@ -237,12 +240,13 @@ controller_scope_script = smoke_scope_script[
 ]
 assert "services/hosted-environment-identity-controller/" in controller_scope_script
 
-def run_scope(changed_paths, *, changed_file_count=None):
+def run_scope(changed_paths, *, changed_file_count=None, base_ref="main", labels=(), labels_fail=False):
     node_source = """
 const scopeScript = %s;
 const changedFiles = %s;
 const apiCalls = [];
 const warnings = [];
+const notices = [];
 const outputs = {};
 const base = "a".repeat(40);
 const github = {
@@ -253,8 +257,15 @@ const github = {
     status: %s ? "ahead" : "diverged", files: changedFiles,
   } };
   },
+  rest: { pulls: { get: async (args) => {
+    apiCalls.push(["GET /repos/{owner}/{repo}/pulls/{pull_number}", String(args.pull_number)]);
+    if (%s) { throw new Error("label lookup refused"); }
+    return { data: { labels: %s } };
+  } } },
 };
 process.env.VERIFIED_BASE_SHA = base;
+process.env.VERIFIED_BASE_REF = %s;
+process.env.EVENT_PR_NUMBER = "2786";
 process.env.VERIFIED_MERGE_SHA = "c".repeat(40);
 const context = {
   eventName: "pull_request",
@@ -270,6 +281,7 @@ const context = {
 };
 const core = {
   warning: (message) => warnings.push(message),
+  notice: (message) => notices.push(message),
   setOutput: (name, value) => { outputs[name] = value; },
 };
 const runner = new Function(
@@ -279,11 +291,14 @@ const runner = new Function(
   "return (async () => {\\n" + scopeScript + "\\n})()"
 );
 await runner(github, context, core);
-process.stdout.write(JSON.stringify({ outputs, warnings, apiCalls }));
+process.stdout.write(JSON.stringify({ outputs, warnings, notices, apiCalls }));
 """ % (
         json.dumps(smoke_scope_script),
         json.dumps([{"filename": path} for path in changed_paths]),
         json.dumps(changed_file_count is None),
+        json.dumps(labels_fail),
+        json.dumps([{"name": label} for label in labels]),
+        json.dumps(base_ref),
     )
     result = subprocess.run(
         ["node", "--input-type=module", "-e", node_source],
@@ -303,26 +318,48 @@ authority_change = run_scope([authority_path])
 assert authority_change["outputs"] == {
     "runtime_smoke_required": "true",
     "controller_smoke_required": "false",
+    "runtime_smoke_paused": "false",
 }
 assert authority_change["apiCalls"] == [
-    ["GET /repos/{owner}/{repo}/compare/{basehead}", "a" * 40 + "..." + "c" * 40]
+    ["GET /repos/{owner}/{repo}/compare/{basehead}", "a" * 40 + "..." + "c" * 40],
+    ["GET /repos/{owner}/{repo}/pulls/{pull_number}", "2786"],
 ]
+
+# PR runtime Smoke is paused until PLAY is built, except for PRs into main and
+# preview:priority PRs; a failed label lookup keeps Smoke.
+runtime_path = "services/account-service/src/Example.java"
+paused = run_scope([runtime_path], base_ref="develop")
+assert paused["outputs"]["runtime_smoke_required"] == "false", paused
+assert paused["outputs"]["runtime_smoke_paused"] == "true", paused
+assert any("paused until PLAY" in notice for notice in paused["notices"]), paused
+assert run_scope([runtime_path], base_ref="claude/stacked-parent")["outputs"]["runtime_smoke_required"] == "false"
+assert run_scope([runtime_path], base_ref="develop", labels=["preview:priority"])["outputs"] == {
+    "runtime_smoke_required": "true", "controller_smoke_required": "false", "runtime_smoke_paused": "false",
+}
+assert run_scope([runtime_path], base_ref="develop", labels=["preview"])["outputs"]["runtime_smoke_required"] == "false"
+lookup_failed = run_scope([runtime_path], base_ref="develop", labels_fail=True)
+assert lookup_failed["outputs"]["runtime_smoke_required"] == "true", lookup_failed
+assert lookup_failed["outputs"]["runtime_smoke_paused"] == "false", lookup_failed
+assert any("PR labels unavailable" in warning for warning in lookup_failed["warnings"]), lookup_failed
 
 incomplete_file_list = run_scope([authority_path], changed_file_count=2)
 assert incomplete_file_list["outputs"] == {
     "runtime_smoke_required": "true",
     "controller_smoke_required": "true",
+    "runtime_smoke_paused": "false",
 }
 
 assert run_scope(["services/account-service/src/Example.java"])["outputs"] == {
     "runtime_smoke_required": "true",
     "controller_smoke_required": "false",
+    "runtime_smoke_paused": "false",
 }
 assert run_scope([
     "services/hosted-environment-identity-controller/src/Example.java"
 ])["outputs"] == {
     "runtime_smoke_required": "false",
     "controller_smoke_required": "true",
+    "runtime_smoke_paused": "false",
 }
 
 runtime_job = workflow["jobs"]["pr-local-smoke"]
@@ -343,7 +380,9 @@ assert "Smoke controller image entrypoint and paused health" not in runtime_step
 assert "if" not in build_runtime_step
 # A passed held-login milestone or failed runtime smoke cannot export preview images.
 artifact_gate = (
-    "${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' "
+    # Paused Smoke never publishes: images go out only after Smoke ran and passed.
+    "${{ success() && needs.image-meta.outputs.runtime_smoke_paused != 'true' "
+    "&& (needs.image-meta.outputs.runtime_smoke_required == 'false' "
     "|| (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) "
     # A recomputed retarget merge cannot be selected by the publisher.
     "&& (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}"
@@ -351,6 +390,13 @@ artifact_gate = (
 assert export_step["if"] == artifact_gate
 assert upload_step["if"] == artifact_gate
 assert runtime_steps_by_name["Summarize secure PR runtime artifact"]["if"] == artifact_gate
+# A run whose Smoke was skipped by the pause exports nothing, even though
+# runtime Smoke is not required for it.
+assert "needs.image-meta.outputs.runtime_smoke_paused != 'true' && (needs.image-meta.outputs.runtime_smoke_required == 'false'" in artifact_gate
+gate_steps = {step.get("name"): step for step in workflow["jobs"]["smoke-gate"]["steps"]}
+paused_report = gate_steps["Report paused runtime smoke"]
+assert paused_report["if"] == "${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.image-meta.outputs.runtime_smoke_paused == 'true' }}"
+assert "GITHUB_STEP_SUMMARY" in paused_report["run"] and "exit" not in paused_report["run"]
 assert upload_step["id"] == "runtime-artifact"
 assert runtime_job["outputs"]["publishable"] == (
     "${{ steps.runtime-artifact.outcome == 'success' }}"

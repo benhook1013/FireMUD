@@ -26,7 +26,7 @@ if job.get('if') != "${{ github.event.workflow_run.event == 'pull_request' && gi
 if job.get('timeout-minutes') != '5':
     raise SystemExit('Summary callback must retain its bounded job timeout')
 steps = job['steps']
-if len(steps) != 2 or any('run' in step or 'checkout@' in step.get('uses', '') for step in steps):
+if len(steps) != 1 or any('run' in step or 'checkout@' in step.get('uses', '') for step in steps):
     raise SystemExit('Trusted reporter must not check out or execute PR code')
 script = next(step['with']['script'] for step in steps if step.get('name') == '💬 Publish Validation Summary Comment')
 if '${{ needs.' in script or 'downloadArtifact' in script:

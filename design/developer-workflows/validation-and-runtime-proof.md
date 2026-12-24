@@ -44,6 +44,10 @@ SIGKILL, WSL shutdown, unresponsive Docker, and cleanup exceeding the cancellati
 - Changes affecting runtime behavior, startup, authentication, wiring, migrations, or packaged artifacts require proof that rebuilds and boots fresh images rather than reusing containers or images.
 - Treat `77.42.29.156` (`firemud`, runner label `preview`) as preview infrastructure; check live host or runner state before heavier use.
 
+## PR Smoke Pause
+
+Until `PLAY` is built, PR runtime Smoke runs only for PRs into `main` and PRs labelled `preview:priority` (Ben, 24 Dec 2026). It almost never passed before then. Other PRs still build their runtime images, but publish none: preview images are published only after Smoke ran and passed for that commit, so a paused PR's preview waits until it gets Smoke (for example with `preview:priority`). The `image-meta` job reads the PR's base and labels live, turns runtime Smoke off with a notice, and the Smoke Gate summary says Smoke was skipped without changing the gate's result. If the label lookup fails, Smoke runs. Remove the pause once `PLAY` is built.
+
 ## Stop A PR Run On A Compile Error
 
 When a module's Gradle check in a same-repository PR run fails at a `compile*Java` task, the shard cancels the rest of its run ([stop-run-on-compile-error.sh](../../.github/scripts/stop-run-on-compile-error.sh)). A compile error fails every shard of that module and the run's verdict, so the other jobs would only spend runners. The Validation Gate still runs and reports the failure. Test failures, static checks and every other failure never stop a run, so one push still shows all of them, and push runs on `develop` and `main` are never stopped. The shard jobs get `actions: write` only for this step, which stops the shard's Gradle daemons before it uses the token.
