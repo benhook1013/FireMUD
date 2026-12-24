@@ -861,6 +861,60 @@ class WorldAuthoredVersionIdentityServiceTest {
     assertThat(transactionManager.startedWith).isNull();
   }
 
+  @Test
+  void retainedReadReturnsOnlyTheExactStoredAssociationAndNeverCreatesOne() {
+    var source = source();
+    var intake = sourceReceipt(source);
+    var retained =
+        identityReceipt(
+            intake,
+            versionState(
+                source,
+                READ_REQUEST,
+                VERSION,
+                GAME_DESIGN_VERSION_ID,
+                VersionLifecycleState.VERSION_LIFECYCLE_STATE_DRAFT,
+                1L),
+            7L);
+    when(sourceIntakeRepository.readBySource(
+            NAMESPACE, TENANT, WORLD, SOURCE_OPERATION, source.evidenceDigest()))
+        .thenReturn(Optional.of(intake));
+    when(repository.readByCanonicalVersion(NAMESPACE, TENANT, WORLD, VERSION))
+        .thenReturn(Optional.empty())
+        .thenReturn(Optional.of(retained));
+
+    assertThatThrownBy(() -> withGameDesign(() -> readRetained(VERSION)))
+        .isInstanceOf(WorldAuthoredVersionIdentityService.NotAssociatedException.class);
+    assertThat(withGameDesign(() -> readRetained(VERSION))).isSameAs(retained);
+
+    // The Game Design selector is already mapped, so another Version is a conflict, not absence.
+    when(repository.readByCanonicalVersion(NAMESPACE, TENANT, WORLD, OTHER_VERSION))
+        .thenReturn(Optional.empty());
+    when(repository.readByGameDesignVersion(NAMESPACE, TENANT, WORLD, GAME_DESIGN_VERSION_ID))
+        .thenReturn(Optional.of(retained));
+    assertThatThrownBy(() -> withGameDesign(() -> readRetained(OTHER_VERSION)))
+        .isInstanceOf(IllegalStateException.class)
+        .isNotInstanceOf(WorldAuthoredVersionIdentityService.NotAssociatedException.class);
+    assertThatThrownBy(() -> withoutPeer(() -> readRetained(VERSION)))
+        .isInstanceOf(SecurityException.class);
+
+    verifyNoInteractions(versionStateClient);
+    verify(repository, never()).acceptFresh(any(), any());
+    assertThat(transactionManager.startedWith).isNull();
+  }
+
+  private WorldAuthoredVersionIdentityReceipt readRetained(UUID canonicalVersionId) {
+    return service.readRetained(
+        NAMESPACE,
+        TENANT,
+        WORLD,
+        SOURCE_OPERATION,
+        source().evidenceDigest(),
+        canonicalVersionId,
+        GAME_DESIGN_VERSION_ID,
+        READ_REQUEST);
+  }
+
   private WorldAuthoredVersionIdentityReceipt associate(UUID canonicalVersionId, long versionId) {
     AuthoredWorldSourceEvidence source = source();
     return service.associate(

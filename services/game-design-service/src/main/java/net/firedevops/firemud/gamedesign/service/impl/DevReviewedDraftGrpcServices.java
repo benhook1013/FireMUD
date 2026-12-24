@@ -21,9 +21,15 @@ import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalRequest;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalResponse;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Account-only receivers for the reviewed proposal and its credential-bound commit. */
 final class DevReviewedDraftGrpcServices {
+  private static final Logger LOG = LoggerFactory.getLogger(DevReviewedDraftGrpcServices.class);
+  private static final Status REFUSED =
+      Status.FAILED_PRECONDITION.withDescription("Exact reviewed Draft phase unavailable");
+
   private DevReviewedDraftGrpcServices() {}
 
   static List<ServerServiceDefinition> bind(DevReviewedDraftService owner) {
@@ -124,24 +130,27 @@ final class DevReviewedDraftGrpcServices {
     final T response;
     try {
       response = phase.get();
-    } catch (StatusRuntimeException failure) {
-      observer.onError(Status.fromCode(failure.getStatus().getCode()).asRuntimeException());
-      return;
-    } catch (org.springframework.dao.DataAccessException
-        | org.jooq.exception.DataAccessException unavailable) {
-      observer.onError(Status.UNAVAILABLE.asRuntimeException());
-      return;
-    } catch (IllegalArgumentException | IllegalStateException refused) {
-      observer.onError(
-          Status.FAILED_PRECONDITION
-              .withDescription("Exact reviewed Draft phase unavailable")
-              .asRuntimeException());
-      return;
-    } catch (RuntimeException unavailable) {
-      observer.onError(Status.UNAVAILABLE.asRuntimeException());
+    } catch (RuntimeException failure) {
+      refuse(observer, failure);
       return;
     }
     observer.onNext(response);
     observer.onCompleted();
+  }
+
+  private static void refuse(StreamObserver<?> observer, RuntimeException cause) {
+    // Types and origin only, for the same reason.
+    LOG.warn(
+        "Reviewed Draft phase refused: {} at {}",
+        cause.getClass().getSimpleName(),
+        cause.getStackTrace().length == 0 ? "unknown origin" : cause.getStackTrace()[0]);
+    var status =
+        switch (cause) {
+          case StatusRuntimeException remote -> Status.fromCode(remote.getStatus().getCode());
+          case IllegalArgumentException refused -> REFUSED;
+          case IllegalStateException refused -> REFUSED;
+          default -> Status.UNAVAILABLE;
+        };
+    observer.onError(status.asRuntimeException());
   }
 }

@@ -1,7 +1,10 @@
 package unit.net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -112,6 +115,27 @@ class WorldAuthoredVersionIdentityGrpcServiceTest {
     verify(owner)
         .associate(
             "test", id(1), "north-star", id(3), retry.sourceEvidenceDigest(), id(4), 42L, id(9));
+  }
+
+  @Test
+  void retainedOnlyModeNeverAssociatesAndReportsAbsenceDistinctly() {
+    var owner = mock(WorldAuthoredVersionIdentityService.class);
+    var grpc = new WorldAuthoredVersionIdentityGrpcService(owner, "test");
+    var request = request("test", id(5)).asRetainedOnly();
+    when(owner.readRetained(
+            "test", id(1), "north-star", id(3), request.sourceEvidenceDigest(), id(4), 42L, id(5)))
+        .thenThrow(new WorldAuthoredVersionIdentityService.NotAssociatedException())
+        .thenThrow(new IllegalStateException("conflicting identity"))
+        .thenReturn(receipt(request));
+    var wire = WorldAuthoredVersionIdentityGrpcCodec.toRequest(request);
+    var gameDesign = peer("game-design-service", "test");
+
+    assertThat(call(grpc, wire, gameDesign).code).isEqualTo(Status.Code.NOT_FOUND);
+    assertThat(call(grpc, wire, gameDesign).code).isEqualTo(Status.Code.FAILED_PRECONDITION);
+    assertThat(call(grpc, wire, gameDesign).code).isEqualTo(Status.Code.OK);
+    assertThat(call(grpc, wire.toBuilder().setAssociationModeValue(99).build(), gameDesign).code)
+        .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    verify(owner, never()).associate(any(), any(), any(), any(), any(), any(), anyLong(), any());
   }
 
   @Test

@@ -15,6 +15,7 @@ import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccount
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
@@ -147,6 +148,9 @@ public final class AccountControlUiActorService {
           if (!Arrays.equals(retained.get().canonicalBytes(), original.canonicalBytes()))
             throw io.grpc.Status.FAILED_PRECONDITION.asRuntimeException();
           var order = fences.read(original);
+          // Account may reserve before dispatch. That grants no order, so the current creator must
+          // still claim it.
+          if (order.ordering() == DraftAuthorizationFenceRepository.Ordering.RESERVED) return false;
           if (order.ordering() != DraftAuthorizationFenceRepository.Ordering.COMMIT_ORDER
               || order.reservedAt() == null
               || order.orderedAt() == null
@@ -167,15 +171,16 @@ public final class AccountControlUiActorService {
 
   /**
    * Builds and reserves one original Draft operation from the current creator's own Account sources
-   * in the transaction that captured them. The operation is only reserved here; its commit order is
-   * claimed later by the authenticated Game Design owner.
+   * in the transaction that captured them. The complete dispatch is checked before it can commit,
+   * so an operation that could never be sent is never reserved. The operation is only reserved
+   * here; its commit order is claimed later by the authenticated Game Design owner.
    */
-  DraftAuthorizationFenceBinding reserveOriginalDraft(
+  DevReviewedDraftGrpcCodec.CommitRequest reserveReviewedDraft(
       String compactJwt,
-      UUID operationId,
+      DevReviewedDraftGrpcCodec.ProposalRequest proposal,
       DraftCommitBinding reviewed,
       CapturedEnvironmentBoundary environment) {
-    Objects.requireNonNull(operationId);
+    Objects.requireNonNull(proposal);
     Objects.requireNonNull(reviewed);
     return withCurrent(
         compactJwt,
@@ -184,7 +189,7 @@ public final class AccountControlUiActorService {
         current -> {
           var original =
               new DraftAuthorizationFenceBinding(
-                      operationId,
+                      proposal.commitOperationId(),
                       reviewed.requestId(),
                       reviewed.commitId(),
                       UUID.randomUUID(),
@@ -198,9 +203,10 @@ public final class AccountControlUiActorService {
                       reviewed.digest(),
                       current.source.sources())
                   .withRequiredOwners();
+          var dispatch = new DevReviewedDraftGrpcCodec.CommitRequest(proposal.initial(), original);
           fences.lockProducerSourcesNowait(current.source.sources());
           fences.reserve(original);
-          return original;
+          return dispatch;
         });
   }
 

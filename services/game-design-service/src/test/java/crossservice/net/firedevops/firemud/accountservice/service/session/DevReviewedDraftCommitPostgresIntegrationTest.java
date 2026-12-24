@@ -30,6 +30,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.accountservice.authordraft.AccountDraftTerminalReconciliationService;
@@ -48,7 +49,6 @@ import net.firedevops.firemud.common.authoring.DraftCommitOrderReadClient;
 import net.firedevops.firemud.common.authoring.GameDesignDraftTerminalReadClient;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityClient;
 import net.firedevops.firemud.common.authoring.WorldDraftTerminalReadClient;
-import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalClient;
@@ -59,6 +59,7 @@ import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.publication.AccountPublicationAuthorizationReadClient;
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionReadClient;
+import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
@@ -141,6 +142,7 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
   @TempDir Path temporary;
   private final List<AutoCloseable> resources = new ArrayList<>();
   private final AtomicBoolean loseCommitReply = new AtomicBoolean();
+  private final AtomicReference<Runnable> beforeCommit = new AtomicReference<>(() -> {});
   private GenuineWorldSourceProofPki pki;
   private Store gameDesign;
   private Store world;
@@ -164,8 +166,7 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
     accountOrderAddress = freeAddress();
     gameDesign = store(GD, "game-design");
     world = store(WORLD, "world-management");
-    var tenants = new TenantOwner(gameDesign);
-    var tenant = tenants.create();
+    var tenant = UUID.randomUUID();
     account =
         new AccountControlUiOriginalOrderFixture(
             ACCOUNT.getJdbcUrl(),
@@ -174,11 +175,11 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
             REDIS.getHost(),
             REDIS.getMappedPort(6379),
             temporary.resolve("account"),
-            tenant.evidence().canonicalTenantId());
+            tenant);
     resources.add(account);
     var signedIn = account.preparedOriginalCreator();
     creator = signedIn.compact();
-    initial = tenants.createInitialDraft(tenant, signedIn.sources().account.getAccountUuid());
+    initial = createInitialDraft(gameDesign, tenant, signedIn.sources().account.getAccountUuid());
 
     start(
         OrdinaryDevGdsSourceReadRegistration.createUnstarted(
@@ -244,7 +245,7 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
             signedIn.actors(),
             signedIn.sources().terms,
             new AccountDevReviewedDraftClient(
-                ClientInterceptors.intercept(gdsChannel, lostReply(loseCommitReply))),
+                ClientInterceptors.intercept(gdsChannel, commitFaults())),
             new AccountDraftTerminalReconciliationService(
                 signedIn.sources().fences,
                 signedIn.sources().manager,
@@ -321,16 +322,21 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
     deliverSource();
     var operation = UUID.randomUUID();
     var reviewed = phase.prepare(initial, operation);
-    worldServer.shutdownNow();
-    assertThat(worldServer.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+    // World stops only after Account has reserved the operation and begins the commit call.
+    beforeCommit.set(() -> worldServer.shutdownNow());
 
     assertThat(phase.commit(creator, initial, operation, reviewed.digest()).outcome())
         .isEqualTo(Outcome.UNRESOLVED);
     var held = retained(operation);
 
     worldServer = start(worldListener());
-    assertThat(phase.commit(creator, initial, operation, reviewed.digest()).outcome())
-        .isEqualTo(Outcome.COMMITTED);
+    // Repeating the operation is all it takes, once the owners have reconnected.
+    var result = phase.commit(creator, initial, operation, reviewed.digest());
+    for (int retry = 0; retry < 30 && result.outcome() == Outcome.UNRESOLVED; retry++) {
+      TimeUnit.MILLISECONDS.sleep(500);
+      result = phase.commit(creator, initial, operation, reviewed.digest());
+    }
+    assertThat(result.outcome()).isEqualTo(Outcome.COMMITTED);
     assertThat(retained(operation).canonicalBytes()).isEqualTo(held.canonicalBytes());
     assertCommitted(reviewed);
   }
@@ -524,16 +530,17 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
     return client;
   }
 
-  private static ClientInterceptor lostReply(AtomicBoolean pending) {
+  private ClientInterceptor commitFaults() {
     return new ClientInterceptor() {
       @Override
       public <Q, R> ClientCall<Q, R> interceptCall(
           MethodDescriptor<Q, R> method, CallOptions options, Channel next) {
         var call = next.newCall(method, options);
         if (!DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod()
-                .getFullMethodName()
-                .equals(method.getFullMethodName())
-            || !pending.compareAndSet(true, false)) return call;
+            .getFullMethodName()
+            .equals(method.getFullMethodName())) return call;
+        beforeCommit.getAndSet(() -> {}).run();
+        if (!loseCommitReply.compareAndSet(true, false)) return call;
         return new ForwardingClientCall.SimpleForwardingClientCall<>(call) {
           @Override
           public void start(Listener<R> listener, Metadata headers) {
@@ -660,86 +667,76 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
     }
   }
 
-  private record CreatedTenant(
-      UUID requestId,
-      String key,
-      net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence evidence) {}
-
-  /** Actual Game Design owners; only Account's operator grant is a controlled value. */
-  private static final class TenantOwner {
-    private final Store store;
-    private final GameRepository games;
-    private final GameTenantCreationRepository tenants;
-    private final GameTenantCreationOriginalOutcomeRepository originals;
-    private final AccountAuthorizedTenantCreationRepository dispatches;
-    private final VersionRepository versions;
-
-    TenantOwner(Store store) {
-      this.store = store;
-      games = new GameRepository(store.dsl());
-      tenants = new GameTenantCreationRepository(store.dsl(), games);
-      originals = new GameTenantCreationOriginalOutcomeRepository(store.dsl());
-      dispatches = new AccountAuthorizedTenantCreationRepository(store.dsl());
-      versions = new VersionRepository(store.dsl());
-    }
-
-    CreatedTenant create() {
-      var id = UUID.randomUUID();
-      var key = "dev-" + UUID.randomUUID().toString().substring(0, 20);
-      return new CreatedTenant(
-          id,
-          key,
-          Objects.requireNonNull(
-              store
-                  .write()
-                  .execute(ignored ->
-                      tenants.createCandidate(NAMESPACE, id, key, "Realm", "Description"))));
-    }
-
-    DevInitialDraftCreationReceipt createInitialDraft(CreatedTenant tenant, UUID actor) {
-      var binding =
-          new Binding(
-              NAMESPACE,
-              tenant.requestId(),
-              actor,
-              UUID.randomUUID(),
-              GameTenantCreationDigest.requestDigest(
-                  NAMESPACE, tenant.requestId(), tenant.key(), "Realm", "Description"),
-              DIGEST);
-      store
-          .write()
-          .executeWithoutResult(ignored -> {
-            originals.claimLocked(binding);
-            originals.markCreatedLocked(binding, tenant.evidence());
-            dispatches.recordAuthorizedDispatch(
-                binding, UUID.randomUUID(), System.currentTimeMillis() + 60_000L);
-          });
-      return new DevInitialDraftCreationService(
-              true,
-              NAMESPACE,
-              originals,
-              tenants,
-              dispatches,
-              games,
-              versions,
-              new DevInitialDraftCreationRepository(
-                  store.dsl(), versions, new GameDesignSourceRepository(store.dsl())),
-              action ->
-                  new DevOperatorGrant(
-                      action, UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L),
-              store.transactions())
-          .create(
-              new DevInitialDraftCreationRequest(
-                  UUID.randomUUID(),
-                  UUID.randomUUID(),
-                  binding,
-                  tenant.evidence(),
-                  DIGEST,
-                  "Initial Draft",
-                  UUID.randomUUID(),
-                  tenant.key(),
-                  "two-room",
-                  "Two Room"));
-    }
+  /** Actual Game Design owners; only Account's operator grant and the tenant ID are controlled. */
+  private static DevInitialDraftCreationReceipt createInitialDraft(
+      Store store, UUID canonicalTenant, UUID actor) {
+    // Game Design normally generates this ID before Account learns it. The Account fixture needs a
+    // tenant before it has an actor, so pin the generated value to the fixture's.
+    store
+        .dsl()
+        .execute(
+            """
+            CREATE FUNCTION pin_test_tenant() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN NEW.canonical_tenant_id := '%s'; RETURN NEW; END $$;
+            CREATE TRIGGER zz_pin_test_tenant BEFORE INSERT ON game
+            FOR EACH ROW EXECUTE FUNCTION pin_test_tenant();
+            """
+                .formatted(canonicalTenant));
+    var games = new GameRepository(store.dsl());
+    var tenants = new GameTenantCreationRepository(store.dsl(), games);
+    var originals = new GameTenantCreationOriginalOutcomeRepository(store.dsl());
+    var dispatches = new AccountAuthorizedTenantCreationRepository(store.dsl());
+    var versions = new VersionRepository(store.dsl());
+    var requestId = UUID.randomUUID();
+    var key = "dev-" + UUID.randomUUID().toString().substring(0, 20);
+    var binding =
+        new Binding(
+            NAMESPACE,
+            requestId,
+            UUID.randomUUID(),
+            actor,
+            GameTenantCreationDigest.requestDigest(
+                NAMESPACE, requestId, key, "Realm", "Description"),
+            DIGEST);
+    var tenant =
+        Objects.requireNonNull(
+            store
+                .write()
+                .execute(ignored -> {
+                  originals.claimLocked(binding);
+                  var created =
+                      tenants.createCandidate(NAMESPACE, requestId, key, "Realm", "Description");
+                  originals.markCreatedLocked(binding, created);
+                  dispatches.recordAuthorizedDispatch(
+                      binding, UUID.randomUUID(), System.currentTimeMillis() + 60_000L);
+                  return created;
+                }));
+    assertThat(tenant.canonicalTenantId()).isEqualTo(canonicalTenant);
+    return new DevInitialDraftCreationService(
+            true,
+            NAMESPACE,
+            originals,
+            tenants,
+            dispatches,
+            games,
+            versions,
+            new DevInitialDraftCreationRepository(
+                store.dsl(), versions, new GameDesignSourceRepository(store.dsl())),
+            action ->
+                new DevOperatorGrant(
+                    action, UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L),
+            store.transactions())
+        .create(
+            new DevInitialDraftCreationRequest(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                binding,
+                tenant,
+                DIGEST,
+                "Initial Draft",
+                UUID.randomUUID(),
+                key,
+                "two-room",
+                "Two Room"));
   }
 }

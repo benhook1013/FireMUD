@@ -77,13 +77,8 @@ final class AccountDevReviewedDraftPhase {
     }
     var original =
         retained.orElseGet(() ->
-            new CommitRequest(
-                initial,
-                actors.reserveOriginalDraft(
-                    creatorJwt,
-                    commitOperationId,
-                    reviewed,
-                    terms.captureCurrentEnvironmentBoundary())));
+            actors.reserveReviewedDraft(
+                creatorJwt, proposal, reviewed, terms.captureCurrentEnvironmentBoundary()));
     try {
       gameDesign.commit(original, creatorJwt);
     } catch (StatusRuntimeException unknown) {

@@ -1,0 +1,207 @@
+package net.firedevops.firemud.common.authoring;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.google.protobuf.ByteString;
+import com.google.protobuf.UnknownFieldSet;
+import io.grpc.Metadata;
+import java.util.List;
+import java.util.UUID;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitRequest;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
+import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
+import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
+import net.firedevops.firemud.common.testing.DevInitialDraftReceiptFixture;
+import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
+import org.junit.jupiter.api.Test;
+
+class DevReviewedDraftGrpcCodecTest {
+  private static final String DIGEST = "sha256:" + "a".repeat(64);
+  private static final String CREATOR = "header.payload.signature";
+  private static final UnknownFieldSet UNKNOWN =
+      UnknownFieldSet.newBuilder()
+          .addField(99, UnknownFieldSet.Field.newBuilder().addVarint(1).build())
+          .build();
+  private final DevInitialDraftCreationReceipt initial = DevInitialDraftReceiptFixture.create();
+  private final UUID operation = UUID.randomUUID();
+  private final ProposalRequest proposal = new ProposalRequest(operation, initial);
+  private final DraftCommitBinding reviewed = reviewed(initial.target());
+
+  @Test
+  void proposalRoundTripsOnlyForItsOwnOperationReceiptAndTarget() {
+    var wire = DevReviewedDraftGrpcCodec.toRequest(proposal);
+    assertThat(DevReviewedDraftGrpcCodec.fromRequest(wire)).isEqualTo(proposal);
+    var response = DevReviewedDraftGrpcCodec.toResponse(proposal, reviewed);
+    assertThat(DevReviewedDraftGrpcCodec.fromResponse(proposal, response)).isEqualTo(reviewed);
+
+    refused(() ->
+        DevReviewedDraftGrpcCodec.fromRequest(wire.toBuilder().setUnknownFields(UNKNOWN).build()));
+    refused(
+        () -> DevReviewedDraftGrpcCodec.fromRequest(wire.toBuilder().setSchemaVersion(2).build()));
+    refused(() ->
+        DevReviewedDraftGrpcCodec.fromResponse(
+            new ProposalRequest(UUID.randomUUID(), initial), response));
+    refused(() ->
+        DevReviewedDraftGrpcCodec.fromResponse(
+            proposal,
+            response.toBuilder().setCanonicalDraftBinding(ByteString.copyFromUtf8("{}")).build()));
+    refused(() ->
+        DevReviewedDraftGrpcCodec.toResponse(
+            proposal, reviewed(DevInitialDraftReceiptFixture.create().target())));
+  }
+
+  @Test
+  void aCommitNeverReusesAnIdentityFromTheInitialDraft() {
+    for (var reused :
+        List.of(
+            new UUID(0L, 0L),
+            initial.request().action().operatorOperationId(),
+            initial.request().action().targetOperationId(),
+            initial.target().canonicalVersionId(),
+            initial.source().operationId())) {
+      refused(() -> new ProposalRequest(reused, initial));
+    }
+  }
+
+  @Test
+  void commitRoundTripsAndItsDigestCoversTheCompleteAccountBinding() {
+    var request = commit(initial.request().action().actorAccountId(), UUID.randomUUID());
+    var wire = DevReviewedDraftGrpcCodec.toRequest(request);
+    var decoded = DevReviewedDraftGrpcCodec.fromRequest(wire);
+    assertThat(decoded.original().canonicalBytes()).isEqualTo(request.original().canonicalBytes());
+    assertThat(decoded.reviewed()).isEqualTo(reviewed);
+    assertThat(decoded.digest()).isEqualTo(request.digest());
+    DevReviewedDraftGrpcCodec.verifyResponse(
+        request, DevReviewedDraftGrpcCodec.toResponse(decoded));
+
+    var otherFence = commit(initial.request().action().actorAccountId(), UUID.randomUUID());
+    assertThat(otherFence.digest()).isNotEqualTo(request.digest());
+    refused(() ->
+        DevReviewedDraftGrpcCodec.verifyResponse(
+            request, DevReviewedDraftGrpcCodec.toResponse(otherFence)));
+    refused(() -> commit(UUID.randomUUID(), UUID.randomUUID()));
+  }
+
+  @Test
+  void creatorCredentialIsReleasedOnlyForItsExactMethodOperationAndDigest() {
+    var commit = DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod();
+    var prepare = DevReviewedDraftProposalServiceGrpc.getPrepareReviewedDraftMethod();
+    var credential = DevReviewedDraftPhaseCredentials.readAuthenticated(headers(CREATOR), commit);
+    assertThat(credential.creatorCredentialFor(commit, operation, DIGEST)).isEqualTo(CREATOR);
+    assertThat(credential.toString()).doesNotContain(CREATOR);
+    refused(() -> credential.creatorCredentialFor(prepare, operation, DIGEST));
+    refused(() -> credential.creatorCredentialFor(commit, UUID.randomUUID(), DIGEST));
+    refused(() -> credential.creatorCredentialFor(commit, operation, "sha256:" + "b".repeat(64)));
+    refused(() -> DevReviewedDraftPhaseCredentials.readAuthenticated(new Metadata(), commit));
+    refused(() -> DevReviewedDraftPhaseCredentials.readAuthenticated(headers(CREATOR), prepare));
+    var repeated = headers(CREATOR);
+    repeated.merge(headers(CREATOR));
+    refused(() -> DevReviewedDraftPhaseCredentials.readAuthenticated(repeated, commit));
+    var malformed = new Metadata();
+    malformed.put(
+        Metadata.Key.of(
+            DevReviewedDraftPhaseCredentials.HEADER.originalName(),
+            Metadata.BINARY_BYTE_MARSHALLER),
+        CREATOR.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    assertThatThrownBy(() -> DevReviewedDraftPhaseCredentials.readAuthenticated(malformed, commit))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasNoCause()
+        .hasMessageNotContaining(CREATOR);
+  }
+
+  private Metadata headers(String creator) {
+    var applied = new java.util.concurrent.atomic.AtomicReference<Metadata>();
+    var method = DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod();
+    DevReviewedDraftPhaseCredentials.forCall(method, operation, DIGEST, creator)
+        .applyRequestMetadata(
+            new io.grpc.CallCredentials.RequestInfo() {
+              @Override
+              public io.grpc.MethodDescriptor<?, ?> getMethodDescriptor() {
+                return method;
+              }
+
+              @Override
+              public io.grpc.SecurityLevel getSecurityLevel() {
+                return io.grpc.SecurityLevel.PRIVACY_AND_INTEGRITY;
+              }
+
+              @Override
+              public String getAuthority() {
+                return "game-design-service";
+              }
+
+              @Override
+              public io.grpc.Attributes getTransportAttrs() {
+                return io.grpc.Attributes.EMPTY;
+              }
+            },
+            Runnable::run,
+            new io.grpc.CallCredentials.MetadataApplier() {
+              @Override
+              public void apply(Metadata headers) {
+                applied.set(headers);
+              }
+
+              @Override
+              public void fail(io.grpc.Status status) {
+                throw status.asRuntimeException();
+              }
+            });
+    return applied.get();
+  }
+
+  private CommitRequest commit(UUID actor, UUID fence) {
+    var original =
+        new DraftAuthorizationFenceBinding(
+                operation,
+                reviewed.requestId(),
+                reviewed.commitId(),
+                fence,
+                actor,
+                initial.target().canonicalTenantId(),
+                initial.target().canonicalVersionId(),
+                reviewed.baseCommitId(),
+                "0",
+                reviewed.canonicalBytes(),
+                reviewed.canonicalBytes(),
+                reviewed.digest(),
+                List.of(
+                    new SourceEvidence(
+                        SourceKind.GLOBAL_ROLES,
+                        actor.toString(),
+                        null,
+                        "1",
+                        null,
+                        null,
+                        new byte[] {1})))
+            .withRequiredOwners();
+    return new CommitRequest(initial, original);
+  }
+
+  private static DraftCommitBinding reviewed(DraftCommitBinding.TargetProof target) {
+    return DraftCommitBinding.create(
+        target,
+        UUID.randomUUID(),
+        UUID.randomUUID(),
+        "genesis:" + UUID.randomUUID(),
+        List.of(
+            new RevisionPayload(
+                "0", UUID.randomUUID(), DraftCommitBinding.Owner.WORLD_MANAGEMENT, "{}")),
+        List.of(
+            new AffectedUnit(
+                DraftCommitBinding.Owner.WORLD_MANAGEMENT,
+                "REGION",
+                "region",
+                "AGGREGATE",
+                "region",
+                "0")));
+  }
+
+  private static void refused(org.assertj.core.api.ThrowableAssert.ThrowingCallable call) {
+    assertThatThrownBy(call).isInstanceOf(IllegalArgumentException.class);
+  }
+}
