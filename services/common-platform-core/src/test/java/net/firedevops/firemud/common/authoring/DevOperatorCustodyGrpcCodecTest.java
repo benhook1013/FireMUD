@@ -73,6 +73,14 @@ class DevOperatorCustodyGrpcCodecTest {
     assertThat(DevOperatorCustodyGrpcCodec.validateRequest(request, action.kind(), false))
         .isEqualTo(action);
 
+    // Each kind has one version: an assignment is v1 and nothing else.
+    String exact = new String(action.canonicalBytes(), StandardCharsets.US_ASCII);
+    assertThat(exact).startsWith("firemud/dev-operator-action/v1\n");
+    assertThatThrownBy(() ->
+            DevOperatorCustodyGrpcCodec.decodeAction(
+                exact.replace("-action/v1", "-action/v2").getBytes(StandardCharsets.US_ASCII)))
+        .isInstanceOf(IllegalArgumentException.class);
+
     // Canonical fields are fixed length: no valid action can reach 2048 bytes.
     // An invalid enum deliberately identifies the parsing branch at the size boundary.
     String invalid =

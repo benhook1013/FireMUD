@@ -19,54 +19,34 @@ public record DevOperatorAction(
     UUID targetAccountId,
     UUID targetVersionId,
     String tenantCreationReceiptDigest,
-    String requestDigest,
-    int schemaVersion) {
-  public DevOperatorAction(
-      Kind kind,
-      UUID operatorOperationId,
-      UUID targetOperationId,
-      UUID tenantCreationOperationId,
-      UUID tenantId,
-      UUID actorAccountId,
-      UUID targetAccountId,
-      UUID targetVersionId,
-      String tenantCreationReceiptDigest,
-      String requestDigest) {
-    this(
-        kind,
-        operatorOperationId,
-        targetOperationId,
-        tenantCreationOperationId,
-        tenantId,
-        actorAccountId,
-        targetAccountId,
-        targetVersionId,
-        tenantCreationReceiptDigest,
-        requestDigest,
-        1);
-  }
-
+    String requestDigest) {
   public static final String NAMESPACE = "playable-dev";
   private static final UUID NIL = new UUID(0L, 0L);
 
   public enum Kind {
-    CREATE_DRAFT("game-design-service"),
-    ASSIGN_PRESEEDED("entity-management-service");
+    CREATE_DRAFT("game-design-service", 2),
+    ASSIGN_PRESEEDED("entity-management-service", 1);
 
     private final String targetService;
+    private final int schemaVersion;
 
-    Kind(String targetService) {
+    Kind(String targetService, int schemaVersion) {
       this.targetService = targetService;
+      this.schemaVersion = schemaVersion;
     }
 
     public String targetService() {
       return targetService;
     }
+
+    /** The only canonical action and grant version accepted for this kind. */
+    int schemaVersion() {
+      return schemaVersion;
+    }
   }
 
   public DevOperatorAction {
     Objects.requireNonNull(kind);
-    if (schemaVersion != 1 && (schemaVersion != 2 || kind != Kind.CREATE_DRAFT)) throw invalid();
     for (UUID id :
         List.of(
             operatorOperationId,
@@ -92,7 +72,7 @@ public record DevOperatorAction(
 
   public byte[] canonicalBytes() {
     return frame(
-        "firemud/dev-operator-action/v" + schemaVersion,
+        "firemud/dev-operator-action/v" + kind.schemaVersion(),
         NAMESPACE,
         kind.name(),
         operatorOperationId.toString(),

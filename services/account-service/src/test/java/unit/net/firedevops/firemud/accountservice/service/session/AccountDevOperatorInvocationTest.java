@@ -134,6 +134,10 @@ class AccountDevOperatorInvocationTest {
             .build();
     for (var invalid :
         List.of(
+            valid.toBuilder().setSourceGameTenantKey(0, "").build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "k".repeat(37)).build(),
+            valid.toBuilder().setName(0, "n".repeat(101)).build(),
+            valid.toBuilder().addDescription("d".repeat(256)).build(),
             valid.toBuilder().setDraftNotes(0, "  ").build(),
             valid.toBuilder().setWorldDisplayName(0, "Two\0Room").build())) {
       StreamObserver<DevHumanTenantResponse> out = mock(StreamObserver.class);

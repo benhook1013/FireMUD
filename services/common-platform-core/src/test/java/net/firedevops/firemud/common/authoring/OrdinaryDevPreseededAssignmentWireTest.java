@@ -3,6 +3,7 @@ package net.firedevops.firemud.common.authoring;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.List;
 import java.util.UUID;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorRequest;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
@@ -73,8 +74,69 @@ class OrdinaryDevPreseededAssignmentWireTest {
   }
 
   @Test
+  void opaqueGameInstanceTextIsBoundWithoutNormalization() {
+    var ascii =
+        withGameInstanceId(
+            "dev-main", "280b84ef08def5182c3f98f741104267f87588bcfc4fb7acc6500b0ccde80057");
+    var unicode =
+        withGameInstanceId(
+            "DEV-主:01", "52ac99adfb6ef0cdd22fcbbc83b550e81daf79dc22fb68e122e794f1d0636d98");
+    for (var request : List.of(ascii, unicode)) {
+      byte[] canonical = OrdinaryDevPreseededAssignmentWire.canonicalIntent(request);
+      assertThat(DevOperatorAction.sha256(canonical))
+          .isEqualTo("sha256:" + request.getMutationIntentDigest());
+      var action =
+          new DevOperatorAction(
+              DevOperatorAction.Kind.ASSIGN_PRESEEDED,
+              id(8),
+              id(1),
+              id(9),
+              id(3),
+              id(10),
+              id(2),
+              id(6),
+              "sha256:" + "a".repeat(64),
+              "sha256:" + request.getMutationIntentDigest());
+      OrdinaryDevPreseededAssignmentWire.requireAction(action, canonical, request);
+      String changedCase = request == ascii ? "DEV-MAIN" : "dev-主:01";
+      assertThatThrownBy(() ->
+              OrdinaryDevPreseededAssignmentWire.requireAction(
+                  action,
+                  canonical,
+                  request.toBuilder()
+                      .setExpectedTarget(
+                          request.getExpectedTarget().toBuilder().setGameInstanceId(changedCase))
+                      .build()))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+    for (var invalid :
+        List.of(
+            withGameInstanceId(
+                "", "6ecaa07197387f70764574a9c6250ef328c43a52f9c1a31b58acdfcfe743c3e8"),
+            withGameInstanceId(
+                " dev-main", "3866015cb6463b6f1cbf90baf67c80526c10c81bbb9995d0370b63fb8def80d6"),
+            withGameInstanceId(
+                "dev\nmain", "25319c616e6c17d6e12bae196fdd995949a4a1090b9d3f58ee57bf2b547d1a9d"),
+            withGameInstanceId(
+                "漢".repeat(256),
+                "fa74ab7869f3f28aa51db9cb82697aa72acc0a782e21c8a878f376d143f5be08"))) {
+      assertThatThrownBy(() -> OrdinaryDevPreseededAssignmentWire.canonicalIntent(invalid))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+  }
+
+  private static AssignPreseededActorRequest withGameInstanceId(
+      String gameInstanceId, String digest) {
+    var base = request();
+    return base.toBuilder()
+        .setExpectedTarget(base.getExpectedTarget().toBuilder().setGameInstanceId(gameInstanceId))
+        .setMutationIntentDigest(digest)
+        .build();
+  }
+
+  @Test
   void maximumValidUtf8IntentAndCompleteReceiptFitPrivateTransportCap() {
-    String digest = "1701c249c48a134267618fe77e3126c7d42c07442d5f32736037b6532a59b381";
+    String digest = "fdcad194ceee319340a70ab3e144561ee3ab24b4a526901b9798c663f596c26f";
     var base = request();
     var input =
         base.toBuilder()
@@ -84,6 +146,7 @@ class OrdinaryDevPreseededAssignmentWireTest {
                 base.getExpectedTarget().toBuilder()
                     .setWorldSlug("w".repeat(64))
                     .setRealmSlug("r".repeat(64))
+                    .setGameInstanceId("漢".repeat(255))
                     .setCatalogRevision(Long.MAX_VALUE)
                     .setPublishedReleaseBundleRef("漢".repeat(1024)))
             .build();
@@ -101,7 +164,7 @@ class OrdinaryDevPreseededAssignmentWireTest {
             "sha256:" + digest);
     var grant = new DevOperatorGrant(action, id(12), "sha256:" + "a".repeat(64), 12345L);
     byte[] preimage = OrdinaryDevPreseededAssignmentWire.canonicalIntent(input);
-    assertThat(preimage).hasSize(4073);
+    assertThat(preimage).hasSize(4802);
     assertThat(input.getSerializedSize())
         .isLessThan(OrdinaryDevPreseededAssignmentWire.MAX_WIRE_BYTES);
     var receipt =
