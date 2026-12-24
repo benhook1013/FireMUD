@@ -111,7 +111,7 @@ class KindInstallationHoldTest(unittest.TestCase):
                 self.assertEqual(response.readline(), b"UNAVAILABLE\n")
             worker.join(3)
         self.assertIn("scope=initial-login phase=verify-acquire error=RuntimeError issued=False", output.output[0])
-        self.assertNotIn("private fixture data", output.output[0])
+        self.assertNotIn("private fixture data", "\n".join(output.output))
         self.assertFalse(hold.uncertain)
 
     def test_cleanup_preserves_an_unrelated_replacement_entry(self):
