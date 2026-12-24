@@ -60,6 +60,8 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
     assertThat(listeners.running()).isTrue();
     assertThat(listeners.ports())
         .containsExactlyInAnyOrder(
-            FirstWalkPorts.ENTITY_PUBLICATION, FirstWalkPorts.ENTITY_ASSIGNMENT, FirstWalkPorts.ENTITY_LOOK);
+            FirstWalkPorts.ENTITY_PUBLICATION,
+            FirstWalkPorts.ENTITY_ASSIGNMENT,
+            FirstWalkPorts.ENTITY_LOOK);
   }
 }

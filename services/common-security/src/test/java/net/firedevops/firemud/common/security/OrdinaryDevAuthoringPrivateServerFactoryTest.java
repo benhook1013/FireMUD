@@ -15,6 +15,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
+import net.firedevops.firemud.worldmanagement.v1.OrdinaryLookWorldServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.OrdinaryLookEntityServiceGrpc;
+import net.firedevops.firemud.gamelogic.v1.OrdinaryLookServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountDraftCommitOrderReadServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountGameLogicIntakeAuthorizationReadServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountGameLogicIntakeAuthorizationServiceGrpc;
@@ -170,6 +173,10 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                       case GAME_SESSION_PRESEEDED_ROSTER_READ ->
                           CanonicalGameplayRosterReferenceEvidence.MAX_REQUEST_BYTES;
                       case GAME_SESSION_ASSIGNMENT_SOURCE_READ -> 16 * 1024;
+                      case WORLD_FIRST_WALK_LOOK,
+                          ENTITY_FIRST_WALK_LOOK,
+                          GAME_LOGIC_FIRST_WALK_LOOK ->
+                          32 * 1024;
                     };
                 assertThat(actual.transportMaximumBytes()).isEqualTo(maximum);
                 assertThat(arguments.get(6)).isEqualTo(maximum);
@@ -249,6 +256,12 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
       case GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH ->
           List.of(
               CanonicalMovementDispatchReadServiceGrpc.getVerifyPendingMovementDispatchMethod());
+      case WORLD_FIRST_WALK_LOOK ->
+          List.of(OrdinaryLookWorldServiceGrpc.getReadOrdinaryLookRoomMethod());
+      case ENTITY_FIRST_WALK_LOOK ->
+          List.of(OrdinaryLookEntityServiceGrpc.getReadOrdinaryLookGroundMethod());
+      case GAME_LOGIC_FIRST_WALK_LOOK ->
+          List.of(OrdinaryLookServiceGrpc.getResolveOrdinaryLookMethod());
       case WORLD_FIRST_WALK_LAUNCH ->
           List.of(
               WorldCanonicalInstancePreparationServiceGrpc.getPrepareCanonicalWorldInstanceMethod(),
