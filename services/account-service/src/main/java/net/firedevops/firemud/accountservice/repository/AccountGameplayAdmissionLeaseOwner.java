@@ -18,6 +18,8 @@ import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseResponse;
 import net.firedevops.firemud.account.v1.AcquireGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.FinalizeGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.ReadGameplayAdmissionLeaseRequest;
+import net.firedevops.firemud.account.v1.SettleExpiredGameplayAdmissionLeaseRequest;
+import net.firedevops.firemud.account.v1.SettleExpiredGameplayAdmissionLeaseResponse;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
 import net.firedevops.firemud.accountservice.dto.AccountGameplayAdmissionAbortResolution;
 import net.firedevops.firemud.accountservice.dto.AccountGameplayAdmissionLeaseOperation;
@@ -28,6 +30,7 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmission
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionPaidSource.ObservationBudget;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifier;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifier.VerifiedCaller;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionExpirySettlementGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.AcquireRequest;
@@ -495,6 +498,42 @@ public final class AccountGameplayAdmissionLeaseOwner {
             resolution.closureDigest(),
             resolution.orphanCleanupId(),
             resolution.resolutionId()));
+  }
+
+  /**
+   * Settles one expired original NEW attempt that Game Session has durably excluded from FINAL.
+   * Only the exact playable-dev Game Session workload may name it, by its complete original lease
+   * and transition; the lost login credential is not needed because nothing is granted. An
+   * admitted, unexpired or altered attempt is refused, and an exact replay returns the same
+   * settlement.
+   */
+  public SettleExpiredGameplayAdmissionLeaseResponse settleExpired(
+      SettleExpiredGameplayAdmissionLeaseRequest wireRequest) {
+    GrpcPeerIdentity peer = requireGameSessionCaller();
+    requireNoAmbientSql();
+    final AccountGameplayAdmissionExpirySettlementGrpcCodec.Settlement settlement;
+    try {
+      settlement = AccountGameplayAdmissionExpirySettlementGrpcCodec.parseRequest(wireRequest);
+    } catch (RuntimeException malformed) {
+      throw invalidArgument();
+    }
+    var lease = settlement.lease();
+    if (!"playable-dev".equals(workloadNamespace)
+        || !workloadNamespace.equals(lease.carrier().get("targetNamespace"))
+        || !peer.uri().equals(lease.carrier().get("callerWorkload"))) {
+      throw Status.PERMISSION_DENIED
+          .withDescription("Expired admission settlement is not authorized")
+          .asRuntimeException();
+    }
+    try {
+      inWritableSerializableTransaction(dsl -> {
+        new AccountGameplayAdmissionExpirySettlementRepository(dsl).recordOrReplay(settlement);
+        return true;
+      });
+    } catch (RuntimeException unknown) {
+      throw unavailable();
+    }
+    return AccountGameplayAdmissionExpirySettlementGrpcCodec.toResponse(settlement);
   }
 
   private AccountGameplayAdmissionLeaseResponse resolveUnknownAbort(

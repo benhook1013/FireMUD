@@ -37,6 +37,7 @@ final class OrdinaryDevProvisionalAdmissionOwner {
   private final OrdinaryDevCurrentJoinAccountOwner account;
   private final AccountGameplayAdmissionLeaseClient leases;
   private final OrdinaryGameplayRegionCustody regions;
+  private final ExpiredGameplayAdmissionSettlementOwner expired;
   private final CanonicalGameplayBindingInventoryRepository inventory;
   private final CanonicalGameplayTenantGameplayTagRepository tags;
   private final RedisScriptCatalog issuerScripts =
@@ -56,7 +57,8 @@ final class OrdinaryDevProvisionalAdmissionOwner {
       OrdinaryDevCurrentJoinAccountOwner account,
       AccountGameplayAdmissionLeaseClient leases,
       CanonicalGameplayTenantGameplayTagRepository tags,
-      OrdinaryGameplayRegionCustody regions) {
+      OrdinaryGameplayRegionCustody regions,
+      ExpiredGameplayAdmissionSettlementOwner expired) {
     this.sql = Objects.requireNonNull(sql);
     this.issuers = Objects.requireNonNull(issuers);
     this.redis = issuers.writer();
@@ -64,6 +66,7 @@ final class OrdinaryDevProvisionalAdmissionOwner {
     this.account = Objects.requireNonNull(account);
     this.leases = Objects.requireNonNull(leases);
     this.regions = Objects.requireNonNull(regions);
+    this.expired = Objects.requireNonNull(expired);
     inventory = new CanonicalGameplayBindingInventoryRepository(sql);
     this.tags = Objects.requireNonNull(tags);
   }
@@ -139,6 +142,11 @@ final class OrdinaryDevProvisionalAdmissionOwner {
             anchor.layoutVersion(),
             anchor.partitionCount(),
             anchor.partitionCapacity());
+    // An earlier attempt may have lost its connection or process before FINAL. Its owners end it
+    // here once it expired; anything still open keeps fencing this character below.
+    expired.settleExpired(
+        identity.tenantId(), identity.playableStateNamespaceId(), identity.characterId());
+    requireCurrent(join, login, current, target, registration, deadline);
     var localOwner = new CanonicalGameplayIssuerBindingLocalOperationRepository(sql, issuer);
     var operation =
         localOwner.beginOrResumeOrdinaryNew(
@@ -201,6 +209,10 @@ final class OrdinaryDevProvisionalAdmissionOwner {
         placement,
         installation,
         () -> capacityRequest(attempt, join, login, current, decision));
+  }
+
+  boolean settledWithoutAdmission(UUID transitionId) {
+    return expired.isSettled(transitionId);
   }
 
   /** An unknown region starts at 1. The region owner checks the epoch again when it installs. */

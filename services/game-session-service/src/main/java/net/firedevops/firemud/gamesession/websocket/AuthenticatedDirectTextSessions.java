@@ -400,6 +400,21 @@ public final class AuthenticatedDirectTextSessions {
       });
     }
 
+    /**
+     * Release only the just-created attempt after definitive pre-admission denial under custody.
+     */
+    void releaseFreshDeniedFixtureAttempt(
+        JoinedFixture joined, InstalledFixtureOriginalNewCandidate.Attempt attempt) {
+      requireLive();
+      if (!Thread.holdsLock(this)
+          || lifetime.getReadHoldCount() == 0
+          || joinedFixture != joined
+          || selectedScope != joined.scope()
+          || admittedFixture != null
+          || attempt == null
+          || !fixtureAttempt.compareAndSet(attempt, null)) throw unavailable();
+    }
+
     private void requireNoUnresolvedFixtureAttempt() {
       // Absence of a local admitted result is not proof that the original owner made no effects.
       if (hasFixtureAttempt()) throw new FixtureAdmissionRecoveryRequiredException();

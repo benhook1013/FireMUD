@@ -19,6 +19,7 @@ import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
@@ -83,6 +84,11 @@ public final class OrdinaryGameplayAdmissionOwner {
         CurrentJoin join,
         CanonicalGameplayLoginResult login,
         BooleanSupplier current);
+
+    /** Whether the durable owner excluded this attempt from ever being admitted. */
+    default boolean settledWithoutAdmission(UUID transitionId) {
+      return false;
+    }
   }
 
   /** The FINAL coordinator and issuer barrier that currently serve one exact public target. */
@@ -195,12 +201,17 @@ public final class OrdinaryGameplayAdmissionOwner {
   /**
    * Permits replacing only the local transport latch after its original session cannot still be
    * current. This neither closes the durable original nor grants a new gameplay admission; the
-   * fresh preparation owner must independently resolve all existing owner fences.
+   * fresh preparation owner must independently resolve all existing owner fences. An attempt whose
+   * durable settlement already excludes FINAL can be replaced at once.
    */
   public boolean mayReplaceExpiredLocalAttempt(Attempt attempt) {
     Objects.requireNonNull(attempt);
     synchronized (attempt) {
-      if (attempt.owner != this || !attempt.leaseObserved) return false;
+      if (attempt.owner != this) return false;
+      if (attempt.result == null && preparation.settledWithoutAdmission(attempt.transitionId)) {
+        return true;
+      }
+      if (!attempt.leaseObserved) return false;
       long now = clock.millis();
       if (now <= 0) return false;
       long upperBound = attempt.latestPossibleContinuityExpiry;
@@ -472,6 +483,7 @@ public final class OrdinaryGameplayAdmissionOwner {
     }
 
     private boolean finalDispatchStarted;
+    private DurableCapacityDeniedException terminalDenial;
 
     // A SQL/Redis FINAL receipt may precede Account confirmation. Until the actual
     // coordinator returns, this connection cannot independently prove the latter.
@@ -482,6 +494,7 @@ public final class OrdinaryGameplayAdmissionOwner {
 
     private synchronized boolean hasUnknownFinalDispatch() {
       if (cancelled) throw unavailable();
+      if (terminalDenial != null) throw terminalDenial;
       return finalDispatchStarted && result == null;
     }
 
@@ -508,6 +521,14 @@ public final class OrdinaryGameplayAdmissionOwner {
       try {
         result = Objects.requireNonNull(operation.get());
         return result;
+      } catch (CapacityRefusedException refused) {
+        if (refused.code().supportsDurableDenial() && refused.durableDenialId() != null) {
+          // Exact Account denial proves no FINAL admission, not retirement of earlier effects.
+          // Retain the attempt and never redispatch or release its custody on this evidence.
+          terminalDenial = new DurableCapacityDeniedException(refused);
+          throw terminalDenial;
+        }
+        throw new RecoveryRequiredException(refused);
       } catch (RuntimeException uncertain) {
         throw new RecoveryRequiredException(uncertain);
       }
@@ -630,6 +651,13 @@ public final class OrdinaryGameplayAdmissionOwner {
 
     public long continuityExpiresAtMillis() {
       return continuityExpiresAtMillis;
+    }
+  }
+
+  /** Exact original denied; earlier durable work remains under its actual owner's custody. */
+  public static final class DurableCapacityDeniedException extends IllegalStateException {
+    private DurableCapacityDeniedException(CapacityRefusedException cause) {
+      super("Original ordinary gameplay admission was denied by Account", cause);
     }
   }
 

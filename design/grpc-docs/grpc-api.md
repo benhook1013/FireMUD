@@ -37,6 +37,8 @@ for conventions on schema evolution and error handling. See each service's
     - [ReadActiveOriginalNewGameplayLineageRequest](#account-v1-ReadActiveOriginalNewGameplayLineageRequest)
     - [ReadActiveOriginalNewGameplayLineageResponse](#account-v1-ReadActiveOriginalNewGameplayLineageResponse)
     - [ReadGameplayAdmissionLeaseRequest](#account-v1-ReadGameplayAdmissionLeaseRequest)
+    - [SettleExpiredGameplayAdmissionLeaseRequest](#account-v1-SettleExpiredGameplayAdmissionLeaseRequest)
+    - [SettleExpiredGameplayAdmissionLeaseResponse](#account-v1-SettleExpiredGameplayAdmissionLeaseResponse)
 
     - [AccountGameplayAdmissionLeaseState](#account-v1-AccountGameplayAdmissionLeaseState)
 
@@ -1659,6 +1661,42 @@ Read is exact-operation recovery; it neither renews nor recreates a lease.
 
 
 
+<a name="account-v1-SettleExpiredGameplayAdmissionLeaseRequest"></a>
+
+### SettleExpiredGameplayAdmissionLeaseRequest
+The settlement UUID is the identity of Game Session&#39;s retained never-admitted decision.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| original_lease_evidence_utf8 | [bytes](#bytes) | repeated |  |
+| transition_uuid | [string](#string) | repeated |  |
+| settlement_uuid | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-SettleExpiredGameplayAdmissionLeaseResponse"></a>
+
+### SettleExpiredGameplayAdmissionLeaseResponse
+Durable: this exact attempt holds nothing at Account and can never be confirmed or charged.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| original_lease_sha256 | [string](#string) | repeated |  |
+| transition_uuid | [string](#string) | repeated |  |
+| settlement_uuid | [string](#string) | repeated |  |
+
+
+
+
+
+
 
 
 <a name="account-v1-AccountGameplayAdmissionLeaseState"></a>
@@ -1688,6 +1726,7 @@ Game Session certificate is the workload identity; no generic service JWT is acc
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | AbortNeverAdmittedGameplayAdmissionLease | [AbortNeverAdmittedGameplayAdmissionLeaseRequest](#account-v1-AbortNeverAdmittedGameplayAdmissionLeaseRequest) | [AbortNeverAdmittedGameplayAdmissionLeaseResponse](#account-v1-AbortNeverAdmittedGameplayAdmissionLeaseResponse) |  |
+| SettleExpiredGameplayAdmissionLease | [SettleExpiredGameplayAdmissionLeaseRequest](#account-v1-SettleExpiredGameplayAdmissionLeaseRequest) | [SettleExpiredGameplayAdmissionLeaseResponse](#account-v1-SettleExpiredGameplayAdmissionLeaseResponse) | Settles an expired attempt that Game Session has durably excluded from FINAL. The workload identity and the exact original lease and transition authorize it; no login credential does. |
 | AcquireGameplayAdmissionLease | [AcquireGameplayAdmissionLeaseRequest](#account-v1-AcquireGameplayAdmissionLeaseRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) |  |
 | FinalizeGameplayAdmissionLease | [FinalizeGameplayAdmissionLeaseRequest](#account-v1-FinalizeGameplayAdmissionLeaseRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) |  |
 | ReadGameplayAdmissionLease | [ReadGameplayAdmissionLeaseRequest](#account-v1-ReadGameplayAdmissionLeaseRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) |  |

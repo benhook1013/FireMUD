@@ -30,12 +30,15 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.FinalResult;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.Selector;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
 import net.firedevops.firemud.gamesession.client.DirectTextConnectScopeTarget;
 import net.firedevops.firemud.gamesession.client.DirectTextIssuedConnectScope;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
@@ -278,6 +281,79 @@ class OrdinaryGameplayAdmissionOwnerTest {
     assertThat(attempt.sessionId()).isEqualTo(session);
     assertThat(attempt.requestId()).isEqualTo(request);
     verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader, f.issuer);
+  }
+
+  @Test
+  void durableCapacityDenialRemainsDistinctAndCannotRedispatchOrReleaseTheAttempt() {
+    for (var code :
+        new Failure[] {Failure.CAPACITY_QUOTA_EXCEEDED, Failure.CAPACITY_EVALUATION_EXPIRED}) {
+      var f = new Fixture();
+      retainedScopeExpiry(f);
+      var owner =
+          f.owner((attempt, join, login, current) -> {
+            throw new AssertionError("Denied original must not redispatch preparation");
+          });
+      var attempt = owner.begin(f.join);
+      var denial =
+          CapacityRefusedException.retainedAdmissionDenial(new Refusal(code, UUID.randomUUID()));
+      var calls = new AtomicInteger();
+      assertThatThrownBy(() ->
+              attempt.completeOnce(() -> {
+                calls.incrementAndGet();
+                throw denial;
+              }))
+          .isInstanceOf(OrdinaryGameplayAdmissionOwner.DurableCapacityDeniedException.class)
+          .hasCause(denial);
+      assertThatThrownBy(() ->
+              owner.recoverAdmitted(attempt, f.scope, f.join.requestId(), f.login, () -> true))
+          .isInstanceOf(OrdinaryGameplayAdmissionOwner.DurableCapacityDeniedException.class)
+          .hasCause(denial);
+      assertThatThrownBy(() -> owner.admit(attempt, f.join, f.login, () -> true))
+          .isInstanceOf(OrdinaryGameplayAdmissionOwner.DurableCapacityDeniedException.class)
+          .hasCause(denial);
+      assertThatThrownBy(() ->
+              attempt.completeOnce(() -> {
+                calls.incrementAndGet();
+                throw new AssertionError("Denied original must not redispatch FINAL");
+              }))
+          .isInstanceOf(OrdinaryGameplayAdmissionOwner.DurableCapacityDeniedException.class)
+          .hasCause(denial);
+      assertThat(calls.get()).isEqualTo(1);
+      assertThat(owner.cancelExpiredUnstartedAttempt(attempt, f.scope, f.join.requestId()))
+          .isFalse();
+      assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
+      verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+    }
+  }
+
+  @Test
+  void onlyADurableSettlementReplacesAnAttemptAtOnce() {
+    var f = new Fixture();
+    var settled = new java.util.HashSet<UUID>();
+    var owner =
+        f.owner(
+            new OrdinaryGameplayAdmissionOwner.PreparationOwner() {
+              @Override
+              public OrdinaryGameplayAdmissionOwner.PreparedOriginal prepare(
+                  OrdinaryGameplayAdmissionOwner.Attempt attempt,
+                  net.firedevops.firemud.gamesession.service.directtext
+                          .DirectTextAuthenticatedLobbyOwner.CurrentJoin
+                      join,
+                  CanonicalGameplayLoginResult login,
+                  java.util.function.BooleanSupplier current) {
+                throw new AssertionError();
+              }
+
+              @Override
+              public boolean settledWithoutAdmission(UUID transitionId) {
+                return settled.contains(transitionId);
+              }
+            });
+    var attempt = owner.begin(f.join);
+    settled.add(UUID.randomUUID());
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
+    settled.add(attempt.transitionId());
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isTrue();
   }
 
   @Test

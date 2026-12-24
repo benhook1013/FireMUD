@@ -18,7 +18,6 @@ from contextlib import contextmanager, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
-from typing import ClassVar
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -44,6 +43,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from kind_coordination_live_readback import expected_installed_configuration
+from kind_coordination_tls import installed_issuer_partition_key
 
 A, B, C, D, E = (f"{n}{n}{n}{n}{n}{n}{n}{n}-1111-4111-8111-111111111111" for n in "abcde")
 SHA = "sha256:" + "1" * 64
@@ -211,6 +211,55 @@ class KeysTest(unittest.TestCase):
         self.assertEqual([line.split()[1] for line in users], ["default", "coord_migration_observer"])
         final = keys.redis_files("redis-coord", base_config())["users.acl"].decode()
         self.assertNotIn("coord_migration_observer", final)
+
+    @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"), "Redis is not installed")
+    def test_game_session_may_end_a_session_or_an_expired_attempt(self):
+        folder = private_temporary(self)
+        users = shared_keys().redis_files("redis-coord", base_config())["users.acl"].decode()
+        line = next(row for row in users.splitlines() if row.startswith("user gamesession_coord_app "))
+        # Redis before 7.2 knows neither command, and no step under test uses them.
+        line = line.replace(" +client|setinfo", "").replace(" +waitaof", "")
+        (folder / "users.acl").write_text("user default on nopass ~* &* +@all\n" + line + "\n")
+        endpoint = str(folder / "redis.sock")
+        server = subprocess.Popen(
+            ["redis-server", "--port", "0", "--unixsocket", endpoint, "--save", "",
+             "--aclfile", str(folder / "users.acl"), "--dir", str(folder)], stdout=subprocess.DEVNULL)
+        self.addCleanup(server.wait, 10)
+        self.addCleanup(server.terminate)
+
+        def redis(*command):
+            return subprocess.run(["redis-cli", "-s", endpoint, *command],
+                                  capture_output=True, text=True, timeout=10, check=False).stdout.strip()
+
+        for _ in range(100):
+            if redis("PING") == "PONG":
+                break
+            time.sleep(0.05)
+
+        def dry_run(*command):
+            return redis("ACL", "DRYRUN", "gamesession_coord_app", *command)
+
+        tag, one = "{g1-" + "a" * 32 + "}", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        session, character = f"session:game:{tag}:{one}:{one}", f"session:game:index:character:{tag}:{one}:{one}"
+        members = f"session:game:index:account-tenant:{tag}:{one}", f"session:game:index:tenant:{tag}"
+        account = f"session:game:index:account:{one}"
+        execution = f"session:game:capacity-execution:{tag}:{one}"
+        region = "tick:{r1-" + "-".join(("a" * 32,) * 3) + "}:session-binding:7"
+        issuer = installed_issuer_partition_key()
+        closing = session, character, *members
+        for command in (
+            ("EVALSHA", "x", "4", *closing), ("EVALSHA", "x", "5", *closing, execution),
+            ("EVALSHA_RO", "x", "5", *closing, execution), ("SET", session, "closed"), ("DEL", character),
+            *(("SREM", key, one) for key in (*members, account)), ("SISMEMBER", account, one),
+            ("EVALSHA", "x", "1", region), ("HLEN", region), ("HGET", region, "session_id"), ("DEL", region),
+            ("EVALSHA", "x", "1", issuer), ("HGET", issuer, "x"), ("HDEL", issuer, "x"),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(dry_run(*command), "OK")
+        for command in (("DEL", session), ("DEL", execution), ("DEL", issuer), ("SREM", issuer, one),
+                        ("HDEL", execution, "x"), ("DEL", f"tick-executor-lease:{region}")):
+            with self.subTest(refused=command):
+                self.assertIn("no permissions", dry_run(*command))
 
     def test_another_workloads_secret_is_refused(self):
         def deployment(name, secret):
@@ -976,6 +1025,24 @@ class InstallOrderTest(unittest.TestCase):
         self.run_tool()
         self.assertEqual(self.events.count("create databases"), 1)
 
+    def test_a_refused_draft_asks_again_with_new_operations_for_the_same_tenant(self):
+        original, requests = self.bind, []
+
+        def refusing(tool=None):
+            fresh = self.operators is None
+            result = original(tool)
+            if fresh:
+                created = self.operators.create_initial_draft
+                self.operators.create_initial_draft = lambda request: requests.append(request) or (
+                    created(request) if len(requests) > 1 else None)
+            return result
+
+        self.bind = refusing
+        with self.assertRaisesRegex(RuntimeError, "never will create one"):
+            self.run_tool()
+        self.run_tool()
+        self.assertEqual((len(requests), self.events.count("tenant"), self.events.count("draft")), (2, 2, 1))
+
     def test_lost_launch_permission_is_a_named_stop(self):
         original = self.bind
 
@@ -1462,6 +1529,15 @@ class OperatorCallsTest(unittest.TestCase):
         self.assertRaisesRegex(RuntimeError, "uses a new operation", self.operators.assign_character)
         self.assertNotEqual(self.journal.operation("assignment"), first)
 
+    def test_a_draft_reply_is_a_receipt_a_final_refusal_or_unknown(self):
+        self.replies = [wire.message((1, 1), (2, b"receipt")), wire.message((1, 1), (3, 1))]
+        self.assertEqual(self.operators.create_initial_draft(b"request"), b"receipt")
+        self.assertIsNone(self.operators.create_initial_draft(b"request"))
+        for unclear in (wire.message((1, 1)), wire.message((1, 1), (2, b"receipt"), (3, 1)),
+                        wire.message((1, 1), (3, 2))):
+            self.replies = [unclear]
+            self.assertRaises(state.OutcomeUnknown, self.operators.create_initial_draft, b"request")
+
     def test_accepted_terms_echo_exactly_what_was_shown(self):
         shown = {"creatorPartyId": C, "termsVersionId": D, "documentDigest": SHA, "operatorLegalIdentity": "Example",
                  "operatorIdentityVersion": 3, "adultStatementDigest": SHA}
@@ -1519,15 +1595,6 @@ class ProtectedFilesTest(unittest.TestCase):
 class OverlayAgainstSourcesTest(unittest.TestCase):
     """Every setting, mount and port of the overlay must be one that the Java sources really read."""
 
-    # Agreed with lanes whose code is not merged here yet. Remove each name once its lane is.
-    waiting: ClassVar = {
-        **{f"/run/firemud/first-walk/{name}": "account" for name in (
-            "account-abuse-cache", "account-abuse-hmac", "creator-terms", "start-session-fingerprint")},
-        "FIREMUD_GAME_SESSION_ACCOUNT_SIGNER_READINESS_ENABLED": "account",
-        **{f"FIREMUD_ACCOUNT_JWT_SIGNER_LIFECYCLE_{name}": "account" for name in ("ENABLED", "POD_IP", "POD_UID")},
-        **dict.fromkeys(("17614", "17632", "17651"), "look"), **dict.fromkeys(("17631", "17672", "17673"), "admission"),
-    }
-
     @classmethod
     def setUpClass(cls):
         import yaml
@@ -1560,11 +1627,7 @@ class OverlayAgainstSourcesTest(unittest.TestCase):
             r'@ConfigurationProperties\(\s*(?:prefix\s*=\s*)?"([a-z0-9.-]+)"', text))
 
     def settle(self, missing, what):
-        unknown = sorted(missing - self.waiting.keys())
-        self.assertFalse(unknown, f"{what} that no Java source reads")
-        if missing:
-            self.skipTest(f"{what} waiting for another lane's merge: " + ", ".join(
-                f"{name} ({self.waiting[name]})" for name in sorted(missing)))
+        self.assertFalse(sorted(missing), f"{what} that no Java source reads")
 
     def test_settings(self):
         used = {row["name"] for name, item in manifests.deployments(self.objects).items() if name in layout.SERVICES

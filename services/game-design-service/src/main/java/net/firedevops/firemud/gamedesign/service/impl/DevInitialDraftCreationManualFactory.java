@@ -16,6 +16,9 @@ import net.firedevops.firemud.common.authoring.GrpcDevOperatorCustodyClient;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
+import net.firedevops.firemud.common.grpc.LoggingInterceptor;
+import net.firedevops.firemud.common.grpc.MetricsInterceptor;
+import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
 import net.firedevops.firemud.gamedesign.repository.AccountAuthorizedTenantCreationRepository;
@@ -43,12 +46,18 @@ public final class DevInitialDraftCreationManualFactory {
       String address,
       KeyManagerFactory keys,
       TrustManagerFactory trust,
+      LoggingInterceptor logging,
+      MetricsInterceptor metrics,
+      TracingInterceptor tracing,
       DSLContext dsl,
       PlatformTransactionManager transactions,
       ManagedChannel accountChannel) {
     OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(enabled, namespace, address);
     Objects.requireNonNull(keys);
     Objects.requireNonNull(trust);
+    Objects.requireNonNull(logging);
+    Objects.requireNonNull(metrics);
+    Objects.requireNonNull(tracing);
     Objects.requireNonNull(dsl);
     Objects.requireNonNull(transactions);
     var account = new GrpcDevOperatorCustodyClient(Objects.requireNonNull(accountChannel));
@@ -67,7 +76,10 @@ public final class DevInitialDraftCreationManualFactory {
         ServerInterceptors.interceptForward(
             receiver,
             new GrpcPeerIdentityInterceptor(),
-            new DevInitialDraftCreationGrpcService.WorkloadGuard()));
+            new DevInitialDraftCreationGrpcService.WorkloadGuard(),
+            tracing,
+            logging,
+            metrics));
     return factory.createServer();
   }
 

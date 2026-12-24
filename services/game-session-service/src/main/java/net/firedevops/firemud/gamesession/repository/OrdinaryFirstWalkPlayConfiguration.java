@@ -35,6 +35,7 @@ import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBinding
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBindingLocalReleaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBindingLocalRetirementRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayOriginalNewAdmittedLogoutRedisScriptContribution;
+import net.firedevops.firemud.gamesession.service.CanonicalGameplayOriginalNewCandidateClosureRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRosterSelectionService;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
@@ -150,7 +151,8 @@ class OrdinaryFirstWalkPlayConfiguration {
       OrdinaryFirstWalkIssuerBootstrap issuers,
       OrdinaryFirstWalkInitialAccountBarrierObservationSource initialBarriers,
       OrdinaryDevRegionIncarnationSource incarnations,
-      OrdinaryFirstWalkRegionExecutors executors) {
+      OrdinaryFirstWalkRegionExecutors executors,
+      ExpiredGameplayAdmissionSettlementOwner firstWalkExpiredAdmissions) {
     return new OrdinaryFirstWalkAdmission(
         NS,
         dsl,
@@ -168,6 +170,7 @@ class OrdinaryFirstWalkPlayConfiguration {
         new OrdinaryFirstWalkAdmission.RegistrationSources(
             serving, issuers, initialBarriers, incarnations),
         executors,
+        firstWalkExpiredAdmissions,
         Clock.systemUTC());
   }
 
@@ -219,7 +222,8 @@ class OrdinaryFirstWalkPlayConfiguration {
             new CanonicalGameplayIssuerBindingLocalRedisScriptContribution(),
             new CanonicalGameplayIssuerBindingLocalReleaseRedisScriptContribution(),
             new CanonicalGameplayIssuerBindingLocalRetirementRedisScriptContribution(),
-            new CanonicalGameplayAdmittedRegionBindingRetireRedisScriptContribution()));
+            new CanonicalGameplayAdmittedRegionBindingRetireRedisScriptContribution(),
+            new CanonicalGameplayOriginalNewCandidateClosureRedisScriptContribution()));
   }
 
   @Bean
@@ -249,6 +253,29 @@ class OrdinaryFirstWalkPlayConfiguration {
         current,
         capacity,
         Clock.systemUTC());
+  }
+
+  /** Ends expired attempts that never reached FINAL, for PLAY on demand and after a restart. */
+  @Bean
+  ExpiredGameplayAdmissionSettlementOwner firstWalkExpiredAdmissions(
+      AdmittedGameplayTeardownConfiguration.Sources firstWalkTeardownSources,
+      CanonicalGameplayAdmittedTeardownOwner finals,
+      AccountGameplayAdmissionLeaseClient leases) {
+    return new ExpiredGameplayAdmissionSettlementOwner(
+        NS,
+        firstWalkTeardownSources.dsl(),
+        firstWalkTeardownSources.coordination(),
+        firstWalkTeardownSources.scripts(),
+        firstWalkTeardownSources.tags(),
+        firstWalkTeardownSources.issuerSource(),
+        finals::resolveFinal,
+        leases::settleExpired);
+  }
+
+  @Bean
+  ExpiredGameplayAdmissionSettlementOwner.Sweep firstWalkExpiredAdmissionSweep(
+      ExpiredGameplayAdmissionSettlementOwner firstWalkExpiredAdmissions) {
+    return new ExpiredGameplayAdmissionSettlementOwner.Sweep(firstWalkExpiredAdmissions);
   }
 
   /** Account resolves the published realm here for WORLDS, REALMS and JOIN. */

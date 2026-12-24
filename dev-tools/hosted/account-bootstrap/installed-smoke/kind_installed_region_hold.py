@@ -6,7 +6,7 @@ import subprocess
 import sys
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 from kind_initial_account_barrier_owner import (
     provision_installed_capacity_evidence_budget,
@@ -99,6 +99,65 @@ def _record(scope, requested, observed):
         ),
     }
     return _encode({**stable, "qualifiedNonResetProfile": True, "timelineInitializationQualification": qualification})
+
+
+def _require_current_work(initial, live, *, released):
+    """Repeat clean-work checks without treating PLAY's own three region keys as legacy work."""
+    require(
+        live.cache_key_types == initial.cache_key_types
+        and all(value == "none" for _, value in live.cache_key_types)
+        and live.durable_work == initial.durable_work
+        and all(value is False for _, value in live.durable_work),
+        "Installed region currentness found legacy or durable work",
+    )
+    # Native readback names the exact region meta, executor lease and selected actor binding,
+    # in that order. Only these keys may change after publication; the Game Session
+    # owner scripts independently verify their actual contents and lease validity.
+    require(
+        len(live.coordination_key_types) == 3
+        and tuple(key for key, _ in live.coordination_key_types)
+        == tuple(key for key, _ in initial.coordination_key_types),
+        "Installed region currentness changed its scoped Coordination keys",
+    )
+    meta, lease, binding = (value for _, value in live.coordination_key_types)
+    if not released:
+        require((meta, lease, binding) == ("none", "none", "none"),
+                "Installed region found work before its qualification was released")
+        return
+    require(
+        meta in ("none", "hash") and lease in ("none", "string") and binding in ("none", "hash")
+        and (meta == "hash" or (lease == "none" and binding == "none")),
+        "Installed region currentness found unexpected Coordination work",
+    )
+
+
+class _RegionWindowQualification:
+    """Use the pre-PLAY check once; any subsequent generation needs its own complete check."""
+
+    def __init__(self, window, complete_check, local_check):
+        self.window = window
+        self.complete_check = complete_check
+        self.local_check = local_check
+        self.qualified_generation = None
+        self.lock = Lock()
+
+    def __call__(self):
+        with self.lock:
+            generation = self.window.open_generation() if self.window is not None else None
+            if generation is None:
+                self.complete_check()
+                return
+            if self.qualified_generation not in (None, generation):
+                self.complete_check()
+            # Remember the checked generation even if joining or local verification fails.
+            # A later answer may not treat that older check as its first qualification.
+            self.qualified_generation = generation
+            require(
+                self.window.join("region", self.complete_check, generation=generation),
+                "The PLAY check window changed during region qualification",
+            )
+            self.local_check()
+            self.window.require_open(generation=generation)
 
 
 @contextmanager
@@ -215,7 +274,10 @@ def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, requir
             record = _record(scope, requested, observed)
             pin = "sha256:" + sha256(record).hexdigest()
             with private_coordination_socket(directory / "coordination.sock") as endpoint:
+                released = Event()
+
                 def require_current():
+                    released_at_start = released.is_set()
                     endpoint.require_current()
                     require_custody()
                     _require_recovery_workers_absent(backing)
@@ -231,15 +293,12 @@ def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, requir
                         and live.redis_recovery_exclusion == observed.redis_recovery_exclusion,
                         "Installed sealed region currentness changed",
                     )
+                    _require_current_work(observed, live, released=released_at_start)
 
                 complete_check = bind_post_open_owner_read(require_current)
-
-                def require_served_current():
-                    if window is not None and window.join("region", complete_check):
-                        endpoint.require_current()
-                        window.require_open()
-                    else:
-                        complete_check()
+                require_served_current = _RegionWindowQualification(
+                    window, complete_check, endpoint.require_current,
+                )
 
                 # PLAY waits for this marker before it opens a window or asks for its lease.
                 if stop.is_set():
@@ -257,6 +316,9 @@ def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, requir
                 require_served_current()
                 if stop.is_set():
                     return
+                # From the first possible publication onward, the region scripts may create
+                # their exact three keys. A prepublication currentness check must still be clean.
+                released.set()
                 endpoint.publish_digest(pin)
                 hold = KindInstallationHold(record, pin, bind_post_open_owner_read(require_served_current))
                 with serve_coordination_during_play(

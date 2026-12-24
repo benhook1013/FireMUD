@@ -347,6 +347,10 @@ public final class AuthenticatedDirectTextCommandReceiver {
       } finally {
         if (serialize) connection.endCommand();
       }
+    } catch (OrdinaryGameplayAdmissionOwner.DurableCapacityDeniedException denied) {
+      return failure(
+          "ADMISSION_UNAVAILABLE",
+          "Account denied the original gameplay admission; its owner must resolve retained work");
     } catch (OrdinaryGameplayAdmissionOwner.RecoveryRequiredException pending) {
       return failure(
           "ADMISSION_RECOVERY_REQUIRED",
@@ -558,6 +562,9 @@ public final class AuthenticatedDirectTextCommandReceiver {
               finish.requireAdmitted(admitted, current);
               return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
             }
+            // The command monitor and borrowed LOGIN pin this fresh attempt until the
+            // exact entitlement response has been classified.
+            boolean freshAttempt = provisional != null && !connection.hasFixtureAttempt();
             var attempt = provisional == null ? null : connection.fixtureAttempt(joined);
             var evidence =
                 entitlements.read(
@@ -568,10 +575,22 @@ public final class AuthenticatedDirectTextCommandReceiver {
                     login,
                     current);
             var facts = evidence.fields();
-            if (!evidence.isRunOwnedFixtureSource()
-                || !evidence.membershipSource().gameplayAdmissionAllowed()
+            boolean fixtureSource = evidence.isRunOwnedFixtureSource();
+            boolean membershipAllowed = evidence.membershipSource().gameplayAdmissionAllowed();
+            if (!fixtureSource
+                || !membershipAllowed
                 || !Boolean.TRUE.equals(facts.get("gameplayAvailable"))
                 || !Boolean.TRUE.equals(facts.get("allowNewGameplayBindings"))) {
+              // The evaluation retains Account evidence, but no initializer, provisional
+              // candidate or admission lease has been dispatched for a fresh denied PLAY.
+              // A retained attempt, wrong source or unavailable read proves no such absence.
+              if (freshAttempt
+                  && fixtureSource
+                  && (!membershipAllowed
+                      || Boolean.FALSE.equals(facts.get("gameplayAvailable"))
+                      || Boolean.FALSE.equals(facts.get("allowNewGameplayBindings")))) {
+                connection.releaseFreshDeniedFixtureAttempt(joined, attempt);
+              }
               return failure(
                   "ENTITLEMENT_UNAVAILABLE", "Current Account gameplay entitlement unavailable");
             }
@@ -599,6 +618,9 @@ public final class AuthenticatedDirectTextCommandReceiver {
                     var completed =
                         finish.admitWithinCheckedScope(
                             current,
+                            () ->
+                                initial.warmCurrentForPlay(
+                                    original, login, joined.scope().publicTarget()),
                             () ->
                                 finish.complete(
                                     attempt,

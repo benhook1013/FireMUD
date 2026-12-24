@@ -30,6 +30,22 @@ These bounded PostgreSQL region and readback transactions require server-side `t
 
 The capacity-bound FINAL changes the exact schema-2 COMPLETE payload by requiring `capacityExecutionDigest`. Before registering the receiver against previously populated Coordination Redis, qualify the script's `REQUIRES_CLUSTER_RESET` cutover through the [Coordination reset and recovery gates](../../system-architecture-redis-reset-and-recovery.md#coordination-reset-model). An older COMPLETE payload cannot qualify as a capacity-bound FINAL receipt. Preserve its Account hold and any required durable recovery evidence through the reset qualification.
 
+### Expired attempts that never reached FINAL
+
+A lost connection or process can leave an original NEW attempt between its Account lease and FINAL. Its character stays occupied, and the LOGIN credential that Account's ordinary abort needs is gone. In the `playable-dev` first walk, `ExpiredGameplayAdmissionSettlementOwner` ends such an attempt from durable rows alone. PLAY runs it for the character it is about to admit, and a periodic sweep of at most 32 attempts uses the interval of the admitted teardown sweep, so a restarted process recovers too.
+
+Expiry only makes an attempt eligible; it proves nothing by itself. Each step below is repeatable, and any process can continue from the retained rows:
+
+1. The capacity execution owner first settles a FINAL that was authorized. If FINAL applied, the settlement is refused and the admitted teardown owner remains responsible. Otherwise that owner permanently closes the execution, which it does only after both the lease and the Account capacity reservation expired.
+2. Game Session decides. Under the transition row lock that every apply path takes, one transaction stores the [V1091](../../../../services/game-session-service/src/main/resources/db/migration/V1091__settle_expired_gameplay_admission.sql) settlement and makes the transition `ABORTED`. A held FINAL can then neither authorize an execution nor commit. The character stays occupied.
+3. Account [settles the exact lease](../account-service/api-contracts.md#expired-attempt-settlement), and Game Session records that answer. An attempt for which Game Session retained no lease skips this step: Account cannot commit that lease without this transition, and an expired pending lease occupies nothing.
+4. The candidate session key is closed for good, its character and tenant indexes and Account member are removed, and the exact region binding is retired. The issuer partition finishes an already issued binding, then releases and retires it.
+5. One transaction closes the attempt's capacity evidence charge and makes the binding `TERMINAL`. It requires the Account answer and the retired issuer reservation. Only then can the character PLAY again.
+
+A `PROVISIONAL` attempt is eligible when PostgreSQL's clock has passed its lease expiry. A `PREPARED` attempt is eligible 30 seconds after it was created and, if it retained a candidate, after that candidate's lease. Run-owned fixture attempts are excluded.
+
+The closed session key, the settlement rows, the completed obligations and a closed capacity execution are retained. The session key names a session that is never used again, and none of the others occupies the character. A closed execution still counts against the tenant's retained evidence budget.
+
 ### Finalized capacity usage retirement
 
 The contract below applies to every admitted binding. `CanonicalGameplayAdmittedTeardownOwner` implements it for one admitted original NEW, for LOGOUT, a closed connection and ended session continuity. Its [registration](./configuration.md#authenticated-tcp-receiving), with the periodic `resumeUnfinished()` run, is off by default; where it is off, an admitted character stays occupied.

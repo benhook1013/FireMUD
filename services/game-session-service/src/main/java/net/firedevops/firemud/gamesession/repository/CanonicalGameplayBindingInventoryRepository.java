@@ -817,6 +817,12 @@ public final class CanonicalGameplayBindingInventoryRepository {
       return CanonicalGameplayIssuerCleanupSource.negative(
           loadOriginalNewAbandonmentSource(transaction, transitionId, forUpdate));
     }
+    UUID settlementId =
+        (UUID) transaction.fetchValue("SELECT gs_settled_admission_id(?)", transitionId);
+    if (settlementId != null) {
+      return CanonicalGameplayIssuerCleanupSource.settled(
+          loadSettledAttempt(transaction, transitionId, settlementId, forUpdate));
+    }
     UUID admittedTeardown =
         transaction
             .fetchSingle("SELECT gs_admitted_teardown_id(?) AS logout_id", transitionId)
@@ -827,6 +833,31 @@ public final class CanonicalGameplayBindingInventoryRepository {
     }
     return CanonicalGameplayIssuerCleanupSource.positive(
         loadFirstNewAdmissionAbortSource(transaction, transitionId, forUpdate, true));
+  }
+
+  private static CanonicalGameplayIssuerCleanupSource.SettledAttempt loadSettledAttempt(
+      DSLContext transaction, UUID transitionId, UUID settlementId, boolean forUpdate) {
+    String lock = forUpdate ? " FOR UPDATE" : "";
+    Record row =
+        transaction.fetchSingle(
+            "SELECT * FROM " + TRANSITION + " WHERE transition_id = ?" + lock, transitionId);
+    Record inventory =
+        transaction.fetchOne(
+            "SELECT * FROM " + INVENTORY + " WHERE binding_ref = ?" + lock,
+            row.get("candidate_binding_ref", byte[].class));
+    Record reservation =
+        transaction.fetchOne(
+            "SELECT * FROM " + RESERVATION + " WHERE reservation_id = ?" + lock,
+            row.get("issuer_reservation_id", UUID.class));
+    if (inventory == null || reservation == null)
+      throw conflict("Settled expired attempt lost its inventory or reservation");
+    return new CanonicalGameplayIssuerCleanupSource.SettledAttempt(
+        settlementId,
+        Boolean.TRUE.equals(
+            transaction.fetchValue("SELECT gs_settled_admission_unbound(?)", transitionId)),
+        toTransitionSnapshot(row, inventory, reservation),
+        toInventoryEntry(inventory),
+        toReservation(reservation));
   }
 
   private static CanonicalGameplayIssuerCleanupSource.AdmittedTeardown loadAdmittedTeardownSource(
@@ -1683,6 +1714,19 @@ public final class CanonicalGameplayBindingInventoryRepository {
 
   private void requireRetainedRegionTransferAbort(
       DSLContext transaction, UUID transitionId, CanonicalGameplayOriginalNewCandidate candidate) {
+    UUID settlementId =
+        (UUID) transaction.fetchValue("SELECT gs_settled_admission_id(?)", transitionId);
+    if (settlementId != null) {
+      var settled = loadSettledAttempt(transaction, transitionId, settlementId, false);
+      if (!settled.transition().candidate().equals(candidate.bindingIdentity())
+          || !settled
+              .transition()
+              .bindingGeneration()
+              .equals(candidate.transition().bindingGeneration())) {
+        throw conflict("Region transfer retained settlement differs from its pinned original");
+      }
+      return;
+    }
     var aborted = loadFirstNewAdmissionAbortSource(transaction, transitionId, false, true);
     if (!aborted.isAccountAborted() || !sameRegionTransferCandidate(candidate, aborted)) {
       throw conflict("Region transfer retained Account abort differs from its pinned original");

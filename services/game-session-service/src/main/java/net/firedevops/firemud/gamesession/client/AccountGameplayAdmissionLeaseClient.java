@@ -11,6 +11,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseServiceGrpc;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionExpirySettlementGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.AcquireRequest;
@@ -204,6 +205,32 @@ public final class AccountGameplayAdmissionLeaseClient
       throw statusFailure("Account never-admitted abort failed", failure);
     } catch (IllegalArgumentException malformed) {
       throw invalidEvidence("Account returned invalid never-admitted evidence", malformed);
+    }
+  }
+
+  /**
+   * Has Account settle this exact expired attempt. Only this workload's identity authorizes it. A
+   * return means Account durably excludes the attempt; any failure leaves the outcome unknown and
+   * the same settlement is asked again.
+   */
+  public void settleExpired(
+      AccountGameplayAdmissionLeaseEvidence originalLease, UUID transitionId, UUID settlementId) {
+    requireNoAmbientSql("Expired admission settlement requires no ambient SQL");
+    requireLeaseCorrelation(originalLease);
+    var settlement =
+        new AccountGameplayAdmissionExpirySettlementGrpcCodec.Settlement(
+            originalLease, transitionId, settlementId);
+    var wireRequest = AccountGameplayAdmissionExpirySettlementGrpcCodec.toRequest(settlement);
+    try {
+      AccountGameplayAdmissionExpirySettlementGrpcCodec.requireResponse(
+          settlement,
+          requireInitializedStub("Account lease service is not initialized")
+              .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+              .settleExpiredGameplayAdmissionLease(wireRequest));
+    } catch (StatusRuntimeException failure) {
+      throw statusFailure("Account expired admission settlement failed", failure);
+    } catch (IllegalArgumentException malformed) {
+      throw invalidEvidence("Account returned invalid settlement evidence", malformed);
     }
   }
 

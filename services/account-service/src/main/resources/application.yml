@@ -123,6 +123,7 @@ firemud:
         - account.v1.AccountIssuerAuthoritySourceService/ReadCurrentIssuerAuthoritySource
         - account.v1.AccountIssuerAuthoritySourceService/ReadExactIssuerAuthorityEvent
         - account.v1.AccountGameplayAdmissionLeaseService/AbortNeverAdmittedGameplayAdmissionLease
+        - account.v1.AccountGameplayAdmissionLeaseService/SettleExpiredGameplayAdmissionLease
         - account.v1.AccountGameplayAdmissionLeaseService/AcquireGameplayAdmissionLease
         - account.v1.AccountGameplayAdmissionLeaseService/FinalizeGameplayAdmissionLease
         - account.v1.AccountGameplayAdmissionLeaseService/ReadGameplayAdmissionLease
