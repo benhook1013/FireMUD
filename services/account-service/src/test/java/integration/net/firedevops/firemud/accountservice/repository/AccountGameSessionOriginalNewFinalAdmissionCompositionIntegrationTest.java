@@ -1479,6 +1479,86 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
   }
 
+  @Test
+  void exactOriginalFinishesAfterNoDispatchAndAfterItsAppliedFinalLostTheSqlCommit()
+      throws Exception {
+    try (Session session = session()) {
+      byte[] candidate = session.gs.physicalSession();
+      assertThatThrownBy(() ->
+              session.gs.complete(
+                  session.client,
+                  session.jwks,
+                  session.jwt,
+                  System.currentTimeMillis() - 1L,
+                  session.capacityClient,
+                  session.capacityRequest))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(session.gs.physicalSession()).containsExactly(candidate);
+      assertThat(session.capacityCommitRpcCalls).hasValue(0);
+
+      assertThatThrownBy(() ->
+              session.gs.completeWithLostOriginalAdmissionCommit(
+                  session.client,
+                  session.jwks,
+                  session.jwt,
+                  System.currentTimeMillis() + 10_000L,
+                  session.capacityClient,
+                  session.capacityRequest))
+          .hasRootCauseMessage("Controlled loss of original admission SQL commit reply");
+      byte[] applied = session.gs.physicalSession();
+      assertThat(applied).isNotEqualTo(candidate);
+      assertThat(session.genesis().confirmationReadbackSha256()).isNull();
+      int commits = session.capacityCommitRpcCalls.get();
+
+      // The repeated original observes its applied FINAL and only then commits and confirms it.
+      var recovered = session.complete();
+      assertConfirmed(recovered, session.genesis());
+      assertThat(session.gs.physicalSession()).containsExactly(applied);
+      assertThat(session.capacityCommitRpcCalls).hasValue(commits);
+      String confirmed = session.durableImage();
+      assertThat(session.complete()).isEqualTo(recovered);
+      assertThat(session.durableImage()).isEqualTo(confirmed);
+      assertThat(session.gs.physicalSession()).containsExactly(applied);
+    }
+  }
+
+  @Test
+  void twoPlayersAreAdmittedUnderOneRegionGrantAndEachReplaysOnlyItsOwnFinal() throws Exception {
+    try (Session session = new Session(CLOCK, 2, 2, true)) {
+      var first = session.complete();
+      byte[] firstSession = session.gs.physicalSession();
+      var regionFences = regionFenceImage(session);
+
+      var second = session.gs.prepareSecondAdmission();
+      var secondRequest = session.prepareSecondCapacityRequest(second);
+      var admitted = completeSecond(session, second, secondRequest);
+      assertThat(admitted.transitionId()).isEqualTo(second.decisionId());
+      byte[] secondSession = second.physicalSession();
+      assertPhysicalSession(secondSession, admitted);
+
+      assertThat(session.complete()).isEqualTo(first);
+      assertThat(completeSecond(session, second, secondRequest)).isEqualTo(admitted);
+      assertThat(session.gs.physicalSession()).containsExactly(firstSession);
+      assertThat(second.physicalSession()).containsExactly(secondSession);
+      assertThat(regionFenceImage(session)).isEqualTo(regionFences);
+    }
+  }
+
+  private static CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture.Receipt
+      completeSecond(
+          Session session,
+          CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture.SecondAdmission second,
+          TenantCapacityAdmission.Request request) {
+    return session.gs.complete(
+        second,
+        session.client,
+        session.jwks,
+        session.jwt,
+        CLOCK.millis() + 10_000L,
+        session.capacityClient,
+        request);
+  }
+
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
   void actualPostActiveSqlConfirmationLossRecoversThroughFreshProtectedFinalRead(

@@ -1,8 +1,14 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -17,7 +23,10 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence.LeaseKind;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OperationEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.State;
+import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
+import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
+import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
@@ -25,10 +34,12 @@ import net.firedevops.firemud.gamesession.client.DirectTextConnectScopeTarget;
 import net.firedevops.firemud.gamesession.client.DirectTextIssuedConnectScope;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 
 /** Controlled owner-boundary cases, not positive runtime or owner-custody proof. */
 class OrdinaryGameplayAdmissionOwnerTest {
@@ -354,5 +365,197 @@ class OrdinaryGameplayAdmissionOwnerTest {
     assertThatThrownBy(() -> owner.admit(attempt, f.join, f.login, () -> true))
         .isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+  }
+
+  /** One prepared original whose upstream steps succeed; only the final coordinator is scripted. */
+  private static final class PreparedFixture implements AutoCloseable {
+    static final long LEASE_EXPIRY = 10_000L;
+    final Fixture f = new Fixture();
+    final Clock clock = mock(Clock.class);
+    final CanonicalGameplayAdmissionDecision decision =
+        mock(CanonicalGameplayAdmissionDecision.class);
+    final CanonicalGameplayBindingIdentity candidate = mock(CanonicalGameplayBindingIdentity.class);
+    final TenantCapacityAdmission.Request capacity = mock(TenantCapacityAdmission.Request.class);
+    final CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result =
+        mock(CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult.class);
+    final MockedStatic<RuntimePlayerAdmissionEntitlementEvidence> entitlement =
+        mockStatic(RuntimePlayerAdmissionEntitlementEvidence.class);
+    final MockedStatic<OriginalNewCapacityExecution> execution =
+        mockStatic(OriginalNewCapacityExecution.class);
+    final AtomicInteger preparations = new AtomicInteger();
+    final OrdinaryGameplayAdmissionOwner owner;
+    final OrdinaryGameplayAdmissionOwner.Attempt attempt;
+    CanonicalGameplayRegionLeaseOwner.Installation installation;
+
+    PreparedFixture() throws Exception {
+      owner =
+          new OrdinaryGameplayAdmissionOwner(
+              (original, join, login, current) -> {
+                preparations.incrementAndGet();
+                return new OrdinaryGameplayAdmissionOwner.PreparedOriginal(
+                    decision, installation.worldRequest, installation, () -> capacity);
+              },
+              f.bridge,
+              f.leases,
+              f.coordinator,
+              f.reader,
+              clock,
+              60_000);
+      attempt = owner.begin(f.join);
+      var character = UUID.randomUUID();
+      var placement =
+          CanonicalInitialPlayerLocationRequest.newBuilder()
+              .setSchemaVersion(2)
+              .setCanonicalAccountUuid(f.account.toString())
+              .setCharacterUuid(character.toString());
+      placement.getPlayerCreatedOriginBuilder();
+      placement.getExpectedTargetBuilder().setPublishedReleaseBundleRef("controlled-release");
+      var source = mock(CanonicalGameplayRegionRuntimeStatusRepository.Source.class);
+      var status = mock(CanonicalGameplayRegionRuntimeStatus.class);
+      when(candidate.tenantId()).thenReturn(UUID.randomUUID());
+      when(candidate.gameInstanceId()).thenReturn(UUID.randomUUID());
+      when(candidate.regionId()).thenReturn(UUID.randomUUID());
+      when(candidate.regionEpoch()).thenReturn(BigInteger.ONE);
+      when(candidate.sessionId()).thenReturn(attempt.sessionId().toString());
+      when(candidate.accountId()).thenReturn(f.account);
+      when(candidate.characterId()).thenReturn(character);
+      var tenant = candidate.tenantId();
+      var instance = candidate.gameInstanceId();
+      var region = candidate.regionId();
+      when(source.tenantId()).thenReturn(tenant);
+      when(source.gameInstanceId()).thenReturn(instance);
+      when(source.regionId()).thenReturn(region);
+      when(status.regionEpoch()).thenReturn(1L);
+      var constructor =
+          CanonicalGameplayRegionLeaseOwner.Installation.class.getDeclaredConstructors()[0];
+      constructor.setAccessible(true);
+      installation =
+          (CanonicalGameplayRegionLeaseOwner.Installation)
+              constructor.newInstance(
+                  mock(CanonicalGameplayRegionLeaseOwner.class),
+                  attempt.transitionId(),
+                  placement.build(),
+                  null,
+                  source,
+                  null,
+                  null,
+                  null,
+                  status,
+                  null);
+      when(decision.requestId()).thenReturn(attempt.requestId());
+      when(decision.bindingDecisionId()).thenReturn(attempt.transitionId());
+      when(decision.candidate()).thenReturn(candidate);
+      when(decision.targetEvidence()).thenReturn(f.target);
+      when(decision.leaseKind()).thenReturn(LeaseKind.NEW_BINDING);
+      when(decision.leaseEvidenceJson()).thenReturn("controlled-exact-lease");
+      when(decision.leaseExpiresAtEpochMillis()).thenReturn(BigInteger.valueOf(LEASE_EXPIRY));
+      var lease = mock(AccountGameplayAdmissionLeaseEvidence.class);
+      when(lease.canonicalJson()).thenReturn("controlled-exact-lease");
+      var committed = mock(OperationEvidence.class);
+      when(committed.state()).thenReturn(State.COMMITTED);
+      when(committed.bindingDecisionId()).thenReturn(attempt.transitionId());
+      when(committed.originalLeaseEvidence()).thenReturn(lease);
+      when(f.leases.finalizeLease(any(), any(), any())).thenReturn(committed);
+      when(f.login.compactJwtBytes()).thenAnswer(ignored -> "controlled".getBytes(US_ASCII));
+      when(capacity.admissionAttemptId()).thenReturn(attempt.capacityAttemptId());
+      when(capacity.evidence()).thenReturn(mock(TenantCapacityAdmission.Evidence.class));
+      entitlement
+          .when(() -> RuntimePlayerAdmissionEntitlementEvidence.parseCanonical(any()))
+          .thenReturn(mock(RuntimePlayerAdmissionEntitlementEvidence.class));
+      when(result.transitionId()).thenReturn(attempt.transitionId());
+      when(result.finalSessionSha256()).thenReturn("a".repeat(64));
+      when(result.continuityExpiresAtMillis()).thenReturn(60_000L);
+      var read = mock(CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.FinalResult.class);
+      when(read.canonicalSessionSha256()).thenReturn("a".repeat(64));
+      when(read.continuityExpiresAtMillis()).thenReturn(60_000L);
+      when(f.reader.readOrdinaryAdmission(any(), any()))
+          .thenReturn(
+              new CanonicalGameplayOriginalNewFinalAdmissionReadRepository.OrdinaryAdmissionRead(
+                  read, candidate));
+      when(clock.millis()).thenReturn(1_000L);
+    }
+
+    org.mockito.stubbing.OngoingStubbing<
+            CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult>
+        exactFinal() {
+      return when(
+          f.coordinator.completeOriginalNew(
+              decision, "controlled", installation, 60_000L, LEASE_EXPIRY, capacity));
+    }
+
+    java.util.Optional<OrdinaryGameplayAdmissionOwner.Admitted> recover() {
+      return owner.recoverAdmitted(attempt, f.scope, f.join.requestId(), f.login, () -> true);
+    }
+
+    void loseFirstFinalReply() {
+      assertThatThrownBy(() -> owner.admit(attempt, f.join, f.login, () -> true))
+          .isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class);
+    }
+
+    void verifyFinalDispatches(int expected) {
+      verify(f.coordinator, times(expected))
+          .completeOriginalNew(any(), any(), any(), anyLong(), anyLong(), any());
+    }
+
+    @Override
+    public void close() {
+      execution.close();
+      entitlement.close();
+    }
+  }
+
+  @Test
+  void unresolvedFinalIsFinishedByRepeatingOnlyTheExactOriginalUnderItsLiveLease()
+      throws Exception {
+    try (var p = new PreparedFixture()) {
+      var lost = new IllegalStateException("FINAL reply lost");
+      var stillUncertain = new IllegalStateException("Account confirmation lost");
+      p.exactFinal().thenThrow(lost).thenThrow(stillUncertain).thenReturn(p.result);
+      p.loseFirstFinalReply();
+      // An expired menu or JOIN cannot matter to an original that was already dispatched.
+      when(p.f.scope.original()).thenThrow(new IllegalStateException("Original scope expired"));
+      assertThatThrownBy(p::recover)
+          .isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class)
+          .hasCause(stillUncertain);
+      when(p.clock.millis()).thenReturn(PreparedFixture.LEASE_EXPIRY - 1L);
+      var recovered = p.recover().orElseThrow();
+      assertThat(
+              p.owner
+                  .requireAdmitted(
+                      recovered, p.f.scope, p.f.join.requestId(), p.f.login, () -> true)
+                  .originalTransitionId())
+          .isEqualTo(p.attempt.transitionId());
+      // Once known, the retained result is reread and never dispatched again.
+      assertThat(p.recover()).isPresent();
+      p.verifyFinalDispatches(3);
+      assertThat(p.preparations).hasValue(1);
+      verify(p.f.bridge, times(1)).bridge(p.installation);
+      verify(p.f.leases, times(1)).finalizeLease(any(), any(), any());
+    }
+  }
+
+  @Test
+  void unresolvedFinalIsNeverRepeatedAfterItsLeaseOrForAnotherConnection() throws Exception {
+    try (var p = new PreparedFixture()) {
+      p.exactFinal().thenThrow(new IllegalStateException("FINAL reply lost")).thenReturn(p.result);
+      p.loseFirstFinalReply();
+      assertThatThrownBy(() ->
+              p.owner.recoverAdmitted(
+                  p.attempt, p.f.scope, p.f.join.requestId(), p.f.login, () -> false))
+          .isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() ->
+              p.owner.recoverAdmitted(
+                  p.attempt, p.f.scope, UUID.randomUUID(), p.f.login, () -> true))
+          .isInstanceOf(IllegalStateException.class);
+      when(p.clock.millis()).thenReturn(PreparedFixture.LEASE_EXPIRY);
+      assertThatThrownBy(p::recover)
+          .isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class)
+          .hasNoCause();
+      assertThat(p.owner.mayReplaceExpiredLocalAttempt(p.attempt)).isFalse();
+      p.verifyFinalDispatches(1);
+      verifyNoInteractions(p.f.reader);
+      when(p.clock.millis()).thenReturn(PreparedFixture.LEASE_EXPIRY + 300_000L);
+      assertThat(p.owner.mayReplaceExpiredLocalAttempt(p.attempt)).isTrue();
+    }
   }
 }

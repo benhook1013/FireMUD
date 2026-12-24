@@ -393,8 +393,9 @@ public final class AuthenticatedDirectTextCommandReceiver {
                   && connection.selectedScope == joined.scope();
       var pending = connection.ordinaryAttempt;
       // A retained final result uses final-session continuity, not an expiring lobby
-      // menu or second JOIN. An uncertain final dispatch instead requires exact owner
-      // recovery; never use an expired menu/new JOIN to recreate that original.
+      // menu or second JOIN. An uncertain final dispatch is finished here by its exact
+      // original owner while that lease lives; never use an expired menu/new JOIN to
+      // recreate that original.
       if (pending != null) {
         if (!request.worldSelector().equals(connection.ordinaryPlaySelector)) {
           return failure("INVALID_ARGUMENT", "Use the original joined world for PLAY");

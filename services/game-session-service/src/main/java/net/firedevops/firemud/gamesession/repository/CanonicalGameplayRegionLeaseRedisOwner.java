@@ -618,6 +618,11 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
   }
 
   void requireCurrent(LeaseGrant grant) {
+    if (!isCurrent(grant)) throw unavailable();
+  }
+
+  /** False only for an actual negative read; transport and script failures still throw. */
+  boolean isCurrent(LeaseGrant grant) {
     requireNoAmbientTransaction();
     long outcome =
         execute(
@@ -627,7 +632,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
             Objects.requireNonNull(grant, "grant"),
             0L,
             false);
-    if (outcome != 1L) throw unavailable();
+    if (outcome < 0L) throw unavailable();
+    return outcome == 1L;
   }
 
   /** Returns a conservative expiry only for the exact live grant on a bounded owner. */

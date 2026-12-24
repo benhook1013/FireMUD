@@ -129,15 +129,7 @@ public final class OrdinaryGameplayAdmissionOwner {
           attempt.capacity = capacity;
         }
         requireCurrent(attempt, join, login, current);
-        var result =
-            attempt.completeOnce(() ->
-                finalAdmission.completeOriginalNew(
-                    decision,
-                    jwt,
-                    prepared.regionInstallation(),
-                    sessionDurationMillis,
-                    decision.leaseExpiresAtEpochMillis().longValueExact(),
-                    attempt.capacity));
+        var result = attempt.completeOnce(() -> completeOriginal(attempt, jwt));
         // completeOnce retained the exact owner result before a possibly failed transport read.
         var admitted = new Admitted(attempt, result);
         requireAdmitted(admitted, join.scope(), join.requestId(), login, current);
@@ -203,7 +195,33 @@ public final class OrdinaryGameplayAdmissionOwner {
     }
   }
 
-  /** Recover only an already returned final result under the same live receiving connection. */
+  /** One exact invocation. Recovery repeats it with the same retained original inputs. */
+  private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult
+      completeOriginal(Attempt attempt, String jwt) {
+    var decision = attempt.prepared.decision();
+    return finalAdmission.completeOriginalNew(
+        decision,
+        jwt,
+        attempt.prepared.regionInstallation(),
+        sessionDurationMillis,
+        decision.leaseExpiresAtEpochMillis().longValueExact(),
+        attempt.capacity);
+  }
+
+  /**
+   * Returns the retained final result, or finishes this connection's own unresolved FINAL.
+   *
+   * <p>An unresolved FINAL is finished by repeating the exact original invocation while its Account
+   * lease lives. The coordinator, not this caller, decides what remains to be done: a PROVISIONAL
+   * original reuses its retained capacity outcome and dispatch and observes an already applied
+   * FINAL unchanged; a COMMITTED one confirms at Account first and then only reads the final
+   * session back. A SQL receipt alone is never treated as success. After the lease this always
+   * refuses: only the durable owners may settle the original, and the local latch waits for {@link
+   * #mayReplaceExpiredLocalAttempt}.
+   *
+   * <p>The short JOIN scope is not required again. It was current when this FINAL was dispatched,
+   * and the original lease now bounds the operation.
+   */
   public Optional<Admitted> recoverAdmitted(
       Attempt attempt,
       DirectTextAuthenticatedLobbyScope scope,
@@ -212,11 +230,28 @@ public final class OrdinaryGameplayAdmissionOwner {
       BooleanSupplier current) {
     synchronized (attempt) {
       requireBound(attempt, scope, joinRequestId, login, current);
-      attempt.requireNoUnknownFinalDispatch();
+      if (attempt.hasUnknownFinalDispatch()) finishUnresolvedFinal(attempt, login);
       if (attempt.result == null) return Optional.empty();
       var admitted = new Admitted(attempt, attempt.result);
       requireAdmitted(admitted, scope, joinRequestId, login, current);
       return Optional.of(admitted);
+    }
+  }
+
+  private void finishUnresolvedFinal(Attempt attempt, CanonicalGameplayLoginResult login) {
+    if (attempt.prepared == null
+        || attempt.capacity == null
+        || !attempt.leaseObserved
+        || clock.millis()
+            >= attempt.prepared.decision().leaseExpiresAtEpochMillis().longValueExact()) {
+      throw new RecoveryRequiredException();
+    }
+    byte[] credential = login.compactJwtBytes();
+    try {
+      String jwt = new String(credential, StandardCharsets.US_ASCII);
+      attempt.finishUnknownFinal(() -> completeOriginal(attempt, jwt));
+    } finally {
+      Arrays.fill(credential, (byte) 0);
     }
   }
 
@@ -371,8 +406,12 @@ public final class OrdinaryGameplayAdmissionOwner {
     // coordinator returns, this connection cannot independently prove the latter.
     // Do not start another final operation or infer success from that partial receipt.
     void requireNoUnknownFinalDispatch() {
+      if (hasUnknownFinalDispatch()) throw new RecoveryRequiredException();
+    }
+
+    private boolean hasUnknownFinalDispatch() {
       if (cancelled) throw unavailable();
-      if (finalDispatchStarted && result == null) throw new RecoveryRequiredException();
+      return finalDispatchStarted && result == null;
     }
 
     CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult completeOnce(
@@ -381,6 +420,19 @@ public final class OrdinaryGameplayAdmissionOwner {
       requireNoUnknownFinalDispatch();
       if (result != null) return result;
       finalDispatchStarted = true;
+      return retainResult(operation);
+    }
+
+    private void finishUnknownFinal(
+        Supplier<CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult>
+            sameOperation) {
+      if (!hasUnknownFinalDispatch()) throw unavailable();
+      retainResult(sameOperation);
+    }
+
+    private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult retainResult(
+        Supplier<CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult>
+            operation) {
       try {
         result = Objects.requireNonNull(operation.get());
         return result;
