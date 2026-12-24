@@ -423,6 +423,33 @@ class CanonicalGameplayRosterReferencePostgresIntegrationTest {
   }
 
   @Test
+  void endedJoinCanLeaveUnfinishedOriginalWithoutBlockingNewAttempt() {
+    var original = request();
+    var retained = transaction.execute(ignored -> repository.begin(original));
+    var row = retainedRow(original);
+    // A disconnected original must remain retained, not be declared terminal or deleted.
+    var next =
+        original.toBuilder()
+            .setOperationUuid(UUID.randomUUID().toString())
+            .setSessionUuid(UUID.randomUUID().toString())
+            .build();
+    var nextReservation = transaction.execute(ignored -> repository.begin(next));
+    assertThat(nextReservation.getCanonicalRosterReceipt()).isEmpty();
+    assertThat(nextReservation.getTerminalOutcome()).isEmpty();
+    assertThat(retainedRow(original)).isEqualTo(row);
+    var replayOriginal = transaction.execute(ignored -> repository.begin(original));
+    var replayNext = transaction.execute(ignored -> repository.begin(next));
+    assertThat(replayOriginal).isEqualTo(retained);
+    assertThat(replayNext).isEqualTo(nextReservation);
+    assertThatThrownBy(() ->
+            transaction.execute(ignored ->
+                repository.begin(
+                    original.toBuilder().setSessionUuid(next.getSessionUuid()).build())))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("CONFLICT");
+  }
+
+  @Test
   void originalIntentAndReceiptReplayWithoutMutationAndRemainProtected() {
     var request = request();
     var original = transaction.execute(ignored -> repository.begin(request));

@@ -3,15 +3,21 @@ package net.firedevops.firemud.accountservice.service.session;
 import java.time.Clock;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
+import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
+import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
+import net.firedevops.firemud.common.authoring.DevOperatorCustodyGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.DevOperatorTerminal;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
+import net.firedevops.firemud.common.authoring.PreseededAssignmentOperationCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import org.jooq.DSLContext;
@@ -76,6 +82,34 @@ final class AccountDevOperatorAuthority {
       DevOperatorAction action,
       byte[] canonicalRequest,
       byte[] ownerRequest) {
+    return claim(compactJwt, environment, action, canonicalRequest, ownerRequest, null);
+  }
+
+  DevOperatorCustody claimFirstWalkAssignment(
+      String compactJwt,
+      CapturedEnvironmentBoundary environment,
+      DevOperatorAction action,
+      byte[] canonicalRequest,
+      byte[] ownerRequest,
+      DevInitialDraftCreationReceipt birth) {
+    if (action.kind() != DevOperatorAction.Kind.ASSIGN_PRESEEDED
+        || !action.actorAccountId().equals(action.targetAccountId())) throw unavailable();
+    return claim(
+        compactJwt,
+        environment,
+        action,
+        canonicalRequest,
+        ownerRequest,
+        Objects.requireNonNull(birth));
+  }
+
+  private DevOperatorCustody claim(
+      String compactJwt,
+      CapturedEnvironmentBoundary environment,
+      DevOperatorAction action,
+      byte[] canonicalRequest,
+      byte[] ownerRequest,
+      DevInitialDraftCreationReceipt firstWalkBirth) {
     outsideSql();
     Objects.requireNonNull(action);
     byte[] canonical = boundedCopy(canonicalRequest);
@@ -89,6 +123,25 @@ final class AccountDevOperatorAuthority {
         current -> {
           requireActor(action, current);
           requireCompletedTenant(action);
+          if (firstWalkBirth != null) {
+            var actual = firstWalkBirthInTransaction();
+            if (!Arrays.equals(actual.canonicalBytes(), firstWalkBirth.canonicalBytes())
+                || !actual.target().canonicalVersionId().equals(action.targetVersionId())
+                || !actual.target().canonicalTenantId().equals(action.tenantId())
+                || !actual.request().action().actorAccountId().equals(action.actorAccountId())
+                || !actual
+                    .request()
+                    .action()
+                    .tenantCreationOperationId()
+                    .equals(action.tenantCreationOperationId())
+                || !actual
+                    .request()
+                    .action()
+                    .tenantCreationReceiptDigest()
+                    .equals(action.tenantCreationReceiptDigest())) {
+              throw unavailable();
+            }
+          }
           List<SourceEvidence> sources = current.source().sources();
           fences.lockProducerSourcesNowait(sources);
           Stored original = readByOperation(action.operatorOperationId());
@@ -169,7 +222,7 @@ final class AccountDevOperatorAuthority {
    * Account-local authenticated creator lookup. Historical custody never grants a new dispatch,
    * extends an existing grant, or releases a source hold. The target still checks currentness.
    */
-  java.util.Optional<DevOperatorCustody> readLocalCustody(
+  Optional<DevOperatorCustody> readLocalCustody(
       String compactJwt,
       CapturedEnvironmentBoundary environment,
       DevOperatorAction action,
@@ -189,11 +242,11 @@ final class AccountDevOperatorAuthority {
           requireActor(action, current);
           requireCompletedTenant(action);
           Stored original = readByOperation(action.operatorOperationId());
-          if (original == null) return java.util.Optional.empty();
+          if (original == null) return Optional.empty();
           requireExact(original, action);
           if (!Arrays.equals(original.canonicalRequest(), canonical)
               || !Arrays.equals(original.ownerRequest(), wire)) throw unavailable();
-          return java.util.Optional.of(custody(original));
+          return Optional.of(custody(original));
         });
   }
 
@@ -213,6 +266,124 @@ final class AccountDevOperatorAuthority {
           if (!stored.grant().action().requestDigest().equals(requestDigest)) throw unavailable();
           return custody(stored);
         }));
+  }
+
+  /** Read only this dedicated install's unique actual settled birth and initial Draft. */
+  DevInitialDraftCreationReceipt firstWalkBirth() {
+    outsideSql();
+    AccountDevOperatorInvocation.requireCurrent();
+    return Objects.requireNonNull(transactions.execute(status -> firstWalkBirthInTransaction()));
+  }
+
+  private DevInitialDraftCreationReceipt firstWalkBirthInTransaction() {
+    // Count BOTH owner families before matching. A second settled creation or Draft
+    // cannot be hidden by a filter on the selected tenant. Dedicated install only.
+    var row =
+        dsl.fetchOne(
+            """
+            WITH births AS (
+                SELECT c.creation_operation_id,c.tenant_uuid,c.result_digest,c.result_payload,
+                       i.initiating_account_uuid
+                FROM account_dev_nonpaid_tenant_creation_completions c
+                JOIN account_tenant_creation_original_intents i ON i.request_id=c.intent_request_id
+                WHERE i.target_namespace='playable-dev' LIMIT 2),
+              drafts AS (
+                SELECT o.operator_operation_id,o.tenant_creation_operation_id,o.tenant_uuid,
+                       o.actor_account_uuid,o.tenant_creation_receipt_digest
+                FROM account_dev_operator_operations o
+                JOIN account_dev_operator_settlements s USING (operator_operation_id)
+                WHERE o.kind='CREATE_DRAFT' AND s.outcome='COMMITTED' LIMIT 2)
+            SELECT b.result_payload,b.result_digest,d.operator_operation_id
+            FROM births b CROSS JOIN drafts d
+            WHERE (SELECT count(*) FROM births)=1 AND (SELECT count(*) FROM drafts)=1
+              AND b.creation_operation_id=d.tenant_creation_operation_id
+              AND b.tenant_uuid=d.tenant_uuid AND b.initiating_account_uuid=d.actor_account_uuid
+              AND b.result_digest=d.tenant_creation_receipt_digest
+            """);
+    if (row == null
+        || !row.get("result_digest", String.class)
+            .equals(DevOperatorAction.sha256(row.get("result_payload", byte[].class))))
+      throw unavailable();
+    var stored = requireStored(readByOperation(row.get("operator_operation_id", UUID.class)));
+    if (stored.grant().action().kind() != DevOperatorAction.Kind.CREATE_DRAFT
+        || stored.terminal() == null
+        || stored.terminal().outcome() != DevOperatorCustody.Outcome.COMMITTED) throw unavailable();
+    var receipt = DevInitialDraftCreationGrpcCodec.decodeReceipt(stored.terminal().receiptBytes());
+    if (receipt.schemaVersion() != 2
+        || !receipt.request().action().equals(stored.grant().action())
+        || !receipt.originalGrantDigest().equals(stored.grant().digest())
+        || !receipt.digest().equals(stored.terminal().receiptDigest())
+        || !Arrays.equals(receipt.request().canonicalBytes(), stored.ownerRequest()))
+      throw unavailable();
+    requireCompletedTenant(stored.grant().action());
+    return receipt;
+  }
+
+  /** Operator-only preflight, no grant or receipt exposed before actual primary authentication. */
+  Optional<PreseededAssignmentOperationCodec.Result> findFirstWalkAssignment(UUID operation) {
+    outsideSql();
+    AccountDevOperatorInvocation.requireCurrent();
+    return Objects.requireNonNull(
+        transactions.execute(status -> {
+          var stored = readByOperation(operation);
+          return stored == null ? Optional.empty() : Optional.of(assignmentOperation(stored));
+        }));
+  }
+
+  PreseededAssignmentOperationCodec.Result readCreatorAssignment(
+      String jwt,
+      CapturedEnvironmentBoundary environment,
+      DevOperatorAction action,
+      byte[] canonical,
+      byte[] wire) {
+    AccountDevOperatorInvocation.requireCurrent();
+    var local =
+        readLocalCustody(jwt, environment, action, canonical, wire)
+            .orElseThrow(AccountDevOperatorAuthority::unavailable);
+    return Objects.requireNonNull(
+        transactions.execute(status -> {
+          var stored = requireStored(readByOperation(action.operatorOperationId()));
+          requireExact(stored, action);
+          if (!custody(stored).equals(local)) throw unavailable();
+          if (!Arrays.equals(stored.ownerRequest(), wire)) throw unavailable();
+          return assignmentOperation(stored);
+        }));
+  }
+
+  /** Narrow read-only existing assignment for actual Game Session. Never changes custody. */
+  PreseededAssignmentOperationCodec.Result readPreseededOperation(UUID operationId) {
+    outsideSql();
+    var peer = GrpcPeerIdentity.current();
+    if (peer == null
+        || !"spiffe://firemud/ns/playable-dev/sa/game-session-service".equals(peer.uri())
+        || SessionContext.hasAuthenticatedCallerContext()
+        || SessionContext.isInternalService()
+        || SessionContext.getServiceName() != null
+        || SessionContext.getServiceInstanceId() != null
+        || operationId == null
+        || operationId.equals(new UUID(0, 0))) throw unavailable();
+    return Objects.requireNonNull(
+        transactions.execute(
+            status -> assignmentOperation(requireStored(readByOperation(operationId)))));
+  }
+
+  private PreseededAssignmentOperationCodec.Result assignmentOperation(Stored stored) {
+    var action = stored.grant().action();
+    if (action.kind() != DevOperatorAction.Kind.ASSIGN_PRESEEDED) throw unavailable();
+    var held = custody(stored);
+    // An expired order stays readable: Entity refuses to apply it but may still settle one it
+    // already applied.
+    if (held.outcome() == DevOperatorCustody.Outcome.NOT_APPLIED) throw unavailable();
+    readback.requireExactRequest(
+        action, stored.canonicalRequest().clone(), stored.ownerRequest().clone());
+    return PreseededAssignmentOperationCodec.fromStored(
+        action,
+        stored.ownerRequest().clone(),
+        stored.grant().digest(),
+        stored.grant().validBeforeEpochMillis(),
+        held.outcome(),
+        stored.terminal() == null ? null : stored.terminal().receiptBytes(),
+        stored.terminal() == null ? null : stored.terminal().receiptDigest());
   }
 
   /** Existing committed source-order hold plus genuine current original token/readback. */
@@ -322,7 +493,7 @@ final class AccountDevOperatorAuthority {
         || !current
             .source()
             .scopedRoles()
-            .equals(java.util.Map.of(action.tenantId().toString(), List.of("tenantAdmin"))))
+            .equals(Map.of(action.tenantId().toString(), List.of("tenantAdmin"))))
       throw unavailable();
   }
 
@@ -345,8 +516,7 @@ final class AccountDevOperatorAuthority {
             row.get("target_version_uuid", UUID.class),
             row.get("tenant_creation_receipt_digest", String.class),
             row.get("request_digest", String.class),
-            net.firedevops.firemud.common.authoring.DevOperatorCustodyGrpcCodec.decodeAction(
-                    row.get("action_bytes", byte[].class))
+            DevOperatorCustodyGrpcCodec.decodeAction(row.get("action_bytes", byte[].class))
                 .schemaVersion());
     var grant =
         new DevOperatorGrant(

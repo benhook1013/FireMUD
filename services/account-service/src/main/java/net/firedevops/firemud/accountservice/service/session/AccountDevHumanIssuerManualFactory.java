@@ -10,6 +10,7 @@ import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.AccountDraftSourceCompositionService;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
+import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
 import net.firedevops.firemud.accountservice.client.GameDesignOriginalTenantCreationOutcomeClient;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
@@ -113,6 +114,7 @@ final class AccountDevHumanIssuerManualFactory {
 
   /**
    * Actual initial human phases only; explicit unstarted listener and file-backed owner channels.
+   * The first-character methods register only when the caller supplies the published-realm source.
    */
   static HumanListener openUnstarted(
       boolean enabled,
@@ -132,7 +134,8 @@ final class AccountDevHumanIssuerManualFactory {
       GrpcChannelFactory channels,
       CommonGrpcClientProperties accountWorkloadMtls,
       String initialDraftEndpoint,
-      String deliveryEndpoint)
+      String deliveryEndpoint,
+      CanonicalGameplayAdmissionDecisionReadClient assignmentSource)
       throws SSLException {
     OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
         enabled, namespace, privateAddress);
@@ -170,7 +173,16 @@ final class AccountDevHumanIssuerManualFactory {
               transactions);
       var runner =
           new AccountDevHumanAuthoringPhaseRunner(
-              enabled, namespace, owners.issuer(), owners.reauthentication(), terms, driver);
+              enabled,
+              namespace,
+              owners.issuer(),
+              owners.reauthentication(),
+              terms,
+              driver,
+              assignmentSource == null
+                  ? null
+                  : new AccountDevFirstWalkAssignmentOwner(
+                      enabled, namespace, operator, terms, assignmentSource));
       var server =
           AccountDevHumanOperatorRpcRegistration.createUnstarted(
               enabled, namespace, privateAddress, keys, dedicatedOperatorOnlyTrust, runner);

@@ -153,7 +153,7 @@ public final class CanonicalPreseededActorAssignmentClient
     requireDigest(request.getMutationIntentDigest(), "mutation_intent_digest");
   }
 
-  private static void requireResponse(
+  static void requireResponse(
       AssignPreseededActorRequest request, AssignPreseededActorResponse response) {
     if (response == null
         || response.getSchemaVersion() != request.getSchemaVersion()
