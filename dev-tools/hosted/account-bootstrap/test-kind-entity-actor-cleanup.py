@@ -93,6 +93,119 @@ class Retirement(unittest.TestCase):
             # The only cleanup receipt is emitted after independent physical disposal in complete_cleanup.
             self.assertFalse((root / "smoke-cleanup-receipt.json").exists())
 
+    def test_resume_pending_entity_proof_requires_exact_original_owner(self):
+        import kind_smoke_scope as smoke_scope
+        import run_installed_smoke as runner
+
+        for stage in (
+            "pending", "proof-retained", "changed-owner", "missing-owner",
+            "insecure-kubeconfig", "symlink-kubeconfig", "missing-placement",
+        ):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                cluster = "firemud-play-01234567"
+                scope = {
+                    "cluster": cluster, "directory": str(root), "node": cluster + "-control-plane",
+                    "containerId": "f" * 64, "nodeUid": str(UUID(int=1)), "namespaceUid": str(UUID(int=2)),
+                }
+                opened = {
+                    "fixture": cluster, "artifactDigest": "sha256:" + "d" * 64,
+                    "operation": str(UUID(int=3)), "outcome": "committed",
+                }
+                terminated = {
+                    **opened, "operation": str(UUID(int=4)), "outcome": "terminated",
+                    "placementCleanupRequired": True,
+                }
+                placed = {key: terminated[key] for key in ("operation", "artifactDigest", "fixture")}
+                placed["outcome"] = "verified"
+                grant, _ = sample()
+                grant["expectedTarget"]["fixturePolicySeal"]["operationUuid"] = opened["operation"]
+                identity = {
+                    "postgres": {"pod": "retained-pod", "container": "retained-container"},
+                    "sql": {"role": 11, "database": 22, "system": "33"},
+                }
+                intent = {
+                    "schema": "firemud.installed-fixture-entity-state/v1", "fixture": cluster,
+                    "nodeUid": scope["nodeUid"], "namespaceUid": scope["namespaceUid"], "grant": grant,
+                    "owner": identity,
+                }
+                if stage == "missing-owner":
+                    intent.pop("owner")
+                proof = {
+                    "intent": intent, "disposition": "ABSENT", "publicSchemaUsageViaPublic": False,
+                    "rowDigest": "sha256:" + "a" * 64,
+                }
+                for name, record in (
+                    ("scope.json", scope), ("first-open-terminal-receipt.json", opened),
+                    ("first-open-termination-receipt.json", terminated),
+                    ("first-open-placement-cleanup-receipt.json", placed),
+                    ("entity-actor-state-intent.json", intent),
+                ):
+                    runner.publish_cleanup_record(root / name, record)
+                if stage == "missing-placement":
+                    (root / "first-open-placement-cleanup-receipt.json").unlink()
+                kubeconfig = root / "kubeconfig"
+                kubeconfig.write_text("inert original config")
+                kubeconfig.chmod(0o644 if stage == "insecure-kubeconfig" else 0o600)
+                if stage == "symlink-kubeconfig":
+                    target = root / "other-config"
+                    kubeconfig.rename(target)
+                    kubeconfig.symlink_to(target)
+                if stage == "proof-retained":
+                    runner.publish_cleanup_record(root / "entity-actor-cleanup-proof.json", proof)
+                volume = {"Name": "inert"}
+
+                def capture(expected, root=root, scope=scope, proof=proof, volume=volume):
+                    self.assertEqual(expected, scope)
+                    self.assertEqual(runner.read_cleanup_record(root / "entity-actor-cleanup-proof.json"), proof)
+                    return volume
+
+                def dispose(expected, pin, root=root, scope=scope, volume=volume):
+                    self.assertEqual((expected, pin), (scope, volume))
+                    self.assertEqual(runner.read_cleanup_record(root / "smoke-cleanup-intent.json")["volume"], volume)
+
+                observed = {**identity, "sql": {**identity["sql"], "role": 99}} if stage == "changed-owner" else identity
+                with (
+                    patch.object(cleanup, "_identity", return_value=observed) as read_identity,
+                    patch.object(cleanup, "fence_entity", return_value=proof) as fence,
+                    patch.object(smoke_scope, "capture_cleanup_volume", side_effect=capture) as pin,
+                    patch.object(smoke_scope, "delete_completed_smoke_scope", side_effect=dispose) as delete,
+                    patch.object(smoke_scope, "verify_smoke_scope_disposed") as verify,
+                ):
+                    if stage == "pending":
+                        failure = RuntimeError("retained writer still unavailable")
+                        fence.side_effect = failure
+                        with self.assertRaises(runner.PlacementCleanupPending) as pending:
+                            runner.complete_cleanup(root)
+                        self.assertIs(pending.exception.__cause__, failure)
+                        pin.assert_not_called()
+                        delete.assert_not_called()
+                        fence.side_effect = None
+                    if stage not in {"pending", "proof-retained"}:
+                        with self.assertRaises(runner.PlacementCleanupPending):
+                            runner.complete_cleanup(root)
+                        if stage != "changed-owner":
+                            read_identity.assert_not_called()
+                        fence.assert_not_called()
+                        pin.assert_not_called()
+                        delete.assert_not_called()
+                        verify.assert_not_called()
+                        continue
+                    runner.complete_cleanup(root)
+                    live = read_identity.call_args.args[0]
+                    self.assertEqual(live.kubectl("get", "pod", "postgres"), (
+                        "kubectl", "--kubeconfig", str(kubeconfig), "--context", "kind-" + cluster,
+                        "--namespace", "dev", "get", "pod", "postgres",
+                    ))
+                    self.assertEqual(live.container_id, scope["containerId"])
+                    self.assertEqual(live.node_uid, scope["nodeUid"])
+                    self.assertEqual(live.namespace_uid, scope["namespaceUid"])
+                    self.assertEqual(fence.call_count, 2 if stage == "pending" else 0)
+                    pin.assert_called_once_with(scope)
+                    delete.assert_called_once_with(scope, volume)
+                    verify.assert_called_once_with(scope, volume)
+                    self.assertTrue(runner.read_cleanup_record(root / "smoke-cleanup-receipt.json")["disposed"])
+
     def test_queries_close_every_bracket(self):
         # The other tests replace the database call, so they never parse this SQL.
         for query in (cleanup._IDENT, cleanup._FENCE, cleanup._EFFECTIVE, cleanup._rows_query()):

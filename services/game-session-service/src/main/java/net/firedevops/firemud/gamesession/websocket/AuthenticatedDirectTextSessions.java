@@ -17,7 +17,6 @@ import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
-import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
@@ -202,6 +201,29 @@ public final class AuthenticatedDirectTextSessions {
       }
     }
 
+    /** Revokes this live connection's LOGIN custody, not a durable gameplay binding. */
+    public void logout() {
+      requireExternalLifecycle();
+      requireNoOrdinaryAttempt();
+      if (!lifetime.writeLock().tryLock()) throw unavailable();
+      try {
+        requireLive();
+        var owned = outcome;
+        outcome = null;
+        menu = null;
+        selectedScope = null;
+        joinedFixture = null;
+        admittedFixture = null;
+        fixtureAttempt.set(null);
+        joinedOrdinary = null;
+        ordinaryPlaySelector = null;
+        if (owned != null) owned.close();
+        requireLive();
+      } finally {
+        lifetime.writeLock().unlock();
+      }
+    }
+
     /** Borrows the genuine installed result and pins this exact transport for the entire action. */
     public <T> T withLogin(
         BiFunction<InitialGameplayLoginAttemptCoordinates, CanonicalGameplayLoginResult, T>
@@ -252,11 +274,6 @@ public final class AuthenticatedDirectTextSessions {
       return fixtureAttempt.get() != null;
     }
 
-    boolean matchesFixtureTarget(CanonicalPlayableTarget target) {
-      var attempt = fixtureAttempt.get();
-      return attempt == null || attempt.matchesOriginalTarget(target);
-    }
-
     InstalledFixtureOriginalNewCandidate.Attempt fixtureAttempt(JoinedFixture joined) {
       requireLive();
       var attempt =
@@ -299,24 +316,6 @@ public final class AuthenticatedDirectTextSessions {
           joinedOrdinary = null;
           selectedScope = null;
         }
-      } finally {
-        lifetime.writeLock().unlock();
-      }
-    }
-
-    void logoutUnadmittedOrdinary() {
-      requireNoOrdinaryAttempt();
-      if (!lifetime.writeLock().tryLock()) throw unavailable();
-      try {
-        requireLive();
-        if (outcome != null) {
-          outcome.close();
-          outcome = null;
-        }
-        menu = null;
-        selectedScope = null;
-        joinedOrdinary = null;
-        ordinaryPlaySelector = null;
       } finally {
         lifetime.writeLock().unlock();
       }

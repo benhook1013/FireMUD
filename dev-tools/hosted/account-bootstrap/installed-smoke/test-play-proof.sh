@@ -199,12 +199,44 @@ chmod +x "$scratch/gradle" "$scratch/queue"
 export HEAVY_JOB_RUNNER=$scratch/queue
 export FIREMUD_PLAY_BASE_IMAGE=ghcr.io/benhook1013/firemud-base@sha256:fixture FIREMUD_PLAY_BASE_SOURCE=$head
 printf '%s sha256:base %s\n' "$FIREMUD_PLAY_BASE_IMAGE" "$head" > "$images"
+# Refuse unignored in-checkout output before creating it or joining the queue.
+reject_build_dir() {
+    local path=$1 out
+    if out=$(cd "$repo" && bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build "$path" 2>&1); then
+        echo "FAIL: unignored output accepted: $path" >&2; exit 1
+    fi
+    [[ $out == *"RUN_DIR must be outside the checkout or an ignored directory"* ]] || {
+        printf 'FAIL: unexpected output-directory error: %s\n' "$out" >&2; exit 1;
+    }
+    [[ ! -e $FAKE_SESSION_LOG ]]
+}
+reject_build_dir "$repo/unignored"
+[[ ! -e $repo/unignored ]]
+reject_build_dir "$repo/./unignored"
+reject_build_dir "."
+mkdir "$repo/empty-unignored"
+reject_build_dir "empty-unignored"
+[[ -z $(find "$repo/empty-unignored" -mindepth 1 -print) ]]
+ln -s "$repo" "$scratch/repo-alias"
+reject_build_dir "$scratch/repo-alias/unignored"
+[[ ! -e $repo/unignored ]]
+
 (cd "$repo" && bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build "$scratch/qualified")
 [[ $(grep -c '^queue$' "$FAKE_SESSION_LOG") -eq 1 ]]
 [[ $(grep -c '^gradle ' "$FAKE_SESSION_LOG") -eq 2 ]]
 [[ $(grep -c '^docker ' "$FAKE_SESSION_LOG") -eq 11 ]]
 [[ $(awk 'NF == 2 {print $2}' "$FAKE_SESSION_LOG" | sort -u | wc -l) -eq 1 ]]
 [[ $(cat "$scratch/qualified/build.json") == "$head" ]]
+# An already-ignored output path remains valid, including a symlink to it.
+rm "$FAKE_SESSION_LOG"
+ln -s "$repo/.gradle" "$scratch/ignored-alias"
+(cd "$repo" && bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build "$scratch/ignored-alias/qualified")
+[[ $(grep -c '^queue$' "$FAKE_SESSION_LOG") -eq 1 ]]
+[[ $(grep -c '^gradle ' "$FAKE_SESSION_LOG") -eq 2 ]]
+[[ $(grep -c '^docker ' "$FAKE_SESSION_LOG") -eq 11 ]]
+[[ $(cat "$repo/.gradle/qualified/build.json") == "$head" ]]
+[[ -z $(git -C "$repo" status --porcelain) ]]
+
 unset HEAVY_JOB_RUNNER
 
 # A counterfeit inherited flag must not start the build.

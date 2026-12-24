@@ -10,8 +10,8 @@
 #                                 fresh cluster, players and clean-up check
 #
 # `run` accepts only images that `build` made from the same commit: the
-# checkout must still be clean at that commit, and every image must still have
-# the recorded ID and carry the commit as its source label.
+# checkout must still be clean at that commit and every image must carry its
+# recorded ID and source label. RUN_DIR must be outside the checkout or ignored.
 #
 # Environment:
 #   FIREMUD_PLAY_BASE_IMAGE   build: pinned base, ghcr.io/benhook1013/firemud-base@sha256:...
@@ -46,6 +46,22 @@ services=(
 fail() {
     printf 'play-proof: %s\n' "$1" >&2
     exit 1
+}
+
+# Canonicalize before checking the checkout: an external symlink can lead inside
+# it, and a non-existent directory still needs to be ignored before we write.
+require_output_directory() {
+    local checkout relative tracked
+    checkout=$(realpath -e -- "$root") || fail "cannot resolve checkout"
+    run_directory=$(realpath -m -- "$run_directory") || fail "cannot resolve RUN_DIR"
+    [[ $run_directory != "$checkout" ]] || fail "RUN_DIR must be outside the checkout or an ignored directory"
+    if [[ $run_directory == "$checkout/"* ]]; then
+        relative=${run_directory#"$checkout/"}
+        tracked=$(git ls-files -- ":(literal)$relative/") || fail "cannot check RUN_DIR tracked paths"
+        if [[ -n $tracked ]] || ! git check-ignore --quiet -- "./$relative/"; then
+            fail "RUN_DIR must be outside the checkout or an ignored directory"
+        fi
+    fi
 }
 
 clean_head() {
@@ -203,6 +219,7 @@ case $stage in
     build)
         ci=${CI:-}
         [[ $# -eq 0 ]] || usage
+        require_output_directory
         # Own one local resource session for Gradle AND Docker. An inherited
         # descriptor must be verified, never accepted as an environment flag.
         if [[ -n ${FIREMUD_LOCAL_RESOURCE_SESSION_FD+x} ]]; then
@@ -212,6 +229,6 @@ case $stage in
                 bash "$root/dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh" build "$run_directory"
         fi
         build ;;
-    run) run "$@" ;;
+    run) require_output_directory; run "$@" ;;
     *) usage ;;
 esac
