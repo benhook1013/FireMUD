@@ -141,8 +141,7 @@ public class CommonSecurityAutoConfiguration {
       @Qualifier("jwtUtil") JwtUtil jwtUtil,
       GrpcAuthProperties props,
       ObjectProvider<WorkloadGrpcMethods> workloadMethods) {
-    return new AuthTokenInterceptor(
-        jwtUtil, WorkloadGrpcMethods.tokenless(props, workloadMethods));
+    return new AuthTokenInterceptor(jwtUtil, WorkloadGrpcMethods.tokenless(props, workloadMethods));
   }
 
   private String initialSecret(JwtAuthProperties props, Environment environment) {
