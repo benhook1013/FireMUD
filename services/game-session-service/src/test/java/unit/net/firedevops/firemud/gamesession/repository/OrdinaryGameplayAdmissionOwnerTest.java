@@ -577,6 +577,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
                   read, candidate, f.issuerOperation));
       f.issuerOpenFor(candidate);
       when(clock.millis()).thenReturn(1_000L);
+      when(clock.instant()).thenAnswer(call -> Instant.ofEpochMilli(clock.millis()));
     }
 
     org.mockito.stubbing.OngoingStubbing<
