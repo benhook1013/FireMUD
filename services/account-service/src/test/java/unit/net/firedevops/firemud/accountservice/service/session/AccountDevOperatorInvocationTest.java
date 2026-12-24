@@ -3,8 +3,10 @@ package net.firedevops.firemud.accountservice.service.session;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -26,6 +28,7 @@ import java.util.UUID;
 import javax.net.ssl.SSLSession;
 import net.firedevops.firemud.account.v1.DevHumanAcceptCreatorTermsRequest;
 import net.firedevops.firemud.account.v1.DevHumanAcceptCreatorTermsResponse;
+import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
 import net.firedevops.firemud.account.v1.DevHumanPrimary;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsRequest;
@@ -35,6 +38,7 @@ import net.firedevops.firemud.account.v1.DevHumanRegisterFirstHumanResponse;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -148,6 +152,17 @@ class AccountDevOperatorInvocationTest {
             .build();
     for (var invalid :
         List.of(
+            valid.toBuilder()
+                .setReauthenticationRequestId(0, valid.getCreationOperationId(0))
+                .build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "").build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "k".repeat(37)).build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "界".repeat(13)).build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "é".repeat(19)).build(),
+            valid.toBuilder().setSourceGameTenantKey(0, " padded ").build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "key\0with-nul").build(),
+            valid.toBuilder().setName(0, "n".repeat(101)).build(),
+            valid.toBuilder().addDescription("d".repeat(256)).build(),
             valid.toBuilder().setDraftNotes(0, "  ").build(),
             valid.toBuilder().setWorldDisplayName(0, "Two\0Room").build())) {
       StreamObserver<DevHumanTenantResponse> out = mock(StreamObserver.class);
@@ -169,19 +184,61 @@ class AccountDevOperatorInvocationTest {
         .thenReturn(
             new AccountDevAuthoringPhaseDriver.TenantPhase(
                 AccountTenantCreationCoordinator.State.PENDING, null));
-    StreamObserver<DevHumanTenantResponse> validOut = mock(StreamObserver.class);
-    interceptor.interceptCall(
-        call,
-        new Metadata(),
-        (ignored, headers) -> {
-          service.createTenant(valid, validOut);
-          return new ServerCall.Listener<>() {};
-        });
-    verify(runner).createTenant(any(), any(), eq("test-recent"));
-    var response = ArgumentCaptor.forClass(DevHumanTenantResponse.class);
-    verify(validOut).onNext(response.capture());
-    assertThat(response.getValue().getStateList()).containsExactly("PENDING");
-    verify(validOut).onCompleted();
+    for (var key : List.of("dev-tenant", "界".repeat(12), "é".repeat(18))) {
+      StreamObserver<DevHumanTenantResponse> validOut = mock(StreamObserver.class);
+      interceptor.interceptCall(
+          call,
+          new Metadata(),
+          (ignored, headers) -> {
+            service.createTenant(
+                valid.toBuilder().setSourceGameTenantKey(0, key).build(), validOut);
+            return new ServerCall.Listener<>() {};
+          });
+      verify(runner)
+          .createTenant(
+              any(),
+              argThat(original -> key.equals(original.sourceGameTenantKey())),
+              eq("test-recent"));
+      var response = ArgumentCaptor.forClass(DevHumanTenantResponse.class);
+      verify(validOut).onNext(response.capture());
+      assertThat(response.getValue().getStateList()).containsExactly("PENDING");
+      verify(validOut).onCompleted();
+    }
+
+    for (var failure :
+        List.of(
+            new AuthenticationException(
+                AuthenticationErrorCodes.INVALID_CREDENTIALS, "private owner detail"),
+            new AuthenticationException(
+                AuthenticationErrorCodes.ACCOUNT_LOCKED, "private owner detail"),
+            new AuthenticationException(
+                AuthenticationErrorCodes.UNAVAILABLE, "private owner detail"),
+            new IllegalStateException("private owner detail"))) {
+      doThrow(failure).when(runner).createTenant(any(), any(), eq("test-recent"));
+      StreamObserver<DevHumanTenantResponse> deniedOut = mock(StreamObserver.class);
+      interceptor.interceptCall(
+          call,
+          new Metadata(),
+          (ignored, headers) -> {
+            service.createTenant(valid, deniedOut);
+            return new ServerCall.Listener<>() {};
+          });
+      var error = ArgumentCaptor.forClass(Throwable.class);
+      verify(deniedOut).onError(error.capture());
+      var status = Status.fromThrowable(error.getValue());
+      boolean denied =
+          failure instanceof AuthenticationException auth
+              && !AuthenticationErrorCodes.UNAVAILABLE.equals(auth.getCode());
+      assertThat(status.getCode())
+          .isEqualTo(denied ? Status.Code.UNAUTHENTICATED : Status.Code.UNAVAILABLE);
+      assertThat(status.getDescription())
+          .isEqualTo(
+              denied
+                  ? "Developer authoring authentication failed"
+                  : "Exact developer authoring phase unavailable");
+      verify(deniedOut, never()).onNext(any());
+      verify(deniedOut, never()).onCompleted();
+    }
   }
 
   @Test

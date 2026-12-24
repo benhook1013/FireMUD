@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -11,10 +13,31 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.google.protobuf.ByteString;
+import io.grpc.Attributes;
+import io.grpc.Grpc;
+import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
+import io.grpc.ServerCall;
+import io.grpc.Status;
+import io.grpc.stub.StreamObserver;
+import java.net.InetSocketAddress;
+import java.security.cert.X509Certificate;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
+import javax.net.ssl.SSLSession;
+import net.firedevops.firemud.account.AuthenticationErrorCodes;
+import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
+import net.firedevops.firemud.account.v1.DevHumanDeliverInitialDraftSourceRequest;
+import net.firedevops.firemud.account.v1.DevHumanInitialDraftRequest;
+import net.firedevops.firemud.account.v1.DevHumanInitialDraftResponse;
+import net.firedevops.firemud.account.v1.DevHumanPrimary;
 import net.firedevops.firemud.accountservice.client.GameDesignOriginalTenantCreationOutcomeClient;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevInitialDraftOutcome;
@@ -29,6 +52,7 @@ import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.transaction.PlatformTransactionManager;
 
 /** Controlled phase ordering only, not real authorization or retained World proof. */
@@ -109,6 +133,149 @@ class AccountDevInitialSourceDeliveryTest {
         .isInstanceOf(AccountDevAuthoringPhaseDriver.InitialDraftNotApplied.class);
     assertThat(f.driver.resumeInitialDraft("creator", request)).isEqualTo(f.initial);
     f.noNewOwnerWrites();
+  }
+
+  @Test
+  void authenticatedDraftAndDeliveryDistinguishCredentialDenialFromUnknownOwnerFailure()
+      throws Exception {
+    var initial = new Fixture().initial;
+    var runner = mock(AccountDevHumanAuthoringPhaseRunner.class);
+    var service = new AccountDevHumanOperatorRpcRegistration.OperatorService(runner);
+    var draft = draftWire(initial);
+    var delivery =
+        DevHumanDeliverInitialDraftSourceRequest.newBuilder()
+            .addSchemaVersion(1)
+            .addPrimary(primary())
+            .addInitialDraftReceipt(ByteString.copyFrom(initial.canonicalBytes()))
+            .build();
+    for (var failure :
+        List.of(
+            new AuthenticationException(
+                AuthenticationErrorCodes.INVALID_CREDENTIALS, "private owner detail"),
+            new AuthenticationException(
+                AuthenticationErrorCodes.ACCOUNT_LOCKED, "private owner detail"),
+            new AuthenticationException(
+                AuthenticationErrorCodes.UNAVAILABLE, "private owner detail"),
+            new IllegalStateException("private owner detail"))) {
+      doThrow(failure).when(runner).resumeInitialDraft(any(), eq(initial.request()));
+      doThrow(failure).when(runner).deliverInitialDraftSource(any(), eq(initial));
+      boolean denied =
+          failure instanceof AuthenticationException auth
+              && !AuthenticationErrorCodes.UNAVAILABLE.equals(auth.getCode());
+      var expected = denied ? Status.Code.UNAUTHENTICATED : Status.Code.UNAVAILABLE;
+      var draftOut =
+          invoke(
+              DevHumanAuthoringOperatorServiceGrpc.getCreateInitialDraftMethod(),
+              out -> service.createInitialDraft(draft, out));
+      assertError(
+          draftOut,
+          expected,
+          denied
+              ? "Developer authoring authentication failed"
+              : "Exact developer authoring phase unavailable");
+      var deliveryOut =
+          invoke(
+              DevHumanAuthoringOperatorServiceGrpc.getDeliverInitialDraftSourceMethod(),
+              out -> service.deliverInitialDraftSource(delivery, out));
+      assertError(
+          deliveryOut,
+          expected,
+          denied
+              ? "Developer authoring authentication failed"
+              : "Exact initial Draft source delivery unavailable; retain original receipt and World target");
+    }
+  }
+
+  @Test
+  void authoritativeInitialDraftRefusalIsTypedAndMutuallyExclusiveWithReceipt() throws Exception {
+    var initial = new Fixture().initial;
+    var runner = mock(AccountDevHumanAuthoringPhaseRunner.class);
+    var service = new AccountDevHumanOperatorRpcRegistration.OperatorService(runner);
+    var draft = draftWire(initial);
+    doThrow(new AccountDevAuthoringPhaseDriver.InitialDraftNotApplied())
+        .when(runner)
+        .resumeInitialDraft(any(), eq(initial.request()));
+    var refused =
+        invoke(
+            DevHumanAuthoringOperatorServiceGrpc.getCreateInitialDraftMethod(),
+            out -> service.createInitialDraft(draft, out));
+    var refusal = ArgumentCaptor.forClass(DevHumanInitialDraftResponse.class);
+    verify(refused).onNext(refusal.capture());
+    verify(refused).onCompleted();
+    verify(refused, never()).onError(any());
+    assertThat(refusal.getValue().getSchemaVersionList()).containsExactly(1);
+    assertThat(refusal.getValue().getInitialDraftReceiptList()).isEmpty();
+    assertThat(refusal.getValue().getRefusalList())
+        .containsExactly(DevHumanInitialDraftResponse.Refusal.NOT_APPLIED);
+
+    doReturn(initial).when(runner).resumeInitialDraft(any(), eq(initial.request()));
+    var completed =
+        invoke(
+            DevHumanAuthoringOperatorServiceGrpc.getCreateInitialDraftMethod(),
+            out -> service.createInitialDraft(draft, out));
+    var receipt = ArgumentCaptor.forClass(DevHumanInitialDraftResponse.class);
+    verify(completed).onNext(receipt.capture());
+    verify(completed).onCompleted();
+    verify(completed, never()).onError(any());
+    assertThat(receipt.getValue().getSchemaVersionList()).containsExactly(1);
+    assertThat(receipt.getValue().getRefusalList()).isEmpty();
+    assertThat(receipt.getValue().getInitialDraftReceiptList())
+        .containsExactly(ByteString.copyFrom(initial.canonicalBytes()));
+  }
+
+  private static DevHumanPrimary primary() {
+    return DevHumanPrimary.newBuilder()
+        .addRequestId(UUID.randomUUID().toString())
+        .addCallerContextId(UUID.randomUUID().toString())
+        .addEmail("fixture@example.invalid")
+        .addSecret("test-primary")
+        .build();
+  }
+
+  private static DevHumanInitialDraftRequest draftWire(DevInitialDraftCreationReceipt initial) {
+    return DevHumanInitialDraftRequest.newBuilder()
+        .addSchemaVersion(1)
+        .addPrimary(primary())
+        .addInitialDraftRequest(ByteString.copyFrom(initial.request().canonicalBytes()))
+        .build();
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <Q, R> StreamObserver<R> invoke(
+      MethodDescriptor<Q, R> descriptor, Consumer<StreamObserver<R>> handler) throws Exception {
+    var interceptor = new AccountDevOperatorInvocation(Set.of(descriptor.getFullMethodName()));
+    var certificate = mock(X509Certificate.class);
+    when(certificate.getSubjectAlternativeNames())
+        .thenReturn(List.<List<?>>of(List.of(6, AccountDevOperatorInvocation.URI)));
+    var session = mock(SSLSession.class);
+    when(session.getPeerCertificates()).thenReturn(new X509Certificate[] {certificate});
+    ServerCall<Q, R> call = mock(ServerCall.class);
+    when(call.getMethodDescriptor()).thenReturn(descriptor);
+    when(call.getAttributes())
+        .thenReturn(
+            Attributes.newBuilder()
+                .set(Grpc.TRANSPORT_ATTR_SSL_SESSION, session)
+                .set(Grpc.TRANSPORT_ATTR_REMOTE_ADDR, new InetSocketAddress("127.0.0.1", 12345))
+                .build());
+    StreamObserver<R> out = mock(StreamObserver.class);
+    interceptor.interceptCall(
+        call,
+        new Metadata(),
+        (ignored, headers) -> {
+          handler.accept(out);
+          return new ServerCall.Listener<>() {};
+        });
+    return out;
+  }
+
+  private static void assertError(StreamObserver<?> out, Status.Code expected, String description) {
+    var error = ArgumentCaptor.forClass(Throwable.class);
+    verify(out).onError(error.capture());
+    var status = Status.fromThrowable(error.getValue());
+    assertThat(status.getCode()).isEqualTo(expected);
+    assertThat(status.getDescription()).isEqualTo(description);
+    verify(out, never()).onNext(any());
+    verify(out, never()).onCompleted();
   }
 
   private static final class Fixture {

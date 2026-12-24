@@ -4,24 +4,37 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.protobuf.ByteString;
+import io.grpc.Attributes;
 import io.grpc.Context;
+import io.grpc.Grpc;
+import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
+import io.grpc.Server;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
+import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import java.security.cert.Certificate;
+import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
@@ -30,7 +43,11 @@ import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
 import net.firedevops.firemud.common.authoring.GrpcDevOperatorCustodyClient;
+import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.grpc.LoggingInterceptor;
+import net.firedevops.firemud.common.grpc.MetricsInterceptor;
+import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
@@ -41,7 +58,10 @@ import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationRpcRequest;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationRpcResponse;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftOutcomeRpcResponse;
+import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.transaction.PlatformTransactionManager;
 
 /** Adapter and bounded canonical codec checks with stipulated peer context, not socket proof. */
 final class DevInitialDraftCreationGrpcServiceTest {
@@ -60,18 +80,112 @@ final class DevInitialDraftCreationGrpcServiceTest {
           IllegalArgumentException.class,
           () ->
               DevInitialDraftCreationManualFactory.createUnregisteredServer(
-                  true, "playable-dev", address, null, null, null, null, null));
+                  true, "playable-dev", address, null, null, null, null, null, null, null, null));
     }
     assertThrows(
         IllegalArgumentException.class,
         () ->
             DevInitialDraftCreationManualFactory.createUnregisteredServer(
-                false, "playable-dev", "127.0.0.1:1234", null, null, null, null, null));
+                false,
+                "playable-dev",
+                "127.0.0.1:1234",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null));
     assertThrows(
         IllegalArgumentException.class,
         () ->
             DevInitialDraftCreationManualFactory.createUnregisteredServer(
-                true, "dev", "127.0.0.1:1234", null, null, null, null, null));
+                true, "dev", "127.0.0.1:1234", null, null, null, null, null, null, null, null));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void privateListenerRegistersSharedObservabilityWithoutRelaxingWorkloadGuard() throws Exception {
+    var logging = mock(LoggingInterceptor.class);
+    var metrics = mock(MetricsInterceptor.class);
+    var tracing = mock(TracingInterceptor.class);
+    List<ServerInterceptor> observers = List.of(tracing, logging, metrics);
+    for (var observer : observers) {
+      when(observer
+              .<DevInitialDraftCreationRpcRequest, DevInitialDraftCreationRpcResponse>interceptCall(
+                  any(), any(), any()))
+          .thenAnswer(invocation ->
+              invocation
+                  .<ServerCallHandler<
+                          DevInitialDraftCreationRpcRequest, DevInitialDraftCreationRpcResponse>>
+                      getArgument(2)
+                  .startCall(invocation.getArgument(0), invocation.getArgument(1)));
+    }
+    var unstarted = mock(Server.class);
+    try (var factories =
+        mockConstruction(
+            BoundedGrpcServerFactory.class,
+            (factory, context) -> when(factory.createServer()).thenReturn(unstarted))) {
+      assertEquals(
+          unstarted,
+          DevInitialDraftCreationManualFactory.createUnregisteredServer(
+              true,
+              "playable-dev",
+              "127.0.0.1:1234",
+              mock(KeyManagerFactory.class),
+              mock(TrustManagerFactory.class),
+              logging,
+              metrics,
+              tracing,
+              mock(DSLContext.class),
+              mock(PlatformTransactionManager.class),
+              mock(ManagedChannel.class)));
+      assertEquals(1, factories.constructed().size());
+      var registered = ArgumentCaptor.forClass(ServerServiceDefinition.class);
+      verify(factories.constructed().getFirst()).addService(registered.capture());
+      var descriptor = DevInitialDraftCreationServiceGrpc.getCreateInitialDraftMethod();
+      var method =
+          (io.grpc.ServerMethodDefinition<
+                  DevInitialDraftCreationRpcRequest, DevInitialDraftCreationRpcResponse>)
+              registered.getValue().getMethod(descriptor.getFullMethodName());
+      ServerCall<DevInitialDraftCreationRpcRequest, DevInitialDraftCreationRpcResponse> call =
+          mock(ServerCall.class);
+      when(call.getMethodDescriptor()).thenReturn(descriptor);
+      // Stipulated transport state only: this test never binds a socket or performs TLS.
+      var ssl = mock(SSLSession.class);
+      var leaf = mock(X509Certificate.class);
+      when(leaf.getSubjectAlternativeNames()).thenReturn(List.of(List.of(6, ACCOUNT_PEER)));
+      when(ssl.getPeerCertificates()).thenReturn(new Certificate[] {leaf});
+      when(call.getAttributes())
+          .thenReturn(Attributes.newBuilder().set(Grpc.TRANSPORT_ATTR_SSL_SESSION, ssl).build());
+
+      var denied = new Metadata();
+      denied.put(
+          Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER), "not-a-credential");
+      method.getServerCallHandler().startCall(call, denied);
+      verify(call)
+          .close(org.mockito.ArgumentMatchers.eq(Status.PERMISSION_DENIED), any(Metadata.class));
+      verifyNoInteractions(logging, metrics, tracing);
+
+      var admitted = new Metadata();
+      var listener = method.getServerCallHandler().startCall(call, admitted);
+      for (var observer : observers) {
+        verify(observer)
+            .interceptCall(
+                org.mockito.ArgumentMatchers.eq(call),
+                org.mockito.ArgumentMatchers.eq(admitted),
+                any());
+      }
+      listener.onMessage(DevInitialDraftCreationRpcRequest.getDefaultInstance());
+      listener.onHalfClose();
+      verify(call)
+          .close(
+              org.mockito.ArgumentMatchers.argThat(
+                  status -> status.getCode() == Status.Code.INVALID_ARGUMENT),
+              any(Metadata.class));
+      verifyNoInteractions(unstarted);
+    }
   }
 
   @Test

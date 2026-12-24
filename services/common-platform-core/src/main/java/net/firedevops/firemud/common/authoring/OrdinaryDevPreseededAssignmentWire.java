@@ -15,9 +15,10 @@ import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 /** Pure wire validation shared by Account's retained operator order and the Entity receiver. */
 public final class OrdinaryDevPreseededAssignmentWire {
   /**
-   * Closed schema: seven UUIDs, two 64-character slugs, two digests, a 100-code-point name, a
-   * 1024-UTF-16-unit release reference, and bounded scalar/field framing. Even the receipt repeats
-   * only one request and adds an actor UUID, four digests, and a counter.
+   * Closed schema: six UUIDs, two 64-character slugs, a 255-UTF-16-unit opaque game instance
+   * identifier, two digests, a 100-code-point name, a 1024-UTF-16-unit release reference, and
+   * bounded scalar/field framing. Even the receipt repeats only one request and adds an actor UUID,
+   * four digests, and a counter.
    */
   public static final int MAX_WIRE_BYTES = 16 * 1024;
 
@@ -63,6 +64,7 @@ public final class OrdinaryDevPreseededAssignmentWire {
         || target.getCatalogRevision() <= 0
         || !target.getWorldSlug().matches("[a-z0-9][a-z0-9-]{0,63}")
         || !target.getRealmSlug().matches("[a-z0-9][a-z0-9-]{0,63}")
+        || !boundedText(target.getGameInstanceId(), 255)
         || !rawDigest(target.getFrozenPolicyDigest())
         || !boundedText(target.getPublishedReleaseBundleRef(), 1024)
         || !boundedText(core.getDisplayName(), 200)
@@ -80,7 +82,7 @@ public final class OrdinaryDevPreseededAssignmentWire {
             uuid(target.getRealmUuid()).toString(),
             target.getWorldSlug(),
             target.getRealmSlug(),
-            uuid(target.getGameInstanceId()).toString(),
+            target.getGameInstanceId(),
             Long.toString(target.getCatalogRevision()),
             uuid(target.getCanonicalVersionUuid()).toString(),
             target.getFrozenPolicyDigest(),

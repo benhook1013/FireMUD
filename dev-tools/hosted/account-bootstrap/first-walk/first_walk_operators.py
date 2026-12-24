@@ -26,6 +26,7 @@ _TERMS = {2: ("accountId", str), 3: ("creatorPartyId", str), 4: ("termsVersionId
           9: ("adultStatement", str), 10: ("adultStatementDigest", str)}
 CREATOR_EMAIL = "creator@playable-dev.invalid"
 CREATOR_NAME = "firstwalkcreator"
+_DRAFT_NOT_APPLIED = 1
 
 
 class NotApplied(OutcomeUnknown):
@@ -166,7 +167,15 @@ class Operators:
         return answer["draftRequest"]
 
     def create_initial_draft(self, draft_request):
-        return self._phase("CreateInitialDraft", (3, draft_request), reply={2: ("receipt", bytes)})["receipt"]
+        """The receipt, or None once Account answers that this exact request never will create a Draft."""
+        answer = self._phase("CreateInitialDraft", (3, draft_request), reply={
+            2: ("receipt", bytes), 3: ("refusal", int)})
+        if answer.get("refusal") == _DRAFT_NOT_APPLIED and "receipt" not in answer:
+            return None
+        # A reply with neither, with both or with another refusal proves nothing about the Draft.
+        if "refusal" in answer or not answer.get("receipt"):
+            raise OutcomeUnknown("Account did not say whether the Draft exists; run the same command again")
+        return answer["receipt"]
 
     def deliver(self, receipt):
         return self._phase("DeliverInitialDraftSource", (3, receipt), reply={2: ("identity", bytes)})["identity"]

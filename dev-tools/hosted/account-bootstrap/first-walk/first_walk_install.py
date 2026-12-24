@@ -257,6 +257,13 @@ class FirstWalkInstall:
 
     def step_draft(self):
         raw = self.operators.create_initial_draft(bytes.fromhex(self.journal.receipt("tenant")["draftRequest"]))
+        if raw is None:
+            # The tenant stays. Repeating its step returns a request that carries the new operations.
+            self.journal.attempt("tenant")
+            for name in ("draft-operator", "draft-target", "draft-source-registration"):
+                self.journal.replace_operation(name)
+            raise RuntimeError("The Draft was not created, and that request never will create one. "
+                               "Run the same command again: it uses new operations")
         initial = decode_initial_draft_receipt(raw)
         require(initial["tenantSlug"] == layout.TENANT_SLUG and initial["worldSlug"] == layout.WORLD_SLUG
                 and initial["creatorAccountId"] == self._creator(), "The Draft belongs to another tenant")

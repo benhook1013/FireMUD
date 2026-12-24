@@ -166,22 +166,33 @@ public final class InstalledFixtureFinalAdmission {
   }
 
   /**
-   * Runs one PLAY, from candidate installation through FINAL, inside a single issuer scope. The
-   * admission is returned only after the owners pass their complete closing checks.
+   * Runs one PLAY, from read-only INITIAL warmup through candidate installation and FINAL, inside a
+   * single issuer scope. The admission is returned only after the owners pass their complete
+   * closing checks.
    */
   public Admitted admitWithinCheckedScope(
-      BooleanSupplier transportIsCurrent, Supplier<Admitted> play) {
+      BooleanSupplier transportIsCurrent, Runnable warmInitialAccount, Supplier<Admitted> play) {
     long started = System.nanoTime();
     regionSource.awaitPrepared(transportIsCurrent);
     requireCurrent(transportIsCurrent);
     LOG.info(
         "Installed fixture original NEW region prepared elapsed_ms={}",
         Duration.ofNanos(System.nanoTime() - started).toMillis());
-    var admitted = issuers.holdIssuerDuringPlay(play);
+    var admitted =
+        issuers.holdIssuerDuringPlay(
+            () -> afterInitialAccountWarmup(transportIsCurrent, warmInitialAccount, play));
     LOG.info(
         "Installed fixture original NEW closing owner checks passed elapsed_ms={}",
         Duration.ofNanos(System.nanoTime() - started).toMillis());
     return admitted;
+  }
+
+  static <T> T afterInitialAccountWarmup(
+      BooleanSupplier transportIsCurrent, Runnable warmInitialAccount, Supplier<T> play) {
+    requireCurrent(transportIsCurrent);
+    warmInitialAccount.run();
+    requireCurrent(transportIsCurrent);
+    return play.get();
   }
 
   public Admitted complete(

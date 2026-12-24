@@ -1989,6 +1989,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(room.lifecycle())
         .isEqualTo(lifecycleRepository.readRunOwnedFixture(lifecycleRequest).orElseThrow());
     assertThat(room.lifecycle().lifecycleStatus()).isEqualTo("ACTIVE");
+    assertThat(lifecycleRepository.read(lifecycleRequest)).isEmpty();
 
     var rooms =
         new RoomServiceImpl(

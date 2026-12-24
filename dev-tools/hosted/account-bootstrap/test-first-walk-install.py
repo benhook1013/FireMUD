@@ -1462,6 +1462,15 @@ class OperatorCallsTest(unittest.TestCase):
         self.assertRaisesRegex(RuntimeError, "uses a new operation", self.operators.assign_character)
         self.assertNotEqual(self.journal.operation("assignment"), first)
 
+    def test_a_draft_reply_is_a_receipt_a_final_refusal_or_unknown(self):
+        self.replies = [wire.message((1, 1), (2, b"receipt")), wire.message((1, 1), (3, 1))]
+        self.assertEqual(self.operators.create_initial_draft(b"request"), b"receipt")
+        self.assertIsNone(self.operators.create_initial_draft(b"request"))
+        for unclear in (wire.message((1, 1)), wire.message((1, 1), (2, b"receipt"), (3, 1)),
+                        wire.message((1, 1), (3, 2))):
+            self.replies = [unclear]
+            self.assertRaises(state.OutcomeUnknown, self.operators.create_initial_draft, b"request")
+
     def test_accepted_terms_echo_exactly_what_was_shown(self):
         shown = {"creatorPartyId": C, "termsVersionId": D, "documentDigest": SHA, "operatorLegalIdentity": "Example",
                  "operatorIdentityVersion": 3, "adultStatementDigest": SHA}

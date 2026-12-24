@@ -18,6 +18,7 @@ import net.firedevops.firemud.account.v1.DevHumanAcceptCreatorTermsRequest;
 import net.firedevops.firemud.account.v1.DevHumanAcceptCreatorTermsResponse;
 import net.firedevops.firemud.account.v1.DevHumanAssignPreseededRequest;
 import net.firedevops.firemud.account.v1.DevHumanAssignPreseededResponse;
+import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
 import net.firedevops.firemud.account.v1.DevHumanClaimFirstWalkLaunchRequest;
 import net.firedevops.firemud.account.v1.DevHumanClaimFirstWalkLaunchResponse;
@@ -40,6 +41,7 @@ import net.firedevops.firemud.account.v1.DevHumanRegisterFirstHumanResponse;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
 import net.firedevops.firemud.accountservice.dto.CreateAccountRequest;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
@@ -312,7 +314,7 @@ final class AccountDevHumanOperatorRpcRegistration {
         out.onNext(response.build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out);
+        if (!authenticationDenied(out, unresolved)) unavailable(out);
       }
     }
 
@@ -339,13 +341,14 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (AccountDevAuthoringPhaseDriver.InitialDraftNotApplied refused) {
-        out.onError(
-            Status.FAILED_PRECONDITION
-                .withDescription(
-                    "Initial Draft was not created and never will be; retry with new operation ids")
-                .asRuntimeException());
+        out.onNext(
+            DevHumanInitialDraftResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addRefusal(DevHumanInitialDraftResponse.Refusal.NOT_APPLIED)
+                .build());
+        out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out);
+        if (!authenticationDenied(out, unresolved)) unavailable(out);
       }
     }
 
@@ -378,6 +381,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
+        if (authenticationDenied(out, unresolved)) return;
         // No local success or new source claim on uncertainty; retry the same retained initial
         // receipt.
         out.onError(
@@ -697,6 +701,21 @@ final class AccountDevHumanOperatorRpcRegistration {
           Status.INVALID_ARGUMENT
               .withDescription("Exact bounded developer authoring request required")
               .asRuntimeException());
+    }
+
+    private static boolean authenticationDenied(StreamObserver<?> out, RuntimeException failure) {
+      if (!(failure instanceof AuthenticationException denied)
+          || (!AuthenticationErrorCodes.INVALID_CREDENTIALS.equals(denied.getCode())
+              && !AuthenticationErrorCodes.ACCOUNT_LOCKED.equals(denied.getCode()))) {
+        return false;
+      }
+      // Keep credential and account-state denials indistinguishable. Other codes may
+      // describe dependency/authority failure, not an authenticated credential decision.
+      out.onError(
+          Status.UNAUTHENTICATED
+              .withDescription("Developer authoring authentication failed")
+              .asRuntimeException());
+      return true;
     }
 
     private static void unavailable(StreamObserver<?> out) {
