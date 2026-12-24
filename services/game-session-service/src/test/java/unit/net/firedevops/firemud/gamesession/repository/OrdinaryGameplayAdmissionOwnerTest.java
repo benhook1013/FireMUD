@@ -15,10 +15,14 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.google.protobuf.ByteString;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.account.v1.IssueDirectTextConnectScopeResponse;
@@ -35,21 +39,29 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrp
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.FinalResult;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.Selector;
+import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
 import net.firedevops.firemud.gamesession.client.DirectTextConnectScopeTarget;
 import net.firedevops.firemud.gamesession.client.DirectTextIssuedConnectScope;
+import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
+import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionOwnerProof.Outcome;
+import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionRequest.OriginKind;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
+import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.service.InitialGameplayLoginContextState;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.springframework.test.util.ReflectionTestUtils;
+import tools.jackson.databind.json.JsonMapper;
 
 /** Controlled owner-boundary cases, not positive runtime or owner-custody proof. */
 class OrdinaryGameplayAdmissionOwnerTest {
@@ -109,6 +121,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
       when(join.scope()).thenReturn(scope);
       when(join.requestId()).thenReturn(UUID.randomUUID());
       when(scope.recordId()).thenReturn(UUID.randomUUID());
+      when(scope.encode()).thenReturn(account.toString().getBytes(StandardCharsets.US_ASCII));
       when(scope.evidence()).thenReturn(evidence);
       when(scope.publicTarget()).thenReturn(target);
     }
@@ -183,6 +196,164 @@ class OrdinaryGameplayAdmissionOwnerTest {
         .isInstanceOf(IllegalStateException.class);
     assertThat(calls.get()).isZero();
     verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader, f.issuer);
+  }
+
+  @Test
+  void actualSeparatelyDecodedScopeCanCancelOnlyTheExpiredUnstartedAttempt() throws Exception {
+    var f = new Fixture();
+    Instant now = Instant.parse("2026-01-01T00:00:00Z");
+    var original =
+        new InitialGameplayLoginAttemptCoordinates(UUID.randomUUID(), UUID.randomUUID(), 7);
+    var evidence =
+        new CanonicalGameplayLoginResult.NonSecretEvidence(
+            f.account,
+            original.requestId(),
+            original.callerContextId(),
+            UUID.randomUUID(),
+            "a".repeat(64),
+            GameSessionAccountDelegationProfile.PROFILE,
+            now.minusSeconds(2).getEpochSecond(),
+            now.minusSeconds(2).getEpochSecond(),
+            now.plusSeconds(120).getEpochSecond(),
+            "1",
+            "5",
+            canonical(GameSessionAccountDelegationProfile.authorityTuple(1, 1)),
+            canonical(
+                List.of(
+                    Map.of(
+                        "outboxStreamKey",
+                        "account:auth-authority:v1:account/" + f.account,
+                        "outboxSequence",
+                        "0"),
+                    Map.of(
+                        "outboxStreamKey",
+                        "account:auth-authority:v1:issuer/firemud-account-service",
+                        "outboxSequence",
+                        "0"))),
+            canonical(List.of()));
+    when(f.login.evidence()).thenReturn(evidence);
+    when(f.login.compactJwtBytes())
+        .thenAnswer(call -> "fixture-private-token".getBytes(StandardCharsets.US_ASCII));
+    var target =
+        new CanonicalPlayableTarget(
+            "gameplay",
+            "studio",
+            UUID.fromString("22222222-2222-4222-8222-222222222222"),
+            "forest",
+            "Forest",
+            UUID.randomUUID(),
+            "public",
+            "Live",
+            101,
+            202,
+            UUID.randomUUID(),
+            "SHARED",
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            303,
+            1,
+            7,
+            "d".repeat(64),
+            82,
+            "original-open",
+            "a".repeat(64),
+            OriginKind.NO_PRIOR_POINTER,
+            null,
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            "sha256:" + "c".repeat(64),
+            27,
+            "sha256:" + "f".repeat(64),
+            Outcome.COMMITTED,
+            false,
+            now.minusSeconds(1),
+            "ALLOW_NEW");
+    var login = InitialGameplayLoginContextState.installed(original, f.login);
+    var transport = new ObservedDirectTextTransport("00042", UUID.randomUUID());
+    var response =
+        IssueDirectTextConnectScopeResponse.newBuilder()
+            .setConnectScopeId("original-account-scope")
+            .setEvaluatedAt(now.toString())
+            .setConnectScopeExpiresAt(now.plusSeconds(30).toString())
+            .build();
+    var selected =
+        new DirectTextAuthenticatedLobbyScope(
+            UUID.randomUUID(),
+            login,
+            transport,
+            target,
+            DirectTextIssuedConnectScope.fromAccountResponse(
+                f.account.toString(),
+                DirectTextAuthenticatedLobbyScope.targetFor(target),
+                response,
+                Clock.fixed(now, ZoneOffset.UTC)));
+    var decoded = DirectTextAuthenticatedLobbyScope.decode(selected.encode());
+    assertThat(decoded).isNotSameAs(selected);
+    assertThat(decoded.encode()).containsExactly(selected.encode());
+    var changed =
+        new DirectTextAuthenticatedLobbyScope(
+            selected.recordId(),
+            login,
+            transport,
+            target,
+            DirectTextIssuedConnectScope.fromAccountResponse(
+                f.account.toString(),
+                DirectTextAuthenticatedLobbyScope.targetFor(target),
+                response.toBuilder().setConnectScopeId("different-account-scope").build(),
+                Clock.fixed(now, ZoneOffset.UTC)));
+    assertThat(changed.recordId()).isEqualTo(selected.recordId());
+    assertThat(changed.encode()).isNotEqualTo(selected.encode());
+    when(f.join.scope()).thenReturn(decoded);
+    var clock = mock(Clock.class);
+    var calls = new AtomicInteger();
+    var owner =
+        new OrdinaryGameplayAdmissionOwner(
+            (attempt, join, credential, current) -> {
+              calls.incrementAndGet();
+              throw new IllegalStateException("Preparation reply lost");
+            },
+            f.bridge,
+            f.leases,
+            f.coordinator,
+            f.reader,
+            clock,
+            60_000);
+    var unstarted = owner.begin(f.join);
+    when(clock.instant()).thenReturn(now.plusSeconds(29));
+    assertThat(owner.cancelExpiredUnstartedAttempt(unstarted, selected, f.join.requestId()))
+        .isFalse();
+    when(clock.instant()).thenReturn(now.plusSeconds(30));
+    assertThatThrownBy(() -> owner.admit(unstarted, f.join, f.login, () -> true))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThat(calls.get()).isZero();
+    assertThat(owner.cancelExpiredUnstartedAttempt(unstarted, changed, f.join.requestId()))
+        .isFalse();
+    assertThat(owner.cancelExpiredUnstartedAttempt(unstarted, selected, UUID.randomUUID()))
+        .isFalse();
+    assertThat(owner.cancelExpiredUnstartedAttempt(unstarted, null, f.join.requestId())).isFalse();
+    assertThat(owner.cancelExpiredUnstartedAttempt(unstarted, selected, f.join.requestId()))
+        .isTrue();
+    assertThat(owner.cancelExpiredUnstartedAttempt(unstarted, selected, f.join.requestId()))
+        .isFalse();
+
+    when(clock.instant()).thenReturn(now.plusSeconds(1));
+    assertThatThrownBy(() -> owner.admit(unstarted, f.join, f.login, () -> true))
+        .isInstanceOf(IllegalStateException.class);
+    var dispatched = owner.begin(f.join);
+    assertThatThrownBy(() -> owner.admit(dispatched, f.join, f.login, () -> true))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Preparation reply lost");
+    when(clock.instant()).thenReturn(now.plusSeconds(30));
+    assertThat(owner.cancelExpiredUnstartedAttempt(dispatched, selected, f.join.requestId()))
+        .isFalse();
+    assertThat(calls.get()).isOne();
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+  }
+
+  private static ByteString canonical(Object value) throws Exception {
+    return ByteString.copyFrom(
+        Rfc8785CanonicalJson.canonicalizeUtf8(
+            JsonMapper.builder().build().writeValueAsString(value)));
   }
 
   @Test

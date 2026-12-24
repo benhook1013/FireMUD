@@ -179,7 +179,8 @@ public final class OrdinaryGameplayAdmissionOwner {
     Objects.requireNonNull(attempt);
     synchronized (attempt) {
       if (attempt.owner != this
-          || attempt.originalScope != scope
+          || scope == null
+          || !Arrays.equals(attempt.originalScope.encode(), scope.encode())
           || !attempt.joinRequestId.equals(joinRequestId)
           || attempt.cancelled
           || attempt.preparationDispatchStarted
