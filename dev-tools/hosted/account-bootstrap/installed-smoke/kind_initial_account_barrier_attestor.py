@@ -139,6 +139,7 @@ class InstalledInitialAccountAttestor:
         self.require_local_current = require_local_current
         self.query = query
         self.answered_context = None
+        self.answered_generation = None
         self.original_request_id = None
         self.require_current()
         self.binding = self.read_current_binding()
@@ -220,12 +221,11 @@ class InstalledInitialAccountAttestor:
             target["tenantGameplayTag"], owner["accountId"], target["playableStateNamespaceId"],
         )
 
-    def _require_complete_current(self):
+    def _require_complete_current(self, context):
         """Close a PLAY window by repeating every native check its replies relied on."""
         self.require_current()
         require(self.read_current_binding() == self.binding, "The held INITIAL deployment changed")
-        if self.answered_context is not None:
-            self._require_access(self.answered_context)
+        self._require_access(context)
         self.require_current()
 
     def _reply(self, challenge, stop_admission, mark):
@@ -245,10 +245,11 @@ class InstalledInitialAccountAttestor:
                 "Invalid INITIAL observation window")
         remaining_seconds()
         mark("INSTALLATION_CUSTODY")
-        # Only the exact context that already passed the complete checks may use the window.
+        # A complete answer from an earlier PLAY does not qualify this window.
+        generation = self.window.open_generation() if self.window is not None else None
         bracketed = (
-            self.window is not None and self.answered_context is not None
-            and self.window.join("initial-account", self._require_complete_current)
+            generation is not None and self.answered_context is not None
+            and self.answered_generation == generation
         )
         if bracketed:
             self.require_local_current()
@@ -264,7 +265,7 @@ class InstalledInitialAccountAttestor:
         require(context == (challenge["owner"], challenge["target"]), "INITIAL challenge differs from actual SQL owner")
         if bracketed:
             require(context == self.answered_context, "The INITIAL Account SQL owner changed")
-            self.window.require_open()
+            self.window.require_open(generation=generation)
         else:
             mark("REDIS_OWNERS")
             # These observations are read-only, and the SQL reread follows all of their results.
@@ -288,8 +289,15 @@ class InstalledInitialAccountAttestor:
         signature = self.private_key.sign(payload, padding.PKCS1v15(), hashes.SHA256())
         remaining_seconds()
         require(len(payload) + len(signature) <= _MAX_REQUEST, "INITIAL observation exceeds its envelope")
+        if generation is not None:
+            # Register the exact checked context even if this is the only reply.
+            # Never let an answer started in an earlier window qualify a new one.
+            require(self.window.join(
+                "initial-account", lambda: self._require_complete_current(context), generation=generation,
+            ), "The PLAY check window changed during the INITIAL answer")
         self.original_request_id = request_id
         self.answered_context = context
+        self.answered_generation = generation
         return _encode({
             "schema": _RESPONSE, "keyId": self.key_id, "payloadBase64": b64encode(payload).decode("ascii"),
             "signatureBase64": b64encode(signature).decode("ascii"),

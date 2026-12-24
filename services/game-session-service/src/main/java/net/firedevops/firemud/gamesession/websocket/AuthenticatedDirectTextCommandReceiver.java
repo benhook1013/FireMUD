@@ -232,6 +232,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
         }
         default -> failure("FEATURE_UNAVAILABLE", "Command unavailable");
       };
+    } catch (AuthenticatedDirectTextSessions.GameplayLogoutUnavailableException unavailable) {
+      return failure("LOGOUT_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
     } catch (AuthenticatedDirectTextSessions.LoginRequiredException missingLogin) {
       return failure("LOGIN_REQUIRED", "Use LOGIN <email> <password> before REALMS or JOIN");
     } catch (ExpiredWorldSelectionException expiredSelection) {

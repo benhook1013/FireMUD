@@ -223,7 +223,7 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
                 settingsResolver.presentation(null),
                 null));
       } finally {
-        if (command.type() == TextCommandType.LOGOUT)
+        if (command.type() == TextCommandType.LOGOUT && interpretation.commandResult().accepted())
           authenticatedSessions.close(session, new CloseStatus(1000, "logout"));
       }
       return;

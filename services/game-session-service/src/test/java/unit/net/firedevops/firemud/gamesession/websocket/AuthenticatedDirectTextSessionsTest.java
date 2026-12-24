@@ -182,11 +182,10 @@ class AuthenticatedDirectTextSessionsTest {
   }
 
   @Test
-  void logoutRevokesExactLoginAndSelectionUntilAnotherLogin() throws Exception {
+  void admittedFixtureLogoutRefusesWithoutRevokingExactLoginAndSelection() throws Exception {
     var socket = socket();
     sessions.open(socket);
     var first = fixture();
-    var next = fixture();
     var connection = sessions.require(socket);
     connection.login(first.owner(), "player@example.test", "secret".toCharArray());
     connection.menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
@@ -198,7 +197,7 @@ class AuthenticatedDirectTextSessionsTest {
             selection, CanonicalInitialPlayerLocationRequest.getDefaultInstance());
     connection.fixtureAttempt(connection.joinedFixture);
     connection.admittedFixture = mock(InstalledFixtureFinalAdmission.Admitted.class);
-    var beans = new StaticListableBeanFactory(Map.of("login", next.owner()));
+    var beans = new StaticListableBeanFactory(Map.of("login", first.owner()));
     var receiver =
         new AuthenticatedDirectTextCommandReceiver(
             sessions,
@@ -234,6 +233,50 @@ class AuthenticatedDirectTextSessionsTest {
             }))
         .isTrue();
     verify(first.cleanup(), never()).abandonAndRetire(first.original());
+    var refused = receiver.receive(socket, logout).commandResult();
+    assertThat(refused.accepted()).isFalse();
+    assertThat(refused.errorCode()).isEqualTo("LOGOUT_UNAVAILABLE");
+    assertThat(sessions.require(socket)).isSameAs(connection);
+    assertThat(connection.menu).isSameAs(retainedMenu);
+    assertThat(connection.selectedScope).isSameAs(selection);
+    assertThat(connection.joinedFixture).isSameAs(retainedJoin);
+    assertThat(connection.admittedFixture).isSameAs(retainedAdmission);
+    assertThat(connection.hasFixtureAttempt()).isTrue();
+    assertThat(
+            connection.<Boolean>withLogin((original, result) ->
+                original.equals(first.original()) && result == first.result()))
+        .isTrue();
+    verify(first.cleanup(), never()).abandonAndRetire(first.original());
+
+    // An actual disconnect still drains the private LOGIN without claiming gameplay logout.
+    sessions.close(socket, CloseStatus.NORMAL);
+    verify(first.cleanup()).abandonAndRetire(first.original());
+  }
+
+  @Test
+  void logoutRevokesNonAdmittingLoginAndSelectionUntilAnotherLogin() throws Exception {
+    var socket = socket();
+    sessions.open(socket);
+    var first = fixture();
+    var next = fixture();
+    var connection = sessions.require(socket);
+    connection.login(first.owner(), "player@example.test", "secret".toCharArray());
+    connection.menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
+    var selection = mock(DirectTextAuthenticatedLobbyScope.class);
+    var target = mock(CanonicalPlayableTarget.class);
+    when(selection.publicTarget()).thenReturn(target);
+    connection.selectedScope = selection;
+    connection.joinedFixture =
+        new AuthenticatedDirectTextSessions.JoinedFixture(
+            selection, CanonicalInitialPlayerLocationRequest.getDefaultInstance());
+    var beans = new StaticListableBeanFactory(Map.of("login", next.owner()));
+    var receiver =
+        new AuthenticatedDirectTextCommandReceiver(
+            sessions,
+            beans.getBeanProvider(InitialGameplayLoginOwner.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class),
+            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class));
+    var logout = new TextCommand(TextCommandType.LOGOUT, List.of(), "LOGOUT");
     assertThat(receiver.receive(socket, logout).commandResult().accepted()).isTrue();
     assertThat(sessions.require(socket)).isSameAs(connection);
     assertThat(connection.menu).isNull();

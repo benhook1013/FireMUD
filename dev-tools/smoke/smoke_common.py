@@ -233,12 +233,16 @@ def run_command_plan(steps, executor, first_step_precondition=None, *, step_obse
             execute(line, expected_substrings, label, timeout)
             continue
         started = time.monotonic()
-        outcome = "failed"
         try:
             execute(line, expected_substrings, label, timeout)
-            outcome = "passed"
-        finally:
-            step_observer(label, outcome, round((time.monotonic() - started) * 1000))
+        except BaseException as primary:
+            try:
+                step_observer(label, "failed", round((time.monotonic() - started) * 1000))
+            except Exception as observer_error:
+                primary.add_note(f"Step observer failed ({type(observer_error).__name__})")
+            raise
+        else:
+            step_observer(label, "passed", round((time.monotonic() - started) * 1000))
 
 
 def worlds_response_contains_selector(response, selector):
