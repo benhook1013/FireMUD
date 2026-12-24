@@ -145,11 +145,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
           yield connection.withLogin((original, result) -> {
             if (connection.menu == null)
               return failure("INVALID_ARGUMENT", "Run WORLDS before REALMS <world>");
-            if (connection.hasFixtureAttempt()
-                && !connection.matchesFixtureTarget(
-                    required(selections)
-                        .resolve(connection.menu, request.worldSelector())
-                        .orElseThrow())) {
+            if (connection.hasFixtureAttempt()) {
               return originalFixturePlayRequired();
             }
             var replacement =
@@ -172,6 +168,9 @@ public final class AuthenticatedDirectTextCommandReceiver {
             if (connection.menu == null || connection.selectedScope == null)
               return failure(
                   "INVALID_ARGUMENT", "Run WORLDS and REALMS <world> before JOIN <world>");
+            if (connection.hasFixtureAttempt()) {
+              return originalFixturePlayRequired();
+            }
             var selected =
                 required(selections)
                     .resolve(connection.menu, request.worldSelector())
@@ -179,9 +178,6 @@ public final class AuthenticatedDirectTextCommandReceiver {
             if (!selected.equals(connection.selectedScope.publicTarget()))
               return failure(
                   "INVALID_ARGUMENT", "Use REALMS <world> before JOIN of a different world");
-            if (connection.hasFixtureAttempt() && !connection.matchesFixtureTarget(selected)) {
-              return originalFixturePlayRequired();
-            }
             connection.joinedFixture = null;
             connection.admittedFixture = null;
             var observation = required(lobbies).join(original, result, connection);
@@ -214,8 +210,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
         }
         case LOOK -> lookInstalledFixture(connection, command);
         case LOGOUT -> {
-          connection.joinedFixture = null;
-          connection.admittedFixture = null;
+          connection.logout();
           yield success("Logged out");
         }
         default -> failure("FEATURE_UNAVAILABLE", "Command unavailable");

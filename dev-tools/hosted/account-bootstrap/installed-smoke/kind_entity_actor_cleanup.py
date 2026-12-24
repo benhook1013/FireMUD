@@ -2,7 +2,11 @@
 
 import hashlib
 import json
+import os
+import stat
 import time
+from dataclasses import dataclass
+from pathlib import Path
 
 from kind_installed_actor_assignment import _read_owner
 from kind_native_backing import require, run
@@ -23,6 +27,53 @@ SELECT json_build_object('system', (pg_control_system()).system_identifier::text
 FROM pg_database d, pg_roles r
 WHERE d.datname=current_database() AND r.rolname='entity_fixture_actor_writer';
 """
+
+
+@dataclass(frozen=True)
+class _RetainedEntityCleanupScope:
+    """Only the original run's private Kubernetes context; never a replacement discovery."""
+
+    root: Path
+    name: str
+    node: str
+    container_id: str
+    node_uid: str
+    namespace_uid: str
+
+    def require_private_kubeconfig(self):
+        kubeconfig = self.root / "kubeconfig"
+        info = kubeconfig.lstat()
+        require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                and info.st_uid == os.geteuid() and kubeconfig.resolve() == kubeconfig,
+                "Entity recovery requires the original private kubeconfig")
+        return kubeconfig
+
+    def kubectl(self, *args):
+        return (
+            "kubectl", "--kubeconfig", str(self.require_private_kubeconfig()),
+            "--context", f"kind-{self.name}", "--namespace", "dev", *args,
+        )
+
+
+def recover_entity_cleanup_scope(root, scope_record, intent, deadline):
+    """Reconstruct only an already-authenticated original cleanup target, then observe it."""
+    require(scope_record["directory"] == str(root)
+            and intent["fixture"] == scope_record["cluster"]
+            and intent["nodeUid"] == scope_record["nodeUid"]
+            and intent["namespaceUid"] == scope_record["namespaceUid"],
+            "Entity recovery intent differs from the retained fixture")
+    scope = _RetainedEntityCleanupScope(
+        root, scope_record["cluster"], scope_record["node"], scope_record["containerId"],
+        scope_record["nodeUid"], scope_record["namespaceUid"],
+    )
+    scope.require_private_kubeconfig()
+    owner = intent.get("owner")
+    require(isinstance(owner, dict) and set(owner) == {"postgres", "sql"},
+            "Entity recovery lacks its retained PostgreSQL owner identity")
+    # The same independent Docker, Kubernetes and PostgreSQL identity read used
+    # by fence_entity, including the retained writer role; not a new grant.
+    require(_identity(scope, deadline) == owner, "Entity recovery lost its exact installed owner")
+    return scope
 
 
 def _pod_pin(scope, deadline):

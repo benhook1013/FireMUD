@@ -169,6 +169,26 @@ public final class AuthenticatedDirectTextSessions {
       }
     }
 
+    /** Revokes this live connection's LOGIN custody, not a durable gameplay binding. */
+    public void logout() {
+      requireExternalLifecycle();
+      if (!lifetime.writeLock().tryLock()) throw unavailable();
+      try {
+        requireLive();
+        var owned = outcome;
+        outcome = null;
+        menu = null;
+        selectedScope = null;
+        joinedFixture = null;
+        admittedFixture = null;
+        fixtureAttempt.set(null);
+        if (owned != null) owned.close();
+        requireLive();
+      } finally {
+        lifetime.writeLock().unlock();
+      }
+    }
+
     /** Borrows the genuine installed result and pins this exact transport for the entire action. */
     public <T> T withLogin(
         BiFunction<InitialGameplayLoginAttemptCoordinates, CanonicalGameplayLoginResult, T>
