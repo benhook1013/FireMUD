@@ -14,8 +14,11 @@ import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.test.FirstWalkStartupContract;
 import net.firedevops.firemud.test.FirstWalkTestInstall;
+import net.firedevops.firemud.worldmanagement.service.RoomService;
 import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
+import net.firedevops.firemud.worldmanagement.v1.OrdinaryLookWorldServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.PingRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadOrdinaryLookRoomRequest;
 import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,6 +34,7 @@ class OrdinaryFirstWalkWorldConfigurationTest {
     FirstWalkPorts.WORLD_LAUNCH,
     FirstWalkPorts.WORLD_READ,
     FirstWalkPorts.WORLD_PLAYER,
+    FirstWalkPorts.WORLD_LOOK,
     FirstWalkPorts.WORLD_OPERATOR
   };
   @TempDir Path directory;
@@ -42,13 +46,17 @@ class OrdinaryFirstWalkWorldConfigurationTest {
           .withBean(
               WorldDraftDesignDigestService.class, () -> mock(WorldDraftDesignDigestService.class))
           .withBean(ObjectMapper.class, ObjectMapper::new)
+          .withBean(RoomService.class, () -> mock(RoomService.class))
           .withUserConfiguration(OrdinaryFirstWalkWorldConfiguration.class);
 
   @BeforeEach
   void install() throws Exception {
     install =
         FirstWalkTestInstall.create(
-                directory, OrdinaryFirstWalkWorldConfiguration.SERVICE, "game-session-service")
+                directory,
+                OrdinaryFirstWalkWorldConfiguration.SERVICE,
+                "game-session-service",
+                "game-logic-service")
             .set("firemud.first-walk.world-deployment-uid", "77777777-7777-4777-8777-777777777777")
             .set("firemud.first-walk.world-image", "firemud/world@sha256:" + "c".repeat(64));
   }
@@ -59,7 +67,7 @@ class OrdinaryFirstWalkWorldConfigurationTest {
   }
 
   @Test
-  void bindsItsFivePrivateListenersAndReleasesThem() {
+  void bindsItsSixPrivateListenersAndReleasesThem() {
     FirstWalkStartupContract.exactWhenOn(runner, install, PORTS);
   }
 
@@ -125,6 +133,38 @@ class OrdinaryFirstWalkWorldConfigurationTest {
           WorldManagementServiceGrpc.getPingMethod(),
           CallOptions.DEFAULT.withDeadlineAfter(10, TimeUnit.SECONDS),
           PingRequest.getDefaultInstance());
+      return Status.Code.OK;
+    } catch (StatusRuntimeException refused) {
+      return refused.getStatus().getCode();
+    } finally {
+      channel.shutdownNow();
+    }
+  }
+
+  /** Only Game Logic reaches LOOK; its empty request is refused before any read. */
+  @Test
+  void admitsOnlyGameLogicToLookOverRealMtls() {
+    runner
+        .withPropertyValues(install.properties())
+        .run(context -> {
+          assertThat(context).hasNotFailed();
+          assertThat(lookAs("game-logic-service")).isEqualTo(Status.Code.INVALID_ARGUMENT);
+          assertThat(lookAs("game-session-service")).isEqualTo(Status.Code.PERMISSION_DENIED);
+        });
+  }
+
+  private Status.Code lookAs(String caller) throws Exception {
+    var channel =
+        new GrpcChannelFactory()
+            .buildChannelWithoutRetries(
+                "127.0.0.1:" + FirstWalkPorts.WORLD_LOOK,
+                FirstWalkPorts.WORLD_LOOK,
+                install.caller(directory.resolve("look-" + caller), caller),
+                true);
+    try {
+      OrdinaryLookWorldServiceGrpc.newBlockingStub(channel)
+          .withDeadlineAfter(10, TimeUnit.SECONDS)
+          .readOrdinaryLookRoom(ReadOrdinaryLookRoomRequest.getDefaultInstance());
       return Status.Code.OK;
     } catch (StatusRuntimeException refused) {
       return refused.getStatus().getCode();

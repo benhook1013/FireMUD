@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.account.authority.AccountIssuerAuthoritySourceClient;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
@@ -17,6 +18,7 @@ import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.world.GrpcFirstWalkInstanceSourceClient;
 import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
+import net.firedevops.firemud.gamesession.client.OrdinaryLookClient;
 import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
 import org.jooq.DSLContext;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -219,6 +221,36 @@ class OrdinaryFirstWalkGameplayConfiguration {
   GameSessionCanonicalAdmissionPointerRepository firstWalkAdmissionPointers(
       OrdinaryFirstWalkPlayerSources players) {
     return players.pointers();
+  }
+
+  /** LOOK for the ordinary command owner; Game Logic answers it from World and Entity. */
+  @Bean(initMethod = "init", destroyMethod = "close")
+  OrdinaryGameplayLook firstWalkLook(
+      FirstWalkWorkload workload, DSLContext dsl, PinnedRedisClient firstWalkCoordinationRedis) {
+    var endpoints = new ServiceEndpointsProperties();
+    endpoints.setGameLogicService(
+        FirstWalkWorkload.endpoint("game-logic-service", FirstWalkPorts.GAME_LOGIC_LOOK));
+    var clock = Clock.systemUTC();
+    var admissions =
+        new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
+            dsl,
+            firstWalkCoordinationRedis,
+            new CanonicalGameplayTenantGameplayTagRepository(dsl, NS, 1),
+            NS,
+            clock);
+    return new OrdinaryGameplayLook(
+        (admission, deadline) ->
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
+                clock,
+                clock.millis() + Math.max(1, deadline.timeRemaining(TimeUnit.MILLISECONDS)),
+                deadline,
+                budget ->
+                    admissions.readMovementBinding(
+                        admission.originalTransitionId(),
+                        NS,
+                        admission.finalSessionSha256(),
+                        budget)),
+        new OrdinaryLookClient(endpoints, workload.tls(), new GrpcChannelFactory()));
   }
 
   static ServiceEndpointsProperties world(int port) {

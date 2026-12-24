@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package game_logic.v1;
+
+import "game-logic/v1/game_logic_service.proto";
+import "world-management/v1/ordinary_look_world.proto";
+
+option java_package = "net.firedevops.firemud.gamelogic.v1";
+option java_multiple_files = true;
+option java_outer_classname = "OrdinaryLookProto";
+
+// Private Game Session entry for LOOK by an admitted first-walk player.
+service OrdinaryLookService {
+  rpc ResolveOrdinaryLook(ResolveOrdinaryLookRequest) returns (ResolveOrdinaryLookResponse);
+}
+
+message ResolveOrdinaryLookRequest {
+  world_management.v1.ReadOrdinaryLookRoomRequest room = 1;
+}
+
+message ResolveOrdinaryLookResponse {
+  LookResult look = 1;
+}
