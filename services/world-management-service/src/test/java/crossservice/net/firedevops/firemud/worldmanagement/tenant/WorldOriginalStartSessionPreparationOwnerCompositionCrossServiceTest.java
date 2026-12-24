@@ -3741,7 +3741,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .isInstanceOfSatisfying(
             StatusRuntimeException.class,
             failure ->
-                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION));
+                assertThat(failure.getStatus().getCode())
+                    .isEqualTo(Status.Code.FAILED_PRECONDITION));
     assertThatThrownBy(() -> otherCaller.readRoute(placement, regionId, "east"))
         .isInstanceOfSatisfying(
             StatusRuntimeException.class,

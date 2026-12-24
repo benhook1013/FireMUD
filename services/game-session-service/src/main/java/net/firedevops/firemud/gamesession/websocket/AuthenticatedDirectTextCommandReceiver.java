@@ -146,9 +146,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
       return failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
     }
     boolean serialize =
-        ordinary != null
-            || connection.joinedOrdinary != null
-            || connection.ordinaryAttempt != null;
+        ordinary != null || connection.joinedOrdinary != null || connection.ordinaryAttempt != null;
     if (serialize) {
       // Ordinary admission already uses its exact per-connection fail-fast command lease.
       return receiveCurrent(socket, command, connection, ordinary, true);
