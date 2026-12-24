@@ -15,6 +15,7 @@ The skill defines accept, route, defer and reject. FireMUD's fix policy:
 - Check a finding against the code before deciding it. Reject duplicates and ones already handled, and say which.
 - A defect this PR introduces (a regression, a security or data-integrity problem, or a broken documented contract) is always fixed here. Don't route or defer work this PR needs to be correct or proven: fix it here, or split the PR under [Change And Merge Policy](#change-and-merge-policy).
 - When a finding lands on an earlier fix, or in an area that already drew findings, fix the cause: simplify or delete there, and use the real tool rather than imitating it, instead of adding another special case.
+- The Overseer or the user reviews routed findings at milestones so they don't pile up unowned, and may prioritize deferred ones later.
 
 ## Review Orchestration
 
