@@ -1,0 +1,211 @@
+"""The dedicated Kind cluster and every read or change the install tool makes in it."""
+
+import json
+import os
+import re
+import subprocess
+import time
+from contextlib import contextmanager
+
+import first_walk_layout as layout
+from kind_native_backing import require, run, uid
+from kind_smoke_scope import DOCKER_ARGV_PREFIX, InstalledSmokeScope, RetainedPod, _container, port_forward
+
+_PINNED_NODE_IMAGE = re.compile(r"kindest/node:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}")
+
+
+def create_kind_cluster(folder, kind, node_image, *, runner=run):
+    """Create the one dedicated cluster. An existing cluster of this name is never adopted here."""
+    require(_PINNED_NODE_IMAGE.fullmatch(node_image) is not None, "A pinned kindest/node image is required")
+    require(layout.CLUSTER not in runner([str(kind), "get", "clusters"]).split(),
+            "The cluster already exists but this folder did not finish creating it; see the README")
+    owner = folder / "owner"
+    for path in (owner, owner / "initial-account"):
+        path.mkdir(mode=0o700, exist_ok=True)
+    config = {
+        "kind": "Cluster",
+        "apiVersion": "kind.x-k8s.io/v1alpha4",
+        "networking": {"apiServerAddress": "127.0.0.1"},
+        "nodes": [{
+            "role": "control-plane",
+            "extraMounts": [{"hostPath": str(owner), "containerPath": layout.NODE_OWNER, "readOnly": True}],
+        }],
+    }
+    runner(
+        [str(kind), "create", "cluster", "--name", layout.CLUSTER, "--config", "-", "--image", node_image,
+         "--kubeconfig", str(folder / "kubeconfig"), "--wait", "120s"],
+        json.dumps(config), timeout=300,
+    )
+    (folder / "kubeconfig").chmod(0o600)
+
+
+class FirstWalkCluster:
+    """Reads are free. Every change goes through ``change``, which first calls ``before_change``."""
+
+    def __init__(self, folder, scope, cluster_uid, *, runner=run, before_change, administrator=None):
+        self.administrator = administrator
+        self.folder = folder
+        self.scope = scope
+        self.cluster_uid = uid(cluster_uid)
+        self.namespace_uid = uid(scope.namespace_uid)
+        self._run = runner
+        self._before_change = before_change
+        self.kube = list(scope.kubectl())
+        self.dock = [*DOCKER_ARGV_PREFIX, "exec", "-i", scope.container_id]
+        self.ctr = [*self.dock, "ctr", "-n", "k8s.io"]
+
+    @classmethod
+    def bind(cls, folder, pinned, *, runner=run, before_change, administrator=None, container=_container):
+        """Bind to the exact cluster this folder created; ``pinned`` is its retained cluster receipt."""
+        node = container(layout.NODE)
+        require(
+            node["State"]["Running"] is True
+            and node["Config"]["Labels"].get("io.x-k8s.kind.cluster") == layout.CLUSTER
+            and node["Id"] == pinned["containerId"],
+            "The dedicated Kind node is stopped or is not the one this folder created",
+        )
+        scope = InstalledSmokeScope(
+            folder, None, layout.CLUSTER, layout.NODE, node["Id"], pinned["nodeUid"], pinned["namespaceUid"],
+            folder / "kubeconfig", layout.NAMESPACE,
+        )
+        cluster = cls(folder, scope, pinned["clusterUid"], runner=runner, before_change=before_change,
+                      administrator=administrator)
+        require(cluster.identities() == {key: pinned[key] for key in ("clusterUid", "namespaceUid", "nodeUid")},
+                "The cluster, namespace or node was replaced")
+        return cluster
+
+    def identities(self):
+        return {
+            "clusterUid": self.get("namespace", "kube-system")["metadata"]["uid"],
+            "namespaceUid": self.get("namespace", layout.NAMESPACE)["metadata"]["uid"],
+            "nodeUid": self.get("node", layout.NODE)["metadata"]["uid"],
+        }
+
+    # Reads
+
+    def read(self, *args, body=None, timeout=50):
+        return self._run([*self.kube, *args], body, timeout=timeout)
+
+    def get(self, kind, name):
+        return json.loads(self.read("get", kind, name, "-o", "json"))
+
+    def find(self, kind, name):
+        raw = self.read("get", kind, name, "--ignore-not-found", "-o", "json")
+        return json.loads(raw) if raw.strip() else None
+
+    def items(self, kind, selector=None):
+        chosen = () if selector is None else ("-l", selector)
+        return json.loads(self.read("get", kind, *chosen, "-o", "json"))["items"]
+
+    def pod_of(self, deployment):
+        """The one running, ready Pod of a Deployment, proven through its ReplicaSet."""
+        live = self.get("deployment", deployment)
+        pods = [pod for pod in self.items("pods", f"app={deployment}") if not pod["metadata"].get("deletionTimestamp")]
+        require(len(pods) == 1, f"Expected exactly one {deployment} Pod")
+        (pod,) = pods
+        (replica_set,) = pod["metadata"]["ownerReferences"]
+        (owner,) = self.get("replicaset", replica_set["name"])["metadata"]["ownerReferences"]
+        (status,) = pod["status"]["containerStatuses"]
+        require(
+            owner["uid"] == live["metadata"]["uid"]
+            and status["ready"] is True
+            and pod["spec"]["nodeName"] == layout.NODE
+            and pod["spec"]["containers"][0]["image"] == live["spec"]["template"]["spec"]["containers"][0]["image"],
+            f"The {deployment} Pod is not the ready one its Deployment describes",
+        )
+        return live, pod
+
+    def exec(self, deployment, *command, body=None, timeout=30):
+        """Run a read inside a workload. Secrets go through ``body``, never through arguments."""
+        return self.read("exec", "-i", f"deployment/{deployment}", "--", *command, body=body, timeout=timeout)
+
+    def _psql(self, send, database, statement, timeout):
+        """The administrator's password and the statement both go through standard input."""
+        return send(
+            "exec", "-i", "deployment/postgres", "--", "sh", "-ceu",
+            'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"', "psql",
+            "-XqAt", "-U", "postgres", "-d", database, "-v", "ON_ERROR_STOP=1",
+            body=self.administrator() + "\n" + statement + "\n", timeout=timeout,
+        ).strip()
+
+    def sql(self, database, statement, timeout=30):
+        return self._psql(self.read, database,
+                          "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+                          f"SET LOCAL search_path={database}, pg_catalog;\n" + statement + "\nCOMMIT;", timeout)
+
+    def admin_sql(self, database, statement, timeout=60):
+        return self._psql(self.change, database, statement, timeout)
+
+    def node_empty(self, *names):
+        paths = [f"{layout.NODE_DATA}/{name}" for name in names]
+        return not self._run([*self.dock, "find", *paths, "-mindepth", "1", "-print", "-quit"], None).strip()
+
+    def node_stat(self, *names, style="%d:%i:%u:%g:%a"):
+        paths = [f"{layout.NODE_DATA}/{name}" for name in names]
+        return self._run([*self.dock, "stat", "-c", style, "--", *paths], None).split()
+
+    @contextmanager
+    def forward(self, deployment, port):
+        """A loopback forward to the current Pod; operator listeners are reachable in no other way."""
+        _, pod = self.pod_of(deployment)
+        with port_forward(self.scope, RetainedPod.read(self.scope, pod["metadata"]["name"]), port) as forwarded:
+            yield forwarded
+
+    # Changes
+
+    def change(self, *args, body=None, timeout=50):
+        self._before_change()
+        return self._run([*self.kube, *args], body, timeout=timeout)
+
+    def change_node(self, *command, timeout=50):
+        self._before_change()
+        return self._run([*self.dock, *command], None, timeout=timeout)
+
+    def apply(self, objects):
+        """Server-side apply through standard input, so no Secret reaches argv or an annotation."""
+        self.change("apply", "--server-side", "--field-manager=firemud-first-walk-install", "-f", "-", "-o", "name",
+                    body="".join("---\n" + json.dumps(row, sort_keys=True) + "\n" for row in objects), timeout=120)
+
+    def start(self, *deployments, timeout=360):
+        for name in deployments:
+            self.change("scale", f"deployment/{name}", "--replicas=1")
+        for name in deployments:
+            self.read("rollout", "status", f"deployment/{name}", f"--timeout={timeout}s", timeout=timeout + 15)
+            self.pod_of(name)
+
+    def stop(self, *deployments):
+        for name in deployments:
+            self.change("scale", f"deployment/{name}", "--replicas=0")
+        for name in deployments:
+            self.read("wait", "--for=delete", "pod", "-l", f"app={name}", "--timeout=120s", timeout=135)
+
+    def delete_pod(self, name, expected_uid):
+        self.change("delete", "--raw", f"/api/v1/namespaces/{layout.NAMESPACE}/pods/{name}", "-f", "-", body=json.dumps({
+            "apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid(expected_uid)},
+        }))
+        self.read("wait", "--for=delete", f"pod/{name}", "--timeout=60s", timeout=75)
+
+    def render_overlay(self):
+        """The checked-in overlay as objects. Nothing is applied and nothing in it has replicas."""
+        import yaml
+
+        raw = self._run(["kubectl", "kustomize", str(layout.OVERLAY)], None, timeout=60)
+        return [row for row in yaml.safe_load_all(raw) if row]
+
+
+def wait_until(check, seconds, description, *, pause=2):
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            value = check()
+        except (RuntimeError, subprocess.SubprocessError):
+            value = None
+        if value:
+            return value
+        require(time.monotonic() < deadline, f"Timed out waiting for {description}")
+        time.sleep(pause)
+
+
+def require_owner_uid():
+    """Game Session runs as UID 1000 and must own its private observer folder."""
+    require(os.geteuid() == 1000, "Run the install tool as UID 1000, the UID Game Session runs as")

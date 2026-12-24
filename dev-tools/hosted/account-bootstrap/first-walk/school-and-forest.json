@@ -1,0 +1,18 @@
+{
+  "region": "School and Forest",
+  "zone": "School Grounds",
+  "rooms": [
+    {
+      "name": "Schoolroom",
+      "description": "Rows of small desks face a chalkboard. The door in the east wall opens onto tall trees."
+    },
+    {
+      "name": "Forest Clearing",
+      "description": "Tall pines ring a patch of sunlit grass. A worn path leads west to the school door."
+    }
+  ],
+  "exits": [
+    {"from": "Schoolroom", "direction": "EAST", "to": "Forest Clearing"},
+    {"from": "Forest Clearing", "direction": "WEST", "to": "Schoolroom"}
+  ]
+}

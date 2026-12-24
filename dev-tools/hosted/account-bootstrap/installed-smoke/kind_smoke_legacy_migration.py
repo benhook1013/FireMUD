@@ -360,9 +360,8 @@ def migrate_game_session(scope, backing, redis, observer_password, postgres_volu
     }
 
 
-def stage_game_session_migration(scope, backing, redis, observer_password, image, runtime_pod, volume, admin_password):
-    """Start the socket-only database on the very claim later used by the runtime."""
-    password = secrets.token_hex(32)
+def migration_postgres_pod(runtime_pod, driver_image):
+    """The runtime's own PostgreSQL Pod with a Unix socket only, plus the one-shot migration driver."""
     credential = {"name": _CREDENTIALS, "key": "password"}
     pod = deepcopy(runtime_pod)
     spec = pod["spec"]
@@ -402,7 +401,7 @@ def stage_game_session_migration(scope, backing, redis, observer_password, image
     spec["containers"].append(
         {
             "name": "driver",
-            "image": image["runtimeRef"],
+            "image": driver_image,
             "imagePullPolicy": "Never",
             "command": ["sleep", "600"],
             "securityContext": {
@@ -427,6 +426,13 @@ def stage_game_session_migration(scope, backing, redis, observer_password, image
             ],
         }
     )
+    return pod
+
+
+def stage_game_session_migration(scope, backing, redis, observer_password, image, runtime_pod, volume, admin_password):
+    """Start the socket-only database on the very claim later used by the runtime."""
+    password = secrets.token_hex(32)
+    pod = migration_postgres_pod(runtime_pod, image["runtimeRef"])
     ids = backing.create(
         (
             {

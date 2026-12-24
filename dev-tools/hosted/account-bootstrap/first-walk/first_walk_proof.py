@@ -1,0 +1,115 @@
+"""Walk between the two rooms as a player, over Telnet and then WebSocket, and again after a restart."""
+
+import time
+from contextlib import contextmanager
+
+import first_walk_layout as layout
+from first_walk_operators import CREATOR_EMAIL
+from kind_native_backing import require
+from smoke_common import (
+    open_telnet_socket,
+    send_telnet_command_and_expect,
+    send_websocket_command_and_expect,
+)
+
+TELNET_PORT, WEBSOCKET_PORT = 2323, 8080
+_ROOMS = (layout.START_ROOM, layout.FAR_ROOM)
+_DIRECTION = {layout.START_ROOM: "EAST", layout.FAR_ROOM: "WEST"}
+_OTHER = {layout.START_ROOM: layout.FAR_ROOM, layout.FAR_ROOM: layout.START_ROOM}
+
+
+class Player:
+    """One connection. A command is sent once: a timeout ends the walk instead of repeating a MOVE."""
+
+    def __init__(self, transport, send):
+        self.transport, self._send, self.log = transport, send, []
+
+    def say(self, line, expected, label, timeout=30):
+        response = self._send(line, [expected], label, timeout)
+        self.log.append(label)
+        return response
+
+    def enter(self, password):
+        self.say(f"LOGIN {CREATOR_EMAIL} {password}", "OK LOGIN", "LOGIN", 100)
+        self.say("WORLDS", layout.WORLD_SLUG, "WORLDS")
+        self.say(f"REALMS {layout.WORLD_SLUG}", "OK REALMS", "REALMS")
+        self.say(f"JOIN {layout.WORLD_SLUG}", "OK JOIN", "JOIN", 65)
+        self.say(f"PLAY {layout.WORLD_SLUG}", "OK PLAY", "PLAY", 110)
+
+    def look(self):
+        response = self.say("LOOK", "OK LOOK", "LOOK")
+        rooms = [name for name in _ROOMS if name in response]
+        require(len(rooms) == 1, "LOOK did not show exactly one of the two rooms")
+        return rooms[0]
+
+    def walk(self, room, *, seconds=20, pause=1, clock=time.monotonic, sleep=time.sleep):
+        """Send one MOVE, then only LOOK until its result shows."""
+        self.say(f"MOVE {_DIRECTION[room]}", "OK MOVE", "MOVE")
+        deadline = clock() + seconds
+        while self.look() == room:
+            require(clock() < deadline, f"MOVE {_DIRECTION[room]} did not leave {room}")
+            sleep(pause)
+        return _OTHER[room]
+
+
+@contextmanager
+def telnet_player(cluster, keys):
+    with cluster.forward(layout.TCP_PROXY, TELNET_PORT) as forward:
+        connection = open_telnet_socket(
+            "127.0.0.1", forward.port, 20, tls_enabled=True,
+            tls_server_hostname=layout.service_dns(layout.TCP_PROXY), tls_ca_file=keys.root / "workload-ca/ca.crt")
+        responses = []
+        try:
+            yield Player("telnet", lambda line, expected, label, timeout: send_telnet_command_and_expect(
+                connection, responses, line, expected, label, timeout, retry_upstream_failure=False))
+        finally:
+            connection.close()
+
+
+@contextmanager
+def websocket_player(cluster, _keys):
+    import websocket
+
+    with cluster.forward(layout.GATEWAY, WEBSOCKET_PORT) as forward:
+        connection = websocket.create_connection(
+            f"ws://127.0.0.1:{forward.port}/ws/game", timeout=20, http_no_proxy=["127.0.0.1"])
+        responses = []
+        try:
+            yield Player("websocket", lambda line, expected, label, timeout: send_websocket_command_and_expect(
+                connection, responses, line, expected, label, timeout, retry_upstream_failure=False))
+        finally:
+            connection.close()
+
+
+def round_trip(player, password, *, expected=None):
+    """Enter, check where the character is, walk there and back, and stop in the forest."""
+    player.enter(password)
+    room = player.look()
+    require(expected in (None, room), f"{player.transport} started in {room}, expected {expected}")
+    visited = [room]
+    for _ in range(2):
+        visited.append(player.walk(visited[-1]))
+    require(visited[0] == visited[2] and visited[1] == _OTHER[room], "The player did not come back")
+    if visited[-1] != layout.FAR_ROOM:
+        visited.append(player.walk(visited[-1]))
+    player.say("LOGOUT", "OK LOGOUT", "LOGOUT")
+    return {"transport": player.transport, "rooms": visited}
+
+
+def walking_proof(cluster, keys, restart, *, first_walk, telnet=telnet_player, websocket=websocket_player):
+    """Telnet, WebSocket, a restart of all services, then both transports must still be in the forest."""
+    password = keys.password("creator")
+    sessions = []
+    with telnet(cluster, keys) as player:
+        sessions.append(round_trip(player, password, expected=layout.START_ROOM if first_walk else None))
+    with websocket(cluster, keys) as player:
+        sessions.append(round_trip(player, password, expected=layout.FAR_ROOM))
+    restart()
+    for transport in (telnet, websocket):
+        with transport(cluster, keys) as player:
+            player.enter(password)
+            room = player.look()
+            require(room == layout.FAR_ROOM, f"The position did not survive the restart: {room}")
+            player.say("LOGOUT", "OK LOGOUT", "LOGOUT")
+            sessions.append({"transport": player.transport, "rooms": [room], "afterRestart": True})
+    return sessions

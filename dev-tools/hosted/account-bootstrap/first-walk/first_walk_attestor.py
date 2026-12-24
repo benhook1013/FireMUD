@@ -1,0 +1,139 @@
+"""Sign Game Session's INITIAL Account barrier reads with this installation's own key.
+
+It reuses Smoke's request handling. What differs is the schema, the key, the binding (derived from
+the registration that World serves now) and the refusal of anything run-owned.
+"""
+
+import json
+from base64 import b64encode
+from contextlib import contextmanager
+from pathlib import Path
+
+import first_walk_layout as layout
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from first_walk_registration import RedisReader, installed_scripts
+from first_walk_wire import canonical, digest, exact_uuid
+from kind_coordination_tls import REPLICA_HOST
+from kind_initial_account_barrier_attestor import InstalledInitialAccountAttestor
+from kind_initial_account_barrier_owner import _READ_CURRENT, decode_original_initial_account
+from kind_login_coordination_hold import private_coordination_socket, serve_coordination_during_play
+from kind_native_backing import require, write_private
+
+_PREFIX = "firemud-playable-dev-initial-account-barrier-observation-"
+_KEY_ID = "playable_dev_initial_account"
+_LIVE = "checked-live-against-world-registration"
+_STABLE = ("nodeUid", "pvUid", "pvcUid", "redisBuildId", "redisVersion")
+
+
+def binding_of(cohort):
+    """The same values Game Session derives from the registered cohort."""
+    primary, replica = cohort["redis"]["redis-coord"], cohort["redis"][REPLICA_HOST]
+    namespace_uid = cohort["scope"]["namespaceUid"]
+    scripts = {name: cohort[name] for name in ("installedScript", "installedInitialScript")}
+    return {
+        "attestorBinding": "firemud-playable-dev-initial-account:" + namespace_uid,
+        "acceptedAttestationDigest": digest(canonical({
+            "schema": "firemud-first-walk-storage-incarnation/v1", "namespaceUid": namespace_uid,
+            "layout": cohort["layout"], **scripts,
+            **{member["role"]: {field: member[field] for field in _STABLE} for member in (primary, replica)},
+        })),
+        "targetDeploymentEvidence": {
+            "deploymentIdentity": namespace_uid + "/redis-coord",
+            "deploymentGeneration": _LIVE,
+            "canonicalNodeSet": ["redis-coord-replica/" + replica["pvcUid"], "redis-coord/" + primary["pvcUid"]],
+            "redisBuildIdentity": primary["redisVersion"] + "/" + primary["redisBuildId"],
+            "luaScriptRegistryVersion": "first-walk-installed-scripts/v1",
+            "luaScriptRegistryDigest": digest(canonical(scripts)),
+            "startupState": "READY",
+            "bootGeneration": _LIVE,
+            "startupGeneration": _LIVE,
+            "storageGeneration": "pv/" + primary["pvUid"],
+            "aofGeneration": "observed-at-registration/pvc/" + primary["pvcUid"],
+        },
+        "coordOpsRoAclDigest": primary["coordOpsRoAclDigest"],
+        "coordRedisConfigObservedDigest": primary["configDigest"],
+    }
+
+
+class FirstWalkInitialAccountAttestor(InstalledInitialAccountAttestor):
+    request_schema = _PREFIX + "request/v1"
+    response_schema = _PREFIX + "response/v1"
+
+    def trust_bytes(self):
+        """Only the key is pinned, so a new registration needs no new trust file."""
+        der = self.private_key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        return canonical({
+            "schema": _PREFIX + "trust/v1", "attestorKeyId": self.key_id,
+            "attestorPublicKeySpkiBase64": b64encode(der).decode("ascii"),
+        })
+
+    def _read_sql_owner(self, request_id, seconds):
+        grant = self.actor_grant
+        variables = {"request": request_id, "account": grant["accountId"], "tenant": grant["tenantId"],
+                     "namespace": grant["playableStateNamespaceId"]}
+        lines = [f"\\set {name} '{exact_uuid(value)}'" for name, value in variables.items()]
+        raw = self.scope.sql("game_session_service", "\n".join(
+            [*lines, f"\\set workload '{layout.NAMESPACE}'", _READ_CURRENT]), timeout=seconds)
+        owner, target, _ = decode_original_initial_account(raw)
+        require(target["workloadNamespace"] == layout.NAMESPACE, "INITIAL belongs to another namespace")
+        return owner, target
+
+
+def current_binding(cluster, keys, operators, retained):
+    """The binding of the active registration, with its Redis processes proven to be the live ones."""
+    latest = operators.read_registration()
+    require(latest is not None and not latest["revoked"] and latest["digest"] == retained["digest"],
+            "World serves another registration than the one this tool observed")
+    cohort = json.loads(latest["artifact"])["issuerCohort"]
+    require({name: cohort[name] for name in ("installedScript", "installedInitialScript")} == installed_scripts(),
+            "The registered scripts are not the checked-out ones")
+    for name in ("redis-coord", REPLICA_HOST):
+        member = cohort["redis"][name]
+        _, pod = cluster.pod_of(name)
+        require(
+            pod["metadata"]["uid"] == member["podUid"]
+            and pod["status"]["containerStatuses"][0]["containerID"] == member["containerId"]
+            and RedisReader(cluster, keys, name).info("server")["run_id"] == member["runId"],
+            "Coordination Redis restarted after the registration",
+        )
+    return binding_of(cohort)
+
+
+def observer_folder(folder):
+    return folder / "owner" / "initial-account"
+
+
+@contextmanager
+def serve_initial_account(cluster, keys, operators, journal, grant):
+    """Answer until the caller's first login is confirmed. The key and the trust file never change."""
+    directory = observer_folder(cluster.folder)
+    # This process holds the install lock, so a leftover socket or pin belongs to a dead run.
+    for name in ("coordination.sock", "expected-digest"):
+        (directory / name).unlink(missing_ok=True)
+    with private_coordination_socket(directory / "coordination.sock") as endpoint:
+        attestor = FirstWalkInitialAccountAttestor(
+            cluster, grant, keys.attestor(), _KEY_ID,
+            lambda: current_binding(cluster, keys, operators, journal.registration),
+            endpoint.require_current, lambda *_target: None, require_local_current=endpoint.require_current,
+        )
+        trust = attestor.trust_bytes()
+        path = directory / "trust.json"
+        if path.exists():
+            require(path.read_bytes() == trust, "The retained INITIAL trust belongs to another key")
+        else:
+            write_private(path, trust)
+            path.chmod(0o444)
+        endpoint.publish_digest(digest(trust))
+        with serve_coordination_during_play(endpoint, attestor, exchange_seconds=10):
+            yield attestor
+
+
+def require_no_fixture_owner(folder):
+    """A run-owned key or fence in this folder means somebody mixed Smoke into the installation."""
+    directory = observer_folder(Path(folder))
+    allowed = {"coordination.sock", "trust.json", "expected-digest"}
+    require({entry.name for entry in directory.iterdir()} <= allowed, "The INITIAL owner folder holds foreign files")
+    trust = directory / "trust.json"
+    if trust.exists():
+        require(b'"schema":"' + (_PREFIX + "trust/v1").encode() in trust.read_bytes()
+                and _KEY_ID.encode() in trust.read_bytes(), "Run-owned fixture trust is refused")

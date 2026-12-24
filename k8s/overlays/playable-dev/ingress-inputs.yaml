@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spring-cloud-gateway
+  namespace: firemud
+spec:
+  template:
+    spec:
+      containers:
+        - name: spring-cloud-gateway
+          envFrom:
+            - configMapRef: {name: firemud-config}
+            - secretRef: {name: spring-cloud-gateway-redis-cache}
+          env:
+            - {name: FIREMUD_GRPC_CERT_CHAIN_PATH, value: /tls/tls.crt}
+            - {name: FIREMUD_GRPC_PRIVATE_KEY_PATH, value: /tls/tls.key}
+            - {name: SPRING_DATA_REDIS_SSL_ENABLED, value: "true"}
+            - name: FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_AUTHENTICATED_UPSTREAM_URL
+              value: wss://game-session-service.playable-dev.svc.cluster.local:8444/ws/game/tcp
+            - {name: FIREMUD_GATEWAY_TCP_PROXY_TRUST_ENVIRONMENT, value: local-dev}
+            - {name: FIREMUD_GATEWAY_TCP_PROXY_TRUST_URI_SAN, value: "spiffe://firemud/ns/playable-dev/sa/tcp-proxy-service"}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: redis-trust, mountPath: /run/firemud/redis-trust, readOnly: true}
+      volumes:
+        - {name: grpc-tls, secret: {secretName: firemud-grpc-spring-cloud-gateway}}
+        - {name: gateway-ws-server-tls, secret: {secretName: playable-dev-gateway-internal-ws}}
+        - {name: jwt-signing-keys, secret: {secretName: spring-cloud-gateway-local-jwt}}
+        - {name: tmp, emptyDir: {}}
+        - {name: redis-trust, configMap: {name: playable-dev-redis-trust}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tcp-proxy-service
+  namespace: firemud
+spec:
+  template:
+    spec:
+      containers:
+        - name: tcp-proxy-service
+          envFrom:
+            - configMapRef: {name: firemud-config}
+          env:
+            - {name: SPRING_PROFILES_ACTIVE, value: prod}
+            - name: FIREMUD_GRPC_WORKLOAD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - {name: FIREMUD_GRPC_CERT_CHAIN_PATH, value: /tls/tls.crt}
+            - {name: FIREMUD_GRPC_PRIVATE_KEY_PATH, value: /tls/tls.key}
+            - name: GATEWAY_WS_URL
+              value: wss://spring-cloud-gateway-mtls.playable-dev.svc.cluster.local/ws/game
+            - {name: TCP_PROXY_TLS_ENABLED, value: "true"}
+            - {name: TCP_PROXY_TLS_CERT, value: /telnet-tls/tls.crt}
+            - {name: TCP_PROXY_TLS_KEY, value: /telnet-tls/tls.key}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: telnet-tls, mountPath: /telnet-tls, readOnly: true}
+      volumes:
+        - {name: grpc-tls, secret: {secretName: firemud-grpc-tcp-proxy-service}}
+        - {name: gateway-ws-client-tls, secret: {secretName: playable-dev-tcp-proxy-bridge}}
+        - {name: jwt-signing-keys, secret: {secretName: tcp-proxy-service-local-jwt}}
+        - {name: telnet-tls, secret: {secretName: playable-dev-telnet-server}}
+        - {name: tmp, emptyDir: {}}
+---
+# Reached only through the walk's own loopback port-forward.
+apiVersion: v1
+kind: Service
+metadata:
+  name: tcp-proxy-service
+  namespace: firemud
+spec:
+  type: ClusterIP
