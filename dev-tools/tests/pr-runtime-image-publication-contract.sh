@@ -676,6 +676,10 @@ try:
     server = fixture / "git-server"
     (server / "benhook1013").mkdir(parents=True)
     (server / "benhook1013" / "FireMUD.git").symlink_to(graph / ".git")
+    # Every synthetic admission and retry must use this local-only fixture.
+    # Do not allow a fallback to a remote Git transport.
+    env["GITHUB_SERVER_URL"] = server.as_uri()
+    env["GIT_ALLOW_PROTOCOL"] = "file"
 
     earlier = commit("earlier base")
     event_base = commit("event base", earlier)
@@ -751,7 +755,6 @@ try:
                 "EVENT_BASE_SHA": event_base,
                 "EVENT_HEAD_SHA": parents[1],
                 "GITHUB_SHA": merge_sha,
-                "GITHUB_SERVER_URL": server.as_uri(),
                 "SYNTHETIC_GIT_DIR": str(graph),
             },
             event_name="pull_request",
@@ -795,7 +798,6 @@ try:
                 "EVENT_BASE_SHA": event_base,
                 "EVENT_HEAD_SHA": runtime_head,
                 "GITHUB_SHA": runtime_merge,
-                "GITHUB_SERVER_URL": server.as_uri(),
                 "SYNTHETIC_GIT_DIR": str(graph),
             },
             event_name="pull_request",
