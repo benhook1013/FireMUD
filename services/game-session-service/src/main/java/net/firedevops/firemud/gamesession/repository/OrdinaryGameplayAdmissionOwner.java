@@ -256,8 +256,9 @@ public final class OrdinaryGameplayAdmissionOwner {
   }
 
   /**
-   * A fresh final owner read is required on every use. Once admitted, final canonical-session
-   * continuity (not the initial LOGIN or short JOIN scope expiry) is the authority.
+   * A fresh final owner read and an ACTIVE Account lineage are required on every use. Once
+   * admitted, final canonical-session continuity (not the initial LOGIN or short JOIN scope expiry)
+   * bounds the session; a revoked, stale or unreadable lineage refuses even on the same socket.
    */
   public VerifiedAdmission requireAdmitted(
       Admitted admitted,
@@ -279,6 +280,9 @@ public final class OrdinaryGameplayAdmissionOwner {
         || !actual.identity().equals(attempt.prepared.decision().candidate())) {
       throw unavailable();
     }
+    // Retained Game Session state cannot show an Account revocation, so ask Account every time.
+    leases.requireActiveOriginalNewLineage(original.lineage());
+    if (clock.millis() >= original.continuityExpiresAtMillis()) throw unavailable();
     requireBound(attempt, scope, joinRequestId, login, current);
     return new VerifiedAdmission(actual.identity(), original);
   }

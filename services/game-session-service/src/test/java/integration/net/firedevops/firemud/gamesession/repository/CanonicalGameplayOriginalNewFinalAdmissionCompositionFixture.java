@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Candidate;
@@ -104,6 +105,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private CanonicalGameplayRegionLeaseOwner.Installation regionInstallation;
   private CanonicalGameplayOriginalNewCandidateRedisOwner.Installation candidateInstallation;
   private CanonicalGameplayAdmissionDecision decision;
+  private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult lastResult;
   private String initialBarrierKey;
   private Server server;
   private volatile boolean originReceivingEnabled;
@@ -763,6 +765,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         CLOCK);
   }
 
+  /** Lineage retained by Game Session from the latest actual coordinator result. */
+  public OriginalNewLineage lastLineage() {
+    return lastResult.lineage();
+  }
+
   public Receipt completeWithCoordinatorClock(
       AccountGameplayAdmissionLeaseClient account,
       AccountPublicJwksCache jwks,
@@ -846,6 +853,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         coordinator(account, jwks, capacityClient, coordinatorClock)
             .completeOriginalNew(
                 admission, originalLoginJwt, installation, 120_000L, deadline, capacityRequest);
+    lastResult = result;
     return new Receipt(
         result.transitionId(),
         result.admissionAtMillis(),

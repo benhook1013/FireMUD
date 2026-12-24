@@ -9,6 +9,7 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalFinalAdmissionConfirmation;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
@@ -479,6 +480,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
               }
               requireDeadline(operation);
               return new FinalAdmissionResult(
+                  confirmation.lineageId(),
                   source.candidate().bindingDecisionId(),
                   finalReadback.admissionAtMillis(),
                   finalReadback.continuityExpiresAtMillis(),
@@ -638,6 +640,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     regionBridge.requireCurrentTransferredOriginal(installation, current, after);
     requireDeadline(after);
     return new FinalAdmissionResult(
+        confirmation.lineageId(),
         source.candidate().bindingDecisionId(),
         receipt.admissionAtMillis(),
         receipt.continuityExpiresAtMillis(),
@@ -1066,6 +1069,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
 
   /** Minimal owner-internal result; credential bytes and the opaque handle never escape here. */
   static final class FinalAdmissionResult {
+    private final UUID lineageId;
     private final UUID transitionId;
     private final long admissionAtMillis;
     private final long continuityExpiresAtMillis;
@@ -1074,12 +1078,14 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     private final Selector finalReadSelector;
 
     private FinalAdmissionResult(
+        UUID lineageId,
         UUID transitionId,
         long admissionAtMillis,
         long continuityExpiresAtMillis,
         long canonicalSessionDurationMillis,
         String finalSessionSha256,
         Selector finalReadSelector) {
+      this.lineageId = Objects.requireNonNull(lineageId, "lineageId");
       this.transitionId = Objects.requireNonNull(transitionId, "transitionId");
       this.admissionAtMillis = admissionAtMillis;
       this.continuityExpiresAtMillis = continuityExpiresAtMillis;
@@ -1112,6 +1118,19 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       // Transferred confirmation proves the original receipt without the local session readback.
       if (finalReadSelector == null) throw unavailable();
       return finalReadSelector;
+    }
+
+    /** Account-confirmed lineage of this admission, from non-secret identities and digests only. */
+    OriginalNewLineage lineage() {
+      Selector selector = finalReadSelector();
+      return new OriginalNewLineage(
+          lineageId,
+          selector.originalLeaseId(),
+          selector.originalLeaseFence(),
+          selector.originalLeaseEvidenceSha256(),
+          selector.tokenSha256(),
+          selector.tokenGeneration(),
+          selector.issuanceFence());
     }
 
     @Override

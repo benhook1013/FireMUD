@@ -90,6 +90,9 @@ public final class AccountGameplayAdmissionLeaseWorkloadGuard implements ServerI
             .equals(fullMethodName)
         || AccountGameplayAdmissionLeaseServiceGrpc.getConfirmOriginalNewGameplayAdmissionMethod()
             .getFullMethodName()
+            .equals(fullMethodName)
+        || AccountGameplayAdmissionLeaseServiceGrpc.getReadActiveOriginalNewGameplayLineageMethod()
+            .getFullMethodName()
             .equals(fullMethodName);
   }
 

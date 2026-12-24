@@ -33,6 +33,9 @@ for conventions on schema evolution and error handling. See each service's
     - [IssueOriginalNewGameplayCredentialRequest](#account-v1-IssueOriginalNewGameplayCredentialRequest)
     - [OriginalNewAdmissionConfirmationResponse](#account-v1-OriginalNewAdmissionConfirmationResponse)
     - [OriginalNewGameplayCredentialResult](#account-v1-OriginalNewGameplayCredentialResult)
+    - [OriginalNewGameplayLineageIdentity](#account-v1-OriginalNewGameplayLineageIdentity)
+    - [ReadActiveOriginalNewGameplayLineageRequest](#account-v1-ReadActiveOriginalNewGameplayLineageRequest)
+    - [ReadActiveOriginalNewGameplayLineageResponse](#account-v1-ReadActiveOriginalNewGameplayLineageResponse)
     - [ReadGameplayAdmissionLeaseRequest](#account-v1-ReadGameplayAdmissionLeaseRequest)
 
     - [AccountGameplayAdmissionLeaseState](#account-v1-AccountGameplayAdmissionLeaseState)
@@ -1585,6 +1588,60 @@ codec and recipient keep diagnostics redacted; the opaque handle is never client
 
 
 
+<a name="account-v1-OriginalNewGameplayLineageIdentity"></a>
+
+### OriginalNewGameplayLineageIdentity
+Exact non-secret identity of one confirmed original lineage. It carries no JWT or rebind handle.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| lineage_uuid | [string](#string) | repeated |  |
+| original_lease_uuid | [string](#string) | repeated |  |
+| original_lease_fence | [string](#string) | repeated |  |
+| original_lease_sha256 | [string](#string) | repeated |  |
+| token_sha256 | [string](#string) | repeated |  |
+| token_generation | [string](#string) | repeated |  |
+| issuance_fence | [string](#string) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-ReadActiveOriginalNewGameplayLineageRequest"></a>
+
+### ReadActiveOriginalNewGameplayLineageRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| lineage | [OriginalNewGameplayLineageIdentity](#account-v1-OriginalNewGameplayLineageIdentity) | repeated |  |
+
+
+
+
+
+
+<a name="account-v1-ReadActiveOriginalNewGameplayLineageResponse"></a>
+
+### ReadActiveOriginalNewGameplayLineageResponse
+Returned only for a lineage that is currently ACTIVE, echoing its exact identity. A revoked,
+superseded, expired or mismatched lineage is FAILED_PRECONDITION; unknown state is UNAVAILABLE.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| schema_version | [uint32](#uint32) | repeated |  |
+| lineage | [OriginalNewGameplayLineageIdentity](#account-v1-OriginalNewGameplayLineageIdentity) | repeated |  |
+
+
+
+
+
+
 <a name="account-v1-ReadGameplayAdmissionLeaseRequest"></a>
 
 ### ReadGameplayAdmissionLeaseRequest
@@ -1637,6 +1694,7 @@ Game Session certificate is the workload identity; no generic service JWT is acc
 | AbortGameplayAdmissionLease | [AbortGameplayAdmissionLeaseRequest](#account-v1-AbortGameplayAdmissionLeaseRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) |  |
 | IssueOriginalNewGameplayCredential | [IssueOriginalNewGameplayCredentialRequest](#account-v1-IssueOriginalNewGameplayCredentialRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) | Issues the first purpose-bound credential only after Account&#39;s original COMMITTED lease and independent original-ACK receipt have been re-read. The returned handle is internal to Game Session and is never forwarded to a player client. |
 | ConfirmOriginalNewGameplayAdmission | [ConfirmOriginalNewGameplayAdmissionRequest](#account-v1-ConfirmOriginalNewGameplayAdmissionRequest) | [OriginalNewAdmissionConfirmationResponse](#account-v1-OriginalNewAdmissionConfirmationResponse) | Requests exact recovery of the final Account confirmation. Account performs the protected original-final-admission read itself; this request carries no proof or timestamps. |
+| ReadActiveOriginalNewGameplayLineage | [ReadActiveOriginalNewGameplayLineageRequest](#account-v1-ReadActiveOriginalNewGameplayLineageRequest) | [ReadActiveOriginalNewGameplayLineageResponse](#account-v1-ReadActiveOriginalNewGameplayLineageResponse) | Read-only currentness check for one confirmed original lineage. The workload certificate is the only caller authentication because the initial LOGIN may expire before the session does. Success means ACTIVE at the time of the read; it renews, repairs and admits nothing. |
 
 
 

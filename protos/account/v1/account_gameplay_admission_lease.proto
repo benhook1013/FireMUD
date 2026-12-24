@@ -31,6 +31,11 @@ service AccountGameplayAdmissionLeaseService {
   // original-final-admission read itself; this request carries no proof or timestamps.
   rpc ConfirmOriginalNewGameplayAdmission(ConfirmOriginalNewGameplayAdmissionRequest)
       returns (OriginalNewAdmissionConfirmationResponse);
+  // Read-only currentness check for one confirmed original lineage. The workload certificate is
+  // the only caller authentication because the initial LOGIN may expire before the session does.
+  // Success means ACTIVE at the time of the read; it renews, repairs and admits nothing.
+  rpc ReadActiveOriginalNewGameplayLineage(ReadActiveOriginalNewGameplayLineageRequest)
+      returns (ReadActiveOriginalNewGameplayLineageResponse);
 }
 
 // A new operation selector and expected current values only; Account still resolves and checks
@@ -99,6 +104,29 @@ message OriginalNewAdmissionConfirmationResponse {
   repeated string confirmation_readback_sha256 = 7;
   // Present exactly when committed_capacity_request was supplied and qualified.
   repeated CommitTenantCapacityAdmissionResponse committed_capacity_result = 8;
+}
+
+// Exact non-secret identity of one confirmed original lineage. It carries no JWT or rebind handle.
+message OriginalNewGameplayLineageIdentity {
+  repeated string lineage_uuid = 1;
+  repeated string original_lease_uuid = 2;
+  repeated string original_lease_fence = 3;
+  repeated string original_lease_sha256 = 4;
+  repeated string token_sha256 = 5;
+  repeated string token_generation = 6;
+  repeated string issuance_fence = 7;
+}
+
+message ReadActiveOriginalNewGameplayLineageRequest {
+  repeated uint32 schema_version = 1;
+  repeated OriginalNewGameplayLineageIdentity lineage = 2;
+}
+
+// Returned only for a lineage that is currently ACTIVE, echoing its exact identity. A revoked,
+// superseded, expired or mismatched lineage is FAILED_PRECONDITION; unknown state is UNAVAILABLE.
+message ReadActiveOriginalNewGameplayLineageResponse {
+  repeated uint32 schema_version = 1;
+  repeated OriginalNewGameplayLineageIdentity lineage = 2;
 }
 
 enum AccountGameplayAdmissionLeaseState {

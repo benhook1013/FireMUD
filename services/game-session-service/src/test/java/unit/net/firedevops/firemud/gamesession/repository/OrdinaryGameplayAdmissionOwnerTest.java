@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.times;
@@ -22,11 +24,14 @@ import net.firedevops.firemud.account.v1.IssueDirectTextConnectScopeResponse;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence.LeaseKind;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OperationEvidence;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.State;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec;
+import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.FinalResult;
+import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.Selector;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
@@ -40,6 +45,7 @@ import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthentic
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
+import org.springframework.test.util.ReflectionTestUtils;
 
 /** Controlled owner-boundary cases, not positive runtime or owner-custody proof. */
 class OrdinaryGameplayAdmissionOwnerTest {
@@ -334,6 +340,76 @@ class OrdinaryGameplayAdmissionOwnerTest {
     when(clock.millis()).thenReturn(65_000L);
     assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isTrue();
     verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+  }
+
+  @Test
+  void everyUseOfRetainedAdmissionRequiresAnActiveAccountLineage() {
+    var f = new Fixture();
+    var decision = mock(CanonicalGameplayAdmissionDecision.class);
+    var identity = mock(CanonicalGameplayBindingIdentity.class);
+    when(decision.candidate()).thenReturn(identity);
+    var owner =
+        f.owner((attempt, join, login, current) -> {
+          throw new AssertionError("Retained admission must not prepare again");
+        });
+    var attempt = owner.begin(f.join);
+    ReflectionTestUtils.setField(
+        attempt,
+        "prepared",
+        new OrdinaryGameplayAdmissionOwner.PreparedOriginal(decision, null, null, null));
+    var selector = mock(Selector.class);
+    var lineage =
+        new OriginalNewLineage(
+            UUID.randomUUID(), UUID.randomUUID(), 7L, "a".repeat(64), "b".repeat(64), 1L, 9L);
+    long expiry = System.currentTimeMillis() + 60_000L;
+    String sha = "c".repeat(64);
+    var result =
+        mock(CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult.class);
+    when(result.transitionId()).thenReturn(attempt.transitionId());
+    when(result.finalReadSelector()).thenReturn(selector);
+    when(result.lineage()).thenReturn(lineage);
+    when(result.finalSessionSha256()).thenReturn(sha);
+    when(result.continuityExpiresAtMillis()).thenReturn(expiry);
+    var retained = mock(FinalResult.class);
+    when(retained.canonicalSessionSha256()).thenReturn(sha);
+    when(retained.continuityExpiresAtMillis()).thenReturn(expiry);
+    // Game Session's own bytes never change below; only Account's answer does.
+    when(f.reader.readOrdinaryAdmission(selector, f.target.targetNamespace()))
+        .thenReturn(
+            new CanonicalGameplayOriginalNewFinalAdmissionReadRepository.OrdinaryAdmissionRead(
+                retained, identity));
+    attempt.completeOnce(() -> result);
+
+    var admitted =
+        owner
+            .recoverAdmitted(attempt, f.scope, f.join.requestId(), f.login, () -> true)
+            .orElseThrow();
+    owner.requireAdmitted(admitted, f.scope, f.join.requestId(), f.login, () -> true);
+    verify(f.leases, times(2)).requireActiveOriginalNewLineage(lineage);
+
+    var revoked = new IllegalStateException("Account original-new lineage is not active");
+    doThrow(revoked).when(f.leases).requireActiveOriginalNewLineage(lineage);
+    assertThatThrownBy(
+            () -> owner.requireAdmitted(admitted, f.scope, f.join.requestId(), f.login, () -> true))
+        .isSameAs(revoked);
+    assertThatThrownBy(
+            () -> owner.recoverAdmitted(attempt, f.scope, f.join.requestId(), f.login, () -> true))
+        .isSameAs(revoked);
+    assertThatThrownBy(() -> owner.admit(attempt, f.join, f.login, () -> true)).isSameAs(revoked);
+
+    // The socket can also close while Account is answering.
+    var connected = new java.util.concurrent.atomic.AtomicBoolean(true);
+    doAnswer(
+            call -> {
+              connected.set(false);
+              return null;
+            })
+        .when(f.leases)
+        .requireActiveOriginalNewLineage(lineage);
+    assertThatThrownBy(() ->
+            owner.requireAdmitted(admitted, f.scope, f.join.requestId(), f.login, connected::get))
+        .isInstanceOf(IllegalStateException.class);
+    verifyNoInteractions(f.bridge, f.coordinator);
   }
 
   @Test
