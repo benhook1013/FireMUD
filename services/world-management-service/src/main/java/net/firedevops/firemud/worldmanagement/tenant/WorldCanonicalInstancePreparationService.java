@@ -88,7 +88,13 @@ public final class WorldCanonicalInstancePreparationService {
       WorldCanonicalInstancePreparationRepository repository,
       OriginalOperationCommitAuthorityVerifier verifier,
       OriginalOperationRecoveryVerifier recoveryVerifier) {
-    this(repository, Objects.requireNonNull(verifier, "verifier"), recoveryVerifier, null, null, null);
+    this(
+        repository,
+        Objects.requireNonNull(verifier, "verifier"),
+        recoveryVerifier,
+        null,
+        null,
+        null);
   }
 
   /** Explicit installation owner composition; all existing constructors remain default denied. */

@@ -6310,10 +6310,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     return committed;
   }
 
-  static net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence
-      completeBinding(
-          net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence descriptor,
-          RealmPolicyPublishedEvidence.PublishedSet publishedSet) {
+  static net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence completeBinding(
+      net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence descriptor,
+      RealmPolicyPublishedEvidence.PublishedSet publishedSet) {
     var terminal =
         GameDesignPublicationTerminalEvidence.fromStored(publishedSet.terminalEvidenceBytes());
     var release = terminal.releaseContent();
@@ -6358,7 +6357,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         descriptor, evidence);
   }
 
-  /** Game Design's configured template selection for one published world, as its reader sends it. */
+  /**
+   * Game Design's configured template selection for one published world, as its reader sends it.
+   */
   static net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence.Result
       templateRead(
           net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
@@ -6469,8 +6470,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             claim.ownerFence(),
             new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
                 .InitialConfigured());
-    var initial =
-        templateRead(initialRequest, source, publishedSet, intake, binding.descriptor());
+    var initial = templateRead(initialRequest, source, publishedSet, intake, binding.descriptor());
     var selected = initial.association();
     transactions.execute(status -> selections.pinInitialOrValidateExactReplay(claim, initial));
     var replayRequest =
@@ -6488,8 +6488,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 selected.selectedCommitId(),
                 selected.publishWorkflowId(),
                 selected.associationDigest()));
-    var replay =
-        templateRead(replayRequest, source, publishedSet, intake, binding.descriptor());
+    var replay = templateRead(replayRequest, source, publishedSet, intake, binding.descriptor());
     var resolved =
         new net.firedevops.firemud.common.gamedesign.StartSessionLaunchDescriptorGrpcCodec.Resolved(
             replay,

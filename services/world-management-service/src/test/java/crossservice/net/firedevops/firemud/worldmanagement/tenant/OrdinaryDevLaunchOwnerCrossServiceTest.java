@@ -59,7 +59,6 @@ import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessio
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionSettlementClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionWorldParticipationSettlementClient;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
-import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
@@ -73,15 +72,16 @@ import net.firedevops.firemud.common.gamesession.HistoricalOriginalStartSessionO
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
+import net.firedevops.firemud.common.grpc.LoggingInterceptor;
+import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.ResolvedGrpcTlsMaterial;
+import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.operator.StartSessionAuthorityEvidenceBundle;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
 import net.firedevops.firemud.common.publication.PublishedRealmEntryPolicyEvidence;
 import net.firedevops.firemud.common.publication.PublishedRealmEntryPolicyReadGrpcCodec;
 import net.firedevops.firemud.common.publication.PublishedRealmEntryPolicySetEvidence;
-import net.firedevops.firemud.common.grpc.LoggingInterceptor;
-import net.firedevops.firemud.common.grpc.MetricsInterceptor;
-import net.firedevops.firemud.common.grpc.TracingInterceptor;
+import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceGrpcCodec;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
@@ -89,12 +89,12 @@ import net.firedevops.firemud.common.world.GrpcWorldOriginalStartSessionActivati
 import net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminalReadClient;
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.GameDesignServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.GameDesignStartSessionLaunchDescriptorServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.GameDesignStartSessionTemplateAssociationReadServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.GetLaunchDescriptorResponse;
 import net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.ResolveFreshTenantCreationResponse;
 import net.firedevops.firemud.gamedesign.v1.ResolveLaunchDescriptorResponse;
-import net.firedevops.firemud.gamedesign.v1.GameDesignStartSessionLaunchDescriptorServiceGrpc;
-import net.firedevops.firemud.gamedesign.v1.GameDesignStartSessionTemplateAssociationReadServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.TenantIdentityServiceGrpc;
 import net.firedevops.firemud.gamesession.repository.CanonicalHumanPublicationOwnerTestFixtures;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository;
@@ -281,8 +281,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         issuer =
             new AccountOriginalStartSessionAuthorizationProofFixture(
                 account, directory.resolve("issuer"), NAMESPACE);
-        var published =
-            publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY");
+        var published = publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY");
         var set = published.publishedSet();
         request =
             new OrdinaryFirstWalkLaunchRequest(
@@ -310,11 +309,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         var worldRegistration = new ServiceEndpointsProperties();
         endpoints =
             new OrdinaryDevLaunchOwnerManualFactory.Endpoints(
-                gameDesign,
-                worldRuntime,
-                worldRegistration,
-                accountProtections,
-                accountAuthority);
+                gameDesign, worldRuntime, worldRegistration, accountProtections, accountAuthority);
         int worldPort = freePort();
         worldRuntime.setWorldManagementService("localhost:" + worldPort);
 
@@ -322,7 +317,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             "localhost:"
                 + start(
                         server(
-                            GAME_DESIGN, 0, new ControlledGameDesign(published, creation).services()))
+                            GAME_DESIGN,
+                            0,
+                            new ControlledGameDesign(published, creation).services()))
                     .getPort());
         accountAuthority.setAccountService(
             "localhost:"
@@ -612,13 +609,13 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       assertThat(result.pointerVersion()).isEqualTo(1L);
       var instance =
           gameSession.dsl().fetchSingle("SELECT game_instance_uuid,status FROM game_instances");
-      assertThat(instance.get("game_instance_uuid", UUID.class))
-          .isEqualTo(result.gameInstanceId());
+      assertThat(instance.get("game_instance_uuid", UUID.class)).isEqualTo(result.gameInstanceId());
       assertThat(instance.get("status", String.class)).isEqualTo("RUNNING");
       var pointer =
           gameSession
               .dsl()
-              .fetchSingle("SELECT admission_state,pointer_version FROM gameplay_admission_pointer");
+              .fetchSingle(
+                  "SELECT admission_state,pointer_version FROM gameplay_admission_pointer");
       assertThat(pointer.get("admission_state", String.class)).isEqualTo("OPEN");
       assertThat(pointer.get("pointer_version", Long.class)).isEqualTo(1L);
       assertThat(world.dsl().fetchSingle("SELECT status FROM world_instance").get(0, String.class))
@@ -785,7 +782,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                             descriptor(descriptorRequest(read.decodedTuple()))));
                   }))
               .build(),
-          ServerServiceDefinition.builder(GameDesignStartSessionLaunchDescriptorServiceGrpc.SERVICE_NAME)
+          ServerServiceDefinition.builder(
+                  GameDesignStartSessionLaunchDescriptorServiceGrpc.SERVICE_NAME)
               .addMethod(
                   GameDesignStartSessionLaunchDescriptorServiceGrpc
                       .getResolveStartSessionLaunchDescriptorMethod(),
@@ -795,11 +793,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                     return StartSessionLaunchDescriptorGrpcCodec.toDescriptorResponse(
                         read,
                         templateRead(
-                            read,
-                            world.source(),
-                            world.publishedSet(),
-                            world.intake(),
-                            descriptor),
+                            read, world.source(), world.publishedSet(), world.intake(), descriptor),
                         descriptor);
                   }))
               .build(),
@@ -1026,7 +1020,10 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
                   @Override
                   public void onClose(Status status, Metadata trailers) {
-                    if (reply != null && status.isOk() && losing && lost.add(method.getBareMethodName())) {
+                    if (reply != null
+                        && status.isOk()
+                        && losing
+                        && lost.add(method.getBareMethodName())) {
                       super.onClose(
                           Status.UNAVAILABLE.withDescription("reply lost"), new Metadata());
                       return;

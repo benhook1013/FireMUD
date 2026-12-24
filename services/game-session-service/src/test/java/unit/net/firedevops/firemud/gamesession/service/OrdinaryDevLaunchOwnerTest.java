@@ -228,8 +228,7 @@ class OrdinaryDevLaunchOwnerTest {
   }
 
   private void retainOriginalAttempt(Launch retained) {
-    var attempt =
-        mock(GameSessionStartSessionOperatorAttemptRepository.AttemptSnapshot.class);
+    var attempt = mock(GameSessionStartSessionOperatorAttemptRepository.AttemptSnapshot.class);
     when(attempt.ownerMutationId()).thenReturn(MUTATION);
     when(attempt.ownerAttemptId()).thenReturn(ATTEMPT);
     when(attempt.ownerFence()).thenReturn(7L);
