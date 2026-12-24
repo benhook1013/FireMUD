@@ -2259,7 +2259,8 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
                 )
             return ["OK WORLDS"] if outcome == "empty" else ["OK WORLDS fixture/exact-world"]
 
-        def hold(_repo, _root, *, after_terminal, **_scope):
+        def hold(_repo, _root, *, after_terminal, before_publication, **_scope):
+            before_publication()
             events.append("OPEN")
             self.seal("first-open-terminal-receipt.json", self.opened)
             after_terminal(self.opened)
