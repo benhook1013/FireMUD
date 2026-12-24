@@ -232,6 +232,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
         }
         default -> failure("FEATURE_UNAVAILABLE", "Command unavailable");
       };
+    } catch (AuthenticatedDirectTextSessions.FixtureAdmissionRecoveryRequiredException pending) {
+      return failure("ADMISSION_RECOVERY_REQUIRED", pending.getMessage());
     } catch (AuthenticatedDirectTextSessions.GameplayReloginUnavailableException unavailable) {
       return failure(
           "LOGIN_UNAVAILABLE",

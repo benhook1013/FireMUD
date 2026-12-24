@@ -136,6 +136,7 @@ public final class AuthenticatedDirectTextSessions {
         requireLive();
         // Reauthentication cannot discard an admitted binding without its termination owner.
         if (admittedFixture != null) throw new GameplayReloginUnavailableException();
+        requireNoUnresolvedFixtureAttempt();
         if (outcome != null) {
           outcome.close();
           outcome = null;
@@ -179,6 +180,7 @@ public final class AuthenticatedDirectTextSessions {
         // An admitted binding needs the actual durable termination owner. Closing the
         // private LOGIN result is not proof of gameplay logout or replay revocation.
         if (admittedFixture != null) throw new GameplayLogoutUnavailableException();
+        requireNoUnresolvedFixtureAttempt();
         var owned = outcome;
         outcome = null;
         menu = null;
@@ -252,6 +254,11 @@ public final class AuthenticatedDirectTextSessions {
       return attempt;
     }
 
+    private void requireNoUnresolvedFixtureAttempt() {
+      // Absence of a local admitted result is not proof that the original owner made no effects.
+      if (hasFixtureAttempt()) throw new FixtureAdmissionRecoveryRequiredException();
+    }
+
     private void requireLive() {
       if (!isCurrent()) throw unavailable();
     }
@@ -323,6 +330,14 @@ public final class AuthenticatedDirectTextSessions {
 
     private LoginRequiredException() {
       super("LOGIN is required on this live connection");
+    }
+  }
+
+  static final class FixtureAdmissionRecoveryRequiredException extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private FixtureAdmissionRecoveryRequiredException() {
+      super("Original fixture PLAY remains unresolved; retry it or its owner must recover it");
     }
   }
 
