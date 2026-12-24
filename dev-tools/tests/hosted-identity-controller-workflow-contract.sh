@@ -486,7 +486,7 @@ with tempfile.TemporaryDirectory() as fixture_dir:
     assert observed.stdout.splitlines() == ["kind --verify-cleanup"], observed.stdout
 
     # A pending Entity proof resumes only once all three of its records exist, and
-    # a stopped run resumes from its own intent until its own receipt is written.
+    # a stopped or pre-OPEN run resumes from its own intent until its own receipt is written.
     entity = ["first-open-terminal-receipt.json", "first-open-termination-receipt.json", "entity-actor-state-intent.json"]
     for records, resumes in (
         (entity[:2], False),
@@ -495,6 +495,9 @@ with tempfile.TemporaryDirectory() as fixture_dir:
         ([*entity, "smoke-cleanup-receipt.json"], False),
         (["stopped-cleanup-intent.json"], True),
         (["stopped-cleanup-intent.json", "stopped-cleanup-receipt.json"], False),
+        (["pre-open-cleanup-intent.json"], True),
+        (["pre-open-cleanup-intent.json", "pre-open-cleanup-receipt.json"], False),
+        (["pre-open-cleanup-receipt.json"], False),
     ):
         for retained in cleanup_root.iterdir():
             retained.unlink()
@@ -504,6 +507,10 @@ with tempfile.TemporaryDirectory() as fixture_dir:
         assert observed.returncode == 0, observed.stderr
         expected = ["kind --resume-cleanup"] * resumes + ["kind --verify-cleanup"]
         assert observed.stdout.splitlines() == expected, (records, observed.stdout)
+        if records == ["pre-open-cleanup-intent.json"]:
+            failed_resume = run_mocked_smoke_shell(stop_smoke_step["run"], "pull_request", runner, resume_rc=43)
+            assert failed_resume.returncode == 43, failed_resume.stderr
+            assert failed_resume.stdout.splitlines() == ["kind --resume-cleanup"], failed_resume.stdout
 
 assert dump_logs_step["if"] == (
     "${{ always() && steps.runtime-smoke.outcome == 'failure' && github.event_name != 'pull_request' && "
