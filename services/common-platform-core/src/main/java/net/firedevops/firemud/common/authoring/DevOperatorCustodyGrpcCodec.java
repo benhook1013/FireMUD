@@ -34,11 +34,8 @@ public final class DevOperatorCustodyGrpcCodec {
   public static DevOperatorAction decodeAction(byte[] bytes) {
     if (bytes.length > MAX_WIRE_BYTES) throw invalid();
     String[] f = new String(bytes, StandardCharsets.US_ASCII).split("\n", -1);
-    if (f.length != 13
-        || (!"firemud/dev-operator-action/v1".equals(f[0])
-            && !"firemud/dev-operator-action/v2".equals(f[0]))
-        || !DevOperatorAction.NAMESPACE.equals(f[1])
-        || !f[12].isEmpty()) throw invalid();
+    if (f.length != 13 || !DevOperatorAction.NAMESPACE.equals(f[1]) || !f[12].isEmpty())
+      throw invalid();
     var action =
         new DevOperatorAction(
             DevOperatorAction.Kind.valueOf(f[2]),
@@ -50,8 +47,8 @@ public final class DevOperatorCustodyGrpcCodec {
             "-".equals(f[8]) ? null : uuid(f[8]),
             "-".equals(f[9]) ? null : uuid(f[9]),
             f[10],
-            f[11],
-            f[0].endsWith("/v2") ? 2 : 1);
+            f[11]);
+    // The exact comparison also accepts only the one version of this kind.
     if (!Arrays.equals(bytes, action.canonicalBytes())) throw invalid();
     return action;
   }

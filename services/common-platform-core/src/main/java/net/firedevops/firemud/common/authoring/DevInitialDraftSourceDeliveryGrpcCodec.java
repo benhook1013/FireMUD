@@ -194,7 +194,6 @@ public final class DevInitialDraftSourceDeliveryGrpcCodec {
 
   private static void requireInitial(DevInitialDraftCreationReceipt receipt) {
     if (receipt == null
-        || receipt.schemaVersion() != 2
         || receipt.source() == null
         || receipt.worldIntakeRequestId() == null
         || !DevOperatorAction.NAMESPACE.equals(receipt.source().targetNamespace())

@@ -12,6 +12,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.grpc.ManagedChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.UUID;
@@ -33,23 +34,22 @@ import net.firedevops.firemud.worldmanagement.v1.WorldMountedAuthoringTargetServ
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-class DevInitialDraftCreationV2Test {
+class DevInitialDraftCreationTest {
   private static final String DIGEST = "sha256:" + "a".repeat(64);
 
   @Test
-  void exactV2SourceAndHistoricalV1RoundTripWithoutAdoption() {
-    var receipt = validV2Receipt();
-    var v2 = receipt.request();
-    var original = v2.tenantOriginal();
-    var birth = v2.tenantReceipt();
-    UUID operator = v2.operatorOperationId();
-    UUID target = v2.targetOperationId();
-    UUID registration = v2.registrationRequestId();
+  void exactSourceBoundRequestAndReceiptRoundTripAndNoOtherVersionDecodes() {
+    var receipt = validReceipt();
+    var request = receipt.request();
+    var original = request.tenantOriginal();
+    var birth = request.tenantReceipt();
+    UUID operator = request.operatorOperationId();
+    UUID target = request.targetOperationId();
+    UUID registration = request.registrationRequestId();
     var version = receipt.target();
     var genesis = receipt.genesisReceiptId();
     var source = receipt.source();
     var intake = receipt.worldIntakeRequestId();
-    var v1 = new DevInitialDraftCreationRequest(operator, target, original, birth, DIGEST, "Draft");
     var changed =
         new DevInitialDraftCreationRequest(
             operator,
@@ -62,8 +62,6 @@ class DevInitialDraftCreationV2Test {
             "tenant",
             "two-room",
             "Different Name");
-    assertThat(v1.schemaVersion()).isEqualTo(1);
-    assertThat(v2.schemaVersion()).isEqualTo(2);
     assertThatThrownBy(() ->
             new DevInitialDraftCreationRequest(
                 operator,
@@ -77,20 +75,29 @@ class DevInitialDraftCreationV2Test {
                 "w".repeat(65),
                 "Two Room"))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThat(v2.digest()).isNotEqualTo(v1.digest()).isNotEqualTo(changed.digest());
-    assertThat(DevInitialDraftCreationGrpcCodec.decodeRequest(v1.canonicalBytes())).isEqualTo(v1);
-    assertThat(DevInitialDraftCreationGrpcCodec.decodeRequest(v2.canonicalBytes())).isEqualTo(v2);
-    assertThat(DevOperatorCustodyGrpcCodec.decodeAction(v1.action().canonicalBytes()))
-        .isEqualTo(v1.action());
-    assertThat(DevOperatorCustodyGrpcCodec.decodeAction(v2.action().canonicalBytes()))
-        .isEqualTo(v2.action());
+    assertThat(request.digest()).isNotEqualTo(changed.digest());
+    assertThat(DevInitialDraftCreationGrpcCodec.decodeRequest(request.canonicalBytes()))
+        .isEqualTo(request);
+    assertThat(DevOperatorCustodyGrpcCodec.decodeAction(request.action().canonicalBytes()))
+        .isEqualTo(request.action());
     assertThat(DevInitialDraftCreationGrpcCodec.decodeReceipt(receipt.canonicalBytes()))
         .isEqualTo(receipt);
-    var old = new DevInitialDraftCreationReceipt(v1, version, genesis, DIGEST, DIGEST);
-    assertThat(DevInitialDraftCreationGrpcCodec.decodeReceipt(old.canonicalBytes())).isEqualTo(old);
+    // Only one format exists, so bytes that name another version are refused.
     assertThatThrownBy(() ->
-            new DevInitialDraftCreationReceipt(
-                v1, version, genesis, DIGEST, DIGEST, source, intake))
+            DevInitialDraftCreationGrpcCodec.decodeRequest(
+                renamed(request.canonicalBytes(), "creation-request/v2", "creation-request/v1")))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+            DevInitialDraftCreationGrpcCodec.decodeReceipt(
+                renamed(receipt.canonicalBytes(), "creation-receipt/v2", "creation-receipt/v1")))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+            DevOperatorCustodyGrpcCodec.decodeAction(
+                renamed(request.action().canonicalBytes(), "-action/v2", "-action/v1")))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+            new DevInitialDraftCreationRequest(
+                operator, target, original, birth, DIGEST, "Draft", null, null, null, null))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
             new DevInitialDraftCreationReceipt(
@@ -110,7 +117,7 @@ class DevInitialDraftCreationV2Test {
     var replacement = mock(ManagedChannel.class);
     when(factory.buildChannel(anyString(), anyInt(), any(), anyBoolean()))
         .thenReturn(original, replacement);
-    var receipt = validV2Receipt();
+    var receipt = validReceipt();
     var request = DevInitialDraftSourceDeliveryGrpcCodec.mountedRequest(receipt);
     var stub = mock(WorldMountedAuthoringTargetServiceBlockingStub.class);
     var entered = new CountDownLatch(1);
@@ -148,7 +155,13 @@ class DevInitialDraftCreationV2Test {
     }
   }
 
-  private static DevInitialDraftCreationReceipt validV2Receipt() {
+  private static byte[] renamed(byte[] canonical, String from, String to) {
+    String text = new String(canonical, StandardCharsets.ISO_8859_1);
+    assertThat(text).contains(from);
+    return text.replaceFirst(from, to).getBytes(StandardCharsets.ISO_8859_1);
+  }
+
+  private static DevInitialDraftCreationReceipt validReceipt() {
     UUID tenant = UUID.randomUUID(), request = UUID.randomUUID(), op = UUID.randomUUID();
     var original =
         new Binding("playable-dev", request, UUID.randomUUID(), UUID.randomUUID(), DIGEST, DIGEST);
@@ -166,7 +179,7 @@ class DevInitialDraftCreationV2Test {
             GameTenantCreationDigest.evidenceDigest(
                 "playable-dev", request, op, DIGEST, tenant, 1L, "dev-tenant", "NEW_GAME_ROW"));
     UUID operator = UUID.randomUUID(), target = UUID.randomUUID(), registration = UUID.randomUUID();
-    var v2 =
+    var draft =
         new DevInitialDraftCreationRequest(
             operator,
             target,
@@ -211,6 +224,7 @@ class DevInitialDraftCreationV2Test {
                 1L,
                 "dev-tenant",
                 "NEW_GAME_ROW"));
-    return new DevInitialDraftCreationReceipt(v2, version, genesis, DIGEST, DIGEST, source, intake);
+    return new DevInitialDraftCreationReceipt(
+        draft, version, genesis, DIGEST, DIGEST, source, intake);
   }
 }

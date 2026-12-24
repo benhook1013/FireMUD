@@ -176,7 +176,6 @@ final class AccountDevHumanAuthoringPhaseRunner {
       DevInitialDraftCreationReceipt initial) {
     AccountDevOperatorInvocation.requireCurrent();
     Objects.requireNonNull(initial);
-    if (initial.schemaVersion() != 2) throw unavailable();
     return selected(
         selectedSignIn,
         initial.target().canonicalTenantId(),

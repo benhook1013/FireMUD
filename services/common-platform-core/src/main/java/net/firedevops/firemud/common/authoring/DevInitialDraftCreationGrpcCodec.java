@@ -82,7 +82,7 @@ public final class DevInitialDraftCreationGrpcCodec {
   public static DevInitialDraftCreationRequest decodeRequest(byte[] canonical) {
     requireBound(canonical, MAX_REQUEST_BYTES);
     var reader = new FrameReader(canonical);
-    int version = version(reader.text(), "dev-initial-draft-creation-request/v");
+    reader.expect(DevInitialDraftCreationRequest.CANONICAL_DOMAIN);
     var operatorId = uuid(reader.text());
     var targetId = uuid(reader.text());
     var binding =
@@ -108,20 +108,17 @@ public final class DevInitialDraftCreationGrpcCodec {
             reader.text());
     String digest = reader.text(), notes = reader.text();
     var request =
-        version == 1
-            ? new DevInitialDraftCreationRequest(
-                operatorId, targetId, binding, tenant, digest, notes)
-            : new DevInitialDraftCreationRequest(
-                operatorId,
-                targetId,
-                binding,
-                tenant,
-                digest,
-                notes,
-                uuid(reader.text()),
-                reader.text(),
-                reader.text(),
-                reader.text());
+        new DevInitialDraftCreationRequest(
+            operatorId,
+            targetId,
+            binding,
+            tenant,
+            digest,
+            notes,
+            uuid(reader.text()),
+            reader.text(),
+            reader.text(),
+            reader.text());
     reader.requireEnd();
     if (!Arrays.equals(canonical, request.canonicalBytes())) throw invalid();
     return request;
@@ -130,9 +127,8 @@ public final class DevInitialDraftCreationGrpcCodec {
   public static DevInitialDraftCreationReceipt decodeReceipt(byte[] canonical) {
     requireBound(canonical, MAX_RECEIPT_BYTES);
     var reader = new FrameReader(canonical);
-    int version = version(reader.text(), "dev-initial-draft-creation-receipt/v");
+    reader.expect(DevInitialDraftCreationReceipt.CANONICAL_DOMAIN);
     var request = decodeRequest(reader.bytes());
-    if (request.schemaVersion() != version) throw invalid();
     var target =
         new TargetProof(
             uuid(reader.text()),
@@ -144,39 +140,28 @@ public final class DevInitialDraftCreationGrpcCodec {
             reader.text());
     UUID genesis = uuid(reader.text());
     String reviewed = reader.text(), grant = reader.text();
-    DevInitialDraftCreationReceipt receipt;
-    if (version == 1) {
-      receipt = new DevInitialDraftCreationReceipt(request, target, genesis, reviewed, grant);
-    } else {
-      reader.expect("1");
-      var source =
-          new AuthoredWorldSourceEvidence(
-              1,
-              reader.text(),
-              uuid(reader.text()),
-              uuid(reader.text()),
-              reader.text(),
-              uuid(reader.text()),
-              reader.text(),
-              reader.text(),
-              reader.text(),
-              positive(reader.text()),
-              reader.text(),
-              reader.text(),
-              reader.text());
-      receipt =
-          new DevInitialDraftCreationReceipt(
-              request, target, genesis, reviewed, grant, source, uuid(reader.text()));
-    }
+    reader.expect("1");
+    var source =
+        new AuthoredWorldSourceEvidence(
+            1,
+            reader.text(),
+            uuid(reader.text()),
+            uuid(reader.text()),
+            reader.text(),
+            uuid(reader.text()),
+            reader.text(),
+            reader.text(),
+            reader.text(),
+            positive(reader.text()),
+            reader.text(),
+            reader.text(),
+            reader.text());
+    var receipt =
+        new DevInitialDraftCreationReceipt(
+            request, target, genesis, reviewed, grant, source, uuid(reader.text()));
     reader.requireEnd();
     if (!Arrays.equals(canonical, receipt.canonicalBytes())) throw invalid();
     return receipt;
-  }
-
-  private static int version(String domain, String prefix) {
-    if ((prefix + "1").equals(domain)) return 1;
-    if ((prefix + "2").equals(domain)) return 2;
-    throw invalid();
   }
 
   private static UUID uuid(String value) {
