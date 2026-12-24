@@ -940,6 +940,18 @@ final class CanonicalGameplayIssuerAdmissionControlRepository {
     return value;
   }
 
+  /** Returns an exact existing OPEN or null only when no live control has been installed. */
+  static CanonicalGameplayIssuerAdmissionControlValue readExistingInitialOpenInTransaction(
+      DSLContext transaction,
+      CanonicalGameplayIssuerInstalledAnchor anchor,
+      CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState currentState) {
+    lockLayoutControl(transaction, anchor);
+    Record existing =
+        transaction.fetchOne(
+            "SELECT issuer_id FROM " + CONTROL + " WHERE issuer_id = ? FOR UPDATE", ISSUER);
+    return existing == null ? null : requireOpenInTransaction(transaction, anchor, currentState);
+  }
+
   private CanonicalGameplayIssuerAdmissionControlValue installInitialInTransaction(
       DSLContext transaction,
       CanonicalGameplayIssuerInstalledAnchor anchor,
