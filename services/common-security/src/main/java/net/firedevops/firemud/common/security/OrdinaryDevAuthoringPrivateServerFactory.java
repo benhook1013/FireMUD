@@ -29,7 +29,8 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     WORLD,
     GDS_TENANT_CREATION,
     GDS_DRAFT_SOURCE_DELIVERY,
-    GDS_SOURCE_READ
+    GDS_SOURCE_READ,
+    WORLD_FIRST_WALK_READ
   }
 
   private static final Pattern ADDRESS =
@@ -89,6 +90,7 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
           case GDS_DRAFT_SOURCE_DELIVERY ->
               GrpcRequestBytePolicy.ordinaryDevGdsDraftSourceDelivery();
           case GDS_SOURCE_READ -> GrpcRequestBytePolicy.ordinaryDevGdsSourceReads();
+          case WORLD_FIRST_WALK_READ -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldReads();
         };
     policy.requireExactlyRegistered(exactMethods);
     var factory =

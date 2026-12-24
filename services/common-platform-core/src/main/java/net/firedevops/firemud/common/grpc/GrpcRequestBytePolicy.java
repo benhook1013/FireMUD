@@ -224,6 +224,22 @@ public final class GrpcRequestBytePolicy {
                 DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES)));
   }
 
+  /** World's two first-walk registration reads for Game Session; no write and no other owner. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkWorldReads() {
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkInstanceReadServiceGrpc
+                    .getReadCurrentFirstWalkInstanceMethod(),
+                net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec
+                    .MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkIssuerCohortReadServiceGrpc
+                    .getReadCurrentFirstWalkIssuerCohortMethod(),
+                net.firedevops.firemud.common.world.FirstWalkIssuerCohortSourceCodec
+                    .MAX_REQUEST_WIRE_BYTES)));
+  }
+
   public void requireExactlyRegistered(List<ServerServiceDefinition> services) {
     Set<MethodDescriptor<?, ?>> found =
         java.util.Collections.newSetFromMap(new IdentityHashMap<>());
