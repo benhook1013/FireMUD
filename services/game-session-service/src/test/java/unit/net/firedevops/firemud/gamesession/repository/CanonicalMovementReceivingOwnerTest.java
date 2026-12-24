@@ -9,6 +9,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
+import java.time.Clock;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -41,6 +42,8 @@ import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootReposi
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class CanonicalMovementReceivingOwnerTest {
@@ -119,8 +122,9 @@ class CanonicalMovementReceivingOwnerTest {
     verifyNoInteractions(executor, planner, world);
   }
 
-  @Test
-  void ordinaryWorldCallbackRefusesLeaseLostDuringItsExactRootRead() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void ordinaryWorldCallbackRefusesLeaseLostDuringItsExactRootRead(boolean expiredReply) {
     var command = durableCommand();
     command.setId(9L);
     command.setSourceType("PLAYER");
@@ -163,13 +167,24 @@ class CanonicalMovementReceivingOwnerTest {
             reference,
             State.STAGED,
             false);
-    var live =
-        new Ledger(owner, new Snapshot(owner, -1L, null, batch, null), PendingObservation.STAGED);
     var leaseLost = new AtomicBoolean();
+    var grantDeadline = mock(OperationDeadline.class);
+    var grantClock = Clock.systemUTC();
+    when(grantDeadline.isExpiredIncludingWallCutoff(grantClock))
+        .thenAnswer(call -> expiredReply && leaseLost.get());
+    var live =
+        new Ledger(
+            owner,
+            new Snapshot(owner, -1L, null, batch, null),
+            PendingObservation.STAGED,
+            grantDeadline,
+            grantClock);
     var observedRootReads = new AtomicInteger();
     when(installation.observeMovementLedger(batches, Phase.READ, deadline))
         .thenAnswer(call -> {
-          if (leaseLost.get()) throw new IllegalStateException("Controlled actual lease lost");
+          if (leaseLost.get() && !expiredReply) {
+            throw new IllegalStateException("Controlled actual lease lost");
+          }
           return live;
         });
     when(batches.readRoot(owner, CommandActor.of(plan)))
@@ -205,7 +220,8 @@ class CanonicalMovementReceivingOwnerTest {
     assertThatThrownBy(
             () -> receiver.executeOrdinaryDurable(command, parser, installation, batches))
         .isInstanceOf(IllegalStateException.class)
-        .hasMessageContaining("Controlled actual lease lost");
+        .hasMessageContaining(
+            expiredReply ? "Exact canonical movement ledger unavailable" : "Controlled actual lease lost");
     assertThat(observedRootReads.get()).isEqualTo(2);
     assertThatThrownBy(() -> receiver.requireOrdinaryDispatch(move))
         .isInstanceOf(IllegalStateException.class)

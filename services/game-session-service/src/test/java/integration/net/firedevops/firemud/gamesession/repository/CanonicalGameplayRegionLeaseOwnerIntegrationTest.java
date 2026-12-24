@@ -1833,6 +1833,91 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
   }
 
   @Test
+  void ordinaryLedgerRefusesPositiveFinalLeaseReplyDeliveredAfterPhysicalExpiry() throws Exception {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+    TestSchema schema = newTestSchema();
+    try (RedisFixture redis = RedisFixture.open();
+        var pool = newCompositionPool(schema)) {
+      var dsl = DSL.using(pool, SQLDialect.POSTGRES);
+      var status = new CanonicalGameplayRegionRuntimeStatusRepository(dsl);
+      var world = WorldFixture.open();
+      var evidence = provisionalEvidence(world.request());
+      var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
+      when(inventory.readProvisionalCasEvidence(TRANSITION_ID)).thenReturn(evidence);
+      when(inventory.forBudget(any())).thenReturn(inventory);
+      doAnswer(invocation -> {
+            java.util.function.Function<CanonicalGameplayBindingInventoryRepository, Object> read =
+                invocation.getArgument(1);
+            return read.apply(inventory);
+          })
+          .when(inventory)
+          .withinTransferRead(any(CanonicalGameplayOriginalNewCapacityExecutionBudget.class), any());
+      var armed = new AtomicBoolean();
+      var leaseReads = new AtomicInteger();
+      var positiveReply = new AtomicLong();
+      var delayedRedis =
+          delayFinalMovementLeaseRead(redis, armed, leaseReads, positiveReply);
+      var redisOwner =
+          new CanonicalGameplayRegionLeaseRedisOwner(
+              delayedRedis, RedisFixture.clientUri(PRINCIPAL, PASSWORD), redis.catalog());
+      Clock clock = Clock.systemUTC();
+      var owner =
+          new CanonicalGameplayRegionLeaseOwner(
+              inventory,
+              status,
+              redisOwner,
+              new ControlledStableIncarnationSource(),
+              world.resolver(),
+              runtimeIdentity("ordinary-move-delayed-final-lease"),
+              Duration.ofSeconds(30),
+              clock,
+              true);
+      var installed = owner.installForTransition(TRANSITION_ID, world.request());
+      redis.owner().forInstallation(clock).renew(installed.grant, Duration.ofSeconds(30));
+
+      // Isolate the actual movement-ledger owner with the genuine installed SQL/Redis grant.
+      // The production evidence-free successor creation path is a separate contract; this
+      // test-only envelope does not assert that the initial admission can dispatch MOVE.
+      var constructor =
+          CanonicalGameplayRegionLeaseOwner.Installation.class.getDeclaredConstructors()[0];
+      constructor.setAccessible(true);
+      var serving =
+          (CanonicalGameplayRegionLeaseOwner.Installation)
+              constructor.newInstance(
+                  owner,
+                  installed.transitionId,
+                  installed.worldRequest,
+                  null,
+                  installed.source,
+                  installed.incarnation,
+                  installed.preparation,
+                  installed.grant,
+                  installed.status,
+                  null);
+      var batches = new CanonicalMovementBatchRepository(dsl);
+      serving
+          .observeMovementLedger(
+              batches, CanonicalGameplayRegionExecutionCurrentness.Phase.READ,
+              OperationDeadline.start(clock, Long.MAX_VALUE))
+          .requireClear();
+
+      armed.set(true);
+      assertThatThrownBy(
+              () ->
+                  serving.observeMovementLedger(
+                      batches, CanonicalGameplayRegionExecutionCurrentness.Phase.READ,
+                      OperationDeadline.start(clock, Long.MAX_VALUE)))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(leaseReads.get()).isEqualTo(2);
+      assertThat(positiveReply.get()).as("actual final Redis READ succeeded before expiry").isPositive();
+      assertThat(redis.admin().pttl(ascii(installed.grant.key()))).isEqualTo(-2L);
+      assertThat(status.find(installed.source)).contains(installed.status);
+    } finally {
+      dropSchema(schema.schema());
+    }
+  }
+
+  @Test
   void incompatibleInitialLeaseWindowLeavesThePreparedClaimAvailable() throws Exception {
     PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
     TestSchema schema = newTestSchema();
@@ -2307,6 +2392,61 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     String lastArgument = arguments.substring(arguments.lastIndexOf(' ') + 1);
     assertThat(lastArgument).matches("value<[0-9]+>");
     return Long.parseLong(lastArgument.substring("value<".length(), lastArgument.length() - 1));
+  }
+
+  @SuppressWarnings("unchecked")
+  private static RedisClient delayFinalMovementLeaseRead(
+      RedisFixture redis, AtomicBoolean armed, AtomicInteger reads, AtomicLong positiveReply) {
+    RedisClient client = redis.ownerClient();
+    var delayedClient = mock(RedisClient.class, delegatesTo(client));
+    doAnswer(invocation -> {
+          RedisURI uri = invocation.getArgument(1);
+          return client.connectAsync(ByteArrayCodec.INSTANCE, uri).thenApply(connection -> {
+            var commands = connection.async();
+            var delayedCommands =
+                (RedisAsyncCommands<byte[], byte[]>) mock(RedisAsyncCommands.class, delegatesTo(commands));
+            doAnswer(call -> {
+                  String sha = call.getArgument(0);
+                  ScriptOutputType output = call.getArgument(1);
+                  byte[][] keys = (byte[][]) call.getRawArguments()[2];
+                  byte[][] arguments = (byte[][]) call.getRawArguments()[3];
+                  String schema = new String(arguments[0], StandardCharsets.US_ASCII);
+                  boolean finalRead =
+                      armed.get()
+                          && (schema.equals("gs_region_lease/v1")
+                              || schema.equals("gs_region_lease_read_ttl/v1"))
+                          && reads.incrementAndGet() == 2;
+                  if (!finalRead) return commands.<Long>evalsha(sha, output, keys, arguments);
+                  // Narrow the same actual key immediately before the final physical READ.
+                  // Deliver its genuine positive reply only after that key has expired.
+                  assertThat(redis.admin().pexpire(keys[0], 500L)).isTrue();
+                  var sampled = commands.<Long>evalsha(sha, output, keys, arguments);
+                  var delayed =
+                      sampled.thenApplyAsync(
+                          reply -> {
+                            positiveReply.set(reply);
+                            return reply;
+                          },
+                          CompletableFuture.delayedExecutor(1_000L, TimeUnit.MILLISECONDS));
+                  var result = (RedisFuture<Long>) mock(RedisFuture.class);
+                  when(result.get(anyLong(), any(TimeUnit.class)))
+                      .thenAnswer(wait -> delayed.toCompletableFuture().get(
+                          wait.getArgument(0, Long.class), wait.getArgument(1, TimeUnit.class)));
+                  when(result.cancel(anyBoolean()))
+                      .thenAnswer(cancel -> delayed.toCompletableFuture().cancel(cancel.getArgument(0, Boolean.class)));
+                  return result;
+                })
+                .when(delayedCommands)
+                .<Long>evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
+            var delayedConnection =
+                (StatefulRedisConnection<byte[], byte[]>) mock(StatefulRedisConnection.class, delegatesTo(connection));
+            doReturn(delayedCommands).when(delayedConnection).async();
+            return delayedConnection;
+          });
+        })
+        .when(delayedClient)
+        .connectAsync(eq(ByteArrayCodec.INSTANCE), any(RedisURI.class));
+    return delayedClient;
   }
 
   @SuppressWarnings("unchecked")

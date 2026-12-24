@@ -11,6 +11,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.time.Clock;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Function;
@@ -68,7 +69,7 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
             new Ledger(
                 absent.owner,
                 new Snapshot(absent.owner, -1, null, null, null),
-                PendingObservation.ABSENT));
+                PendingObservation.ABSENT, absent.grantDeadline, Clock.systemUTC()));
     assertThatThrownBy(absent::recover).isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(absent.world);
     absent.requireNoMutation();
@@ -153,6 +154,7 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     private final CanonicalMovementBatchRepository batches = mock();
     private final CanonicalGameplayOriginalNewCapacityExecutionBudget budget = mock();
     private final OperationDeadline deadline = mock();
+    private final OperationDeadline grantDeadline = mock();
     private final CanonicalMovementReceiptRecoveryOwner recovery =
         new CanonicalMovementReceiptRecoveryOwner(batches, world);
 
@@ -193,7 +195,7 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
           owner,
           new Snapshot(
               owner, terminal ? 0 : -1, terminal ? batchId : null, batch, terminal ? batch : null),
-          pending);
+          pending, grantDeadline, Clock.systemUTC());
     }
 
     private void commitAndClean() {

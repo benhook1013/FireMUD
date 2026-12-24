@@ -12,6 +12,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
+import java.time.Clock;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BiFunction;
@@ -88,7 +89,7 @@ class CanonicalOrdinaryMovementExecutorTest {
         new Ledger(
             fixture.owner,
             new Snapshot(fixture.owner, -1, null, null, null),
-            PendingObservation.ABSENT);
+            PendingObservation.ABSENT, fixture.grantDeadline, Clock.systemUTC());
     when(fixture.installation.observeMovementLedger(fixture.batches, Phase.READ, fixture.deadline))
         .thenReturn(clear, clear, fixture.ledger(fixture.staged, PendingObservation.STAGED));
     when(fixture.batches.prepare(fixture.owner, fixture.plan, fixture.command, "MOVE north"))
@@ -206,6 +207,7 @@ class CanonicalOrdinaryMovementExecutorTest {
     private final CanonicalMovementBatchRepository batches = mock();
     private final CanonicalGameplayOriginalNewCapacityExecutionBudget budget = mock();
     private final OperationDeadline deadline = mock();
+    private final OperationDeadline grantDeadline = mock();
     private final BiFunction<Batch, RetainedMove, WorldReceipt> dispatch = mock();
     private final CanonicalMovementExecutor executor = new CanonicalMovementExecutor(mock());
 
@@ -259,7 +261,7 @@ class CanonicalOrdinaryMovementExecutorTest {
               committedState ? batchId : null,
               batch,
               committedState ? batch : null),
-          pending);
+          pending, grantDeadline, Clock.systemUTC());
     }
 
     private void stage(boolean advanced) {

@@ -6,10 +6,12 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.grpc.Deadline;
+import java.time.Clock;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseRedisOwner.PendingObservation;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionRuntimeStatusRepository.Source;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.Owner;
@@ -82,11 +84,11 @@ class CanonicalGameplayRegionExecutionCurrentnessTest {
     var empty = new Snapshot(owner, -1, null, null, null);
     assertThatThrownBy(() ->
             new CanonicalGameplayRegionExecutionCurrentness.Ledger(
-                owner, null, PendingObservation.ABSENT))
+                owner, null, PendingObservation.ABSENT, mock(OperationDeadline.class), Clock.systemUTC()))
         .isInstanceOf(NullPointerException.class);
     assertThatThrownBy(() ->
             new CanonicalGameplayRegionExecutionCurrentness.Ledger(
-                owner, empty, PendingObservation.STAGED))
+                owner, empty, PendingObservation.STAGED, mock(OperationDeadline.class), Clock.systemUTC()))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Exact canonical movement ledger unavailable");
   }

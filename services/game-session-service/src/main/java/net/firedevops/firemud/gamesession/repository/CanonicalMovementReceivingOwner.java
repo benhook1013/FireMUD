@@ -202,6 +202,7 @@ final class CanonicalMovementReceivingOwner {
     if (ordinaryDispatches.get(key) != active || active.deadline().isExpired()) {
       throw new IllegalStateException("Exact ordinary MOVE dispatch is unavailable");
     }
+    finalChecked.requireLive();
   }
 
   private static DispatchIdentity dispatchKey(CanonicalMovementPlan plan) {

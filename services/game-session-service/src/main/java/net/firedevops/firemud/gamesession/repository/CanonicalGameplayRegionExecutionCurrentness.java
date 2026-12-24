@@ -1,6 +1,8 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import java.time.Clock;
 import java.util.Objects;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseRedisOwner.PendingObservation;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionRuntimeStatusRepository.Source;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.Batch;
@@ -21,11 +23,19 @@ final class CanonicalGameplayRegionExecutionCurrentness {
   }
 
   /** Exact SQL/Redis/SQL observation, scoped by the current genuine installation. */
-  record Ledger(Owner owner, Snapshot snapshot, PendingObservation pending) {
+  record Ledger(
+      Owner owner,
+      Snapshot snapshot,
+      PendingObservation pending,
+      OperationDeadline grantDeadline,
+      Clock grantClock) {
     Ledger {
       Objects.requireNonNull(owner);
       Objects.requireNonNull(snapshot);
       Objects.requireNonNull(pending);
+      Objects.requireNonNull(grantDeadline);
+      Objects.requireNonNull(grantClock);
+      if (grantDeadline.isExpiredIncludingWallCutoff(grantClock)) throw mismatch();
       if (!owner.equals(snapshot.owner())) throw mismatch();
       Batch active = snapshot.active();
       if (active == null) {
@@ -43,11 +53,17 @@ final class CanonicalGameplayRegionExecutionCurrentness {
       }
     }
 
+    void requireLive() {
+      if (grantDeadline.isExpiredIncludingWallCutoff(grantClock)) throw mismatch();
+    }
+
     void requireSameActive(Batch expected) {
+      requireLive();
       if (!expected.equals(snapshot.active())) throw mismatch();
     }
 
     void requireClear() {
+      requireLive();
       if (snapshot.active() != null || pending != PendingObservation.ABSENT) throw mismatch();
     }
 

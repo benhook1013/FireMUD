@@ -1510,7 +1510,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     }
     // The original preparation supplies historical evidence only. Do not request first-init
     // qualification again after a committed actor has started moving.
-    return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+    var ledger = CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
         clock,
         deadline,
         budget -> {
@@ -1542,7 +1542,8 @@ final class CanonicalGameplayRegionLeaseOwner {
             throw unavailable();
           }
           owner.requireGrantScope(installation.grant, source, regionEpoch, runtimeIdentity);
-          owner.requireCurrent(installation.grant);
+          var initialGrantDeadline = owner.requireCurrentDeadline(installation.grant);
+          owner = owner.withGrantDeadline(clock, initialGrantDeadline);
           owner.verifyInitializedTimeline(
               installation.grant, preparation, current.lastCommittedTickId());
           var durable = movementBatchOwner(current);
@@ -1585,12 +1586,17 @@ final class CanonicalGameplayRegionLeaseOwner {
                   current.lastCommittedTickBatchId(), after.lastCommittedTickBatchId())
               || !before.equals(boundedBatches.read(durable))) throw unavailable();
           requireSameIncarnation(currentIncarnation, readInstallationIncarnation(budget, source));
-          owner.requireCurrent(installation.grant);
+          // The final exact-grant reply must still be live when its consumer receives it.
+          // The earlier observation bounds the whole Redis proof; neither sample renews custody.
+          var finalGrantDeadline = owner.requireCurrentDeadline(installation.grant);
           requireLiveTransferFreshness(transferFreshness);
           budget.check();
-          return new CanonicalGameplayRegionExecutionCurrentness.Ledger(durable, before, pending);
+          return new CanonicalGameplayRegionExecutionCurrentness.Ledger(
+              durable, before, pending, finalGrantDeadline, clock);
         },
         null);
+    ledger.requireLive();
+    return ledger;
   }
 
   private static CanonicalMovementBatchRepository.Owner movementBatchOwner(
