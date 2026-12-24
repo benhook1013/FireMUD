@@ -313,95 +313,59 @@ class VersionAssetArtifactServiceImplTest {
   }
 
   @Test
-  void beginAndFinalizePurgeUsesExactExportedKeyProof() {
-    VersionAssetArtifact artifact = new VersionAssetArtifact();
-    artifact.setTenantId("tenant-1");
-    artifact.setVersionId(7L);
-    artifact.setArtifactState(VersionAssetArtifactState.TOMBSTONED);
-    artifact.setExportedVersionNumber(8);
-    artifact.setStateEpoch(5L);
-    artifact.setManifestHash(MANIFEST_HASH);
-    artifact.setExportedManifestAssetKeysJson("[\"logo.png\"]");
+  void beginPurgeRefusesEligibleArtifactBeforeAnyMutation() {
+    VersionAssetArtifact artifact = tombstonedExportedArtifact();
     when(repository.findByTenantIdAndVersionId("tenant-1", 7L)).thenReturn(Optional.of(artifact));
-    when(repository.save(any(VersionAssetArtifact.class)))
-        .thenAnswer(invocation -> invocation.getArgument(0));
-    when(purgeWorkflowRepository.save(any(VersionAssetPurgeWorkflow.class)))
-        .thenAnswer(invocation -> invocation.getArgument(0));
-
     Version version = new Version();
     version.setId(7L);
     version.setTenantId("tenant-1");
-    version.setVersionNumber(8);
     version.setVersionState(VersionLifecycleState.RETIRED);
     when(versionRepository.findById(7L)).thenReturn(Optional.of(version));
 
-    var started = service.beginPurgeVersionAssets("tenant-1", 7L, 5L);
+    IllegalStateException thrown =
+        assertThrows(
+            IllegalStateException.class, () -> service.beginPurgeVersionAssets("tenant-1", 7L, 5L));
 
-    VersionAssetPurgeWorkflow workflow = new VersionAssetPurgeWorkflow();
-    workflow.setTenantId("tenant-1");
-    workflow.setVersionId(7L);
-    workflow.setPurgeWorkflowId(started.purgeWorkflowId());
-    workflow.setWorkflowStatus(VersionAssetPurgeWorkflowStatus.IN_PROGRESS);
-    workflow.setStartedFromStateEpoch(5L);
-    workflow.setRequestedAt(LocalDateTime.now());
-    workflow.setUpdatedAt(LocalDateTime.now());
-    when(purgeWorkflowRepository.findByTenantIdAndVersionIdAndPurgeWorkflowId(
-            "tenant-1", 7L, started.purgeWorkflowId()))
-        .thenReturn(Optional.of(workflow));
-
-    var finished =
-        service.finalizePurgeVersionAssets("tenant-1", 7L, started.purgeWorkflowId(), 6L);
-
-    assertEquals(VersionAssetPurgeWorkflowStatus.SUCCEEDED.name(), finished.workflowStatus());
-    org.mockito.Mockito.verify(assetExportService)
-        .deleteExportedAssets("tenant-1", 8, List.of("logo.png"));
+    assertEquals("CONTENT_ADDRESSED_PURGE_PROOF_REQUIRED", thrown.getMessage());
+    assertEquals(VersionAssetArtifactState.TOMBSTONED, artifact.getArtifactState());
+    assertEquals(5L, artifact.getStateEpoch());
+    org.mockito.Mockito.verify(repository, org.mockito.Mockito.never())
+        .save(any(VersionAssetArtifact.class));
+    org.mockito.Mockito.verify(purgeWorkflowRepository, org.mockito.Mockito.never())
+        .save(any(VersionAssetPurgeWorkflow.class));
+    org.mockito.Mockito.verifyNoInteractions(assetExportService);
   }
 
   @Test
-  void finalizePurgeUsesFrozenExportVersionNumberWithRetiredVersion() {
+  void finalizeRetainedPurgeUsesFrozenExportVersionNumber() {
     VersionAssetArtifact artifact = new VersionAssetArtifact();
     artifact.setTenantId("tenant-1");
     artifact.setVersionId(7L);
     artifact.setExportedVersionNumber(8);
-    artifact.setArtifactState(VersionAssetArtifactState.TOMBSTONED);
-    artifact.setStateEpoch(5L);
+    artifact.setArtifactState(VersionAssetArtifactState.PURGE_IN_PROGRESS);
+    artifact.setStateEpoch(6L);
+    artifact.setLastWorkflowId("retained-purge");
     artifact.setExportedManifestAssetKeysJson("[\"logo.png\"]");
     when(repository.findByTenantIdAndVersionId("tenant-1", 7L)).thenReturn(Optional.of(artifact));
     when(repository.save(any(VersionAssetArtifact.class)))
         .thenAnswer(invocation -> invocation.getArgument(0));
-    when(purgeWorkflowRepository.save(any(VersionAssetPurgeWorkflow.class)))
-        .thenAnswer(invocation -> invocation.getArgument(0));
-    Version retiredVersion = new Version();
-    retiredVersion.setId(7L);
-    retiredVersion.setTenantId("tenant-1");
-    retiredVersion.setVersionNumber(9);
-    retiredVersion.setVersionState(VersionLifecycleState.RETIRED);
-    when(versionRepository.findById(7L)).thenReturn(Optional.of(retiredVersion));
-    when(publishedReleaseBundleRepository.findByTenantIdAndVersionId("tenant-1", 7L))
-        .thenReturn(Optional.empty());
-    when(launchDescriptorRepository.existsByTenantIdAndVersionId("tenant-1", 7L)).thenReturn(false);
-    when(remapSetRepository.existsByTenantIdAndSourceVersionIdAndStatus(
-            "tenant-1", 7L, TemplateRemapSetStatus.APPROVED))
-        .thenReturn(false);
-    when(remapSetRepository.existsByTenantIdAndTargetVersionIdAndStatus(
-            "tenant-1", 7L, TemplateRemapSetStatus.APPROVED))
-        .thenReturn(false);
-
-    var started = service.beginPurgeVersionAssets("tenant-1", 7L, 5L);
 
     VersionAssetPurgeWorkflow workflow = new VersionAssetPurgeWorkflow();
     workflow.setTenantId("tenant-1");
     workflow.setVersionId(7L);
-    workflow.setPurgeWorkflowId(started.purgeWorkflowId());
+    workflow.setPurgeWorkflowId("retained-purge");
     workflow.setWorkflowStatus(VersionAssetPurgeWorkflowStatus.IN_PROGRESS);
     workflow.setStartedFromStateEpoch(5L);
     workflow.setRequestedAt(LocalDateTime.now());
     workflow.setUpdatedAt(LocalDateTime.now());
     when(purgeWorkflowRepository.findByTenantIdAndVersionIdAndPurgeWorkflowId(
-            "tenant-1", 7L, started.purgeWorkflowId()))
+            "tenant-1", 7L, "retained-purge"))
         .thenReturn(Optional.of(workflow));
 
-    service.finalizePurgeVersionAssets("tenant-1", 7L, started.purgeWorkflowId(), 6L);
+    var finished = service.finalizePurgeVersionAssets("tenant-1", 7L, "retained-purge", 6L);
+
+    assertEquals(VersionAssetPurgeWorkflowStatus.SUCCEEDED.name(), finished.workflowStatus());
+    org.mockito.Mockito.verifyNoInteractions(versionRepository);
 
     org.mockito.Mockito.verify(assetExportService)
         .deleteExportedAssets("tenant-1", 8, List.of("logo.png"));
