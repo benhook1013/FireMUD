@@ -118,9 +118,14 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
     for (var method : methods) {
       String service = MethodDescriptor.extractFullServiceName(method.getFullMethodName());
       var builder = services.computeIfAbsent(service, ServerServiceDefinition::builder);
-      builder.addMethod(method, (call, headers) -> new ServerCall.Listener<>() {});
+      addMethod(builder, method);
     }
     return services.values().stream().map(ServerServiceDefinition.Builder::build).toList();
+  }
+
+  private static <A, B> void addMethod(
+      ServerServiceDefinition.Builder service, MethodDescriptor<A, B> method) {
+    service.addMethod(method, (call, headers) -> new ServerCall.Listener<A>() {});
   }
 
   private static Server create(
