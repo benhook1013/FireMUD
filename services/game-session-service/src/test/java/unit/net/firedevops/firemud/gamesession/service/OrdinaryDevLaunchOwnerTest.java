@@ -153,6 +153,7 @@ class OrdinaryDevLaunchOwnerTest {
 
     var retained = launch(request, null);
     when(launches.read(request.operatorOperationId())).thenReturn(Optional.of(retained));
+    retainOriginalAttempt(retained);
     when(repositories.templates().readHistoricalPinnedAssociation(any(), any(), Mockito.anyLong()))
         .thenReturn(Optional.empty());
     assertThatThrownBy(() -> owner.continueRetained(request))
@@ -164,6 +165,7 @@ class OrdinaryDevLaunchOwnerTest {
   void refusesARunOwnedFixtureAssociation() {
     var retained = launch(request, null);
     when(launches.read(request.operatorOperationId())).thenReturn(Optional.of(retained));
+    retainOriginalAttempt(retained);
     var pinned =
         mock(
             GameSessionStartSessionTemplateAssociationRepository.PinnedAssociationSnapshot.class,
@@ -223,6 +225,16 @@ class OrdinaryDevLaunchOwnerTest {
       assertThatThrownBy(() -> OrdinaryFirstWalkLaunchResult.decode(changed))
           .isInstanceOf(IllegalArgumentException.class);
     }
+  }
+
+  private void retainOriginalAttempt(Launch retained) {
+    var attempt =
+        mock(GameSessionStartSessionOperatorAttemptRepository.AttemptSnapshot.class);
+    when(attempt.ownerMutationId()).thenReturn(MUTATION);
+    when(attempt.ownerAttemptId()).thenReturn(ATTEMPT);
+    when(attempt.ownerFence()).thenReturn(7L);
+    when(repositories.attempts().readHistoricalOwnerAttempt(retained.originalTuple(), ATTEMPT, 7L))
+        .thenReturn(Optional.of(attempt));
   }
 
   private void verifyNoClientCalls() {
