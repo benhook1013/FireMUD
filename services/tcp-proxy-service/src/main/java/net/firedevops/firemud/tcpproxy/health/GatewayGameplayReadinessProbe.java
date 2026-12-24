@@ -86,7 +86,8 @@ public final class GatewayGameplayReadinessProbe implements AutoCloseable {
   }
 
   public boolean isReady() {
-    return pollState.isReady();
+    // A pending network poll must not keep new-session admission ready after local TLS failure.
+    return pollState.isReady() && gatewayWebSocketClient.isLocallyReady();
   }
 
   public URI readinessUri() {

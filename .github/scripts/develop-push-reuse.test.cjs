@@ -58,19 +58,18 @@ function world(overrides = {}) {
   return { github, context };
 }
 
-test("reuses the passed PR run for the exact merge", async () => {
+test("falls back even for matching parents and a successful PR gate without full proof", async () => {
   const { github, context } = world();
-  assert.deepEqual(await findReusablePrRun(github, context),
-    { runId: 11, runAttempt: 1, pr: 7, url: "https://example/run/11" });
+  assert.equal(await findReusablePrRun(github, context), null);
 });
 
-test("reuses an exact successful run created after the latest retarget", async () => {
+test("falls back even when a matching successful run was created after the latest retarget", async () => {
   const { github, context } = world({ issueEvents: [
     { event: "base_ref_changed", created_at: "2026-12-23T11:00:00Z" },
     { event: "automatic_base_change_succeeded", created_at: "2026-12-23T11:30:00Z" },
     { event: "base_ref_changed", created_at: "2026-12-23T10:00:00Z" },
   ] });
-  assert.equal((await findReusablePrRun(github, context)).runId, 11);
+  assert.equal(await findReusablePrRun(github, context), null);
 });
 
 test("runs its own checks when anything differs", async (t) => {

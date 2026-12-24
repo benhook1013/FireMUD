@@ -10,6 +10,9 @@ trap 'rm -rf "$scratch"' EXIT
 repo=$scratch/repo
 mkdir -p "$repo/dev-tools/hosted/account-bootstrap/installed-smoke"
 cp "$here/play-proof.sh" "$repo/dev-tools/hosted/account-bootstrap/installed-smoke/"
+# Never join this computer's real job queue or its build lock.
+unset HEAVY_JOB_RUNNER
+export FIREMUD_LOCK_GRADLE_RESOURCE_DIR=$scratch/resource-lock
 git -C "$repo" init -q
 git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m one
 mkdir -p "$repo/config"
@@ -179,7 +182,6 @@ expect "prior attempt cleanup" "$scratch/unclean" websocket
 # builds. Fake executables verify the actual inherited session, not a flag.
 unset FIREMUD_LOCAL_RESOURCE_SESSION_FD FIREMUD_LOCAL_RESOURCE_SESSION_PID FIREMUD_LOCAL_RESOURCE_SESSION_START FIREMUD_LOCAL_RESOURCE_SESSION_OWNER
 unset CI
-export FIREMUD_LOCK_GRADLE_RESOURCE_DIR=$scratch/resource-lock
 export FAKE_SESSION_LOG=$scratch/session.log FIREMUD_LOCK_GRADLE_EXEC=$scratch/gradle
 cat > "$scratch/gradle" <<'EOF'
 #!/usr/bin/env bash

@@ -305,6 +305,13 @@ public final class GatewayWebSocketClient implements AutoCloseable {
     }
   }
 
+  /**
+   * Checks this bridge's current client and watcher without transport or generation acquisition.
+   */
+  public boolean isLocallyReady() {
+    return hasUsableCertificateWatcher() && state.generation() != null;
+  }
+
   public CompletableFuture<Boolean> isReadyAsync() {
     if (!hasUsableCertificateWatcher()) {
       return CompletableFuture.completedFuture(false);

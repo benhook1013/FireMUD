@@ -108,7 +108,7 @@ def serve_installed_initial_account_observations(scope, actor_grant, backing, ow
             bind_post_open_owner_read(read_current_binding),
             bind_post_open_owner_read(require_current),
             bind_post_open_owner_read(access),
-            window=window, require_local_current=endpoint.require_current, query=sql,
+            window=window, require_local_current=endpoint.require_current, query=bind_post_open_owner_read(sql),
         )
         trust = attestor.trust_bytes()
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
@@ -117,7 +117,9 @@ def serve_installed_initial_account_observations(scope, actor_grant, backing, ow
             os.fchmod(manifest.fileno(), 0o444)
         endpoint.publish_digest("sha256:" + sha256(trust).hexdigest())
         require_current()
-        with serve_coordination_during_play(endpoint, attestor, exchange_seconds=10):
+        with serve_coordination_during_play(
+            endpoint, attestor, exchange_seconds=10, wait_for_owner_completion=True,
+        ):
             yield attestor
 
 
