@@ -39,6 +39,29 @@ CREATE TABLE game_design_dev_initial_draft_creation (
     CHECK (valid_before_epoch_millis > 0 AND valid_before_epoch_millis <= 253402300799999)
 );
 
+-- Permanent answer for a request whose Account grant expired before any Draft was created. Account
+-- releases its hold only from this row or from the creation receipt above.
+CREATE TABLE game_design_dev_initial_draft_refusal (
+    target_operation_id UUID PRIMARY KEY,
+    operator_operation_id UUID NOT NULL UNIQUE,
+    canonical_tenant_id UUID NOT NULL,
+    request_digest VARCHAR(71) NOT NULL,
+    request_bytes BYTEA NOT NULL,
+    grant_digest VARCHAR(71) NOT NULL,
+    grant_bytes BYTEA NOT NULL,
+    valid_before_epoch_millis BIGINT NOT NULL,
+    refusal_digest VARCHAR(71) NOT NULL,
+    refusal_bytes BYTEA NOT NULL,
+    refused_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CHECK (request_digest = 'sha256:' || encode(sha256(request_bytes), 'hex')
+           AND grant_digest = 'sha256:' || encode(sha256(grant_bytes), 'hex')
+           AND refusal_digest = 'sha256:' || encode(sha256(refusal_bytes), 'hex')),
+    CHECK (octet_length(request_bytes) BETWEEN 1 AND 8192
+           AND octet_length(grant_bytes) BETWEEN 1 AND 4096
+           AND octet_length(refusal_bytes) BETWEEN 1 AND 16384),
+    CHECK (valid_before_epoch_millis > 0 AND valid_before_epoch_millis <= 253402300799999)
+);
+
 -- [jooq ignore start]
 CREATE FUNCTION require_dev_initial_draft_creation() RETURNS trigger AS $$
 BEGIN
@@ -47,6 +70,13 @@ BEGIN
     END IF;
     IF clock_timestamp() >= to_timestamp(NEW.valid_before_epoch_millis / 1000.0) THEN
         RAISE EXCEPTION 'Dev initial Draft grant expired before owner insertion' USING ERRCODE = 'check_violation';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM game_design_dev_initial_draft_refusal refusal
+        WHERE refusal.target_operation_id = NEW.target_operation_id
+            OR refusal.operator_operation_id = NEW.operator_operation_id
+    ) THEN
+        RAISE EXCEPTION 'Dev initial Draft request was already refused' USING ERRCODE = 'check_violation';
     END IF;
     IF NOT EXISTS (
         SELECT 1
@@ -114,12 +144,43 @@ CREATE CONSTRAINT TRIGGER game_design_dev_initial_draft_creation_commit_deadline
     AFTER INSERT ON game_design_dev_initial_draft_creation DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION require_dev_initial_draft_commit_deadline();
 
+CREATE FUNCTION require_dev_initial_draft_refusal() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        RAISE EXCEPTION 'Dev initial Draft refusal is immutable' USING ERRCODE = 'check_violation';
+    END IF;
+    -- A creation holds this Game row until it commits, so none can still be in progress here.
+    PERFORM 1 FROM game WHERE canonical_tenant_id = NEW.canonical_tenant_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Dev initial Draft refusal requires its Game' USING ERRCODE = 'check_violation';
+    END IF;
+    IF clock_timestamp() < to_timestamp(NEW.valid_before_epoch_millis / 1000.0) THEN
+        RAISE EXCEPTION 'Dev initial Draft grant is still current' USING ERRCODE = 'check_violation';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM game_design_dev_initial_draft_creation draft
+        WHERE draft.target_operation_id = NEW.target_operation_id
+            OR draft.operator_operation_id = NEW.operator_operation_id
+    ) THEN
+        RAISE EXCEPTION 'Dev initial Draft was already created' USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER game_design_dev_initial_draft_refusal_immutable
+    BEFORE INSERT OR UPDATE OR DELETE ON game_design_dev_initial_draft_refusal
+    FOR EACH ROW EXECUTE FUNCTION require_dev_initial_draft_refusal();
+
 CREATE FUNCTION reject_dev_initial_draft_creation_truncate() RETURNS trigger AS $$
 BEGIN
     RAISE EXCEPTION 'Dev initial Draft receipt cannot be truncated' USING ERRCODE = 'check_violation';
 END;
 $$ LANGUAGE plpgsql;
 
+CREATE TRIGGER game_design_dev_initial_draft_refusal_no_truncate
+    BEFORE TRUNCATE ON game_design_dev_initial_draft_refusal
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_dev_initial_draft_creation_truncate();
 CREATE TRIGGER game_design_dev_initial_draft_creation_no_truncate
     BEFORE TRUNCATE ON game_design_dev_initial_draft_creation
     FOR EACH STATEMENT EXECUTE FUNCTION reject_dev_initial_draft_creation_truncate();

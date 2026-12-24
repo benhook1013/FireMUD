@@ -4,12 +4,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
+import net.firedevops.firemud.common.authoring.DevInitialDraftOutcome;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
@@ -221,6 +226,138 @@ class DevInitialDraftCreationPostgresIntegrationTest {
         .isZero();
     assertThat(fixture.dsl.fetchCount(DSL.table("game_design_tenant_slug_binding"))).isZero();
     assertThat(fixture.dsl.fetchCount(DSL.table("game_design_dev_initial_draft_source"))).isZero();
+  }
+
+  /** Account holds its grant until Game Design answers, so the answer must be final. */
+  @Test
+  void anExpiredUnusedGrantIsRefusedForGoodAndALateWriteCannotApplyIt() {
+    var fixture = fixture();
+    var request = fixture.request();
+    var held = heldGrant(request, System.currentTimeMillis() - 1000);
+    var owner = fixture.owner(reader(held));
+    var outcome = owner.resolveExpired(request);
+    assertThat(outcome.outcome()).isEqualTo(DevOperatorCustody.Outcome.NOT_APPLIED);
+    assertThat(outcome.originalGrantDigest()).isEqualTo(held.digest());
+    assertThat(owner.resolveExpired(request)).isEqualTo(outcome);
+    assertThat(owner.readOutcome(request)).contains(outcome);
+    assertThat(owner.readCommitted(request)).isEmpty();
+
+    // Even a wrongly current grant cannot apply the refused request, in the service or in SQL.
+    var late = heldGrant(request, System.currentTimeMillis() + 60_000L);
+    assertThatThrownBy(() -> fixture.owner(reader(late)).create(request))
+        .hasMessageContaining("already refused");
+    assertThatThrownBy(() ->
+            fixture.write.executeWithoutResult(ignored -> {
+              fixture.games.findByTenantIdForUpdate(request.tenantReceipt().sourceGameTenantKey());
+              var claim = fixture.drafts.registerSource(request, late);
+              var version = new Version();
+              version.setTenantId(request.tenantReceipt().sourceGameTenantKey());
+              version.setVersionNumber(1);
+              version.setNotes(request.notes());
+              fixture.drafts.retain(request, late, fixture.versions.save(version), claim);
+            }))
+        .hasStackTraceContaining("already refused");
+    assertThat(fixture.versions.count()).isZero();
+    for (String change :
+        List.of(
+            "DELETE FROM game_design_dev_initial_draft_refusal",
+            "UPDATE game_design_dev_initial_draft_refusal SET refused_at = clock_timestamp()")) {
+      assertThatThrownBy(() -> fixture.dsl.execute(change))
+          .hasStackTraceContaining("refusal is immutable");
+    }
+
+    // The tenant is not stuck: new operation ids create its first Draft.
+    var retry =
+        new DevInitialDraftCreationRequest(
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            request.tenantOriginal(),
+            request.tenantReceipt(),
+            request.accountTenantCreationReceiptDigest(),
+            request.notes(),
+            request.registrationRequestId(),
+            request.tenantSlug(),
+            request.worldSlug(),
+            request.worldDisplayName());
+    var next = heldGrant(retry, System.currentTimeMillis() + 60_000L);
+    assertThat(fixture.owner(reader(next)).create(retry).request()).isEqualTo(retry);
+  }
+
+  @Test
+  void aCurrentGrantIsNeverRefusedAndACommittedDraftKeepsItsReceipt() {
+    var fixture = fixture();
+    var request = fixture.request();
+    var current = heldGrant(request, System.currentTimeMillis() + 60_000L);
+    var owner = fixture.owner(reader(current));
+    assertThatThrownBy(() -> owner.resolveExpired(request))
+        .hasMessageContaining("expired initial Draft grant required");
+    assertThat(owner.readOutcome(request)).isEmpty();
+    var receipt = owner.create(request);
+    assertThat(owner.resolveExpired(request))
+        .isEqualTo(new DevInitialDraftOutcome.Created(receipt));
+    assertThat(fixture.dsl.fetchCount(DSL.table("game_design_dev_initial_draft_refusal"))).isZero();
+  }
+
+  @Test
+  void aRefusalWaitsForACreationInProgressAndThenReturnsItsReceipt() throws Exception {
+    var fixture = fixture();
+    var request = fixture.request();
+    var grant = heldGrant(request, System.currentTimeMillis() + 4000L);
+    var owner = fixture.owner(reader(grant));
+    var written = new CountDownLatch(1);
+    var commit = new CountDownLatch(1);
+    var threads = Executors.newFixedThreadPool(2);
+    try {
+      var creation =
+          threads.submit(() ->
+              fixture.write.executeWithoutResult(ignored -> {
+                fixture.games.findByTenantIdForUpdate(
+                    request.tenantReceipt().sourceGameTenantKey());
+                var claim = fixture.drafts.registerSource(request, grant);
+                var version = new Version();
+                version.setTenantId(request.tenantReceipt().sourceGameTenantKey());
+                version.setVersionNumber(1);
+                version.setNotes(request.notes());
+                fixture.drafts.retain(request, grant, fixture.versions.save(version), claim);
+                written.countDown();
+                try {
+                  assertThat(commit.await(20, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException stopped) {
+                  throw new IllegalStateException(stopped);
+                }
+              }));
+      assertThat(written.await(20, TimeUnit.SECONDS)).isTrue();
+      var resolution = threads.submit(() -> owner.resolveExpired(request));
+      Thread.sleep(500);
+      assertThat(resolution.isDone()).isFalse();
+      commit.countDown();
+      creation.get(20, TimeUnit.SECONDS);
+      assertThat(resolution.get(20, TimeUnit.SECONDS).outcome())
+          .isEqualTo(DevOperatorCustody.Outcome.COMMITTED);
+    } finally {
+      commit.countDown();
+      threads.shutdownNow();
+    }
+  }
+
+  private static DevOperatorGrant heldGrant(
+      DevInitialDraftCreationRequest request, long validBefore) {
+    return new DevOperatorGrant(request.action(), UUID.randomUUID(), DIGEST, validBefore);
+  }
+
+  private static DevInitialDraftCreationService.ProtectedCurrentOrderReader reader(
+      DevOperatorGrant held) {
+    return new DevInitialDraftCreationService.ProtectedCurrentOrderReader() {
+      @Override
+      public DevOperatorGrant readCurrent(DevOperatorAction action) {
+        return held;
+      }
+
+      @Override
+      public DevOperatorCustody readOriginal(DevOperatorAction action) {
+        return new DevOperatorCustody(held, DevOperatorCustody.Outcome.HELD, null);
+      }
+    };
   }
 
   @Test

@@ -10,6 +10,7 @@ import io.grpc.stub.StreamObserver;
 import java.util.Objects;
 import java.util.function.Function;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
+import net.firedevops.firemud.common.authoring.DevInitialDraftOutcome;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -18,6 +19,7 @@ import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationRpcRequest;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationRpcResponse;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationServiceGrpc.DevInitialDraftCreationServiceImplBase;
+import net.firedevops.firemud.gamedesign.v1.DevInitialDraftOutcomeRpcResponse;
 
 /** Unregistered private initial-Draft mutation/readback; no bearer or public caller envelope. */
 public final class DevInitialDraftCreationGrpcService
@@ -52,10 +54,75 @@ public final class DevInitialDraftCreationGrpcService
     handle(request, observer, true);
   }
 
+  @Override
+  public void resolveExpiredInitialDraft(
+      DevInitialDraftCreationRpcRequest request,
+      StreamObserver<DevInitialDraftOutcomeRpcResponse> observer) {
+    respond(
+        request,
+        observer,
+        decoded -> {
+          var outcome = owner.resolveExpired(decoded.original());
+          requireSettled(outcome);
+          return DevInitialDraftCreationGrpcCodec.outcomeResponse(decoded, outcome);
+        });
+  }
+
+  @Override
+  public void readInitialDraftOutcome(
+      DevInitialDraftCreationRpcRequest request,
+      StreamObserver<DevInitialDraftOutcomeRpcResponse> observer) {
+    respond(
+        request,
+        observer,
+        decoded ->
+            DevInitialDraftCreationGrpcCodec.outcomeResponse(
+                decoded, owner.readOutcome(decoded.original()).orElseThrow(NotFound::new)));
+  }
+
   private void handle(
       DevInitialDraftCreationRpcRequest request,
       StreamObserver<DevInitialDraftCreationRpcResponse> observer,
       boolean readOnly) {
+    respond(
+        request,
+        observer,
+        decoded -> {
+          var receipt =
+              readOnly
+                  ? owner.readCommitted(decoded.original()).orElseThrow(NotFound::new)
+                  : owner.create(decoded.original());
+          var response = DevInitialDraftCreationGrpcCodec.response(decoded, receipt);
+          if (!readOnly) requireSettled(new DevInitialDraftOutcome.Created(receipt));
+          return response;
+        });
+  }
+
+  /**
+   * The local owner transaction is already committed (or this is an exact historical replay).
+   * Account must independently authenticate and read this exact result on the separate read-only
+   * method before releasing source custody.
+   */
+  private void requireSettled(DevInitialDraftOutcome actual) {
+    var action = actual.request().action();
+    var settled = accountSettlement.apply(action);
+    if (settled == null
+        || settled.outcome() != actual.outcome()
+        || !action.equals(settled.grant().action())
+        || !actual.originalGrantDigest().equals(settled.grant().digest())
+        || !actual.digest().equals(settled.receiptDigest())) {
+      throw new IllegalStateException("Exact initial Draft Account settlement required");
+    }
+  }
+
+  private static final class NotFound extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+  }
+
+  private <T> void respond(
+      DevInitialDraftCreationRpcRequest request,
+      StreamObserver<T> observer,
+      Function<DevInitialDraftCreationGrpcCodec.RpcRequest, T> operation) {
     if (!allowed()) {
       observer.onError(
           Status.PERMISSION_DENIED
@@ -73,36 +140,15 @@ public final class DevInitialDraftCreationGrpcService
               .asRuntimeException());
       return;
     }
-    final DevInitialDraftCreationRpcResponse response;
+    final T response;
     try {
-      var receipt =
-          readOnly
-              ? owner.readCommitted(decoded.original())
-              : java.util.Optional.of(owner.create(decoded.original()));
-      if (receipt.isEmpty()) {
-        observer.onError(
-            Status.NOT_FOUND
-                .withDescription("Exact committed initial Draft receipt unavailable")
-                .asRuntimeException());
-        return;
-      }
-      var actual = receipt.orElseThrow();
-      response = DevInitialDraftCreationGrpcCodec.response(decoded, actual);
-      if (!readOnly) {
-        // The local owner transaction is already committed (or this is exact historical
-        // replay). Account must independently authenticate/read this exact target receipt
-        // on its separate read-only method before releasing source custody.
-        var action = decoded.original().action();
-        var settled = accountSettlement.apply(action);
-        if (settled == null
-            || settled.outcome() != DevOperatorCustody.Outcome.COMMITTED
-            || !action.equals(settled.grant().action())
-            || !actual.originalGrantDigest().equals(settled.grant().digest())
-            || !actual.digest().equals(settled.receiptDigest())) {
-          throw new IllegalStateException(
-              "Exact committed initial Draft Account settlement required");
-        }
-      }
+      response = operation.apply(decoded);
+    } catch (NotFound absent) {
+      observer.onError(
+          Status.NOT_FOUND
+              .withDescription("Exact committed initial Draft receipt unavailable")
+              .asRuntimeException());
+      return;
     } catch (StatusRuntimeException refused) {
       // Do not propagate downstream details or turn uncertain Account/transport outcomes into
       // abort.
@@ -158,6 +204,12 @@ public final class DevInitialDraftCreationGrpcService
                   .getFullMethodName()
                   .equals(method)
               || DevInitialDraftCreationServiceGrpc.getReadInitialDraftReceiptMethod()
+                  .getFullMethodName()
+                  .equals(method)
+              || DevInitialDraftCreationServiceGrpc.getResolveExpiredInitialDraftMethod()
+                  .getFullMethodName()
+                  .equals(method)
+              || DevInitialDraftCreationServiceGrpc.getReadInitialDraftOutcomeMethod()
                   .getFullMethodName()
                   .equals(method);
       if (!exact || headers.containsKey(AUTH) || !allowed()) {

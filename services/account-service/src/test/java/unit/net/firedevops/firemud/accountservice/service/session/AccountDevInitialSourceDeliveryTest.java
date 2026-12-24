@@ -17,6 +17,7 @@ import net.firedevops.firemud.accountservice.client.GameDesignOriginalTenantCrea
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
+import net.firedevops.firemud.common.authoring.DevInitialDraftOutcome;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
@@ -87,6 +88,26 @@ class AccountDevInitialSourceDeliveryTest {
         .readLocalCustody(eq("creator"), any(), eq(f.initial.request().action()), any(), any());
     verify(f.drafts, times(2)).read(f.initial.request());
     verify(f.delivery, times(2)).deliver(f.initial);
+    f.noNewOwnerWrites();
+  }
+
+  /** The fixture grant expired long ago, as after a request that never reached Game Design. */
+  @Test
+  void anExpiredHeldRequestIsDecidedByGameDesignAndNeverSentAsANewCreation() {
+    var f = new Fixture();
+    var request = f.initial.request();
+    var held = new DevOperatorCustody(f.grant, DevOperatorCustody.Outcome.HELD, null);
+    when(f.operator.readLocalCustody(eq("creator"), any(), eq(request.action()), any(), any()))
+        .thenReturn(Optional.of(held))
+        .thenReturn(Optional.of(held), Optional.of(f.settled));
+    when(f.drafts.resolveExpired(request))
+        .thenReturn(
+            new DevInitialDraftOutcome.Refused(
+                request, f.grant.digest(), f.grant.validBeforeEpochMillis()))
+        .thenReturn(new DevInitialDraftOutcome.Created(f.initial));
+    assertThatThrownBy(() -> f.driver.resumeInitialDraft("creator", request))
+        .isInstanceOf(AccountDevAuthoringPhaseDriver.InitialDraftNotApplied.class);
+    assertThat(f.driver.resumeInitialDraft("creator", request)).isEqualTo(f.initial);
     f.noNewOwnerWrites();
   }
 

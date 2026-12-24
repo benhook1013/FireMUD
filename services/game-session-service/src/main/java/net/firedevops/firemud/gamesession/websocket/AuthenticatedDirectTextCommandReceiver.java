@@ -563,6 +563,9 @@ public final class AuthenticatedDirectTextCommandReceiver {
                         finish.admitWithinCheckedScope(
                             current,
                             () ->
+                                initial.warmCurrentForPlay(
+                                    original, login, joined.scope().publicTarget()),
+                            () ->
                                 finish.complete(
                                     attempt,
                                     candidate.get(),

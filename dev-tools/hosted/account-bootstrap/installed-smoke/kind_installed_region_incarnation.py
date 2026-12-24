@@ -182,8 +182,8 @@ def _legacy_tick_keys(tenant_key, instance_key):
     )
     for role in ("queue", "pending", "command-index", "command-index-ready", "mutation-lock", "lock"):
         key = f"gamesession:tick:{role}:{tenant_key}:{instance_key}".encode("ascii")
-        # The default RedisTemplate uses JDK String serialization. The fenced executor lock uses UTF-8.
-        wire = key if role == "lock" else b"\xac\xed\x00\x05\x74" + len(key).to_bytes(2, "big") + key
+        # The default RedisTemplate uses JDK String serialization; both locks use StringRedisTemplate.
+        wire = key if role in ("lock", "mutation-lock") else b"\xac\xed\x00\x05\x74" + len(key).to_bytes(2, "big") + key
         yield role, wire
 
 
