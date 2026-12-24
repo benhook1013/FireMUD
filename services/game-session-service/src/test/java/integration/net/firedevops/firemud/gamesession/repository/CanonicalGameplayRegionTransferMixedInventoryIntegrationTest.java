@@ -528,6 +528,49 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         && origin[3].getMethodName().startsWith("lambda$new$");
   }
 
+  private static boolean mayRetryPagedObservationCommitRefusal(
+      boolean paged, DataAccessException failure) {
+    return paged
+        && (isSealObservationCommitRefusal(failure)
+            || isVerificationObservationCommitRefusal(failure));
+  }
+
+  @Test
+  void pagedRetryRecognizesOnlyAnExactPrecommitVerificationRefusal() {
+    var held = new IllegalStateException("Normal region owner transfer is held");
+    String repository = CanonicalGameplayRegionOwnerTransferRepository.class.getName();
+    String connection =
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.class.getName() + "$OwnedConnection";
+    held.setStackTrace(
+        new StackTraceElement[] {
+          new StackTraceElement(repository, "unavailable", null, -1),
+          new StackTraceElement(repository, "requireLiveObservation", null, -1),
+          new StackTraceElement(repository, "lambda$retainVerification$0", null, -1),
+          new StackTraceElement(connection, "lambda$new$0", null, -1),
+          new StackTraceElement(repository, "retainVerification", null, -1)
+        });
+    var refused = new DataAccessException("Cannot commit transaction", held);
+    assertThat(mayRetryPagedObservationCommitRefusal(true, refused)).isTrue();
+    assertThat(mayRetryPagedObservationCommitRefusal(false, refused)).isFalse();
+    assertThat(
+            mayRetryPagedObservationCommitRefusal(
+                true, new DataAccessException("Cannot rollback transaction", held)))
+        .isFalse();
+    assertThat(
+            mayRetryPagedObservationCommitRefusal(
+                true,
+                new DataAccessException(
+                    "Cannot commit transaction",
+                    new java.sql.SQLException("commit acknowledgement unavailable"))))
+        .isFalse();
+    assertThat(
+            mayRetryPagedObservationCommitRefusal(
+                true,
+                new DataAccessException(
+                    "Cannot commit transaction", new IllegalStateException(held.getMessage()))))
+        .isFalse();
+  }
+
   private static boolean isVerificationObservationExpiry(IllegalStateException held) {
     var origin = held.getStackTrace();
     String repository = CanonicalGameplayRegionOwnerTransferRepository.class.getName();
@@ -764,7 +807,7 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
           } catch (DataAccessException commitFailure) {
             // jOOQ wraps the observation guard only when it rejects the commit boundary.
             // Never retry a database error or an unknown commit outcome here.
-            if (cohortSize == 3 || !isSealObservationCommitRefusal(commitFailure)) {
+            if (!mayRetryPagedObservationCommitRefusal(pages > 1, commitFailure)) {
               throw commitFailure;
             }
           } catch (IllegalStateException held) {

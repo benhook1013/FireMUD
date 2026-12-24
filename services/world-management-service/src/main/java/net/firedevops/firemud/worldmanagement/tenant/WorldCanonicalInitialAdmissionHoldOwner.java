@@ -27,6 +27,12 @@ public final class WorldCanonicalInitialAdmissionHoldOwner {
     return repository.acquire(request, lifecycleRequest);
   }
 
+  /** Exact locked replay only: no fresh allocation is permitted for this path. */
+  HoldIdentity replayAcquire(
+      Request request, WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest) {
+    return repository.replayAcquire(request, lifecycleRequest);
+  }
+
   /** Reads the immutable retained identity without claiming mutable status or current admission. */
   public java.util.Optional<HoldIdentity> readIdentity(Request request) {
     return repository.readIdentity(request);
