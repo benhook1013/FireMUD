@@ -630,6 +630,21 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     if (outcome != 1L) throw unavailable();
   }
 
+  /** Redis's own stale-or-expired answer; an unavailable Redis throws. */
+  boolean isLost(LeaseGrant grant) {
+    requireNoAmbientTransaction();
+    long outcome =
+        execute(
+            CanonicalGameplayRegionLeaseRedisScriptContribution.READ_ID,
+            CanonicalGameplayRegionLeaseRedisScriptContribution.READ_PATH,
+            READ_ARGUMENTS,
+            Objects.requireNonNull(grant, "grant"),
+            0L,
+            false);
+    if (outcome != 0L && outcome != 1L) throw unavailable();
+    return outcome == 0L;
+  }
+
   /** Returns a conservative expiry only for the exact live grant on a bounded owner. */
   OperationDeadline requireCurrentDeadline(LeaseGrant grant) {
     requireNoAmbientTransaction();

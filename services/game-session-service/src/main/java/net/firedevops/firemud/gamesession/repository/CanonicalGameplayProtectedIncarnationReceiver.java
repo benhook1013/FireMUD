@@ -463,7 +463,10 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
     }
     SignedObservation signed;
     try {
-      signed = observationChannel.observe(request);
+      signed =
+          observationChannel instanceof BudgetedProtectedObservationChannel budgeted
+              ? budgeted.observe(request, budget)
+              : observationChannel.observe(request);
     } catch (ObservationUnavailableException unavailable) {
       throw unavailable;
     } catch (RuntimeException unavailable) {
@@ -1132,6 +1135,18 @@ final class CanonicalGameplayProtectedIncarnationReceiver {
   @FunctionalInterface
   interface ProtectedObservationChannel {
     SignedObservation observe(ObservationRequest request);
+  }
+
+  /** A channel whose own reads stay inside the caller's bounded operation when there is one. */
+  @FunctionalInterface
+  interface BudgetedProtectedObservationChannel extends ProtectedObservationChannel {
+    SignedObservation observe(
+        ObservationRequest request, CanonicalGameplayOriginalNewCapacityExecutionBudget budget);
+
+    @Override
+    default SignedObservation observe(ObservationRequest request) {
+      return observe(request, null);
+    }
   }
 
   /** Receiver-created request; its nonce and times belong only to this current read. */
