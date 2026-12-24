@@ -297,6 +297,26 @@ class AuthenticatedDirectTextCommandReceiverTest {
     when(connection.beginCommand()).thenReturn(false);
     assertThat(receiver.receive(socket, command).commandResult().errorCode())
         .isEqualTo("UNAVAILABLE");
+    verify(connection, never()).endCommand();
+    verifyNoInteractions(ordinary);
+
+    when(connection.beginCommand()).thenReturn(true);
+    when(connection.withLogin(any()))
+        .thenAnswer(invocation -> {
+          BiFunction<InitialGameplayLoginAttemptCoordinates, CanonicalGameplayLoginResult, Object>
+              action = invocation.getArgument(0);
+          return action.apply(null, null);
+        });
+    assertThat(connection.joinedOrdinary).isNull();
+
+    var unjoined = receiver.receive(socket, command);
+
+    assertThat(unjoined.commandResult().accepted()).isFalse();
+    assertThat(unjoined.commandResult().errorCode()).isEqualTo("INVALID_ARGUMENT");
+    assertThat(unjoined.commandResult().errorMessage())
+        .isEqualTo("Run JOIN <world> before PLAY <world>");
+    verify(connection).withLogin(any());
+    verify(connection).endCommand();
     verifyNoInteractions(ordinary);
   }
 
