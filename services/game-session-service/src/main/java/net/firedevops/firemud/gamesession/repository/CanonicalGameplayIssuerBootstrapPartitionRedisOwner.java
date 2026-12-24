@@ -142,6 +142,32 @@ public final class CanonicalGameplayIssuerBootstrapPartitionRedisOwner {
     }
   }
 
+  /** Read-only verification of a committed current postimage, without replaying bootstrap Lua. */
+  void verifyCurrentPhysicalPartition(
+      CanonicalGameplayIssuerInstalledAnchor anchor, BigInteger partitionId, byte[] exactFieldSetBytes) {
+    requireNoAmbientTransaction();
+    var support = new CanonicalGameplayIssuerPartitionRedisSupport((message, cause) ->
+        cause == null ? unavailable() : unavailable(cause));
+    if (!support.matchesCurrentState(currentStateSource.readFreshCurrentState(), anchor)) {
+      throw unavailable();
+    }
+    var layout = new CanonicalGameplayIssuerLayoutBootstrapIntent.LayoutDescriptor(
+        anchor.issuerId(), anchor.layoutVersion(), anchor.partitionCount(), anchor.partitionCapacity(),
+        anchor.mappingIdentity(), anchor.layoutDescriptorBytes(), anchor.layoutDescriptorDigest());
+    byte[] key = CanonicalGameplayIssuerRedisKeys.forPartition(layout, partitionId)
+        .getBytes(StandardCharsets.US_ASCII);
+    try (StatefulRedisConnection<byte[], byte[]> connection = redisClient.connect(ByteArrayCodec.INSTANCE)) {
+      var commands = support.authenticatedCommands(connection);
+      var observed = support.decodePhysicalMap(support.readBoundedHash(commands, key));
+      byte[] observedBytes = CanonicalGameplayIssuerBootstrapCoverageRepository.encodeFieldSet(observed);
+      if (!Arrays.equals(observedBytes, exactFieldSetBytes)) throw unavailable();
+    }
+    requireNoAmbientTransaction();
+    if (!support.matchesCurrentState(currentStateSource.readFreshCurrentState(), anchor)) {
+      throw unavailable();
+    }
+  }
+
   private long writeOneKey(byte[] script, byte[] key, byte[][] arguments) {
     requireNoAmbientTransaction();
     try (StatefulRedisConnection<byte[], byte[]> connection =
