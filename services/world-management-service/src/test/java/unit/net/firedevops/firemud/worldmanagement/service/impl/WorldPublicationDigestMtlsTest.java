@@ -327,7 +327,7 @@ class WorldPublicationDigestMtlsTest {
   }
 
   @Test
-  void worldGrpcYamlLimitsBearerExemptionsToPingAndFixtureReadsAndHolds() throws Exception {
+  void worldGrpcYamlLimitsBearerExemptionsToPingAndPeerAuthenticatedOwnerMethods() throws Exception {
     assertThat(publicMethods("application.yml"))
         .containsExactlyInAnyOrder(
             WorldManagementServiceGrpc.getPingMethod().getFullMethodName(),
@@ -336,7 +336,10 @@ class WorldPublicationDigestMtlsTest {
             "world_management.v1.WorldCanonicalInitialAdmissionHoldService/ReadCanonicalInitialAdmissionHoldState",
             "world_management.v1.WorldCanonicalInstanceLifecycleReadService/ReadWorldCanonicalInstanceLifecycle",
             "world_management.v1.WorldCanonicalInstanceLifecycleReadService/ReadRunOwnedFixtureStartRoom",
-            "world_management.v1.RunOwnedFixtureLookWorldService/ReadRunOwnedFixtureLookRoom");
+            "world_management.v1.RunOwnedFixtureLookWorldService/ReadRunOwnedFixtureLookRoom",
+            "world_management.v1.CanonicalInitialPlayerLocationService/PlaceInitialPlayer",
+            "world_management.v1.CanonicalInitialPlayerLocationService/ReadInitialPlayerLocation",
+            "world_management.v1.CanonicalInitialPlayerLocationService/ReadInitialPlayerLocationRegion");
   }
 
   @Test
