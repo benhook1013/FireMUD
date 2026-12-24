@@ -50,7 +50,7 @@ Until `PLAY` is built, PR runtime Smoke runs only for PRs into `main` and PRs la
 
 ## Develop Push Reuse
 
-A push to `develop` made by GitHub's merge button has two parents: the previous `develop` tip and the PR head. When a `pull_request` CI run already passed for exactly that base and head, its Validation Gate enforced the full checks (not a preserved metadata-only result), it ran after the PR's last retarget, and the merged PR's merge commit is this push, the push run takes the light path: module checks are skipped and only the documentation, frontend and dev-tools README checks run ([develop-push-reuse.cjs](../../.github/scripts/develop-push-reuse.cjs)). The PR run tested the same merge tree with the same full `develop` scope. Squash merges, pushes of several commits, force pushes, `main` pushes and any lookup error run the push's own full checks. Module coverage is then not uploaded for that `develop` commit; later comparisons use the nearest earlier upload.
+Develop pushes currently run their own validation checks. The merge-push reuse helper ([develop-push-reuse.cjs](../../.github/scripts/develop-push-reuse.cjs)) declines reuse until an immutable source-run proof binds both the actual tested tree and all validation required for that push. A successful PR Validation Gate can cover only selected modules; matching merge parents, PR association, and a run creation time after a retarget do not establish the missing evidence.
 
 ## Diagnostics
 
