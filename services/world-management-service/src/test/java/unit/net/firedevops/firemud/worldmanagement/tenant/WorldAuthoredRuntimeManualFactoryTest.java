@@ -96,7 +96,9 @@ class WorldAuthoredRuntimeManualFactoryTest {
     var dsl = mock(DSLContext.class);
     var tx = mock(PlatformTransactionManager.class);
     var topologies = mock(WorldCanonicalFrozenTopologyRepository.class);
-    var registry = mock(WorldFirstWalkInstallationRegistry.class);
+    var registry =
+        new WorldFirstWalkInstallationRegistry(
+            dsl, tx, "playable-dev", WorldFirstWalkInstallationFixture.INSTALLATION);
     var clients = clients();
     var participation = mock(AccountStartSessionWorldParticipationSettlementClient.class);
     var activation = mock(AccountStartSessionActivationProtectionSettlementClient.class);
@@ -136,6 +138,18 @@ class WorldAuthoredRuntimeManualFactoryTest {
                 participation,
                 null))
         .isInstanceOf(NullPointerException.class);
+    assertThatThrownBy(() ->
+            WorldAuthoredRuntimeManualFactory.createFirstWalk(
+                "playable-dev",
+                dsl,
+                tx,
+                Duration.ofSeconds(2),
+                topologies,
+                null,
+                clients,
+                participation,
+                activation))
+        .isInstanceOf(NullPointerException.class);
     var ordinary =
         WorldAuthoredRuntimeManualFactory.createFirstWalk(
             "playable-dev",
@@ -149,7 +163,7 @@ class WorldAuthoredRuntimeManualFactoryTest {
             activation);
     assertThat(ordinary.preparationTerminal()).isNotNull();
     assertThat(ordinary.activationTerminal()).isNotNull();
-    verifyNoInteractions(dsl, tx, topologies, registry, participation, activation);
+    verifyNoInteractions(dsl, tx, topologies, participation, activation);
   }
 
   private static WorldAuthoredRuntimeManualFactory.OwnerClients clients() {
