@@ -2275,14 +2275,7 @@ jobs:
         run: |
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             cleanup_root="$RUNNER_TEMP/firemud-installed-smoke"
-            if [[ ! -e "$cleanup_root/smoke-cleanup-receipt.json" &&
-                  ( -f "$cleanup_root/smoke-cleanup-intent.json" ||
-                    ( -f "$cleanup_root/first-open-terminal-receipt.json" &&
-                      -f "$cleanup_root/first-open-termination-receipt.json" &&
-                      -f "$cleanup_root/entity-actor-state-intent.json" ) ) ]] ||
-               [[ -f "$cleanup_root/stopped-cleanup-intent.json" && ! -e "$cleanup_root/stopped-cleanup-receipt.json" ]]; then
-              # The runner rechecks the original private scope and owner proofs;
-              # file presence here only selects the bounded recovery entry point.
+            if [[ -f "$cleanup_root/smoke-cleanup-intent.json" && ! -e "$cleanup_root/smoke-cleanup-receipt.json" ]]; then
               python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
                 --resume-cleanup "$cleanup_root" || exit $?
             fi
