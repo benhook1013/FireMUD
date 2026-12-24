@@ -91,6 +91,11 @@ class Journal:
         require(str(UUID(value)) == value and UUID(value).int != 0, "The retained operation ID is damaged")
         return value
 
+    def set_operation(self, name, value):
+        """Remember which operation another record refers to."""
+        self._body["operations"][name] = value
+        self._write()
+
     def replace_operation(self, name):
         """Only for an operation whose owner proved that it lapsed unused."""
         self._body["operations"].pop(name, None)

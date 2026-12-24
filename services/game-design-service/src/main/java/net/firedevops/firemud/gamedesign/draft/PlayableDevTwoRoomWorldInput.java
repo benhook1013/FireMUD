@@ -28,7 +28,8 @@ import net.firedevops.firemud.worldmanagement.v1.WorldInboundSourceFamilyCount;
 import net.firedevops.firemud.worldmanagement.v1.ZoneDesignMutation;
 
 /**
- * Pure initial authored input for the ordinary playable-dev two-room World. It creates no owner
+ * Pure initial authored input for the ordinary playable-dev two-room World,
+ * a schoolroom and a forest clearing. It creates no owner
  * identity, actor, Draft commit, authorization, digest, release, placement or runtime state.
  */
 public final class PlayableDevTwoRoomWorldInput {
@@ -108,7 +109,7 @@ public final class PlayableDevTwoRoomWorldInput {
                     0,
                     ids.region(),
                     WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_REGION)
-                .setRegion(RegionDesignMutation.newBuilder().setName("Two-room region"))
+                .setRegion(RegionDesignMutation.newBuilder().setName("School and Forest"))
                 .setFreshGraphDeclaration(declaration)
                 .build(),
             mutation(
@@ -120,7 +121,7 @@ public final class PlayableDevTwoRoomWorldInput {
                 .setZone(
                     ZoneDesignMutation.newBuilder()
                         .setRegionId(ids.region().toString())
-                        .setName("Two-room zone"))
+                        .setName("School Grounds"))
                 .build(),
             mutation(
                     commitId,
@@ -131,8 +132,8 @@ public final class PlayableDevTwoRoomWorldInput {
                 .setRoom(
                     RoomDesignMutation.newBuilder()
                         .setZoneId(ids.zone().toString())
-                        .setName("West Room")
-                        .setDescription("A quiet room with a doorway to the east."))
+                        .setName("Schoolroom")
+                        .setDescription("Rows of small desks face a chalkboard. The door in the east wall opens onto tall trees."))
                 .build(),
             mutation(
                     commitId,
@@ -143,8 +144,8 @@ public final class PlayableDevTwoRoomWorldInput {
                 .setRoom(
                     RoomDesignMutation.newBuilder()
                         .setZoneId(ids.zone().toString())
-                        .setName("East Room")
-                        .setDescription("A quiet room with a doorway to the west."))
+                        .setName("Forest Clearing")
+                        .setDescription("Tall pines ring a patch of sunlit grass. A worn path leads west to the school door."))
                 .build(),
             mutation(
                     commitId,

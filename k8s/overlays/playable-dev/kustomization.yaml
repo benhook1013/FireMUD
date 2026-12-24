@@ -98,3 +98,7 @@ patches:
       apiVersion: networking.k8s.io/v1
       kind: NetworkPolicy
       metadata: {name: tcp-proxy-service-egress, namespace: firemud}
+  # Players reach these two only through a loopback port-forward.
+  - target: {version: v1, kind: Service, name: "tcp-proxy-service|spring-cloud-gateway"}
+    patch: |-
+      - {op: replace, path: /spec/type, value: ClusterIP}

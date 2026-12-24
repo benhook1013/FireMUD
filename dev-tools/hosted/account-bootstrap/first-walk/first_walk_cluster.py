@@ -6,7 +6,6 @@ import re
 import subprocess
 import time
 from contextlib import contextmanager
-from functools import partial
 
 import first_walk_layout as layout
 from kind_native_backing import require, run, uid
@@ -43,7 +42,8 @@ def create_kind_cluster(folder, kind, node_image, *, runner=run):
 class FirstWalkCluster:
     """Reads are free. Every change goes through ``change``, which first calls ``before_change``."""
 
-    def __init__(self, folder, scope, cluster_uid, *, runner=run, before_change):
+    def __init__(self, folder, scope, cluster_uid, *, runner=run, before_change, administrator=None):
+        self.administrator = administrator
         self.folder = folder
         self.scope = scope
         self.cluster_uid = uid(cluster_uid)
@@ -55,7 +55,7 @@ class FirstWalkCluster:
         self.ctr = [*self.dock, "ctr", "-n", "k8s.io"]
 
     @classmethod
-    def bind(cls, folder, pinned, *, runner=run, before_change, container=_container):
+    def bind(cls, folder, pinned, *, runner=run, before_change, administrator=None, container=_container):
         """Bind to the exact cluster this folder created; ``pinned`` is its retained cluster receipt."""
         node = container(layout.NODE)
         require(
@@ -68,7 +68,8 @@ class FirstWalkCluster:
             folder, None, layout.CLUSTER, layout.NODE, node["Id"], pinned["nodeUid"], pinned["namespaceUid"],
             folder / "kubeconfig", layout.NAMESPACE,
         )
-        cluster = cls(folder, scope, pinned["clusterUid"], runner=runner, before_change=before_change)
+        cluster = cls(folder, scope, pinned["clusterUid"], runner=runner, before_change=before_change,
+                      administrator=administrator)
         require(cluster.identities() == {key: pinned[key] for key in ("clusterUid", "namespaceUid", "nodeUid")},
                 "The cluster, namespace or node was replaced")
         return cluster
@@ -118,12 +119,26 @@ class FirstWalkCluster:
         """Run a read inside a workload. Secrets go through ``body``, never through arguments."""
         return self.read("exec", "-i", f"deployment/{deployment}", "--", *command, body=body, timeout=timeout)
 
-    def sql(self, database, statement, timeout=30):
-        """Read-only SQL over PostgreSQL's own local socket."""
-        return self.exec(
-            "postgres", "psql", "-XqAt", "-U", "postgres", "-d", database, "-v", "ON_ERROR_STOP=1",
-            body="BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n" + statement + "\nCOMMIT;\n", timeout=timeout,
+    def _psql(self, send, database, statement, timeout):
+        """The administrator's password and the statement both go through standard input."""
+        return send(
+            "exec", "-i", "deployment/postgres", "--", "sh", "-ceu",
+            'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"', "psql",
+            "-XqAt", "-U", "postgres", "-d", database, "-v", "ON_ERROR_STOP=1",
+            body=self.administrator() + "\n" + statement + "\n", timeout=timeout,
         ).strip()
+
+    def sql(self, database, statement, timeout=30):
+        return self._psql(self.read, database,
+                          "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+                          f"SET LOCAL search_path={database}, pg_catalog;\n" + statement + "\nCOMMIT;", timeout)
+
+    def admin_sql(self, database, statement, timeout=60):
+        return self._psql(self.change, database, statement, timeout)
+
+    def node_empty(self, *names):
+        paths = [f"{layout.NODE_DATA}/{name}" for name in names]
+        return not self._run([*self.dock, "find", *paths, "-mindepth", "1", "-print", "-quit"], None).strip()
 
     def node_stat(self, *names, style="%d:%i:%u:%g:%a"):
         paths = [f"{layout.NODE_DATA}/{name}" for name in names]
@@ -189,12 +204,6 @@ def wait_until(check, seconds, description, *, pause=2):
             return value
         require(time.monotonic() < deadline, f"Timed out waiting for {description}")
         time.sleep(pause)
-
-
-def docker_user(image, name, *, runner=run):
-    command = partial(runner, body=None)
-    return int(command([*DOCKER_ARGV_PREFIX, "run", "--rm", "--pull=never", "--network", "none", "--entrypoint", "id",
-                        image, "-u", name]).strip())
 
 
 def require_owner_uid():

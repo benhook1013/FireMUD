@@ -56,6 +56,10 @@ SECRET_OWNERS = {
 }
 
 
+# Two shared Secrets hold public bytes only: the workload CA and an empty JWKS.
+PUBLIC_SECRETS = {"firemud-grpc-tls", "jwt-jwks"}
+
+
 def _private_pem(key):
     return key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
 
@@ -248,6 +252,7 @@ class InstallKeys:
             [PKCS12Certificate(x509.load_pem_x509_certificate(ca), b"playable-dev-workloads")], NoEncryption())
         return [
             secret_object("firemud-grpc-tls", {"ca.crt": ca}),
+            secret_object("jwt-jwks", {"jwks.json": '{"keys":[]}'}),
             config_map("playable-dev-operator-ca", {"ca.crt": self.read("operator-ca/ca.crt").decode("ascii")}),
             {**config_map("playable-dev-redis-trust", {}),
              "binaryData": {"truststore.p12": base64.b64encode(trust).decode("ascii")}},
@@ -289,6 +294,5 @@ def require_private_custody(deployments):
     for deployment in deployments:
         name = deployment["metadata"]["name"]
         for secret in secret_references(deployment):
-            # The shared one holds the public workload CA and nothing else.
-            require(secret == "firemud-grpc-tls" or SECRET_OWNERS.get(secret) == name,
+            require(secret in PUBLIC_SECRETS or SECRET_OWNERS.get(secret) == name,
                     f"{name} may not mount the Secret {secret}")
