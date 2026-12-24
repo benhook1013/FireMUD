@@ -59,20 +59,13 @@ public record DevInitialDraftCreationRequest(
         || !GameTenantCreationDigest.isDigest(accountTenantCreationReceiptDigest)) {
       throw new IllegalArgumentException("Exact genuine initial dev tenant creation required");
     }
-    Objects.requireNonNull(notes);
-    if (notes.isBlank()
-        || notes.codePointCount(0, notes.length()) > 255
-        || notes.indexOf('\0') >= 0) {
-      throw new IllegalArgumentException("Initial Draft notes exceed owner bounds");
-    }
-    GameTenantCreationDigest.utf8ByteLength(notes);
+    requireDraftNotes(notes);
     if (registrationRequestId == null) {
       if (tenantSlug != null || worldSlug != null || worldDisplayName != null) {
         throw new IllegalArgumentException("Partial source registration");
       }
     } else {
-      if (!RealmEntryPolicy.isCanonicalSlug(worldSlug)
-          || !"NEW_GAME_ROW".equals(tenantReceipt.provenanceKind())
+      if (!"NEW_GAME_ROW".equals(tenantReceipt.provenanceKind())
           || registrationRequestId.equals(operatorOperationId)
           || registrationRequestId.equals(targetOperationId)
           || registrationRequestId.equals(tenantOriginal.creationRequestId())
@@ -80,7 +73,7 @@ public record DevInitialDraftCreationRequest(
           || registrationRequestId.equals(tenantReceipt.operationId())) {
         throw new IllegalArgumentException("Exact new-game source registration required");
       }
-      AuthoredWorldSourceDigest.requestDigest(
+      requireSourceRegistrationInputs(
           tenantOriginal.targetNamespace(),
           registrationRequestId,
           tenantReceipt.canonicalTenantId(),
@@ -88,6 +81,38 @@ public record DevInitialDraftCreationRequest(
           worldSlug,
           worldDisplayName);
     }
+  }
+
+  /** Validate exactly the notes that can be emitted in the canonical Draft request. */
+  public static void requireDraftNotes(String notes) {
+    DraftAuthorizationFenceBinding.text(notes);
+    if (notes.codePointCount(0, notes.length()) > 255) {
+      throw new IllegalArgumentException("Initial Draft notes exceed owner bounds");
+    }
+    GameTenantCreationDigest.utf8ByteLength(notes);
+  }
+
+  /** Validate source fields under both source-digest and canonical Draft framing rules. */
+  public static void requireSourceRegistrationInputs(
+      String namespace,
+      UUID registrationRequestId,
+      UUID canonicalTenantId,
+      String tenantSlug,
+      String worldSlug,
+      String worldDisplayName) {
+    if (!RealmEntryPolicy.isCanonicalSlug(worldSlug)) {
+      throw new IllegalArgumentException("Exact new-game source registration required");
+    }
+    DraftAuthorizationFenceBinding.text(tenantSlug);
+    DraftAuthorizationFenceBinding.text(worldSlug);
+    DraftAuthorizationFenceBinding.text(worldDisplayName);
+    AuthoredWorldSourceDigest.requestDigest(
+        namespace,
+        registrationRequestId,
+        canonicalTenantId,
+        tenantSlug,
+        worldSlug,
+        worldDisplayName);
   }
 
   public DevOperatorAction action() {
