@@ -50,13 +50,12 @@ class InstalledTcpProxyGameplayReadinessFilterTest {
     assertThat(listener.isTlsMaterialHealthy()).isTrue();
     StepVerifier.create(
             filter.filter(exchange, ignored -> Mono.error(new AssertionError("unexpected route"))))
-        .then(
-            () -> {
-              assertThat(upstream.currentSubscriberCount()).isOne();
-              assertThat(exchange.getResponse().getStatusCode()).isNull();
-              tlsHealthy.set(stillHealthy);
-              assertThat(upstream.tryEmitValue(true)).isEqualTo(Sinks.EmitResult.OK);
-            })
+        .then(() -> {
+          assertThat(upstream.currentSubscriberCount()).isOne();
+          assertThat(exchange.getResponse().getStatusCode()).isNull();
+          tlsHealthy.set(stillHealthy);
+          assertThat(upstream.tryEmitValue(true)).isEqualTo(Sinks.EmitResult.OK);
+        })
         .expectComplete()
         .verify(Duration.ofSeconds(5));
 
