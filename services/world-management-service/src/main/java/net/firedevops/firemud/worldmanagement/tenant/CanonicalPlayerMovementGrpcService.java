@@ -69,22 +69,7 @@ final class CanonicalPlayerMovementGrpcService
 
     final WorldPlayerMovementRepository.MovementRoute route;
     try {
-      var actor =
-          new Actor(
-              new Scope(
-                  selection.canonicalTenantId(),
-                  selection.canonicalGameInstanceId(),
-                  selection.playableStateNamespaceId(),
-                  selection.playableStateScope()),
-              selection.characterId());
-      route =
-          locations
-              .readCurrentPlacedLocation(selection)
-              .flatMap(placed ->
-                  movement
-                      .readMovementRoute(actor, request.getDirection())
-                      .filter(candidate -> placed.equals(candidate.source())))
-              .orElse(null);
+      route = locations.readMovementRoute(selection, request.getDirection()).orElse(null);
     } catch (StatusRuntimeException rejected) {
       var code = rejected.getStatus().getCode();
       observer.onError(
