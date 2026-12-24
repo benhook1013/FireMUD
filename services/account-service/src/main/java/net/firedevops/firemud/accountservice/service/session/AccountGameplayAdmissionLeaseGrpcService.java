@@ -20,8 +20,11 @@ import net.firedevops.firemud.account.v1.OriginalNewAdmissionConfirmationRespons
 import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageRequest;
 import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageResponse;
 import net.firedevops.firemud.account.v1.ReadGameplayAdmissionLeaseRequest;
+import net.firedevops.firemud.account.v1.SettleExpiredGameplayAdmissionLeaseRequest;
+import net.firedevops.firemud.account.v1.SettleExpiredGameplayAdmissionLeaseResponse;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionLeaseOwner;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwner;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionExpirySettlementGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionNeverAdmittedGrpcCodec;
 import org.jooq.exception.DataAccessException;
@@ -67,6 +70,21 @@ public final class AccountGameplayAdmissionLeaseGrpcService
           var parsed = AccountGameplayAdmissionNeverAdmittedGrpcCodec.parseRequest(request);
           workloadGuard.requireNeverAdmittedNamespace(parsed);
           return () -> owner.abortNeverAdmitted(request);
+        });
+  }
+
+  @Override
+  public void settleExpiredGameplayAdmissionLease(
+      SettleExpiredGameplayAdmissionLeaseRequest request,
+      StreamObserver<SettleExpiredGameplayAdmissionLeaseResponse> observer) {
+    receive(
+        request,
+        observer,
+        AccountGameplayAdmissionExpirySettlementGrpcCodec.MAX_WIRE_BYTES,
+        () -> {
+          var parsed = AccountGameplayAdmissionExpirySettlementGrpcCodec.parseRequest(request);
+          workloadGuard.requireExpirySettlementNamespace(parsed);
+          return () -> owner.settleExpired(request);
         });
   }
 

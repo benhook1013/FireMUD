@@ -8,6 +8,7 @@ import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseServiceGrpc;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionExpirySettlementGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionNeverAdmittedGrpcCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -73,6 +74,9 @@ public final class AccountGameplayAdmissionLeaseWorkloadGuard implements ServerI
             .getAbortNeverAdmittedGameplayAdmissionLeaseMethod()
             .getFullMethodName()
             .equals(fullMethodName)
+        || AccountGameplayAdmissionLeaseServiceGrpc.getSettleExpiredGameplayAdmissionLeaseMethod()
+            .getFullMethodName()
+            .equals(fullMethodName)
         || AccountGameplayAdmissionLeaseServiceGrpc.getAcquireGameplayAdmissionLeaseMethod()
             .getFullMethodName()
             .equals(fullMethodName)
@@ -102,6 +106,19 @@ public final class AccountGameplayAdmissionLeaseWorkloadGuard implements ServerI
     if (!namespace.equals(request.originalLeaseEvidence().carrier().get("targetNamespace")))
       throw Status.PERMISSION_DENIED
           .withDescription("Never-admitted lease namespace is not authorized")
+          .asRuntimeException();
+  }
+
+  /** Settlement without a login credential exists only for playable-dev's own exact lease. */
+  public void requireExpirySettlementNamespace(
+      AccountGameplayAdmissionExpirySettlementGrpcCodec.Settlement settlement) {
+    if (settlement == null) throw Status.INVALID_ARGUMENT.asRuntimeException();
+    var lease = settlement.lease().carrier();
+    if (!"playable-dev".equals(namespace)
+        || !namespace.equals(lease.get("targetNamespace"))
+        || !expectedPeerUri().equals(lease.get("callerWorkload")))
+      throw Status.PERMISSION_DENIED
+          .withDescription("Expired admission settlement is not authorized")
           .asRuntimeException();
   }
 
