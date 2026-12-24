@@ -1,0 +1,86 @@
+syntax = "proto3";
+
+package world_management.v1;
+
+option java_package = "net.firedevops.firemud.worldmanagement.v1";
+option java_multiple_files = true;
+
+// Reads World's current first-walk registration for one exact instance. Game Session in the
+// dedicated playable-dev namespace is the only accepted peer.
+service WorldFirstWalkInstanceReadService {
+  rpc ReadCurrentFirstWalkInstance(ReadCurrentFirstWalkInstanceRequest)
+      returns (ReadCurrentFirstWalkInstanceResponse);
+}
+
+// Reads the issuer cohort that World's current first-walk registration retained.
+service WorldFirstWalkIssuerCohortReadService {
+  rpc ReadCurrentFirstWalkIssuerCohort(ReadCurrentFirstWalkIssuerCohortRequest)
+      returns (ReadCurrentFirstWalkIssuerCohortResponse);
+}
+
+// Loopback or private install-tool operations. The dedicated operator certificate is the only
+// accepted caller; no service workload can use them.
+service WorldFirstWalkInstallationOperatorService {
+  rpc RegisterFirstWalkInstallation(RegisterFirstWalkInstallationRequest)
+      returns (FirstWalkInstallationState);
+  rpc RevokeFirstWalkInstallation(RevokeFirstWalkInstallationRequest)
+      returns (FirstWalkInstallationState);
+  rpc ReadFirstWalkInstallation(ReadFirstWalkInstallationRequest)
+      returns (FirstWalkInstallationState);
+}
+
+message FirstWalkRegistrationIdentity {
+  int64 revision = 1;
+  string artifact_digest = 2;
+  string cluster_uid = 3;
+  string namespace_uid = 4;
+  string generation = 5;
+}
+
+message ReadCurrentFirstWalkInstanceRequest {
+  // Complete closed versioned WorldCanonicalInstanceLifecycleEvidence.Request bytes.
+  bytes canonical_lifecycle_request_bytes = 1;
+}
+
+message ReadCurrentFirstWalkInstanceResponse {
+  // Complete closed lifecycle evidence, including the exact request echo.
+  bytes canonical_lifecycle_evidence_bytes = 1;
+  FirstWalkRegistrationIdentity registration = 2;
+}
+
+message ReadCurrentFirstWalkIssuerCohortRequest {
+  string correlation_id = 1;
+  // Absent only when the caller asks which registration is current.
+  FirstWalkRegistrationIdentity expected_registration = 2;
+}
+
+message ReadCurrentFirstWalkIssuerCohortResponse {
+  string correlation_id = 1;
+  FirstWalkRegistrationIdentity registration = 2;
+  // Closed canonical firemud-first-walk-issuer-cohort/v1 bytes.
+  bytes canonical_cohort_bytes = 3;
+  string cohort_digest = 4;
+}
+
+message RegisterFirstWalkInstallationRequest {
+  // Closed canonical firemud-first-walk-installation/v1 bytes.
+  bytes canonical_artifact_bytes = 1;
+}
+
+message RevokeFirstWalkInstallationRequest {
+  int64 revision = 1;
+  string artifact_digest = 2;
+}
+
+message ReadFirstWalkInstallationRequest {
+  // The exact artifact to read back after an unknown outcome; empty reads the newest registration.
+  string artifact_digest = 1;
+}
+
+message FirstWalkInstallationState {
+  // False when no matching registration exists; every other field is then empty.
+  bool present = 1;
+  FirstWalkRegistrationIdentity registration = 2;
+  bool revoked = 3;
+  bytes canonical_artifact_bytes = 4;
+}
