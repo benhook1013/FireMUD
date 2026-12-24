@@ -55,6 +55,7 @@ import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.publication.AccountSelectedPublicationSettlementGrpcCodec;
 import net.firedevops.firemud.common.publication.SelectedOwnerWorldInventoryReadEvidence;
+import net.firedevops.firemud.common.world.WorldOriginalStartSessionActivationTerminalReadGrpcCodec;
 import net.firedevops.firemud.entitymanagement.v1.EntityManagementServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.EntitySelectedSourceIntakeCommandServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.EntitySelectedSourceIntakeTerminalReadServiceGrpc;
@@ -85,17 +86,23 @@ import net.firedevops.firemud.gamesession.v1.HistoricalOriginalStartSessionOwner
 import net.firedevops.firemud.gamesession.v1.OriginalStartSessionCurrentAttemptReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredSourceIntakeServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredVersionIdentityServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstancePreparationServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldDraftTerminalReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkInstanceReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkIssuerCohortReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldMountedAuthoringTargetServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldOriginalDraftGraphApplyServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldOriginalStartSessionActivationTerminalReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldOriginalStartSessionProtectedActivationServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldPublicationTerminalCompletionServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldPublicationTerminalReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldPublishedStartLocationReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldSelectedDraftPublicationFreezeServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldSelectedOwnerInventoryReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldStartSessionExecutionTerminalReadServiceGrpc;
 import org.junit.jupiter.api.Test;
 
 class OrdinaryDevAuthoringPrivateServerFactoryTest {
@@ -125,6 +132,9 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                           DevInitialDraftSourceDeliveryGrpcCodec.MAX_REQUEST_WIRE_BYTES;
                       case WORLD_FIRST_WALK_READ, GDS_FIRST_WALK_LAUNCH_READ ->
                           GrpcRequestBytePolicy.ORDINARY_MAXIMUM_BYTES;
+                      case WORLD_FIRST_WALK_LAUNCH ->
+                          WorldOriginalStartSessionActivationTerminalReadGrpcCodec
+                              .MAX_REQUEST_WIRE_BYTES;
                       case GAME_SESSION_FIRST_WALK_LAUNCH_READ ->
                           AccountInitialAdmissionSettlementReadGrpcCodec.MAX_REQUEST_WIRE_BYTES;
                       case ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION ->
@@ -209,6 +219,25 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               WorldFirstWalkInstanceReadServiceGrpc.getReadCurrentFirstWalkInstanceMethod(),
               WorldFirstWalkIssuerCohortReadServiceGrpc
                   .getReadCurrentFirstWalkIssuerCohortMethod());
+      case WORLD_FIRST_WALK_LAUNCH ->
+          List.of(
+              WorldCanonicalInstancePreparationServiceGrpc.getPrepareCanonicalWorldInstanceMethod(),
+              WorldStartSessionExecutionTerminalReadServiceGrpc
+                  .getReadWorldStartSessionExecutionTerminalMethod(),
+              WorldOriginalStartSessionProtectedActivationServiceGrpc
+                  .getActivateOriginalStartSessionProtectedMethod(),
+              WorldOriginalStartSessionActivationTerminalReadServiceGrpc
+                  .getReadOriginalStartSessionActivationTerminalEvidenceMethod(),
+              WorldCanonicalInstanceLifecycleReadServiceGrpc
+                  .getReadWorldCanonicalInstanceLifecycleMethod(),
+              WorldCanonicalInitialAdmissionHoldServiceGrpc
+                  .getAcquireCanonicalInitialAdmissionHoldMethod(),
+              WorldCanonicalInitialAdmissionHoldServiceGrpc
+                  .getReadCanonicalInitialAdmissionHoldIdentityMethod(),
+              WorldCanonicalInitialAdmissionHoldServiceGrpc
+                  .getReadCanonicalInitialAdmissionHoldStateMethod(),
+              WorldCanonicalInitialAdmissionHoldServiceGrpc
+                  .getSettleCanonicalInitialAdmissionHoldMethod());
       case GDS_FIRST_WALK_LAUNCH_READ ->
           List.of(
               AuthoredWorldSourceReadServiceGrpc.getResolveAuthoredWorldSourceMethod(),

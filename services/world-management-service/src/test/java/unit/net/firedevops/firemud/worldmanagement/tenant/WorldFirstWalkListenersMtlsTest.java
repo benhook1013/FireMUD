@@ -21,6 +21,8 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import javax.net.ssl.KeyManagerFactory;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationSettlementClient;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
@@ -29,13 +31,19 @@ import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.Pki;
 import net.firedevops.firemud.worldmanagement.tenant.WorldFirstWalkInstallationRegistry.Registration;
+import net.firedevops.firemud.worldmanagement.v1.AcquireCanonicalInitialAdmissionHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.FirstWalkInstallationState;
 import net.firedevops.firemud.worldmanagement.v1.ReadCurrentFirstWalkIssuerCohortRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadFirstWalkInstallationRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadWorldStartSessionExecutionTerminalRequest;
 import net.firedevops.firemud.worldmanagement.v1.RegisterFirstWalkInstallationRequest;
 import net.firedevops.firemud.worldmanagement.v1.RevokeFirstWalkInstallationRequest;
+import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkInstallationOperatorServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkIssuerCohortReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldStartSessionExecutionTerminalReadServiceGrpc;
 import org.junit.jupiter.api.Test;
 
 /** Real loopback mTLS for the two first-walk listeners; World storage is mocked. */
@@ -212,6 +220,78 @@ class WorldFirstWalkListenersMtlsTest {
           .isInstanceOf(IllegalArgumentException.class);
     }
     verifyNoInteractions(registry);
+  }
+
+  @Test
+  void launchListenerServesOnlyItsOwnersAndRefusesOtherBindings() throws Exception {
+    var pki = pki();
+    var dsl = mock(org.jooq.DSLContext.class);
+    Server server = launchServer(pki, true, "playable-dev", address(), dsl).start();
+    try {
+      // Preparation, activation and holds belong to Game Session; the terminals to Account.
+      assertThat(
+              refusal(
+                  pki,
+                  "account",
+                  server,
+                  channel ->
+                      WorldCanonicalInitialAdmissionHoldServiceGrpc.newBlockingStub(channel)
+                          .acquireCanonicalInitialAdmissionHold(
+                              AcquireCanonicalInitialAdmissionHoldRequest.getDefaultInstance())))
+          .isEqualTo(Status.Code.PERMISSION_DENIED);
+      assertThat(
+              refusal(
+                  pki,
+                  "game-session",
+                  server,
+                  channel ->
+                      WorldStartSessionExecutionTerminalReadServiceGrpc.newBlockingStub(channel)
+                          .readWorldStartSessionExecutionTerminal(
+                              ReadWorldStartSessionExecutionTerminalRequest.getDefaultInstance())))
+          .isEqualTo(Status.Code.PERMISSION_DENIED);
+      assertThat(
+              refusal(
+                  pki,
+                  "game-session",
+                  server,
+                  channel ->
+                      WorldCanonicalInstanceLifecycleReadServiceGrpc.newBlockingStub(channel)
+                          .readRunOwnedFixtureStartRoom(
+                              ReadRunOwnedFixtureStartRoomRequest.getDefaultInstance())))
+          .isEqualTo(Status.Code.UNIMPLEMENTED);
+    } finally {
+      stop(server);
+    }
+    assertThatThrownBy(() -> launchServer(pki, false, "playable-dev", address(), dsl))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> launchServer(pki, true, "dev", address(), dsl))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> launchServer(pki, true, "playable-dev", "0.0.0.0:6570", dsl))
+        .isInstanceOf(IllegalArgumentException.class);
+    verifyNoInteractions(dsl);
+  }
+
+  private Server launchServer(
+      Pki pki, boolean enabled, String namespace, String address, org.jooq.DSLContext dsl)
+      throws Exception {
+    return OrdinaryDevWorldLaunchRegistration.createUnstarted(
+        enabled,
+        namespace,
+        address,
+        keys(pki),
+        pki.trustManagerFactory(),
+        new LoggingInterceptor(mock(net.firedevops.firemud.common.runtime.RuntimeIdentity.class)),
+        new MetricsInterceptor(new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
+        new TracingInterceptor(
+            io.opentelemetry.api.OpenTelemetry.noop().getTracer("first-walk-test")),
+        dsl,
+        mock(org.springframework.transaction.PlatformTransactionManager.class),
+        java.time.Duration.ofSeconds(2),
+        mock(WorldCanonicalFrozenTopologyRepository.class),
+        registry,
+        WorldAuthoredRuntimeManualFactoryTest.clients(),
+        mock(AccountStartSessionWorldParticipationSettlementClient.class),
+        mock(AccountStartSessionActivationProtectionSettlementClient.class));
   }
 
   private static Pki pki() throws Exception {

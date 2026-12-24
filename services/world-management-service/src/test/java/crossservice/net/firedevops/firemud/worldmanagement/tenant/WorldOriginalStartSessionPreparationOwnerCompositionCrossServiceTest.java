@@ -925,7 +925,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           var service =
               firstWalk
                   ? new WorldCanonicalInstancePreparationService(
-                      repository, fresh, recovery, world.firstWalk())
+                      repository, fresh, recovery, world.firstWalk(), worldParticipationSettlement)
                   : new WorldCanonicalInstancePreparationService(
                       repository, fresh, recovery, world.installationRegistry());
           var result = new AtomicReference<WorldCanonicalInstancePreparation.Result>();

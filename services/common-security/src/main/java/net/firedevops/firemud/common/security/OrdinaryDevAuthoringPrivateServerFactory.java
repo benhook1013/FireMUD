@@ -35,6 +35,7 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     GDS_DRAFT_SOURCE_DELIVERY,
     GDS_SOURCE_READ,
     WORLD_FIRST_WALK_READ,
+    WORLD_FIRST_WALK_LAUNCH,
     GDS_FIRST_WALK_LAUNCH_READ,
     GAME_SESSION_FIRST_WALK_LAUNCH_READ,
     ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION,
@@ -105,6 +106,7 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
               GrpcRequestBytePolicy.ordinaryDevGdsDraftSourceDelivery();
           case GDS_SOURCE_READ -> GrpcRequestBytePolicy.ordinaryDevGdsSourceReads();
           case WORLD_FIRST_WALK_READ -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldReads();
+          case WORLD_FIRST_WALK_LAUNCH -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldLaunch();
           case GDS_FIRST_WALK_LAUNCH_READ ->
               GrpcRequestBytePolicy.ordinaryFirstWalkGameDesignLaunchReads();
           case GAME_SESSION_FIRST_WALK_LAUNCH_READ ->

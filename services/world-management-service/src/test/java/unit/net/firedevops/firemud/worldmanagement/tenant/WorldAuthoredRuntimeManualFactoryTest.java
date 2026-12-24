@@ -166,7 +166,7 @@ class WorldAuthoredRuntimeManualFactoryTest {
     verifyNoInteractions(dsl, tx, topologies, participation, activation);
   }
 
-  private static WorldAuthoredRuntimeManualFactory.OwnerClients clients() {
+  static WorldAuthoredRuntimeManualFactory.OwnerClients clients() {
     return new WorldAuthoredRuntimeManualFactory.OwnerClients(
         mock(AuthoredWorldSourceClient.class),
         mock(AuthoredWorldVersionStateClient.class),
