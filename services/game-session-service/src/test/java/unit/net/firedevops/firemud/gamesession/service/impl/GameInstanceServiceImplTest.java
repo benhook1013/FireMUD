@@ -1332,12 +1332,49 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
+  void ordinaryStartRequiresWorkloadTransportBeforeStaging() {
+    StartSessionRequest request = new StartSessionRequest(1L, 3L, "cp-no-workload", 42L);
+    doThrow(new IllegalStateException("WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE"))
+        .when(worldManagementClient)
+        .requireLifecycleTransport();
+
+    assertEquals(
+        "WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE",
+        assertThrows(IllegalStateException.class, () -> service.startSession(request))
+            .getMessage());
+    assertTrue(store.isEmpty());
+    verify(repository, never()).save(any());
+    verifyNoInteractions(stateService);
+  }
+
+  @Test
+  void ordinaryStopRequiresWorkloadTransportBeforeWithdrawingProjectionOrDispatch() {
+    persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
+    doThrow(new IllegalStateException("WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE"))
+        .when(worldManagementClient)
+        .requireLifecycleTransport();
+
+    assertEquals(
+        "WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE",
+        assertThrows(IllegalStateException.class, () -> service.stopSession(10L)).getMessage());
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    assertNull(store.get(10L).getStopRequestId());
+    assertNull(store.get(10L).getStopExpectedActiveEpoch());
+    verify(repository, never()).save(any());
+    verifyNoInteractions(stateService);
+    verify(worldManagementClient, never()).getWorldInstanceLifecycle(anyLong(), anyLong());
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+  }
+
+  @Test
   void stopSessionDeletesState() {
     persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
 
     GameInstanceDto dto = service.stopSession(10L);
 
     var order = inOrder(stateService, worldManagementClient);
+    order.verify(worldManagementClient).requireLifecycleTransport();
     order.verify(stateService).deleteState(1L, 10L);
     order.verify(worldManagementClient).getWorldInstanceLifecycle(1L, 10L);
     order.verify(stateService).deleteState(1L, 10L);
@@ -1715,6 +1752,100 @@ class GameInstanceServiceImplTest {
     assertEquals("STOPPED", store.get(10L).getStatus());
     verify(stateService).deleteState(1L, 10L);
     verify(stateService, never()).saveState(any(GameInstanceDto.class));
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void retainedStopCanFinalizeWithoutMutationTransportOnlyAfterTerminalRead(boolean dispatched) {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPING");
+    UUID requestId = UUID.randomUUID();
+    store.get(10L).setStopRequestId(requestId);
+    if (dispatched) {
+      store.get(10L).setStopExpectedActiveEpoch(2L);
+    }
+    doThrow(new IllegalStateException("WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE"))
+        .when(worldManagementClient)
+        .requireLifecycleTransport();
+    when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
+        .thenReturn(
+            worldLifecycleSnapshot(
+                "1",
+                "10",
+                3L,
+                WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED));
+
+    assertEquals("STOPPED", service.stopSession(10L).status());
+    assertEquals("STOPPED", store.get(10L).getStatus());
+    assertNull(store.get(10L).getStopRequestId());
+    assertNull(store.get(10L).getStopExpectedActiveEpoch());
+    var order = inOrder(worldManagementClient, stateService);
+    order.verify(worldManagementClient).requireLifecycleTransport();
+    order.verify(worldManagementClient).getWorldInstanceLifecycle(1L, 10L);
+    if (!dispatched) {
+      order.verify(stateService).deleteState(1L, 10L);
+    } else {
+      verifyNoInteractions(stateService);
+    }
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = WorldInstanceLifecycleStatus.class,
+      names = {
+        "WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE",
+        "WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATING"
+      })
+  void retainedStopWithoutMutationTransportCannotWithdrawOrDispatch(
+      WorldInstanceLifecycleStatus status) {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPING");
+    UUID requestId = UUID.randomUUID();
+    store.get(10L).setStopRequestId(requestId);
+    doThrow(new IllegalStateException("WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE"))
+        .when(worldManagementClient)
+        .requireLifecycleTransport();
+    when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
+        .thenReturn(worldLifecycleSnapshot("1", "10", 2L, status));
+
+    assertEquals(
+        "WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE",
+        assertThrows(IllegalStateException.class, () -> service.stopSession(10L)).getMessage());
+    assertEquals("STOPPING", store.get(10L).getStatus());
+    assertEquals(requestId, store.get(10L).getStopRequestId());
+    assertNull(store.get(10L).getStopExpectedActiveEpoch());
+    verifyNoInteractions(stateService);
+    verify(repository, never()).save(any());
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+  }
+
+  @Test
+  void retainedStopWithoutMutationTransportRefusesTerminalReadForAnotherInstance() {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPING");
+    UUID requestId = UUID.randomUUID();
+    store.get(10L).setStopRequestId(requestId);
+    doThrow(new IllegalStateException("WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE"))
+        .when(worldManagementClient)
+        .requireLifecycleTransport();
+    when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
+        .thenReturn(
+            worldLifecycleSnapshot(
+                "1",
+                "11",
+                3L,
+                WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED));
+
+    assertTrue(
+        assertThrows(IllegalStateException.class, () -> service.stopSession(10L))
+            .getMessage()
+            .contains("WORLD_AUTHORITY_SCOPE_MISMATCH"));
+    assertEquals("STOPPING", store.get(10L).getStatus());
+    assertEquals(requestId, store.get(10L).getStopRequestId());
+    verifyNoInteractions(stateService);
+    verify(repository, never()).save(any());
     verify(worldManagementClient, never())
         .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
   }

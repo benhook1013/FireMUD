@@ -1193,6 +1193,14 @@ for conventions on schema evolution and error handling. See each service's
 
     - [WorldCanonicalInstanceLifecycleReadService](#world_management-v1-WorldCanonicalInstanceLifecycleReadService)
 
+- [world-management/v1/world_canonical_player_admission_hold.proto](#world-management_v1_world_canonical_player_admission_hold-proto)
+    - [AcquireCanonicalPlayerAdmissionHoldRequest](#world_management-v1-AcquireCanonicalPlayerAdmissionHoldRequest)
+    - [AcquireCanonicalPlayerAdmissionHoldResponse](#world_management-v1-AcquireCanonicalPlayerAdmissionHoldResponse)
+    - [ReadCanonicalPlayerAdmissionHoldRequest](#world_management-v1-ReadCanonicalPlayerAdmissionHoldRequest)
+    - [ReadCanonicalPlayerAdmissionHoldResponse](#world_management-v1-ReadCanonicalPlayerAdmissionHoldResponse)
+
+    - [WorldCanonicalPlayerAdmissionHoldService](#world_management-v1-WorldCanonicalPlayerAdmissionHoldService)
+
 - [world-management/v1/world_management_service.proto](#world-management_v1_world_management_service-proto)
     - [AcquireInitialAdmissionBindHoldRequest](#world_management-v1-AcquireInitialAdmissionBindHoldRequest)
     - [AcquireInitialAdmissionBindHoldResponse](#world_management-v1-AcquireInitialAdmissionBindHoldResponse)
@@ -19682,6 +19690,107 @@ Read-only complete canonical World lifecycle owner evidence for authenticated Ga
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | ReadWorldCanonicalInstanceLifecycle | [ReadWorldCanonicalInstanceLifecycleRequest](#world_management-v1-ReadWorldCanonicalInstanceLifecycleRequest) | [ReadWorldCanonicalInstanceLifecycleResponse](#world_management-v1-ReadWorldCanonicalInstanceLifecycleResponse) |  |
+
+
+
+
+
+<a name="world-management_v1_world_canonical_player_admission_hold-proto"></a>
+<p align="right"><a href="#top">Top</a></p>
+
+## world-management/v1/world_canonical_player_admission_hold.proto
+
+
+
+<a name="world_management-v1-AcquireCanonicalPlayerAdmissionHoldRequest"></a>
+
+### AcquireCanonicalPlayerAdmissionHoldRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| request_id | [string](#string) |  | Fresh read correlation, echoed only; never the durable Account lease/attempt identity. |
+| original_lease_json | [bytes](#bytes) |  |  |
+| original_lease_sha256 | [string](#string) |  |  |
+| expected_lifecycle_epoch | [string](#string) |  |  |
+| expected_row_version | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-AcquireCanonicalPlayerAdmissionHoldResponse"></a>
+
+### AcquireCanonicalPlayerAdmissionHoldResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| request_id | [string](#string) |  |  |
+| original_lease_sha256 | [string](#string) |  |  |
+| hold_evidence_json | [bytes](#bytes) |  |  |
+| hold_evidence_sha256 | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadCanonicalPlayerAdmissionHoldRequest"></a>
+
+### ReadCanonicalPlayerAdmissionHoldRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| request_id | [string](#string) |  |  |
+| original_lease_json | [bytes](#bytes) |  |  |
+| original_lease_sha256 | [string](#string) |  |  |
+| expected_lifecycle_epoch | [string](#string) |  |  |
+| expected_row_version | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="world_management-v1-ReadCanonicalPlayerAdmissionHoldResponse"></a>
+
+### ReadCanonicalPlayerAdmissionHoldResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| request_id | [string](#string) |  |  |
+| original_lease_sha256 | [string](#string) |  |  |
+| hold_evidence_json | [bytes](#bytes) |  |  |
+| hold_evidence_sha256 | [string](#string) |  |  |
+
+
+
+
+
+
+
+
+
+
+
+
+<a name="world_management-v1-WorldCanonicalPlayerAdmissionHoldService"></a>
+
+### WorldCanonicalPlayerAdmissionHoldService
+Distinct Account-to-World player-admission hold; neither binding admission nor hold release.
+
+| Method Name | Request Type | Response Type | Description |
+| ----------- | ------------ | ------------- | ------------|
+| AcquireCanonicalPlayerAdmissionHold | [AcquireCanonicalPlayerAdmissionHoldRequest](#world_management-v1-AcquireCanonicalPlayerAdmissionHoldRequest) | [AcquireCanonicalPlayerAdmissionHoldResponse](#world_management-v1-AcquireCanonicalPlayerAdmissionHoldResponse) |  |
+| ReadCanonicalPlayerAdmissionHold | [ReadCanonicalPlayerAdmissionHoldRequest](#world_management-v1-ReadCanonicalPlayerAdmissionHoldRequest) | [ReadCanonicalPlayerAdmissionHoldResponse](#world_management-v1-ReadCanonicalPlayerAdmissionHoldResponse) |  |
 
 
 

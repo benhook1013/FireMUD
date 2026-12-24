@@ -62,6 +62,18 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
   /** Acquires or exactly replays a hold after locking and rereading its actual World lifecycle. */
   public HoldIdentity acquire(
       Request request, WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest) {
+    return acquire(request, lifecycleRequest, false);
+  }
+
+  HoldIdentity replayAcquire(
+      Request request, WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest) {
+    return acquire(request, lifecycleRequest, true);
+  }
+
+  private HoldIdentity acquire(
+      Request request,
+      WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest,
+      boolean replayOnly) {
     Objects.requireNonNull(request, "request");
     Objects.requireNonNull(lifecycleRequest, "lifecycleRequest");
     requireNoAmbientTransaction("Canonical World hold acquisition");
@@ -99,6 +111,15 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
               "Retained canonical World hold has an unsupported status");
         }
         return identity;
+      }
+      if (replayOnly) {
+        throw new InvalidHoldEvidenceException(
+            "Exact retained World hold is unavailable for replay");
+      }
+      if (association.isRunOwnedFixture()
+          && request.initialAdmissionOrigin()
+              != WorldCanonicalInitialAdmissionHold.InitialAdmissionOrigin.NO_PRIOR_POINTER) {
+        throw new InvalidHoldEvidenceException("Fixture first OPEN supports NO_PRIOR_POINTER only");
       }
       if (!"ACTIVE".equals(lockedLifecycle.status())
           || lockedLifecycle.epoch() != request.activeLifecycleEpoch()) {
@@ -142,9 +163,9 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
               + "initial_admission_request_id,request_digest,expected_no_prior_pointer,"
               + "expected_catalog_revision,status,diagnostic_expires_at,canonical_target_namespace,"
               + "canonical_tenant_id,canonical_world_slug,canonical_game_instance_id,"
-              + "canonical_version_id,initial_admission_origin,expected_prior_pointer_version,"
-              + "canonical_request_bytes,hold_binding_digest) "
-              + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'PENDING',CURRENT_TIMESTAMP + INTERVAL '15 minutes',?,?,?,?,?,?,?,?,?)",
+              + "canonical_version_id,initial_admission_origin,expected_prior_pointer_version,canonical_request_bytes,hold_binding_digest)"
+              + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'PENDING',CURRENT_TIMESTAMP + INTERVAL '15"
+              + " minutes',?,?,?,?,?,?,?,?,?)",
           holdId,
           holdFence,
           localTenantKey,
@@ -211,9 +232,9 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
     return readTransaction.execute(status -> {
       requireReadOnlyRepeatableReadOwnerTransaction();
       String eligible =
-          "SELECT *, diagnostic_expires_at <= CURRENT_TIMESTAMP AS diagnostic_overdue "
-              + "FROM initial_admission_bind_hold WHERE status='PENDING' "
-              + "AND canonical_target_namespace=? AND octet_length(canonical_request_bytes) <= 65536 ";
+          "SELECT *, diagnostic_expires_at <= CURRENT_TIMESTAMP AS diagnostic_overdue FROM"
+              + " initial_admission_bind_hold WHERE status='PENDING' AND"
+              + " canonical_target_namespace=? AND octet_length(canonical_request_bytes) <= 65536 ";
       var rows =
           after == null
               ? dsl.fetch(eligible + "ORDER BY hold_id LIMIT 8", namespace)

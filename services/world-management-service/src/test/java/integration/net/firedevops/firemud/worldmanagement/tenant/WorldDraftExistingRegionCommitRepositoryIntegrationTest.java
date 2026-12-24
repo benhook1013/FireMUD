@@ -123,6 +123,9 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     retainedV1History = history(retainedV1Input);
     migration(source, SCHEMA, "1072").migrate();
     assertCatalogSeal(dsl, 18);
+    migration(source, SCHEMA, "1074").migrate();
+    assertCatalogSeal(dsl, 20);
+    migration(source, SCHEMA, "1076").migrate();
     repository = new WorldDraftExistingRegionCommitRepository(dsl, fence, JSON);
   }
 
@@ -134,12 +137,12 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     assertThat(function("world_guard_graph_application()")).isEqualTo(freshGuardBeforeUpgrade);
     assertThat(catalogFacts())
         .startsWith(catalogBeforeUpgrade.substring(0, catalogBeforeUpgrade.length() - 1));
-    assertCatalogSeal(dsl, 18);
+    assertCatalogSeal(dsl, 22);
     String freshSchema =
         "world_existing_region_fresh_" + UUID.randomUUID().toString().replace("-", "");
     var fresh = source(freshSchema);
-    migration(fresh, freshSchema, "1072").migrate();
-    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 18);
+    migration(fresh, freshSchema, "1076").migrate();
+    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 22);
   }
 
   @Test
@@ -154,7 +157,7 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
             "1070.1", "1070.2", "1070.3", "1070.4", "1070.5", "1070.6", "1070.7", "1070.8",
             "1070.9", "1070.10");
 
-    for (String frontier : List.of("1070.10", "1071", "1072")) {
+    for (String frontier : List.of("1070.10", "1071", "1072", "1073", "1074", "1077")) {
       migration(isolated, schema, frontier).migrate();
       assertThat(
               one(context, "SELECT world_runtime_family_catalog_installed()").get(0, Boolean.class))
@@ -224,8 +227,8 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
               var op = staged.originalOperation();
               dsl.execute(
                   "INSERT INTO world_draft_graph_application "
-                      + "(operation_id,request_id,commit_id,authorization_fence_id,operation_bytes,account_binding_bytes,"
-                      + "account_binding_digest,result_bytes,result_digest) VALUES (?,?,?,?,?,?,?,?,?)",
+                      + "(operation_id,request_id,commit_id,authorization_fence_id,operation_bytes,account_binding_bytes,account_binding_digest,result_bytes,result_digest)"
+                      + " VALUES (?,?,?,?,?,?,?,?,?)",
                   op.operationId(),
                   op.requestId(),
                   op.commitId(),
@@ -401,9 +404,9 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
                   binding = binding.replace(f.region().toString(), Long.toString(row));
                 dsl.execute(
                     "INSERT INTO world_region_draft_execution_manifest "
-                        + "(transaction_id,operation_id,table_name,row_id,row_operation,version_identity_operation_id,"
-                        + "local_tenant_key,local_version_key,owner_binding,complete_binding,expected_old,expected_new) "
-                        + "VALUES (txid_current()+?,?,'region',?,'UPDATE',?,?,?,?::jsonb,?::jsonb,?::jsonb,?::jsonb)",
+                        + "(transaction_id,operation_id,table_name,row_id,row_operation,version_identity_operation_id,local_tenant_key,local_version_key,owner_binding,complete_binding,expected_old,expected_new)"
+                        + " VALUES"
+                        + " (txid_current()+?,?,'region',?,'UPDATE',?,?,?,?::jsonb,?::jsonb,?::jsonb,?::jsonb)",
                     oldOrNew.equals("transaction") ? 1 : 0,
                     staged.originalOperation().commitId(),
                     row,
@@ -429,7 +432,8 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     assertThatThrownBy(() ->
             write.execute(status ->
                 dsl.execute(
-                    "UPDATE world_authored_topology_identity SET revision_order='99' WHERE private_row_key=? AND family='REGION'",
+                    "UPDATE world_authored_topology_identity SET revision_order='99' WHERE"
+                        + " private_row_key=? AND family='REGION'",
                     row)))
         .isInstanceOf(RuntimeException.class);
     long zone = rowKey(f, f.zone());
@@ -1239,7 +1243,8 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
           String snapshot =
               one(
                       dsl,
-                      "SELECT world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)::text",
+                      "SELECT"
+                          + " world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)::text",
                       WorldDraftTopologyCommitRepository.ownerBindingJson(plan.ownerBinding()),
                       binding.canonicalJson(),
                       JSON.writeValueAsString(
@@ -1247,7 +1252,8 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
                   .get(0, String.class);
           var stored = WorldDraftExistingRegionStoredEvidence.create(staged, snapshot);
           dsl.execute(
-              "INSERT INTO world_region_draft_commit (target_namespace,canonical_tenant_id,canonical_version_id,"
+              "INSERT INTO world_region_draft_commit"
+                  + " (target_namespace,canonical_tenant_id,canonical_version_id,"
                   + "request_id,commit_id,version_identity_operation_id,local_tenant_key,local_version_key,"
                   + "owner_binding_json,binding_json,binding_digest,graph_bytes,graph_sha256,result_bytes,storage_status)"
                   + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1566,7 +1572,8 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
   private static String physicalRegion(Fixture f, UUID region) {
     return one(
             dsl,
-            "SELECT jsonb_build_object('row',to_jsonb(r),'xmin',xmin::text)::text FROM region r WHERE id=?",
+            "SELECT jsonb_build_object('row',to_jsonb(r),'xmin',xmin::text)::text FROM region r"
+                + " WHERE id=?",
             rowKey(f, region))
         .get(0, String.class);
   }
@@ -1575,8 +1582,9 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     assertThat(
             one(
                     dsl,
-                    "SELECT draft_revision_epoch FROM world_design_aggregate_epoch "
-                        + "WHERE tenant_id=? AND version_id=? AND aggregate_type='REGION' AND aggregate_id=?",
+                    "SELECT draft_revision_epoch FROM world_design_aggregate_epoch WHERE"
+                        + " tenant_id=? AND version_id=? AND aggregate_type='REGION' AND"
+                        + " aggregate_id=?",
                     f.graph().sourceIntake().localTenantKey(),
                     f.graph().versionIdentity().localVersionKey(),
                     rowKey(f, region))
@@ -1585,8 +1593,9 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     assertThat(
             one(
                     dsl,
-                    "SELECT draft_scope_revision_epoch FROM world_design_scope_epoch "
-                        + "WHERE tenant_id=? AND version_id=? AND scope_type='REGION_SUBTREE' AND scope_id=?",
+                    "SELECT draft_scope_revision_epoch FROM world_design_scope_epoch WHERE"
+                        + " tenant_id=? AND version_id=? AND scope_type='REGION_SUBTREE' AND"
+                        + " scope_id=?",
                     f.graph().sourceIntake().localTenantKey(),
                     f.graph().versionIdentity().localVersionKey(),
                     region.toString())

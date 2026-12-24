@@ -32,11 +32,11 @@ public class VersionAssetPurgeWorkflowRepository {
   private static final Field<String> LAST_ERROR_MESSAGE =
       DSL.field(DSL.name("last_error_message"), String.class);
   private static final Field<LocalDateTime> REQUESTED_AT =
-      DSL.field(DSL.name("requested_at"), LocalDateTime.class);
+      DSL.field(DSL.name("requested_at"), PostgresLocalDateTimeBinding.DATA_TYPE);
   private static final Field<LocalDateTime> UPDATED_AT =
-      DSL.field(DSL.name("updated_at"), LocalDateTime.class);
+      DSL.field(DSL.name("updated_at"), PostgresLocalDateTimeBinding.DATA_TYPE);
   private static final Field<LocalDateTime> COMPLETED_AT =
-      DSL.field(DSL.name("completed_at"), LocalDateTime.class);
+      DSL.field(DSL.name("completed_at"), PostgresLocalDateTimeBinding.DATA_TYPE);
 
   private final DSLContext dsl;
 
@@ -47,7 +47,19 @@ public class VersionAssetPurgeWorkflowRepository {
   public Optional<VersionAssetPurgeWorkflow> findByTenantIdAndVersionIdAndPurgeWorkflowId(
       String tenantId, Long versionId, String purgeWorkflowId) {
     return Optional.ofNullable(
-        dsl.selectFrom(TABLE_REF)
+        dsl.select(
+                ID,
+                TENANT_ID,
+                VERSION_ID,
+                PURGE_WORKFLOW_ID,
+                WORKFLOW_STATUS,
+                STARTED_FROM_STATE_EPOCH,
+                LAST_ERROR_CODE,
+                LAST_ERROR_MESSAGE,
+                REQUESTED_AT,
+                UPDATED_AT,
+                COMPLETED_AT)
+            .from(TABLE_REF)
             .where(
                 TENANT_ID
                     .eq(tenantId)
@@ -70,7 +82,18 @@ public class VersionAssetPurgeWorkflowRepository {
               .set(REQUESTED_AT, workflow.getRequestedAt())
               .set(UPDATED_AT, workflow.getUpdatedAt())
               .set(COMPLETED_AT, workflow.getCompletedAt())
-              .returning()
+              .returning(
+                  ID,
+                  TENANT_ID,
+                  VERSION_ID,
+                  PURGE_WORKFLOW_ID,
+                  WORKFLOW_STATUS,
+                  STARTED_FROM_STATE_EPOCH,
+                  LAST_ERROR_CODE,
+                  LAST_ERROR_MESSAGE,
+                  REQUESTED_AT,
+                  UPDATED_AT,
+                  COMPLETED_AT)
               .fetchOne();
       return toEntity(record);
     }
