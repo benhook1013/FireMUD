@@ -30,6 +30,7 @@ import net.firedevops.firemud.common.gamesession.PrivateWorldPreparationReadEvid
 import net.firedevops.firemud.common.gamesession.PrivateWorldPreparationReadEvidence.Target;
 import net.firedevops.firemud.common.gamesession.PrivateWorldPreparationReadGrpcCodec.Request;
 import net.firedevops.firemud.common.publication.RealmEntryPolicy;
+import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.tenant.WorldPrivateFreshOperationRepository.HeldPermission;
 import net.firedevops.firemud.worldmanagement.tenant.WorldPrivateFreshOperationRepository.HeldSourceProtection;
@@ -207,30 +208,11 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
               .getValues(0, String.class);
       var upgraded = migration(f.dataSource, f.schema, null);
       upgraded.migrate();
-      assertThat(upgraded.info().current().getVersion().getVersion()).isEqualTo("1070.10");
+      assertThat(upgraded.info().current().getVersion().getVersion()).isEqualTo("1072");
       assertThat(f.rows()).isEqualTo(rows);
-      assertThat(
-              f.dsl
-                  .fetch(
-                      """
-                      SELECT to_jsonb(h)::TEXT||':'||xmin::TEXT value
-                      FROM flyway_schema_history_world_management_service h
-                      WHERE version IS DISTINCT FROM '1050'
-                          AND version IS DISTINCT FROM '1070'
-                          AND version IS DISTINCT FROM '1070.1'
-                          AND version IS DISTINCT FROM '1070.2'
-                          AND version IS DISTINCT FROM '1070.3'
-                          AND version IS DISTINCT FROM '1070.4'
-                          AND version IS DISTINCT FROM '1070.5'
-                          AND version IS DISTINCT FROM '1070.6'
-                          AND version IS DISTINCT FROM '1070.7'
-                          AND version IS DISTINCT FROM '1070.8'
-                          AND version IS DISTINCT FROM '1070.9'
-                          AND version IS DISTINCT FROM '1070.10'
-                      ORDER BY installed_rank
-                      """)
-                  .getValues(0, String.class))
-          .isEqualTo(history);
+      assertAppendedMigrationHistory(
+          f.dsl, history, "1050", "1070", "1070.1", "1070.2", "1070.3", "1070.4", "1070.5",
+          "1070.6", "1070.7", "1070.8", "1070.9", "1070.10", "1071", "1072");
       assertThat(
               f.dsl
                   .fetch(
@@ -366,6 +348,102 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
           .hasMessageContaining("nonpublic generation-one FRESH target required");
       assertThat(f.count("world_instance")).isZero();
     }
+  }
+
+  @Test
+  void forwardUpgradeRetainsCatalogHistoryAndAddsLivePrivateFamiliesWithoutPayload() {
+    try (Fixture f = fixture("1048")) {
+      var oldOwner = new WorldRuntimeFamilyCatalogRepository(f.dsl, f.manager, f.schema, NS);
+      var oldSnapshot = oldOwner.read(new WorldRuntimeFamilyCatalog.Request(UUID.randomUUID(), NS));
+      var old =
+          f.dsl
+              .fetch(
+                  "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_epoch e ORDER BY catalog_epoch")
+              .getValues(0, String.class);
+      var snapshots =
+          f.dsl
+              .fetch(
+                  "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
+              .getValues(0, String.class);
+      var history =
+          f.dsl
+              .fetch(
+                  "SELECT to_jsonb(h)::TEXT||':'||xmin::TEXT value FROM flyway_schema_history_world_management_service h ORDER BY installed_rank")
+              .getValues(0, String.class);
+      migration(f.dataSource, f.schema, "1070.9").migrate();
+      var beforeRegionUpdates =
+          f.dsl
+              .fetch(
+                  "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_epoch e ORDER BY catalog_epoch")
+              .getValues(0, String.class);
+      assertThat(beforeRegionUpdates).hasSize(15);
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT catalog_bytes=world_runtime_family_catalog_bytes(catalog_epoch) FROM world_runtime_family_catalog_epoch WHERE catalog_epoch=15")
+                  .get(0, Boolean.class))
+          .isTrue();
+      migration(f.dataSource, f.schema, null).migrate();
+      assertThat(
+              f.dsl
+                  .fetch(
+                      "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_epoch e WHERE catalog_epoch<=15 ORDER BY catalog_epoch")
+                  .getValues(0, String.class))
+          .isEqualTo(beforeRegionUpdates);
+      assertThat(
+              f.dsl
+                  .fetch(
+                      "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_epoch e WHERE catalog_epoch<=3 ORDER BY catalog_epoch")
+                  .getValues(0, String.class))
+          .isEqualTo(old);
+      assertThat(
+              f.dsl
+                  .fetch(
+                      "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
+                  .getValues(0, String.class))
+          .isEqualTo(snapshots);
+      assertAppendedMigrationHistory(
+          f.dsl, history, "1049", "1050", "1070", "1070.1", "1070.2", "1070.3", "1070.4", "1070.5",
+          "1070.6", "1070.7", "1070.8", "1070.9", "1070.10", "1071", "1072");
+      assertThatThrownBy(() -> oldOwner.readExact(oldSnapshot.request()))
+          .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
+      var catalog =
+          new WorldRuntimeFamilyCatalogRepository(f.dsl, f.manager, f.schema, NS)
+              .read(new WorldRuntimeFamilyCatalog.Request(UUID.randomUUID(), NS))
+              .catalog();
+      assertThat(catalog.catalogEpoch()).isEqualTo(18);
+      assertThat(catalog.families())
+          .extracting(WorldRuntimeFamilyCatalog.Family::familyId)
+          .contains(
+              "world_private_fresh_operation",
+              "world_private_instance_association",
+              "world_private_fresh_terminal",
+              "world_private_fresh_execution_manifest");
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT catalog_bytes=world_runtime_family_catalog_bytes(catalog_epoch) FROM world_runtime_family_catalog_epoch WHERE catalog_epoch=?",
+                      catalog.catalogEpoch())
+                  .get(0, Boolean.class))
+          .isTrue();
+      assertThat(f.count("world_private_fresh_operation")).isZero();
+      assertThat(f.count("world_instance")).isZero();
+    }
+  }
+
+  private static void assertAppendedMigrationHistory(
+      DSLContext dsl, List<String> before, String... appendedVersions) {
+    var after =
+        dsl.fetch(
+            "SELECT version, to_jsonb(h)::TEXT||':'||xmin::TEXT value "
+                + "FROM flyway_schema_history_world_management_service h ORDER BY installed_rank");
+    assertThat(after).hasSize(before.size() + appendedVersions.length);
+    assertThat(after.subList(0, before.size()))
+        .extracting(row -> row.get("value", String.class))
+        .containsExactlyElementsOf(before);
+    assertThat(after.subList(before.size(), after.size()))
+        .extracting(row -> row.get("version", String.class))
+        .containsExactly(appendedVersions);
   }
 
   private static Snapshot source(PrivateFreshPublished published) {
