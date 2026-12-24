@@ -52,11 +52,13 @@ public final class CanonicalMovementDispatchClient
       throw new IllegalStateException("Movement dispatch requires no ambient World transaction");
     }
     var response =
-        requireInitializedStub("Game Session movement authority is unavailable")
-            .withDeadlineAfter(5, TimeUnit.SECONDS)
-            .withMaxOutboundMessageSize(2048)
-            .withMaxInboundMessageSize(1024)
-            .verifyPendingMovementDispatch(request);
+        withPublishedInitializedStub(
+            "Game Session movement authority is unavailable",
+            stub ->
+                stub.withDeadlineAfter(5, TimeUnit.SECONDS)
+                    .withMaxOutboundMessageSize(2048)
+                    .withMaxInboundMessageSize(1024)
+                    .verifyPendingMovementDispatch(request));
     if (!response.getUnknownFields().asMap().isEmpty()) {
       throw new IllegalStateException("Unexpected movement dispatch response");
     }

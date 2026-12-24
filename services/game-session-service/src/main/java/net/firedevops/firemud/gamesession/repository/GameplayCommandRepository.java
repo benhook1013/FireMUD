@@ -197,6 +197,7 @@ public class GameplayCommandRepository {
               + commandId);
     }
     return "ACCEPTED".equals(command.getExecutionOutcome())
+        && command.getOriginalMoveTransitionId() == null
         && command.getStagedAt() == null
         && command.getCompletedAt() == null;
   }
@@ -214,6 +215,7 @@ public class GameplayCommandRepository {
                     .and(GAMEPLAY_COMMAND.GAME_INSTANCE_ID.eq(gameInstanceId))
                     .and(GAMEPLAY_COMMAND.COMMAND_ID.eq(commandId))
                     .and(GAMEPLAY_COMMAND.EXECUTION_OUTCOME.eq("ACCEPTED"))
+                    .and(GAMEPLAY_COMMAND.ORIGINAL_MOVE_TRANSITION_ID.isNull())
                     .and(GAMEPLAY_COMMAND.STAGED_AT.isNull())
                     .and(GAMEPLAY_COMMAND.COMPLETED_AT.isNull()))
             .execute()
@@ -267,6 +269,7 @@ public class GameplayCommandRepository {
         GAMEPLAY_COMMAND
             .EXECUTION_OUTCOME
             .eq("ACCEPTED")
+            .and(GAMEPLAY_COMMAND.ORIGINAL_MOVE_TRANSITION_ID.isNull())
             .and(GAMEPLAY_COMMAND.STAGED_AT.isNull())
             .and(GAMEPLAY_COMMAND.ACCEPTED_AT.lt(toLocalDateTime(acceptedBefore)));
     if (afterAcceptedAt != null) {

@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
@@ -379,6 +380,88 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     }
     assertThat(inventory.readOriginalNewFinalAdmissionSource(decision).finalReceipt())
         .contains(receipt);
+  }
+
+  @Test
+  void ordinaryMovementLedgerRequiresCurrentStorageIncarnation() throws Exception {
+    commitOriginalForRegionProof();
+    var original = regionBinding.installation();
+    var transferRepository =
+        new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), CLOCK, tags);
+    var transfer =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            fixture.dsl(),
+            CLOCK,
+            transferRepository,
+            capacityOwner(),
+            new CanonicalGameplayControlledRegionTransferObservationFixture()
+                .receiver(transferRepository, tags));
+    var retained = original.incarnation;
+    var currentIncarnation = new AtomicReference<>(retained);
+    var successor =
+        CanonicalGameplayRegionLeaseOwnerFactory.compose(
+            fixture.dsl(),
+            ownerClient,
+            ownerUri,
+            catalog,
+            scope -> currentIncarnation.get(),
+            sources.resolver,
+            new RuntimeIdentity(
+                "game-session-service",
+                "movement-incarnation-successor",
+                "localhost",
+                CLOCK.instant(),
+                "test",
+                "test",
+                "controlled-image"),
+            Duration.ofSeconds(30),
+            CLOCK);
+    admin.pexpire(ascii(original.grant.key()), 0);
+    assertThat(admin.get(ascii(original.grant.key()))).isNull();
+    var installed =
+        successor.installForTransition(
+            null, original.transitionId, sources.request, transfer, deadline());
+    assertThat(installed.evidence).isNull();
+    assertThat(installed.status.lastCommittedTickId()).isEqualTo(-1L);
+    var batches = new CanonicalMovementBatchRepository(fixture.dsl());
+    var phase = CanonicalGameplayRegionExecutionCurrentness.Phase.READ;
+    var before =
+        installed.observeMovementLedger(batches, phase, OperationDeadline.start(CLOCK, deadline()));
+    before.requireClear();
+    var beforeSql = sqlImage();
+    var beforeRedis = physicalImage();
+    var qualification = retained.timelineInitializationQualification();
+    var differentDigest =
+        retained.acceptedAttestationDigest().equals("a".repeat(64)) ? "b".repeat(64) : "a".repeat(64);
+    var changed =
+        CanonicalGameplayRegionIncarnationSource.StableEvidence.fromCurrentSource(
+            retained.scope(),
+            retained.attestorBinding(),
+            differentDigest,
+            retained.targetDeploymentEvidence(),
+            retained.coordOpsRoAclDigest(),
+            retained.coordRedisConfigObservedDigest(),
+            retained.qualifiedNonResetProfile(),
+            qualification.qualifiedNonResetProfileId(),
+            qualification.qualifiedNonResetProfileEvidenceDigest(),
+            qualification.recoveryInactive(),
+            qualification.recoveryInactiveEvidenceDigest(),
+            qualification.noUnfinishedPriorWork(),
+            qualification.noUnfinishedPriorWorkEvidenceDigest());
+    assertThat(changed.digest()).isNotEqualTo(retained.digest());
+    currentIncarnation.set(changed);
+    assertThatThrownBy(() ->
+            installed.observeMovementLedger(
+                batches, phase, OperationDeadline.start(CLOCK, deadline())))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(sqlImage()).isEqualTo(beforeSql);
+    assertThat(physicalImage()).isEqualTo(beforeRedis);
+    assertThat(batches.read(before.owner())).isEqualTo(before.snapshot());
+    currentIncarnation.set(retained);
+    assertThat(
+            installed.observeMovementLedger(
+                batches, phase, OperationDeadline.start(CLOCK, deadline())))
+        .isEqualTo(before);
   }
 
   @Test
@@ -1624,9 +1707,18 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                 "missing-" + stored.getCommandId(),
                 stagedAt))
         .isFalse();
-    assertThatThrownBy(() ->
+    assertThat(
             commands.markAcceptedCommandStaged(
                 stored.getTenantId(), stored.getGameInstanceId(), stored.getCommandId(), stagedAt))
+        .isFalse();
+    assertThatThrownBy(() ->
+            fixture
+                .dsl()
+                .execute(
+                    "UPDATE gameplay_command SET execution_outcome = 'STAGED', staged_at = ?"
+                        + " WHERE id = ?",
+                    LocalDateTime.ofInstant(stagedAt, ZoneOffset.UTC),
+                    stored.getId()))
         .isInstanceOf(org.jooq.exception.DataAccessException.class);
     assertThatThrownBy(() ->
             fixture
@@ -1766,6 +1858,53 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThat(roots.readRetained(plan).orElseThrow().effectId()).isEqualTo(prepared.effectId());
     assertThat(batches.read(owner).active()).isEqualTo(prepared);
     assertThat(batches.prepare(owner, plan, ref, command.getCommandText())).isEqualTo(prepared);
+    var commands = new GameplayCommandRepository(dsl);
+    var legacy = new GameplayCommand();
+    legacy.setCommandId("legacy-move-" + UUID.randomUUID());
+    legacy.setTenantId(command.getTenantId() == 1L ? 2L : 1L);
+    legacy.setGameInstanceId(7L);
+    legacy.setSessionId(11L);
+    legacy.setCommandName("MOVE");
+    legacy.setCommandText("move north");
+    legacy.setSanitizedCommandText("move north");
+    legacy.setExecutionOutcome("ACCEPTED");
+    legacy.setGameplayResult("PENDING");
+    legacy.setAcceptedAt(command.getAcceptedAt().plusMillis(1));
+    legacy.setPlayableStateScope("");
+    legacy.setWorldSlug("");
+    legacy.setRealmSlug("");
+    var storedLegacy = commands.save(legacy);
+    assertThat(
+            commands.findAcceptedButUnstagedPage(
+                command.getAcceptedAt().plusSeconds(1), null, 0L, 100))
+        .extracting(GameplayCommand::getId)
+        .contains(storedLegacy.getId())
+        .doesNotContain(command.getId());
+    assertThat(
+            commands.lockAcceptedCommandForStaging(
+                command.getTenantId(),
+                command.getGameInstanceId(),
+                command.getCommandId(),
+                command.getCommandText(),
+                command.isRequiresSoloTick()))
+        .isFalse();
+    assertThat(
+            commands.lockAcceptedCommandForStaging(
+                storedLegacy.getTenantId(),
+                storedLegacy.getGameInstanceId(),
+                storedLegacy.getCommandId(),
+                storedLegacy.getCommandText(),
+                storedLegacy.isRequiresSoloTick()))
+        .isTrue();
+    assertThat(
+            commands.markAcceptedCommandStaged(
+                storedLegacy.getTenantId(),
+                storedLegacy.getGameInstanceId(),
+                storedLegacy.getCommandId(),
+                storedLegacy.getAcceptedAt().plusMillis(1)))
+        .isTrue();
+    assertThat(batches.read(owner).active()).isEqualTo(prepared);
+
     assertThatThrownBy(
             () -> dsl.execute("DELETE FROM gameplay_command WHERE id = ?", command.getId()))
         .isInstanceOf(org.jooq.exception.DataAccessException.class);

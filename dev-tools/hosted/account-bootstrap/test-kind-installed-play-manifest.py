@@ -3165,6 +3165,28 @@ class NativeCurrentReadDeadlineTest(unittest.TestCase):
 
 
 class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
+    def test_fenced_game_session_sql_inventory_matches_packaged_driver(self):
+        repo = Path(__file__).resolve().parents[3]
+        service = repo / "services/game-session-service/src/main"
+        driver = service / (
+            "java/net/firedevops/firemud/gamesession/repository/CanonicalGameplayMigrationDriverMain.java"
+        )
+        entries = dict(re.findall(r'Map\.entry\(\s*"([0-9.]+)",\s*"(V[^"]+\.sql)"\)', driver.read_text()))
+        scripts = (
+            list((service / "resources/db/migration").glob("V*.sql"))
+            + list((repo / "services/common-saga/src/main/resources/db/migration/saga").glob("V*.sql"))
+        )
+        self.assertCountEqual(entries.values(), [script.name for script in scripts])
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            legacy = importlib.import_module("kind_smoke_legacy_migration")
+            migrations = importlib.import_module("native_owner_migrations")
+        self.assertEqual(len(entries), legacy._EXPECTED_SQL_MIGRATIONS)
+        self.assertEqual(
+            max(entries, key=lambda value: tuple(map(int, value.split(".")))),
+            migrations._FIRST_OPEN_OWNER_TARGETS["game-session-service"][1],
+        )
+
     def test_verified_game_session_migration_reads_actual_version_before_receipt(self):
         from types import SimpleNamespace
 

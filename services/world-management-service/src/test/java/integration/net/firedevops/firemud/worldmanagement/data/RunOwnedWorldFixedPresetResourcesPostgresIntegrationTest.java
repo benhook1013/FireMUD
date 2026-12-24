@@ -2275,6 +2275,91 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(placements.read(other)).isEmpty();
     assertThat(placements.store(original).resultBytes()).containsExactly(applied.resultBytes());
     assertThat(allRows(dsl)).isEqualTo(retainedRows);
+
+    var selector =
+        new WorldCanonicalInitialPlayerLocationRepository.RequestSelector(
+            original.operationId(),
+            request.canonicalTenantId(),
+            request.playableStateNamespaceId(),
+            request.canonicalGameInstanceId(),
+            UUID.fromString(json.get("canonicalAccountId").asText()),
+            UUID.fromString(json.get("characterId").asText()),
+            UUID.fromString(json.get("entityAssignmentOperationId").asText()),
+            json.get("entityAssignmentDigest").asText(),
+            request.realmId(),
+            request.worldSlug(),
+            request.playableStateScope(),
+            request.canonicalVersionId(),
+            hold.holdId(),
+            hold.holdFence(),
+            request.initialAdmissionRequestId(),
+            request.initialAdmissionRequestDigest(),
+            request.activeLifecycleEpoch(),
+            request.expectedCatalogRevision(),
+            request.initialAdmissionRequestId(),
+            terminal.proofDigest().substring("sha256:".length()),
+            Long.toString(terminal.auditEventId()),
+            terminal.committedPointerVersion(),
+            null);
+    var seal =
+        net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal
+            .newBuilder()
+            .setOperationUuid(json.get("fixturePolicySeal").get("operationUuid").asText())
+            .setEvidenceDigest(json.get("fixturePolicySeal").get("evidenceDigest").asText())
+            .build();
+    Optional<WorldCanonicalInitialPlayerLocationRepository.RegionResult> region =
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+            placements, "readInitialPlayerLocationRegion", selector, seal);
+    assertThat(region.orElseThrow().runtimeRoomInstanceKey())
+        .isEqualTo(applied.runtimeRoomInstanceId());
+
+    // Simulate the committed World-local movement postimage through the real receipt and
+    // location guards. This isolates the region read, not Game Session movement authority.
+    long destination =
+        dsl.fetchSingle(
+                "SELECT r.room_instance_row_id FROM room_instance r "
+                    + "JOIN zone_instance z ON z.id=r.zone_instance_id "
+                    + "JOIN region_instance ri ON ri.id=z.region_instance_id "
+                    + "WHERE ri.world_instance_id=? AND r.name=?",
+                fixture.association().worldInstanceId(),
+                "Smith's Annex")
+            .get(0, Long.class);
+    assertThat(destination).isNotEqualTo(applied.runtimeRoomInstanceId());
+    ownerTransaction()
+        .executeWithoutResult(status -> {
+          dsl.execute(
+              "INSERT INTO world_player_movement_receipt (canonical_tenant_id,"
+                  + "canonical_game_instance_id,effect_id,playable_state_namespace_id,"
+                  + "character_id,request_digest,operational_region_id,region_epoch,"
+                  + "executor_fence,from_room_instance_id,to_room_instance_id,"
+                  + "from_location_version,to_location_version) VALUES (?,?,?,?,?,?,?,1,1,?,?,0,1)",
+              selector.canonicalTenantId(),
+              selector.canonicalGameInstanceId(),
+              UUID.fromString("01800000-0000-7000-8000-000000000001"),
+              selector.playableStateNamespaceId(),
+              selector.characterId(),
+              "sha256:" + "f".repeat(64),
+              region.orElseThrow().operationalRegionId(),
+              applied.runtimeRoomInstanceId(),
+              destination);
+          assertThat(
+                  dsl.execute(
+                      "UPDATE character_location SET runtime_room_instance_id=?,row_version=1 "
+                          + "WHERE initial_location_operation_id=?",
+                      destination,
+                      original.operationId()))
+              .isOne();
+        });
+    assertThat(placements.read(original).orElseThrow().resultBytes())
+        .containsExactly(applied.resultBytes());
+    assertThat(placements.store(original).resultBytes()).containsExactly(applied.resultBytes());
+    assertThatThrownBy(
+            () ->
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                    placements, "readInitialPlayerLocationRegion", selector, seal))
+        .isInstanceOf(
+            WorldCanonicalInitialPlayerLocationRepository.InvalidInitialLocationReadbackException.class)
+        .hasMessage("Current fixture actor is no longer in its initial room");
   }
 
   private record FixturePlacement(

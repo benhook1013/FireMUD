@@ -377,6 +377,57 @@ class CanonicalInitialPlayerLocationClientTest {
   }
 
   @Test
+  void currentLocationRetainsSelectedChannelAcrossReloadBeforeRpc() throws Exception {
+    var original = mock(ManagedChannel.class);
+    var replacement = mock(ManagedChannel.class);
+    when(channels.buildChannel(anyString(), anyInt(), any(), anyBoolean()))
+        .thenReturn(original, replacement);
+    var request = request();
+    var response =
+        net.firedevops.firemud.worldmanagement.v1.CanonicalCurrentPlacedPlayerLocationResponse
+            .newBuilder()
+            .setSchemaVersion(1)
+            .setPlacementOperationUuid(request.getPlacementOperationUuid())
+            .setCharacterUuid(request.getCharacterUuid())
+            .setLifecycleEpoch(request.getActiveLifecycleEpoch())
+            .setLocationVersion(1L)
+            .setRoomInstance(
+                net.firedevops.firemud.shared.v1.RoomInstanceRef.newBuilder()
+                    .setTenantId(request.getExpectedTarget().getCanonicalTenantUuid())
+                    .setGameInstanceId(request.getExpectedTarget().getGameInstanceId())
+                    .setRoomInstanceId("R-9183"))
+            .setOperationalRegionUuid("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+            .build();
+    var selected = new CountDownLatch(1);
+    var resume = new CountDownLatch(1);
+    var stub = mockStub();
+    when(stub.withDeadlineAfter(20L, TimeUnit.SECONDS))
+        .thenAnswer(invocation -> {
+          selected.countDown();
+          assertThat(resume.await(5L, TimeUnit.SECONDS)).isTrue();
+          return stub;
+        });
+    when(stub.readCurrentPlacedPlayerLocation(request)).thenReturn(response);
+    var client = clientWithStub(stub);
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      var pending = executor.submit(() -> client.readCurrentPlacedPlayerLocation(request));
+      try {
+        assertThat(selected.await(5L, TimeUnit.SECONDS)).isTrue();
+        ReflectionTestUtils.invokeMethod(client, "reloadChannel");
+        verify(original, never()).shutdown();
+      } finally {
+        resume.countDown();
+      }
+      assertThat(pending.get(5L, TimeUnit.SECONDS)).isEqualTo(response);
+    }
+    verify(original).shutdown();
+    verify(replacement, never()).shutdown();
+    verify(stub).withMaxInboundMessageSize(8 * 1024);
+    verify(stub).withMaxOutboundMessageSize(16 * 1024);
+    verify(stub).readCurrentPlacedPlayerLocation(request);
+  }
+
+  @Test
   void deadlineBoundRegionReadDoesNotWaitForStalledTlsReload() throws Exception {
     var request = request();
     var stub = mockStub();

@@ -1531,12 +1531,14 @@ final class CanonicalGameplayRegionLeaseOwner {
             current = verified.status();
             owner = owner.withGrantDeadline(clock, transferFreshness);
           }
+          var currentIncarnation = readInstallationIncarnation(budget, source);
+          requireSameIncarnation(installation.incarnation, currentIncarnation);
           var preparation =
               repository
                   .findTimelinePreparation(source)
                   .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
           if (!repository.matchesCurrentInstalledTimelineInitialization(
-              installation.preparation, preparation, source, installation.incarnation, current)) {
+              installation.preparation, preparation, source, currentIncarnation, current)) {
             throw unavailable();
           }
           owner.requireGrantScope(installation.grant, source, regionEpoch, runtimeIdentity);
@@ -1582,6 +1584,7 @@ final class CanonicalGameplayRegionLeaseOwner {
               || !Objects.equals(
                   current.lastCommittedTickBatchId(), after.lastCommittedTickBatchId())
               || !before.equals(boundedBatches.read(durable))) throw unavailable();
+          requireSameIncarnation(currentIncarnation, readInstallationIncarnation(budget, source));
           owner.requireCurrent(installation.grant);
           requireLiveTransferFreshness(transferFreshness);
           budget.check();

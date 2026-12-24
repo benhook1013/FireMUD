@@ -387,6 +387,24 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
                 "Initial-location region consequence requires the retained APPLIED placement");
           }
           if (parsed.fixturePlacement() != null) {
+            // The retained receipt is historical. Region evidence must also prove that
+            // this exact actor is still in the initial room in the same owner snapshot.
+            var currentRoom =
+                dsl.fetchOne(
+                    "SELECT runtime_room_instance_id FROM character_location "
+                        + "WHERE canonical_tenant_id=? AND playable_state_namespace_id=? "
+                        + "AND canonical_game_instance_id=? AND character_id=? "
+                        + "AND initial_location_operation_id=?",
+                    parsed.canonicalTenantId(),
+                    parsed.playableStateNamespaceId(),
+                    parsed.canonicalGameInstanceId(),
+                    parsed.characterId(),
+                    parsed.operationId());
+            if (currentRoom == null
+                || !required(currentRoom, "runtime_room_instance_id", Long.class)
+                    .equals(placement.runtimeRoomInstanceId())) {
+              throw invalidReadback("Current fixture actor is no longer in its initial room");
+            }
             var current =
                 lifecycleRepository
                     .readFixturePlacementTopologyInSnapshot(

@@ -148,11 +148,13 @@ public final class CanonicalInitialPlayerLocationClient
       throw new IllegalArgumentException("Current player location request exceeds its bound");
     }
     var response =
-        requireInitializedStub("World current player location client is unavailable")
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            .withMaxInboundMessageSize(MAX_REGION_RESPONSE_BYTES)
-            .withMaxOutboundMessageSize(MAX_REGION_REQUEST_BYTES)
-            .readCurrentPlacedPlayerLocation(request);
+        withPublishedInitializedStub(
+            "World current player location client is unavailable",
+            stub ->
+                stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .withMaxInboundMessageSize(MAX_REGION_RESPONSE_BYTES)
+                    .withMaxOutboundMessageSize(MAX_REGION_REQUEST_BYTES)
+                    .readCurrentPlacedPlayerLocation(request));
     var target = request.getExpectedTarget();
     var room = response.getRoomInstance();
     if (response.getSchemaVersion() != 1
