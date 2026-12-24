@@ -58,8 +58,9 @@ require_output_directory() {
     if [[ $run_directory == "$checkout/"* ]]; then
         relative=${run_directory#"$checkout/"}
         tracked=$(git ls-files -- ":(literal)$relative/") || fail "cannot check RUN_DIR tracked paths"
-        [[ -z $tracked ]] && git check-ignore --quiet -- "./$relative/" \
-            || fail "RUN_DIR must be outside the checkout or an ignored directory"
+        if [[ -n $tracked ]] || ! git check-ignore --quiet -- "./$relative/"; then
+            fail "RUN_DIR must be outside the checkout or an ignored directory"
+        fi
     fi
 }
 
