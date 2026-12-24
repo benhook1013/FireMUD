@@ -71,6 +71,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
       if (reauthenticationRequestId.equals(creationOperationId)) throw unavailable();
       if (consentStatementVersion <= 0 || !affirmativeConsent) throw unavailable();
       GameTenantCreationDigest.validateCandidateInputs(sourceGameTenantKey, name, description);
+      DevInitialDraftCreationRequest.requireSourceGameTenantKey(sourceGameTenantKey);
     }
   }
 

@@ -36,6 +36,7 @@ public record DevInitialDraftCreationRequest(
         || !GameTenantCreationDigest.isDigest(accountTenantCreationReceiptDigest)) {
       throw new IllegalArgumentException("Exact genuine initial dev tenant creation required");
     }
+    requireSourceGameTenantKey(tenantReceipt.sourceGameTenantKey());
     requireDraftNotes(notes);
     DraftAuthorizationFenceBinding.requireUuid(registrationRequestId);
     if (!"NEW_GAME_ROW".equals(tenantReceipt.provenanceKind())
@@ -53,6 +54,15 @@ public record DevInitialDraftCreationRequest(
         tenantSlug,
         worldSlug,
         worldDisplayName);
+  }
+
+  /** Validate the source key carried into the canonical initial Draft target proof. */
+  public static void requireSourceGameTenantKey(String sourceGameTenantKey) {
+    DraftAuthorizationFenceBinding.text(sourceGameTenantKey);
+    if (!sourceGameTenantKey.equals(sourceGameTenantKey.trim())
+        || GameTenantCreationDigest.utf8ByteLength(sourceGameTenantKey) > 36) {
+      throw new IllegalArgumentException("Initial Draft source tenant key exceeds owner bounds");
+    }
   }
 
   /** Validate exactly the notes that can be emitted in the canonical Draft request. */

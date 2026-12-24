@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.service.session;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -139,6 +140,10 @@ class AccountDevOperatorInvocationTest {
                 .build(),
             valid.toBuilder().setSourceGameTenantKey(0, "").build(),
             valid.toBuilder().setSourceGameTenantKey(0, "k".repeat(37)).build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "界".repeat(13)).build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "é".repeat(19)).build(),
+            valid.toBuilder().setSourceGameTenantKey(0, " padded ").build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "key\0with-nul").build(),
             valid.toBuilder().setName(0, "n".repeat(101)).build(),
             valid.toBuilder().addDescription("d".repeat(256)).build(),
             valid.toBuilder().setDraftNotes(0, "  ").build(),
@@ -162,18 +167,25 @@ class AccountDevOperatorInvocationTest {
         .thenReturn(
             new AccountDevAuthoringPhaseDriver.TenantPhase(
                 AccountTenantCreationCoordinator.State.PENDING, null));
-    StreamObserver<DevHumanTenantResponse> validOut = mock(StreamObserver.class);
-    interceptor.interceptCall(
-        call,
-        new Metadata(),
-        (ignored, headers) -> {
-          service.createTenant(valid, validOut);
-          return new ServerCall.Listener<>() {};
-        });
-    verify(runner).createTenant(any(), any(), eq("test-recent"));
-    var response = ArgumentCaptor.forClass(DevHumanTenantResponse.class);
-    verify(validOut).onNext(response.capture());
-    assertThat(response.getValue().getStateList()).containsExactly("PENDING");
-    verify(validOut).onCompleted();
+    for (var key : List.of("dev-tenant", "界".repeat(12), "é".repeat(18))) {
+      StreamObserver<DevHumanTenantResponse> validOut = mock(StreamObserver.class);
+      interceptor.interceptCall(
+          call,
+          new Metadata(),
+          (ignored, headers) -> {
+            service.createTenant(
+                valid.toBuilder().setSourceGameTenantKey(0, key).build(), validOut);
+            return new ServerCall.Listener<>() {};
+          });
+      verify(runner)
+          .createTenant(
+              any(),
+              argThat(original -> key.equals(original.sourceGameTenantKey())),
+              eq("test-recent"));
+      var response = ArgumentCaptor.forClass(DevHumanTenantResponse.class);
+      verify(validOut).onNext(response.capture());
+      assertThat(response.getValue().getStateList()).containsExactly("PENDING");
+      verify(validOut).onCompleted();
+    }
   }
 }
