@@ -673,7 +673,7 @@ class FakeInstallCluster:
 
     def sql(self, _database, statement):
         if "start_session_operator_attempt" in statement:
-            return "1" if any(value in statement for value in self.attempted) else "0"
+            return "1" if any(f"'first-walk-launch-{value}'" in statement for value in self.attempted) else "0"
         return json.dumps({"pointers": [[layout.WORLD_SLUG, layout.REALM_SLUG, "OPEN", True]], "issuers": 1, "realm": [D]})
 
 

@@ -5,7 +5,6 @@ owner back or repeats the *same* operation ID, which each of these owners define
 """
 
 import json
-import time
 from uuid import uuid4
 
 import first_walk_layout as layout
@@ -200,13 +199,8 @@ def launch_attempted(cluster, operation):
     """Game Session writes this row before it redeems anything, so no row means never used."""
     found = cluster.sql("game_session_service", (
         "SELECT count(*) FROM game_session_start_session_operator_attempt "
-        f"WHERE control_plane_request_id='{exact_uuid(operation)}';"))
+        f"WHERE control_plane_request_id='first-walk-launch-{exact_uuid(operation)}';"))
     return found != "0"
-
-
-def lapsed(claim, *, now=time.time):
-    """The hold is certainly over, allowing five seconds between the two clocks."""
-    return now() * 1000 > claim["validBefore"] + 5_000
 
 
 def read_published_release(cluster, initial, commit_operation):
