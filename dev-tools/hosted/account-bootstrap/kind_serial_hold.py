@@ -169,7 +169,7 @@ def serve_bound_until_terminal(
 def serve_late_pinned_installation(
     path, custody, artifact, *, operation_id, digest, verify_installation, verify_terminal,
     total_seconds=120, idle_seconds=5, after_terminal=None, after_receiver=None, terminal_deadline=False,
-    post_open_seconds=None,
+    post_open_seconds=None, before_publication=None,
 ):
     """Release World only after the independent installer seals the bound listener."""
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
@@ -200,6 +200,11 @@ def serve_late_pinned_installation(
             require_bound_listener()
 
         hold = custody.seal(operation_id, artifact, verify_current, installation_digest=digest)
+        # The bound listener and the exclusive installation are verified, but World
+        # has not received the late pin. Transfer cleanup custody before publishing,
+        # even if publication subsequently fails with an unknown outcome.
+        if before_publication is not None:
+            before_publication()
         pin_identity = publish_hold_digest(pin, digest)
 
         # An independently authenticated terminal result may end quarantine.

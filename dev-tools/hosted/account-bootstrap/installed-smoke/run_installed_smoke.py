@@ -1021,10 +1021,10 @@ def finish_installed_smoke(
                     return prove_held_clients(scope, gateway, proxy, gs)
                 return prove_held_clients(scope, gateway, proxy, gs, serve_initial_account, serve_final_region)
 
-            cleanup.handoff()
             hold_installed_world(
                 repo,
                 root,
+                before_publication=cleanup.handoff,
                 coordination_endpoint=coordination,
                 coordinate=bind_coordination,
                 held_login_storage=True,
