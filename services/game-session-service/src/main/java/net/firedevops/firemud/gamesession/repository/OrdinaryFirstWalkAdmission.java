@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import java.time.Clock;
 import java.time.Duration;
@@ -137,9 +138,9 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
    * Only the empty case works here: no attested incarnation observation is composed, so a transfer
    * that still has an unfinished admission to carry over is refused.
    */
-  private static CanonicalGameplayRegionOwnerTransferCoordinator restartTransfer(
+  static CanonicalGameplayRegionOwnerTransferCoordinator restartTransfer(
       DSLContext dsl,
-      PinnedRedisClient redis,
+      RedisClient redis,
       CanonicalGameplayTenantGameplayTagRepository tags,
       Clock clock) {
     var transfers = new CanonicalGameplayRegionOwnerTransferRepository(dsl, clock, tags);

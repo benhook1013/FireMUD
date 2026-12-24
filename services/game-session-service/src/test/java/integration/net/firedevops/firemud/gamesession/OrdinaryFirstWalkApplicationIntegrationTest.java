@@ -69,6 +69,9 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
         .containsExactlyInAnyOrder(
             FirstWalkPorts.GAME_SESSION_LAUNCH_READ,
             FirstWalkPorts.GAME_SESSION_MOVEMENT_DISPATCH,
-            FirstWalkPorts.GAME_SESSION_OPERATOR);
+            FirstWalkPorts.GAME_SESSION_OPERATOR,
+            FirstWalkPorts.GAME_SESSION_ROSTER_READ,
+            FirstWalkPorts.GAME_SESSION_ASSIGNMENT_SOURCE,
+            FirstWalkPorts.GAME_SESSION_ASSIGNMENT_OPERATOR);
   }
 }

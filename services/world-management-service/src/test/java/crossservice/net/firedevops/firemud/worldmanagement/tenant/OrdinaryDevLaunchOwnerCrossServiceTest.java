@@ -122,9 +122,10 @@ import tools.jackson.databind.json.JsonMapper;
 
 /**
  * The ordinary launch owner over the real Game Session, World and Account owners, their SQL and
- * their private mTLS listeners. Game Design's answers are controlled: a mTLS server returns the
- * evidence of one world that World's own owners froze and published here. The Account actor and
- * Logging claim are the existing issuer fixture's, and the installation is synthetic.
+ * their private mTLS listeners. Account's held first-walk authorization issues the version 2 tuple.
+ * Game Design's answers are controlled: a mTLS server returns the evidence of one world that
+ * World's own owners froze and published here. The Account actor and Logging claim are the existing
+ * issuer fixture's, and the installation is synthetic.
  */
 @Testcontainers(disabledWithoutDocker = true)
 @SuppressWarnings("resource")
@@ -494,45 +495,47 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
     private AttemptClaim redeem(GameSessionStartSessionOperatorAttemptRepository attempts) {
       var reserved = new AtomicReference<AttemptClaim>();
-      issuer.issueAndRedeemOriginal(
-          request.controlPlaneRequestId(),
-          request.startSessionAction(),
-          UUID.randomUUID(),
-          7L,
-          new AccountOriginalStartSessionAuthorizationProofFixture.OwnerAttemptLifecycle() {
-            @Override
-            public AccountOriginalStartSessionAuthorizationProofFixture.OwnerClaim reserve(
-                StartSessionPostAuthorizationExecutionTuple tuple) {
-              var retained =
-                  Objects.requireNonNull(
-                          gameSession.write().execute(status -> attempts.reserve(tuple)))
-                      .claim()
-                      .orElseThrow();
-              reserved.set(retained);
-              return new AccountOriginalStartSessionAuthorizationProofFixture.OwnerClaim(
-                  retained.ownerAttemptId(), retained.ownerMutationId(), retained.ownerFence());
-            }
+      var redeemed =
+          issuer.issueAndRedeemFirstWalkLaunch(
+              request,
+              new AccountOriginalStartSessionAuthorizationProofFixture.OwnerAttemptLifecycle() {
+                @Override
+                public AccountOriginalStartSessionAuthorizationProofFixture.OwnerClaim reserve(
+                    StartSessionPostAuthorizationExecutionTuple tuple) {
+                  var retained =
+                      Objects.requireNonNull(
+                              gameSession.write().execute(status -> attempts.reserve(tuple)))
+                          .claim()
+                          .orElseThrow();
+                  reserved.set(retained);
+                  return new AccountOriginalStartSessionAuthorizationProofFixture.OwnerClaim(
+                      retained.ownerAttemptId(), retained.ownerMutationId(), retained.ownerFence());
+                }
 
-            @Override
-            public void attachAccountRedemptionProjection(
-                AccountOriginalStartSessionAuthorizationProofFixture.OwnerClaim owner,
-                StartSessionPostAuthorizationExecutionTuple tuple) {
-              gameSession
-                  .write()
-                  .executeWithoutResult(status ->
-                      attempts.attachAccountRedemptionProjection(
-                          reserved.get(),
-                          new GameSessionStartSessionOperatorAttemptRepository
-                              .AccountRedemptionProjection(
-                              tuple.authorizationReferenceFingerprint(),
-                              tuple.authorityEvidenceBundleBytes(),
-                              StartSessionAuthorityEvidenceBundle.decode(
-                                      tuple.authorityEvidenceBundleBytes())
-                                  .issuanceOperationId(),
-                              Long.parseLong(tuple.issuanceFence()),
-                              tuple.canonicalBytes())));
-            }
-          });
+                @Override
+                public void attachAccountRedemptionProjection(
+                    AccountOriginalStartSessionAuthorizationProofFixture.OwnerClaim owner,
+                    StartSessionPostAuthorizationExecutionTuple tuple) {
+                  gameSession
+                      .write()
+                      .executeWithoutResult(status ->
+                          attempts.attachAccountRedemptionProjection(
+                              reserved.get(),
+                              new GameSessionStartSessionOperatorAttemptRepository
+                                  .AccountRedemptionProjection(
+                                  tuple.authorizationReferenceFingerprint(),
+                                  tuple.authorityEvidenceBundleBytes(),
+                                  StartSessionAuthorityEvidenceBundle.decode(
+                                          tuple.authorityEvidenceBundleBytes())
+                                      .issuanceOperationId(),
+                                  Long.parseLong(tuple.issuanceFence()),
+                                  tuple.canonicalBytes())));
+                }
+              });
+      // World, Account and Game Session below all accept exactly this first-walk launch version.
+      assertThat(redeemed.canonicalJson())
+          .contains("\"tupleSchemaVersion\":\"2\"")
+          .contains(uri(GAME_SESSION));
       return reserved.get();
     }
 
