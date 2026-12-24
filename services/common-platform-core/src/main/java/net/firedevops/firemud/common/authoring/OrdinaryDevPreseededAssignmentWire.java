@@ -8,6 +8,7 @@ import java.util.Arrays;
 import java.util.UUID;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorRequest;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
+import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentOutcome;
 import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentReceipt;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 
@@ -145,6 +146,42 @@ public final class OrdinaryDevPreseededAssignmentWire {
     }
     uuid(receipt.getCharacterUuid());
     return receipt.toByteArray();
+  }
+
+  /** Entity's exact outcome under the original order; anything incomplete is refused as invalid. */
+  public static DevOperatorTerminal terminal(
+      DevOperatorGrant grant,
+      byte[] canonicalRequest,
+      AssignPreseededActorRequest expected,
+      OrdinaryDevPreseededActorAssignmentOutcome outcome) {
+    if (outcome == null
+        || outcome.getSerializedSize() > MAX_WIRE_BYTES
+        || outcome.getSchemaVersion() != 1
+        || !outcome.getUnknownFields().asMap().isEmpty()) {
+      throw invalid();
+    }
+    return switch (outcome.getResultCase()) {
+      case COMMITTED ->
+          new DevOperatorTerminal(
+              grant.action(),
+              DevOperatorCustody.Outcome.COMMITTED,
+              committedReceipt(grant, canonicalRequest, expected, outcome.getCommitted()));
+      case REFUSED -> {
+        var refused = outcome.getRefused();
+        requireAction(grant.action(), canonicalRequest, expected);
+        if (refused.getSchemaVersion() != 1
+            || !refused.getUnknownFields().asMap().isEmpty()
+            || !refused.hasIntent()
+            || !refused.getIntent().equals(expected)
+            || !grant.digest().equals(refused.getOriginalGrantDigest())
+            || grant.validBeforeEpochMillis() != refused.getExpiredGrantEpochMillis()) {
+          throw invalid();
+        }
+        yield new DevOperatorTerminal(
+            grant.action(), DevOperatorCustody.Outcome.NOT_APPLIED, refused.toByteArray());
+      }
+      case RESULT_NOT_SET -> throw invalid();
+    };
   }
 
   private static byte[] frame(String... fields) {

@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.entity.AccountIdentityProvenance;
 import net.firedevops.firemud.accountservice.entity.AccountLifecycleState;
@@ -29,6 +30,9 @@ import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoi
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.SignedSuccessAlreadyRetained;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseRefusal;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinator;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl.BillingPrimaryVerification;
@@ -50,8 +54,11 @@ public final class AccountRecentReauthenticationService {
   private final AccountRecentReauthenticationRepository evidenceRepository;
   private final AccountRecentReauthenticationPolicyRepository policyRepository;
   private final TransactionTemplate transaction;
+  private final TransactionTemplate guardedTransaction;
   private final Clock clock;
   private final AccountControlUiResponseCryptography cryptography;
+  private final AccountCredentialAbuseService credentialAbuse;
+  private final AccountCredentialAdmissionCoordinator subjectCustody;
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -66,6 +73,37 @@ public final class AccountRecentReauthenticationService {
       PlatformTransactionManager transactions,
       Clock clock,
       AccountControlUiResponseCryptography cryptography) {
+    this(
+        primaryAuthentication,
+        accounts,
+        generations,
+        evidenceRepository,
+        policyRepository,
+        transactions,
+        clock,
+        cryptography,
+        null,
+        null);
+  }
+
+  /** The two shared-budget owners are needed only for the private operator's reauthentication. */
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification =
+          "Injected owner transaction collaborators are retained privately and never exposed.")
+  AccountRecentReauthenticationService(
+      AccountServiceImpl primaryAuthentication,
+      AccountRepository accounts,
+      AccountAuthorityGenerationRepository generations,
+      AccountRecentReauthenticationRepository evidenceRepository,
+      AccountRecentReauthenticationPolicyRepository policyRepository,
+      PlatformTransactionManager transactions,
+      Clock clock,
+      AccountControlUiResponseCryptography cryptography,
+      AccountCredentialAbuseService credentialAbuse,
+      AccountCredentialAdmissionCoordinator subjectCustody) {
+    this.credentialAbuse = credentialAbuse;
+    this.subjectCustody = subjectCustody;
     this.primaryAuthentication = Objects.requireNonNull(primaryAuthentication);
     this.accounts = Objects.requireNonNull(accounts);
     this.generations = Objects.requireNonNull(generations);
@@ -76,6 +114,9 @@ public final class AccountRecentReauthenticationService {
     transaction = new TransactionTemplate(Objects.requireNonNull(transactions));
     transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRED);
     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+    guardedTransaction = new TransactionTemplate(transactions);
+    guardedTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+    guardedTransaction.setTimeout(5);
   }
 
   /**
@@ -93,6 +134,103 @@ public final class AccountRecentReauthenticationService {
         account ->
             primaryAuthentication.authenticateControlUiPrimaryIdentity(
                 EmailCanonicalization.normalize(request.email), request.secret));
+  }
+
+  /**
+   * The private operator's reauthentication. A new credential spends the same shared attempt budget
+   * as sign-in; an exact retained request replays without another admission or one-time code.
+   */
+  AccountRecentReauthenticationEvidence reauthenticateDevOperator(Request request) {
+    requireRequest(request);
+    if (!AccountRecentReauthenticationPolicy.PURPOSE.equals(request.purpose)) throw conflict();
+    var source = AccountDevOperatorInvocation.requireCurrent();
+    if (credentialAbuse == null || subjectCustody == null) {
+      throw AccountCredentialAbuseRefusal.unavailable();
+    }
+    if (Boolean.TRUE.equals(
+        transaction.execute(
+            ignored -> evidenceRepository.findByRequest(request.requestId).isPresent()))) {
+      // Evidence is never removed, so this always takes the replay path.
+      return reauthenticate(
+          request,
+          action -> transaction.execute(ignored -> action.get()),
+          policy -> {},
+          () -> {},
+          account -> {
+            throw conflict();
+          });
+    }
+    String email = EmailCanonicalization.normalize(request.email);
+    var admission =
+        subjectCustody.admit(
+            new AccountCredentialAbuseService.CredentialSourceContext(
+                source.canonicalClientAddress(), AccountCredentialAbuseService.Transport.HTTP),
+            email);
+    var attempt = new OperatorAttempt();
+    return reauthenticate(
+        request,
+        action -> retainUnderSharedBudget(admission, attempt, action),
+        policy -> {},
+        () -> {
+          // After the local denial committed and outside SQL.
+          if (attempt.credentialFailed) subjectCustody.recordFailure(admission);
+        },
+        account -> {
+          var identity =
+              primaryAuthentication.authenticateControlUiPrimaryIdentity(
+                  email,
+                  request.secret,
+                  () -> {
+                    if (!credentialAbuse.isUsable(admission.permit())) {
+                      throw AccountCredentialAbuseRefusal.unavailable();
+                    }
+                    attempt.verificationStarted = true;
+                  });
+          attempt.verified = true;
+          return identity;
+        });
+  }
+
+  private static final class OperatorAttempt {
+    private boolean verificationStarted;
+    private boolean verified;
+    private boolean credentialFailed;
+  }
+
+  private Attempt retainUnderSharedBudget(
+      AccountCredentialAdmissionCoordinator.Admission admission,
+      OperatorAttempt attempt,
+      Supplier<Attempt> action) {
+    try {
+      return guardedTransaction.execute(ignored -> {
+        subjectCustody.lockVerification(admission);
+        Attempt result = action.get();
+        attempt.credentialFailed =
+            result.denial != null
+                && attempt.verificationStarted
+                && AuthenticationErrorCodes.INVALID_CREDENTIALS.equals(result.denial.code);
+        if (!attempt.credentialFailed) {
+          subjectCustody.completeVerificationWithoutFailure(admission);
+        }
+        return result;
+      });
+    } catch (RuntimeException failure) {
+      // Release only when no credential was checked or it was correct. Anything else stays
+      // reserved, because its result is unknown.
+      if (!attempt.verificationStarted || attempt.verified) {
+        try {
+          transaction.executeWithoutResult(
+              ignored -> subjectCustody.completeVerificationWithoutFailure(admission));
+        } catch (RuntimeException releaseFailure) {
+          failure.addSuppressed(releaseFailure);
+        }
+      }
+      if (failure
+          instanceof AccountCredentialAdmissionCoordinator.VerificationReservationNotCurrent) {
+        throw AccountCredentialAbuseRefusal.unavailable();
+      }
+      throw failure;
+    }
   }
 
   AccountRecentReauthenticationEvidence reauthenticateAndBindBilling(

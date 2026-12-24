@@ -49,6 +49,17 @@ final class AccountDevOperatorAuthority {
 
     DevOperatorTerminal readOriginal(
         DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest);
+
+    /** Asks Entity to decide an expired assignment. The answer is not itself a settlement. */
+    default void resolveExpiredAssignment(
+        DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest) {
+      throw unavailable();
+    }
+  }
+
+  /** Entity permanently refused this assignment. A new one needs a new operation id. */
+  static final class AssignmentNotApplied extends RuntimeException {
+    private static final long serialVersionUID = 1L;
   }
 
   AccountDevOperatorAuthority(
@@ -373,7 +384,7 @@ final class AccountDevOperatorAuthority {
     var held = custody(stored);
     // An expired order stays readable: Entity refuses to apply it but may still settle one it
     // already applied.
-    if (held.outcome() == DevOperatorCustody.Outcome.NOT_APPLIED) throw unavailable();
+    if (held.outcome() == DevOperatorCustody.Outcome.NOT_APPLIED) throw new AssignmentNotApplied();
     readback.requireExactRequest(
         action, stored.canonicalRequest().clone(), stored.ownerRequest().clone());
     return PreseededAssignmentOperationCodec.fromStored(
@@ -427,6 +438,29 @@ final class AccountDevOperatorAuthority {
   DevOperatorCustody settle(DevOperatorAction action) {
     outsideSql();
     requireTarget(action.kind());
+    return settleFromTarget(action);
+  }
+
+  /**
+   * Settles this install's own expired assignment for the private operator. Account's clock only
+   * decides when to ask; Entity decides, and the hold ends only on what Entity then reads back.
+   */
+  void settleExpiredAssignment(DevOperatorAction action) {
+    AccountDevOperatorInvocation.requireCurrent();
+    outsideSql();
+    if (action.kind() != DevOperatorAction.Kind.ASSIGN_PRESEEDED) throw unavailable();
+    Stored held =
+        Objects.requireNonNull(
+            transactions.execute(
+                status -> requireStored(readByOperation(action.operatorOperationId()))));
+    requireExact(held, action);
+    if (held.terminal() != null || clock.millis() < held.grant().validBeforeEpochMillis()) return;
+    readback.resolveExpiredAssignment(
+        held.grant(), held.canonicalRequest().clone(), held.ownerRequest().clone());
+    settleFromTarget(action);
+  }
+
+  private DevOperatorCustody settleFromTarget(DevOperatorAction action) {
     Stored before =
         Objects.requireNonNull(
             transactions.execute(

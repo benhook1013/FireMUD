@@ -272,6 +272,8 @@ final class AccountDevHumanOperatorRpcRegistration {
               .addCommittedReceiptDigest(result.receiptDigest());
         out.onNext(response.build());
         out.onCompleted();
+      } catch (AccountDevOperatorAuthority.AssignmentNotApplied refused) {
+        notApplied(out);
       } catch (RuntimeException unresolved) {
         unavailable(out);
       }
@@ -301,9 +303,19 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .addCommittedReceiptDigest(result.receiptDigest())
                 .build());
         out.onCompleted();
+      } catch (AccountDevOperatorAuthority.AssignmentNotApplied refused) {
+        notApplied(out);
       } catch (RuntimeException unresolved) {
         unavailable(out);
       }
+    }
+
+    private static void notApplied(StreamObserver<?> out) {
+      out.onError(
+          Status.FAILED_PRECONDITION
+              .withDescription(
+                  "The character was not assigned and never will be; retry with a new operation id")
+              .asRuntimeException());
     }
 
     private static DevInitialDraftCreationReceipt initialReceipt(ByteString bytes) {

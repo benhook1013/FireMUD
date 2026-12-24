@@ -1,6 +1,7 @@
 package net.firedevops.firemud.entitymanagement.service;
 
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
@@ -9,6 +10,7 @@ import net.firedevops.firemud.common.authoring.GrpcDevOperatorCustodyClient;
 import net.firedevops.firemud.common.security.AdminAuthorizationException;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository.OrdinaryDevAssignmentReceipt;
+import net.firedevops.firemud.entitymanagement.repository.CharacterRepository.OrdinaryDevAssignmentRefusal;
 import org.springframework.transaction.support.TransactionOperations;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -88,8 +90,9 @@ public final class OrdinaryDevPreseededActorAssignmentOwner {
     if (retained.isPresent()) {
       return settled(request, held, retained.get());
     }
-    if (held.outcome() != DevOperatorCustody.Outcome.HELD) {
-      // Account can only settle from a committed Entity receipt, so this pair is contradictory.
+    if (held.outcome() != DevOperatorCustody.Outcome.HELD
+        || characters.readOrdinaryDevRefusalByIntent(request).isPresent()) {
+      // Either Account already settled this order or Entity refused it for good.
       throw denied();
     }
     var result =
@@ -113,8 +116,49 @@ public final class OrdinaryDevPreseededActorAssignmentOwner {
         characters.readOrdinaryDevAssignmentByIntent(request).orElseThrow(Unsettled::new));
   }
 
+  /** What Entity has permanently recorded for one original order. */
+  public sealed interface Outcome {
+    record Committed(OrdinaryDevAssignmentReceipt receipt) implements Outcome {}
+
+    record Refused(OrdinaryDevAssignmentRefusal refusal) implements Outcome {}
+  }
+
+  /**
+   * Decides an order that expired while its result was unknown. If no assignment committed, a
+   * permanent refusal is written that also blocks one still on its way. Entity's database decides
+   * expiry; Account releases its hold only after reading the recorded outcome back.
+   */
+  public Outcome resolveExpired(PreseededActorAssignmentRequest request) {
+    var retained = readOutcome(request);
+    if (retained.isPresent()) return retained.orElseThrow();
+    String digest = "sha256:" + request.mutationIntentDigest();
+    var held = custody.read(request.assignmentUuid(), digest);
+    requireExact(held.grant().action(), request, digest);
+    if (held.outcome() != DevOperatorCustody.Outcome.HELD) throw denied();
+    try {
+      if (ownerTransaction == null) {
+        characters.refuseOrdinaryDevAssignment(request, held.grant());
+      } else {
+        ownerTransaction.executeWithoutResult(
+            ignored -> characters.refuseOrdinaryDevAssignment(request, held.grant()));
+      }
+    } catch (RuntimeException refused) {
+      // An assignment that committed first is the answer; anything else stays unresolved.
+      return readOutcome(request).orElseThrow(() -> refused);
+    }
+    return readOutcome(request).orElseThrow(Unsettled::new);
+  }
+
+  /** The recorded assignment or refusal. Absence is unresolved and never means refused. */
+  public Optional<Outcome> readOutcome(PreseededActorAssignmentRequest request) {
+    Optional<Outcome> committed = readReceipt(request).map(Outcome.Committed::new);
+    return committed.isPresent()
+        ? committed
+        : characters.readOrdinaryDevRefusalByIntent(request).map(Outcome.Refused::new);
+  }
+
   /** Entity's own committed receipt for Account's settlement; it never changes anything. */
-  public java.util.Optional<OrdinaryDevAssignmentReceipt> readReceipt(
+  public Optional<OrdinaryDevAssignmentReceipt> readReceipt(
       PreseededActorAssignmentRequest request) {
     outsideSql();
     requireOrdinary(request);

@@ -108,7 +108,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
       UUID account = credential.accountId();
       if (!account.equals(original.expectedCreatorAccountId())) throw unavailable();
       var recent =
-          reauthentication.reauthenticate(
+          reauthentication.reauthenticateDevOperator(
               new AccountRecentReauthenticationService.Request(
                   original.reauthenticationRequestId(),
                   account,
@@ -205,13 +205,13 @@ final class AccountDevHumanAuthoringPhaseRunner {
 
   /**
    * A new or held assignment reuses the operation's own sign-in identities, so an expired held
-   * order is never renewed. A settled receipt needs only a fresh sign-in by the same creator.
+   * order is never renewed: Entity first confirms or permanently refuses it. A settled receipt needs only a fresh sign-in by the same creator.
    */
   PreseededAssignmentOperationCodec.Result assignPreseeded(
       UUID operation, String choice, String email, String secret) {
     AccountDevOperatorInvocation.requireCurrent();
     if (assignment == null) throw unavailable();
-    var prepared = assignment.prepare(operation, choice);
+    var prepared = assignment.settleExpired(assignment.prepare(operation, choice));
     var signIn =
         new AccountControlUiIssuanceService.Request(
             prepared.committed() ? UUID.randomUUID() : prepared.primaryRequestId(),

@@ -134,13 +134,15 @@ The created-origin reads return no partial response or response-level error: wro
 
 ## Ordinary `playable-dev` assignment
 
-`OrdinaryDevPreseededActorAssignmentService` assigns the first authored character in the dedicated `playable-dev` namespace. It is default-off, is not a Spring bean and has its own private listener, which an installation composes and starts. Game Session alone may assign and Account alone may read the receipt. The request is the schema 1 intent of the [protected ingress](#protected-preseeded-actor-assignment), without a fixture seal.
+`OrdinaryDevPreseededActorAssignmentService` assigns the first authored character in the dedicated `playable-dev` namespace. It is default-off, is not a Spring bean and has its own private listener, which an installation composes and starts. Game Session alone may assign. Account alone may read the receipt or outcome and resolve an expired order. The request is the schema 1 intent of the [protected ingress](#protected-preseeded-actor-assignment), without a fixture seal.
 
 Entity takes its authority from the original order that Account holds for this assignment, not from a capability file. It reads the order, runs the same Account and Game Session currentness checks as the protected ingress, asks Account again whether the order is still current, and then writes. The character, its runtime projection and the order's digest and expiry commit in one transaction. PostgreSQL refuses an order that has already expired and any later change to the stored one.
 
 - Repeating the request with the same order returns the same character and writes nothing.
 - A different order for the same assignment is refused without disclosing the character.
 - If the character was assigned but Account did not confirm it, Entity returns `UNAVAILABLE`. Repeating the same request finishes the settlement, even after the order has expired.
+- If the order expired while its result was unknown, `ResolveExpiredAssignment` settles it. It returns the assignment if one committed. Otherwise Entity writes a permanent refusal, which PostgreSQL accepts only after expiry and only when no character was assigned. The assignment and its refusal take the same transaction lock, so whichever commits first blocks the other, including a write that was already on its way. Repeating the call returns the same answer.
+- `ReadAssignmentOutcome` returns the stored assignment or refusal. `NOT_FOUND` means undecided, never refused.
 
 The same listener serves World's receipt read, Game Session's runtime reference read and the two assigned-character roster reads. In this composition the receipt and runtime reference are returned only for a character that carries a stored order. The receipt is not admission.
 

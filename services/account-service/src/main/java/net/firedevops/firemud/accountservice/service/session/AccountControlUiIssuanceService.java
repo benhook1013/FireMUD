@@ -192,7 +192,7 @@ public final class AccountControlUiIssuanceService {
   IssuedCredential issueDevOperatorTenant(
       Request request, CapturedEnvironmentBoundary environment) {
     Objects.requireNonNull(request);
-    AccountDevOperatorInvocation.requireCurrent();
+    var source = AccountDevOperatorInvocation.requireCurrent();
     requireDevOperatorComposition();
     return issueInternal(
         new Invocation(
@@ -203,7 +203,7 @@ public final class AccountControlUiIssuanceService {
             AccountControlUiAuthority.ScopeKind.TENANT,
             java.util.Optional.of(request.tenantId),
             java.util.Optional.of(Objects.requireNonNull(environment)),
-            java.util.Optional.empty()),
+            java.util.Optional.of(source)),
         true);
   }
 
@@ -274,6 +274,12 @@ public final class AccountControlUiIssuanceService {
     }
     Objects.requireNonNull(request);
     var environment = request.environment;
+    // Account sign-in and the private operator's tenant sign-in carry a verified source and spend
+    // the shared credential attempt budget. The ordinary Gateway tenant path carries none.
+    final boolean sharedBudget = request.sourceContext.isPresent();
+    if (sharedBudget
+        && request.scopeKind == AccountControlUiAuthority.ScopeKind.TENANT
+        && !dedicatedOperator) throw denied();
     final String actualCaller;
     if (dedicatedOperator) {
       requireDevOperatorComposition();
@@ -305,12 +311,12 @@ public final class AccountControlUiIssuanceService {
       // Release all SQL locks before the remote shared admission. A concurrent winner is selected
       // again under the same request lock before local password/OTP verification.
       InitialPreparation initial =
-          request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
+          sharedBudget
               ? transaction.execute(ignored -> selectReplay(request, actualCaller, exactRequest))
               : null;
       GuardedAdmission admission = null;
       AccountCredentialAbuseRefusal admissionRefusal = null;
-      if (initial == null && request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
+      if (initial == null && sharedBudget) {
         try {
           admission = admitNewAccountAttempt(request);
         } catch (AccountCredentialAbuseRefusal refusal) {
@@ -335,24 +341,32 @@ public final class AccountControlUiIssuanceService {
                     return replay;
                   }
                   if (selectedRefusal != null) throw selectedRefusal;
-                  if (request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
-                      && !credentialAbuse.isUsable(selectedPermit))
+                  if (sharedBudget && !credentialAbuse.isUsable(selectedPermit))
                     throw new BeforeCredentialVerificationExpired();
                   // Preserve canonical tenant -> Account owner order before OTP/advisory
                   // authentication.
-                  java.util.Optional<AccountControlUiAuthority.Snapshot> tenantSource =
-                      request.scopeKind == AccountControlUiAuthority.ScopeKind.TENANT
-                          ? java.util.Optional.of(
-                              tenantAuthority()
-                                  .captureInitial(
-                                      request.tenantId.orElseThrow(), environment.orElseThrow()))
-                          : java.util.Optional.empty();
-                  tenantSource.ifPresent(
-                      value -> fences.lockProducerSourcesNowait(value.sources()));
+                  java.util.Optional<AccountControlUiAuthority.Snapshot> tenantSource;
+                  try {
+                    tenantSource =
+                        request.scopeKind == AccountControlUiAuthority.ScopeKind.TENANT
+                            ? java.util.Optional.of(
+                                tenantAuthority()
+                                    .captureInitial(
+                                        request.tenantId.orElseThrow(), environment.orElseThrow()))
+                            : java.util.Optional.empty();
+                    tenantSource.ifPresent(
+                        value -> fences.lockProducerSourcesNowait(value.sources()));
+                  } catch (RuntimeException beforePrimary) {
+                    if (selectedAdmission == null || selectedAdmission.custody() == null) {
+                      throw beforePrimary;
+                    }
+                    // No credential was checked, so this attempt costs nothing.
+                    throw new VerifiedPrimaryNonFailureRefusal(beforePrimary);
+                  }
                   AccountServiceImpl.ControlUiPrimaryIdentity authenticated;
                   try {
                     authenticated =
-                        request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
+                        sharedBudget
                             ? primaryAuthentication.authenticateControlUiPrimaryIdentity(
                                 email,
                                 request.secret,
@@ -386,7 +400,10 @@ public final class AccountControlUiIssuanceService {
                   }
                   if (!source.actor().equals(authenticated.accountId())
                       || source.scopeKind() != request.scopeKind) {
-                    throw denied();
+                    if (selectedAdmission == null || selectedAdmission.custody() == null) {
+                      throw denied();
+                    }
+                    throw new VerifiedPrimaryNonFailureRefusal(denied());
                   }
                   if (source.scopeKind() == AccountControlUiAuthority.ScopeKind.ACCOUNT) {
                     try {
@@ -838,7 +855,7 @@ public final class AccountControlUiIssuanceService {
       boolean tenant = scopeKind == AccountControlUiAuthority.ScopeKind.TENANT;
       if (tenant != tenantId.isPresent()
           || tenant != environment.isPresent()
-          || tenant == sourceContext.isPresent()) {
+          || (!tenant && sourceContext.isEmpty())) {
         throw new IllegalArgumentException(
             "Explicit control-ui scope and source selection required");
       }

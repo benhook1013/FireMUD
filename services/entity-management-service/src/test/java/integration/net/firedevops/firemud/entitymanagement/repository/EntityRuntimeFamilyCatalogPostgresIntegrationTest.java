@@ -67,7 +67,7 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
                   .filter(fact -> fact.kind() == FactKind.TABLE)
                   .map(EntityRuntimeFamilyCatalog.SchemaFact::identity)
                   .toList())
-          .hasSize(62)
+          .hasSize(63)
           .containsExactlyInAnyOrderElementsOf(
               f.dsl
                   .fetch(
@@ -75,7 +75,7 @@ class EntityRuntimeFamilyCatalogPostgresIntegrationTest {
                       f.schema)
                   .getValues(0, String.class));
       assertThat(catalog.families().stream().filter(family -> family.component().isEmpty()).count())
-          .isEqualTo(62);
+          .isEqualTo(63);
       assertFamily(
           catalog,
           "saga_instance",

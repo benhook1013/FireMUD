@@ -398,6 +398,16 @@ public final class GrpcRequestBytePolicy {
                     .getReadAssignmentReceiptMethod(),
                 limit),
             new MethodBound(
+                net.firedevops.firemud.entitymanagement.v1
+                    .OrdinaryDevPreseededActorAssignmentServiceGrpc
+                    .getResolveExpiredAssignmentMethod(),
+                limit),
+            new MethodBound(
+                net.firedevops.firemud.entitymanagement.v1
+                    .OrdinaryDevPreseededActorAssignmentServiceGrpc
+                    .getReadAssignmentOutcomeMethod(),
+                limit),
+            new MethodBound(
                 CanonicalPreseededActorAssignmentServiceGrpc
                     .getReadPreseededActorRuntimeReferenceMethod(),
                 limit),

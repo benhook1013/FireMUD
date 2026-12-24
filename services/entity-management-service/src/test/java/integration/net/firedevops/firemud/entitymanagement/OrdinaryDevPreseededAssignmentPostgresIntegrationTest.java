@@ -7,7 +7,11 @@ import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import net.firedevops.firemud.common.account.AccountActorStagingEligibilityEvidence;
 import net.firedevops.firemud.common.account.RuntimeAccountIdentityEvidence;
@@ -23,11 +27,13 @@ import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentO
 import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentReceiptRequest;
 import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentReceiptService;
 import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentRequest;
+import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentResult;
 import net.firedevops.firemud.entitymanagement.service.PreseededActorCorePayload;
 import net.firedevops.firemud.entitymanagement.service.impl.OrdinaryDevPreseededActorAssignmentIngress;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorRequest;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorResponse;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
+import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentOutcome;
 import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentReceipt;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePayload;
@@ -37,8 +43,8 @@ import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
+import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.DataAccessException;
 import org.springframework.grpc.server.lifecycle.GrpcServerLifecycle;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -46,6 +52,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -243,6 +250,203 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
                 "sha256:" + "0".repeat(64),
                 assignment))
         .isInstanceOf(DataAccessException.class);
+  }
+
+  @Test
+  void anExpiredOrderIsRefusedForGoodAndAccountSettlesOnlyFromThatRefusal() {
+    custody = new AccountStandIn(grant(System.currentTimeMillis() + 400L));
+    ingress = ingress(custody);
+    assertThat(Status.fromThrowable(outcome().error).getCode()).isEqualTo(Status.Code.NOT_FOUND);
+    assertThat(resolve().value).isNull();
+    assertThat(refusalRows()).isZero();
+
+    awaitExpiry();
+    assertThat(Status.fromThrowable(outcome().error).getCode()).isEqualTo(Status.Code.NOT_FOUND);
+    var refused = resolve();
+    assertThat(refused.error).isNull();
+    assertThat(refused.value.getRefused().getOriginalGrantDigest())
+        .isEqualTo(custody.grant.digest());
+    assertThat(resolve().value).isEqualTo(refused.value);
+    assertThat(outcome().value).isEqualTo(refused.value);
+    assertThat(terminal(refused.value).outcome()).isEqualTo(DevOperatorCustody.Outcome.NOT_APPLIED);
+    assertThat(custody.settlements).isZero();
+    assertThat(refusalRows()).isEqualTo(1);
+
+    assertThat(assign(ingress).value).isNull();
+    // Even another, current order for the same assignment cannot write after the refusal.
+    assertThatThrownBy(() -> write(grant(System.currentTimeMillis() + 30_000L)))
+        .hasRootCauseInstanceOf(org.postgresql.util.PSQLException.class)
+        .hasStackTraceContaining("already refused");
+    assertThatThrownBy(() ->
+            characters.assignPreseededActor(
+                intent, evidence(), identity(), intent.mutationIntentDigest()))
+        .hasStackTraceContaining("already refused");
+    assertThat(assignmentRows()).isZero();
+    for (String change :
+        List.of(
+            "DELETE FROM entity_ordinary_dev_assignment_refusals",
+            "UPDATE entity_ordinary_dev_assignment_refusals SET refused_at = now()",
+            "TRUNCATE entity_ordinary_dev_assignment_refusals")) {
+      assertThatThrownBy(() -> jdbc.update(change)).hasStackTraceContaining("immutable");
+    }
+  }
+
+  @Test
+  void anAssignmentThatCommittedBeforeExpiryIsConfirmedAndNeverRefused() {
+    custody = new AccountStandIn(grant(System.currentTimeMillis() + 1_500L));
+    ingress = ingress(custody);
+    custody.failSettlement = true;
+    assertThat(Status.fromThrowable(assign(ingress).error).getCode())
+        .isEqualTo(Status.Code.UNAVAILABLE);
+    awaitExpiry();
+
+    var resolved = resolve();
+    assertThat(resolved.value.getCommitted()).isEqualTo(receipt("account-service").value);
+    assertThat(terminal(resolved.value).outcome()).isEqualTo(DevOperatorCustody.Outcome.COMMITTED);
+    assertThatThrownBy(() -> characters.refuseOrdinaryDevAssignment(intent, custody.grant))
+        .hasStackTraceContaining("already applied");
+    assertThat(refusalRows()).isZero();
+    assertOneCharacter(resolved.value.getCommitted().getCharacterUuid());
+  }
+
+  @Test
+  void aRefusalWaitsForAnAssignmentStillCommittingAndThenReturnsIt() throws Exception {
+    custody = new AccountStandIn(grant(System.currentTimeMillis() + 1_500L));
+    ingress = ingress(custody);
+    var written = new CountDownLatch(1);
+    var commit = new CountDownLatch(1);
+    try (var workers = Executors.newFixedThreadPool(2)) {
+      var writer =
+          workers.submit(() ->
+              new TransactionTemplate(transactions)
+                  .execute(status -> {
+                    var result = write(custody.grant);
+                    written.countDown();
+                    await(commit);
+                    return result;
+                  }));
+      try {
+        await(written);
+        awaitExpiry();
+        var resolver = workers.submit(this::resolve);
+        awaitAdvisoryWaiter();
+        assertThat(resolver.isDone()).isFalse();
+        commit.countDown();
+        assertThat(resolver.get(20, TimeUnit.SECONDS).value.getCommitted().getCharacterUuid())
+            .isEqualTo(writer.get(20, TimeUnit.SECONDS).characterUuid().toString());
+      } finally {
+        commit.countDown();
+      }
+    }
+    assertThat(refusalRows()).isZero();
+    assertThat(assignmentRows()).isEqualTo(1);
+  }
+
+  @Test
+  void anAssignmentThatWaitedForTheRefusalIsBlockedOnceItCommits() throws Exception {
+    custody = new AccountStandIn(grant(System.currentTimeMillis() - 1L));
+    var refused = new CountDownLatch(1);
+    var commit = new CountDownLatch(1);
+    try (var workers = Executors.newFixedThreadPool(2)) {
+      var refuser =
+          workers.submit(() ->
+              new TransactionTemplate(transactions)
+                  .executeWithoutResult(status -> {
+                    characters.refuseOrdinaryDevAssignment(intent, custody.grant);
+                    refused.countDown();
+                    await(commit);
+                  }));
+      try {
+        await(refused);
+        // A current order, so that only the refusal, not expiry, can stop this write.
+        var writer = workers.submit(() -> write(grant(System.currentTimeMillis() + 60_000L)));
+        awaitAdvisoryWaiter();
+        assertThat(writer.isDone()).isFalse();
+        commit.countDown();
+        refuser.get(20, TimeUnit.SECONDS);
+        assertThatThrownBy(() -> writer.get(20, TimeUnit.SECONDS))
+            .hasStackTraceContaining("already refused");
+      } finally {
+        commit.countDown();
+      }
+    }
+    assertThat(refusalRows()).isEqualTo(1);
+    assertThat(assignmentRows()).isZero();
+  }
+
+  @Test
+  void aRefusalNeedsReadCommittedAndOnlyAccountMayAskForOne() {
+    custody = new AccountStandIn(grant(System.currentTimeMillis() - 1L));
+    ingress = ingress(custody);
+    var snapshot = new TransactionTemplate(transactions);
+    snapshot.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+    assertThatThrownBy(() ->
+            snapshot.executeWithoutResult(
+                status -> characters.refuseOrdinaryDevAssignment(intent, custody.grant)))
+        .hasStackTraceContaining("read committed");
+    for (var method :
+        List.<BiConsumer<
+            AssignPreseededActorRequest,
+            StreamObserver<OrdinaryDevPreseededActorAssignmentOutcome>>>of(
+            ingress::resolveExpiredAssignment, ingress::readAssignmentOutcome)) {
+      assertThat(Status.fromThrowable(call("game-session-service", method).error).getCode())
+          .isEqualTo(Status.Code.PERMISSION_DENIED);
+    }
+    assertThat(refusalRows()).isZero();
+  }
+
+  private PreseededActorAssignmentResult write(DevOperatorGrant grant) {
+    return characters.assignOrdinaryDevPreseededActor(
+        intent, evidence(), identity(), intent.mutationIntentDigest(), grant);
+  }
+
+  private Recorded<OrdinaryDevPreseededActorAssignmentOutcome> resolve() {
+    return call("account-service", ingress::resolveExpiredAssignment);
+  }
+
+  private Recorded<OrdinaryDevPreseededActorAssignmentOutcome> outcome() {
+    return call("account-service", ingress::readAssignmentOutcome);
+  }
+
+  private net.firedevops.firemud.common.authoring.DevOperatorTerminal terminal(
+      OrdinaryDevPreseededActorAssignmentOutcome outcome) {
+    return OrdinaryDevPreseededAssignmentWire.terminal(
+        custody.grant, OrdinaryDevPreseededAssignmentWire.canonicalIntent(wire), wire, outcome);
+  }
+
+  private int refusalRows() {
+    return jdbc.queryForObject(
+        "SELECT count(*) FROM entity_ordinary_dev_assignment_refusals WHERE assignment_uuid = ?",
+        Integer.class,
+        assignment);
+  }
+
+  /** PostgreSQL's own clock decides expiry. */
+  private void awaitExpiry() {
+    jdbc.queryForList(
+        "SELECT pg_sleep(greatest(0, ? / 1000.0 - extract(epoch FROM clock_timestamp()) + 0.05))"
+            + "::text",
+        custody.grant.validBeforeEpochMillis());
+  }
+
+  private void awaitAdvisoryWaiter() throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+    while (jdbc.queryForObject(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+            Integer.class)
+        == 0) {
+      assertThat(System.nanoTime()).isLessThan(deadline);
+      Thread.sleep(20);
+    }
+  }
+
+  private static void await(CountDownLatch latch) {
+    try {
+      if (!latch.await(20, TimeUnit.SECONDS)) throw new AssertionError("Timed out");
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(interrupted);
+    }
   }
 
   @Test

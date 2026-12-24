@@ -59,6 +59,8 @@ import org.springframework.transaction.annotation.Transactional;
 public class CharacterRepository {
   private static final Table<?> ASSIGNMENT_OPERATIONS =
       DSL.table(DSL.name("entity_preseeded_actor_assignment_operations"));
+  private static final Table<?> ORDINARY_DEV_REFUSALS =
+      DSL.table(DSL.name("entity_ordinary_dev_assignment_refusals"));
   private static final Table<?> TENANT_IDENTITIES = DSL.table(DSL.name("entity_tenant_identities"));
   private static final Table<?> ROSTER_SNAPSHOTS =
       DSL.table(DSL.name("entity_canonical_gameplay_roster_snapshots"));
@@ -322,19 +324,12 @@ public class CharacterRepository {
       RuntimeAccountIdentityEvidence accountIdentityEvidence,
       String intentDigest,
       DevOperatorGrant grant) {
-    Objects.requireNonNull(grant, "grant");
-    if (request == null
-        || request.expectedTarget().fixturePolicySeal() != null
-        || evidence == null
+    requireOriginalOrder(request, grant);
+    if (evidence == null
         || evidence.fixtureSource() != null
         || accountIdentityEvidence == null
         || !DevOperatorAction.NAMESPACE.equals(accountIdentityEvidence.targetNamespace())
-        || grant.action().kind() != DevOperatorAction.Kind.ASSIGN_PRESEEDED
-        || !grant.action().targetOperationId().equals(request.assignmentUuid())
-        || !grant.action().targetAccountId().equals(request.canonicalAccountUuid())
-        || !grant.action().tenantId().equals(request.expectedTarget().canonicalTenantUuid())
-        || !grant.action().targetVersionId().equals(request.expectedTarget().canonicalVersionUuid())
-        || !grant.action().requestDigest().equals("sha256:" + intentDigest)) {
+        || !request.mutationIntentDigest().equals(intentDigest)) {
       throw new IllegalArgumentException("Exact original assignment order is required");
     }
     return assignPreseededActor(request, evidence, accountIdentityEvidence, intentDigest, grant);
@@ -607,6 +602,66 @@ public class CharacterRepository {
                 receipt,
                 stored.get(ORIGINAL_GRANT_DIGEST),
                 stored.get(ORIGINAL_GRANT_VALID_BEFORE)));
+  }
+
+  /** The original order that expired before this assignment created an actor. */
+  public record OrdinaryDevAssignmentRefusal(
+      String originalGrantDigest, long originalGrantValidBeforeEpochMillis) {
+    public OrdinaryDevAssignmentRefusal {
+      if (originalGrantDigest == null
+          || !originalGrantDigest.matches("sha256:[0-9a-f]{64}")
+          || originalGrantValidBeforeEpochMillis <= 0) {
+        throw new IllegalArgumentException("Exact original assignment order is required");
+      }
+    }
+  }
+
+  /** Reads a permanent refusal of this exact intent. Absence decides nothing. */
+  @Transactional(readOnly = true)
+  public Optional<OrdinaryDevAssignmentRefusal> readOrdinaryDevRefusalByIntent(
+      PreseededActorAssignmentRequest intent) {
+    Objects.requireNonNull(intent, "intent");
+    return dsl.select(ORIGINAL_GRANT_DIGEST, ORIGINAL_GRANT_VALID_BEFORE)
+        .from(ORDINARY_DEV_REFUSALS)
+        .where(ASSIGNMENT_UUID.eq(intent.assignmentUuid()))
+        .and(INTENT_DIGEST.eq(intent.mutationIntentDigest()))
+        .fetchOptional()
+        .map(stored ->
+            new OrdinaryDevAssignmentRefusal(
+                stored.get(ORIGINAL_GRANT_DIGEST), stored.get(ORIGINAL_GRANT_VALID_BEFORE)));
+  }
+
+  /**
+   * Refuses one expired order for good. The database waits for an assignment still in progress, then
+   * rejects this if the order is current or the actor exists. A repeated refusal changes nothing.
+   */
+  @Transactional
+  public void refuseOrdinaryDevAssignment(
+      PreseededActorAssignmentRequest intent, DevOperatorGrant grant) {
+    requireOriginalOrder(intent, grant);
+    dsl.insertInto(ORDINARY_DEV_REFUSALS)
+        .set(ASSIGNMENT_UUID, intent.assignmentUuid())
+        .set(INTENT_DIGEST, intent.mutationIntentDigest())
+        .set(ORIGINAL_GRANT_DIGEST, grant.digest())
+        .set(ORIGINAL_GRANT_VALID_BEFORE, grant.validBeforeEpochMillis())
+        .onConflict(ASSIGNMENT_UUID)
+        .doNothing()
+        .execute();
+  }
+
+  private static void requireOriginalOrder(
+      PreseededActorAssignmentRequest request, DevOperatorGrant grant) {
+    Objects.requireNonNull(grant, "grant");
+    if (request == null
+        || request.expectedTarget().fixturePolicySeal() != null
+        || grant.action().kind() != DevOperatorAction.Kind.ASSIGN_PRESEEDED
+        || !grant.action().targetOperationId().equals(request.assignmentUuid())
+        || !grant.action().targetAccountId().equals(request.canonicalAccountUuid())
+        || !grant.action().tenantId().equals(request.expectedTarget().canonicalTenantUuid())
+        || !grant.action().targetVersionId().equals(request.expectedTarget().canonicalVersionUuid())
+        || !grant.action().requestDigest().equals("sha256:" + request.mutationIntentDigest())) {
+      throw new IllegalArgumentException("Exact original assignment order is required");
+    }
   }
 
   /** Exact retained projection read; missing historical projections are never allocated here. */

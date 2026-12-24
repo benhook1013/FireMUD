@@ -162,6 +162,21 @@ final class AccountDevFirstWalkAssignmentOwner {
     return new Prepared(birth, action, request, retained);
   }
 
+  /**
+   * Finishes an assignment whose order expired while still held, before asking for a sign-in: the
+   * original one may have expired too, and Entity can only confirm or refuse, never assign here.
+   */
+  Prepared settleExpired(Prepared held) {
+    boolean expired =
+        held.existing()
+            .filter(r -> r.outcome() == DevOperatorCustody.Outcome.HELD)
+            .filter(r -> System.currentTimeMillis() >= r.validBeforeEpochMillis())
+            .isPresent();
+    if (!expired) return held;
+    operator.settleExpiredAssignment(held.action());
+    return prepare(held.action().operatorOperationId(), CHOICE);
+  }
+
   PreseededAssignmentOperationCodec.Result claimOrRead(String jwt, Prepared before) {
     AccountDevOperatorInvocation.requireCurrent();
     var after = prepare(before.action().operatorOperationId(), CHOICE);

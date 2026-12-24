@@ -91,7 +91,16 @@ final class AccountDevHumanIssuerManualFactory {
     issuer.requireDevOperatorComposition();
     var reauthentication =
         new AccountRecentReauthenticationService(
-            primary, accounts, generations, evidence, policy, transactions, clock, cryptography);
+            primary,
+            accounts,
+            generations,
+            evidence,
+            policy,
+            transactions,
+            clock,
+            cryptography,
+            abuse,
+            custody);
     return new Owners(actors, issuer, reauthentication);
   }
 
