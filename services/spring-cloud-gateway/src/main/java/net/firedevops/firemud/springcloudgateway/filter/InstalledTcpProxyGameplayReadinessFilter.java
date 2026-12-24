@@ -1,6 +1,5 @@
 package net.firedevops.firemud.springcloudgateway.filter;
 
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import net.firedevops.firemud.springcloudgateway.config.TcpProxyTlsListener;
 import net.firedevops.firemud.springcloudgateway.websocket.AuthenticatedGameplayWebSocketClient;
 import org.springframework.beans.factory.ObjectProvider;
@@ -23,9 +22,6 @@ public final class InstalledTcpProxyGameplayReadinessFilter implements WebFilter
   private final ObjectProvider<AuthenticatedGameplayWebSocketClient> clients;
   private final TcpProxyTlsListener listener;
 
-  @SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification = "Injected listener is a framework-owned singleton read at runtime.")
   public InstalledTcpProxyGameplayReadinessFilter(
       TcpProxyTrustPolicy trust,
       ObjectProvider<AuthenticatedGameplayWebSocketClient> clients,
