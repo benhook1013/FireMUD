@@ -1263,7 +1263,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 .isNotEmpty();
             assertThat(
                     protectedAccount.get("account_start_session_world_participation_settlements"))
-                .isEmpty();
+                .as("only the first-walk composition settles within the preparation itself")
+                .hasSize(firstWalk ? 1 : 0);
             assertThat(
                     repository.readExactExecution(identity.get()).operation().orElseThrow().state())
                 .isEqualTo(WorldCanonicalInstancePreparationRepository.ExecutionState.COMMITTED);
