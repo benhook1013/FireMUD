@@ -79,33 +79,37 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
   private static List<MethodDescriptor<?, ?>> expectedMethods(
       OrdinaryDevAuthoringPrivateServerFactory.Purpose purpose) {
     return switch (purpose) {
-      case WORLD -> List.of(
-          WorldMountedAuthoringTargetServiceGrpc.getVerifyMountedAuthoringTargetMethod(),
-          WorldAuthoredSourceIntakeServiceGrpc.getIntakeAuthoredWorldSourceMethod(),
-          WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeMethod(),
-          WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeByIdMethod(),
-          WorldAuthoredVersionIdentityServiceGrpc.getAssociateAuthoredWorldVersionMethod(),
-          WorldOriginalDraftGraphApplyServiceGrpc.getApplyOriginalDraftGraphMethod(),
-          WorldDraftTerminalReadServiceGrpc.getReadWorldDraftTerminalOutcomeMethod(),
-          WorldSelectedDraftPublicationFreezeServiceGrpc.getBeginVersionPublicationFreezeMethod(),
-          WorldSelectedDraftPublicationFreezeServiceGrpc
-              .getReadSelectedPublicationArtifactInventoryMethod(),
-          WorldSelectedOwnerInventoryReadServiceGrpc.getReadSelectedOwnerWorldInventoryMethod(),
-          WorldPublishedStartLocationReadServiceGrpc.getReadWorldPublishedStartLocationMethod(),
-          WorldPublicationTerminalCompletionServiceGrpc.getCompleteVersionPublicationMethod(),
-          WorldPublicationTerminalReadServiceGrpc.getReadPublicationTerminalMethod(),
-          WorldManagementServiceGrpc.getGetDraftDesignDigestMethod());
-      case GDS_TENANT_CREATION -> List.of(
-          TenantCreationServiceGrpc.getCreateAuthorizedTenantMethod(),
-          TenantCreationServiceGrpc.getCloseOriginalTenantCreationMethod());
-      case GDS_DRAFT_SOURCE_DELIVERY -> List.of(
-          DevInitialDraftSourceDeliveryServiceGrpc.getDeliverInitialDraftSourceMethod());
-      case GDS_SOURCE_READ -> List.of(
-          AuthoredWorldSourceReadServiceGrpc.getResolveAuthoredWorldSourceMethod(),
-          AuthoredWorldVersionStateServiceGrpc.getGetAuthoredWorldVersionStateMethod(),
-          OriginalTenantCreationOutcomeReadServiceGrpc
-              .getResolveOriginalTenantCreationOutcomeMethod(),
-          GameDesignDraftTerminalReadServiceGrpc.getReadGameDesignDraftTerminalOutcomeMethod());
+      case WORLD ->
+          List.of(
+              WorldMountedAuthoringTargetServiceGrpc.getVerifyMountedAuthoringTargetMethod(),
+              WorldAuthoredSourceIntakeServiceGrpc.getIntakeAuthoredWorldSourceMethod(),
+              WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeMethod(),
+              WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeByIdMethod(),
+              WorldAuthoredVersionIdentityServiceGrpc.getAssociateAuthoredWorldVersionMethod(),
+              WorldOriginalDraftGraphApplyServiceGrpc.getApplyOriginalDraftGraphMethod(),
+              WorldDraftTerminalReadServiceGrpc.getReadWorldDraftTerminalOutcomeMethod(),
+              WorldSelectedDraftPublicationFreezeServiceGrpc
+                  .getBeginVersionPublicationFreezeMethod(),
+              WorldSelectedDraftPublicationFreezeServiceGrpc
+                  .getReadSelectedPublicationArtifactInventoryMethod(),
+              WorldSelectedOwnerInventoryReadServiceGrpc.getReadSelectedOwnerWorldInventoryMethod(),
+              WorldPublishedStartLocationReadServiceGrpc.getReadWorldPublishedStartLocationMethod(),
+              WorldPublicationTerminalCompletionServiceGrpc.getCompleteVersionPublicationMethod(),
+              WorldPublicationTerminalReadServiceGrpc.getReadPublicationTerminalMethod(),
+              WorldManagementServiceGrpc.getGetDraftDesignDigestMethod());
+      case GDS_TENANT_CREATION ->
+          List.of(
+              TenantCreationServiceGrpc.getCreateAuthorizedTenantMethod(),
+              TenantCreationServiceGrpc.getCloseOriginalTenantCreationMethod());
+      case GDS_DRAFT_SOURCE_DELIVERY ->
+          List.of(DevInitialDraftSourceDeliveryServiceGrpc.getDeliverInitialDraftSourceMethod());
+      case GDS_SOURCE_READ ->
+          List.of(
+              AuthoredWorldSourceReadServiceGrpc.getResolveAuthoredWorldSourceMethod(),
+              AuthoredWorldVersionStateServiceGrpc.getGetAuthoredWorldVersionStateMethod(),
+              OriginalTenantCreationOutcomeReadServiceGrpc
+                  .getResolveOriginalTenantCreationOutcomeMethod(),
+              GameDesignDraftTerminalReadServiceGrpc.getReadGameDesignDraftTerminalOutcomeMethod());
     };
   }
 
