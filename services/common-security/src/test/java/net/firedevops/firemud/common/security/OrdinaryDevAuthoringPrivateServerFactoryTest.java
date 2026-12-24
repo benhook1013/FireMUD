@@ -16,6 +16,7 @@ import java.util.List;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.account.v1.AccountStartSessionAdmissionProtectionServiceGrpc;
+import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
@@ -59,7 +60,22 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
       try (var factories =
           mockConstruction(
               BoundedGrpcServerFactory.class,
-              (factory, context) -> when(factory.createServer()).thenReturn(server))) {
+              (factory, context) -> {
+                var arguments = context.arguments();
+                var actual = (GrpcRequestBytePolicy) arguments.get(5);
+                actual.requireExactlyRegistered(definitions(exact));
+                int maximum =
+                    switch (purpose) {
+                      case WORLD -> SelectedOwnerWorldInventoryReadEvidence.MAX_WIRE_BYTES;
+                      case GDS_TENANT_CREATION -> 4096;
+                      case GDS_DRAFT_SOURCE_DELIVERY ->
+                          DevInitialDraftSourceDeliveryGrpcCodec.MAX_REQUEST_WIRE_BYTES;
+                      case GDS_SOURCE_READ -> GrpcRequestBytePolicy.ORDINARY_MAXIMUM_BYTES;
+                    };
+                assertThat(actual.transportMaximumBytes()).isEqualTo(maximum);
+                assertThat(arguments.get(6)).isEqualTo(maximum);
+                when(factory.createServer()).thenReturn(server);
+              })) {
         assertThat(create(purpose, definitions(exact))).isSameAs(server);
         assertThatThrownBy(() -> create(purpose, definitions(unrelated)))
             .isInstanceOf(IllegalArgumentException.class)

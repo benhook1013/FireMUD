@@ -87,6 +87,7 @@ class DevOperatorActionTest {
     var terminal = new DevOperatorTerminal(action, DevOperatorCustody.Outcome.COMMITTED, REQUEST);
     byte[] exposed = terminal.receiptBytes();
     exposed[0] ^= 1;
+    assertThat(terminal.receiptBytes()).isEqualTo(REQUEST);
     assertThat(terminal.receiptDigest()).isEqualTo(action.requestDigest());
   }
 }
