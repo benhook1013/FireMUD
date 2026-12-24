@@ -15,6 +15,7 @@ import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.world.GrpcFirstWalkInstanceSourceClient;
 import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
+import net.firedevops.firemud.gamesession.client.OrdinaryLookClient;
 import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
 import org.jooq.DSLContext;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -182,6 +183,27 @@ class OrdinaryFirstWalkGameplayConfiguration {
                 requireRegistration,
                 REGION_IDLE_WAIT,
                 Clock.systemUTC()));
+  }
+
+  /** LOOK for the ordinary command owner; Game Logic answers it from World and Entity. */
+  @Bean(initMethod = "init", destroyMethod = "close")
+  OrdinaryGameplayLook firstWalkLook(
+      FirstWalkWorkload workload, DSLContext dsl, PinnedRedisClient firstWalkCoordinationRedis) {
+    var endpoints = new ServiceEndpointsProperties();
+    endpoints.setGameLogicService(
+        FirstWalkWorkload.endpoint("game-logic-service", FirstWalkPorts.GAME_LOGIC_LOOK));
+    var admissions =
+        new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
+            dsl,
+            firstWalkCoordinationRedis,
+            new CanonicalGameplayTenantGameplayTagRepository(dsl, NS, 1),
+            NS,
+            Clock.systemUTC());
+    return new OrdinaryGameplayLook(
+        admission ->
+            admissions.readMovementBinding(
+                admission.originalTransitionId(), NS, admission.finalSessionSha256()),
+        new OrdinaryLookClient(endpoints, workload.tls(), new GrpcChannelFactory()));
   }
 
   private static ServiceEndpointsProperties world(int port) {

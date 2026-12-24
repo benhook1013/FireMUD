@@ -427,6 +427,31 @@ public final class GrpcRequestBytePolicy {
     return new GrpcRequestBytePolicy(bounds);
   }
 
+  /** World's current room of one admitted first-walk player, asked for by Game Logic. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkWorldLook() {
+    return ordinaryFirstWalkLook(
+        net.firedevops.firemud.worldmanagement.v1.OrdinaryLookWorldServiceGrpc
+            .getReadOrdinaryLookRoomMethod());
+  }
+
+  /** Entity's part of one first-walk LOOK, asked for by Game Logic. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkEntityLook() {
+    return ordinaryFirstWalkLook(
+        net.firedevops.firemud.entitymanagement.v1.OrdinaryLookEntityServiceGrpc
+            .getReadOrdinaryLookGroundMethod());
+  }
+
+  /** Game Logic's first-walk LOOK, asked for by Game Session. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkGameLogicLook() {
+    return ordinaryFirstWalkLook(
+        net.firedevops.firemud.gamelogic.v1.OrdinaryLookServiceGrpc
+            .getResolveOrdinaryLookMethod());
+  }
+
+  private static GrpcRequestBytePolicy ordinaryFirstWalkLook(MethodDescriptor<?, ?> method) {
+    return new GrpcRequestBytePolicy(List.of(new MethodBound(method, 32 * 1024)));
+  }
+
   /** Game Session's read of the original movement dispatch, asked for by World before a move. */
   public static GrpcRequestBytePolicy ordinaryFirstWalkGameSessionMovementDispatch() {
     return new GrpcRequestBytePolicy(

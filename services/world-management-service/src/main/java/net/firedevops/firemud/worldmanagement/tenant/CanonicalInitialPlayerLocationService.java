@@ -223,6 +223,24 @@ public final class CanonicalInitialPlayerLocationService {
     return locationRepository.readInitialPlayerLocationRegion(selector, fixtureSeal(selection));
   }
 
+  /**
+   * Reads the current room of one admitted ordinary player. Like MOVE, it relies on the Entity
+   * receipt already checked by the retained placement; Game Logic reads Entity itself.
+   */
+  public Optional<WorldCanonicalInitialPlayerLocationRepository.OrdinaryLookRoom>
+      readOrdinaryLookRoom(
+          CanonicalInitialPlayerLocationRequest placement,
+          UUID expectedRegion,
+          String preferredLocale,
+          RoomService rooms) {
+    var selection = CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(placement);
+    if (selection.runOwnedFixture() || selection.playerCreatedOrigin() != null) {
+      throw new IllegalArgumentException("Ordinary LOOK requires a published assigned character");
+    }
+    return locationRepository.readOrdinaryLookRoom(
+        requestSelector(selection), trustedNamespace, expectedRegion, preferredLocale, rooms);
+  }
+
   /** Reads the starter room for the one current actor in an installed fixture. */
   public Optional<FixtureStartRoomView> readInstalledFixtureLookRoom(
       WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest,
