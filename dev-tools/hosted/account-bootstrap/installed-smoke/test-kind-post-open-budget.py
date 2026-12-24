@@ -7,7 +7,7 @@ from concurrent.futures import Future
 from importlib import import_module
 from pathlib import Path
 from threading import Event
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 bootstrap = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(bootstrap))
@@ -15,6 +15,7 @@ sys.path.insert(0, str(bootstrap.parents[1] / "smoke"))
 hold = import_module("kind_serial_hold")
 smoke = import_module("smoke_common")
 region = import_module("kind_installed_region_hold")
+coordination = import_module("kind_login_coordination_hold")
 
 
 class PostOpenBudgetTest(unittest.TestCase):
@@ -72,14 +73,53 @@ class PostOpenBudgetTest(unittest.TestCase):
                 patch.object(region.RetainedPod, "read"),
                 patch.object(region, "Thread", return_value=worker),
                 patch.object(region, "post_open_read_seconds", side_effect=expired),
+                patch.object(hold, "post_open_read_deadline", return_value=999e9),
                 patch.dict(region.os.environ, {"FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT": ""}),
                 self.assertRaises(RuntimeError) as caught,
                 region.serve_installed_region_hold(scope, Mock(), Mock(), owner, Mock(), Mock()),
             ):
                 raise original
             self.assertIs(caught.exception, original)
-            worker.join.assert_called_once_with(10)
+            self.assertEqual(worker.join.call_args_list, [call(10), call()])
             self.assertIn("Installed region owner did not release its scoped wait", original.__notes__)
+
+    def test_region_non_abandoning_join_requires_the_existing_absolute_deadline(self):
+        custody = Mock()
+        with (
+            patch.object(region, "Thread") as worker,
+            self.assertRaisesRegex(RuntimeError, "bounded post-OPEN receiver"),
+            region.serve_installed_region_hold(Mock(), Mock(), Mock(), Mock(), Mock(), custody),
+        ):
+            self.fail("unbounded region worker must not start")
+        worker.assert_not_called()
+        custody.assert_not_called()
+        with (
+            patch.object(coordination, "Thread") as receiver,
+            self.assertRaisesRegex(ValueError, "bounded post-OPEN receiver"),
+            coordination.serve_coordination_during_play(
+                Mock(), Mock(), exchange_seconds=12, wait_for_owner_completion=True,
+            ),
+        ):
+            self.fail("unbounded coordination worker must not start")
+        receiver.assert_not_called()
+
+    def test_bounded_coordination_receiver_never_abandons_an_active_exchange(self):
+        endpoint = Mock()
+        receiver = Mock()
+        receiver.is_alive.return_value = True
+        original = RuntimeError("owner callback primary")
+        with (
+            patch.object(coordination, "Thread", return_value=receiver),
+            patch.object(hold, "post_open_read_deadline", return_value=999e9),
+            self.assertRaises(RuntimeError) as caught,
+            coordination.serve_coordination_during_play(
+                endpoint, Mock(), exchange_seconds=12, wait_for_owner_completion=True,
+            ),
+        ):
+            raise original
+        self.assertIs(caught.exception, original)
+        self.assertEqual(receiver.join.call_args_list, [call(13), call()])
+        self.assertIn("Coordination receiver did not finish its held exchange", original.__notes__)
 
     def test_websocket_close_uses_remaining_budget_without_changing_uncapped_close(self):
         class Session:
