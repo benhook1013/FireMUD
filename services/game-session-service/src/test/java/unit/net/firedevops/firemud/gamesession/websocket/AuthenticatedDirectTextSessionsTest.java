@@ -205,6 +205,22 @@ class AuthenticatedDirectTextSessionsTest {
             beans.getBeanProvider(InitialGameplayLoginOwner.class),
             beans.getBeanProvider(DirectTextWorldSelectionService.class),
             beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class));
+    var retainedMenu = connection.menu;
+    var retainedJoin = connection.joinedFixture;
+    var retainedAdmission = connection.admittedFixture;
+    for (var type : List.of(TextCommandType.REALMS, TextCommandType.JOIN)) {
+      for (String selector : List.of("demo", "other")) {
+        var refusal =
+            receiver.receive(socket, new TextCommand(type, List.of(selector), type + " " + selector));
+        assertThat(refusal.commandResult().errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
+        assertThat(refusal.commandResult().errorMessage()).contains("original fixture PLAY");
+        assertThat(connection.menu).isSameAs(retainedMenu);
+        assertThat(connection.selectedScope).isSameAs(selection);
+        assertThat(connection.joinedFixture).isSameAs(retainedJoin);
+        assertThat(connection.admittedFixture).isSameAs(retainedAdmission);
+        assertThat(connection.hasFixtureAttempt()).isTrue();
+      }
+    }
     var logout = new TextCommand(TextCommandType.LOGOUT, List.of(), "LOGOUT");
     assertThat(
             connection.<Boolean>withLogin((original, result) -> {
