@@ -238,7 +238,7 @@ def run_command_plan(steps, executor, first_step_precondition=None, *, step_obse
         except BaseException as primary:
             try:
                 step_observer(label, "failed", round((time.monotonic() - started) * 1000))
-            except Exception as observer_error:
+            except Exception as observer_error:  # noqa: BLE001 -- diagnostics must not replace the primary failure
                 primary.add_note(f"Step observer failed ({type(observer_error).__name__})")
             raise
         else:
