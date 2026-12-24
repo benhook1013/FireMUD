@@ -11,15 +11,18 @@ import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.PublishRequest;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Account's side of the reviewed Draft commit. Account reserves the exact original operation before
- * dispatch and decides the outcome only from Game Design's and World's durable results, never from
- * the reply. The reserved operation is the only retained state, so a repeated operator call with
- * the same operation ID always continues the same commit.
+ * Account's side of the reviewed Draft commit and its separate publication. Account reserves the
+ * exact original operation before dispatch and decides the outcome only from Game Design's and
+ * World's durable results, never from the reply. The reserved operation is the only retained state,
+ * so a repeated operator call with the same operation ID always continues the same commit. A
+ * publication likewise has one outcome: the settlement Account recorded after reading both owners'
+ * terminals.
  */
 final class AccountDevReviewedDraftPhase {
   private static final Logger LOG = LoggerFactory.getLogger(AccountDevReviewedDraftPhase.class);
@@ -33,10 +36,20 @@ final class AccountDevReviewedDraftPhase {
 
   record Result(UUID commitOperationId, UUID commitId, Outcome outcome) {}
 
+  enum PublishOutcome {
+    PUBLISHED,
+    ABORTED,
+    /** Still open. Repeat the same operation; never start another one. */
+    UNRESOLVED
+  }
+
+  record PublishResult(UUID publishOperationId, String publishRequestId, PublishOutcome outcome) {}
+
   private final AccountControlUiActorService actors;
   private final AccountHostedTermsService terms;
   private final AccountDevReviewedDraftClient gameDesign;
   private final AccountDraftTerminalReconciliationService reconciliation;
+  private final AccountPublicationAuthorizationRepository publications;
 
   AccountDevReviewedDraftPhase(
       boolean enabled,
@@ -44,12 +57,14 @@ final class AccountDevReviewedDraftPhase {
       AccountControlUiActorService actors,
       AccountHostedTermsService terms,
       AccountDevReviewedDraftClient gameDesign,
-      AccountDraftTerminalReconciliationService reconciliation) {
+      AccountDraftTerminalReconciliationService reconciliation,
+      AccountPublicationAuthorizationRepository publications) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) throw unavailable();
     this.actors = Objects.requireNonNull(actors);
     this.terms = Objects.requireNonNull(terms);
     this.gameDesign = Objects.requireNonNull(gameDesign);
     this.reconciliation = Objects.requireNonNull(reconciliation);
+    this.publications = Objects.requireNonNull(publications);
   }
 
   /** The caller has already authenticated the creator and re-read this settled initial Draft. */
@@ -88,6 +103,41 @@ final class AccountDevReviewedDraftPhase {
           unknown.getStatus().getCode());
     }
     return settle(original);
+  }
+
+  /** Publishes a committed Draft only on this separate request; committing never leads here. */
+  PublishResult publish(
+      String creatorJwt,
+      DevInitialDraftCreationReceipt initial,
+      UUID commitOperationId,
+      UUID publishOperationId) {
+    var committed =
+        retained(new ProposalRequest(commitOperationId, initial))
+            .orElseThrow(AccountDevReviewedDraftPhase::unavailable);
+    if (settle(committed).outcome() != Outcome.COMMITTED) throw unavailable();
+    var request = new PublishRequest(publishOperationId, committed);
+    var prior = outcome(request);
+    if (prior.outcome() != PublishOutcome.UNRESOLVED) return prior;
+    try {
+      gameDesign.publish(request, creatorJwt);
+    } catch (StatusRuntimeException unknown) {
+      LOG.warn(
+          "Reviewed Draft publication {} has an unknown reply ({}); reading its settlement",
+          publishOperationId,
+          unknown.getStatus().getCode());
+    }
+    return outcome(request);
+  }
+
+  private PublishResult outcome(PublishRequest request) {
+    var tenant = request.committed().reviewed().target().canonicalTenantId();
+    return new PublishResult(
+        request.publishOperationId(),
+        request.publishRequestId(),
+        publications
+            .readSettledWorldOutcome(tenant, request.publishRequestId())
+            .map(PublishOutcome::valueOf)
+            .orElse(PublishOutcome.UNRESOLVED));
   }
 
   private Optional<CommitRequest> retained(ProposalRequest request) {

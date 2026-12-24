@@ -2076,6 +2076,24 @@ class VersionPublishCommandServiceImplTest {
   }
 
   @Test
+  void selectedPublicationReachesNoOwnerWithoutItsPendingReservedOperation() {
+    var fixture = selectedPublishFixture(8);
+    when(publishAttemptRepository.requirePublicationPending(fixture.attempt())).thenReturn(null);
+    assertThrows(
+        IllegalStateException.class,
+        () -> service.reconcileFullVersionPublishMechanics(fixture.request()));
+    when(publishAttemptRepository.requirePublicationPending(fixture.attempt()))
+        .thenThrow(new IllegalStateException("PUBLICATION_OPERATION_SEALED_OR_CHANGED"));
+    assertThrows(
+        RuntimeException.class,
+        () -> service.reconcileFullVersionPublishMechanics(fixture.request()));
+
+    org.mockito.Mockito.verifyNoInteractions(
+        publishGateService, assetExportService, publishedReleaseBundleService);
+    verify(publishAttemptService, never()).markFullVersionFailed(any(), any(), any());
+  }
+
+  @Test
   void privateMechanicsUsesDurablySelectedVersionWithoutSequenceReservation() {
     SelectedPublishFixture fixture = selectedPublishFixture(8);
     Version version = fixture.version();

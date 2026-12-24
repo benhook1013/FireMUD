@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.PublishRequest;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
@@ -84,6 +85,34 @@ class DevReviewedDraftGrpcCodecTest {
         DevReviewedDraftGrpcCodec.verifyResponse(
             request, DevReviewedDraftGrpcCodec.toResponse(otherFence)));
     refused(() -> commit(UUID.randomUUID(), UUID.randomUUID()));
+  }
+
+  @Test
+  void publishRoundTripsWithStableIdentitiesBoundToItsCommittedOperation() {
+    var committed = commit(initial.request().action().actorAccountId(), UUID.randomUUID());
+    var publish = UUID.randomUUID();
+    var request = new PublishRequest(publish, committed);
+    var decoded =
+        DevReviewedDraftGrpcCodec.fromRequest(DevReviewedDraftGrpcCodec.toRequest(request));
+    // A repeat derives the same identities, so every owner sees the same operation again.
+    assertThat(decoded.digest()).isEqualTo(request.digest());
+    assertThat(decoded.publishRequestId()).isEqualTo(request.publishRequestId());
+    var intakes = new java.util.HashSet<UUID>();
+    for (var owner : DraftCommitBinding.Owner.values()) {
+      assertThat(decoded.intakeRequestId(owner)).isEqualTo(request.intakeRequestId(owner));
+      intakes.add(request.intakeRequestId(owner));
+    }
+    assertThat(intakes).hasSize(DraftCommitBinding.Owner.values().length);
+    DevReviewedDraftGrpcCodec.verifyResponse(
+        request, DevReviewedDraftGrpcCodec.toResponse(decoded));
+
+    var other = new PublishRequest(UUID.randomUUID(), committed);
+    assertThat(other.digest()).isNotEqualTo(request.digest());
+    refused(() ->
+        DevReviewedDraftGrpcCodec.verifyResponse(
+            request, DevReviewedDraftGrpcCodec.toResponse(other)));
+    refused(() -> new PublishRequest(operation, committed));
+    refused(() -> new PublishRequest(reviewed.commitId(), committed));
   }
 
   @Test

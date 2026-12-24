@@ -2,7 +2,6 @@ package net.firedevops.firemud.accountservice.service.session;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.mock;
 
 import io.grpc.CallOptions;
 import io.grpc.Channel;
@@ -22,6 +21,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -35,6 +35,8 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.accountservice.authordraft.AccountDraftTerminalReconciliationService;
 import net.firedevops.firemud.accountservice.service.session.AccountDevReviewedDraftPhase.Outcome;
+import net.firedevops.firemud.accountservice.service.session.AccountDevReviewedDraftPhase.PublishOutcome;
+import net.firedevops.firemud.automationscripting.sourceintake.OrdinaryDevAutomationPublicationRegistration;
 import net.firedevops.firemud.common.account.sourceintake.AccountSelectedOwnerIntakeWorldClosureAuthorizationGrpcClient;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
@@ -60,11 +62,14 @@ import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.publication.AccountPublicationAuthorizationReadClient;
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionReadClient;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
+import net.firedevops.firemud.common.security.OrdinaryDevPrivateListener;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
 import net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeClient;
 import net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeGrpcCodec;
+import net.firedevops.firemud.entitymanagement.sourceintake.OrdinaryDevEntityPublicationRegistration;
+import net.firedevops.firemud.gamedesign.model.VersionLifecycleState;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
 import net.firedevops.firemud.gamedesign.repository.AccountAuthorizedTenantCreationRepository;
 import net.firedevops.firemud.gamedesign.repository.DevInitialDraftCreationRepository;
@@ -73,22 +78,34 @@ import net.firedevops.firemud.gamedesign.repository.GameTenantCreationOriginalOu
 import net.firedevops.firemud.gamedesign.repository.GameTenantCreationRepository;
 import net.firedevops.firemud.gamedesign.repository.VersionRepository;
 import net.firedevops.firemud.gamedesign.service.impl.DevInitialDraftCreationService;
+import net.firedevops.firemud.gamedesign.service.impl.OrdinaryDevGdsPublicationRegistration;
 import net.firedevops.firemud.gamedesign.service.impl.OrdinaryDevGdsReviewedDraftRegistration;
 import net.firedevops.firemud.gamedesign.service.impl.OrdinaryDevGdsSourceReadRegistration;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
+import net.firedevops.firemud.gamelogic.sourceintake.OrdinaryDevGameLogicPublicationRegistration;
 import net.firedevops.firemud.test.TestContainerImages;
-import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
+import net.firedevops.firemud.worldmanagement.repository.GenerationRuleRepository;
+import net.firedevops.firemud.worldmanagement.repository.RegionRepository;
+import net.firedevops.firemud.worldmanagement.repository.RoomExitRepository;
+import net.firedevops.firemud.worldmanagement.repository.RoomRepository;
+import net.firedevops.firemud.worldmanagement.repository.WorldEntitySpawnBindingRepository;
+import net.firedevops.firemud.worldmanagement.repository.ZoneRepository;
+import net.firedevops.firemud.worldmanagement.service.impl.WorldDraftDesignDigestServiceImpl;
 import net.firedevops.firemud.worldmanagement.tenant.WorldPlayableDevAuthoringManualFactory;
 import net.firedevops.firemud.worldmanagement.tenant.WorldPlayableDevAuthoringRegistration;
 import org.flywaydb.core.Flyway;
+import org.flywaydb.database.postgresql.PostgreSQLConfigurationExtension;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
+import org.jooq.impl.DataSourceConnectionProvider;
+import org.jooq.impl.DefaultConfiguration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.boot.jooq.autoconfigure.SpringTransactionProvider;
 import org.springframework.boot.ssl.SslManagerBundle;
 import org.springframework.boot.ssl.pem.PemSslStoreBundle;
 import org.springframework.boot.ssl.pem.PemSslStoreDetails;
@@ -105,18 +122,22 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * Commits the reviewed two-room world through the actual playable-dev listeners of all three
- * owners, over mTLS and real databases. The creator, legal, environment and signer inputs come from
- * the controlled Account fixture, and the initial Draft's operator grant is controlled; this proves
- * the commit phase, not creator sign-in or installation.
+ * Commits and separately publishes the reviewed two-room world through the actual playable-dev
+ * listeners of all six owners, over mTLS and real databases. The creator, legal, environment and
+ * signer inputs come from the controlled Account fixture, and the initial Draft's operator grant is
+ * controlled; this proves the two phases, not creator sign-in or installation.
  */
 @Testcontainers(disabledWithoutDocker = true)
 @SuppressWarnings("resource")
-class DevReviewedDraftCommitPostgresIntegrationTest {
+class DevReviewedDraftPhasesPostgresIntegrationTest {
   private static final String NAMESPACE = "playable-dev";
   private static final String ACCOUNT_SERVICE = "account-service";
   private static final String GDS_SERVICE = "game-design-service";
   private static final String WORLD_SERVICE = "world-management-service";
+  private static final String GAME_LOGIC_SERVICE = "game-logic-service";
+  private static final String ENTITY_SERVICE = "entity-management-service";
+  private static final String AUTOMATION_SERVICE = "automation-scripting-service";
+  private static final String ASSET_ORIGIN = "https://assets.example.test/assets";
   private static final String DIGEST = "sha256:" + "a".repeat(64);
   private static final Network NETWORK = Network.newNetwork();
 
@@ -126,6 +147,11 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
 
   @Container
   static final PostgreSQLContainer<?> WORLD =
+      new PostgreSQLContainer<>(TestContainerImages.postgres());
+
+  /** Game Logic, Entity and Automation keep separate schemas here. */
+  @Container
+  static final PostgreSQLContainer<?> CONTENT_OWNERS =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Container
@@ -141,11 +167,14 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
 
   @TempDir Path temporary;
   private final List<AutoCloseable> resources = new ArrayList<>();
-  private final AtomicBoolean loseCommitReply = new AtomicBoolean();
-  private final AtomicReference<Runnable> beforeCommit = new AtomicReference<>(() -> {});
+  private final AtomicBoolean loseReply = new AtomicBoolean();
+  private final AtomicReference<Runnable> beforePhase = new AtomicReference<>(() -> {});
   private GenuineWorldSourceProofPki pki;
   private Store gameDesign;
   private Store world;
+  private Store gameLogic;
+  private Store entity;
+  private Store automation;
   private AccountControlUiOriginalOrderFixture account;
   private DevInitialDraftCreationReceipt initial;
   private String creator;
@@ -155,7 +184,13 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
   private String worldAddress;
   private String accountOrderAddress;
   private String gdsReadAddress;
+  private String accountPublicationAddress;
+  private String gdsPublicationAddress;
+  private String gameLogicAddress;
+  private String entityAddress;
+  private String automationAddress;
   private Server worldServer;
+  private Server entityServer;
 
   @BeforeEach
   void composeActualOwners() throws Exception {
@@ -164,8 +199,16 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
     gdsReadAddress = freeAddress();
     worldAddress = freeAddress();
     accountOrderAddress = freeAddress();
+    accountPublicationAddress = freeAddress();
+    gdsPublicationAddress = freeAddress();
+    gameLogicAddress = freeAddress();
+    entityAddress = freeAddress();
+    automationAddress = freeAddress();
     gameDesign = store(GD, "game-design");
     world = store(WORLD, "world-management");
+    gameLogic = store(CONTENT_OWNERS, "game-logic");
+    entity = store(CONTENT_OWNERS, "entity-management");
+    automation = store(CONTENT_OWNERS, "automation-scripting");
     var tenant = UUID.randomUUID();
     account =
         new AccountControlUiOriginalOrderFixture(
@@ -208,6 +251,7 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
             signedIn.sources().terms,
             signedIn.sources().fences,
             signedIn.sources().manager));
+    startPublicationOwners(signedIn);
     var reviewed =
         OrdinaryDevGdsReviewedDraftRegistration.createUnstarted(
             true,
@@ -222,6 +266,12 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
             gameDesign.transactions(),
             worldAddress,
             accountOrderAddress,
+            new OrdinaryDevGdsReviewedDraftRegistration.PublicationInputs(
+                accountPublicationAddress,
+                gameLogicAddress,
+                entityAddress,
+                automationAddress,
+                ASSET_ORIGIN),
             pki.client(GDS_SERVICE));
     resources.add(reviewed);
     start(reviewed.server());
@@ -245,13 +295,110 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
             signedIn.actors(),
             signedIn.sources().terms,
             new AccountDevReviewedDraftClient(
-                ClientInterceptors.intercept(gdsChannel, commitFaults())),
+                ClientInterceptors.intercept(gdsChannel, phaseFaults())),
             new AccountDraftTerminalReconciliationService(
                 signedIn.sources().fences,
                 signedIn.sources().manager,
                 gdsTerminal,
                 worldTerminal,
-                NAMESPACE));
+                NAMESPACE),
+            new AccountPublicationAuthorizationRepository(signedIn.sources().dsl));
+  }
+
+  private void startPublicationOwners(AccountControlUiOriginalOrderFixture.IssuedCreator signedIn)
+      throws Exception {
+    startOwned(
+        AccountDevPublicationRegistration.createUnstarted(
+            true,
+            NAMESPACE,
+            accountPublicationAddress,
+            keys(ACCOUNT_SERVICE),
+            trust(ACCOUNT_SERVICE),
+            logging(),
+            metrics(),
+            tracing(),
+            signedIn.actors(),
+            account.registry(),
+            signedIn.sources().terms,
+            signedIn.sources().fences,
+            signedIn.sources().dsl,
+            signedIn.sources().manager,
+            Clock.systemUTC(),
+            new AccountDevPublicationRegistration.OwnerEndpoints(
+                gdsPublicationAddress,
+                gameLogicAddress,
+                worldAddress,
+                entityAddress,
+                automationAddress),
+            pki.client(ACCOUNT_SERVICE)));
+    startOwned(
+        OrdinaryDevGdsPublicationRegistration.createUnstarted(
+            true,
+            NAMESPACE,
+            gdsPublicationAddress,
+            keys(GDS_SERVICE),
+            trust(GDS_SERVICE),
+            logging(),
+            metrics(),
+            tracing(),
+            gameDesign.dsl(),
+            gameDesign.transactions(),
+            accountPublicationAddress,
+            pki.client(GDS_SERVICE)));
+    startOwned(
+        OrdinaryDevGameLogicPublicationRegistration.createUnstarted(
+            true,
+            NAMESPACE,
+            gameLogicAddress,
+            keys(GAME_LOGIC_SERVICE),
+            trust(GAME_LOGIC_SERVICE),
+            logging(),
+            metrics(),
+            tracing(),
+            gameLogic.dsl(),
+            gameLogic.transactions(),
+            new SimpleMeterRegistry(),
+            accountPublicationAddress,
+            gdsPublicationAddress,
+            pki.client(GAME_LOGIC_SERVICE)));
+    entityServer = startOwned(entityListener());
+    startOwned(
+        OrdinaryDevAutomationPublicationRegistration.createUnstarted(
+            true,
+            NAMESPACE,
+            automationAddress,
+            keys(AUTOMATION_SERVICE),
+            trust(AUTOMATION_SERVICE),
+            logging(),
+            metrics(),
+            tracing(),
+            automation.dsl(),
+            new SimpleMeterRegistry(),
+            accountPublicationAddress,
+            worldAddress,
+            pki.client(AUTOMATION_SERVICE)));
+  }
+
+  private OrdinaryDevPrivateListener entityListener() throws Exception {
+    return OrdinaryDevEntityPublicationRegistration.createUnstarted(
+        true,
+        NAMESPACE,
+        entityAddress,
+        keys(ENTITY_SERVICE),
+        trust(ENTITY_SERVICE),
+        logging(),
+        metrics(),
+        tracing(),
+        entity.dsl(),
+        new SimpleMeterRegistry(),
+        accountPublicationAddress,
+        worldAddress,
+        pki.client(ENTITY_SERVICE));
+  }
+
+  private Server startOwned(OrdinaryDevPrivateListener listener) throws Exception {
+    resources.add(listener);
+    return start(listener.server());
   }
 
   @AfterEach
@@ -308,12 +455,12 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
     deliverSource();
     var operation = UUID.randomUUID();
     var reviewed = phase.prepare(initial, operation);
-    loseCommitReply.set(true);
+    loseReply.set(true);
 
     assertThat(phase.commit(creator, initial, operation, reviewed.digest()).outcome())
         .isEqualTo(Outcome.COMMITTED);
 
-    assertThat(loseCommitReply).isFalse();
+    assertThat(loseReply).isFalse();
     assertCommitted(reviewed);
   }
 
@@ -323,7 +470,7 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
     var operation = UUID.randomUUID();
     var reviewed = phase.prepare(initial, operation);
     // World stops only after Account has reserved the operation and begins the commit call.
-    beforeCommit.set(() -> worldServer.shutdownNow());
+    beforePhase.set(() -> worldServer.shutdownNow());
 
     assertThat(phase.commit(creator, initial, operation, reviewed.digest()).outcome())
         .isEqualTo(Outcome.UNRESOLVED);
@@ -339,6 +486,99 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
     assertThat(result.outcome()).isEqualTo(Outcome.COMMITTED);
     assertThat(retained(operation).canonicalBytes()).isEqualTo(held.canonicalBytes());
     assertCommitted(reviewed);
+  }
+
+  @Test
+  void publishesTheCommittedWorldOnlyWhenAskedAndOnlyOnce() throws Exception {
+    deliverSource();
+    var commit = UUID.randomUUID();
+    var publish = UUID.randomUUID();
+    assertThatThrownBy(() -> phase.publish(creator, initial, commit, publish))
+        .isInstanceOf(IllegalStateException.class);
+    commit(commit);
+    // Committing leaves the Draft unpublished until this separate request.
+    assertNothingPublished();
+    assertThat(phase.publish("not-a-current-creator", initial, commit, publish).outcome())
+        .isEqualTo(PublishOutcome.UNRESOLVED);
+    assertThat(gameDesign.count("published_release_bundle")).isZero();
+
+    var published = phase.publish(creator, initial, commit, publish);
+    assertThat(published.outcome()).isEqualTo(PublishOutcome.PUBLISHED);
+    assertPublished();
+
+    // A settled publication is read back, even without a usable sign-in.
+    assertThat(phase.publish("not-a-current-creator", initial, commit, publish))
+        .isEqualTo(published);
+    // Another operation cannot publish the same Version again.
+    assertThat(phase.publish(creator, initial, commit, UUID.randomUUID()).outcome())
+        .isEqualTo(PublishOutcome.UNRESOLVED);
+    assertPublished();
+  }
+
+  @Test
+  void aLostPublishReplyIsSettledFromAccountsRecordInTheSameCall() throws Exception {
+    deliverSource();
+    var commit = UUID.randomUUID();
+    commit(commit);
+    loseReply.set(true);
+
+    assertThat(phase.publish(creator, initial, commit, UUID.randomUUID()).outcome())
+        .isEqualTo(PublishOutcome.PUBLISHED);
+
+    assertThat(loseReply).isFalse();
+    assertPublished();
+  }
+
+  @Test
+  void anInterruptedPublicationContinuesWithTheSameOperation() throws Exception {
+    deliverSource();
+    var commit = UUID.randomUUID();
+    var publish = UUID.randomUUID();
+    commit(commit);
+    // Entity stops after Account has ordered the publication and World has frozen the Version.
+    entityServer.shutdownNow();
+
+    assertThat(phase.publish(creator, initial, commit, publish).outcome())
+        .isEqualTo(PublishOutcome.UNRESOLVED);
+    assertThat(gameDesign.count("published_release_bundle")).isZero();
+
+    entityServer = startOwned(entityListener());
+    var result = phase.publish(creator, initial, commit, publish);
+    for (int retry = 0; retry < 30 && result.outcome() == PublishOutcome.UNRESOLVED; retry++) {
+      TimeUnit.MILLISECONDS.sleep(500);
+      result = phase.publish(creator, initial, commit, publish);
+    }
+    assertThat(result.outcome()).isEqualTo(PublishOutcome.PUBLISHED);
+    assertPublished();
+  }
+
+  private void commit(UUID operation) {
+    var reviewed = phase.prepare(initial, operation);
+    assertThat(phase.commit(creator, initial, operation, reviewed.digest()).outcome())
+        .isEqualTo(Outcome.COMMITTED);
+  }
+
+  private void assertNothingPublished() {
+    assertThat(gameDesign.count("published_release_bundle")).isZero();
+    assertThat(gameDesign.count("game_design_publication_operation")).isZero();
+    assertThat(accountCount("account_selected_publication_authorizations")).isZero();
+  }
+
+  private void assertPublished() {
+    assertThat(gameDesign.count("published_release_bundle")).isEqualTo(1);
+    assertThat(gameDesign.count("game_design_publication_operation")).isEqualTo(1);
+    assertThat(accountCount("account_selected_publication_authorizations")).isEqualTo(1);
+    assertThat(accountCount("account_selected_publication_settlements")).isEqualTo(1);
+    var version =
+        new VersionRepository(gameDesign.dsl())
+            .findByCanonicalTenantIdAndCanonicalVersionId(
+                initial.target().canonicalTenantId(), initial.target().canonicalVersionId())
+            .orElseThrow();
+    assertThat(version.getVersionState()).isEqualTo(VersionLifecycleState.PUBLISHED);
+  }
+
+  private int accountCount(String table) {
+    return account.receivingSources().dsl.fetchCount(DSL.table(table));
   }
 
   /** The dedicated listener admits only Account, and only a credential for this exact call. */
@@ -463,22 +703,33 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
   private Server worldListener() throws Exception {
     var tls = pki.client(WORLD_SERVICE);
     var factory = new GrpcChannelFactory();
+    // Draft reads and publication reads live on separate private listeners of the same owners.
+    var publication = endpoints();
+    publication.setAccountService(accountPublicationAddress);
+    publication.setGameDesignService(gdsPublicationAddress);
     var order = opened(new DraftCommitOrderReadClient(endpoints(), tls, factory, NAMESPACE));
     var version = opened(new AuthoredWorldVersionStateClient(endpoints(), tls, factory, NAMESPACE));
     var source = opened(new AuthoredWorldSourceClient(endpoints(), tls, factory, NAMESPACE));
+    var selection =
+        opened(new AuthoredDraftPublishSelectionReadClient(publication, tls, factory, NAMESPACE));
+    var heldPublication =
+        opened(new AccountPublicationAuthorizationReadClient(publication, tls, factory, NAMESPACE));
+    var heldOwnerIntake =
+        opened(
+            new AccountSelectedOwnerIntakeWorldClosureAuthorizationGrpcClient(
+                publication, tls, factory, NAMESPACE));
+    var terminal =
+        opened(new GameDesignPublicationTerminalClient(publication, tls, factory, NAMESPACE));
     order.init();
     version.init();
     source.init();
-    // Publication-only clients stay unopened: this phase must never reach them.
+    selection.init();
+    heldPublication.init();
+    heldOwnerIntake.init();
+    terminal.init();
     var clients =
         new WorldPlayableDevAuthoringManualFactory.OwnerClients(
-            order,
-            new AuthoredDraftPublishSelectionReadClient(endpoints(), tls, factory, NAMESPACE),
-            version,
-            new AccountPublicationAuthorizationReadClient(endpoints(), tls, factory, NAMESPACE),
-            new AccountSelectedOwnerIntakeWorldClosureAuthorizationGrpcClient(
-                endpoints(), tls, factory, NAMESPACE),
-            new GameDesignPublicationTerminalClient(endpoints(), tls, factory, NAMESPACE));
+            order, selection, version, heldPublication, heldOwnerIntake, terminal);
     return WorldPlayableDevAuthoringRegistration.createUnstarted(
         true,
         NAMESPACE,
@@ -490,7 +741,13 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
         initial.source().worldSlug(),
         world.dsl(),
         world.transactions(),
-        mock(WorldDraftDesignDigestService.class),
+        new WorldDraftDesignDigestServiceImpl(
+            new RegionRepository(world.dsl()),
+            new ZoneRepository(world.dsl()),
+            new RoomRepository(world.dsl()),
+            new RoomExitRepository(world.dsl()),
+            new GenerationRuleRepository(world.dsl()),
+            new WorldEntitySpawnBindingRepository(world.dsl())),
         new ObjectMapper(),
         clients,
         source,
@@ -530,17 +787,17 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
     return client;
   }
 
-  private ClientInterceptor commitFaults() {
+  private ClientInterceptor phaseFaults() {
     return new ClientInterceptor() {
       @Override
       public <Q, R> ClientCall<Q, R> interceptCall(
           MethodDescriptor<Q, R> method, CallOptions options, Channel next) {
         var call = next.newCall(method, options);
-        if (!DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod()
-            .getFullMethodName()
-            .equals(method.getFullMethodName())) return call;
-        beforeCommit.getAndSet(() -> {}).run();
-        if (!loseCommitReply.compareAndSet(true, false)) return call;
+        if (!DevReviewedDraftPhaseServiceGrpc.SERVICE_NAME.equals(method.getServiceName())) {
+          return call;
+        }
+        beforePhase.getAndSet(() -> {}).run();
+        if (!loseReply.compareAndSet(true, false)) return call;
         return new ForwardingClientCall.SimpleForwardingClientCall<>(call) {
           @Override
           public void start(Listener<R> listener, Metadata headers) {
@@ -632,17 +889,27 @@ class DevReviewedDraftCommitPostgresIntegrationTest {
             .dataSource(data)
             .schemas(schema)
             .defaultSchema(schema)
-            .table("flyway_schema_history")
+            .table("flyway_schema_history_" + service.replace('-', '_'))
             .placeholders(Map.of("serviceSchema", schema));
-    if ("world-management".equals(service)) {
+    if (!"game-design".equals(service)) {
       flyway.locations(migrations(service + "-service"), migrations("common-saga") + "/saga");
     } else {
       flyway.locations(migrations(service + "-service"));
     }
+    if ("entity-management".equals(service)) {
+      // Its concurrent index builds cannot run under a transactional migration lock.
+      flyway
+          .getConfigurationExtension(PostgreSQLConfigurationExtension.class)
+          .setTransactionalLock(false);
+    }
     flyway.load().migrate();
-    return new Store(
-        DSL.using(new TransactionAwareDataSourceProxy(data), SQLDialect.POSTGRES),
-        new DataSourceTransactionManager(data));
+    // As Spring Boot configures it: a jOOQ transaction joins the owner's current transaction.
+    var transactions = new DataSourceTransactionManager(data);
+    var configuration = new DefaultConfiguration();
+    configuration.set(SQLDialect.POSTGRES);
+    configuration.set(new DataSourceConnectionProvider(new TransactionAwareDataSourceProxy(data)));
+    configuration.set(new SpringTransactionProvider(transactions));
+    return new Store(DSL.using(configuration), transactions);
   }
 
   private static String migrations(String module) {

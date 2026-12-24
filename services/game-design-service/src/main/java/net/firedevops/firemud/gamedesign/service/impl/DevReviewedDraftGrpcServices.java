@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamedesign.service.impl;
 import io.grpc.Context;
 import io.grpc.Contexts;
 import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
@@ -12,9 +13,13 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.util.List;
+import java.util.UUID;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftPhaseCredentials;
+import net.firedevops.firemud.gamedesign.v1.DevCommittedDraftPublishRequest;
+import net.firedevops.firemud.gamedesign.v1.DevCommittedDraftPublishResponse;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftCommitRequest;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftCommitResponse;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
@@ -24,7 +29,7 @@ import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Account-only receivers for the reviewed proposal and its credential-bound commit. */
+/** Account-only receivers for the reviewed proposal and its credential-bound commit and publish. */
 final class DevReviewedDraftGrpcServices {
   private static final Logger LOG = LoggerFactory.getLogger(DevReviewedDraftGrpcServices.class);
   private static final Status REFUSED =
@@ -84,25 +89,60 @@ final class DevReviewedDraftGrpcServices {
         observer.onError(Status.INVALID_ARGUMENT.asRuntimeException());
         return;
       }
-      final String creator;
-      try {
-        if (credential == null) throw new IllegalArgumentException("Phase credential required");
-        creator =
-            credential.creatorCredentialFor(
-                DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod(),
-                request.operationId(),
-                request.digest());
-      } catch (IllegalArgumentException denied) {
-        observer.onError(Status.UNAUTHENTICATED.asRuntimeException());
-        return;
-      }
-      respond(
+      phase(
           observer,
-          () -> {
+          credential,
+          DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod(),
+          request.operationId(),
+          request.digest(),
+          creator -> {
             owner.commit(request, creator);
             return DevReviewedDraftGrpcCodec.toResponse(request);
           });
     }
+
+    @Override
+    public void publishCommittedDraft(
+        DevCommittedDraftPublishRequest wire,
+        StreamObserver<DevCommittedDraftPublishResponse> observer) {
+      var credential = DevReviewedDraftPhaseCredentials.CONTEXT_KEY.get();
+      final DevReviewedDraftGrpcCodec.PublishRequest request;
+      try {
+        request = DevReviewedDraftGrpcCodec.fromRequest(wire);
+      } catch (IllegalArgumentException malformed) {
+        observer.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+        return;
+      }
+      phase(
+          observer,
+          credential,
+          DevReviewedDraftPhaseServiceGrpc.getPublishCommittedDraftMethod(),
+          request.publishOperationId(),
+          request.digest(),
+          creator -> {
+            owner.publish(request, creator);
+            return DevReviewedDraftGrpcCodec.toResponse(request);
+          });
+    }
+  }
+
+  /** Releases the creator credential only to the exact method, operation and request it names. */
+  private static <T> void phase(
+      StreamObserver<T> observer,
+      DevReviewedDraftPhaseCredentials.Credential credential,
+      MethodDescriptor<?, ?> method,
+      UUID operation,
+      String digest,
+      Function<String, T> phase) {
+    final String creator;
+    try {
+      if (credential == null) throw new IllegalArgumentException("Phase credential required");
+      creator = credential.creatorCredentialFor(method, operation, digest);
+    } catch (IllegalArgumentException denied) {
+      observer.onError(Status.UNAUTHENTICATED.asRuntimeException());
+      return;
+    }
+    respond(observer, () -> phase.apply(creator));
   }
 
   private static final class PhaseCredential implements ServerInterceptor {

@@ -222,6 +222,19 @@ final class AccountDevAuthoringPhaseDriver {
         selectedJwt, requireExactSettled(selectedJwt, supplied), commitOperationId, reviewedDigest);
   }
 
+  /** A separate decision after commit, with its own operation. */
+  AccountDevReviewedDraftPhase.PublishResult publishCommittedDraft(
+      String selectedJwt,
+      DevInitialDraftCreationReceipt supplied,
+      UUID commitOperationId,
+      UUID publishOperationId) {
+    return reviewedDraft.publish(
+        selectedJwt,
+        requireExactSettled(selectedJwt, supplied),
+        commitOperationId,
+        publishOperationId);
+  }
+
   private DevInitialDraftCreationReceipt requireExactSettled(
       String selectedJwt, DevInitialDraftCreationReceipt supplied) {
     outsideSql();

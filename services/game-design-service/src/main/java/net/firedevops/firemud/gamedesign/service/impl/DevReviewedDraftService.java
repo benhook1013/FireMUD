@@ -6,11 +6,13 @@ import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpc
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.PublishRequest;
 import net.firedevops.firemud.common.authoring.DraftBaseReference;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityClient;
 import net.firedevops.firemud.gamedesign.draft.DevReviewedDraftProposal;
 import net.firedevops.firemud.gamedesign.draft.DraftCommitCoordinatorRepository;
+import net.firedevops.firemud.gamedesign.draft.GameDesignDraftTerminalOutcome;
 import net.firedevops.firemud.gamedesign.draft.GameDesignReviewedBaseEvidence;
 import net.firedevops.firemud.gamedesign.draft.GameDesignReviewedBaseRepository;
 import net.firedevops.firemud.gamedesign.draft.GameDesignWorldSourceCommitService;
@@ -21,9 +23,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Proposes and commits the one fixed playable-dev World. Game Design is the only source of the
- * proposal: a commit rebuilds it from current owner evidence and refuses anything different, so
- * Account's authorization cannot introduce content of its own.
+ * Proposes, commits and publishes the one fixed playable-dev World. Game Design is the only source
+ * of the proposal: a commit rebuilds it from current owner evidence and refuses anything different,
+ * so Account's authorization cannot introduce content of its own.
  */
 final class DevReviewedDraftService {
   private final DevInitialDraftCreationService drafts;
@@ -32,6 +34,7 @@ final class DevReviewedDraftService {
   private final GameDesignReviewedBaseRepository reviewedBases;
   private final DraftCommitCoordinatorRepository coordinator;
   private final GameDesignWorldSourceCommitService commits;
+  private final OrdinaryDevOneShotPublication publication;
   private final TransactionTemplate write;
 
   DevReviewedDraftService(
@@ -43,6 +46,7 @@ final class DevReviewedDraftService {
       GameDesignReviewedBaseRepository reviewedBases,
       DraftCommitCoordinatorRepository coordinator,
       GameDesignWorldSourceCommitService commits,
+      OrdinaryDevOneShotPublication publication,
       PlatformTransactionManager transactions) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) {
       throw new IllegalArgumentException("Explicit playable-dev reviewed Draft owner required");
@@ -53,6 +57,7 @@ final class DevReviewedDraftService {
     this.reviewedBases = Objects.requireNonNull(reviewedBases);
     this.coordinator = Objects.requireNonNull(coordinator);
     this.commits = Objects.requireNonNull(commits);
+    this.publication = Objects.requireNonNull(publication);
     write = new TransactionTemplate(Objects.requireNonNull(transactions));
     write.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     write.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -87,6 +92,18 @@ final class DevReviewedDraftService {
       sources.claimReviewed(binding, base);
     });
     commits.commit(request.original(), creatorCredential);
+  }
+
+  /** Publishes only what this exact operation committed; a commit alone never reaches here. */
+  void publish(PublishRequest request, String creatorCredential) {
+    outsideSql();
+    if (commits
+        .readOriginalTerminal(request.committed().original())
+        .filter(terminal -> terminal.result() == GameDesignDraftTerminalOutcome.Result.COMMITTED)
+        .isEmpty()) {
+      throw new IllegalStateException("Committed reviewed Draft unavailable");
+    }
+    publication.publish(request, creatorCredential);
   }
 
   private DraftCommitBinding propose(ProposalRequest request, GameDesignReviewedBaseEvidence base) {

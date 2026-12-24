@@ -8,6 +8,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.gamedesign.v1.DevCommittedDraftPublishRequest;
+import net.firedevops.firemud.gamedesign.v1.DevCommittedDraftPublishResponse;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftCommitRequest;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftCommitResponse;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalRequest;
@@ -29,7 +31,11 @@ public final class DevReviewedDraftGrpcCodec {
   public static final int MAX_COMMIT_REQUEST_WIRE_BYTES =
       MAX_ACCOUNT_BINDING_BYTES + DevInitialDraftCreationGrpcCodec.MAX_RECEIPT_BYTES + 256;
   public static final int MAX_COMMIT_RESPONSE_WIRE_BYTES = 512;
+  public static final int MAX_PUBLISH_REQUEST_WIRE_BYTES = MAX_COMMIT_REQUEST_WIRE_BYTES + 64;
+  public static final int MAX_PUBLISH_RESPONSE_WIRE_BYTES = MAX_COMMIT_RESPONSE_WIRE_BYTES;
   private static final String COMMIT_DIGEST_SCHEMA = "playable-dev-reviewed-draft-commit/v1";
+  private static final String PUBLISH_DIGEST_SCHEMA = "playable-dev-committed-draft-publish/v1";
+  private static final String PUBLISH_INTAKE_SCHEMA = "playable-dev-committed-draft-intake/v1";
 
   private DevReviewedDraftGrpcCodec() {}
 
@@ -73,6 +79,41 @@ public final class DevReviewedDraftGrpcCodec {
     private static DraftCommitBinding reviewed(DraftAuthorizationFenceBinding original) {
       return DraftCommitBinding.fromStored(
           new String(original.gameDesignBinding(), StandardCharsets.UTF_8), original.inputDigest());
+    }
+  }
+
+  /**
+   * One operator publish operation over one committed Draft. Every owner identity below follows
+   * from the operation, so a repeated call always continues the same publication.
+   */
+  public record PublishRequest(UUID publishOperationId, CommitRequest committed) {
+    public PublishRequest {
+      Objects.requireNonNull(committed, "committed");
+      requireOperation(publishOperationId, committed.initial());
+      var reviewed = committed.reviewed();
+      if (List.of(
+              committed.operationId(),
+              committed.original().fenceId(),
+              reviewed.requestId(),
+              reviewed.commitId())
+          .contains(publishOperationId)) throw invalid();
+    }
+
+    public String publishRequestId() {
+      return "playable-dev-publish-" + publishOperationId;
+    }
+
+    /** The stable intake identity for one participating owner of the committed content. */
+    public UUID intakeRequestId(DraftCommitBinding.Owner owner) {
+      return UUID.nameUUIDFromBytes(
+          DevOperatorAction.frame(PUBLISH_INTAKE_SCHEMA, digest(), owner.name()));
+    }
+
+    /** Binds a creator credential to this operation and the complete committed operation. */
+    public String digest() {
+      return DevOperatorAction.sha256(
+          DevOperatorAction.frame(
+              PUBLISH_DIGEST_SCHEMA, publishOperationId.toString(), committed.digest()));
     }
   }
 
@@ -158,6 +199,43 @@ public final class DevReviewedDraftGrpcCodec {
 
   public static void verifyResponse(CommitRequest request, DevReviewedDraftCommitResponse wire) {
     if (!toResponse(request).equals(closed(wire, MAX_COMMIT_RESPONSE_WIRE_BYTES))) throw invalid();
+  }
+
+  public static DevCommittedDraftPublishRequest toRequest(PublishRequest request) {
+    var committed = request.committed();
+    return closed(
+        DevCommittedDraftPublishRequest.newBuilder()
+            .setSchemaVersion(1)
+            .setPublishOperationId(request.publishOperationId().toString())
+            .setCanonicalInitialReceipt(ByteString.copyFrom(committed.initial().canonicalBytes()))
+            .setCanonicalAccountBinding(ByteString.copyFrom(committed.original().canonicalBytes()))
+            .build(),
+        MAX_PUBLISH_REQUEST_WIRE_BYTES);
+  }
+
+  public static PublishRequest fromRequest(DevCommittedDraftPublishRequest wire) {
+    closed(wire, MAX_PUBLISH_REQUEST_WIRE_BYTES);
+    if (wire.getSchemaVersion() != 1) throw invalid();
+    return new PublishRequest(
+        WorldAuthoredVersionIdentityEvidence.parseUuid(wire.getPublishOperationId()),
+        new CommitRequest(
+            receipt(wire.getCanonicalInitialReceipt()),
+            DraftAuthorizationFenceBinding.fromStored(
+                wire.getCanonicalAccountBinding().toByteArray())));
+  }
+
+  public static DevCommittedDraftPublishResponse toResponse(PublishRequest request) {
+    return closed(
+        DevCommittedDraftPublishResponse.newBuilder()
+            .setSchemaVersion(1)
+            .setPublishOperationId(request.publishOperationId().toString())
+            .setRequestDigest(request.digest())
+            .build(),
+        MAX_PUBLISH_RESPONSE_WIRE_BYTES);
+  }
+
+  public static void verifyResponse(PublishRequest request, DevCommittedDraftPublishResponse wire) {
+    if (!toResponse(request).equals(closed(wire, MAX_PUBLISH_RESPONSE_WIRE_BYTES))) throw invalid();
   }
 
   private static void requireOperation(UUID operation, DevInitialDraftCreationReceipt initial) {

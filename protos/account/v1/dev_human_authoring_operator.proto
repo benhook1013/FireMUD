@@ -17,6 +17,10 @@ service DevHumanAuthoringOperatorService {
   // Commits only the exact reviewed proposal. The same operation id recovers its original result.
   rpc CommitReviewedDraft(DevHumanCommitReviewedDraftRequest)
       returns (DevHumanCommitReviewedDraftResponse);
+  // Publishes a committed Draft; never implied by a commit. The same operation id and the same
+  // primary request id continue an interrupted publication.
+  rpc PublishCommittedDraft(DevHumanPublishCommittedDraftRequest)
+      returns (DevHumanPublishCommittedDraftResponse);
 }
 
 // Repeated fields retain duplicate occurrence visibility. Human primary inputs are transient.
@@ -107,4 +111,19 @@ message DevHumanCommitReviewedDraftResponse {
   // COMMITTED, ABORTED, or UNRESOLVED. Retry UNRESOLVED with the same operation id.
   repeated string outcome = 3;
   repeated string commit_id = 4;
+}
+
+message DevHumanPublishCommittedDraftRequest {
+  repeated int32 schema_version = 1;
+  repeated DevHumanPrimary primary = 2;
+  repeated bytes initial_draft_receipt = 3;
+  repeated string commit_operation_id = 4;
+  repeated string publish_operation_id = 5;
+}
+message DevHumanPublishCommittedDraftResponse {
+  repeated int32 schema_version = 1;
+  repeated string publish_operation_id = 2;
+  // PUBLISHED, ABORTED, or UNRESOLVED. Retry UNRESOLVED with the same operation id.
+  repeated string outcome = 3;
+  repeated string publish_request_id = 4;
 }

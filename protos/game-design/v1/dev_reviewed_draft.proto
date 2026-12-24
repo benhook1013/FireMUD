@@ -16,6 +16,9 @@ service DevReviewedDraftProposalService {
 // protected metadata bound to this method, operation and request digest.
 service DevReviewedDraftPhaseService {
   rpc CommitReviewedDraft(DevReviewedDraftCommitRequest) returns (DevReviewedDraftCommitResponse);
+  // Publishes only the Version this exact committed operation produced.
+  rpc PublishCommittedDraft(DevCommittedDraftPublishRequest)
+      returns (DevCommittedDraftPublishResponse);
 }
 
 message DevReviewedDraftProposalRequest {
@@ -40,5 +43,19 @@ message DevReviewedDraftCommitRequest {
 message DevReviewedDraftCommitResponse {
   int32 schema_version = 1;
   string commit_operation_id = 2;
+  string request_digest = 3;
+}
+
+message DevCommittedDraftPublishRequest {
+  int32 schema_version = 1;
+  string publish_operation_id = 2;
+  bytes canonical_initial_receipt = 3;
+  // Account's original authorization for the commit it already settled as COMMITTED.
+  bytes canonical_account_binding = 4;
+}
+// Acknowledgement only. Account decides the outcome from its own durable settlement.
+message DevCommittedDraftPublishResponse {
+  int32 schema_version = 1;
+  string publish_operation_id = 2;
   string request_digest = 3;
 }

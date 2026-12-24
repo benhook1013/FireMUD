@@ -60,7 +60,13 @@ final class GenuineWorldSourceProofPki {
                     new JcaContentSignerBuilder("SHA256withRSA").build(keys.getPrivate())));
     ca = pem(root.resolve("ca.pem"), certificate);
     for (var service :
-        java.util.List.of("account-service", "game-design-service", "world-management-service")) {
+        java.util.List.of(
+            "account-service",
+            "game-design-service",
+            "world-management-service",
+            "game-logic-service",
+            "entity-management-service",
+            "automation-scripting-service")) {
       servers.put(service, issue(root, namespace, service, true, keys, certificate));
       clients.put(service, issue(root, namespace, service, false, keys, certificate));
     }

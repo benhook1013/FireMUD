@@ -262,7 +262,7 @@ public final class WorldPlayableDevAuthoringManualFactory {
                 }),
         scoped(
             ownerInventory,
-            Set.of("entity-management-service", "game-logic-service"),
+            Set.of("entity-management-service", "automation-scripting-service"),
             raw ->
                 raw instanceof ReadSelectedOwnerWorldInventoryRequest r
                     && target.matches(

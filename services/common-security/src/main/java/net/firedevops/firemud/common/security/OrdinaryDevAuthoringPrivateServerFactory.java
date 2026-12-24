@@ -23,6 +23,7 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
+import net.firedevops.firemud.common.grpc.OrdinaryDevPublicationRequestPolicies;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import org.springframework.grpc.server.ServerBuilderCustomizer;
 
@@ -34,7 +35,12 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     GDS_DRAFT_SOURCE_DELIVERY,
     GDS_SOURCE_READ,
     GDS_REVIEWED_DRAFT,
-    ACCOUNT_DRAFT_ORDER
+    ACCOUNT_DRAFT_ORDER,
+    ACCOUNT_PUBLICATION,
+    GDS_PUBLICATION,
+    GAME_LOGIC_PUBLICATION,
+    ENTITY_PUBLICATION,
+    AUTOMATION_PUBLICATION
   }
 
   private static final Pattern ADDRESS =
@@ -96,12 +102,17 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
           case GDS_SOURCE_READ -> GrpcRequestBytePolicy.ordinaryDevGdsSourceReads();
           case GDS_REVIEWED_DRAFT -> GrpcRequestBytePolicy.ordinaryDevGdsReviewedDraft();
           case ACCOUNT_DRAFT_ORDER -> GrpcRequestBytePolicy.ordinaryDevAccountDraftOrder();
+          case ACCOUNT_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.account();
+          case GDS_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.gameDesign();
+          case GAME_LOGIC_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.gameLogic();
+          case ENTITY_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.entity();
+          case AUTOMATION_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.automation();
         };
-    // Only these two purposes carry a creator credential in protected metadata; every other
+    // Only these purposes carry a creator credential in protected metadata; every other
     // private listener keeps the transport's smaller default.
     List<ServerBuilderCustomizer<NettyServerBuilder>> customizers =
         switch (purpose) {
-          case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER ->
+          case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION ->
               List.of(builder ->
                   builder.maxInboundMetadataSize(
                       DevReviewedDraftPhaseCredentials.MAX_METADATA_BYTES));

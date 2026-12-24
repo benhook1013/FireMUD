@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -18,9 +19,11 @@ import net.firedevops.firemud.accountservice.authordraft.AccountDraftTerminalRec
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository.Settlement;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
 import net.firedevops.firemud.accountservice.service.session.AccountDevReviewedDraftPhase.Outcome;
+import net.firedevops.firemud.accountservice.service.session.AccountDevReviewedDraftPhase.PublishOutcome;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.PublishRequest;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
@@ -37,6 +40,8 @@ class AccountDevReviewedDraftPhaseTest {
       mock(AccountDevReviewedDraftClient.class);
   private final AccountDraftTerminalReconciliationService owners =
       mock(AccountDraftTerminalReconciliationService.class);
+  private final AccountPublicationAuthorizationRepository publications =
+      mock(AccountPublicationAuthorizationRepository.class);
   private final AccountDevReviewedDraftPhase phase = phase(true, "playable-dev");
   private final DevInitialDraftCreationReceipt initial = DevInitialDraftReceiptFixture.create();
   private final UUID operation = UUID.randomUUID();
@@ -115,9 +120,58 @@ class AccountDevReviewedDraftPhaseTest {
     verifyNoInteractions(gameDesign);
   }
 
+  @Test
+  void publishesNothingUntilTheDraftHasCommitted() {
+    var publish = UUID.randomUUID();
+    when(actors.readRetainedOriginalDraft(operation))
+        .thenReturn(Optional.empty())
+        .thenReturn(Optional.of(original.original()));
+    when(owners.reconcile(operation))
+        .thenReturn(Optional.of(Settlement.PENDING))
+        .thenReturn(Optional.of(Settlement.FAILED_NONPUBLICATION));
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+      assertThatThrownBy(() -> phase.publish(CREATOR, initial, operation, publish))
+          .isInstanceOf(IllegalStateException.class);
+    }
+
+    verifyNoInteractions(gameDesign, publications);
+  }
+
+  @Test
+  void aPublicationIsDecidedOnlyByAccountsSettlementAndNeverResentOnceSettled() {
+    var publish = new PublishRequest(UUID.randomUUID(), original);
+    when(actors.readRetainedOriginalDraft(operation)).thenReturn(Optional.of(original.original()));
+    when(owners.reconcile(operation)).thenReturn(Optional.of(Settlement.COMMITTED));
+    // First call: a lost reply with nothing settled. Second: a good reply, still not settled.
+    org.mockito.Mockito.doThrow(Status.UNAVAILABLE.asRuntimeException())
+        .doNothing()
+        .when(gameDesign)
+        .publish(publish, CREATOR);
+    when(publications.readSettledWorldOutcome(
+            initial.target().canonicalTenantId(), publish.publishRequestId()))
+        .thenReturn(Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty())
+        .thenReturn(Optional.of("PUBLISHED"));
+
+    for (var expected :
+        List.of(PublishOutcome.UNRESOLVED, PublishOutcome.UNRESOLVED, PublishOutcome.PUBLISHED)) {
+      var result = phase.publish(CREATOR, initial, operation, publish.publishOperationId());
+      assertThat(result.outcome()).isEqualTo(expected);
+      assertThat(result.publishRequestId()).isEqualTo(publish.publishRequestId());
+    }
+
+    verify(gameDesign, times(2)).publish(publish, CREATOR);
+  }
+
   private AccountDevReviewedDraftPhase phase(boolean enabled, String namespace) {
     return new AccountDevReviewedDraftPhase(
-        enabled, namespace, actors, mock(AccountHostedTermsService.class), gameDesign, owners);
+        enabled,
+        namespace,
+        actors,
+        mock(AccountHostedTermsService.class),
+        gameDesign,
+        owners,
+        publications);
   }
 
   private CommitRequest original() {

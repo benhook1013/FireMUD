@@ -23,6 +23,8 @@ import net.firedevops.firemud.account.v1.DevHumanInitialDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanPrepareReviewedDraftRequest;
 import net.firedevops.firemud.account.v1.DevHumanPrepareReviewedDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanPrimary;
+import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftRequest;
+import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
@@ -75,6 +77,8 @@ final class AccountDevHumanOperatorRpcRegistration {
                 DevHumanAuthoringOperatorServiceGrpc.getPrepareReviewedDraftMethod()
                     .getFullMethodName(),
                 DevHumanAuthoringOperatorServiceGrpc.getCommitReviewedDraftMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getPublishCommittedDraftMethod()
                     .getFullMethodName()));
     factory.addService(ServerInterceptors.interceptForward(service, gate));
     return factory.createServer();
@@ -302,6 +306,41 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .addCommitOperationId(result.commitOperationId().toString())
                 .addOutcome(result.outcome().name())
                 .addCommitId(result.commitId().toString())
+                .build());
+        out.onCompleted();
+      } catch (RuntimeException unresolved) {
+        unavailable(out);
+      }
+    }
+
+    @Override
+    public void publishCommittedDraft(
+        DevHumanPublishCommittedDraftRequest wire,
+        StreamObserver<DevHumanPublishCommittedDraftResponse> out) {
+      if (!authorized(out)) return;
+      final DevInitialDraftCreationReceipt initial;
+      final AccountControlUiIssuanceService.Request login;
+      final UUID commit;
+      final UUID publish;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        initial = initialReceipt(single(wire.getInitialDraftReceiptList()));
+        commit = commitOperation(single(wire.getCommitOperationIdList()), initial);
+        publish = uuid(single(wire.getPublishOperationIdList()));
+        if (publish.equals(commit)) throw invalid();
+        login = selected(primary(single(wire.getPrimaryList())), initial.request());
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var result = runner.publishCommittedDraft(login, initial, commit, publish);
+        out.onNext(
+            DevHumanPublishCommittedDraftResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addPublishOperationId(result.publishOperationId().toString())
+                .addOutcome(result.outcome().name())
+                .addPublishRequestId(result.publishRequestId())
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {

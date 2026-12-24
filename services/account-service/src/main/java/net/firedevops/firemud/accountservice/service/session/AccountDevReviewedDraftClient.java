@@ -1,14 +1,18 @@
 package net.firedevops.firemud.accountservice.service.session;
 
+import io.grpc.CallCredentials;
 import io.grpc.Channel;
 import io.grpc.CompositeCallCredentials;
+import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.PublishRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftPhaseCredentials;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
@@ -25,6 +29,8 @@ final class AccountDevReviewedDraftClient {
   // Covers Game Design's own three bounded five-second owner calls and its short transactions.
   private static final long COMMIT_DEADLINE_SECONDS = 45;
   private static final long PROPOSAL_DEADLINE_SECONDS = 20;
+  // A publication calls every owner in turn, each with its own bounded deadline.
+  private static final long PUBLISH_DEADLINE_SECONDS = 180;
   private final DevReviewedDraftProposalServiceGrpc.DevReviewedDraftProposalServiceBlockingStub
       proposals;
   private final DevReviewedDraftPhaseServiceGrpc.DevReviewedDraftPhaseServiceBlockingStub phases;
@@ -62,13 +68,11 @@ final class AccountDevReviewedDraftClient {
     outsideSql();
     var wire = DevReviewedDraftGrpcCodec.toRequest(request);
     var credentials =
-        new CompositeCallCredentials(
-            new GrpcServerPeerIdentityCallCredentials(GDS),
-            DevReviewedDraftPhaseCredentials.forCall(
-                DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod(),
-                request.operationId(),
-                request.digest(),
-                creatorCredential));
+        credentials(
+            DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod(),
+            request.operationId(),
+            request.digest(),
+            creatorCredential);
     try {
       DevReviewedDraftGrpcCodec.verifyResponse(
           request,
@@ -79,6 +83,35 @@ final class AccountDevReviewedDraftClient {
     } catch (StatusRuntimeException failure) {
       throw sanitized(failure);
     }
+  }
+
+  /** As with commit, the reply only acknowledges; Account's own settlement decides the outcome. */
+  void publish(PublishRequest request, String creatorCredential) {
+    outsideSql();
+    var wire = DevReviewedDraftGrpcCodec.toRequest(request);
+    var credentials =
+        credentials(
+            DevReviewedDraftPhaseServiceGrpc.getPublishCommittedDraftMethod(),
+            request.publishOperationId(),
+            request.digest(),
+            creatorCredential);
+    try {
+      DevReviewedDraftGrpcCodec.verifyResponse(
+          request,
+          phases
+              .withCallCredentials(credentials)
+              .withDeadlineAfter(PUBLISH_DEADLINE_SECONDS, TimeUnit.SECONDS)
+              .publishCommittedDraft(wire));
+    } catch (StatusRuntimeException failure) {
+      throw sanitized(failure);
+    }
+  }
+
+  private static CallCredentials credentials(
+      MethodDescriptor<?, ?> method, UUID operation, String digest, String creatorCredential) {
+    return new CompositeCallCredentials(
+        new GrpcServerPeerIdentityCallCredentials(GDS),
+        DevReviewedDraftPhaseCredentials.forCall(method, operation, digest, creatorCredential));
   }
 
   private static StatusRuntimeException sanitized(StatusRuntimeException failure) {

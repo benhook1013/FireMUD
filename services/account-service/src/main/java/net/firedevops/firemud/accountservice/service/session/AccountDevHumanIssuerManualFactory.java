@@ -184,7 +184,8 @@ final class AccountDevHumanIssuerManualFactory {
                   owners.actors(),
                   terms,
                   new AccountDevReviewedDraftClient(reviewed),
-                  reconciliation),
+                  reconciliation,
+                  new AccountPublicationAuthorizationRepository(dsl)),
               dsl,
               transactions);
       var runner =

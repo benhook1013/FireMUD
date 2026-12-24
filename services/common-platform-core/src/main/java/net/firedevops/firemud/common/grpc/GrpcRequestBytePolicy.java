@@ -208,17 +208,20 @@ public final class GrpcRequestBytePolicy {
                 maximum)));
   }
 
-  /** Explicit private Account-only reviewed Draft proposal and its credential-bound commit. */
+  /** Private Account-only reviewed Draft proposal and its credential-bound commit and publish. */
   public static GrpcRequestBytePolicy ordinaryDevGdsReviewedDraft() {
     return new GrpcRequestBytePolicy(
-        DevReviewedDraftGrpcCodec.MAX_COMMIT_REQUEST_WIRE_BYTES,
+        DevReviewedDraftGrpcCodec.MAX_PUBLISH_REQUEST_WIRE_BYTES,
         List.of(
             new MethodBound(
                 DevReviewedDraftProposalServiceGrpc.getPrepareReviewedDraftMethod(),
                 DevReviewedDraftGrpcCodec.MAX_PROPOSAL_REQUEST_WIRE_BYTES),
             new MethodBound(
                 DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod(),
-                DevReviewedDraftGrpcCodec.MAX_COMMIT_REQUEST_WIRE_BYTES)));
+                DevReviewedDraftGrpcCodec.MAX_COMMIT_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                DevReviewedDraftPhaseServiceGrpc.getPublishCommittedDraftMethod(),
+                DevReviewedDraftGrpcCodec.MAX_PUBLISH_REQUEST_WIRE_BYTES)));
   }
 
   /** Original Draft order callbacks: Game Design claims it and World reads the held order. */

@@ -200,6 +200,18 @@ final class AccountDevHumanAuthoringPhaseRunner {
         token -> phases.commitReviewedDraft(token, initial, commitOperationId, reviewedDigest));
   }
 
+  AccountDevReviewedDraftPhase.PublishResult publishCommittedDraft(
+      AccountControlUiIssuanceService.Request selectedSignIn,
+      DevInitialDraftCreationReceipt initial,
+      UUID commitOperationId,
+      UUID publishOperationId) {
+    return selectedInitial(
+        selectedSignIn,
+        initial,
+        token ->
+            phases.publishCommittedDraft(token, initial, commitOperationId, publishOperationId));
+  }
+
   private <T> T selectedInitial(
       AccountControlUiIssuanceService.Request selectedSignIn,
       DevInitialDraftCreationReceipt initial,
