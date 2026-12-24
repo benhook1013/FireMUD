@@ -41,6 +41,37 @@ public final class CanonicalInitialPlayerLocationManualFactory {
         false);
   }
 
+  /** Placement for {@code playable-dev}: a new hold or location needs the current registration. */
+  public static Components createFirstWalk(
+      String trustedNamespace,
+      DSLContext dsl,
+      PlatformTransactionManager transactionManager,
+      WorldCanonicalInstanceAssociationRepository associationRepository,
+      WorldFirstWalkInstallationRegistry firstWalkRegistry,
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tlsProperties,
+      GrpcChannelFactory channelFactory)
+      throws SSLException, IOException {
+    return compose(
+        trustedNamespace,
+        dsl,
+        transactionManager,
+        associationRepository,
+        endpoints,
+        tlsProperties,
+        channelFactory,
+        false,
+        firstWalkGuard(trustedNamespace, firstWalkRegistry));
+  }
+
+  private static WorldFirstWalkConsumerGuard firstWalkGuard(
+      String trustedNamespace, WorldFirstWalkInstallationRegistry registry) {
+    if (!WorldFirstWalkInstallationArtifact.NAMESPACE.equals(trustedNamespace)) {
+      throw new IllegalArgumentException("First-walk World exists only in playable-dev");
+    }
+    return new WorldFirstWalkConsumerGuard(registry);
+  }
+
   public static Components create(
       String trustedNamespace,
       DSLContext dsl,
@@ -50,6 +81,29 @@ public final class CanonicalInitialPlayerLocationManualFactory {
       CommonGrpcClientProperties tlsProperties,
       GrpcChannelFactory channelFactory,
       boolean fixtureOnly)
+      throws SSLException, IOException {
+    return compose(
+        trustedNamespace,
+        dsl,
+        transactionManager,
+        associationRepository,
+        endpoints,
+        tlsProperties,
+        channelFactory,
+        fixtureOnly,
+        null);
+  }
+
+  private static Components compose(
+      String trustedNamespace,
+      DSLContext dsl,
+      PlatformTransactionManager transactionManager,
+      WorldCanonicalInstanceAssociationRepository associationRepository,
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tlsProperties,
+      GrpcChannelFactory channelFactory,
+      boolean fixtureOnly,
+      WorldFirstWalkConsumerGuard firstWalk)
       throws SSLException, IOException {
     Objects.requireNonNull(dsl, "dsl");
     Objects.requireNonNull(transactionManager, "transactionManager");
@@ -61,11 +115,17 @@ public final class CanonicalInitialPlayerLocationManualFactory {
         new WorldCanonicalInstanceLifecycleReadRepository(
             dsl, transactionManager, associationRepository);
     WorldCanonicalInitialAdmissionHoldRepository holdRepository =
-        new WorldCanonicalInitialAdmissionHoldRepository(
-            dsl, transactionManager, associationRepository, lifecycleRepository);
+        firstWalk != null
+            ? WorldCanonicalInitialAdmissionHoldRepository.forFirstWalk(
+                dsl, transactionManager, associationRepository, lifecycleRepository, firstWalk)
+            : new WorldCanonicalInitialAdmissionHoldRepository(
+                dsl, transactionManager, associationRepository, lifecycleRepository);
     WorldCanonicalInitialPlayerLocationRepository locationRepository =
-        new WorldCanonicalInitialPlayerLocationRepository(
-            dsl, transactionManager, lifecycleRepository);
+        firstWalk != null
+            ? WorldCanonicalInitialPlayerLocationRepository.forFirstWalk(
+                dsl, transactionManager, lifecycleRepository, firstWalk)
+            : new WorldCanonicalInitialPlayerLocationRepository(
+                dsl, transactionManager, lifecycleRepository);
     EntityPreseededActorAssignmentReceiptClient entityClient =
         new EntityPreseededActorAssignmentReceiptClient(
             endpoints, tlsProperties, channelFactory, trustedNamespace);
@@ -123,7 +183,44 @@ public final class CanonicalInitialPlayerLocationManualFactory {
       CommonGrpcClientProperties tlsProperties,
       GrpcChannelFactory channelFactory)
       throws IOException {
-    var movement = new WorldPlayerMovementRepository(dsl, transactionManager);
+    return bindMovement(
+        trustedNamespace,
+        new WorldPlayerMovementRepository(dsl, transactionManager),
+        locationOwner,
+        endpoints,
+        tlsProperties,
+        channelFactory);
+  }
+
+  /** Movement for {@code playable-dev}: a new move needs the current registration. */
+  public static MovementBinding createFirstWalkMovement(
+      String trustedNamespace,
+      DSLContext dsl,
+      PlatformTransactionManager transactionManager,
+      WorldFirstWalkInstallationRegistry firstWalkRegistry,
+      CanonicalInitialPlayerLocationService locationOwner,
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tlsProperties,
+      GrpcChannelFactory channelFactory)
+      throws IOException {
+    return bindMovement(
+        trustedNamespace,
+        WorldPlayerMovementRepository.forFirstWalk(
+            dsl, transactionManager, firstWalkGuard(trustedNamespace, firstWalkRegistry)),
+        locationOwner,
+        endpoints,
+        tlsProperties,
+        channelFactory);
+  }
+
+  private static MovementBinding bindMovement(
+      String trustedNamespace,
+      WorldPlayerMovementRepository movement,
+      CanonicalInitialPlayerLocationService locationOwner,
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tlsProperties,
+      GrpcChannelFactory channelFactory)
+      throws IOException {
     Objects.requireNonNull(locationOwner, "locationOwner");
     var dispatch =
         new CanonicalMovementDispatchClient(
