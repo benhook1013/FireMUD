@@ -210,21 +210,30 @@ const diagnosticPaths = [
   "dev-tools/validation/collect-gradle-compile-failure.py",
   "dev-tools/validation/compile-failure-facts.init.gradle",
 ];
-async function smokeDecision(paths) {
+async function smokeScopes(paths, earlier = "false", baseRef = "main", priority = false) {
   const entries = paths.map(filename => ({filename}));
   const outputs = {};
   const base = "a".repeat(40);
   process.env.VERIFIED_BASE_SHA = base;
+  process.env.EARLIER_TEST_MERGE = earlier;
+  process.env.VERIFIED_BASE_REF = baseRef;
+  process.env.EVENT_PR_NUMBER = "42";
   process.env.VERIFIED_MERGE_SHA = "c".repeat(40);
+  let comparisons = 0;
   await smokeScope(
-    {request: async (route, args) => {
+    {rest: {pulls: {get: async () => ({data: {labels: priority ? [{name: "preview:priority"}] : []}})}}, request: async (route, args) => {
+      comparisons++;
       assert.ok(route.includes("/compare/{basehead}") && args.basehead === `${base}...${"c".repeat(40)}`, "scope must compare the verified base and merge");
       return {data: {base_commit: {sha: base}, merge_base_commit: {sha: base}, status: "ahead", files: entries}};
     }},
     {eventName: "pull_request", repo: {}, payload: {pull_request: {number: 42}}},
-    {warning: () => {}, setOutput: (key, value) => {outputs[key] = value;}},
+    {warning: () => {}, notice: () => {}, setOutput: (key, value) => {outputs[key] = value;}},
   );
-  return outputs.runtime_smoke_required;
+  assert.equal(comparisons, earlier === "false" ? 1 : 0, "earlier merge must not classify the old parent comparison");
+  return outputs;
+}
+async function smokeDecision(paths) {
+  return (await smokeScopes(paths)).runtime_smoke_required;
 }
 const refreshEntries = [];
 const runtimeSelector = refreshSelector(
@@ -264,6 +273,23 @@ for (const publishable of ["false", "", undefined]) {
   }
   assert.equal(await smokeDecision(diagnosticPaths), "false", "diagnostics-only changes must not require runtime smoke");
   assert.equal(await refreshDecision(diagnosticPaths), false, "diagnostics-only changes must not select a runtime refresh");
+  assert.deepEqual(await smokeScopes(["README.md"]), {
+    runtime_smoke_required: "false", runtime_smoke_paused: "false", controller_smoke_required: "false",
+  });
+  // The earlier parent can already contain a runtime and controller change
+  // absent from the event base. Tree equality is not proof of scope equality.
+  assert.deepEqual(await smokeScopes(["README.md"], "true"), {
+    runtime_smoke_required: "true", runtime_smoke_paused: "false", controller_smoke_required: "true",
+  });
+  assert.deepEqual(await smokeScopes(["README.md"], "true", "develop"), {
+    runtime_smoke_required: "false", runtime_smoke_paused: "true", controller_smoke_required: "true",
+  });
+  assert.deepEqual(await smokeScopes(["README.md"], "true", "stack", true), {
+    runtime_smoke_required: "true", runtime_smoke_paused: "false", controller_smoke_required: "true",
+  });
+  assert.deepEqual(await smokeScopes(["README.md"], ""), {
+    runtime_smoke_required: "true", runtime_smoke_paused: "false", controller_smoke_required: "true",
+  });
   // Unpackaged Markdown on main/develop deploys base images; stacked PRs still refresh.
   assert.equal(await refreshDecision(["services/account-service/README.md"]), false);
   assert.equal(await refreshDecision(["services/account-service/README.md"], "feature/stack"), true);
@@ -632,12 +658,28 @@ try:
             ["git", "-C", str(graph), *args], input=content, env=git_env, text=True
         ).strip()
 
-    def commit(message, *parents, content=None):
-        # Each commit has its own tree unless it names another commit's content.
-        blob = git("hash-object", "-w", "--stdin", content=content or message)
-        tree = git("mktree", content=f"100644 blob {blob}\tfile\n")
+    def commit(message, *parents, content=None, files=None):
+        # Each commit has its own tree unless it names another commit's content
+        # or gives its files.
+        files = files or {"file": content or message}
+        entries = "".join(
+            f"100644 blob {git('hash-object', '-w', '--stdin', content=text)}\t{name}\n"
+            for name, text in sorted(files.items())
+        )
+        tree = git("mktree", content=entries)
         args = [argument for parent in parents for argument in ("-p", parent)]
         return git("commit-tree", tree, *args, content=message)
+
+    # The workflow fetches commits from the server URL; serve the graph there.
+    git("config", "uploadpack.allowFilter", "true")
+    git("config", "uploadpack.allowAnySHA1InWant", "true")
+    server = fixture / "git-server"
+    (server / "benhook1013").mkdir(parents=True)
+    (server / "benhook1013" / "FireMUD.git").symlink_to(graph / ".git")
+    # Every synthetic admission and retry must use this local-only fixture.
+    # Do not allow a fallback to a remote Git transport.
+    env["GITHUB_SERVER_URL"] = server.as_uri()
+    env["GIT_ALLOW_PROTOCOL"] = "file"
 
     earlier = commit("earlier base")
     event_base = commit("event base", earlier)
@@ -646,11 +688,15 @@ try:
     sibling = commit("other branch", event_base)
     pr_head = commit("PR head", earlier)
     other_head = commit("different head", earlier)
-    # GitHub can keep a test merge on an earlier base after a retarget. One
-    # whose base has the event base's tree and the same merge base with the
-    # head is the same comparison; the same tree with another merge base is not.
+    # GitHub can keep a test merge on an earlier base after a retarget. It is
+    # the right build only when a fresh merge onto the event base gives the
+    # same files. This head changes its own file, so those merges are clean.
+    clean_head = commit("clean PR head", earlier, files={"file": "earlier base", "head": "head change"})
+    merged_files = {"file": "event base", "head": "head change"}
     same_content = commit("parent merged elsewhere", earlier, content="event base")
-    other_merge_base = commit("same tree, other merge base", pr_head, content="event base")
+    # Same tree as the event base, but it already took and dropped the head's
+    # change, so its merge with the head differs from a fresh one.
+    dropped_head = commit("head change dropped", clean_head, content="event base")
     graph_request = {
         **request,
         "base": {**request["base"], "sha": event_base},
@@ -662,8 +708,6 @@ try:
         ("event base", (event_base, pr_head), True),
         ("advanced base", (advanced, pr_head), True),
         ("older retarget merge", (earlier, pr_head), False),
-        ("same-content earlier base", (same_content, pr_head), True),
-        ("same tree, other merge base", (other_merge_base, pr_head), False),
         ("base on another branch", (sibling, pr_head), False),
         ("different head", (advanced, other_head), False),
         ("reversed parents", (pr_head, advanced), False),
@@ -685,9 +729,84 @@ try:
         outputs = Path(env["GITHUB_OUTPUT"]).read_text().splitlines()
         if accepted:
             assert f"base_sha={parents[0]}" in outputs, (label, outputs)
+            assert "earlier_test_merge=false" in outputs, (label, outputs)
             assert f"checkout_ref={merge_sha}" in outputs, (label, outputs)
         else:
             assert not outputs, (label, outputs)
+
+    merge_tree_supported = subprocess.run(
+        ["git", "merge-tree", "--write-tree", earlier, earlier], cwd=graph, capture_output=True
+    ).returncode == 0
+    if not merge_tree_supported:
+        assert os.environ.get("CI") != "true", "CI git must support merge-tree --write-tree"
+        print("Skipping fresh-merge cases: this git has no merge-tree --write-tree (needs 2.38+).", file=sys.stderr)
+    for label, parents, files, accepted in (() if not merge_tree_supported else (
+        ("same-content earlier base", (same_content, clean_head), merged_files, True),
+        ("earlier base, other files", (same_content, clean_head), {**merged_files, "extra": "x"}, False),
+        ("same tree, head change dropped", (dropped_head, clean_head), {"file": "event base"}, False),
+        ("conflicting fresh merge", (same_content, pr_head), {"file": "PR head"}, False),
+    )):
+        merge_sha = commit(label, *parents, files=files)
+        result = admit(
+            {**graph_request, "head": {**request["head"], "sha": parents[1]}, "merge_commit_sha": merge_sha},
+            {"sha": merge_sha, "parents": [{"sha": sha} for sha in parents]},
+            graph_branch,
+            {
+                "EVENT_BASE_SHA": event_base,
+                "EVENT_HEAD_SHA": parents[1],
+                "GITHUB_SHA": merge_sha,
+                "SYNTHETIC_GIT_DIR": str(graph),
+            },
+            event_name="pull_request",
+        )
+        outputs = Path(env["GITHUB_OUTPUT"]).read_text().splitlines()
+        if accepted:
+            assert result.returncode == 0, (label, result.stderr)
+            assert f"base_sha={parents[0]}" in outputs, (label, outputs)
+            assert f"checkout_ref={merge_sha}" in outputs, (label, outputs)
+            assert "earlier_test_merge=true" in outputs, (label, outputs)
+            assert "Earlier test merge accepted" in result.stderr, (label, result.stderr)
+        else:
+            # A refused earlier merge falls back to waiting for GitHub's fresh one.
+            assert result.returncode != 0 and not outputs, (label, result.stderr)
+
+    if merge_tree_supported:
+        # The old parent already includes a runtime/controller change which
+        # the new event base does not. Both actual merge trees are identical,
+        # but the old first-parent diff would incorrectly classify docs-only.
+        runtime_parent = commit(
+            "earlier parent has runtime change", earlier,
+            files={"file": "event base", "build.gradle.kts": "runtime change"},
+        )
+        runtime_head = commit(
+            "head runtime and docs", earlier,
+            files={"file": "earlier base", "build.gradle.kts": "runtime change", "README.md": "docs"},
+        )
+        runtime_merge = commit(
+            "same-tree earlier runtime merge", runtime_parent, runtime_head,
+            files={"file": "event base", "build.gradle.kts": "runtime change", "README.md": "docs"},
+        )
+        assert git("diff", "--name-only", runtime_parent, runtime_merge) == "README.md"
+        assert set(git("diff", "--name-only", event_base, runtime_merge).splitlines()) == {
+            "README.md", "build.gradle.kts"
+        }
+        result = admit(
+            {**graph_request, "head": {**request["head"], "sha": runtime_head}, "merge_commit_sha": runtime_merge},
+            {"sha": runtime_merge, "parents": [{"sha": runtime_parent}, {"sha": runtime_head}]},
+            graph_branch,
+            {
+                "EVENT_BASE_SHA": event_base,
+                "EVENT_HEAD_SHA": runtime_head,
+                "GITHUB_SHA": runtime_merge,
+                "SYNTHETIC_GIT_DIR": str(graph),
+            },
+            event_name="pull_request",
+        )
+        assert result.returncode == 0, result.stderr
+        outputs = Path(env["GITHUB_OUTPUT"]).read_text().splitlines()
+        assert f"base_sha={runtime_parent}" in outputs, outputs
+        assert f"checkout_ref={runtime_merge}" in outputs, outputs
+        assert "earlier_test_merge=true" in outputs, outputs
 
     stale_merge = commit("previous retarget merge", earlier, pr_head)
     new_merge = commit("recomputed retarget merge", advanced, pr_head)
@@ -724,6 +843,7 @@ try:
     output = Path(env["GITHUB_OUTPUT"]).read_text()
     assert f"checkout_ref={new_merge}\n" in output
     assert f"base_sha={advanced}\n" in output
+    assert "earlier_test_merge=false\n" in output
     assert sleeps == ["10"] * 5 and reads >= 6, (sleeps, reads)
 
     exhausted, sleeps, reads = resolve_sequence("exhausted", [], stale)

@@ -54,6 +54,35 @@ class PostOpenBudgetTest(unittest.TestCase):
         self.assertTrue(finished.is_set())
         self.assertEqual(hold.post_open_read_seconds(17), 17)
 
+    def test_command_failure_remains_primary_when_step_observer_fails(self):
+        primary = smoke.ProbeCommandTimeout("PLAY timed out")
+        observer = Mock(side_effect=BrokenPipeError("diagnostic sink closed"))
+        execute = Mock(side_effect=primary)
+        with self.assertRaises(smoke.ProbeCommandTimeout) as caught:
+            smoke.run_command_plan(
+                [("PLAY fixture", [], "PLAY"), ("LOOK", [], "LOOK")], execute,
+                step_observer=observer,
+            )
+        self.assertIs(caught.exception, primary)
+        self.assertIn("Step observer failed (BrokenPipeError)", primary.__notes__)
+        execute.assert_called_once_with("PLAY fixture", [], "PLAY", None)
+        observer.assert_called_once()
+        self.assertEqual(observer.call_args.args[:2], ("PLAY", "failed"))
+
+    def test_successful_command_does_not_suppress_step_observer_failure(self):
+        observer_error = BrokenPipeError("diagnostic sink closed")
+        observer = Mock(side_effect=observer_error)
+        execute = Mock()
+        with self.assertRaises(BrokenPipeError) as caught:
+            smoke.run_command_plan(
+                [("PLAY fixture", [], "PLAY"), ("LOOK", [], "LOOK")], execute,
+                step_observer=observer,
+            )
+        self.assertIs(caught.exception, observer_error)
+        execute.assert_called_once()
+        observer.assert_called_once()
+        self.assertEqual(observer.call_args.args[:2], ("PLAY", "passed"))
+
     def test_existing_receiver_error_propagates_at_cooperative_boundary(self):
         receiver = Future()
         receiver.set_exception(hold.TerminalHoldUnavailable("receiver already failed"))
@@ -123,6 +152,71 @@ class PostOpenBudgetTest(unittest.TestCase):
         self.assertIs(caught.exception, original)
         self.assertEqual(receiver.join.call_args_list, [call(13), call()])
         self.assertIn("Coordination receiver did not finish its held exchange", original.__notes__)
+
+    def test_coordination_receiver_owner_read_keeps_absolute_deadline_in_thread(self):
+        for tighter_deadline in (None, 103.0):
+            with self.subTest(tighter_deadline=tighter_deadline):
+                self._assert_coordination_owner_read_deadline(tighter_deadline)
+
+    def _assert_coordination_owner_read_deadline(self, tighter_deadline):
+        now = [100.0]
+        entered = Event()
+        resume = Event()
+        finished = Event()
+        observed = []
+        endpoint = Mock()
+        connection = Mock()
+
+        @contextmanager
+        def listener_context():
+            yield connection
+
+        def accept():
+            if entered.is_set():
+                raise TimeoutError()
+            return listener_context(), None
+
+        endpoint.listener.accept.side_effect = accept
+        owner = Mock(uncertain=False)
+
+        def owner_read(*_args, **_kwargs):
+            try:
+                observed.append((hold.post_open_read_deadline(), hold.current_read_deadline(),
+                                 hold.current_read_seconds(500)))
+                entered.set()
+                if not resume.wait(2):
+                    raise RuntimeError("test owner read did not resume")
+                hold.current_read_seconds(500)
+                observed.append("incorrectly admitted another owner phase")
+            finally:
+                finished.set()
+
+        owner.serve.side_effect = owner_read
+
+        def client(_):
+            token = hold._CURRENT_DEADLINE.set(tighter_deadline)
+            try:
+                with coordination.serve_coordination_during_play(
+                    endpoint, owner, exchange_seconds=1, wait_for_owner_completion=True,
+                ):
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        now[0] = tighter_deadline or 106.0
+                    finally:
+                        resume.set()
+                    self.assertTrue(finished.wait(2))
+            finally:
+                hold._CURRENT_DEADLINE.reset(token)
+
+        with (
+            patch.object(hold.time, "monotonic", side_effect=lambda: now[0]),
+            self.assertRaisesRegex(RuntimeError, "Coordination receiver stopped"),
+        ):
+            hold._check_post_open_clients(client, object(), 106.0, Future(), Event())
+        effective = tighter_deadline or 106.0
+        self.assertEqual(observed, [(106.0, effective, effective - 100.0)])
+        owner.serve.assert_called_once()
+        self.assertIsNone(hold.current_read_deadline())
 
     def test_initial_attestor_keeps_resources_until_delayed_owner_finishes(self):
         active = set()

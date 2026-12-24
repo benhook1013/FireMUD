@@ -240,7 +240,7 @@ controller_scope_script = smoke_scope_script[
 ]
 assert "services/hosted-environment-identity-controller/" in controller_scope_script
 
-def run_scope(changed_paths, *, changed_file_count=None, base_ref="main", labels=(), labels_fail=False):
+def run_scope(changed_paths, *, changed_file_count=None, base_ref="main", labels=(), labels_fail=False, earlier_test_merge="false"):
     node_source = """
 const scopeScript = %s;
 const changedFiles = %s;
@@ -265,6 +265,12 @@ const github = {
 };
 process.env.VERIFIED_BASE_SHA = base;
 process.env.VERIFIED_BASE_REF = %s;
+const earlierTestMerge = %s;
+if (earlierTestMerge === null) {
+  delete process.env.EARLIER_TEST_MERGE;
+} else {
+  process.env.EARLIER_TEST_MERGE = earlierTestMerge;
+}
 process.env.EVENT_PR_NUMBER = "2786";
 process.env.VERIFIED_MERGE_SHA = "c".repeat(40);
 const context = {
@@ -299,6 +305,7 @@ process.stdout.write(JSON.stringify({ outputs, warnings, notices, apiCalls }));
         json.dumps(labels_fail),
         json.dumps([{"name": label} for label in labels]),
         json.dumps(base_ref),
+        json.dumps(earlier_test_merge),
     )
     result = subprocess.run(
         ["node", "--input-type=module", "-e", node_source],
@@ -341,6 +348,20 @@ lookup_failed = run_scope([runtime_path], base_ref="develop", labels_fail=True)
 assert lookup_failed["outputs"]["runtime_smoke_required"] == "true", lookup_failed
 assert lookup_failed["outputs"]["runtime_smoke_paused"] == "false", lookup_failed
 assert any("PR labels unavailable" in warning for warning in lookup_failed["warnings"]), lookup_failed
+
+# Earlier test merges or missing provenance must never qualify either local
+# Smoke skip from a file comparison that may omit the new base changes.
+for provenance in ("true", None):
+    earlier = run_scope([authority_path], earlier_test_merge=provenance)
+    assert earlier["outputs"] == {
+        "runtime_smoke_required": "true",
+        "controller_smoke_required": "true",
+        "runtime_smoke_paused": "false",
+    }, earlier
+    assert earlier["apiCalls"] == [
+        ["GET /repos/{owner}/{repo}/pulls/{pull_number}", "2786"],
+    ], earlier
+    assert any("Earlier test merge or missing scope provenance" in warning for warning in earlier["warnings"]), earlier
 
 incomplete_file_list = run_scope([authority_path], changed_file_count=2)
 assert incomplete_file_list["outputs"] == {
@@ -486,7 +507,7 @@ with tempfile.TemporaryDirectory() as fixture_dir:
     assert observed.stdout.splitlines() == ["kind --verify-cleanup"], observed.stdout
 
     # A pending Entity proof resumes only once all three of its records exist, and
-    # a stopped run resumes from its own intent until its own receipt is written.
+    # a stopped or pre-OPEN run resumes from its own intent until its own receipt is written.
     entity = ["first-open-terminal-receipt.json", "first-open-termination-receipt.json", "entity-actor-state-intent.json"]
     for records, resumes in (
         (entity[:2], False),
@@ -495,6 +516,9 @@ with tempfile.TemporaryDirectory() as fixture_dir:
         ([*entity, "smoke-cleanup-receipt.json"], False),
         (["stopped-cleanup-intent.json"], True),
         (["stopped-cleanup-intent.json", "stopped-cleanup-receipt.json"], False),
+        (["pre-open-cleanup-intent.json"], True),
+        (["pre-open-cleanup-intent.json", "pre-open-cleanup-receipt.json"], False),
+        (["pre-open-cleanup-receipt.json"], False),
     ):
         for retained in cleanup_root.iterdir():
             retained.unlink()
@@ -504,6 +528,10 @@ with tempfile.TemporaryDirectory() as fixture_dir:
         assert observed.returncode == 0, observed.stderr
         expected = ["kind --resume-cleanup"] * resumes + ["kind --verify-cleanup"]
         assert observed.stdout.splitlines() == expected, (records, observed.stdout)
+        if records == ["pre-open-cleanup-intent.json"]:
+            failed_resume = run_mocked_smoke_shell(stop_smoke_step["run"], "pull_request", runner, resume_rc=43)
+            assert failed_resume.returncode == 43, failed_resume.stderr
+            assert failed_resume.stdout.splitlines() == ["kind --resume-cleanup"], failed_resume.stdout
 
 assert dump_logs_step["if"] == (
     "${{ always() && steps.runtime-smoke.outcome == 'failure' && github.event_name != 'pull_request' && "

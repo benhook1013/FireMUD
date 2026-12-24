@@ -34,7 +34,6 @@ stage=$1
 run_directory=$2
 shift 2
 root=$(git rev-parse --show-toplevel)
-cd "$root"
 docker_selection=${FIREMUD_PLAY_DOCKER:-docker}
 tools=${FIREMUD_PLAY_TOOLS:-$HOME/.local/state/firemud-gameplay/installed-smoke}
 label=net.firedevops.firemud.play.source
@@ -48,6 +47,11 @@ fail() {
     printf 'play-proof: %s\n' "$1" >&2
     exit 1
 }
+
+# Resolve relative RUN_DIR against the caller's directory before changing to
+# the checkout root. require_output_directory still rechecks its safety.
+run_directory=$(realpath -m -- "$run_directory") || fail "cannot resolve RUN_DIR"
+cd "$root"
 
 # Installed native proof, image checks, and Kind use the same fixed local daemon.
 # Reject inconsistent settings before any output, resource queue, or Docker work.
@@ -157,11 +161,8 @@ check_build() {
 }
 
 run() {
-    local head transports=("$@") transport result cleanup_result python kind version digest prior attempt number
+    local head transports=("$@") transport result cleanup_result python kind version digest prior attempt number attempt_bytes
     [[ ${#transports[@]} -gt 0 ]] || transports=(telnet websocket)
-    for transport in "${transports[@]}"; do
-        [[ $transport == telnet || $transport == websocket ]] || fail "unknown transport $transport"
-    done
     head=$(clean_head)
     check_build "$head"
     : "${FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON:?set FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON}"
@@ -204,7 +205,9 @@ run() {
             attempt=$run_directory/$transport.$number
             number=$((number + 1))
         done
-        [[ ${#attempt} -le 54 ]] || fail "$run_directory is too long for the proof's sockets; use a shorter RUN_DIR"
+        # AF_UNIX counts pathname bytes even when the invoking locale is UTF-8.
+        attempt_bytes=$(printf '%s' "$attempt" | wc -c) || fail "cannot measure RUN_DIR socket pathname"
+        [[ $attempt_bytes -le 54 ]] || fail "$run_directory is too long for the proof's sockets; use a shorter RUN_DIR"
         [[ $(clean_head) == "$head" ]] || fail "the checkout moved before starting a player proof attempt"
         printf 'Player proof attempt for %s: %s\n' "$transport" "$attempt"
         export FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT="$transport"
@@ -230,20 +233,31 @@ run() {
     printf 'Player proof passed for %s on %s\n' "$head" "${transports[*]}"
 }
 
+# Own one local resource session for the complete selected stage, including
+# all runtime attempts and cleanup. An inherited descriptor must be verified,
+# never accepted as an environment flag.
+require_resource_session() {
+    local ci=${CI:-}
+    if [[ -n ${FIREMUD_LOCAL_RESOURCE_SESSION_FD+x} ]]; then
+        python3 "$root/dev-tools/validation/gradle-run-supervisor.py" --verify-resource-session
+    elif [[ $ci != 1 && ${ci,,} != true ]]; then
+        exec bash "$root/dev-tools/validation/run-locked-gradle.sh" --resource-session \
+            bash "$root/dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh" "$stage" "$run_directory" "$@"
+    fi
+}
+
 case $stage in
     build)
-        ci=${CI:-}
         [[ $# -eq 0 ]] || usage
         require_output_directory
-        # Own one local resource session for Gradle AND Docker. An inherited
-        # descriptor must be verified, never accepted as an environment flag.
-        if [[ -n ${FIREMUD_LOCAL_RESOURCE_SESSION_FD+x} ]]; then
-            python3 "$root/dev-tools/validation/gradle-run-supervisor.py" --verify-resource-session
-        elif [[ $ci != 1 && ${ci,,} != true ]]; then
-            exec bash "$root/dev-tools/validation/run-locked-gradle.sh" --resource-session \
-                bash "$root/dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh" build "$run_directory"
-        fi
+        require_resource_session
         build ;;
-    run) require_output_directory; run "$@" ;;
+    run)
+        require_output_directory
+        for transport in "$@"; do
+            [[ $transport == telnet || $transport == websocket ]] || fail "unknown transport $transport"
+        done
+        require_resource_session "$@"
+        run "$@" ;;
     *) usage ;;
 esac

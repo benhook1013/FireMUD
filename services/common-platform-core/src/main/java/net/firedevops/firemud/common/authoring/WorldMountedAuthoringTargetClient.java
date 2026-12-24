@@ -37,9 +37,10 @@ public final class WorldMountedAuthoringTargetClient
     requireNoAmbientSql("World mounted target read must be independent");
     var request = DevInitialDraftSourceDeliveryGrpcCodec.mountedRequest(original);
     var response =
-        requireInitializedStub("World mounted target client unavailable")
-            .withDeadlineAfter(5, TimeUnit.SECONDS)
-            .verifyMountedAuthoringTarget(request);
+        withPublishedInitializedStub(
+            "World mounted target client unavailable",
+            stub ->
+                stub.withDeadlineAfter(5, TimeUnit.SECONDS).verifyMountedAuthoringTarget(request));
     DevInitialDraftSourceDeliveryGrpcCodec.verifyMountedResponse(request, response);
   }
 

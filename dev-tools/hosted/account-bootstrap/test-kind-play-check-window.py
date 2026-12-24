@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -18,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
 
 import kind_initial_account_barrier_attestor as attestation
 import kind_installed_region_hold as region
+import kind_installed_region_incarnation as incarnation
 import kind_serial_hold
 from kind_initial_account_barrier_owner import _READ_CURRENT, OpenSqlSession
 from kind_installation_hold import KindInstallationHold
@@ -136,14 +138,6 @@ class PlayCheckWindowTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             read_passed_play_window(self.root)
 
-    @unittest.skipUnless(os.name == "posix", "POSIX socket path limit")
-    def test_region_socket_path_stays_short_with_deep_tmpdir(self):
-        deep = self.root / ("nested-" * 12)
-        deep.mkdir()
-        with patch.object(tempfile, "tempdir", str(deep)):
-            self.setUp()
-            self.assertLess(len(os.fsencode(self.root / "coordination-hold/region/coordination.sock")), 104)
-
     def test_completed_initial_read_can_outlive_login_but_unfinished_read_cannot(self):
         # Match the canonical Java read: a retained OPEN receipt is historical evidence,
         # not permission to start or acknowledge another INITIAL operation.
@@ -229,9 +223,75 @@ class PlayCheckWindowTest(unittest.TestCase):
             self.window.open()
             sql.return_value = context
             reply()
+            self.assertEqual((read_binding.call_count, access.call_count, local.call_count), (1, 1, 0))
+            # Even a single full answer owes a closing check in the new window.
+            self.window.close(Mock())
+            self.assertEqual((read_binding.call_count, access.call_count), (2, 2))
+            self.window.open()
+            read_binding.return_value = {**binding, "attestorBinding": "replaced"}
+            signatures = key.sign.call_count
+            with self.assertRaisesRegex(RuntimeError, "deployment changed"):
+                reply()
+            self.assertEqual(key.sign.call_count, signatures)
+            read_binding.return_value = binding
+            reply()
+            self.assertEqual((read_binding.call_count, access.call_count, local.call_count), (1, 1, 0))
+            reply()
+            self.assertEqual((read_binding.call_count, access.call_count, local.call_count), (0, 0, 1))
             read_binding.return_value = {**binding, "attestorBinding": "replaced"}
             with self.assertRaisesRegex(RuntimeError, "deployment changed"):
                 self.window.close(Mock())
+
+    def test_generation_cannot_join_a_reopened_window(self):
+        self.window.open()
+        original = self.window.open_generation()
+        self.window.close(Mock())
+        self.assertIsNone(self.window.open_generation())
+        self.window.open()
+        self.assertNotEqual(self.window.open_generation(), original)
+        self.assertFalse(self.window.join("initial-account", Mock(), generation=original))
+        with self.assertRaisesRegex(RuntimeError, "has changed"):
+            self.window.require_open(generation=original)
+        current = self.window.open_generation()
+        check = Mock()
+        self.assertTrue(self.window.join("initial-account", check, generation=current))
+        self.window.close(Mock())
+        check.assert_called_once_with()
+
+    def test_region_cache_probe_timeout_refuses_context_exit(self):
+        (self.root / "coordination-hold").mkdir()
+        scope = Mock(root=self.root)
+        cache = Mock()
+        cache.name = "redis-cache"
+        reached = Event()
+        command = ["kubectl", "exec", "redis-cache", "redis-cli", "INFO", "SERVER"]
+        scope.kubectl.return_value = command
+        timeout = subprocess.TimeoutExpired(command, 5)
+
+        def expire(*args, **kwargs):
+            reached.set()
+            raise timeout
+
+        def read_cache(*args, **kwargs):
+            return incarnation._read_cache_work(scope, cache, lambda seconds: seconds, 1, 2)
+
+        token = kind_serial_hold._POST_OPEN_RECEIVER.set((time.monotonic() + 30, Future()))
+        self.addCleanup(kind_serial_hold._POST_OPEN_RECEIVER.reset, token)
+        with (
+            patch.dict(os.environ, {"FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT": "websocket"}),
+            patch.object(region.RetainedPod, "read", return_value=cache),
+            patch.object(region, "read_installed_fixture_actor", return_value={"actor": "exact"}),
+            patch.object(region, "_requested_region"),
+            patch.object(region, "_require_recovery_workers_absent"),
+            patch.object(region, "read_installed_region_observation", side_effect=read_cache),
+            patch.object(incarnation.subprocess, "run", side_effect=expire) as probe,
+            self.assertRaisesRegex(RuntimeError, "Installed first-region owner refused") as refused,
+            region.serve_installed_region_hold(scope, {}, Mock(), Mock(), Mock(), Mock()),
+        ):
+            self.assertTrue(reached.wait(5))
+        self.assertIs(refused.exception.__cause__, timeout)
+        probe.assert_called_once_with(command, input=b"", capture_output=True, check=False, timeout=5)
+        self.assertEqual(scope.kubectl.call_args.args[-2:], ("INFO", "SERVER"))
 
     def test_region_is_read_in_full_before_play_and_again_at_close(self):
         (self.root / "coordination-hold").mkdir()
@@ -244,6 +304,12 @@ class PlayCheckWindowTest(unittest.TestCase):
             return {"transitionId": "one"}
 
         directory = self.root / "coordination-hold/region"
+        # The installed runner receives an explicit run directory. Exercise the real
+        # region socket under that short root while the ambient TMPDIR is too deep.
+        deep = self.root / ("nested-" * 12)
+        deep.mkdir()
+        if os.name == "posix":
+            self.assertGreaterEqual(len(os.fsencode(deep / "coordination-hold/region/coordination.sock")), 104)
 
         def wait_for(path):
             deadline = time.monotonic() + 5
@@ -256,6 +322,7 @@ class PlayCheckWindowTest(unittest.TestCase):
         token = kind_serial_hold._POST_OPEN_RECEIVER.set((time.monotonic() + 30, Future()))
         self.addCleanup(kind_serial_hold._POST_OPEN_RECEIVER.reset, token)
         with (
+            patch.object(tempfile, "tempdir", str(deep)),
             patch.object(region.RetainedPod, "read"),
             patch.object(region, "read_installed_fixture_actor", return_value=actor),
             patch.object(region, "read_installed_original_new_receipt", side_effect=receipt),
@@ -267,6 +334,10 @@ class PlayCheckWindowTest(unittest.TestCase):
             region.serve_installed_region_hold(scope, {}, Mock(), Mock(), Mock(), Mock(), window=self.window),
         ):
             wait_for(directory / "prepared")
+            self.assertEqual(tempfile.gettempdir(), str(deep))
+            if os.name == "posix":
+                self.assertTrue((directory / "coordination.sock").is_socket())
+                self.assertLess(len(os.fsencode(directory / "coordination.sock")), 104)
             self.assertEqual(complete.call_count, 1)
             self.assertFalse((directory / "expected-digest").exists())
             self.window.open()

@@ -5,13 +5,14 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-scratch=$(mktemp -d)
+scratch=$(mktemp -d /tmp/fm-play.XXXXXX)
 trap 'rm -rf "$scratch"' EXIT
 repo=$scratch/repo
 mkdir -p "$repo/dev-tools/hosted/account-bootstrap/installed-smoke"
 cp "$here/play-proof.sh" "$repo/dev-tools/hosted/account-bootstrap/installed-smoke/"
 # Never join this computer's real job queue or its build lock.
-unset HEAVY_JOB_RUNNER
+unset HEAVY_JOB_RUNNER FAKE_RUNTIME_SESSION_LOG
+unset FIREMUD_LOCAL_RESOURCE_SESSION_FD FIREMUD_LOCAL_RESOURCE_SESSION_PID FIREMUD_LOCAL_RESOURCE_SESSION_START FIREMUD_LOCAL_RESOURCE_SESSION_OWNER
 export FIREMUD_LOCK_GRADLE_RESOURCE_DIR=$scratch/resource-lock
 git -C "$repo" init -q
 git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m one
@@ -125,6 +126,10 @@ cat > "$FIREMUD_PLAY_TOOLS/python-3.15.3/bin/python" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 shift # Python script path
+if [[ -n ${FAKE_RUNTIME_SESSION_LOG:-} ]]; then
+    python3 dev-tools/validation/gradle-run-supervisor.py --verify-resource-session
+    printf '%s %s\n' "$1" "$FIREMUD_LOCAL_RESOURCE_SESSION_OWNER" >> "$FAKE_RUNTIME_SESSION_LOG"
+fi
 if [[ $1 == --verify-cleanup ]]; then
     [[ -f $2/disposed ]] || exit 23
     printf '%s\n' "$2" >> "$FAKE_CLEANUPS"
@@ -257,11 +262,15 @@ ln -s "$repo/.gradle" "$scratch/ignored-alias"
 
 unset HEAVY_JOB_RUNNER
 
-# A counterfeit inherited flag must not start the build.
+# A counterfeit inherited flag must not start either stage.
 before=$(wc -l < "$FAKE_SESSION_LOG")
-if (cd "$repo" && FIREMUD_LOCAL_RESOURCE_SESSION_FD=999 bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build "$scratch/forged"); then
-    echo "FAIL: forged resource session accepted" >&2; exit 1
-fi
+for stage in build run; do
+    if out=$(cd "$repo" && FIREMUD_LOCAL_RESOURCE_SESSION_FD=999 bash \
+        dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh "$stage" "$scratch/forged" 2>&1); then
+        echo "FAIL: forged resource session accepted" >&2; exit 1
+    fi
+    [[ $out == *"Invalid inherited local resource session"* ]]
+done
 [[ $(wc -l < "$FAKE_SESSION_LOG") -eq $before && ! -e $scratch/forged ]]
 
 # Changes while a cluster runs must not prevent exact cleanup, but must stop
@@ -282,5 +291,66 @@ build_dir "$scratch/last"
 expect "checkout moved during the player proof attempt" "$scratch/last" websocket
 grep -Fxq "$scratch/last/websocket" "$FAKE_CLEANUPS"
 rm "$repo/checkout-changed" "$FAKE_MUTATE"
+
+# RUN_DIR is relative to the invoking directory, even from a nested checkout.
+build_dir "$scratch/relative"
+(cd "$repo/config" && bash ../dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh \
+    run ../../relative telnet)
+[[ -s $scratch/relative/telnet/positive-telnet-player-receipt.json ]]
+grep -Fxq "$scratch/relative/telnet" "$FAKE_CLEANUPS"
+
+# Without CI, an inherited resource session, or a queue prefix, the run stage
+# must still own one verified session across prior cleanup, both attempts,
+# and both exact disposals.
+export FAKE_RUNTIME_SESSION_LOG=$scratch/runtime-session.log
+build_dir "$scratch/runtime"
+mkdir -m 700 "$scratch/runtime/telnet"
+touch "$scratch/runtime/telnet/disposed"
+(cd "$repo" && bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh run "$scratch/runtime")
+[[ $(awk '{print $1}' "$FAKE_RUNTIME_SESSION_LOG" | paste -sd ' ' -) == "--verify-cleanup --repo --verify-cleanup --repo --verify-cleanup" ]]
+[[ $(awk '{print $2}' "$FAKE_RUNTIME_SESSION_LOG" | sort -u | wc -l) -eq 1 ]]
+[[ -s $scratch/runtime/telnet.2/positive-telnet-player-receipt.json ]]
+[[ -s $scratch/runtime/websocket/positive-websocket-player-receipt.json ]]
+
+# A configured outer queue is entered exactly once for the complete run, and
+# the fake installed runner sees the same verified owner on both calls.
+rm "$FAKE_RUNTIME_SESSION_LOG" "$FAKE_SESSION_LOG"
+build_dir "$scratch/owned-run"
+(cd "$repo" && HEAVY_JOB_RUNNER="$scratch/queue" bash \
+    dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh run "$scratch/owned-run" websocket)
+[[ $(cat "$FAKE_SESSION_LOG") == queue ]]
+[[ $(awk '{print $1}' "$FAKE_RUNTIME_SESSION_LOG" | paste -sd ' ' -) == "--repo --verify-cleanup" ]]
+[[ $(awk '{print $2}' "$FAKE_RUNTIME_SESSION_LOG" | sort -u | wc -l) -eq 1 ]]
+[[ -s $scratch/owned-run/websocket/positive-websocket-player-receipt.json ]]
+
+# The Unix socket path budget counts bytes, not UTF-8 characters. Exercise
+# actual fake-runner commands under a UTF-8 locale, not just a length helper.
+(
+    export LC_ALL=C.UTF-8
+    long_dir="$scratch/$(printf 'é%.0s' {1..20})"
+    attempt=$long_dir/telnet
+    [[ ${#attempt} -le 54 && $(printf '%s' "$attempt" | wc -c) -gt 54 ]]
+    build_dir "$long_dir"
+    before=$(wc -l < "$FAKE_RUNS")
+    before_cleanup=$(wc -l < "$FAKE_CLEANUPS")
+    expect "too long for the proof's sockets" "$long_dir" telnet
+    [[ ! -e $attempt && $(wc -l < "$FAKE_RUNS") -eq $before &&
+        $(wc -l < "$FAKE_CLEANUPS") -eq $before_cleanup ]]
+
+    # A multibyte attempt at the exact byte limit remains usable.
+    remaining=$((54 - $(printf '%s' "$scratch//telnet" | wc -c)))
+    leaf=
+    while ((remaining >= 2)); do
+        leaf+=é
+        remaining=$((remaining - 2))
+    done
+    if ((remaining == 1)); then leaf+=x; fi
+    boundary=$scratch/$leaf
+    [[ $(printf '%s' "$boundary/telnet" | wc -c) -eq 54 ]]
+    build_dir "$boundary"
+    (cd "$repo" && bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh run "$boundary" telnet)
+    [[ -s $boundary/telnet/positive-telnet-player-receipt.json ]]
+    grep -Fxq "$boundary/telnet" "$FAKE_CLEANUPS"
+)
 
 echo "play-proof checks passed"

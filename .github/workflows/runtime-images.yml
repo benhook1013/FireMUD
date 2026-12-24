@@ -346,6 +346,7 @@ jobs:
           BASE_REF=""
           BASE_SHA=""
           MERGE_SHA=""
+          EARLIER_TEST_MERGE=false
           if [ "$EVENT_NAME" = "pull_request" ]; then
             PR_NUMBER="$EVENT_PR_NUMBER"
             BASE_REF="$EVENT_BASE_REF"
@@ -373,14 +374,23 @@ jobs:
                 '.status == "ahead" and .base_commit.sha == $ancestor and .merge_base_commit.sha == $ancestor' \
                 >/dev/null
             }
-            # The base commit's tree and the head's merge base with it.
-            merge_inputs() {
-              gh api "repos/${GITHUB_REPOSITORY}/compare/$1...${HEAD_SHA}?per_page=1" | jq -er --arg base "$1" \
-                'select(.base_commit.sha == $base) | [.base_commit.commit.tree.sha, .merge_base_commit.sha]
-                  | select(all(.[]; type == "string" and test("^[0-9a-f]{40}$"))) | join(" ")'
+            # True when merging the head into the event base now gives exactly
+            # the tree of test merge $1. Git computes the real merge from the
+            # commit history (no file contents are fetched unless both sides
+            # changed a file); a conflict or any failure is a mismatch.
+            same_merge_content() {
+              local repo fresh_tree old_tree
+              repo="$(mktemp -d)" || return 1
+              git init -q --bare "$repo" &&
+                git -C "$repo" remote add origin "${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}.git" &&
+                git -C "$repo" fetch -q --no-tags --filter=blob:none origin "$EVENT_BASE_SHA" "$HEAD_SHA" "$1" &&
+                fresh_tree="$(git -C "$repo" merge-tree --write-tree "$EVENT_BASE_SHA" "$HEAD_SHA")" &&
+                old_tree="$(git -C "$repo" rev-parse --verify "$1^{tree}")" &&
+                [[ "$fresh_tree" =~ ^[0-9a-f]{40}$ && "$fresh_tree" == "$old_tree" ]] || { rm -rf "$repo"; return 1; }
+              rm -rf "$repo"
             }
             exact_merge() {
-              local merge_base base_tip old_inputs live_inputs same_content=false
+              local merge_base base_tip same_content=false
               merge_base="$(gh api "repos/${GITHUB_REPOSITORY}/commits/$1" | jq -er \
                 --arg head_sha "$HEAD_SHA" \
                 --arg merge_sha "$1" \
@@ -389,10 +399,9 @@ jobs:
                   | .parents[0].sha | strings | select(test("^[0-9a-f]{40}$"))')" || return 1
               if ! is_ancestor_or_equal "$EVENT_BASE_SHA" "$merge_base"; then
                 # After a retarget GitHub can keep its test merge on the earlier
-                # base. It is the same comparison when that base has the event
-                # base's tree and the head has the same merge base with each.
-                old_inputs="$(merge_inputs "$merge_base")" && live_inputs="$(merge_inputs "$EVENT_BASE_SHA")" &&
-                  [[ "$old_inputs" == "$live_inputs" ]] || return 1
+                # base. It is still the right build when a fresh merge onto the
+                # event base gives exactly the same files.
+                same_merge_content "$1" || return 1
                 same_content=true
               fi
               base_tip="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${encoded_base_ref}" | jq -er \
@@ -400,11 +409,11 @@ jobs:
                 'select(.ref == $ref) | .object.sha | strings | select(test("^[0-9a-f]{40}$"))')" || return 1
               if [[ "$same_content" == true ]]; then
                 is_ancestor_or_equal "$EVENT_BASE_SHA" "$base_tip" || return 1
-                echo "::notice title=Earlier test merge accepted::Test merge $1 is on ${merge_base}, which has the same tree as ${EVENT_BASE_SHA} and the same merge base with the head." >&2
+                echo "::notice title=Earlier test merge accepted::Test merge $1 is on ${merge_base}, and a fresh merge onto ${EVENT_BASE_SHA} gives the same files." >&2
               else
                 is_ancestor_or_equal "$merge_base" "$base_tip" || return 1
               fi
-              printf '%s\n' "$merge_base"
+              printf '%s %s\n' "$merge_base" "$same_content"
             }
             if ! verified_base="$(exact_merge "$MERGE_SHA")"; then
               # A retarget event can carry the previous test merge. Look for a
@@ -434,7 +443,8 @@ jobs:
               }
               echo "Building recomputed test merge ${MERGE_SHA}."
             fi
-            BASE_SHA="$verified_base"
+            read -r BASE_SHA EARLIER_TEST_MERGE <<<"$verified_base"
+            [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$EARLIER_TEST_MERGE" =~ ^(true|false)$ ]] || exit 1
             CHECKOUT_REF="$MERGE_SHA"
           elif [ "$EVENT_NAME" = "repository_dispatch" ]; then
             [[ "$EVENT_ACTION" == "pr-runtime-base-refresh" ]] || {
@@ -581,6 +591,7 @@ jobs:
             echo "pr_number=${PR_NUMBER}"
             echo "base_ref=${BASE_REF}"
             echo "base_sha=${BASE_SHA}"
+            echo "earlier_test_merge=${EARLIER_TEST_MERGE}"
             echo "head_sha=${HEAD_SHA}"
             echo "merge_sha=${MERGE_SHA}"
             echo "head_branch=${HEAD_BRANCH}"
@@ -740,6 +751,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           VERIFIED_BASE_SHA: ${{ steps.meta.outputs.base_sha }}
+          EARLIER_TEST_MERGE: ${{ steps.meta.outputs.earlier_test_merge }}
           VERIFIED_MERGE_SHA: ${{ steps.meta.outputs.merge_sha }}
           VERIFIED_BASE_REF: ${{ steps.meta.outputs.base_ref }}
           EVENT_PR_NUMBER: ${{ github.event.pull_request.number || github.event.client_payload.pr_number || '' }}
@@ -749,6 +761,12 @@ jobs:
             let controllerSmokeRequired = true;
             if (context.eventName === "pull_request" || context.eventName === "repository_dispatch") {
               try {
+                // Fresh-tree equivalence does not imply the old first parent
+                // sees all changes relative to the PR event base. Keep actual
+                // parent provenance and conservatively require both scopes.
+                if (process.env.EARLIER_TEST_MERGE !== "false") {
+                  throw new Error("Earlier test merge or missing scope provenance cannot qualify a local smoke skip");
+                }
                 let changedFiles;
                 {
                   // Classify the verified test merge this run builds; a live PR
@@ -2298,7 +2316,8 @@ jobs:
                     ( -f "$cleanup_root/first-open-terminal-receipt.json" &&
                       -f "$cleanup_root/first-open-termination-receipt.json" &&
                       -f "$cleanup_root/entity-actor-state-intent.json" ) ) ]] ||
-               [[ -f "$cleanup_root/stopped-cleanup-intent.json" && ! -e "$cleanup_root/stopped-cleanup-receipt.json" ]]; then
+               [[ -f "$cleanup_root/stopped-cleanup-intent.json" && ! -e "$cleanup_root/stopped-cleanup-receipt.json" ]] ||
+               [[ -f "$cleanup_root/pre-open-cleanup-intent.json" && ! -e "$cleanup_root/pre-open-cleanup-receipt.json" ]]; then
               # The runner rechecks the original private scope and owner proofs;
               # file presence here only selects the bounded recovery entry point.
               python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \

@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamedesign.service.impl;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -137,6 +138,7 @@ final class DevInitialDraftCreationGrpcServiceTest {
             new DevOperatorCustody(grant, DevOperatorCustody.Outcome.COMMITTED, expected.digest()));
     var committed = new Collector();
     asPeer(ACCOUNT_PEER, () -> receiver.createInitialDraft(request, committed));
+    committed.assertCompletedSuccessfully();
     verify(owner).create(original);
     var created =
         DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, committed.value);
@@ -151,6 +153,7 @@ final class DevInitialDraftCreationGrpcServiceTest {
     when(owner.readCommitted(original)).thenReturn(Optional.of(expected));
     var history = new Collector();
     asPeer(ACCOUNT_PEER, () -> receiver.readInitialDraftReceipt(request, history));
+    history.assertCompletedSuccessfully();
     var historical =
         DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, history.value);
     assertEquals(expected, historical);
@@ -199,6 +202,7 @@ final class DevInitialDraftCreationGrpcServiceTest {
     }
     var recovered = new Collector();
     asPeer(ACCOUNT_PEER, () -> receiver.createInitialDraft(request, recovered));
+    recovered.assertCompletedSuccessfully();
     var committed =
         DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, recovered.value);
     assertEquals(actual, committed);
@@ -222,6 +226,7 @@ final class DevInitialDraftCreationGrpcServiceTest {
         () ->
             receiver.readInitialDraftReceipt(
                 DevInitialDraftCreationGrpcCodec.request(callId, legacy), history));
+    history.assertCompletedSuccessfully();
     var actual = DevInitialDraftCreationGrpcCodec.verifyResponse(callId, legacy, history.value);
     assertEquals(expected, actual);
     assertEquals(1, actual.schemaVersion());
@@ -399,6 +404,7 @@ final class DevInitialDraftCreationGrpcServiceTest {
       implements StreamObserver<DevInitialDraftCreationRpcResponse> {
     private DevInitialDraftCreationRpcResponse value;
     private Status.Code status;
+    private int completions;
 
     @Override
     public void onNext(DevInitialDraftCreationRpcResponse response) {
@@ -411,6 +417,13 @@ final class DevInitialDraftCreationGrpcServiceTest {
     }
 
     @Override
-    public void onCompleted() {}
+    public void onCompleted() {
+      completions++;
+    }
+
+    private void assertCompletedSuccessfully() {
+      assertEquals(1, completions);
+      assertNull(status);
+    }
   }
 }

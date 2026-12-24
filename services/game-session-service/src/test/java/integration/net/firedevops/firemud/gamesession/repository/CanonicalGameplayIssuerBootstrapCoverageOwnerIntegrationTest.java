@@ -60,6 +60,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -603,11 +605,85 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
     assertThatThrownBy(() ->
             owner(fixture, () -> current)
                 .installInitialOpen(fixture.intent().operationId(), fixture.requestId()))
-        .isInstanceOf(IllegalStateException.class);
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Issuer bootstrap partition projection is unavailable");
     assertThat(physicalPartitionImages(fixture)).isEqualTo(corruptPhysicalImage);
     assertThat(anchorStorageImage(fixture.dsl())).isEqualTo(anchorImageBeforeRead);
     assertThat(proofStorageImage(fixture.dsl())).isEqualTo(proofImageBeforeRead);
     assertThat(coverageCounterImage(fixture.dsl())).isEqualTo(counterImageBeforeRead);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void openRecoveryRefusesAnInterveningMutationInAnAlreadyVerifiedPartition(
+      boolean commitMutation) {
+    Fixture fixture = fixture(BigInteger.TWO, PARTITION_CAPACITY, 1);
+    var current = currentState(fixture, stableIncarnation("intervening-open-recovery"));
+    var installed =
+        owner(fixture, () -> current)
+            .installInitialOpen(fixture.intent().operationId(), fixture.requestId());
+    String anchorImage = anchorStorageImage(fixture.dsl());
+    String proofImage = proofStorageImage(fixture.dsl());
+    String counterImage = coverageCounterImage(fixture.dsl());
+    var originalPhysicalImage = physicalPartitionImages(fixture);
+    var candidate = identityInPartition(BigInteger.TWO, PARTITION_CAPACITY, BigInteger.ZERO, 97);
+    var projection =
+        new CanonicalGameplayIssuerBindingLocalProjectionRepository(fixture.dsl(), () -> current);
+    var localOwner =
+        new CanonicalGameplayIssuerBindingLocalRedisOwner(
+            ownerClient,
+            RedisScriptCatalog.fromContributions(
+                List.of(new CanonicalGameplayIssuerBindingLocalRedisScriptContribution())),
+            projection,
+            () -> current);
+    var partitionObservations = new AtomicInteger();
+    var interveningPhysicalImage = new ArrayList<Map<String, String>>();
+    var recovery =
+        new CanonicalGameplayIssuerBootstrapCoverageOwner(
+            fixture.dsl(),
+            partitionRedisOwner(
+                fixture,
+                () -> {
+                  // Recovery iterates partitions 0 then 1, and the Redis owner observes the
+                  // current source before and after each physical read. Its third observation
+                  // is before partition 1, after partition 0's proof has already been accepted.
+                  if (partitionObservations.incrementAndGet() == 3) {
+                    var ordinary =
+                        new CanonicalGameplayIssuerBindingLocalOperationRepository(
+                                fixture.dsl(), () -> current)
+                            .beginOrResumeOrdinaryNew(
+                                new CanonicalGameplayIssuerBindingLocalOperation.Request(
+                                    UUID.randomUUID(), UUID.randomUUID(), candidate, null, null));
+                    assertThat(ordinary.reservation().partitionId()).isEqualTo(BigInteger.ZERO);
+                    projection.prepareAddMutationWork(ordinary);
+                    if (commitMutation) localOwner.projectAndRead(ordinary);
+                    interveningPhysicalImage.addAll(physicalPartitionImages(fixture));
+                  }
+                  return current;
+                }),
+            () -> current);
+
+    assertThatThrownBy(
+            () -> recovery.installInitialOpen(fixture.intent().operationId(), fixture.requestId()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage(
+            commitMutation
+                ? "Current issuer partition changed during OPEN recovery"
+                : "A same-partition physical mutation is still unresolved");
+    assertThat(partitionObservations.get()).isEqualTo(4);
+    assertThat(interveningPhysicalImage).hasSize(2);
+    if (commitMutation) {
+      assertThat(interveningPhysicalImage.getFirst())
+          .isNotEqualTo(originalPhysicalImage.getFirst());
+    } else {
+      assertThat(interveningPhysicalImage.getFirst()).isEqualTo(originalPhysicalImage.getFirst());
+    }
+    assertThat(interveningPhysicalImage.getLast()).isEqualTo(originalPhysicalImage.getLast());
+    assertThat(physicalPartitionImages(fixture)).isEqualTo(interveningPhysicalImage);
+    assertThat(anchorStorageImage(fixture.dsl())).isEqualTo(anchorImage);
+    assertThat(proofStorageImage(fixture.dsl())).isEqualTo(proofImage);
+    assertThat(coverageCounterImage(fixture.dsl())).isEqualTo(counterImage);
+    assertThat(installed.anchor().partitionProofCount()).isEqualTo(2L);
   }
 
   @Test

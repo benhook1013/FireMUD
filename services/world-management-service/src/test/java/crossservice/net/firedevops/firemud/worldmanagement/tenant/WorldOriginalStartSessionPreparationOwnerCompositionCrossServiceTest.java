@@ -3733,6 +3733,23 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var wrongPlacement =
         placement.toBuilder().setPlacementOperationUuid(UUID.randomUUID().toString()).build();
     assertThat(mover.readRoute(wrongPlacement, regionId, "east")).isEmpty();
+    var wrongPointer =
+        placement.toBuilder()
+            .setCommittedPointerVersion(placement.getCommittedPointerVersion() + 1)
+            .build();
+    assertThatThrownBy(() -> mover.readRoute(wrongPointer, regionId, "east"))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT));
+    var wrongAuditEvent =
+        placement.toBuilder().setAuditEventId(placement.getAuditEventId() + 1).build();
+    assertThatThrownBy(() -> mover.readRoute(wrongAuditEvent, regionId, "east"))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode())
+                    .isEqualTo(Status.Code.FAILED_PRECONDITION));
     assertThatThrownBy(() -> otherCaller.readRoute(placement, regionId, "east"))
         .isInstanceOfSatisfying(
             StatusRuntimeException.class,

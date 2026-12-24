@@ -493,6 +493,9 @@ class AccountTenantCreationCompletionOwnerTest {
                     && request.quotas().equals(quotas)),
             Mockito.eq(f.receipt));
     verify(refusals).provision(f.tenant, 16);
+    verify(f.reauth)
+        .validateAndConsumeLocked(
+            f.recent, f.account, AccountRecentReauthenticationPolicy.PURPOSE, f.operation);
     verifyNoInteractions(f.owners);
     clearInvocations(
         demos,

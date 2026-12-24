@@ -3,6 +3,7 @@ package net.firedevops.firemud.worldmanagement.tenant;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -34,6 +35,8 @@ import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
 import org.jooq.exception.DataAccessException;
 import org.jooq.exception.TooManyRowsException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.transaction.CannotCreateTransactionException;
 
@@ -160,8 +163,15 @@ class WorldPlayableDevSelectedDigestTest {
     verifyNoInteractions(identities, fence, authorization);
   }
 
-  @Test
-  void exactRetainedOwnerDigestIsReturnedAndChangedFreezeRefused() {
+  private record RetainedOwner(
+      WorldAuthoredSourceIntakeReceipt intake,
+      AuthoredWorldSourceEvidence source,
+      WorldDesignPublicationFenceEvidence.FrozenAttempt attempt,
+      WorldDesignPublicationFenceEvidence freezeRequest,
+      WorldDesignPublicationFenceEvidence.OwnerBinding expectedOwner,
+      PublicationDigestRequestBinding expectedPublication) {}
+
+  private RetainedOwner retainedOwner() {
     var identity = mock(WorldAuthoredVersionIdentityReceipt.class);
     var intake = mock(WorldAuthoredSourceIntakeReceipt.class);
     var source = mock(AuthoredWorldSourceEvidence.class);
@@ -169,16 +179,23 @@ class WorldPlayableDevSelectedDigestTest {
     when(identity.canonicalTenantId()).thenReturn(tenant);
     when(identity.canonicalVersionId()).thenReturn(version);
     when(identity.gameDesignVersionId()).thenReturn(7L);
-    when(identity.operationId()).thenReturn(UUID.randomUUID());
+    UUID identityOperation = UUID.randomUUID();
+    UUID intakeRequest = UUID.randomUUID();
+    UUID intakeOperation = UUID.randomUUID();
+    UUID sourceOperation = UUID.randomUUID();
+    String intakeRequestDigest = "sha256:" + "c".repeat(64);
+    String sourceEvidenceDigest = "sha256:" + "d".repeat(64);
+    String intakeReceiptDigest = "sha256:" + "e".repeat(64);
+    when(identity.operationId()).thenReturn(identityOperation);
     when(intake.worldSlug()).thenReturn("world");
     when(intake.source()).thenReturn(source);
     when(source.provenanceKind()).thenReturn("NEW_GAME_ROW");
-    when(intake.intakeRequestId()).thenReturn(UUID.randomUUID());
-    when(intake.operationId()).thenReturn(UUID.randomUUID());
-    when(intake.sourceOperationId()).thenReturn(UUID.randomUUID());
-    when(intake.requestDigest()).thenReturn(SHA);
-    when(intake.sourceEvidenceDigest()).thenReturn(SHA);
-    when(intake.receiptDigest()).thenReturn(SHA);
+    when(intake.intakeRequestId()).thenReturn(intakeRequest);
+    when(intake.operationId()).thenReturn(intakeOperation);
+    when(intake.sourceOperationId()).thenReturn(sourceOperation);
+    when(intake.requestDigest()).thenReturn(intakeRequestDigest);
+    when(intake.sourceEvidenceDigest()).thenReturn(sourceEvidenceDigest);
+    when(intake.receiptDigest()).thenReturn(intakeReceiptDigest);
     when(identities.readByCanonicalTarget("playable-dev", tenant, version, 7L))
         .thenReturn(Optional.of(identity));
     var attempt = mock(WorldDesignPublicationFenceEvidence.FrozenAttempt.class);
@@ -189,7 +206,24 @@ class WorldPlayableDevSelectedDigestTest {
         .thenReturn(
             new WorldDesignPublicationFenceEvidence.Checkpoint(
                 commit.toString(), "b".repeat(64), 4));
-    when(fence.readCurrentSelectedDigestAttempt(any(), any())).thenReturn(Optional.of(attempt));
+    var expectedOwner =
+        new WorldDesignPublicationFenceEvidence.OwnerBinding(
+            "playable-dev",
+            tenant,
+            version,
+            identityOperation,
+            7L,
+            intakeRequest,
+            intakeOperation,
+            intakeRequestDigest,
+            sourceOperation,
+            sourceEvidenceDigest,
+            intakeReceiptDigest);
+    var expectedPublication =
+        PublicationDigestRequestBinding.full(tenant.toString(), "7", "publish-op");
+    when(fence.readCurrentSelectedDigestAttempt(
+            eq(expectedOwner), matchingPublication(expectedPublication)))
+        .thenReturn(Optional.of(attempt));
     var account = mock(AccountPublicationAuthorizationBinding.class);
     var input = mock(AccountPublicationAuthorizationBinding.PreallocationInput.class);
     var selected = mock(AuthoredDraftPublishSelectionBinding.class);
@@ -210,6 +244,21 @@ class WorldPlayableDevSelectedDigestTest {
                 tenant, version, "publish-op", "1", "notes", UUID.randomUUID(), commit, SHA));
     when(authorization.readCommitted(eq(attempt))).thenReturn(Optional.of(account));
 
+    return new RetainedOwner(
+        intake, source, attempt, freezeRequest, expectedOwner, expectedPublication);
+  }
+
+  private static PublicationDigestRequestBinding matchingPublication(
+      PublicationDigestRequestBinding expected) {
+    return argThat(actual ->
+        actual != null
+            && expected.canonicalPreimageHex().equals(actual.canonicalPreimageHex())
+            && expected.requestDigest().equals(actual.requestDigest()));
+  }
+
+  @Test
+  void exactRetainedOwnerDigestIsReturnedAndChangedFreezeRefused() {
+    var retained = retainedOwner();
     var response = digest.readExact(request());
     assertThat(response.getTenantId()).isEqualTo(tenant.toString());
     assertThat(response.getVersionId()).isEqualTo("7");
@@ -221,11 +270,54 @@ class WorldPlayableDevSelectedDigestTest {
     verify(call).close(eq(Status.OK), any(Metadata.class));
 
     var changedAttempt = mock(WorldDesignPublicationFenceEvidence.FrozenAttempt.class);
-    when(fence.readCurrentSelectedDigestAttempt(any(), any()))
-        .thenReturn(Optional.of(attempt), Optional.of(changedAttempt));
+    when(fence.readCurrentSelectedDigestAttempt(
+            eq(retained.expectedOwner()), matchingPublication(retained.expectedPublication())))
+        .thenReturn(Optional.of(retained.attempt()), Optional.of(changedAttempt));
     assertThatThrownBy(() -> digest.readExact(request()))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Retained World checkpoint differs from original Account selection");
+  }
+
+  enum RetainedMismatch {
+    WORLD_SLUG,
+    SOURCE_PROVENANCE,
+    VERSION_STATE_EPOCH,
+    APPLIED_COMMIT,
+    DIGEST_SCHEMA
+  }
+
+  @ParameterizedTest
+  @EnumSource(RetainedMismatch.class)
+  void mismatchedRetainedOwnerEvidenceIsRefused(RetainedMismatch mismatch) {
+    var retained = retainedOwner();
+    switch (mismatch) {
+      case WORLD_SLUG -> when(retained.intake().worldSlug()).thenReturn("other");
+      case SOURCE_PROVENANCE ->
+          when(retained.source().provenanceKind()).thenReturn("RETAINED_GAME_V29");
+      case VERSION_STATE_EPOCH -> when(retained.freezeRequest().versionStateEpoch()).thenReturn(2L);
+      case APPLIED_COMMIT ->
+          when(retained.attempt().checkpoint())
+              .thenReturn(
+                  new WorldDesignPublicationFenceEvidence.Checkpoint(
+                      UUID.randomUUID().toString(), "b".repeat(64), 4));
+      case DIGEST_SCHEMA ->
+          when(retained.attempt().checkpoint())
+              .thenReturn(
+                  new WorldDesignPublicationFenceEvidence.Checkpoint(
+                      commit.toString(), "b".repeat(64), 3));
+    }
+
+    boolean wrongSource =
+        mismatch == RetainedMismatch.WORLD_SLUG || mismatch == RetainedMismatch.SOURCE_PROVENANCE;
+    assertThatThrownBy(() -> digest.readExact(request()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage(
+            wrongSource
+                ? "Exact fresh World source required"
+                : "Retained World checkpoint differs from original Account selection");
+    if (wrongSource) {
+      verifyNoInteractions(fence, authorization);
+    }
   }
 
   private GetDraftDesignDigestRequest request() {
