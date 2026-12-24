@@ -14,7 +14,6 @@ spec:
     - {name: first-walk-17660, port: 17660, targetPort: 17660, protocol: TCP}
     - {name: first-walk-17661, port: 17661, targetPort: 17661, protocol: TCP}
     - {name: first-walk-17662, port: 17662, targetPort: 17662, protocol: TCP}
-    - {name: first-walk-17663, port: 17663, targetPort: 17663, protocol: TCP}
     - {name: first-walk-17664, port: 17664, targetPort: 17664, protocol: TCP}
     - {name: first-walk-17665, port: 17665, targetPort: 17665, protocol: TCP}
 ---

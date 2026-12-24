@@ -1,0 +1,30 @@
+{
+  "accountCaPath": "/etc/firemud/account-jwt-materializer/ca.crt",
+  "accountServerDnsName": "account-service.playable-dev.svc.cluster.local",
+  "accountServerSpkiSha256Pins": [
+    "49ea7bc1901c4c14d3294158999e1840f37dcb82b430306b5a633225788c5e34"
+  ],
+  "accountTarget": "account-service.playable-dev.svc.cluster.local:6565",
+  "clientCertificatePath": "/etc/firemud/account-jwt-materializer/tls.crt",
+  "clientPrivateKeyPath": "/etc/firemud/account-jwt-materializer/tls.key",
+  "clusterId": "firemud-playable-dev",
+  "configRevision": "first-walk-v1",
+  "enabled": true,
+  "environmentId": "playable-dev",
+  "expectedAccountSpiffeUri": "spiffe://firemud/ns/playable-dev/sa/account-service",
+  "expectedClusterIncarnationUid": "aaaaaaaa-1111-4111-8111-111111111111",
+  "expectedKubeSystemNamespaceUid": "aaaaaaaa-1111-4111-8111-111111111111",
+  "expectedMaterializerSpiffeUri": "spiffe://firemud/ns/playable-dev/sa/account-jwt-materializer",
+  "expectedNamespaceUid": "bbbbbbbb-1111-4111-8111-111111111111",
+  "expectedServiceAccountName": "account-jwt-materializer",
+  "expectedServiceAccountUid": "dddddddd-1111-4111-8111-111111111111",
+  "kubernetesApiCaPath": "/etc/firemud/account-jwt-materializer/kubernetes-ca.crt",
+  "kubernetesApiServerUri": "https://kubernetes.default.svc:443",
+  "kubernetesTokenPath": "/etc/firemud/account-jwt-materializer/token",
+  "materializerSpkiSha256": "ad67036f2ce55cd5c9414cdda19c237a9c5b5d36f3c21cced191619783b0e9e6",
+  "materializerSpkiSha256Pins": [
+    "ad67036f2ce55cd5c9414cdda19c237a9c5b5d36f3c21cced191619783b0e9e6"
+  ],
+  "namespace": "playable-dev",
+  "schemaVersion": 1
+}

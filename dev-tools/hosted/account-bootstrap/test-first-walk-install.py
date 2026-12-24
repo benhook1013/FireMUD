@@ -4,16 +4,21 @@ import argparse
 import base64
 import io
 import json
+import os
+import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -44,6 +49,8 @@ A, B, C, D, E = (f"{n}{n}{n}{n}{n}{n}{n}{n}-1111-4111-8111-111111111111" for n i
 SHA = "sha256:" + "1" * 64
 JAVA_ARTIFACT = layout.REPO / (
     "services/world-management-service/src/test/resources/controlled-first-walk-installation.json")
+ACCOUNT_TRUST = layout.REPO / "services/account-service/src/test/resources/first-walk-signer-trust.json"
+MATERIALIZER_BINDING = layout.REPO / "k8s/account-jwt-materializer/src/test/resources/first-walk-binding.json"
 KUBECTL = shutil.which("kubectl")
 
 
@@ -960,9 +967,11 @@ class InstallOrderTest(unittest.TestCase):
 
     def test_terms_are_shown_and_must_be_accepted(self):
         shown = []
-        with self.assertRaisesRegex(RuntimeError, "--accept-creator-terms"):
-            with patch.object(creator_terms, "show", lambda terms, _out: shown.append(terms["document"])):
-                self.run_tool(accept_creator_terms=False)
+        with (
+            patch.object(creator_terms, "show", lambda terms, _out: shown.append(terms["document"])),
+            self.assertRaisesRegex(RuntimeError, "--accept-creator-terms"),
+        ):
+            self.run_tool(accept_creator_terms=False)
         self.assertEqual(shown, [b"Your terms."])
         self.assertNotIn("accept terms", self.events)
         self.events.clear()
@@ -1119,6 +1128,439 @@ class InstallRefusalTest(unittest.TestCase):
             answers["status"] = " M file"
             with self.assertRaisesRegex(RuntimeError, "uncommitted"):
                 tool.step_images()
+
+
+class SignerCluster:
+    """Kubernetes, the materializer Job, Account's rows and the clock of one first signer."""
+
+    cluster_uid, namespace_uid = A, B
+    scope = SimpleNamespace(node_uid=C)
+
+    def __init__(self):
+        self.now, self.events, self.objects = 1_800_000_000, [], {}
+        self.outcomes = ["generation_recorded", "private_promotion_receipt_recorded"]
+        self.plan_row, self.verified, self.up, self.pod_uids = None, False, False, {}
+
+    def pod_of(self, name):
+        other = name == layout.GAME_SESSION
+        return ({"metadata": {"uid": C if other else D}, "spec": {"selector": {"matchLabels": {"app": name}}, "template": {"spec": {
+            "containers": [{"image": f"docker.io/library/{name}@{SHA}"}]}}}},
+            {"metadata": {"uid": self.pod_uids.get(name, B if other else E), "ownerReferences": [{"name": f"{name}-abc"}]},
+             "status": {"podIP": "10.244.0.9" if other else "10.244.0.8"}})
+
+    def apply(self, objects):
+        for row in objects:
+            self.objects[row["kind"], row["metadata"]["name"]] = row
+            if row["kind"] in ("Job", "Deployment"):
+                self.events.append("apply " + row["metadata"]["name"])
+
+    def find(self, kind, name):
+        return self.objects.get(({"job": "Job", "configmap": "ConfigMap"}[kind], name))
+
+    def get(self, kind, _name):
+        return {"job": {"status": {"succeeded": 1}}, "serviceaccount": {"metadata": {"uid": D}},
+                "configmap": {"data": {"ca.crt": "api ca\n"}}}[kind]
+
+    def change(self, verb, kind, name, *_options, **_kwargs):
+        self.objects.pop(("Job", name))
+        self.events.append(f"{verb} {kind}")
+
+    def read(self, verb, *_args, **_kwargs):
+        if verb != "logs":
+            return ""
+        outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
+        if outcome == "private_promotion_receipt_recorded":
+            self.up = True
+        return json.dumps({"schemaVersion": 1, "outcome": outcome}, separators=(",", ":")) + "\n"
+
+    def exec(self, _name, *command):
+        assert command[-1].endswith("validator-inventory.json")
+        row = self.objects.get(("ConfigMap", "playable-dev-account-readiness"))
+        if row is None:
+            raise RuntimeError("no file")
+        # Account plans by itself once it sees both validators.
+        self.plan_row = self.plan_row or {
+            "operation": A, "digest": "1" * 64, "notBefore": self.now + 300, "expires": self.now + 600, "complete": True}
+        return row["data"]["validator-inventory.json"]
+
+    def sql(self, _database, statement):
+        if "FROM account_jwt_readiness_probe_plans" in statement:
+            return json.dumps(self.plan_row) if self.plan_row else ""
+        return '["account-service", "game-session-service"]|0' if self.verified else "|2"
+
+    def first_walk_up(self, _name):
+        return self.up
+
+    def stop(self, name):
+        self.events.append("stop " + name)
+
+    @contextmanager
+    def forward(self, name, port):
+        assert (name, port) == (layout.ACCOUNT, 6565)
+        yield SimpleNamespace(port=1)
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def verifier_config():
+    """The exact settings text of Account and Game Session in the checked-in overlay."""
+    values = re.findall(r"- name: FIREMUD_JWT_VERIFIER_CONFIG\n\s+value: '([^']+)'",
+                        (layout.OVERLAY / "service-inputs.yaml").read_text())
+    return {f"verifier-{name}": value for name, value in zip((layout.ACCOUNT, layout.GAME_SESSION), values, strict=True)}
+
+
+def game_session_deployment():
+    env = [{"name": name, "value": "true"} for name in (
+        "SERVICE_SCHEMA", "FIREMUD_FIRST_WALK_ENABLED", "FIREMUD_GAME_SESSION_ACCOUNT_PUBLIC_JWKS_ENABLED",
+        "FIREMUD_GAMEPLAY_AUTHENTICATED_LISTENER_ENABLED", "FIREMUD_JWT_VERIFIER_CONFIG")]
+    return {"kind": "Deployment", "metadata": {"name": layout.GAME_SESSION}, "spec": {"replicas": 0, "template": {
+        "spec": {"containers": [{"env": env, "readinessProbe": {"httpGet": {"path": "/actuator/health/firstWalk"}}}]}}}}
+
+
+class SignerTest(unittest.TestCase):
+    def setUp(self):
+        self.cluster, self.sent = SignerCluster(), []
+        self.keys = SimpleNamespace(spki=lambda leaf: sha256(leaf.encode()).hexdigest())
+
+    def establish(self, reply=None):
+        def send(_port, _keys, method, request, *, timeout, identity):
+            self.sent.append((method.rsplit("/", 1)[1], wire.fields(request, {1: ("plan", str)})["plan"], identity))
+            self.cluster.verified = reply is None or reply == "lost"
+            if reply is not None:
+                raise state.OutcomeUnknown("lost")
+            return b""
+
+        return signers.SignerLifecycle(
+            self.cluster, self.keys, send, image="m@" + SHA, game_session=game_session_deployment(),
+            sleep=self.cluster.sleep, clock=lambda: self.cluster.now, out=lambda _line: None).establish()
+
+    def test_order_waits_for_the_plan_and_restores_game_session(self):
+        started = self.cluster.now
+        self.assertEqual(self.establish(), {"signer": "ACTIVE"})
+        self.assertEqual(self.sent, [("DeliverCurrentPlan", f"{A}:{'1' * 64}", "harness")])
+        self.assertGreaterEqual(self.cluster.now - started, 300)
+        job, session = f"apply {layout.MATERIALIZER}", f"apply {layout.GAME_SESSION}"
+        self.assertEqual(self.cluster.events, [
+            job, session, "delete job", job, f"stop {layout.GAME_SESSION}", session, "delete job"])
+        self.assertEqual(self.cluster.objects["Deployment", layout.GAME_SESSION], game_session_deployment())
+        self.cluster.events.clear()
+        self.establish()  # An active signer is never touched again.
+        self.assertEqual(self.cluster.events, [f"stop {layout.GAME_SESSION}", session])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_lost_delivery_is_read_back(self):
+        self.establish("lost")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_an_unproven_or_expired_plan_stops(self):
+        with self.assertRaisesRegex(state.OutcomeUnknown, "not fully proven"):
+            self.establish("refused")
+        self.cluster.now += 600
+        self.assertRaisesRegex(RuntimeError, "expired unused.*discard", self.establish)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_restarted_validator_stops_before_delivery(self):
+        self.assertRaises(state.OutcomeUnknown, self.establish, "refused")
+        self.cluster.pod_uids[layout.GAME_SESSION] = A
+        self.assertRaisesRegex(RuntimeError, "game-session-service restarted", self.establish)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_readiness_mode_cannot_play(self):
+        (container,) = signers.readiness_only(game_session_deployment())["spec"]["template"]["spec"]["containers"]
+        self.assertEqual([row["name"] for row in container["env"]], [
+            "SERVICE_SCHEMA", "FIREMUD_JWT_VERIFIER_CONFIG", "FIREMUD_GAME_SESSION_ACCOUNT_SIGNER_READINESS_ENABLED"])
+
+    def test_the_materializer_mounts_only_its_own_inputs(self):
+        _, job = signers.materializer_objects(self.cluster, self.keys, "ca", D, "m@" + SHA)
+        spec = job["spec"]["template"]["spec"]
+        self.assertEqual(job["spec"]["backoffLimit"], 0)
+        self.assertEqual(keyring.secret_references({"spec": {"template": {"spec": spec}}}),
+                         {f"{layout.MATERIALIZER}-client"})
+        self.assertNotIn("jwt-signing-keys", json.dumps(job))
+
+    def test_generated_files_are_the_ones_the_java_readers_check(self):
+        """AccountFirstWalkSignerTrustFilesTest and FirstWalkBindingTest parse exactly these committed bytes."""
+        trust = signers.trust_config(self.cluster, self.keys, "api ca\n")["data"]
+        pods = {name: self.cluster.pod_of(name) for name in (layout.ACCOUNT, layout.GAME_SESSION)}
+        readiness = signers.readiness_config(self.cluster, self.keys, "api ca\n", pods, now=1_800_000_000)["data"]
+        binding, _ = signers.materializer_objects(self.cluster, self.keys, "api ca\n", D, "m")
+        for path, wanted in ((ACCOUNT_TRUST, {**trust, **readiness, **verifier_config()}),
+                             (MATERIALIZER_BINDING, json.loads(binding["data"]["binding.json"]))):
+            self.assertEqual(json.loads(path.read_text()), wanted, f"{path.name} differs from what the tool writes")
+
+
+class CoordinationTest(unittest.TestCase):
+    def setUp(self):
+        self.cluster = ObservedCluster(shared_keys())
+        self.written, self.locks, self.account = {}, [], True
+        self.cluster.find = lambda _kind, _name: self.written.get("row")
+        self.cluster.apply = lambda rows: self.written.update(row=rows[0], locked=bool(self.locks))
+        self.cluster.running = lambda _name: self.account
+        original = self.cluster.exec
+        self.cluster.exec = lambda name, *command, **kwargs: (
+            self.written["row"]["data"]["binding.json"] if command[0] == "cat" else original(name, *command, **kwargs))
+
+        @contextmanager
+        def locked(database, lock):
+            self.locks.append((database, lock))
+            yield
+            self.locks.append("released")
+
+        self.cluster.locked_session = locked
+
+    def refresh(self):
+        return coordination.refresh(self.cluster, shared_keys(), lambda check, *_: self.assertTrue(check()))
+
+    def test_first_binding_is_the_one_game_session_derives_later(self):
+        receipt = self.refresh()
+        raw, _ = registrations.observe(self.cluster, shared_keys(), base_config(), installation_id=D, artifact_id=E)
+        self.assertEqual(receipt, {"bindingId": attestor.binding_of(json.loads(raw)["issuerCohort"])[
+            "acceptedAttestationDigest"], "fence": 1})
+        binding = json.loads(self.written["row"]["data"]["binding.json"])
+        self.assertEqual(set(binding), {"schema", "bindingId", "fence", "primaryRunId"})
+        self.assertEqual(self.locks, [])
+
+    def test_a_new_redis_process_raises_the_fence_under_accounts_lock(self):
+        first = self.refresh()
+        self.assertEqual(self.refresh(), first)
+        self.assertEqual(self.locks, [])
+        self.cluster.changes = {"run_id": "f" * 40}
+        for self.account in (True, False):
+            self.cluster.changes = {"run_id": ("e" if self.account else "d") * 40}
+            self.refresh()
+        self.assertEqual(json.loads(self.written["row"]["data"]["binding.json"])["fence"], 3)
+        self.assertTrue(self.written["locked"])
+        self.assertEqual(self.locks[0], (
+            "account_service", f"firemud-first-walk-account-coordination/{first['bindingId']}"))
+
+    def test_other_storage_is_refused(self):
+        self.refresh()
+        self.cluster.volumes["redis-coord"] = (str(uuid4()), str(uuid4()))
+        with self.assertRaisesRegex(RuntimeError, "other volumes"):
+            self.refresh()
+
+
+class CreatorTermsTest(unittest.TestCase):
+    def test_wording_comes_only_from_the_operator(self):
+        folder = private_temporary(self)
+        (folder / "in.json").write_text(json.dumps(TERMS))
+        (folder / "in.txt").write_text("Your terms.\n")
+        options = argparse.Namespace(creator_terms=folder / "in.json", creator_terms_document=folder / "in.txt")
+        journal = state.Journal(folder)
+        receipt = creator_terms.retain(folder, options, journal.operation)
+        self.assertEqual(creator_terms.retain(folder, options, journal.operation), receipt)
+        cluster = SimpleNamespace(cluster_uid=A, namespace_uid=B)
+        row = creator_terms.configuration(folder, receipt, cluster, journal.operation)
+        written = json.loads(row["data"]["terms.json"])
+        self.assertEqual({name: written[name] for name in TERMS}, TERMS)
+        self.assertEqual(set(written) - set(TERMS), {"schema", "publicationRequestId", "bindingRequestId", "hostedScopeId"})
+        self.assertNotEqual(written["publicationRequestId"], written["bindingRequestId"])
+        self.assertEqual(base64.b64decode(row["binaryData"]["document"]), b"Your terms.\n")
+        self.assertEqual(json.loads(row["data"]["environment.json"])["namespaceUid"], B)
+        (folder / "terms/document").write_text("Other terms.\n")
+        with self.assertRaisesRegex(RuntimeError, "were changed"):
+            creator_terms.configuration(folder, receipt, cluster, journal.operation)
+
+    def test_missing_or_malformed_terms_stop_before_a_cluster_exists(self):
+        self.assertLess(installer.STEPS.index("terms"), installer.STEPS.index("cluster"))
+        with self.assertRaisesRegex(RuntimeError, "--creator-terms FILE"):
+            creator_terms.retain(Path("/x"), argparse.Namespace(creator_terms=None, creator_terms_document=None), None)
+        for changes, message in (
+            ({"adultStatement": ""}, "adultStatement"), ({"operatorIdentityVersion": "1"}, "operatorIdentityVersion"),
+            ({"effectiveAt": "2999-01-01T00:00:00Z"}, "past UTC"), ({"extra": 1}, "exactly these fields"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(RuntimeError, message):
+                creator_terms.validate(json.dumps({**TERMS, **changes}).encode(), b"x")
+        with self.assertRaisesRegex(RuntimeError, "repeats"):
+            creator_terms.validate(b'{"a":1,"a":1}', b"x")
+        with self.assertRaisesRegex(RuntimeError, "empty"):
+            creator_terms.validate(json.dumps(TERMS).encode(), b" ")
+
+
+class OperatorCallsTest(unittest.TestCase):
+    def setUp(self):
+        self.journal, self.replies, self.calls = state.Journal(private_temporary(self)), [], []
+
+        @contextmanager
+        def forward(_service, port):
+            yield SimpleNamespace(port=port)
+
+        def send(port, _keys, method, request, *, timeout):
+            self.calls.append((port, method.rsplit("/", 1)[1], request))
+            reply = self.replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        self.operators = owners.Operators(
+            SimpleNamespace(forward=forward), SimpleNamespace(password=lambda _name: "secret"), self.journal, send=send)
+
+    def answer(self, outcome):
+        return wire.message((1, 1), (2, self.journal.operation("assignment")), (3, outcome), (4, b"r"), (5, SHA))
+
+    def test_first_human_repeats_the_same_operation(self):
+        operation = self.journal.operation("creator")
+        self.replies = [state.OutcomeUnknown("lost"), wire.message((1, 1), (2, operation), (3, B))]
+        self.assertRaises(state.OutcomeUnknown, self.operators.create_creator)
+        self.assertEqual(self.operators.create_creator(), B)
+        self.assertEqual(self.calls[0], self.calls[1])
+        self.assertNotIn("secret", json.dumps(self.journal._body))
+
+    def test_assignment_is_ordered_executed_and_read_back(self):
+        done = wire.message((1, 1), (2, self.journal.operation("assignment")), (3, b"r"), (4, SHA))
+        self.replies = [state.OutcomeUnknown("unsettled"), self.answer("HELD"), done, self.answer("COMMITTED")]
+        self.assertEqual(self.operators.assign_character()["receiptDigest"], SHA)
+        self.assertEqual([row[:2] for row in self.calls], [
+            (17669, "ReadPreseededReceipt"), (17669, "AssignPreseeded"), (17678, "AssignPreseededOperation"),
+            (17669, "ReadPreseededReceipt")])
+        self.replies, self.calls[:] = [self.answer("COMMITTED")], []
+        self.operators.assign_character()
+        self.assertEqual([row[1] for row in self.calls], ["ReadPreseededReceipt"])
+
+    def test_only_a_final_refusal_of_the_order_retires_its_operation(self):
+        first = self.journal.operation("assignment")
+        self.replies = [owners.NotApplied("not settled"), state.OutcomeUnknown("lost")]
+        self.assertRaises(state.OutcomeUnknown, self.operators.assign_character)
+        self.assertEqual(self.journal.operation("assignment"), first)
+        self.replies = [owners.NotApplied("not settled"), owners.NotApplied("final")]
+        self.assertRaisesRegex(RuntimeError, "uses a new operation", self.operators.assign_character)
+        self.assertNotEqual(self.journal.operation("assignment"), first)
+
+    def test_accepted_terms_echo_exactly_what_was_shown(self):
+        shown = {"creatorPartyId": C, "termsVersionId": D, "documentDigest": SHA, "operatorLegalIdentity": "Example",
+                 "operatorIdentityVersion": 3, "adultStatementDigest": SHA}
+        self.replies = [wire.message((1, 1), (2, self.journal.operation("creator-terms-acceptance")), (3, E), (4, C))]
+        self.assertEqual(self.operators.accept_creator_terms(shown)["creatorPartyId"], C)
+        sent = wire.fields(self.calls[0][2], {1: ("v", int), 2: ("p", bytes), 10: ("confirms", int), 11: ("accepts", int),
+                                             8: ("version", int), **{n: (str(n), str) for n in (3, 4, 5, 6, 7, 9)}})
+        self.assertEqual((sent["4"], sent["5"], sent["6"], sent["7"], sent["version"], sent["9"], sent["confirms"],
+                          sent["accepts"]), (C, D, SHA, "Example", 3, SHA, 1, 1))
+
+
+class ProtectedFilesTest(unittest.TestCase):
+    def test_copies_are_plain_read_only_and_follow_the_projection(self):
+        root, script = private_temporary(self), layout.OVERLAY / "protected-files.sh"
+        env = {"PATH": "/usr/bin:/bin", "PROTECTED_FILES_ROOT": str(root)}
+        for folder in ("source/trust", "source/readiness", "source/token", "protected/etc", "protected/token"):
+            (root / folder).mkdir(parents=True)
+
+        def project(folder, generation, files):
+            target = root / "source" / folder / f"..{generation}"
+            target.mkdir()
+            for name, content in files.items():
+                (target / name).write_text(content)
+            (root / "source" / folder / "..new").symlink_to(target.name)
+            (root / "source" / folder / "..new").rename(root / "source" / folder / "..data")
+
+        def ready():
+            return subprocess.run(["bash", str(script), "check"], env=env, check=False).returncode == 0
+
+        def wait(check):
+            deadline = time.monotonic() + 40
+            while not check():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.1)
+
+        self.assertFalse(ready())
+        project("trust", "1", {"binding.json": "{}", "serving-ca.pem": "ca", "materializer.properties": "a=b"})
+        project("token", "1", {"token": "one"})
+        # Its own process group, so that its sleep ends with it.
+        process = subprocess.Popen(["bash", str(script)], env=env, start_new_session=True)
+        self.addCleanup(process.wait)
+        self.addCleanup(lambda: os.killpg(process.pid, signal.SIGKILL))
+        wait(ready)
+        token = root / "protected/token/token"
+        binding = root / "protected/etc/account-jwt-api/binding.json"
+        self.assertEqual((binding.lstat().st_mode & 0o7777, binding.is_symlink()), (0o440, False))
+        self.assertEqual((token.read_text(), token.stat().st_mode & 0o7777), ("one", 0o440))
+        self.assertFalse((root / "protected/etc/account-jwt-readiness/binding.properties").exists())
+        project("token", "2", {"token": "two"})
+        project("readiness", "1", {"readiness.properties": "c=d", "validator-inventory.json": "{}"})
+        wait(lambda: token.read_text() == "two"
+             and (root / "protected/etc/account-jwt-api/validator-inventory.json").exists())
+
+
+class OverlayAgainstSourcesTest(unittest.TestCase):
+    """Every setting, mount and port of the overlay must be one that the Java sources really read."""
+
+    # Agreed with lanes whose code is not merged here yet. Remove a name when its test says so.
+    waiting: ClassVar = {
+        **{f"/run/firemud/first-walk/{name}": "account" for name in (
+            "account-abuse-cache", "account-abuse-hmac", "creator-terms", "request-digest", "start-session-fingerprint",
+            "start-session-keyring")},
+        **{f"FIREMUD_ACCOUNT_JWT_SIGNER_LIFECYCLE_{name}": "account" for name in ("ENABLED", "POD_IP", "POD_UID")},
+        **dict.fromkeys(("17614", "17632", "17651"), "look"), **dict.fromkeys(("17631", "17672", "17673"), "admission"),
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+
+        if not KUBECTL:
+            raise unittest.SkipTest("kubectl is not installed")
+        raw = subprocess.check_output([KUBECTL, "kustomize", str(layout.OVERLAY)], text=True, timeout=60)
+        cls.objects = [row for row in yaml.safe_load_all(raw) if row]
+        cls.ports_source = (layout.REPO / "services/common-security/src/main/java/net/firedevops/firemud/common/firstwalk"
+                            / "FirstWalkPorts.java").read_text()
+        text = "\n".join(
+            path.read_text(encoding="utf-8") for folder in ("services", "libs") if (layout.REPO / folder).is_dir()
+            for path in (layout.REPO / folder).glob("*/src/main/**/*") if path.suffix in (".java", ".yml", ".properties"))
+        cls.text = text
+
+        def env(name):
+            return name.replace("-", "_").replace(".", "_").upper()
+
+        # Spring reads a setting's dashes as underscores, or as nothing.
+        names = set(re.findall(r"firemud(?:\.[a-z0-9-]+)+", text))
+        cls.settings = {env(name) for name in names} | {env(name.replace("-", "")) for name in names}
+        # A name put together from two literals, such as "firemud.first-walk." and "pod-ip".
+        literals = set(re.findall(r'"([a-z0-9]+(?:[.-][a-z0-9]+)*)"', text))
+        cls.starts = {env(name) + "_" for name in re.findall(
+            r'(?:prefix\s*=\s*"|")(firemud(?:\.[a-z0-9-]+)+)\.?"', text)}
+        cls.ends = {env(name) for name in literals} | {env(name.replace("-", "")) for name in literals}
+        cls.settings |= set(re.findall(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", text))
+        # Bound classes: their prefix is a literal, their fields are not.
+        cls.prefixes = tuple(env(name) + "_" for name in re.findall(
+            r'@ConfigurationProperties\(\s*(?:prefix\s*=\s*)?"([a-z0-9.-]+)"', text))
+
+    def settle(self, missing, what):
+        unknown = sorted(missing - self.waiting.keys())
+        self.assertFalse(unknown, f"{what} that no Java source reads")
+        if missing:
+            self.skipTest(f"{what} waiting for another lane's merge: " + ", ".join(
+                f"{name} ({self.waiting[name]})" for name in sorted(missing)))
+
+    def test_settings(self):
+        used = {row["name"] for name, item in manifests.deployments(self.objects).items() if name in layout.SERVICES
+                for row in item["spec"]["template"]["spec"]["containers"][0].get("env", ())
+                if not row["name"].startswith(("SPRING_", "MANAGEMENT_"))}  # Spring's own.
+        self.settle({name for name in used if name not in self.settings and not name.startswith(self.prefixes)
+                     and not any(name.startswith(start) and name.removeprefix(start) in self.ends
+                                 for start in self.starts)}, "Settings")
+
+    def test_mounts(self):
+        used = {mount["mountPath"] for name, item in manifests.deployments(self.objects).items() if name in layout.SERVICES
+                for mount in item["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+                if "/firemud" in mount["mountPath"]}
+        self.settle({path for path in used if path not in self.text and f'"{path.rsplit("/", 1)[1]}' not in self.text},
+                    "Mounts")
+
+    def test_private_ports(self):
+        known = {int(port): name for name, port in re.findall(r"int ([A-Z_]+) = (17\d{3});", self.ports_source)}
+        operators = {port for port, name in known.items() if name.endswith("OPERATOR")}
+        opened = {}
+        for row in self.objects:
+            if row["kind"] == "Service":
+                opened.update({port["port"]: row["metadata"]["name"] for port in row["spec"]["ports"]
+                               if 17600 <= port["port"] < 17700})
+        self.assertFalse(opened.keys() & ({*layout.OPERATOR_PORTS.values(), layout.ASSIGNMENT_OPERATOR_PORT} | operators))
+        self.assertLessEqual(operators, {*layout.OPERATOR_PORTS.values(), layout.ASSIGNMENT_OPERATOR_PORT})
+        for port in opened.keys() & known.keys():
+            self.assertTrue(known[port].startswith(opened[port].removesuffix("-service").split("-management")[0].split(
+                "-scripting")[0].replace("-", "_").upper()), (port, known[port]))
+        self.assertFalse(sorted(known.keys() - opened.keys() - operators), "Private listeners without a Service port")
+        self.settle({str(port) for port in opened.keys() - known.keys()}, "Ports")
 
 
 class ScriptedWorld:
