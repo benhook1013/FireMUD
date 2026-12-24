@@ -179,8 +179,15 @@ public final class CanonicalInitialPlayerLocationService {
   public Optional<WorldCanonicalInitialPlayerLocationRepository.RegionResult> readRegion(
       CanonicalInitialPlayerLocationGrpcCodec.Selection selection) {
     Objects.requireNonNull(selection, "selection");
+    return readRegion(selection, true);
+  }
+
+  private Optional<WorldCanonicalInitialPlayerLocationRepository.RegionResult> readRegion(
+      CanonicalInitialPlayerLocationGrpcCodec.Selection selection, boolean verifyEntityReceipt) {
     requireNoAmbientTransaction("World initial-player location region read");
-    if (selection.playerCreatedOrigin() != null) requireExactEntityReceipt(selection);
+    if (verifyEntityReceipt && selection.playerCreatedOrigin() != null) {
+      requireExactEntityReceipt(selection);
+    }
     RequestSelector selector = requestSelector(selection);
     Optional<Result> retained =
         locationRepository.readByOperationId(
@@ -189,7 +196,9 @@ public final class CanonicalInitialPlayerLocationService {
     if (retained.orElseThrow().outcome() != Outcome.APPLIED) {
       throw failedPrecondition("Initial-player region resolution requires an APPLIED placement");
     }
-    if (selection.playerCreatedOrigin() == null) requireExactEntityReceipt(selection);
+    if (verifyEntityReceipt && selection.playerCreatedOrigin() == null) {
+      requireExactEntityReceipt(selection);
+    }
     return locationRepository.readInitialPlayerLocationRegion(selector, fixtureSeal(selection));
   }
 
@@ -211,7 +220,11 @@ public final class CanonicalInitialPlayerLocationService {
         || !selection.playableStateScope().equals(lifecycleRequest.playableStateScope())) {
       throw new IllegalArgumentException("Fixture LOOK requires the matching actor placement");
     }
-    var placement = readRegion(selection);
+    // The installed Game Logic caller brackets the World view with direct,
+    // authenticated Entity receipt reads. All local placement/region and
+    // World actor/lifecycle checks remain here; other region reads retain
+    // their independent Entity receipt requirement.
+    var placement = readRegion(selection, false);
     if (placement.isEmpty()
         || !expectedRoomKey.equals("R-" + placement.orElseThrow().runtimeRoomInstanceKey())) {
       return Optional.empty();
