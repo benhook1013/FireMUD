@@ -7,11 +7,13 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.protobuf.ByteString;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -19,6 +21,9 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorityEvidenceValidator;
+import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
+import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandType;
@@ -26,9 +31,12 @@ import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
+import net.firedevops.firemud.gamesession.service.InstalledFixtureActorPlacement;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
@@ -491,6 +499,122 @@ class AuthenticatedDirectTextSessionsTest {
     }
     // Physical disconnect is still local cleanup, not a durable recovery or logout receipt.
     sessions.close(socket, CloseStatus.NORMAL);
+    verify(first.cleanup()).abandonAndRetire(first.original());
+  }
+
+  enum EntitlementRefusal {
+    FRESH_DENIED,
+    RETAINED_DENIED,
+    FRESH_WRONG_SOURCE,
+    FRESH_UNAVAILABLE
+  }
+
+  @ParameterizedTest
+  @EnumSource(EntitlementRefusal.class)
+  void onlyFreshDefinitiveFixtureEntitlementDenialReleasesAttempt(EntitlementRefusal refusal)
+      throws Exception {
+    var socket = socket();
+    sessions.open(socket);
+    var first = fixture();
+    var connection = sessions.require(socket);
+    connection.login(first.owner(), "player@example.test", "secret".toCharArray());
+    connection.menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
+    var selection = mock(DirectTextAuthenticatedLobbyScope.class);
+    var target = mock(CanonicalPlayableTarget.class);
+    when(selection.publicTarget()).thenReturn(target);
+    connection.selectedScope = selection;
+    var join =
+        new AuthenticatedDirectTextSessions.JoinedFixture(
+            selection, CanonicalInitialPlayerLocationRequest.getDefaultInstance());
+    connection.joinedFixture = join;
+    var prior =
+        refusal == EntitlementRefusal.RETAINED_DENIED ? connection.fixtureAttempt(join) : null;
+    var selections = mock(DirectTextWorldSelectionService.class);
+    when(selections.resolve(connection.menu, "demo")).thenReturn(Optional.of(target));
+    var placements = mock(InstalledFixtureActorPlacement.class);
+    var entitlements = mock(AccountPlayerAdmissionEntitlementClient.class);
+    var initial = mock(InstalledFixtureInitialAccountBarrier.class);
+    var provisional = mock(InstalledFixtureOriginalNewCandidate.class);
+    var evidence = mock(RuntimePlayerAdmissionEntitlementEvidence.class);
+    var membership = mock(RuntimeMembershipAuthorityEvidenceValidator.Snapshot.class);
+    when(evidence.isRunOwnedFixtureSource())
+        .thenReturn(refusal != EntitlementRefusal.FRESH_WRONG_SOURCE);
+    when(evidence.membershipSource()).thenReturn(membership);
+    when(membership.gameplayAdmissionAllowed()).thenReturn(true);
+    when(evidence.fields())
+        .thenReturn(Map.of("gameplayAvailable", true, "allowNewGameplayBindings", false));
+    List<UUID> ids = new ArrayList<>();
+    when(entitlements.read(any(), any(), any(), any(), any(), any()))
+        .thenAnswer(call -> {
+          ids.add(call.getArgument(3, UUID.class));
+          if (refusal == EntitlementRefusal.FRESH_UNAVAILABLE)
+            throw new IllegalStateException("unavailable");
+          return evidence;
+        });
+    var beans =
+        new StaticListableBeanFactory(
+            Map.of(
+                "login",
+                first.owner(),
+                "selections",
+                selections,
+                "placement",
+                placements,
+                "entitlement",
+                entitlements,
+                "initial",
+                initial,
+                "candidate",
+                provisional));
+    var receiver =
+        new AuthenticatedDirectTextCommandReceiver(
+            sessions,
+            beans.getBeanProvider(InitialGameplayLoginOwner.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class),
+            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class),
+            beans.getBeanProvider(InstalledFixtureActorPlacement.class),
+            beans.getBeanProvider(AccountPlayerAdmissionEntitlementClient.class),
+            beans.getBeanProvider(InstalledFixtureInitialAccountBarrier.class),
+            beans.getBeanProvider(InstalledFixtureOriginalNewCandidate.class));
+    var play = new TextCommand(TextCommandType.PLAY, List.of("demo"), "PLAY demo");
+    var logout = new TextCommand(TextCommandType.LOGOUT, List.of(), "LOGOUT");
+    try {
+      for (int index = 0; index < 2; index++) {
+        var rejected = receiver.receive(socket, play).commandResult();
+        assertThat(rejected.accepted()).isFalse();
+        assertThat(rejected.errorCode())
+            .isEqualTo(
+                refusal == EntitlementRefusal.FRESH_UNAVAILABLE
+                    ? "UNAVAILABLE"
+                    : "ENTITLEMENT_UNAVAILABLE");
+        assertThat(connection.joinedFixture).isSameAs(join);
+        assertThat(connection.selectedScope).isSameAs(selection);
+        assertThat(connection.admittedFixture).isNull();
+        assertThat(connection.hasFixtureAttempt())
+            .isEqualTo(refusal != EntitlementRefusal.FRESH_DENIED);
+        if (refusal == EntitlementRefusal.RETAINED_DENIED) {
+          assertThat(connection.fixtureAttempt(join)).isSameAs(prior);
+        }
+      }
+      verifyNoInteractions(initial, provisional);
+      assertThat(ids).hasSize(2);
+      var logoutResult = receiver.receive(socket, logout).commandResult();
+      if (refusal == EntitlementRefusal.FRESH_DENIED) {
+        assertThat(ids.get(0)).isNotEqualTo(ids.get(1));
+        assertThat(logoutResult.accepted()).isTrue();
+        verify(first.cleanup()).abandonAndRetire(first.original());
+      } else {
+        assertThat(ids.get(0)).isEqualTo(ids.get(1));
+        assertThat(logoutResult.errorCode()).isEqualTo("ADMISSION_RECOVERY_REQUIRED");
+        verify(first.cleanup(), never()).abandonAndRetire(first.original());
+        assertThat(
+                connection.<Boolean>withLogin((original, result) ->
+                    original.equals(first.original()) && result == first.result()))
+            .isTrue();
+      }
+    } finally {
+      sessions.close(socket, CloseStatus.NORMAL);
+    }
     verify(first.cleanup()).abandonAndRetire(first.original());
   }
 
