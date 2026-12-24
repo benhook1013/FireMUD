@@ -8,10 +8,13 @@ import static org.mockito.Mockito.when;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import java.nio.charset.StandardCharsets;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.common.grpc.GrpcPeerCertificateEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
@@ -26,6 +29,7 @@ import net.firedevops.firemud.gamelogic.service.impl.RunOwnedFixtureLookGrpcServ
 import net.firedevops.firemud.gamelogic.v1.ResolveRunOwnedFixtureLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRunOwnedFixtureLookResponse;
 import net.firedevops.firemud.shared.v1.RoomInstanceRef;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureLookRoomRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureLookRoomResponse;
 import net.firedevops.firemud.worldmanagement.v1.RoomSnapshot;
@@ -53,6 +57,16 @@ class RunOwnedFixtureLookGrpcServiceTest {
           false,
           "");
 
+  private static final String INSTALLED_LEAF =
+      "b30e506dbd729220ca4db38e0584303854c5999d35b931488cdb4f9ed8814f6a";
+
+  private enum InstalledGuard {
+    MATCHING,
+    MISSING_CERTIFICATE,
+    WRONG_CERTIFICATE,
+    MISSING_PLACEMENT
+  }
+
   private enum Outcome {
     SUCCESS,
     POPULATED_GROUND,
@@ -61,12 +75,32 @@ class RunOwnedFixtureLookGrpcServiceTest {
 
   @ParameterizedTest
   @EnumSource(Outcome.class)
-  void requiresExactWorldEntityWorldObservationBeforeProjection(Outcome outcome) {
+  void requiresExactWorldEntityWorldObservationBeforeProjection(Outcome outcome) throws Exception {
+    exerciseLook(outcome, null);
+  }
+
+  @ParameterizedTest
+  @EnumSource(InstalledGuard.class)
+  void installedModeRequiresExactLeafAndActorPlacement(InstalledGuard guard) throws Exception {
+    exerciseLook(Outcome.SUCCESS, guard);
+  }
+
+  private void exerciseLook(Outcome outcome, InstalledGuard guard) throws Exception {
+    boolean installed = guard != null;
+    String namespace = installed ? "dev" : "test";
+    var selectedService = service;
+    if (installed) {
+      var environment = new MockEnvironment().withProperty(PreV1GateWaivers.PROPERTY, "false");
+      environment.setActiveProfiles("installed-play-kind");
+      selectedService =
+          new RunOwnedFixtureLookGrpcService(
+              world, entity, look, environment, namespace, true, INSTALLED_LEAF);
+    }
     var selector =
         new WorldCanonicalInstanceLifecycleEvidence.Request(
             1,
             UUID.fromString("41000000-0000-4000-8000-000000000002"),
-            "test",
+            namespace,
             UUID.fromString("41000000-0000-4000-8000-000000000005"),
             "demo",
             UUID.fromString("41000000-0000-4000-8000-000000000001"),
@@ -87,12 +121,56 @@ class RunOwnedFixtureLookGrpcServiceTest {
             .setGameInstanceId(selector.canonicalGameInstanceId().toString())
             .setRoomInstanceId("R-1")
             .build();
-    var request =
+    var requestBuilder =
         ReadRunOwnedFixtureLookRoomRequest.newBuilder()
             .setLifecycle(WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(selector))
             .setExpectedRoomInstanceKey(room.getRoomInstanceId())
-            .setPreferredLocale("en")
-            .build();
+            .setPreferredLocale("en");
+    // Game Logic checks presence and forwards the exact placement selector. The World owner
+    // validates its contents; this controlled orchestration test does not replace that proof.
+    if (installed && guard != InstalledGuard.MISSING_PLACEMENT) {
+      requestBuilder.setActorPlacement(
+          CanonicalInitialPlayerLocationRequest.newBuilder()
+              .setSchemaVersion(3)
+              .setPlacementOperationUuid("41000000-0000-4000-8000-000000000006"));
+    }
+    var request = requestBuilder.build();
+    var context =
+        Context.ROOT.withValue(
+            GrpcPeerIdentity.CONTEXT_KEY,
+            new GrpcPeerIdentity(
+                "spiffe://firemud/ns/" + namespace + "/sa/game-session-service",
+                namespace,
+                "game-session-service"));
+    if (installed && guard != InstalledGuard.MISSING_CERTIFICATE) {
+      var leaf = mock(X509Certificate.class);
+      when(leaf.getEncoded())
+          .thenReturn(
+              (guard == InstalledGuard.WRONG_CERTIFICATE ? "other-leaf" : "fixture-leaf")
+                  .getBytes(StandardCharsets.UTF_8));
+      context =
+          context.withValue(
+              GrpcPeerCertificateEvidence.CONTEXT_KEY,
+              GrpcPeerCertificateEvidence.fromCertificate(leaf).orElseThrow());
+    }
+    var result = new Result();
+    var activeService = selectedService;
+    Runnable resolve =
+        () ->
+            activeService.resolveRunOwnedFixtureLook(
+                ResolveRunOwnedFixtureLookRequest.newBuilder().setRoom(request).build(), result);
+    if (installed && guard != InstalledGuard.MATCHING) {
+      context.run(resolve);
+      assertThat(result.failure)
+          .isEqualTo(
+              guard == InstalledGuard.MISSING_PLACEMENT
+                  ? Status.Code.INVALID_ARGUMENT
+                  : Status.Code.PERMISSION_DENIED);
+      assertThat(result.response).isNull();
+      assertThat(result.completed).isFalse();
+      verifyNoInteractions(world, entity, look);
+      return;
+    }
     String readFence =
         room.getTenantId() + ":" + room.getGameInstanceId() + ":" + room.getRoomInstanceId();
     var snapshot =
@@ -155,12 +233,7 @@ class RunOwnedFixtureLookGrpcServiceTest {
           });
     }
 
-    var result = new Result();
-    runAs(
-        "game-session-service",
-        () ->
-            service.resolveRunOwnedFixtureLook(
-                ResolveRunOwnedFixtureLookRequest.newBuilder().setRoom(request).build(), result));
+    context.run(resolve);
 
     List<String> expected =
         switch (outcome) {
