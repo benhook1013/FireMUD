@@ -3,9 +3,9 @@ package net.firedevops.firemud.gamesession.client;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -216,7 +216,19 @@ class GameLogicClientTest {
   @Test
   void canonicalMoveUsesThePeerQualifiedPlannerAndRejectsAChangedDestination() throws Exception {
     var client = newClient();
-    var stub = mock(GameLogicServiceGrpc.GameLogicServiceBlockingStub.class, RETURNS_SELF);
+    var stub = mock(GameLogicServiceGrpc.GameLogicServiceBlockingStub.class);
+    var deadlineStub = mock(GameLogicServiceGrpc.GameLogicServiceBlockingStub.class);
+    var credentialStub = mock(GameLogicServiceGrpc.GameLogicServiceBlockingStub.class);
+    var interceptorStub = mock(GameLogicServiceGrpc.GameLogicServiceBlockingStub.class);
+    var outboundStub = mock(GameLogicServiceGrpc.GameLogicServiceBlockingStub.class);
+    var configuredStub = mock(GameLogicServiceGrpc.GameLogicServiceBlockingStub.class);
+    when(stub.withDeadlineAfter(5L, TimeUnit.SECONDS)).thenReturn(deadlineStub);
+    when(deadlineStub.withCallCredentials(any(GrpcServerPeerIdentityCallCredentials.class)))
+        .thenReturn(credentialStub);
+    when(credentialStub.withInterceptors(any(GrpcServerPeerIdentityClientInterceptor.class)))
+        .thenReturn(interceptorStub);
+    when(interceptorStub.withMaxOutboundMessageSize(2048)).thenReturn(outboundStub);
+    when(outboundStub.withMaxInboundMessageSize(128)).thenReturn(configuredStub);
     var request =
         PlanCanonicalMoveRequest.newBuilder()
             .setSchemaVersion(1)
@@ -240,20 +252,22 @@ class GameLogicClientTest {
                     .setLifecycleEpoch(1))
             .build();
     var plan = PlanCanonicalMoveResponse.newBuilder().setSchemaVersion(1).setToRoomInstanceId(18);
-    when(stub.planCanonicalMove(request))
+    when(configuredStub.planCanonicalMove(request))
         .thenReturn(plan.build(), plan.setToRoomInstanceId(19).build());
     setStub(client, stub);
 
     assertThat(client.planCanonicalMove("test", request)).isEqualTo(18);
-    verify(stub).withDeadlineAfter(5L, TimeUnit.SECONDS);
-    verify(stub).withCallCredentials(any(GrpcServerPeerIdentityCallCredentials.class));
-    verify(stub).withInterceptors(any(GrpcServerPeerIdentityClientInterceptor.class));
-    verify(stub).withMaxOutboundMessageSize(2048);
-    verify(stub).withMaxInboundMessageSize(128);
-    verify(stub).planCanonicalMove(request);
     assertThatThrownBy(() -> client.planCanonicalMove("test", request))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Game Logic changed the exact World movement destination");
+    verify(stub, times(2)).withDeadlineAfter(5L, TimeUnit.SECONDS);
+    verify(deadlineStub, times(2))
+        .withCallCredentials(any(GrpcServerPeerIdentityCallCredentials.class));
+    verify(credentialStub, times(2))
+        .withInterceptors(any(GrpcServerPeerIdentityClientInterceptor.class));
+    verify(interceptorStub, times(2)).withMaxOutboundMessageSize(2048);
+    verify(outboundStub, times(2)).withMaxInboundMessageSize(128);
+    verify(configuredStub, times(2)).planCanonicalMove(request);
   }
 
   @Test

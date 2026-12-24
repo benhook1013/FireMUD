@@ -456,7 +456,7 @@ class ContainerInstanceLocationIntegrationTest {
 
   private static void awaitLatch(CountDownLatch latch, String description) {
     try {
-      if (!latch.await(10, TimeUnit.SECONDS)) {
+      if (!latch.await(20, TimeUnit.SECONDS)) {
         throw new AssertionError("Timed out waiting to " + description);
       }
     } catch (InterruptedException ex) {

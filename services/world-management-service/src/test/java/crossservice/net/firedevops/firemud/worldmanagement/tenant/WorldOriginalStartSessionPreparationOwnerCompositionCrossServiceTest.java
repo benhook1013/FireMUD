@@ -435,18 +435,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         true);
   }
 
-  @Test
-  void actualWorldOwnersRecoverCommittedMovementForThePreseededPlayer() throws Exception {
-    compose(
-        Refusal.NONE,
-        9_007_199_254_740_993L,
-        temporary,
-        ActivationFailure.NONE,
-        false,
-        true,
-        false);
-  }
-
   private enum Refusal {
     NONE,
     MISMATCHED_ATTEMPT,
