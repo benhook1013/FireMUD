@@ -14,6 +14,7 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
@@ -28,11 +29,15 @@ import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationR
  * owner must provide the real current Account, Entity, World, issuer and provisional custody.
  */
 public final class OrdinaryGameplayAdmissionOwner {
+  // Bounds one read-only issuer check, so an unanswered owner refuses rather than stalls a command.
+  private static final long ISSUER_READ_MILLIS = 2_000L;
+
   private final PreparationOwner preparation;
   private final CanonicalGameplayRegionBindingBridgeOwner bridge;
   private final AccountGameplayAdmissionLeaseClient leases;
   private final CanonicalGameplayOriginalNewFinalAdmissionCoordinator finalAdmission;
   private final CanonicalGameplayOriginalNewFinalAdmissionReadRepository reader;
+  private final CanonicalGameplayIssuerAdmissionBarrierRedisOwner issuerBarrier;
   private final Clock clock;
   private final long sessionDurationMillis;
 
@@ -42,6 +47,7 @@ public final class OrdinaryGameplayAdmissionOwner {
       AccountGameplayAdmissionLeaseClient leases,
       CanonicalGameplayOriginalNewFinalAdmissionCoordinator finalAdmission,
       CanonicalGameplayOriginalNewFinalAdmissionReadRepository reader,
+      CanonicalGameplayIssuerAdmissionBarrierRedisOwner issuerBarrier,
       Clock clock,
       long sessionDurationMillis) {
     this.preparation = Objects.requireNonNull(preparation);
@@ -49,6 +55,7 @@ public final class OrdinaryGameplayAdmissionOwner {
     this.leases = Objects.requireNonNull(leases);
     this.finalAdmission = Objects.requireNonNull(finalAdmission);
     this.reader = Objects.requireNonNull(reader);
+    this.issuerBarrier = Objects.requireNonNull(issuerBarrier);
     this.clock = Objects.requireNonNull(clock);
     if (sessionDurationMillis <= 0
         || sessionDurationMillis
@@ -256,9 +263,10 @@ public final class OrdinaryGameplayAdmissionOwner {
   }
 
   /**
-   * A fresh final owner read and an ACTIVE Account lineage are required on every use. Once
-   * admitted, final canonical-session continuity (not the initial LOGIN or short JOIN scope expiry)
-   * bounds the session; a revoked, stale or unreadable lineage refuses even on the same socket.
+   * A fresh final owner read, a still OPEN issuer and an ACTIVE Account lineage are required on
+   * every use. Once admitted, final canonical-session continuity (not the initial LOGIN or short
+   * JOIN scope expiry) bounds the session; a started, finished or unreadable issuer cutoff and a
+   * revoked, stale or unreadable lineage refuse even on the same socket.
    */
   public VerifiedAdmission requireAdmitted(
       Admitted admitted,
@@ -280,11 +288,31 @@ public final class OrdinaryGameplayAdmissionOwner {
         || !actual.identity().equals(attempt.prepared.decision().candidate())) {
       throw unavailable();
     }
+    requireIssuerOpen(actual, original.continuityExpiresAtMillis());
     // Retained Game Session state cannot show an Account revocation, so ask Account every time.
     leases.requireActiveOriginalNewLineage(original.lineage());
     if (clock.millis() >= original.continuityExpiresAtMillis()) throw unavailable();
     requireBound(attempt, scope, joinRequestId, login, current);
     return new VerifiedAdmission(actual.identity(), original);
+  }
+
+  /**
+   * The retained acknowledgement is history: an issuer cutoff moves the issuer-wide control first
+   * and closes each barrier later, and changes neither the binding nor its final session. An issuer
+   * epoch never reopens, so OPEN observed after the final read also held during it.
+   */
+  private void requireIssuerOpen(
+      CanonicalGameplayOriginalNewFinalAdmissionReadRepository.OrdinaryAdmissionRead actual,
+      long continuityExpiresAtMillis) {
+    long cutoff =
+        Math.min(Math.addExact(clock.millis(), ISSUER_READ_MILLIS), continuityExpiresAtMillis);
+    var open =
+        issuerBarrier.readExistingOpen(
+            actual.issuerOperationId(), clock, OperationDeadline.start(clock, cutoff));
+    if (!open.tenantId().equals(actual.identity().tenantId())
+        || !open.playableStateNamespaceId().equals(actual.identity().playableStateNamespaceId())) {
+      throw unavailable();
+    }
   }
 
   private void requireCurrent(

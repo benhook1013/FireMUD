@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -62,7 +63,24 @@ class OrdinaryGameplayAdmissionOwnerTest {
         mock(CanonicalGameplayOriginalNewFinalAdmissionCoordinator.class);
     final CanonicalGameplayOriginalNewFinalAdmissionReadRepository reader =
         mock(CanonicalGameplayOriginalNewFinalAdmissionReadRepository.class);
+    final CanonicalGameplayIssuerAdmissionBarrierRedisOwner issuer =
+        mock(CanonicalGameplayIssuerAdmissionBarrierRedisOwner.class);
+    final UUID issuerOperation = UUID.randomUUID();
     final UUID account = UUID.randomUUID();
+
+    /** Only the retained issuer operation of this original may be asked about. */
+    org.mockito.stubbing.OngoingStubbing<CanonicalGameplayIssuerAdmissionBarrierValue> issuerRead() {
+      return when(issuer.readExistingOpen(eq(issuerOperation), any(), any()));
+    }
+
+    void issuerOpenFor(CanonicalGameplayBindingIdentity identity) {
+      var open = mock(CanonicalGameplayIssuerAdmissionBarrierValue.class);
+      var tenant = identity.tenantId();
+      var namespace = identity.playableStateNamespaceId();
+      when(open.tenantId()).thenReturn(tenant);
+      when(open.playableStateNamespaceId()).thenReturn(namespace);
+      issuerRead().thenReturn(open);
+    }
 
     Fixture() {
       var evidence = mock(CanonicalGameplayLoginResult.NonSecretEvidence.class);
@@ -77,7 +95,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
 
     OrdinaryGameplayAdmissionOwner owner(OrdinaryGameplayAdmissionOwner.PreparationOwner prepare) {
       return new OrdinaryGameplayAdmissionOwner(
-          prepare, bridge, leases, coordinator, reader, Clock.systemUTC(), 60_000);
+          prepare, bridge, leases, coordinator, reader, issuer, Clock.systemUTC(), 60_000);
     }
   }
 
@@ -111,6 +129,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
             f.leases,
             f.coordinator,
             f.reader,
+            f.issuer,
             clock,
             60_000);
     var attempt = owner.begin(f.join);
@@ -136,7 +155,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
             () -> owner.recoverAdmitted(attempt, f.scope, f.join.requestId(), f.login, () -> true))
         .isInstanceOf(IllegalStateException.class);
     assertThat(calls.get()).isZero();
-    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader, f.issuer);
   }
 
   @Test
@@ -153,6 +172,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
             f.leases,
             f.coordinator,
             f.reader,
+            f.issuer,
             clock,
             60_000);
     var attempt = owner.begin(f.join);
@@ -162,7 +182,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
         .hasMessage("Preparation reply lost");
     when(clock.instant()).thenReturn(Instant.parse("2026-01-01T00:00:30Z"));
     assertThat(owner.cancelExpiredUnstartedAttempt(attempt, f.scope, f.join.requestId())).isFalse();
-    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader, f.issuer);
   }
 
   @Test
@@ -188,7 +208,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
           .isEmpty();
     }
     assertThat(calls.get()).isEqualTo(2);
-    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader, f.issuer);
     assertThatThrownBy(() -> owner.admit(attempt, f.join, f.login, () -> false))
         .isInstanceOf(IllegalStateException.class);
     assertThat(calls.get()).isEqualTo(2);
@@ -233,7 +253,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
     assertThat(attempt.transitionId()).isEqualTo(transition);
     assertThat(attempt.sessionId()).isEqualTo(session);
     assertThat(attempt.requestId()).isEqualTo(request);
-    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader, f.issuer);
   }
 
   @Test
@@ -249,6 +269,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
             f.leases,
             f.coordinator,
             f.reader,
+            f.issuer,
             clock,
             60_000);
     var attempt = owner.begin(f.join);
@@ -298,7 +319,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
                     })
                 .mayReplaceExpiredLocalAttempt(attempt))
         .isFalse();
-    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader, f.issuer);
   }
 
   @Test
@@ -314,6 +335,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
             f.leases,
             f.coordinator,
             f.reader,
+            f.issuer,
             clock,
             60_000);
     var attempt = owner.begin(f.join);
@@ -339,7 +361,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
     assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
     when(clock.millis()).thenReturn(65_000L);
     assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isTrue();
-    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader, f.issuer);
   }
 
   @Test
@@ -348,6 +370,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
     var decision = mock(CanonicalGameplayAdmissionDecision.class);
     var identity = mock(CanonicalGameplayBindingIdentity.class);
     when(decision.candidate()).thenReturn(identity);
+    when(identity.tenantId()).thenReturn(UUID.randomUUID());
+    when(identity.playableStateNamespaceId()).thenReturn(UUID.randomUUID());
     var owner =
         f.owner((attempt, join, login, current) -> {
           throw new AssertionError("Retained admission must not prepare again");
@@ -377,7 +401,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
     when(f.reader.readOrdinaryAdmission(selector, f.target.targetNamespace()))
         .thenReturn(
             new CanonicalGameplayOriginalNewFinalAdmissionReadRepository.OrdinaryAdmissionRead(
-                retained, identity));
+                retained, identity, f.issuerOperation));
+    f.issuerOpenFor(identity);
     attempt.completeOnce(() -> result);
 
     var admitted =
@@ -440,7 +465,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
     var attempt = owner.begin(f.join);
     assertThatThrownBy(() -> owner.admit(attempt, f.join, f.login, () -> true))
         .isInstanceOf(IllegalStateException.class);
-    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader, f.issuer);
   }
 
   /** One prepared original whose upstream steps succeed; only the final coordinator is scripted. */
@@ -475,6 +500,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
               f.leases,
               f.coordinator,
               f.reader,
+              f.issuer,
               clock,
               60_000);
       attempt = owner.begin(f.join);
@@ -489,6 +515,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
       var source = mock(CanonicalGameplayRegionRuntimeStatusRepository.Source.class);
       var status = mock(CanonicalGameplayRegionRuntimeStatus.class);
       when(candidate.tenantId()).thenReturn(UUID.randomUUID());
+      when(candidate.playableStateNamespaceId()).thenReturn(UUID.randomUUID());
       when(candidate.gameInstanceId()).thenReturn(UUID.randomUUID());
       when(candidate.regionId()).thenReturn(UUID.randomUUID());
       when(candidate.regionEpoch()).thenReturn(BigInteger.ONE);
@@ -547,7 +574,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
       when(f.reader.readOrdinaryAdmission(any(), any()))
           .thenReturn(
               new CanonicalGameplayOriginalNewFinalAdmissionReadRepository.OrdinaryAdmissionRead(
-                  read, candidate));
+                  read, candidate, f.issuerOperation));
+      f.issuerOpenFor(candidate);
       when(clock.millis()).thenReturn(1_000L);
     }
 
@@ -607,6 +635,32 @@ class OrdinaryGameplayAdmissionOwnerTest {
       assertThat(p.preparations).hasValue(1);
       verify(p.f.bridge, times(1)).bridge(p.installation);
       verify(p.f.leases, times(1)).finalizeLease(any(), any(), any());
+    }
+  }
+
+  @Test
+  void everyUseOfRetainedAdmissionRequiresTheIssuerToStayOpenForItsOwnTarget() throws Exception {
+    try (var p = new PreparedFixture()) {
+      p.exactFinal().thenReturn(p.result);
+      var admitted = p.owner.admit(p.attempt, p.f.join, p.f.login, () -> true);
+      org.junit.jupiter.api.function.Executable use =
+          () ->
+              p.owner.requireAdmitted(
+                  admitted, p.f.scope, p.f.join.requestId(), p.f.login, () -> true);
+      use.execute();
+
+      // A cutoff changes neither the retained final session nor the Account lineage.
+      var closed = new IllegalStateException("Issuer admission is not OPEN");
+      p.f.issuerRead().thenThrow(closed);
+      assertThatThrownBy(use::execute).isSameAs(closed);
+      assertThatThrownBy(p::recover).isSameAs(closed);
+
+      var other = mock(CanonicalGameplayBindingIdentity.class);
+      when(other.tenantId()).thenReturn(UUID.randomUUID());
+      when(other.playableStateNamespaceId()).thenReturn(UUID.randomUUID());
+      p.f.issuerOpenFor(other);
+      assertThatThrownBy(use::execute).isInstanceOf(IllegalStateException.class);
+      p.verifyFinalDispatches(1);
     }
   }
 
