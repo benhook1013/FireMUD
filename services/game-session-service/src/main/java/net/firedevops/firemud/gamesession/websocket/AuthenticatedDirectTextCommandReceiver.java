@@ -108,9 +108,26 @@ public final class AuthenticatedDirectTextCommandReceiver {
   }
 
   public TextCommandInterpretationResult receive(WebSocketSession socket, TextCommand command) {
+    final AuthenticatedDirectTextSessions.Connection connection;
+    try {
+      connection = sessions.require(socket);
+    } catch (RuntimeException unavailable) {
+      return failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
+    }
+    // This monitor serializes commands, not the connection lifecycle. External close and
+    // generation replacement can still invalidate and drain the borrowed login.
+    synchronized (connection) {
+      return receiveCurrent(socket, command, connection);
+    }
+  }
+
+  private TextCommandInterpretationResult receiveCurrent(
+      WebSocketSession socket,
+      TextCommand command,
+      AuthenticatedDirectTextSessions.Connection connection) {
     boolean fixturePlay = false;
     try {
-      var connection = sessions.require(socket);
+      if (sessions.require(socket) != connection) throw new IllegalStateException();
       return switch (command.type()) {
         case LOGIN -> {
           var credentials = command.credentialsPayload().orElse(null);

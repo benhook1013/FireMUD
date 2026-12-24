@@ -5,7 +5,7 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-scratch=$(mktemp -d)
+scratch=$(mktemp -d /tmp/fm-play.XXXXXX)
 trap 'rm -rf "$scratch"' EXIT
 repo=$scratch/repo
 mkdir -p "$repo/dev-tools/hosted/account-bootstrap/installed-smoke"
@@ -282,5 +282,12 @@ build_dir "$scratch/last"
 expect "checkout moved during the player proof attempt" "$scratch/last" websocket
 grep -Fxq "$scratch/last/websocket" "$FAKE_CLEANUPS"
 rm "$repo/checkout-changed" "$FAKE_MUTATE"
+
+# RUN_DIR is relative to the invoking directory, even from a nested checkout.
+build_dir "$scratch/relative"
+(cd "$repo/config" && bash ../dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh \
+    run ../../relative telnet)
+[[ -s $scratch/relative/telnet/positive-telnet-player-receipt.json ]]
+grep -Fxq "$scratch/relative/telnet" "$FAKE_CLEANUPS"
 
 echo "play-proof checks passed"
