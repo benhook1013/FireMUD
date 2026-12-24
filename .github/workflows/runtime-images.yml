@@ -373,14 +373,23 @@ jobs:
                 '.status == "ahead" and .base_commit.sha == $ancestor and .merge_base_commit.sha == $ancestor' \
                 >/dev/null
             }
-            # The base commit's tree and the head's merge base with it.
-            merge_inputs() {
-              gh api "repos/${GITHUB_REPOSITORY}/compare/$1...${HEAD_SHA}?per_page=1" | jq -er --arg base "$1" \
-                'select(.base_commit.sha == $base) | [.base_commit.commit.tree.sha, .merge_base_commit.sha]
-                  | select(all(.[]; type == "string" and test("^[0-9a-f]{40}$"))) | join(" ")'
+            # True when merging the head into the event base now gives exactly
+            # the tree of test merge $1. Git computes the real merge from the
+            # commit history (no file contents are fetched unless both sides
+            # changed a file); a conflict or any failure is a mismatch.
+            same_merge_content() {
+              local repo fresh_tree old_tree
+              repo="$(mktemp -d)" || return 1
+              git init -q --bare "$repo" &&
+                git -C "$repo" remote add origin "${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}.git" &&
+                git -C "$repo" fetch -q --no-tags --filter=blob:none origin "$EVENT_BASE_SHA" "$HEAD_SHA" "$1" &&
+                fresh_tree="$(git -C "$repo" merge-tree --write-tree "$EVENT_BASE_SHA" "$HEAD_SHA")" &&
+                old_tree="$(git -C "$repo" rev-parse --verify "$1^{tree}")" &&
+                [[ "$fresh_tree" =~ ^[0-9a-f]{40}$ && "$fresh_tree" == "$old_tree" ]] || { rm -rf "$repo"; return 1; }
+              rm -rf "$repo"
             }
             exact_merge() {
-              local merge_base base_tip old_inputs live_inputs same_content=false
+              local merge_base base_tip same_content=false
               merge_base="$(gh api "repos/${GITHUB_REPOSITORY}/commits/$1" | jq -er \
                 --arg head_sha "$HEAD_SHA" \
                 --arg merge_sha "$1" \
@@ -389,10 +398,9 @@ jobs:
                   | .parents[0].sha | strings | select(test("^[0-9a-f]{40}$"))')" || return 1
               if ! is_ancestor_or_equal "$EVENT_BASE_SHA" "$merge_base"; then
                 # After a retarget GitHub can keep its test merge on the earlier
-                # base. It is the same comparison when that base has the event
-                # base's tree and the head has the same merge base with each.
-                old_inputs="$(merge_inputs "$merge_base")" && live_inputs="$(merge_inputs "$EVENT_BASE_SHA")" &&
-                  [[ "$old_inputs" == "$live_inputs" ]] || return 1
+                # base. It is still the right build when a fresh merge onto the
+                # event base gives exactly the same files.
+                same_merge_content "$1" || return 1
                 same_content=true
               fi
               base_tip="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${encoded_base_ref}" | jq -er \
@@ -400,7 +408,7 @@ jobs:
                 'select(.ref == $ref) | .object.sha | strings | select(test("^[0-9a-f]{40}$"))')" || return 1
               if [[ "$same_content" == true ]]; then
                 is_ancestor_or_equal "$EVENT_BASE_SHA" "$base_tip" || return 1
-                echo "::notice title=Earlier test merge accepted::Test merge $1 is on ${merge_base}, which has the same tree as ${EVENT_BASE_SHA} and the same merge base with the head." >&2
+                echo "::notice title=Earlier test merge accepted::Test merge $1 is on ${merge_base}, and a fresh merge onto ${EVENT_BASE_SHA} gives the same files." >&2
               else
                 is_ancestor_or_equal "$merge_base" "$base_tip" || return 1
               fi
