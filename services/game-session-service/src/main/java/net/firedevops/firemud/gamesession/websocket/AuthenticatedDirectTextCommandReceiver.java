@@ -315,6 +315,10 @@ public final class AuthenticatedDirectTextCommandReceiver {
       return failure(
           "ADMISSION_RECOVERY_REQUIRED",
           "Original gameplay admission is unresolved; its owner must recover it");
+    } catch (AuthenticatedDirectTextSessions.GameplayReloginUnavailableException unavailable) {
+      return failure(
+          "LOGIN_UNAVAILABLE",
+          "Canonical gameplay reauthentication requires its actual termination owner");
     } catch (AuthenticatedDirectTextSessions.GameplayLogoutUnavailableException unavailable) {
       return failure("LOGOUT_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
     } catch (AuthenticatedDirectTextSessions.LoginRequiredException missingLogin) {
