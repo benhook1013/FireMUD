@@ -4,8 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -130,18 +130,21 @@ class CanonicalMovementReceivingOwnerTest {
     command.setSourceType("PLAYER");
     var parser = mock(TextCommandParser.class);
     when(parser.parse(command.getCommandText()))
-        .thenReturn(new TextCommand(TextCommandType.MOVE, List.of("north"), command.getCommandText()));
+        .thenReturn(
+            new TextCommand(TextCommandType.MOVE, List.of("north"), command.getCommandText()));
     var batches = mock(CanonicalMovementBatchRepository.class);
     var deadline = mock(OperationDeadline.class);
     var budget = mock(CanonicalGameplayOriginalNewCapacityExecutionBudget.class);
     when(installation.movementDeadline()).thenReturn(deadline);
     when(installation.withMovementBudget(eq(deadline), any()))
-        .thenAnswer(call -> call.<Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, ?>>getArgument(1)
-            .apply(budget));
+        .thenAnswer(call ->
+            call.<Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, ?>>getArgument(1)
+                .apply(budget));
     when(admissions.readMovementBinding(TRANSITION, NAMESPACE, SESSION_DIGEST, budget))
         .thenThrow(new IllegalStateException("Controlled admission deadline"));
 
-    assertThatThrownBy(() -> receiver.executeOrdinaryDurable(command, parser, installation, batches))
+    assertThatThrownBy(
+            () -> receiver.executeOrdinaryDurable(command, parser, installation, batches))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("Controlled admission deadline");
     var ordered = inOrder(installation, admissions);

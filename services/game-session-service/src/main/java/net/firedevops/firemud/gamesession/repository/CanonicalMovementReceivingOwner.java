@@ -112,8 +112,12 @@ final class CanonicalMovementReceivingOwner {
     var binding =
         installation.withMovementBudget(
             deadline,
-            budget -> admissions.readMovementBinding(
-                transitionId, workloadNamespace, command.getOriginalMoveFinalSessionSha256(), budget));
+            budget ->
+                admissions.readMovementBinding(
+                    transitionId,
+                    workloadNamespace,
+                    command.getOriginalMoveFinalSessionSha256(),
+                    budget));
     var identity = binding.identity();
     if (!identity.accountId().equals(command.getAccountUuid())
         || !Long.valueOf(identity.runtimeGameInstanceId()).equals(command.getGameInstanceId())

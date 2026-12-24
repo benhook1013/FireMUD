@@ -3774,8 +3774,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                         assertThat(failure.getStatus().getCode())
                             .isEqualTo(Status.Code.PERMISSION_DENIED));
             assertThat(movement.read(actor)).contains(from);
-            committed.set(
-                commitMovementBehindLifecycleGate(world, move, () -> mover.commit(root)));
+            committed.set(commitMovementBehindLifecycleGate(world, move, () -> mover.commit(root)));
             throw new IllegalStateException("Controlled lost World reply");
           }
 
@@ -3895,7 +3894,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         Future<T> pending = workers.submit(commit);
         int movePid = awaitAcquisitionBlockedBy(world.dsl(), gatePid, pending);
         assertThat(
-                world.dsl()
+                world
+                    .dsl()
                     .fetchSingle("SELECT query FROM pg_stat_activity WHERE pid=?", movePid)
                     .get(0, String.class))
             .contains("world_commit_player_movement");

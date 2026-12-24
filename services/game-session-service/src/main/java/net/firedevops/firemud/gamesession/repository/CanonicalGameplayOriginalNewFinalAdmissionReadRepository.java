@@ -177,7 +177,12 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
     Objects.requireNonNull(operationBudget, "Movement budget required");
     operationBudget.check();
     return new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
-            operationBudget.sql(dsl), redisClient, tenantTags, workloadNamespace, clock, operationBudget)
+            operationBudget.sql(dsl),
+            redisClient,
+            tenantTags,
+            workloadNamespace,
+            clock,
+            operationBudget)
         .readMovementBinding(transitionId, requestedNamespace, confirmedSessionSha256);
   }
 
@@ -198,9 +203,10 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
     try {
       // readCurrentSource has proved the immutable mapping already exists. This call only resolves
       // that persisted row; a missing mapping fails before the tag owner can allocate anything.
-      assignment = budget == null
-          ? tenantTags.assignmentForTransition(transitionId)
-          : tenantTags.existingAssignmentForTransition(transitionId, budget);
+      assignment =
+          budget == null
+              ? tenantTags.assignmentForTransition(transitionId)
+              : tenantTags.existingAssignmentForTransition(transitionId, budget);
     } catch (RuntimeException unavailable) {
       throw conflict("Persisted tenant gameplay-tag assignment is unavailable");
     }
@@ -1092,12 +1098,14 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
 
   private record OwnedSessionConnection(
       StatefulRedisConnection<byte[], byte[]> connection,
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) implements AutoCloseable {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget)
+      implements AutoCloseable {
     @Override
     public void close() {
       if (budget == null) connection.close();
-      else budget.awaitAsyncClose(
-          CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
+      else
+        budget.awaitAsyncClose(
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
     }
   }
 
@@ -1113,9 +1121,10 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
         timeoutMillis = Math.min(timeoutMillis, remainingMillis);
       }
       if (budget == null) return future.get(timeoutMillis, TimeUnit.MILLISECONDS);
-      T result = future.get(
-          Math.min(TimeUnit.MILLISECONDS.toNanos(timeoutMillis), budget.remainingNanos()),
-          TimeUnit.NANOSECONDS);
+      T result =
+          future.get(
+              Math.min(TimeUnit.MILLISECONDS.toNanos(timeoutMillis), budget.remainingNanos()),
+              TimeUnit.NANOSECONDS);
       try {
         budget.check();
       } catch (RuntimeException expired) {

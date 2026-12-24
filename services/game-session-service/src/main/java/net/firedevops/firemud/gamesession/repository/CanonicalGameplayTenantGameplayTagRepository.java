@@ -73,7 +73,8 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
   }
 
   private Assignment assignmentForTransition(
-      UUID transitionId, boolean allowAllocation,
+      UUID transitionId,
+      boolean allowAllocation,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     requireNonNil(transitionId, "transitionId");
     return dsl.transactionResult(configuration -> {

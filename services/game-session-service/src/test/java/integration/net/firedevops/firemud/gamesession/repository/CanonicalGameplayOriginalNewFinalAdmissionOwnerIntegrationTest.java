@@ -1630,10 +1630,14 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       assertThat(movementBinding.requirePlacementRequest())
           .isEqualTo(regionBinding.installation().worldRequest);
       Clock operationClock = Clock.systemUTC();
-      var boundedMovementBinding = CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
-          operationClock, OperationDeadline.start(operationClock, Long.MAX_VALUE),
-          budget -> activeReader.readMovementBinding(transitionId, "test", actual.finalSessionSha256(), budget),
-          null);
+      var boundedMovementBinding =
+          CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+              operationClock,
+              OperationDeadline.start(operationClock, Long.MAX_VALUE),
+              budget ->
+                  activeReader.readMovementBinding(
+                      transitionId, "test", actual.finalSessionSha256(), budget),
+              null);
       assertThat(boundedMovementBinding.identity()).isEqualTo(movementBinding.identity());
       assertThat(boundedMovementBinding.requirePlacementRequest())
           .isEqualTo(movementBinding.requirePlacementRequest());
@@ -1864,8 +1868,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThat(roots.readRetained(plan)).isEmpty();
     assertThatThrownBy(() -> batches.prepare(owner, planningSnapshot, plan, ref, "move south"))
         .isInstanceOf(IllegalStateException.class);
-    var prepared =
-        batches.prepare(owner, planningSnapshot, plan, ref, command.getCommandText());
+    var prepared = batches.prepare(owner, planningSnapshot, plan, ref, command.getCommandText());
     assertThat(prepared.state()).isEqualTo(CanonicalMovementBatchRepository.State.PREPARED);
     assertThat(prepared.tickId()).isZero();
     assertThat(roots.readRetained(plan).orElseThrow().effectId()).isEqualTo(prepared.effectId());
@@ -1976,8 +1979,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThat(snapshot.active()).isEqualTo(committed);
     assertThat(snapshot.owner()).isEqualTo(owner);
     assertThat(snapshot.lastCommitted()).isEqualTo(committed);
-    assertThatThrownBy(() ->
-            batches.prepare(owner, planningSnapshot, plan, ref, command.getCommandText()))
+    assertThatThrownBy(
+            () -> batches.prepare(owner, planningSnapshot, plan, ref, command.getCommandText()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(batches.commit(owner, staged, plan, receipt)).isEqualTo(committed);
     // The actual Redis owner must prove this cleanup outside this isolated database test.
@@ -1988,8 +1991,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThat(cleared.lastCommitted().cleared()).isTrue();
     assertThat(cleared.lastCommitted().requestDigest()).isEqualTo(plan.digest());
     assertThat(batches.readRetained(owner, plan, ref)).isEqualTo(cleared.lastCommitted());
-    assertThatThrownBy(() ->
-            batches.prepare(owner, planningSnapshot, plan, ref, command.getCommandText()))
+    assertThatThrownBy(
+            () -> batches.prepare(owner, planningSnapshot, plan, ref, command.getCommandText()))
         .isInstanceOf(IllegalStateException.class);
 
     // A second independently accepted command could have planned before the
@@ -2770,8 +2773,11 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     String schema = fixture.dsl().fetchSingle("SELECT current_schema()").get(0, String.class);
     var released = new java.util.concurrent.CountDownLatch(1);
     try (var pool = new HikariDataSource();
-        var blocker = java.sql.DriverManager.getConnection(
-            databaseSettings().url(), databaseSettings().username(), databaseSettings().password())) {
+        var blocker =
+            java.sql.DriverManager.getConnection(
+                databaseSettings().url(),
+                databaseSettings().username(),
+                databaseSettings().password())) {
       pool.setPoolName("movement-admission-" + UUID.randomUUID());
       pool.setJdbcUrl(databaseSettings().url());
       pool.setUsername(databaseSettings().username());
@@ -2784,24 +2790,34 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         assertThat(warm.isClosed()).isFalse();
       }
       var sql = DSL.using(new TransactionAwareDataSourceProxy(pool), SQLDialect.POSTGRES);
-      var boundedReader = new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
-          sql, ownerClient, new CanonicalGameplayTenantGameplayTagRepository(sql, "test", 1),
-          "test", CLOCK);
+      var boundedReader =
+          new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
+              sql,
+              ownerClient,
+              new CanonicalGameplayTenantGameplayTagRepository(sql, "test", 1),
+              "test",
+              CLOCK);
       blocker.setSchema(schema);
       blocker.setAutoCommit(false);
       try (var pinned = exhaustPool ? pool.getConnection() : null) {
         if (!exhaustPool) {
           try (var statement = blocker.createStatement()) {
-            statement.execute("LOCK TABLE game_session_canonical_binding_transition IN ACCESS EXCLUSIVE MODE");
+            statement.execute(
+                "LOCK TABLE game_session_canonical_binding_transition IN ACCESS EXCLUSIVE MODE");
           }
         }
         Clock operationClock = Clock.systemUTC();
         long started = System.nanoTime();
-        var movementDeadline = OperationDeadline.start(operationClock, operationClock.millis() + 1000L);
-        assertThatThrownBy(() -> CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
-                operationClock, movementDeadline,
-                budget -> boundedReader.readMovementBinding(fixture.transitionId(), "test", "a".repeat(64), budget),
-                released::countDown))
+        var movementDeadline =
+            OperationDeadline.start(operationClock, operationClock.millis() + 1000L);
+        assertThatThrownBy(() ->
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+                    operationClock,
+                    movementDeadline,
+                    budget ->
+                        boundedReader.readMovementBinding(
+                            fixture.transitionId(), "test", "a".repeat(64), budget),
+                    released::countDown))
             .isInstanceOf(RuntimeException.class);
         long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
         assertThat(elapsed).isBetween(500L, 2500L);
