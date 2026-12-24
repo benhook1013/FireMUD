@@ -2904,13 +2904,13 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
         with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
             migrations = importlib.import_module("native_owner_migrations")
         receipt = {
-            "ownerMigrations": {"game-session-service": "1090", "world-management-service": "1079"},
+            "ownerMigrations": {"game-session-service": "1090", "world-management-service": "1080"},
             "postgresPodUid": "fixture-pod", "fresh": True,
         }
         raw = json.dumps(receipt).encode()
         digest = "sha256:" + sha256(raw).hexdigest()
         self.assertEqual(migrations.first_open_migration_bindings(raw, "fixture-pod"), [
-            {"name": "world-management-service", "version": "1079", "digest": digest},
+            {"name": "world-management-service", "version": "1080", "digest": digest},
             {"name": "game-session-service", "version": "1090", "digest": digest},
         ])
         with self.assertRaisesRegex(ValueError, "differ from the installed PostgreSQL receipt"):
