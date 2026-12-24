@@ -1,6 +1,6 @@
 # Recurring Code Review Sweeps
 
-This is the standing guide for repeated review patterns found by CodeRabbit, human, or AI review. It identifies reusable sweep families; it is not permission for speculative repo-wide churn. [AGENTS.md](../../AGENTS.md) states always-on intent and safety; [PR lifecycle](../developer-workflows/pr-lifecycle.md#finding-triage), [AI delegation and review](../developer-workflows/ai-delegation-and-review.md), and [validation and runtime proof](../developer-workflows/validation-and-runtime-proof.md) own the procedures. [review-checklists.md](./review-checklists.md) and [testing-focus-areas.md](./testing-focus-areas.md) supply broader completion and regression-risk context.
+This is the standing guide for repeated review patterns found by CodeRabbit, human, or AI review. It identifies reusable sweep families; it is not permission for speculative repo-wide churn. [AGENTS.md](../../AGENTS.md) states always-on intent and safety; [PR lifecycle](../developer-workflows/pr-lifecycle.md), [AI delegation and review](../developer-workflows/ai-delegation-and-review.md), and [validation and runtime proof](../developer-workflows/validation-and-runtime-proof.md) own the procedures. [review-checklists.md](./review-checklists.md) and [testing-focus-areas.md](./testing-focus-areas.md) supply broader completion and regression-risk context.
 
 ## 1. Evidence and Execution Rules
 

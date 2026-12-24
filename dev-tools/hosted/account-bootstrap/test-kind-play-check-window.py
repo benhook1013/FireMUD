@@ -136,14 +136,6 @@ class PlayCheckWindowTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             read_passed_play_window(self.root)
 
-    @unittest.skipUnless(os.name == "posix", "POSIX socket path limit")
-    def test_region_socket_path_stays_short_with_deep_tmpdir(self):
-        deep = self.root / ("nested-" * 12)
-        deep.mkdir()
-        with patch.object(tempfile, "tempdir", str(deep)):
-            self.setUp()
-            self.assertLess(len(os.fsencode(self.root / "coordination-hold/region/coordination.sock")), 104)
-
     def test_completed_initial_read_can_outlive_login_but_unfinished_read_cannot(self):
         # Match the canonical Java read: a retained OPEN receipt is historical evidence,
         # not permission to start or acknowledge another INITIAL operation.
@@ -244,6 +236,12 @@ class PlayCheckWindowTest(unittest.TestCase):
             return {"transitionId": "one"}
 
         directory = self.root / "coordination-hold/region"
+        # The installed runner receives an explicit run directory. Exercise the real
+        # region socket under that short root while the ambient TMPDIR is too deep.
+        deep = self.root / ("nested-" * 12)
+        deep.mkdir()
+        if os.name == "posix":
+            self.assertGreaterEqual(len(os.fsencode(deep / "coordination-hold/region/coordination.sock")), 104)
 
         def wait_for(path):
             deadline = time.monotonic() + 5
@@ -256,6 +254,7 @@ class PlayCheckWindowTest(unittest.TestCase):
         token = kind_serial_hold._POST_OPEN_RECEIVER.set((time.monotonic() + 30, Future()))
         self.addCleanup(kind_serial_hold._POST_OPEN_RECEIVER.reset, token)
         with (
+            patch.object(tempfile, "tempdir", str(deep)),
             patch.object(region.RetainedPod, "read"),
             patch.object(region, "read_installed_fixture_actor", return_value=actor),
             patch.object(region, "read_installed_original_new_receipt", side_effect=receipt),
@@ -267,6 +266,10 @@ class PlayCheckWindowTest(unittest.TestCase):
             region.serve_installed_region_hold(scope, {}, Mock(), Mock(), Mock(), Mock(), window=self.window),
         ):
             wait_for(directory / "prepared")
+            self.assertEqual(tempfile.gettempdir(), str(deep))
+            if os.name == "posix":
+                self.assertTrue((directory / "coordination.sock").is_socket())
+                self.assertLess(len(os.fsencode(directory / "coordination.sock")), 104)
             self.assertEqual(complete.call_count, 1)
             self.assertFalse((directory / "expected-digest").exists())
             self.window.open()
