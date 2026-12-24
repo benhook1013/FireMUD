@@ -25,6 +25,7 @@ import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
+import net.firedevops.firemud.common.authoring.DevInitialDraftOutcome;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
@@ -39,6 +40,7 @@ import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvi
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationRpcRequest;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationRpcResponse;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.DevInitialDraftOutcomeRpcResponse;
 import org.junit.jupiter.api.Test;
 
 /** Adapter and bounded canonical codec checks with stipulated peer context, not socket proof. */
@@ -208,6 +210,35 @@ final class DevInitialDraftCreationGrpcServiceTest {
     assertEquals(actual.digest(), committed.digest());
     verify(owner, times(4)).create(original);
     verify(account, times(4)).settle(original.action());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void refusalIsReturnedOnlyAfterAccountSettledTheSameRefusal() {
+    var original = original();
+    var grant = new DevOperatorGrant(original.action(), UUID.randomUUID(), DIGEST, 12_345L);
+    var refusal = new DevInitialDraftOutcome.Refused(original, grant.digest(), 12_345L);
+    var request = DevInitialDraftCreationGrpcCodec.request(UUID.randomUUID(), original);
+    when(owner.resolveExpired(original)).thenReturn(refusal);
+    when(account.settle(original.action()))
+        .thenReturn(
+            new DevOperatorCustody(grant, DevOperatorCustody.Outcome.COMMITTED, refusal.digest()),
+            new DevOperatorCustody(grant, DevOperatorCustody.Outcome.NOT_APPLIED, DIGEST),
+            new DevOperatorCustody(
+                grant, DevOperatorCustody.Outcome.NOT_APPLIED, refusal.digest()));
+    for (int attempt = 0; attempt < 2; attempt++) {
+      StreamObserver<DevInitialDraftOutcomeRpcResponse> refused = mock(StreamObserver.class);
+      asPeer(ACCOUNT_PEER, () -> receiver.resolveExpiredInitialDraft(request, refused));
+      verify(refused).onError(org.mockito.ArgumentMatchers.any());
+      org.mockito.Mockito.verifyNoMoreInteractions(refused);
+    }
+    StreamObserver<DevInitialDraftOutcomeRpcResponse> settled = mock(StreamObserver.class);
+    asPeer(ACCOUNT_PEER, () -> receiver.resolveExpiredInitialDraft(request, settled));
+    verify(settled)
+        .onNext(
+            DevInitialDraftCreationGrpcCodec.outcomeResponse(
+                DevInitialDraftCreationGrpcCodec.fromRequest(request), refusal));
+    verify(settled).onCompleted();
   }
 
   @Test

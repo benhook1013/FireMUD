@@ -7,6 +7,7 @@ import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
+import net.firedevops.firemud.common.authoring.DevInitialDraftOutcome;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationServiceGrpc;
@@ -45,6 +46,16 @@ final class AccountDevInitialDraftClient {
         stub.withDeadlineAfter(5, TimeUnit.SECONDS)
             .readInitialDraftReceipt(DevInitialDraftCreationGrpcCodec.request(id, original));
     return DevInitialDraftCreationGrpcCodec.verifyResponse(id, original, response);
+  }
+
+  /** Asks Game Design to settle a request whose grant expired. */
+  DevInitialDraftOutcome resolveExpired(DevInitialDraftCreationRequest original) {
+    outsideSql();
+    UUID id = UUID.randomUUID();
+    var response =
+        stub.withDeadlineAfter(30, TimeUnit.SECONDS)
+            .resolveExpiredInitialDraft(DevInitialDraftCreationGrpcCodec.request(id, original));
+    return DevInitialDraftCreationGrpcCodec.verifyOutcome(id, original, response);
   }
 
   private static void outsideSql() {

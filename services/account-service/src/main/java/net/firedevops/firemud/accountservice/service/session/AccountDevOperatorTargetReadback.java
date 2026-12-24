@@ -8,6 +8,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
+import net.firedevops.firemud.common.authoring.DevInitialDraftOutcome;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
@@ -55,33 +56,40 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
     }
   }
 
+  /**
+   * A missing, malformed or ambiguous response propagates as unavailable. Only the retained Game
+   * Design refusal means that a Draft was not applied; expiry or absence never does.
+   */
   @Override
   public DevOperatorTerminal readOriginal(
       DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest) {
     var action = grant.action();
-    byte[] terminal =
-        switch (action.kind()) {
-          case CREATE_DRAFT -> {
-            var original = draft(action, canonicalRequest, ownerRequest);
-            UUID id = UUID.randomUUID();
-            var response =
-                gds.withDeadlineAfter(4, TimeUnit.SECONDS)
-                    .readInitialDraftReceipt(
-                        DevInitialDraftCreationGrpcCodec.request(id, original));
-            var receipt = DevInitialDraftCreationGrpcCodec.verifyResponse(id, original, response);
-            if (!grant.digest().equals(receipt.originalGrantDigest())) throw invalid();
-            yield receipt.canonicalBytes();
-          }
-          case ASSIGN_PRESEEDED -> {
-            var original = assignment(action, canonicalRequest, ownerRequest);
-            var response =
-                entity.withDeadlineAfter(4, TimeUnit.SECONDS).readAssignmentReceipt(original);
-            yield OrdinaryDevPreseededAssignmentWire.committedReceipt(
-                grant, canonicalRequest, original, response);
-          }
-        };
-    // Missing, malformed or ambiguous response propagates as unavailable. No negative inference.
-    return new DevOperatorTerminal(action, DevOperatorCustody.Outcome.COMMITTED, terminal);
+    return switch (action.kind()) {
+      case CREATE_DRAFT -> {
+        var original = draft(action, canonicalRequest, ownerRequest);
+        UUID id = UUID.randomUUID();
+        var response =
+            gds.withDeadlineAfter(4, TimeUnit.SECONDS)
+                .readInitialDraftOutcome(DevInitialDraftCreationGrpcCodec.request(id, original));
+        var outcome = DevInitialDraftCreationGrpcCodec.verifyOutcome(id, original, response);
+        if (!grant.digest().equals(outcome.originalGrantDigest())
+            || (outcome instanceof DevInitialDraftOutcome.Refused refused
+                && refused.expiredGrantEpochMillis() != grant.validBeforeEpochMillis())) {
+          throw invalid();
+        }
+        yield new DevOperatorTerminal(action, outcome.outcome(), outcome.canonicalBytes());
+      }
+      case ASSIGN_PRESEEDED -> {
+        var original = assignment(action, canonicalRequest, ownerRequest);
+        var response =
+            entity.withDeadlineAfter(4, TimeUnit.SECONDS).readAssignmentReceipt(original);
+        yield new DevOperatorTerminal(
+            action,
+            DevOperatorCustody.Outcome.COMMITTED,
+            OrdinaryDevPreseededAssignmentWire.committedReceipt(
+                grant, canonicalRequest, original, response));
+      }
+    };
   }
 
   private static DevInitialDraftCreationRequest draft(
