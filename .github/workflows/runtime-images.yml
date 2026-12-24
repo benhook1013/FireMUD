@@ -346,6 +346,7 @@ jobs:
           BASE_REF=""
           BASE_SHA=""
           MERGE_SHA=""
+          EARLIER_TEST_MERGE=false
           if [ "$EVENT_NAME" = "pull_request" ]; then
             PR_NUMBER="$EVENT_PR_NUMBER"
             BASE_REF="$EVENT_BASE_REF"
@@ -412,7 +413,7 @@ jobs:
               else
                 is_ancestor_or_equal "$merge_base" "$base_tip" || return 1
               fi
-              printf '%s\n' "$merge_base"
+              printf '%s %s\n' "$merge_base" "$same_content"
             }
             if ! verified_base="$(exact_merge "$MERGE_SHA")"; then
               # A retarget event can carry the previous test merge. Look for a
@@ -442,7 +443,8 @@ jobs:
               }
               echo "Building recomputed test merge ${MERGE_SHA}."
             fi
-            BASE_SHA="$verified_base"
+            read -r BASE_SHA EARLIER_TEST_MERGE <<<"$verified_base"
+            [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$EARLIER_TEST_MERGE" =~ ^(true|false)$ ]] || exit 1
             CHECKOUT_REF="$MERGE_SHA"
           elif [ "$EVENT_NAME" = "repository_dispatch" ]; then
             [[ "$EVENT_ACTION" == "pr-runtime-base-refresh" ]] || {
@@ -589,6 +591,7 @@ jobs:
             echo "pr_number=${PR_NUMBER}"
             echo "base_ref=${BASE_REF}"
             echo "base_sha=${BASE_SHA}"
+            echo "earlier_test_merge=${EARLIER_TEST_MERGE}"
             echo "head_sha=${HEAD_SHA}"
             echo "merge_sha=${MERGE_SHA}"
             echo "head_branch=${HEAD_BRANCH}"
@@ -748,6 +751,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           VERIFIED_BASE_SHA: ${{ steps.meta.outputs.base_sha }}
+          EARLIER_TEST_MERGE: ${{ steps.meta.outputs.earlier_test_merge }}
           VERIFIED_MERGE_SHA: ${{ steps.meta.outputs.merge_sha }}
           VERIFIED_BASE_REF: ${{ steps.meta.outputs.base_ref }}
           EVENT_PR_NUMBER: ${{ github.event.pull_request.number || github.event.client_payload.pr_number || '' }}
@@ -757,6 +761,12 @@ jobs:
             let controllerSmokeRequired = true;
             if (context.eventName === "pull_request" || context.eventName === "repository_dispatch") {
               try {
+                // Fresh-tree equivalence does not imply the old first parent
+                // sees all changes relative to the PR event base. Keep actual
+                // parent provenance and conservatively require both scopes.
+                if (process.env.EARLIER_TEST_MERGE !== "false") {
+                  throw new Error("Earlier test merge or missing scope provenance cannot qualify a local smoke skip");
+                }
                 let changedFiles;
                 {
                   // Classify the verified test merge this run builds; a live PR
