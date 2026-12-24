@@ -454,6 +454,14 @@ public final class OrdinaryGameplayAdmissionOwner {
       target = join.scope().publicTarget();
     }
 
+    /**
+     * The transition that may hold a committed admission, once a FINAL was dispatched for it. Its
+     * durable owner, not this value, decides whether there is an admission to end.
+     */
+    public synchronized Optional<UUID> possiblyAdmittedTransition() {
+      return finalDispatchStarted ? Optional.of(transitionId) : Optional.empty();
+    }
+
     UUID requestId() {
       return requestId;
     }

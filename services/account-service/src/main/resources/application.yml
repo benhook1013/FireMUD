@@ -118,6 +118,7 @@ firemud:
         - account.v1.AccountService/CommitTenantCapacityAdmission
         - account.v1.AccountService/ReadTenantCapacityAdmissionOutcome
         - account.v1.AccountService/ReadTenantCapacityAdmissionReservation
+        - account.v1.AccountService/RetireFinalizedTenantCapacity
         - account.v1.AccountPlayerAdmissionEntitlementReadService/ReadPlayerAdmissionEntitlement
         - account.v1.AccountIssuerAuthoritySourceService/ReadCurrentIssuerAuthoritySource
         - account.v1.AccountIssuerAuthoritySourceService/ReadExactIssuerAuthorityEvent

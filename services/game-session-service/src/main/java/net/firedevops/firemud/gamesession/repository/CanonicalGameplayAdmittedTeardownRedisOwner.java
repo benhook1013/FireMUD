@@ -1,0 +1,147 @@
+package net.firedevops.firemud.gamesession.repository;
+
+import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisFuture;
+import io.lettuce.core.ScriptOutputType;
+import io.lettuce.core.api.async.RedisAsyncCommands;
+import io.lettuce.core.codec.ByteArrayCodec;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Objects;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
+import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayAdmittedTeardownRepository.Work;
+import net.firedevops.firemud.gamesession.service.CanonicalGameplayAdmittedRegionBindingRetireRedisScriptContribution;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+/**
+ * Physical reads and removals that belong only to an admitted teardown. Every removal names the
+ * exact ended generation and is read back, so repeating it after a lost reply is safe.
+ */
+final class CanonicalGameplayAdmittedTeardownRedisOwner {
+  private static final String PRINCIPAL = "gamesession_coord_app";
+  private static final String ACCOUNT_INDEX = "session:game:index:account:";
+  private static final int MAX_SCRIPT_BYTES = 16 * 1024;
+  private static final long TIMEOUT_MILLIS = 5_000;
+
+  private final RedisClient redis;
+  private final RedisScriptCatalog scripts;
+  private final CanonicalGameplayTenantGameplayTagRepository tags;
+
+  CanonicalGameplayAdmittedTeardownRedisOwner(
+      RedisClient redis,
+      RedisScriptCatalog scripts,
+      CanonicalGameplayTenantGameplayTagRepository tags) {
+    this.redis = Objects.requireNonNull(redis);
+    this.scripts = Objects.requireNonNull(scripts);
+    this.tags = Objects.requireNonNull(tags);
+  }
+
+  /** The committed session bytes, needed once to bind the logout intent to that exact value. */
+  byte[] readSession(Work work) {
+    byte[] key =
+        ascii(
+            CanonicalGameplaySessionRedisKeys.session(
+                tags.assignmentForRetainedCapacityExecution(work.transitionId()),
+                work.candidate().bindingIdentity().bindingRef()));
+    byte[] session = connected(commands -> await(commands.get(key)));
+    if (session == null) throw unavailable(null);
+    return session;
+  }
+
+  void retireAccountMember(Work work) {
+    byte[] key = ascii(ACCOUNT_INDEX + work.candidate().bindingIdentity().accountId());
+    byte[] member = ascii(work.accountMember());
+    connected(commands -> await(commands.srem(key, member)));
+    if (!Boolean.FALSE.equals(connected(commands -> await(commands.sismember(key, member))))) {
+      throw unavailable(null);
+    }
+  }
+
+  void retireRegionBinding(Work work) {
+    var identity = work.candidate().bindingIdentity();
+    byte[][] keys = {
+      ascii(
+          CanonicalGameplayRegionRedisKeys.sessionBinding(
+              identity.tenantId(),
+              identity.gameInstanceId(),
+              identity.regionId(),
+              work.runtimeEntityId()))
+    };
+    byte[][] arguments = {
+      ascii(identity.sessionId()),
+      ascii(work.candidate().transition().bindingGeneration().toString())
+    };
+    byte[] script = script();
+    // The second call is the readback: only absence or a later generation returns 2.
+    for (int call = 0; call < 2; call++) {
+      Long result =
+          connected(commands -> {
+            String sha = await(commands.scriptLoad(script));
+            return await(commands.<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, arguments));
+          });
+      if (!Long.valueOf(2).equals(result) && !(call == 0 && Long.valueOf(1).equals(result))) {
+        throw unavailable(null);
+      }
+    }
+  }
+
+  private byte[] script() {
+    var descriptor =
+        scripts.require(
+            CanonicalGameplayAdmittedRegionBindingRetireRedisScriptContribution.SCRIPT_ID);
+    if (!CanonicalGameplayAdmittedRegionBindingRetireRedisScriptContribution.RESOURCE_PATH.equals(
+            descriptor.resourcePath())
+        || !PRINCIPAL.equals(descriptor.principal())
+        || descriptor.role() != RedisScriptDescriptor.RedisRole.COORDINATION
+        || descriptor.keys().size() != 1
+        || descriptor.arguments().size() != 2) throw unavailable(null);
+    try (var input = getClass().getClassLoader().getResourceAsStream(descriptor.resourcePath())) {
+      if (input == null) throw unavailable(null);
+      byte[] bytes = input.readNBytes(MAX_SCRIPT_BYTES + 1);
+      if (bytes.length > MAX_SCRIPT_BYTES
+          || !descriptor.sha256().equals(OriginalNewCapacityExecution.sha256(bytes))) {
+        throw unavailable(null);
+      }
+      return bytes;
+    } catch (IOException failure) {
+      throw unavailable(failure);
+    }
+  }
+
+  private <T> T connected(Function<RedisAsyncCommands<byte[], byte[]>, T> action) {
+    if (TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isSynchronizationActive()) throw unavailable(null);
+    try (var connection = redis.connect(ByteArrayCodec.INSTANCE)) {
+      var commands = connection.async();
+      if (!PRINCIPAL.equals(await(commands.aclWhoami()))) throw unavailable(null);
+      return action.apply(commands);
+    }
+  }
+
+  private static <T> T await(RedisFuture<T> future) {
+    try {
+      return future.get(TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException interrupted) {
+      future.cancel(true);
+      Thread.currentThread().interrupt();
+      throw unavailable(interrupted);
+    } catch (ExecutionException | TimeoutException failure) {
+      future.cancel(true);
+      throw unavailable(failure);
+    }
+  }
+
+  private static byte[] ascii(String value) {
+    return value.getBytes(StandardCharsets.US_ASCII);
+  }
+
+  private static IllegalStateException unavailable(Throwable cause) {
+    return new IllegalStateException("Admitted teardown Redis state is unavailable", cause);
+  }
+}

@@ -10,6 +10,8 @@ Account owns platform identity, hosted Creator Party/operator and terms currentn
 
 After [Game Session supplies authenticated terminal proof](../game-session-service/runtime-and-data.md#finalized-capacity-usage-retirement) for the exact finalized binding and reservation, Account retains a unique retirement receipt and subtracts only the units covered by that exact receipt from used units in the same owner transaction, leaving unrelated used units unchanged. Exact retirement retries replay that receipt without a second decrement. The same finalized reservation units may be retired only once across all receipt identities. Account verifies that new coverage is disjoint from the retained retirement coverage and remains within the finalized reservation before it decrements usage. Account preserves the original `FINALIZED` reservation, result and replay evidence. The retirement schema must reconcile used units as finalized units minus retained retirement coverage. The receipt and decrement commit together under that inventory constraint.
 
+`AccountFinalizedCapacityRetirementOwner` receives this through the private `RetireFinalizedTenantCapacity` RPC, and [V1056](../../../../services/account-service/src/main/resources/db/migration/V1056__finalized_capacity_usage_retirement.sql) enforces the inventory constraint and refuses a new credential for a retired lease lineage. A receipt never finalizes a reservation. If the reservation is still held, Account first finalizes it from its own authenticated Game Session FINAL read; when that read is unavailable, the receipt stays unacknowledged and Game Session redelivers it.
+
 ## Implementation Status
 
 ### Explicit non-paid developer world completion
