@@ -676,7 +676,9 @@ class InventoryServiceImplTest {
 
     when(characterRepo.findByIdAndTenantId(1L, 1L)).thenReturn(Optional.of(character));
     when(itemRepo.findByIdAndTenantId(2L, 1L)).thenReturn(Optional.of(item));
-    when(itemInstanceRepo.lockGroundPickupSources(1L, "GI-1", "R-1", 2L))
+    when(itemInstanceRepo
+            .findByTenantIdAndGameInstanceIdAndRoomInstanceIdAndItem_IdAndCharacterIsNullAndEquipmentSlotIsNullOrderByIdAsc(
+                1L, "GI-1", "R-1", 2L))
         .thenReturn(List.of(stale));
 
     assertThrows(
@@ -713,7 +715,9 @@ class InventoryServiceImplTest {
 
     when(characterRepo.findByIdAndTenantId(1L, 1L)).thenReturn(Optional.of(character));
     when(itemRepo.findByIdAndTenantId(2L, 1L)).thenReturn(Optional.of(item));
-    when(itemInstanceRepo.lockGroundPickupSources(1L, "GI-1", "R-1", 2L))
+    when(itemInstanceRepo
+            .findByTenantIdAndGameInstanceIdAndRoomInstanceIdAndItem_IdAndCharacterIsNullAndEquipmentSlotIsNullOrderByIdAsc(
+                1L, "GI-1", "R-1", 2L))
         .thenReturn(List.of(stale));
 
     assertThrows(
