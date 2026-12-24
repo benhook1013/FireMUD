@@ -15,6 +15,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public final class WorldCanonicalInstanceActivationService {
   private final WorldCanonicalInstanceActivationRepository repository;
   private final WorldRuntimeInstallationRegistry installationRegistry;
+  private final WorldFirstWalkInstallationRegistry firstWalkRegistry;
 
   /**
    * Production-safe default: request-only transports cannot start activation without the distinct
@@ -24,6 +25,7 @@ public final class WorldCanonicalInstanceActivationService {
       WorldCanonicalInstanceActivationRepository repository) {
     this.repository = Objects.requireNonNull(repository, "repository");
     this.installationRegistry = null;
+    this.firstWalkRegistry = null;
   }
 
   /**
@@ -35,6 +37,7 @@ public final class WorldCanonicalInstanceActivationService {
       WorldCanonicalInstanceActivationRepository repository, ActivationAuthorityVerifier ignored) {
     this.repository = Objects.requireNonNull(repository, "repository");
     this.installationRegistry = null;
+    this.firstWalkRegistry = null;
     Objects.requireNonNull(ignored, "verifier");
   }
 
@@ -45,6 +48,16 @@ public final class WorldCanonicalInstanceActivationService {
     this.repository = Objects.requireNonNull(repository, "repository");
     this.installationRegistry =
         Objects.requireNonNull(installationRegistry, "installationRegistry");
+    this.firstWalkRegistry = null;
+  }
+
+  /** Explicit first-walk composition: it has no complete-installation path. */
+  public WorldCanonicalInstanceActivationService(
+      WorldCanonicalInstanceActivationRepository repository,
+      WorldFirstWalkInstallationRegistry firstWalkRegistry) {
+    this.repository = Objects.requireNonNull(repository, "repository");
+    this.installationRegistry = null;
+    this.firstWalkRegistry = Objects.requireNonNull(firstWalkRegistry, "firstWalkRegistry");
   }
 
   /**
@@ -80,10 +93,13 @@ public final class WorldCanonicalInstanceActivationService {
         return retained.orElseThrow();
       }
       requireInstallationRegistry();
+      var gameInstanceId = protection.request().worldActivationRequest().canonicalGameInstanceId();
       WorldOriginalStartSessionActivationTerminalEvidence terminal =
-          installationRegistry.withLaunchOwners(
-              protection.request().worldActivationRequest().canonicalGameInstanceId(),
-              () -> repository.activateProtected(protection, held));
+          firstWalkRegistry != null
+              ? firstWalkRegistry.withFirstWalkLaunch(
+                  gameInstanceId, () -> repository.activateProtected(protection, held))
+              : installationRegistry.withLaunchOwners(
+                  gameInstanceId, () -> repository.activateProtected(protection, held));
       held.requireHeld();
       return terminal;
     }
@@ -116,12 +132,16 @@ public final class WorldCanonicalInstanceActivationService {
    */
   void preflightInstallationRegistry(UUID gameInstanceId) {
     requireInstallationRegistry();
-    installationRegistry.preflightLaunchOwners(gameInstanceId);
+    if (firstWalkRegistry != null) {
+      firstWalkRegistry.preflightFirstWalkLaunch(gameInstanceId);
+    } else {
+      installationRegistry.preflightLaunchOwners(gameInstanceId);
+    }
   }
 
   /** Rejects missing composition before the orchestrator acquires durable Account protection. */
   void requireInstallationRegistry() {
-    if (installationRegistry == null) {
+    if (installationRegistry == null && firstWalkRegistry == null) {
       throw new ActivationDeniedException("Protected current-installation registry is unavailable");
     }
   }
