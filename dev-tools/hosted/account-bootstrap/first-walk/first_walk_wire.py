@@ -180,9 +180,10 @@ def fields(raw, schema):
         value = raw[position:position + size]
         position += size
         if kind is int:
-            # A packed list of exactly one small number, as proto3 writes `repeated int32`.
-            require(len(value) == 1 and value[0] < 128, "Wrong field type in an owner reply")
-            result[name] = value[0]
+            # A packed list of exactly one number, as proto3 writes a repeated integer.
+            require(value and all(byte > 127 for byte in value[:-1]) and value[-1] < 128 and len(value) < 10,
+                    "Wrong field type in an owner reply")
+            result[name] = sum((byte & 127) << 7 * index for index, byte in enumerate(value))
         elif isinstance(kind, dict):
             result[name] = fields(value, kind)
         else:

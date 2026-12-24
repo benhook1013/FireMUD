@@ -110,7 +110,8 @@ class WireTest(unittest.TestCase):
             wire.fields(wire.message((1, 300), (2, "ab"), (3, wire.message((1, b"z")))), schema),
             {"number": 300, "text": "ab", "nested": {"raw": b"z"}})
         self.assertEqual(wire.fields(b"\x0a\x01\x01", schema), {"number": 1})
-        for bad in (b"\x08\x01\x08\x01", b"\x20\x01", b"\x12\x05ab", b"\x08"):
+        self.assertEqual(wire.fields(b"\x0a\x02\xac\x02", schema), {"number": 300})
+        for bad in (b"\x0a\x02\x01\x01", b"\x08\x01\x08\x01", b"\x20\x01", b"\x12\x05ab", b"\x08"):
             with self.subTest(bad=bad), self.assertRaises(RuntimeError):
                 wire.fields(bad, schema)
 
@@ -975,7 +976,7 @@ class InstallRefusalTest(unittest.TestCase):
         folder = private_temporary(self)
         with patch("sys.stderr", io.StringIO()) as errors:
             self.assertEqual(installer.main(["install", "--folder", str(folder / "a")]), 1)
-        self.assertIn("--node-image", errors.getvalue())
+        self.assertIn("--kind", errors.getvalue())
         self.assertEqual(list((folder / "a").glob("keys")), [])
 
     def test_another_kind_node_is_refused(self):
@@ -986,7 +987,7 @@ class InstallRefusalTest(unittest.TestCase):
 
     def test_existing_cluster_and_unpinned_node_are_refused(self):
         folder = private_temporary(self)
-        pinned = "kindest/node:v1.34.0@" + SHA
+        pinned = installer.pinned_node_image()
         calls = []
 
         def runner(argv, *_args, **_kwargs):
@@ -998,6 +999,29 @@ class InstallRefusalTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "pinned"):
             clusters.create_kind_cluster(folder, "/kind", "kindest/node:latest", runner=runner)
         self.assertEqual(calls, [["/kind", "get", "clusters"]])
+
+
+    def test_images_must_come_from_this_clean_checkout(self):
+        head, answers = "f" * 40, {}
+        tool = installer.FirstWalkInstall(
+            private_temporary(self), None, runner=lambda argv, *_a, **_k: answers.get(argv[3 if argv[0] == "git" else 4], ""))
+        answers["rev-parse"] = head
+        with (
+            patch.object(installer, "local_backing_image") as tagged,
+            patch.object(installer, "install_smoke_image", side_effect=lambda _s, ref, _h, repository: {
+                "runtimeRef": f"{repository}@sha256:{sha256(ref.encode()).hexdigest()}"}),
+        ):
+            tool.cluster = SimpleNamespace(scope=None)
+            with self.assertRaisesRegex(RuntimeError, "not built from this checkout"):
+                tool.step_images()
+            tagged.assert_not_called()
+            answers["inspect"] = head
+            receipt = tool.step_images()
+            self.assertEqual(set(receipt["workloads"]), {*layout.SERVICES, *layout.BACKING})
+            self.assertEqual(len({receipt["workloads"][name] for name in layout.REDIS}), 1)
+            answers["status"] = " M file"
+            with self.assertRaisesRegex(RuntimeError, "uncommitted"):
+                tool.step_images()
 
 
 class ScriptedWorld:

@@ -25,6 +25,7 @@ from kind_smoke_images import install_smoke_image
 from run_installed_smoke import local_backing_image, pinned_postgres_source, runtime_image_tag
 
 _REPOSITORY = "docker.io/library/firemud-playable-dev"
+_SOURCE_LABEL = "net.firedevops.firemud.play.source"  # Written by play-proof.sh build.
 _AUTHORING = (layout.ACCOUNT, layout.GAME_DESIGN)
 _TARGET_OWNERS = (layout.WORLD, layout.ENTITY, layout.AUTOMATION, layout.GAME_LOGIC)
 _HOLD_SECONDS = 35  # Account's 30-second hold plus the two clocks' difference.
@@ -111,7 +112,7 @@ class FirstWalkInstall:
         return {"complete": True}
 
     def step_cluster(self):
-        create_kind_cluster(self.folder, self.options.kind, self.options.node_image, runner=self._runner)
+        create_kind_cluster(self.folder, self.options.kind, pinned_node_image(), runner=self._runner)
         kube = ["kubectl", "--kubeconfig", str(self.folder / "kubeconfig"), "--context", f"kind-{layout.CLUSTER}"]
         self._runner([*kube, "create", "namespace", layout.NAMESPACE], None)
 
@@ -134,8 +135,12 @@ class FirstWalkInstall:
         head = self._runner(["git", "-C", str(layout.REPO), "rev-parse", "HEAD"], None).strip()
         dirty = self._runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=no"], None)
         require(not dirty.strip(), "The checkout has uncommitted changes, so its images have no exact source")
-        compose = (layout.REPO / "docker-compose.yml").read_text(encoding="utf-8")
-        local = {name: runtime_image_tag(self.options.image_tag, name) for name in layout.SERVICES}
+        local = {name: runtime_image_tag(head, name) for name in layout.SERVICES}
+        for reference in (*local.values(), f"firemud-game-session-migration-driver:{head}"):
+            label = self._runner(["docker", "--host", "unix:///var/run/docker.sock", "image", "inspect", reference,
+                                  "--format", f'{{{{index .Config.Labels "{_SOURCE_LABEL}"}}}}'], None).strip()
+            require(label == head, f"{reference} was not built from this checkout")
+        compose = (layout.REPO / "docker/docker-compose.yml").read_text(encoding="utf-8")
         for name, source in (("postgres", pinned_postgres_source(compose)), ("redis", REDIS_IMAGE)):
             local[name] = f"firemud-playable-dev-{name}:{head}"
             local_backing_image(source, local[name])
@@ -359,13 +364,18 @@ def require_reviewed_content(draft):
     require(found == reviewed_content(), "The prepared Draft is not the reviewed school and forest")
 
 
+def pinned_node_image():
+    """The repository's own Kind node pin."""
+    pins = dict(line.split("=", 1) for line in (layout.REPO / "config/workflow-tool-versions.env").read_text(
+        encoding="utf-8").splitlines() if "=" in line and not line.startswith("#"))
+    return f"kindest/node:{pins['KIND_NODE_IMAGE_VERSION']}@{pins['KIND_NODE_IMAGE_DIGEST']}"
+
+
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("install", "walk", "restart-services", "reregister", "status"))
     parser.add_argument("--folder", type=Path, required=True, help="owner-only folder outside every checkout")
     parser.add_argument("--kind", type=Path, help="absolute path of the kind program (first run)")
-    parser.add_argument("--node-image", help="kindest/node:vX.Y.Z@sha256:... (first run)")
-    parser.add_argument("--image-tag", help="tag of the locally built service images (until step images)")
     parser.add_argument("--until", choices=STEPS, default="walk", help="stop after this step")
     parser.add_argument("--accept-creator-terms", action="store_true", help="consent as the tenant's creator")
     return parser.parse_args(argv)
@@ -380,10 +390,7 @@ def main(argv=None):
             if options.command == "status":
                 tool.status()
             elif options.command == "install":
-                for name, given in (("cluster", options.kind and options.node_image), ("images", options.image_tag)):
-                    require(tool.journal.state(name) == "DONE" or given
-                            or STEPS.index(options.until) < STEPS.index(name),
-                            "The first run needs --kind, --node-image and --image-tag")
+                require(tool.journal.state("cluster") == "DONE" or options.kind, "The first run needs --kind")
                 tool.install(options.until)
             elif options.command == "walk":
                 require(tool.journal.state("ingress") == "DONE", "Finish the installation first")
