@@ -44,14 +44,22 @@ class PlayCheckWindow:
             self._closing_checks = {}
             self._windows.append({"openedAtEpochMillis": _now(), "outcome": "OPEN"})
 
-    def require_open(self):
+    def open_generation(self):
+        """Identify this exact open window, not a prior successful PLAY."""
         with self._lock:
-            require(self._state == "open", "The PLAY check window is not open")
+            return len(self._windows) if self._state == "open" else None
 
-    def join(self, owner, closing_check):
+    def require_open(self, *, generation=None):
+        with self._lock:
+            require(
+                self._state == "open" and (generation is None or generation == len(self._windows)),
+                "The PLAY check window is not open or has changed",
+            )
+
+    def join(self, owner, closing_check, *, generation=None):
         """Owe one complete closing check, or return false when only a complete check may answer."""
         with self._lock:
-            if self._state != "open":
+            if self._state != "open" or (generation is not None and generation != len(self._windows)):
                 return False
             self._closing_checks[owner] = closing_check
             return True
