@@ -463,6 +463,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThat(
             installed.observeMovementLedger(
                 batches, phase, OperationDeadline.start(CLOCK, deadline())))
+        // Each observation carries its own grant deadline.
+        .usingRecursiveComparison()
+        .ignoringFields("grantDeadline", "grantClock")
         .isEqualTo(before);
   }
 
