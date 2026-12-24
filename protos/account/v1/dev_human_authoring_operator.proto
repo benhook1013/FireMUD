@@ -6,6 +6,11 @@ option java_multiple_files = true;
 
 // Explicit private dedicated operator mTLS listener only. No credential is returned.
 service DevHumanAuthoringOperatorService {
+  // Signs the creator in and returns the installer's exact terms and adult statement to show.
+  rpc ReadCreatorTerms(DevHumanReadCreatorTermsRequest) returns (DevHumanReadCreatorTermsResponse);
+  // Records the signed-in creator's explicit answer. The same acceptance id returns its original.
+  rpc AcceptCreatorTerms(DevHumanAcceptCreatorTermsRequest)
+      returns (DevHumanAcceptCreatorTermsResponse);
   rpc CreateTenant(DevHumanTenantRequest) returns (DevHumanTenantResponse);
   rpc CreateInitialDraft(DevHumanInitialDraftRequest) returns (DevHumanInitialDraftResponse);
   // After exact World target mount; never creates a Draft, grant or Version.
@@ -29,6 +34,43 @@ message DevHumanPrimary {
   repeated string caller_context_id = 2;
   repeated string email = 3;
   repeated string secret = 4;
+}
+message DevHumanReadCreatorTermsRequest {
+  repeated int32 schema_version = 1;
+  repeated DevHumanPrimary primary = 2;
+}
+message DevHumanReadCreatorTermsResponse {
+  repeated int32 schema_version = 1;
+  repeated string account_id = 2;
+  // Use this party for CreateTenant once the terms are accepted.
+  repeated string creator_party_id = 3;
+  repeated string terms_version_id = 4;
+  repeated string document_digest = 5;
+  repeated bytes document = 6;
+  repeated string operator_legal_identity = 7;
+  repeated int64 operator_identity_version = 8;
+  repeated string adult_statement = 9;
+  repeated string adult_statement_digest = 10;
+}
+// Each shown value is repeated, so an answer to an older screen is refused.
+message DevHumanAcceptCreatorTermsRequest {
+  repeated int32 schema_version = 1;
+  repeated DevHumanPrimary primary = 2;
+  repeated string acceptance_request_id = 3;
+  repeated string creator_party_id = 4;
+  repeated string terms_version_id = 5;
+  repeated string document_digest = 6;
+  repeated string operator_legal_identity = 7;
+  repeated int64 operator_identity_version = 8;
+  repeated string adult_statement_digest = 9;
+  repeated bool confirms_adult_statement = 10;
+  repeated bool accepts_terms = 11;
+}
+message DevHumanAcceptCreatorTermsResponse {
+  repeated int32 schema_version = 1;
+  repeated string acceptance_request_id = 2;
+  repeated string acceptance_evidence_id = 3;
+  repeated string creator_party_id = 4;
 }
 message DevHumanTenantRequest {
   repeated int32 schema_version = 1;

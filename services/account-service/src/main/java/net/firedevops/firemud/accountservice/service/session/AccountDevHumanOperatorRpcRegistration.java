@@ -13,6 +13,8 @@ import java.util.Set;
 import java.util.UUID;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
+import net.firedevops.firemud.account.v1.DevHumanAcceptCreatorTermsRequest;
+import net.firedevops.firemud.account.v1.DevHumanAcceptCreatorTermsResponse;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
 import net.firedevops.firemud.account.v1.DevHumanCommitReviewedDraftRequest;
 import net.firedevops.firemud.account.v1.DevHumanCommitReviewedDraftResponse;
@@ -25,6 +27,8 @@ import net.firedevops.firemud.account.v1.DevHumanPrepareReviewedDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanPrimary;
 import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftRequest;
 import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftResponse;
+import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsRequest;
+import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsResponse;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
@@ -69,6 +73,10 @@ final class AccountDevHumanOperatorRpcRegistration {
     var gate =
         new AccountDevOperatorInvocation(
             Set.of(
+                DevHumanAuthoringOperatorServiceGrpc.getReadCreatorTermsMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getAcceptCreatorTermsMethod()
+                    .getFullMethodName(),
                 DevHumanAuthoringOperatorServiceGrpc.getCreateTenantMethod().getFullMethodName(),
                 DevHumanAuthoringOperatorServiceGrpc.getCreateInitialDraftMethod()
                     .getFullMethodName(),
@@ -93,6 +101,82 @@ final class AccountDevHumanOperatorRpcRegistration {
     }
 
     @Override
+    public void readCreatorTerms(
+        DevHumanReadCreatorTermsRequest wire,
+        StreamObserver<DevHumanReadCreatorTermsResponse> out) {
+      if (!authorized(out)) return;
+      final AccountControlUiIssuanceService.AccountSignInRequest signIn;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        signIn = accountSignIn(single(wire.getPrimaryList()));
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var shown = runner.showCreatorTerms(signIn);
+        out.onNext(
+            DevHumanReadCreatorTermsResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addAccountId(shown.accountId().toString())
+                .addCreatorPartyId(shown.creatorPartyId().toString())
+                .addTermsVersionId(shown.termsVersionId().toString())
+                .addDocumentDigest(shown.documentDigest())
+                .addDocument(ByteString.copyFrom(shown.document()))
+                .addOperatorLegalIdentity(shown.operatorLegalIdentity())
+                .addOperatorIdentityVersion(shown.operatorIdentityVersion())
+                .addAdultStatement(shown.adultStatement())
+                .addAdultStatementDigest(shown.adultStatementDigest())
+                .build());
+        out.onCompleted();
+      } catch (RuntimeException unresolved) {
+        unavailable(out);
+      }
+    }
+
+    @Override
+    public void acceptCreatorTerms(
+        DevHumanAcceptCreatorTermsRequest wire,
+        StreamObserver<DevHumanAcceptCreatorTermsResponse> out) {
+      if (!authorized(out)) return;
+      final AccountControlUiIssuanceService.AccountSignInRequest signIn;
+      final AccountDevCreatorTermsInstallation.Answer answer;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        signIn = accountSignIn(single(wire.getPrimaryList()));
+        answer =
+            new AccountDevCreatorTermsInstallation.Answer(
+                uuid(single(wire.getAcceptanceRequestIdList())),
+                uuid(single(wire.getCreatorPartyIdList())),
+                uuid(single(wire.getTermsVersionIdList())),
+                single(wire.getDocumentDigestList()),
+                single(wire.getOperatorLegalIdentityList()),
+                single(wire.getOperatorIdentityVersionList()),
+                single(wire.getAdultStatementDigestList()),
+                single(wire.getConfirmsAdultStatementList()),
+                single(wire.getAcceptsTermsList()));
+        // A missing or negative answer is never an acceptance.
+        if (!answer.confirmsAdultStatement() || !answer.acceptsTerms()) throw invalid();
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var accepted = runner.acceptCreatorTerms(signIn, answer);
+        out.onNext(
+            DevHumanAcceptCreatorTermsResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addAcceptanceRequestId(accepted.actionRequestId().toString())
+                .addAcceptanceEvidenceId(accepted.evidenceId().toString())
+                .addCreatorPartyId(accepted.creatorPartyId().toString())
+                .build());
+        out.onCompleted();
+      } catch (RuntimeException unresolved) {
+        unavailable(out);
+      }
+    }
+
+    @Override
     public void createTenant(
         DevHumanTenantRequest wire, StreamObserver<DevHumanTenantResponse> out) {
       if (!authorized(out)) return;
@@ -102,14 +186,7 @@ final class AccountDevHumanOperatorRpcRegistration {
       final UUID operatorId, targetId, registrationId;
       try {
         envelope(wire, wire.getSchemaVersionList());
-        var p = primary(single(wire.getPrimaryList()));
-        primary =
-            new AccountControlUiIssuanceService.AccountSignInRequest(
-                p.id(),
-                p.email(),
-                p.secret(),
-                p.context(),
-                AccountDevOperatorInvocation.requireCurrent());
+        primary = accountSignIn(single(wire.getPrimaryList()));
         recentSecret = secret(single(wire.getReauthenticationSecretList()));
         original =
             new AccountDevHumanAuthoringPhaseRunner.TenantInputs(
@@ -370,6 +447,17 @@ final class AccountDevHumanOperatorRpcRegistration {
           || wire.getSerializedSize() > MAX_REQUEST_BYTES
           || !wire.getUnknownFields().asMap().isEmpty()
           || single(schema) != 1) throw invalid();
+    }
+
+    private static AccountControlUiIssuanceService.AccountSignInRequest accountSignIn(
+        DevHumanPrimary wire) {
+      var p = primary(wire);
+      return new AccountControlUiIssuanceService.AccountSignInRequest(
+          p.id(),
+          p.email(),
+          p.secret(),
+          p.context(),
+          AccountDevOperatorInvocation.requireCurrent());
     }
 
     private static Primary primary(DevHumanPrimary wire) {
