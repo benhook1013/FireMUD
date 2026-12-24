@@ -82,8 +82,8 @@ class DevOperatorCustodyGrpcCodecTest {
     assertThatThrownBy(() -> DevOperatorCustodyGrpcCodec.decodeAction(atDecodeCap))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("No enum constant");
-    assertThatThrownBy(
-            () -> DevOperatorCustodyGrpcCodec.decodeAction(paddedInvalidAction(invalid, maximum + 1)))
+    assertThatThrownBy(() ->
+            DevOperatorCustodyGrpcCodec.decodeAction(paddedInvalidAction(invalid, maximum + 1)))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Invalid exact developer operator custody transport");
 
@@ -103,8 +103,8 @@ class DevOperatorCustodyGrpcCodecTest {
             () -> DevOperatorCustodyGrpcCodec.validateRequest(atRequestCap, action.kind(), false))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("No enum constant");
-    assertThatThrownBy(
-            () -> DevOperatorCustodyGrpcCodec.validateRequest(aboveRequestCap, action.kind(), false))
+    assertThatThrownBy(() ->
+            DevOperatorCustodyGrpcCodec.validateRequest(aboveRequestCap, action.kind(), false))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Invalid exact developer operator custody transport");
   }

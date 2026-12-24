@@ -334,8 +334,9 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                 demos,
                 new AccountCapacityRefusalBudgetRepository(c.dsl))
             .operation(UUID.randomUUID(), operationId);
-    assertThat(assembled.dispatches.claim(
-            assembled.prepared, assembled.environment, assembled.recent, policy))
+    assertThat(
+            assembled.dispatches.claim(
+                assembled.prepared, assembled.environment, assembled.recent, policy))
         .isPresent();
     String policyQuery =
         "SELECT * FROM account_dev_nonpaid_tenant_creation_policies WHERE creation_operation_id = ?";
@@ -349,36 +350,43 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
     // Inject only a bad returned snapshot identity; the real completion owner computes
     // consistent result/audit bytes and digests from that field.
     var mismatched = spy(policy);
-    doAnswer(invocation -> {
-          var actual = (DemoTenantEntitlementSnapshot) invocation.callRealMethod();
-          assertThat(actual.snapshotIdentity()).isEqualTo(actual.eventDigest());
-          var changed = spy(actual);
-          String other = "sha256:" + "a".repeat(64);
-          if (other.equals(actual.eventDigest())) other = "sha256:" + "b".repeat(64);
-          when(changed.snapshotIdentity()).thenReturn(other);
-          return changed;
-        })
+    doAnswer(
+            invocation -> {
+              var actual = (DemoTenantEntitlementSnapshot) invocation.callRealMethod();
+              assertThat(actual.snapshotIdentity()).isEqualTo(actual.eventDigest());
+              var changed = spy(actual);
+              String other = "sha256:" + "a".repeat(64);
+              if (other.equals(actual.eventDigest())) other = "sha256:" + "b".repeat(64);
+              when(changed.snapshotIdentity()).thenReturn(other);
+              return changed;
+            })
         .when(mismatched)
         .provision(any(), any(), any());
     assertThatThrownBy(() ->
             assembled.owner.completeDevNonpaid(
-                operationId, assembled.terminal, assembled.environment, assembled.recent, mismatched))
+                operationId,
+                assembled.terminal,
+                assembled.environment,
+                assembled.recent,
+                mismatched))
         .satisfies(failure -> {
           Throwable root = failure;
           while (root.getCause() != null) root = root.getCause();
           assertThat(root).isInstanceOf(java.sql.SQLException.class);
           assertThat(((java.sql.SQLException) root).getSQLState()).isEqualTo("23514");
-          assertThat(root).hasMessageContaining(
-              "Dev nonpaid completion lacks exact atomic original and policy receipts");
+          assertThat(root)
+              .hasMessageContaining(
+                  "Dev nonpaid completion lacks exact atomic original and policy receipts");
         });
     assertAtomicRows(c, 0);
-    for (String table : List.of(
-        "account_dev_nonpaid_tenant_creation_completions",
-        "account_demo_tenant_entitlement_operations",
-        "account_demo_tenant_entitlements",
-        "account_capacity_origin_refusal_budget",
-        "account_recent_reauthentication_consumptions",
-        "account_tenant_creation_source_order_settlements")) {
+    for (String table :
+        List.of(
+            "account_dev_nonpaid_tenant_creation_completions",
+            "account_demo_tenant_entitlement_operations",
+            "account_demo_tenant_entitlements",
+            "account_capacity_origin_refusal_budget",
+            "account_recent_reauthentication_consumptions",
+            "account_tenant_creation_source_order_settlements")) {
       assertThat(c.dsl.fetchCount(DSL.table(table))).as(table).isZero();
     }
     assertThat(c.dsl.fetchCount(DSL.table("account_audit_outbox"))).isEqualTo(auditCount);
@@ -387,29 +395,35 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
 
     // Positive control: the same original claim and unmodified owner-produced identity,
     // without another send or a different policy.
-    var completed = assembled.owner.completeDevNonpaid(
-        operationId, assembled.terminal, assembled.environment, assembled.recent, policy);
+    var completed =
+        assembled.owner.completeDevNonpaid(
+            operationId, assembled.terminal, assembled.environment, assembled.recent, policy);
     assertThat(completed.state()).isEqualTo(AccountTenantCreationCompletionOwner.State.COMPLETED);
-    var row = c.dsl.fetchSingle(
-        """
-        SELECT completion.result_payload, completion.result_digest,
-          demo.event_digest,
-          convert_from(completion.result_payload, 'UTF8')::jsonb->>'entitlementEventDigest' AS event,
-          convert_from(completion.result_payload, 'UTF8')::jsonb->>'entitlementSnapshotIdentity' AS snapshot
-        FROM account_dev_nonpaid_tenant_creation_completions completion
-        JOIN account_demo_tenant_entitlements demo USING (tenant_uuid)
-        WHERE completion.creation_operation_id = ?
-        """,
-        operationId);
+    var row =
+        c.dsl.fetchSingle(
+            """
+            SELECT completion.result_payload, completion.result_digest,
+              demo.event_digest,
+              convert_from(completion.result_payload, 'UTF8')::jsonb->>'entitlementEventDigest' AS event,
+              convert_from(completion.result_payload, 'UTF8')::jsonb->>'entitlementSnapshotIdentity' AS snapshot
+            FROM account_dev_nonpaid_tenant_creation_completions completion
+            JOIN account_demo_tenant_entitlements demo USING (tenant_uuid)
+            WHERE completion.creation_operation_id = ?
+            """,
+            operationId);
     assertThat(row.get("result_payload", byte[].class)).isEqualTo(completed.payload());
     assertThat(row.get("result_digest", String.class)).isEqualTo(completed.digest());
     assertThat(row.get("event", String.class)).isEqualTo(row.get("event_digest", String.class));
     assertThat(row.get("snapshot", String.class)).isEqualTo(row.get("event_digest", String.class));
     assertThat(c.dsl.fetchCount(DSL.table("account_tenant_capacity_usage"))).isEqualTo(2);
-    assertThat(c.dsl.fetchCount(DSL.table("account_initial_tenant_billing_owner_operations"))).isZero();
-    assertThat(c.dsl.fetchCount(DSL.table("account_recent_reauthentication_consumptions"))).isEqualTo(1);
-    assertThat(c.dsl.fetchCount(DSL.table("account_tenant_creation_source_order_settlements"))).isEqualTo(1);
-    assertThat(c.dsl.fetchCount(DSL.table("account_dev_nonpaid_tenant_creation_completions"))).isEqualTo(1);
+    assertThat(c.dsl.fetchCount(DSL.table("account_initial_tenant_billing_owner_operations")))
+        .isZero();
+    assertThat(c.dsl.fetchCount(DSL.table("account_recent_reauthentication_consumptions")))
+        .isEqualTo(1);
+    assertThat(c.dsl.fetchCount(DSL.table("account_tenant_creation_source_order_settlements")))
+        .isEqualTo(1);
+    assertThat(c.dsl.fetchCount(DSL.table("account_dev_nonpaid_tenant_creation_completions")))
+        .isEqualTo(1);
   }
 
   @Test
