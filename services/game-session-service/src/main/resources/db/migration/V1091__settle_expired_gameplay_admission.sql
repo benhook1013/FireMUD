@@ -80,10 +80,11 @@ BEGIN
         RAISE EXCEPTION 'An unresolved or applied FINAL cannot be settled as expired'
             USING ERRCODE = '23514', CONSTRAINT = 'gs_expired_admission_settlement_final';
     END IF;
-    IF EXISTS (SELECT 1 FROM game_session_canonical_gameplay_binding_inventory candidate
-        JOIN game_instances runtime ON runtime.id = candidate.runtime_game_instance_id
+    IF NOT EXISTS (SELECT 1 FROM game_session_canonical_gameplay_binding_inventory candidate
+        JOIN game_session_canonical_instance_launch launch
+          ON launch.game_instance_uuid = candidate.game_instance_id
         WHERE candidate.binding_ref = original.candidate_binding_ref
-          AND runtime.run_owned_start_active_epoch IS NOT NULL) THEN
+          AND launch.fixture_policy_request_bytes IS NULL) THEN
         RAISE EXCEPTION 'A run-owned fixture attempt keeps its own owner'
             USING ERRCODE = '23514', CONSTRAINT = 'gs_expired_admission_settlement_source';
     END IF;

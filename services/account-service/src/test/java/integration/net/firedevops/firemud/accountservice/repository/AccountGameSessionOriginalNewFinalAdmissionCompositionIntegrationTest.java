@@ -137,6 +137,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   @TempDir Path temporaryDirectory;
   // An actual Account authority advance needs the Account's canonical role source.
   private boolean canonicalRoleBirth;
+  private String namespace = "test";
 
   @BeforeAll
   static void startFixtures(@TempDir Path classTemporaryDirectory) throws Exception {
@@ -150,7 +151,34 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
             new LoopbackMtlsTestPki.IdentitySpec("account", ACCOUNT, true),
             new LoopbackMtlsTestPki.IdentitySpec("gs", GS, true),
             new LoopbackMtlsTestPki.IdentitySpec("account-client", ACCOUNT, false),
-            new LoopbackMtlsTestPki.IdentitySpec("gs-client", GS, false));
+            new LoopbackMtlsTestPki.IdentitySpec("gs-client", GS, false),
+            new LoopbackMtlsTestPki.IdentitySpec("dev-account", workload("account-service"), true),
+            new LoopbackMtlsTestPki.IdentitySpec("dev-gs", workload("game-session-service"), true),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "dev-account-client", workload("account-service"), false),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "dev-gs-client", workload("game-session-service"), false),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "dev-world-client", workload("world-management-service"), false));
+  }
+
+  private static String workload(String service) {
+    return "spiffe://firemud/ns/playable-dev/sa/" + service;
+  }
+
+  private LoopbackMtlsTestPki.Identity identity(String name) {
+    return pki.identity("test".equals(namespace) ? name : "dev-" + name);
+  }
+
+  private String caller() {
+    return "test".equals(namespace) ? GS : workload("game-session-service");
+  }
+
+  /** The same composition where ordinary PLAY and the settlement of its expired attempts run. */
+  private Session playableDevSession() throws Exception {
+    namespace = "playable-dev";
+    accountFixtures.namespace = namespace;
+    return new Session(CLOCK, 2, 4, true);
   }
 
   @Test
@@ -1316,6 +1344,241 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThatThrownBy(() -> session.gs.prepareReturningAdmission("no-abort-proof"))
           .isInstanceOf(RuntimeException.class);
     }
+  }
+
+  @Test
+  void anExpiredAttemptIsSettledWithoutItsLoginAndTheCharacterPlaysAgain() throws Exception {
+    try (Session session = playableDevSession()) {
+      UUID attempt = session.gs.decisionId();
+      var owner = session.gs.expiredSettlement(session.client);
+      // The original caller may still finish an unexpired attempt.
+      assertThatThrownBy(() -> owner.settle(attempt)).isInstanceOf(RuntimeException.class);
+      assertAccountRefuses(
+          session.client, session.lease, attempt, UUID.randomUUID(), Status.Code.UNAVAILABLE);
+      assertThat(owner.isSettled(attempt)).isFalse();
+      assertThat(session.transitionStatus()).isEqualTo("PROVISIONAL");
+      session.awaitLeaseExpiry(session.lease);
+
+      // Account answers only Game Session, and only for the exact lease and its transition.
+      try (var world = session.leaseClient("world-client")) {
+        assertAccountRefuses(
+            world, session.lease, attempt, UUID.randomUUID(), Status.Code.PERMISSION_DENIED);
+      }
+      assertAccountRefuses(
+          session.client,
+          session.lease,
+          UUID.randomUUID(),
+          UUID.randomUUID(),
+          Status.Code.UNAVAILABLE);
+      assertAccountRefuses(
+          session.client,
+          session.alteredLease(),
+          attempt,
+          UUID.randomUUID(),
+          Status.Code.UNAVAILABLE);
+      assertThat(session.expirySettlements()).isZero();
+
+      // The process stops after Game Session decided: still fenced, and FINAL can never win.
+      var stopped =
+          session.gs.expiredSettlement(
+              session.client,
+              () -> {
+                throw new IllegalStateException("Controlled stop before Account");
+              });
+      assertThatThrownBy(() -> stopped.settle(attempt)).hasMessage("Controlled stop before Account");
+      assertThat(owner.isSettled(attempt)).isTrue();
+      assertThat(session.transitionStatus()).isEqualTo("ABORTED");
+      assertThatThrownBy(session::complete).isInstanceOf(RuntimeException.class);
+      assertThatThrownBy(() -> session.gs.prepareReturningAdmission("undecided"))
+          .isInstanceOf(RuntimeException.class);
+
+      // A restarted process has only the durable rows and needs no login credential.
+      session.gs.expiredSettlement(session.client).sweep();
+      assertThat(session.expirySettlements()).isOne();
+      assertThat(session.gs.servingIndexImage()).isEmpty();
+      byte[] closed = session.gs.physicalSession();
+      session.gs.expiredSettlement(session.client).settle(attempt);
+      assertThat(session.expirySettlements()).isOne();
+      assertThat(session.gs.physicalSession()).isEqualTo(closed);
+      assertThatThrownBy(session::complete).isInstanceOf(RuntimeException.class);
+
+      var second = session.gs.prepareReturningAdmission("returning");
+      var returned =
+          completeSecond(session, second, session.prepareSecondCapacityRequest(second));
+      byte[] serving = second.physicalSession();
+      assertPhysicalSession(serving, returned);
+
+      // An admitted attempt is ended only by its own teardown, however old its lease is.
+      session.awaitLeaseExpiry(second.lease());
+      assertThatThrownBy(() -> owner.settle(second.decisionId()))
+          .isInstanceOf(RuntimeException.class);
+      owner.settleExpired(second.candidate());
+      owner.sweep();
+      assertThat(owner.isSettled(second.decisionId())).isFalse();
+      assertThat(second.physicalSession()).containsExactly(serving);
+      assertThat(session.capacityUnits()).containsExactly(1L, 0L);
+    }
+  }
+
+  @Test
+  void attemptsLostBeforeAccountCommittedTheirLeaseAreSettledToo() throws Exception {
+    try (Session session = playableDevSession()) {
+      session.awaitLeaseExpiry(session.lease);
+      // PLAY settles the fenced character on demand.
+      session.gs.expiredSettlement(session.client).settleExpired(session.gs.candidate());
+
+      // Lost after Account issued the lease and before Game Session retained it.
+      var leased = session.gs.prepareReturningAdmission("leased");
+      var unretained =
+          session.client
+              .acquire(
+                  leased.requestId(),
+                  session.jwt,
+                  leased.candidate(),
+                  session.gs.target(),
+                  leased.generation())
+              .originalLeaseEvidence();
+      session.awaitLeaseExpiry(unretained);
+      assertThatThrownBy(
+              () -> session.gs.expiredSettlement(session.client).settle(leased.decisionId()))
+          .isInstanceOf(RuntimeException.class);
+      session.awaitPreparationExpiry(leased.decisionId());
+      session.gs.expiredSettlement(session.client).sweep();
+      assertThat(session.leaseState(leased.requestId())).isEqualTo("PENDING");
+
+      // Lost after the candidate and its indexes were written and before Account committed.
+      var installed = session.gs.prepareReturningAdmission("installed");
+      var pending =
+          session.client
+              .acquire(
+                  installed.requestId(),
+                  session.jwt,
+                  installed.candidate(),
+                  session.gs.target(),
+                  installed.generation())
+              .originalLeaseEvidence();
+      installed.install(pending);
+      session.awaitLeaseExpiry(pending);
+      session.gs.expiredSettlement(session.client).sweep();
+      assertThat(session.leaseState(installed.requestId())).isEqualTo("ABORTED");
+      var late =
+          session.client.finalizeLease(
+              session.jwt,
+              pending.canonicalJson().getBytes(StandardCharsets.UTF_8),
+              installed.decisionId());
+      assertThat(late.state())
+          .isEqualTo(
+              net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec
+                  .State.ABORTED);
+      assertThat(session.gs.servingIndexImage()).isEmpty();
+
+      var last = session.gs.prepareReturningAdmission("last");
+      var admitted = completeSecond(session, last, session.prepareSecondCapacityRequest(last));
+      assertPhysicalSession(last.physicalSession(), admitted);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"capacity_commit", "capacity_authorize"})
+  void aFinalHeldAcrossItsSettlementNeverAdmits(String heldAfter) throws Exception {
+    try (Session session = playableDevSession();
+        var caller = Executors.newVirtualThreadPerTaskExecutor()) {
+      UUID attempt = session.gs.decisionId();
+      var held = new java.util.concurrent.CountDownLatch(1);
+      var settled = new java.util.concurrent.CountDownLatch(1);
+      var running =
+          caller.submit(
+              () ->
+                  session.completeObserving(
+                      step -> {
+                        if (heldAfter.equals(step)) {
+                          held.countDown();
+                          awaitLatch(settled);
+                        }
+                      }));
+      assertThat(held.await(10, TimeUnit.SECONDS)).isTrue();
+      try {
+        assertThat(session.capacityUnits()).containsExactly(1L, 0L);
+        session.awaitLeaseExpiry(session.lease);
+        // An authorized FINAL is closed by its own owner, after Account's reservation is over too.
+        session.awaitReservationExpiry();
+        session.gs.expiredSettlement(session.client).settle(attempt);
+      } finally {
+        settled.countDown();
+      }
+      assertThatThrownBy(() -> running.get(20, TimeUnit.SECONDS))
+          .isInstanceOf(java.util.concurrent.ExecutionException.class);
+      assertThat(session.transitionStatus()).isEqualTo("ABORTED");
+      assertThat(session.gs.servingIndexImage()).isEmpty();
+      assertThat(session.capacityUnits()).containsExactly(0L, 0L);
+
+      var second = session.gs.prepareReturningAdmission("returning");
+      var returned =
+          completeSecond(session, second, session.prepareSecondCapacityRequest(second));
+      assertPhysicalSession(second.physicalSession(), returned);
+      assertThat(session.capacityUnits()).containsExactly(1L, 0L);
+    }
+  }
+
+  @Test
+  void aFinalThatAppliedFirstIsNeverSettled() throws Exception {
+    try (Session session = playableDevSession();
+        var caller = Executors.newVirtualThreadPerTaskExecutor()) {
+      UUID attempt = session.gs.decisionId();
+      var applied = new java.util.concurrent.CountDownLatch(1);
+      var refused = new java.util.concurrent.CountDownLatch(1);
+      var running =
+          caller.submit(
+              () ->
+                  session.completeObserving(
+                      step -> {
+                        if ("final_write".equals(step)) {
+                          applied.countDown();
+                          awaitLatch(refused);
+                        }
+                      }));
+      assertThat(applied.await(10, TimeUnit.SECONDS)).isTrue();
+      byte[] admitted = session.gs.physicalSession();
+      var owner = session.gs.expiredSettlement(session.client);
+      try {
+        assertThat(session.transitionStatus()).isEqualTo("PROVISIONAL");
+        session.awaitLeaseExpiry(session.lease);
+        assertThatThrownBy(() -> owner.settle(attempt)).isInstanceOf(RuntimeException.class);
+        owner.sweep();
+      } finally {
+        refused.countDown();
+      }
+      try {
+        running.get(20, TimeUnit.SECONDS);
+      } catch (java.util.concurrent.ExecutionException lateCaller) {
+        // The held caller may find its own deadline over; the admission itself stands.
+      }
+      assertThat(owner.isSettled(attempt)).isFalse();
+      assertThat(session.transitionStatus()).isEqualTo("COMMITTED");
+      assertThat(session.expirySettlements()).isZero();
+      assertThat(session.gs.physicalSession()).containsExactly(admitted);
+      assertThatThrownBy(() -> session.gs.prepareReturningAdmission("still-admitted"))
+          .isInstanceOf(RuntimeException.class);
+    }
+  }
+
+  private static void awaitLatch(java.util.concurrent.CountDownLatch latch) {
+    try {
+      if (!latch.await(60, TimeUnit.SECONDS)) throw new IllegalStateException("Latch timed out");
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(interrupted);
+    }
+  }
+
+  private static void assertAccountRefuses(
+      AccountGameplayAdmissionLeaseClient caller,
+      AccountGameplayAdmissionLeaseEvidence lease,
+      UUID transitionId,
+      UUID settlementId,
+      Status.Code expected) {
+    assertThatThrownBy(() -> caller.settleExpired(lease, transitionId, settlementId))
+        .satisfies(failure -> assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(expected));
   }
 
   @Test
@@ -3789,9 +4052,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         throws Exception {
       var receiver = gs.originReceiver(clock);
       return OriginReceivingMtlsTestBridge.call(
-          pki.keyManagerFactory(pki.identity("gs")),
+          pki.keyManagerFactory(identity("gs")),
           pki.trustManagerFactory(),
-          pki.keyManagerFactory(pki.identity("account-client")),
+          pki.keyManagerFactory(identity("account-client")),
           net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest.preimage(request),
           headers ->
               receiver.beginObservation(request, clock.instant().plus(observationWindow), headers));
@@ -3804,9 +4067,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         throws Exception {
       var receiver = gs.originReceiver(clock);
       OriginReceivingMtlsTestBridge.call(
-          pki.keyManagerFactory(pki.identity("gs")),
+          pki.keyManagerFactory(identity("gs")),
           pki.trustManagerFactory(),
-          pki.keyManagerFactory(pki.identity("account-client")),
+          pki.keyManagerFactory(identity("account-client")),
           resolution.canonicalBytes(),
           headers -> {
             receiver.receiveExact(resolution, permit, headers);
@@ -3900,7 +4163,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                       account, allowSecondAdmission ? BigInteger.TWO : BigInteger.ONE),
                   validated,
                   Files.createDirectory(
-                      temporaryDirectory.resolve("actual-final-sources-" + UUID.randomUUID())));
+                      temporaryDirectory.resolve("actual-final-sources-" + UUID.randomUUID())),
+                  namespace);
         }
         pkiDirectory =
             Files.createDirectory(
@@ -3908,17 +4172,17 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         UUID requestId = UUID.randomUUID();
         var gsServer =
             gs.startServer(
-                pki.keyManagerFactory(pki.identity("gs")), pki.trustManagerFactory(), requestId);
+                pki.keyManagerFactory(identity("gs")), pki.trustManagerFactory(), requestId);
         var endpoints = new ServiceEndpointsProperties();
         endpoints.setGameSessionService("localhost:" + gsServer.getPort());
-        var accountTls = pki.clientProperties(pkiDirectory, pki.identity("account-client"));
+        var accountTls = pki.clientProperties(pkiDirectory, identity("account-client"));
         reverse =
             new CanonicalGameplayAdmissionDecisionReadClient(
-                endpoints, accountTls, new GrpcChannelFactory(), "test");
+                endpoints, accountTls, new GrpcChannelFactory(), namespace);
         reverse.init();
         finalRead =
             new AccountOriginalNewFinalAdmissionGrpcReadClient(
-                endpoints, accountTls, new GrpcChannelFactory(), "test");
+                endpoints, accountTls, new GrpcChannelFactory(), namespace);
         finalRead.init();
         restartAccount();
         capacityOwner = account.capacityOwner(capacityClock);
@@ -3937,7 +4201,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         capacityRead =
             new net.firedevops.firemud.accountservice.client
                 .AccountOriginalNewCapacityExecutionReadClient(
-                endpoints, accountTls, new GrpcChannelFactory(), "test", CLOCK);
+                endpoints, accountTls, new GrpcChannelFactory(), namespace, CLOCK);
         capacityRead.init();
       } catch (Exception | Error failure) {
         try {
@@ -3952,10 +4216,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     private void startCapacityServer() throws Exception {
       capacityServer =
           new net.firedevops.firemud.accountservice.service.impl.AccountTenantCapacityGrpcService(
-                  capacityOwner, "test")
+                  capacityOwner, namespace)
               .createUnregisteredServer(
                   "127.0.0.1:0",
-                  pki.keyManagerFactory(pki.identity("account")),
+                  pki.keyManagerFactory(identity("account")),
                   pki.trustManagerFactory());
       capacityServer.start();
       startCapacityClient(new GrpcChannelFactory());
@@ -3971,13 +4235,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           new net.firedevops.firemud.accountservice.service.impl.AccountTenantCapacityGrpcService(
                   capacityOwner,
                   new net.firedevops.firemud.accountservice.security
-                      .AccountTenantCapacityWorkloadGuard("test"),
+                      .AccountTenantCapacityWorkloadGuard(namespace),
                   new net.firedevops.firemud.accountservice.service
                       .AccountFinalizedCapacityRetirementOwner(
                       capacityOwner, recovery, capacityRead, CLOCK))
               .createUnregisteredServer(
                   "127.0.0.1:0",
-                  pki.keyManagerFactory(pki.identity("account")),
+                  pki.keyManagerFactory(identity("account")),
                   pki.trustManagerFactory());
       capacityServer.start();
       startCapacityClient(new GrpcChannelFactory());
@@ -4000,6 +4264,68 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               receipt,
               net.firedevops.firemud.gamesession.OperationDeadline.start(
                   CLOCK, CLOCK.millis() + 10_000L));
+    }
+
+    private void completeObserving(java.util.function.Consumer<String> steps) {
+      gs.completeObserving(
+          steps,
+          client,
+          jwks,
+          jwt,
+          System.currentTimeMillis() + 10_000L,
+          capacityClient,
+          capacityRequest);
+    }
+
+    /** The owners compare the lease with PostgreSQL's clock, so the test waits on that clock. */
+    private void awaitLeaseExpiry(AccountGameplayAdmissionLeaseEvidence original) throws Exception {
+      awaitDatabase(
+          "SELECT extract(epoch FROM clock_timestamp()) * 1000 > ?",
+          Long.parseLong((String) original.carrier().get("expiresAt")));
+    }
+
+    private void awaitPreparationExpiry(UUID transitionId) throws Exception {
+      awaitDatabase(
+          "SELECT created_at + INTERVAL '30 seconds' < clock_timestamp()"
+              + " FROM game_session_canonical_binding_transition WHERE transition_id = ?",
+          transitionId);
+    }
+
+    private void awaitDatabase(String condition, Object value) throws Exception {
+      long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(45);
+      while (!Boolean.TRUE.equals(gs.dsl().fetchValue(condition, value))) {
+        if (System.nanoTime() > limit) throw new IllegalStateException("Expiry was not reached");
+        gs.renewRegion();
+        TimeUnit.MILLISECONDS.sleep(500);
+      }
+    }
+
+    private void awaitReservationExpiry() throws Exception {
+      Object expiry =
+          dsl.fetchValue("SELECT max(expires_at) FROM account_tenant_capacity_reservations");
+      awaitDatabase("SELECT clock_timestamp() > ?::timestamptz", expiry);
+    }
+
+    private int expirySettlements() {
+      return dsl.fetchCount(DSL.table("account_gameplay_admission_expiry_settlements"));
+    }
+
+    private String leaseState(UUID requestId) {
+      return dsl.fetchSingle(
+              "SELECT status FROM account_gameplay_admission_lease_operations WHERE request_id = ?",
+              requestId)
+          .get(0, String.class);
+    }
+
+    /** Well formed and otherwise the original, but with another expiry. */
+    private AccountGameplayAdmissionLeaseEvidence alteredLease() {
+      String expiry = (String) lease.carrier().get("expiresAt");
+      return AccountGameplayAdmissionLeaseEvidence.parseCanonical(
+          lease
+              .canonicalJson()
+              .replace(
+                  "\"expiresAt\":\"" + expiry + "\"",
+                  "\"expiresAt\":\"" + (Long.parseLong(expiry) - 1) + "\""));
     }
 
     private String transitionStatus() {
@@ -4031,13 +4357,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       capacityClient =
           new AccountTenantCapacityClient(
               capacityEndpoints,
-              pki.clientProperties(pkiDirectory, pki.identity("gs-client")),
+              pki.clientProperties(pkiDirectory, identity("gs-client")),
               new CapacityCommitCountingChannelFactory(
                   channels,
                   capacityCommitRpcCalls,
                   capacityOutcomeRpcCalls,
                   capacityReservationRpcCalls),
-              "test",
+              namespace,
               CLOCK);
       capacityClient.init();
     }
@@ -4047,7 +4373,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       return new CanonicalGameplayAdmissionDecisionReadGrpcCodec.RetainedTargetSelector(
           requestId,
           scope.accountId(),
-          "test",
+          namespace,
           scope.tenantId(),
           scope.tenantSlug(),
           scope.worldSlug(),
@@ -4071,14 +4397,14 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               .evaluate(
                   new net.firedevops.firemud.accountservice.service
                       .AccountPlayerAdmissionEntitlementOwner.Request(
-                      selector, scope.connectScopeId(), GS),
+                      selector, scope.connectScopeId(), caller()),
                   jwt);
       return new TenantCapacityAdmission.Request(
               new TenantCapacityAdmission.Identity(
                   scope.tenantId(), selector.readRequestId(), decisionId),
               UUID.randomUUID(),
               1,
-              "test",
+              namespace,
               new TenantCapacityAdmission.PlayerContext(
                   scope.accountId(),
                   scope.tenantId(),
@@ -4139,11 +4465,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           new AccountGameplayAdmissionCallerVerifier(
               account.signerFixture.trustedJwksSource(), account.committedIssuanceOwner, CLOCK);
       var leaseOwner =
-          new AccountGameplayAdmissionLeaseOwner(verifier, reverse, "test", account.dataSource);
+          new AccountGameplayAdmissionLeaseOwner(verifier, reverse, namespace, account.dataSource);
       var credentialOwner =
           new AccountOriginalNewBoundGameplayCredentialOwner(
               account.dataSource,
-              "test",
+              namespace,
               verifier,
               account.signerFixture.signer(),
               registry,
@@ -4153,11 +4479,11 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       accountServer =
           AccountGameplayAdmissionLeaseManualFactory.createUnregisteredServer(
               "127.0.0.1:0",
-              pki.keyManagerFactory(pki.identity("account")),
+              pki.keyManagerFactory(identity("account")),
               pki.trustManagerFactory(),
               leaseOwner,
               credentialOwner,
-              "test");
+              namespace);
       accountServer.start();
       client = leaseClient("gs-client");
     }
@@ -4168,9 +4494,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var created =
           new AccountGameplayAdmissionLeaseClient(
               endpoints,
-              pki.clientProperties(pkiDirectory, pki.identity(identity)),
+              pki.clientProperties(pkiDirectory, identity(identity)),
               new ConfirmationCapturingChannelFactory(confirmations),
-              "test");
+              namespace);
       created.init();
       return created;
     }

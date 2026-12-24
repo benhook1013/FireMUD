@@ -33,11 +33,12 @@ final class ExpiredGameplayAdmissionSettlementRepository {
           + " attempt JOIN "
           + INVENTORY
           + " binding ON binding.binding_ref = attempt.candidate_binding_ref"
-          + " JOIN game_instances runtime ON runtime.id = binding.runtime_game_instance_id"
+          + " JOIN game_session_canonical_instance_launch launch"
+          + " ON launch.game_instance_uuid = binding.game_instance_id"
           + " LEFT JOIN "
           + SETTLEMENT
           + " settlement ON settlement.transition_id = attempt.transition_id"
-          + " WHERE runtime.run_owned_start_active_epoch IS NULL"
+          + " WHERE launch.fixture_policy_request_bytes IS NULL"
           + " AND ((settlement.transition_id IS NOT NULL AND binding.lifecycle <> 'TERMINAL')"
           + " OR (settlement.transition_id IS NULL AND attempt.expected_prior_binding_ref IS NULL"
           + " AND attempt.original_new_abandonment_id IS NULL"

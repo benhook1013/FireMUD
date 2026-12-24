@@ -30,11 +30,11 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.FinalResult;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.Selector;
-import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
-import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
@@ -324,6 +324,36 @@ class OrdinaryGameplayAdmissionOwnerTest {
       assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
       verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
     }
+  }
+
+  @Test
+  void onlyADurableSettlementReplacesAnAttemptAtOnce() {
+    var f = new Fixture();
+    var settled = new java.util.HashSet<UUID>();
+    var owner =
+        f.owner(
+            new OrdinaryGameplayAdmissionOwner.PreparationOwner() {
+              @Override
+              public OrdinaryGameplayAdmissionOwner.PreparedOriginal prepare(
+                  OrdinaryGameplayAdmissionOwner.Attempt attempt,
+                  net.firedevops.firemud.gamesession.service.directtext
+                          .DirectTextAuthenticatedLobbyOwner.CurrentJoin
+                      join,
+                  CanonicalGameplayLoginResult login,
+                  java.util.function.BooleanSupplier current) {
+                throw new AssertionError();
+              }
+
+              @Override
+              public boolean settledWithoutAdmission(UUID transitionId) {
+                return settled.contains(transitionId);
+              }
+            });
+    var attempt = owner.begin(f.join);
+    settled.add(UUID.randomUUID());
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
+    settled.add(attempt.transitionId());
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isTrue();
   }
 
   @Test

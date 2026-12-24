@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.service.session;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 
@@ -12,9 +13,12 @@ import io.grpc.ServerCallHandler;
 import io.grpc.Status;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionExpirySettlementGrpcCodec;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import org.junit.jupiter.api.AfterEach;
@@ -31,7 +35,7 @@ class AccountGameplayAdmissionLeaseWorkloadGuardTest {
   }
 
   @Test
-  void authenticatesBeforeStartingAnyOfTheFourAllowedHandlers() {
+  void authenticatesBeforeStartingAnyAllowedHandlers() {
     for (MethodDescriptor<?, ?> method : leaseMethods()) {
       Invocation missing = invoke(method, null);
       assertThat(missing.nextStarts()).isZero();
@@ -51,7 +55,7 @@ class AccountGameplayAdmissionLeaseWorkloadGuardTest {
   }
 
   @Test
-  void onlyTheFourExactGeneratedLeaseDescriptorsReachTheNextHandler() {
+  void onlyTheExactGeneratedLeaseDescriptorsReachTheNextHandler() {
     for (MethodDescriptor<?, ?> method : leaseMethods()) {
       Invocation accepted = invoke(method, peer(NAMESPACE, "game-session-service"));
       assertThat(accepted.nextStarts()).isEqualTo(1);
@@ -86,12 +90,47 @@ class AccountGameplayAdmissionLeaseWorkloadGuardTest {
     }
   }
 
+  @Test
+  void settlesOnlyPlayableDevLeasesOfItsOwnCaller() {
+    var playableDev = new AccountGameplayAdmissionLeaseWorkloadGuard("playable-dev");
+    playableDev.requireExpirySettlementNamespace(settlement("playable-dev", "playable-dev"));
+    for (Runnable refused :
+        List.<Runnable>of(
+            () -> guard.requireExpirySettlementNamespace(settlement(NAMESPACE, NAMESPACE)),
+            () -> playableDev.requireExpirySettlementNamespace(settlement(NAMESPACE, "playable-dev")),
+            () ->
+                playableDev.requireExpirySettlementNamespace(
+                    settlement("playable-dev", NAMESPACE)))) {
+      assertThatThrownBy(refused::run)
+          .satisfies(failure ->
+              assertThat(Status.fromThrowable(failure).getCode())
+                  .isEqualTo(Status.Code.PERMISSION_DENIED));
+    }
+  }
+
+  private static AccountGameplayAdmissionExpirySettlementGrpcCodec.Settlement settlement(
+      String targetNamespace, String callerNamespace) {
+    var lease = mock(AccountGameplayAdmissionLeaseEvidence.class);
+    org.mockito.Mockito.when(lease.leaseKind())
+        .thenReturn(AccountGameplayAdmissionLeaseEvidence.LeaseKind.NEW_BINDING);
+    org.mockito.Mockito.when(lease.carrier())
+        .thenReturn(
+            Map.of(
+                "targetNamespace",
+                targetNamespace,
+                "callerWorkload",
+                "spiffe://firemud/ns/" + callerNamespace + "/sa/game-session-service"));
+    return new AccountGameplayAdmissionExpirySettlementGrpcCodec.Settlement(
+        lease, UUID.randomUUID(), UUID.randomUUID());
+  }
+
   private static List<MethodDescriptor<?, ?>> leaseMethods() {
     return List.of(
         AccountGameplayAdmissionLeaseServiceGrpc.getAcquireGameplayAdmissionLeaseMethod(),
         AccountGameplayAdmissionLeaseServiceGrpc.getFinalizeGameplayAdmissionLeaseMethod(),
         AccountGameplayAdmissionLeaseServiceGrpc.getReadGameplayAdmissionLeaseMethod(),
-        AccountGameplayAdmissionLeaseServiceGrpc.getAbortGameplayAdmissionLeaseMethod());
+        AccountGameplayAdmissionLeaseServiceGrpc.getAbortGameplayAdmissionLeaseMethod(),
+        AccountGameplayAdmissionLeaseServiceGrpc.getSettleExpiredGameplayAdmissionLeaseMethod());
   }
 
   private Invocation invoke(MethodDescriptor<?, ?> method, GrpcPeerIdentity peer) {
