@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.UUID;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
+import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec;
 import net.firedevops.firemud.common.world.RoomTemplateRef;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldDraftStartLocationEvidence;
@@ -113,6 +114,23 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
         transaction.execute(status -> {
           requireReadOnlyRepeatableReadOwnerTransaction();
           return readInCurrentOwnerTransaction(request, false);
+        }));
+  }
+
+  /** Reads one authored lifecycle and its current first-walk registration in one snapshot. */
+  Optional<FirstWalkInstanceSourceCodec.Result> readFirstWalk(
+      WorldCanonicalInstanceLifecycleEvidence.Request request, WorldFirstWalkConsumerGuard guard) {
+    Objects.requireNonNull(request, "request");
+    Objects.requireNonNull(guard, "guard");
+    requireNoActiveTransaction("World first-walk lifecycle read");
+    return Optional.ofNullable(
+        transaction.execute(status -> {
+          requireReadOnlyRepeatableReadOwnerTransaction();
+          var lifecycle = readInCurrentOwnerTransaction(request, false);
+          return lifecycle == null
+              ? null
+              : new FirstWalkInstanceSourceCodec.Result(
+                  lifecycle, guard.boundIdentityInOwnerSnapshot(request.canonicalGameInstanceId()));
         }));
   }
 

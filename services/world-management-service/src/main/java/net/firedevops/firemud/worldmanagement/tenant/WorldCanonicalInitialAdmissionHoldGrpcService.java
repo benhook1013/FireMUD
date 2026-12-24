@@ -179,6 +179,11 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
           responseObserver,
           Status.ALREADY_EXISTS,
           "A canonical World hold already owns this realm");
+    } catch (WorldRuntimeInstallationRegistry.RegistryUnavailableException refused) {
+      fail(
+          responseObserver,
+          Status.FAILED_PRECONDITION,
+          "Current first-walk registration is unavailable");
     } catch (WorldCanonicalInitialAdmissionHoldRepository.InvalidHoldEvidenceException invalid) {
       fail(
           responseObserver,

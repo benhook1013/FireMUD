@@ -92,16 +92,16 @@ class WorldAuthoredRuntimeManualFactoryTest {
   }
 
   @Test
-  void ordinaryCompositionRequiresBothRealSettlementDependenciesAndDedicatedNamespace() {
+  void firstWalkCompositionRequiresBothRealSettlementDependenciesAndDedicatedNamespace() {
     var dsl = mock(DSLContext.class);
     var tx = mock(PlatformTransactionManager.class);
     var topologies = mock(WorldCanonicalFrozenTopologyRepository.class);
-    var registry = mock(WorldRuntimeInstallationRegistry.class);
+    var registry = mock(WorldFirstWalkInstallationRegistry.class);
     var clients = clients();
     var participation = mock(AccountStartSessionWorldParticipationSettlementClient.class);
     var activation = mock(AccountStartSessionActivationProtectionSettlementClient.class);
     assertThatThrownBy(() ->
-            WorldAuthoredRuntimeManualFactory.createOrdinaryDev(
+            WorldAuthoredRuntimeManualFactory.createFirstWalk(
                 "dev",
                 dsl,
                 tx,
@@ -113,7 +113,7 @@ class WorldAuthoredRuntimeManualFactoryTest {
                 activation))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
-            WorldAuthoredRuntimeManualFactory.createOrdinaryDev(
+            WorldAuthoredRuntimeManualFactory.createFirstWalk(
                 "playable-dev",
                 dsl,
                 tx,
@@ -125,7 +125,7 @@ class WorldAuthoredRuntimeManualFactoryTest {
                 activation))
         .isInstanceOf(NullPointerException.class);
     assertThatThrownBy(() ->
-            WorldAuthoredRuntimeManualFactory.createOrdinaryDev(
+            WorldAuthoredRuntimeManualFactory.createFirstWalk(
                 "playable-dev",
                 dsl,
                 tx,
@@ -137,7 +137,7 @@ class WorldAuthoredRuntimeManualFactoryTest {
                 null))
         .isInstanceOf(NullPointerException.class);
     var ordinary =
-        WorldAuthoredRuntimeManualFactory.createOrdinaryDev(
+        WorldAuthoredRuntimeManualFactory.createFirstWalk(
             "playable-dev",
             dsl,
             tx,
