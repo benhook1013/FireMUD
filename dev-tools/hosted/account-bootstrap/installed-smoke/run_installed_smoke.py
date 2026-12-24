@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -657,6 +658,33 @@ def retain_pre_open_logs(scope, *, budget_seconds=60):
 
 
 PRE_OPEN_CLEANUP_RECEIPT = "pre-open-cleanup-receipt.json"
+STOPPED_CLEANUP_RECEIPT = "stopped-cleanup-receipt.json"
+
+
+def dispose_stopped_run(scope, failure):
+    """Dispose the exact fixture of a run that stopped after first OPEN without terminating World.
+
+    Nothing can terminate it once the hold has ended, so keeping the cluster only leaks it.
+    The record proves disposal, never an authenticated termination.
+    """
+    from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope, verify_smoke_scope_disposed
+
+    try:
+        retain_pre_open_logs(scope)
+    except Exception as log_error:  # noqa: BLE001 - missing logs must not leave the cluster running
+        failure.add_note(f"Stopped run Pod logs could not be fully retained ({type(log_error).__name__}).")
+    try:
+        owner = {"cluster": scope.name, "node": scope.node, "containerId": scope.container_id}
+        volume = capture_cleanup_volume(owner)
+        delete_completed_smoke_scope(owner, volume)
+        verify_smoke_scope_disposed(owner, volume)
+        publish_cleanup_record(
+            scope.root / STOPPED_CLEANUP_RECEIPT, {"owner": owner, "volume": volume, "disposed": True},
+        )
+    except Exception as cleanup_error:  # noqa: BLE001 - retain the original qualification failure
+        failure.add_note(f"Stopped run fixture disposal could not be confirmed ({type(cleanup_error).__name__}).")
+    else:
+        failure.add_note("The run stopped before World termination; its fixture was disposed.")
 
 
 class PreOpenCleanup:
@@ -1021,6 +1049,8 @@ def finish_installed_smoke(repo, scope, backing, redis_installation, *, cleanup,
                         + json.dumps({**before_open, "fixture": scope.name, "cleanup": "authenticated"}, sort_keys=True),
                         file=sys.stderr,
                     )
+        elif (root / "first-open-terminal-receipt.json").exists() and (failure := sys.exc_info()[1]) is not None:
+            dispose_stopped_run(scope, failure)
 
 
 def read_cleanup_record(path):
@@ -1199,18 +1229,18 @@ def complete_cleanup(root, *, live_scope=None):
     publish_cleanup_record(root / "smoke-cleanup-receipt.json", cleanup_receipt(owner))
 
 
-def verify_pre_open_cleanup(root):
-    """A run that failed before first OPEN: re-verify its recorded fixture disposal.
+def verify_unfinished_cleanup(root, receipt, stage):
+    """A run that failed before World termination: re-verify its recorded fixture disposal.
 
     The smoke step has already failed; this only proves nothing was left running.
     """
     from kind_smoke_scope import verify_smoke_scope_disposed
 
     try:
-        record = read_cleanup_record(root / PRE_OPEN_CLEANUP_RECEIPT)
+        record = read_cleanup_record(root / receipt)
     except FileNotFoundError:
         raise ValueError(
-            "Installed Smoke failed before first OPEN and retained no fixture disposal record"
+            f"Installed Smoke failed before {stage} and retained no fixture disposal record"
         ) from None
     owner = record.get("owner") if isinstance(record, dict) else None
     if (
@@ -1222,10 +1252,10 @@ def verify_pre_open_cleanup(root):
         or owner["node"] != owner["cluster"] + "-control-plane"
         or not re.fullmatch(r"[0-9a-f]{64}", str(owner["containerId"]))
     ):
-        raise ValueError("Installed Smoke pre-OPEN disposal record is not an exact owner scope")
+        raise ValueError("Installed Smoke unfinished-run disposal record is not an exact owner scope")
     verify_smoke_scope_disposed(owner, record["volume"])
     print(
-        f"Installed Smoke failed before first OPEN; fixture {owner['cluster']} was disposed and that is verified.",
+        f"Installed Smoke failed before {stage}; fixture {owner['cluster']} was disposed and that is verified.",
         file=sys.stderr,
     )
 
@@ -1238,7 +1268,12 @@ def verify_cleanup(root):
         "first-open-terminal-receipt.json", "first-open-termination-receipt.json",
         "smoke-cleanup-intent.json", "smoke-cleanup-receipt.json",
     )):
-        verify_pre_open_cleanup(root)
+        verify_unfinished_cleanup(root, PRE_OPEN_CLEANUP_RECEIPT, "first OPEN")
+        return
+    if not any((root / name).exists() for name in (
+        "first-open-termination-receipt.json", "smoke-cleanup-intent.json", "smoke-cleanup-receipt.json",
+    )):
+        verify_unfinished_cleanup(root, STOPPED_CLEANUP_RECEIPT, "World termination")
         return
     owner = cleanup_owner(root, allow_legacy_disposed_verification=True)
     intent = read_cleanup_record(root / "smoke-cleanup-intent.json")
@@ -1315,6 +1350,8 @@ def main():
     ):
         raise ValueError("Installed Smoke requires the exact CI checkout and local image tag")
     maybe_queue_heavy_job(repo)
+    # A stop request must still unwind the owners and dispose of the cluster.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     sys.path[:0] = [str(repo / "dev-tools/hosted/account-bootstrap"), str(repo / "dev-tools/smoke")]
     qualify_installed_smoke(repo, args.run_directory, args.kind_binary, args.node_image, args.image_tag, actual)
 

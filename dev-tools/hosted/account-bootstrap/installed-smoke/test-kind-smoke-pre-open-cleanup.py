@@ -256,9 +256,8 @@ class PreOpenVerifyCleanupTest(unittest.TestCase):
         scope = SimpleNamespace(root=self.root, name=self.owner["cluster"], node=self.owner["node"],
                                 container_id=self.owner["containerId"])
         original = ValueError("synthetic signer readiness failure")
-        with self.assertRaises(ValueError) as caught:
-            with run_installed_smoke.PreOpenCleanup(scope):
-                raise original
+        with self.assertRaises(ValueError) as caught, run_installed_smoke.PreOpenCleanup(scope):
+            raise original
         self.assertIs(original, caught.exception)
 
     def test_disposal_before_open_is_recorded_and_verified_again(self):
@@ -296,7 +295,7 @@ class PreOpenVerifyCleanupTest(unittest.TestCase):
         self.fail_before_open()
         (self.root / "first-open-terminal-receipt.json").write_text("{}")
         self.verify.reset_mock()
-        with self.assertRaises(Exception):
+        with self.assertRaises(ValueError):
             run_installed_smoke.verify_cleanup(self.root)
         self.verify.assert_not_called()
 

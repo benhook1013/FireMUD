@@ -78,7 +78,7 @@ class Retirement(unittest.TestCase):
                                  ("first-open-termination-receipt.json", terminal)):
                 runner.publish_cleanup_record(root / name, record)
             self.assertNotIn("entity", runner.cleanup_owner(root))
-            grant, rows = sample()
+            grant, _ = sample()
             grant["expectedTarget"]["fixturePolicySeal"]["operationUuid"] = opened["operation"]
             intent = {"schema": "firemud.installed-fixture-entity-state/v1", "fixture": cluster,
                       "nodeUid": scope["nodeUid"], "namespaceUid": scope["namespaceUid"], "grant": grant}
@@ -93,7 +93,7 @@ class Retirement(unittest.TestCase):
             self.assertFalse((root / "smoke-cleanup-receipt.json").exists())
 
     def test_remaining_effective_grant_prevents_readback(self):
-        grant, rows = sample()
+        grant, _ = sample()
         scope = SimpleNamespace(name="fixture", node_uid="node", namespace_uid="namespace",
                                 kubectl=lambda *args: args)
         identity = {"postgres": {}, "sql": {"role": 11, "database": 22, "system": "33"}}
@@ -102,9 +102,9 @@ class Retirement(unittest.TestCase):
                   "grant": grant, "owner": identity}
         with (patch.object(cleanup, "_identity", return_value=identity),
               patch.object(cleanup, "run") as native,
-              patch.object(cleanup, "_read_owner", return_value={"closed": False, "sessions": 0, "publicSchemaUsageViaPublic": False})):
-            with self.assertRaises(RuntimeError):
-                cleanup.fence_entity(scope, intent, lambda cap: cap)
+              patch.object(cleanup, "_read_owner", return_value={"closed": False, "sessions": 0, "publicSchemaUsageViaPublic": False}),
+              self.assertRaises(RuntimeError)):
+            cleanup.fence_entity(scope, intent, lambda cap: cap)
         native.assert_called_once()
         self.assertIn("NOLOGIN", native.call_args.args[1])
         self.assertNotIn("pg_terminate_backend", native.call_args.args[1])
