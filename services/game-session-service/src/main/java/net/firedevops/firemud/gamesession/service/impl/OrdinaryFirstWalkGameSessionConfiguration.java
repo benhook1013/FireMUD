@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.service.impl;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
+import net.firedevops.firemud.common.authoring.GrpcPreseededAssignmentOperationClient;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
@@ -14,12 +15,16 @@ import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
+import net.firedevops.firemud.common.world.GrpcFirstWalkInstanceSourceClient;
 import net.firedevops.firemud.gamesession.client.FirstWalkLaunchAuthorizationClient;
 import net.firedevops.firemud.gamesession.client.StartSessionOperatorRedemptionClient;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository;
+import net.firedevops.firemud.gamesession.repository.OrdinaryDevAssignmentOperatorOwner;
+import net.firedevops.firemud.gamesession.repository.OrdinaryDevAssignmentOperatorRegistration;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkCurrentness;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerBootstrap;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkMovementDispatch;
+import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkPlayerSources;
 import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.gamesession.service.OrdinaryDevLaunchOwnerManualFactory;
 import net.firedevops.firemud.gamesession.service.OrdinaryFirstWalkLaunchCoordinator;
@@ -101,7 +106,9 @@ class OrdinaryFirstWalkGameSessionConfiguration {
       OrdinaryFirstWalkCurrentness currentness,
       OrdinaryFirstWalkIssuerBootstrap issuer,
       BlockingGrpcStubCustomizer stubs,
-      OrdinaryFirstWalkMovementDispatch dispatch)
+      OrdinaryFirstWalkMovementDispatch dispatch,
+      OrdinaryFirstWalkPlayerSources players,
+      GrpcFirstWalkInstanceSourceClient instances)
       throws IOException {
     return FirstWalkListeners.start(listeners -> {
       listeners.add(
@@ -156,7 +163,70 @@ class OrdinaryFirstWalkGameSessionConfiguration {
                   launchOwner.owner(),
                   currentness,
                   issuer)));
+      assignment(listeners, workload, players, instances, currentness);
     });
+  }
+
+  /** What Entity and Account read here to assign the one character, and the operator's command. */
+  private static void assignment(
+      FirstWalkListeners listeners,
+      FirstWalkWorkload workload,
+      OrdinaryFirstWalkPlayerSources players,
+      GrpcFirstWalkInstanceSourceClient instances,
+      OrdinaryFirstWalkCurrentness currentness)
+      throws IOException {
+    listeners.add(
+        OrdinaryDevGameSessionRosterReadRegistration.createUnstarted(
+            true,
+            NS,
+            workload.address(FirstWalkPorts.GAME_SESSION_ROSTER_READ),
+            players.published(),
+            players.references(),
+            workload.keys(),
+            workload.trust(),
+            workload.logging(),
+            workload.metrics(),
+            workload.tracing()));
+    listeners.add(
+        OrdinaryFirstWalkAssignmentSourceRegistration.createUnstarted(
+            true,
+            NS,
+            workload.address(FirstWalkPorts.GAME_SESSION_ASSIGNMENT_SOURCE),
+            players.bindings(),
+            players.routes(),
+            players.published(),
+            players.launches(),
+            instances,
+            workload.keys(),
+            workload.trust(),
+            workload.logging(),
+            workload.metrics(),
+            workload.tracing()));
+    var custody =
+        new GrpcChannelFactory()
+            .buildChannelWithoutRetries(
+                FirstWalkWorkload.endpoint(ACCOUNT, FirstWalkPorts.ACCOUNT_OPERATOR_CUSTODY),
+                FirstWalkPorts.ACCOUNT_OPERATOR_CUSTODY,
+                workload.tls(),
+                true);
+    listeners.own(custody::shutdownNow);
+    listeners.add(
+        OrdinaryDevAssignmentOperatorRegistration.createUnstarted(
+            true,
+            NS,
+            FirstWalkWorkload.operatorAddress(FirstWalkPorts.GAME_SESSION_ASSIGNMENT_OPERATOR),
+            workload.keys(),
+            workload.operatorTrust(),
+            workload.operatorCa(),
+            workload.workloadCa(),
+            new OrdinaryDevAssignmentOperatorOwner(
+                true,
+                NS,
+                new GrpcPreseededAssignmentOperationClient(custody),
+                players.assignments(),
+                players.routes(),
+                players.published(),
+                currentness)));
   }
 
   /**

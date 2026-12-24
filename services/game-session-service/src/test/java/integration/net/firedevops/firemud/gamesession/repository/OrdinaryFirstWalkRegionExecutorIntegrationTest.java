@@ -20,6 +20,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
@@ -195,6 +196,51 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
     verify(world, times(1)).commit(any(), any());
   }
 
+  /** The production restart transfer: no attested observation, a newer fence, and MOVE goes on. */
+  @Test
+  void aRestartedProcessTakesTheRegionOverAndKeepsRunningMoves() throws Exception {
+    var original = regionBinding.installation();
+    var admission = admission();
+    var target = target();
+    var region = OrdinaryGameplayRegionCustody.Region.of(committed.candidate().bindingIdentity());
+    try (var serving =
+        new OrdinaryFirstWalkRegionServing(
+            asked -> asked.equals(region) ? Optional.of(original) : Optional.empty(),
+            executors())) {
+      var owner = commandOwner(serving::serves, Duration.ofSeconds(20));
+      assertThat(owner.move(admission, target, move("north"), () -> true))
+          .isEqualTo(OrdinaryGameplayCommandOwner.MoveOutcome.REGION_UNAVAILABLE);
+      serving.admitted(original, target);
+      assertThat(owner.move(admission, target, move("north"), () -> true))
+          .isEqualTo(OrdinaryGameplayCommandOwner.MoveOutcome.APPLIED);
+    }
+
+    var transfer =
+        OrdinaryFirstWalkAdmission.restartTransfer(fixture.dsl(), ownerClient, tags, CLOCK);
+    admin.pexpire(ascii(original.grant.key()), 0);
+    var successor =
+        CanonicalGameplayRegionOwnerCompositionFixture.handoffExistingOriginal(
+            fixture.dsl(),
+            ownerClient,
+            ownerUri,
+            catalog,
+            original,
+            sources.resolver,
+            transfer,
+            deadline());
+    assertThat(successor.status.executorFence()).isGreaterThan(original.status.executorFence());
+    try (var serving =
+        new OrdinaryFirstWalkRegionServing(
+            asked -> asked.equals(region) ? Optional.of(successor) : Optional.empty(),
+            executors())) {
+      serving.admitted(successor, target);
+      var owner = commandOwner(serving::serves, Duration.ofSeconds(20));
+      assertThat(owner.move(admission, target, move("north"), () -> true))
+          .isEqualTo(OrdinaryGameplayCommandOwner.MoveOutcome.APPLIED);
+    }
+    verify(world, times(2)).commit(any(), any());
+  }
+
   @Test
   void stopsWhenTheLeaseIsLostOrTheRegistrationIsRevoked() {
     var installation = regionBinding.installation();
@@ -237,6 +283,14 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
     assertThatThrownBy(() -> executor("dev", installation, () -> {}))
         .hasMessageContaining("only in playable-dev");
     verify(world, times(0)).commit(any(), any());
+  }
+
+  /** World's registration and the open issuer are controlled; each executor is the real one. */
+  private OrdinaryFirstWalkRegionExecutors executors() {
+    return new OrdinaryFirstWalkRegionExecutors(
+        asked -> mock(FirstWalkInstanceSourceCodec.Identity.class),
+        registration -> {},
+        this::executor);
   }
 
   private OrdinaryFirstWalkRegionExecutor executor(

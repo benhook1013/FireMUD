@@ -6,6 +6,7 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence.LeaseKind;
@@ -20,6 +21,7 @@ import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdenti
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
@@ -39,7 +41,12 @@ public final class OrdinaryGameplayAdmissionOwner {
   private final CanonicalGameplayOriginalNewFinalAdmissionReadRepository reader;
   private final Clock clock;
   private final long sessionDurationMillis;
+  private final BiConsumer<Installation, CanonicalPlayableTarget> admittedRegion;
 
+  /**
+   * @param admittedRegion told after every verified admission which committed installation and
+   *     target it belongs to, so region execution can begin; it must not throw
+   */
   OrdinaryGameplayAdmissionOwner(
       PreparationOwner preparation,
       CanonicalGameplayRegionBindingBridgeOwner bridge,
@@ -47,7 +54,9 @@ public final class OrdinaryGameplayAdmissionOwner {
       FinalOwners owners,
       CanonicalGameplayOriginalNewFinalAdmissionReadRepository reader,
       Clock clock,
-      long sessionDurationMillis) {
+      long sessionDurationMillis,
+      BiConsumer<Installation, CanonicalPlayableTarget> admittedRegion) {
+    this.admittedRegion = Objects.requireNonNull(admittedRegion);
     this.preparation = Objects.requireNonNull(preparation);
     this.bridge = Objects.requireNonNull(bridge);
     this.leases = Objects.requireNonNull(leases);
@@ -106,6 +115,7 @@ public final class OrdinaryGameplayAdmissionOwner {
       if (attempt.result != null) {
         var retained = new Admitted(attempt, attempt.result);
         requireAdmitted(retained, join.scope(), join.requestId(), login, current);
+        reportRegion(attempt);
         return retained;
       }
       if (attempt.prepared == null) {
@@ -145,6 +155,7 @@ public final class OrdinaryGameplayAdmissionOwner {
         // completeOnce retained the exact owner result before a possibly failed transport read.
         var admitted = new Admitted(attempt, result);
         requireAdmitted(admitted, join.scope(), join.requestId(), login, current);
+        reportRegion(attempt);
         return admitted;
       } finally {
         Arrays.fill(credential, (byte) 0);
@@ -248,8 +259,13 @@ public final class OrdinaryGameplayAdmissionOwner {
       if (attempt.result == null) return Optional.empty();
       var admitted = new Admitted(attempt, attempt.result);
       requireAdmitted(admitted, scope, joinRequestId, login, current);
+      reportRegion(attempt);
       return Optional.of(admitted);
     }
+  }
+
+  private void reportRegion(Attempt attempt) {
+    admittedRegion.accept(attempt.prepared.regionInstallation(), attempt.target);
   }
 
   private void finishUnresolvedFinal(Attempt attempt, CanonicalGameplayLoginResult login) {

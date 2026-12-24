@@ -49,7 +49,7 @@ public final class FirstWalkTestInstall {
             Files.createDirectories(directory.resolve("workload")), pki.identity("server"));
     var operator =
         LoopbackMtlsTestPki.createInProcess(
-            "first-walk-operator-ca",
+            "FireMUD playable-dev installation operator CA",
             new LoopbackMtlsTestPki.IdentitySpec(
                 "operator", uri("playable-dev-installation-operator"), false));
     install.write("operator/ca.crt", pem(operator.caCertificate()));

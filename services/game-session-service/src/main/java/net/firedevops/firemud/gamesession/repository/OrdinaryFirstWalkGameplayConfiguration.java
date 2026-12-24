@@ -4,6 +4,8 @@ import io.lettuce.core.RedisCredentials;
 import io.lettuce.core.RedisCredentialsProvider;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.SslOptions;
+import io.micrometer.core.instrument.MeterRegistry;
+import java.io.IOException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Arrays;
@@ -21,6 +23,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
+import org.springframework.transaction.PlatformTransactionManager;
 
 /**
  * Game Session's issuer, region and movement owners for an ordinary {@code playable-dev} first
@@ -39,23 +43,31 @@ class OrdinaryFirstWalkGameplayConfiguration {
   private static final Duration REDIS_TIMEOUT = Duration.ofSeconds(1);
   private static final Duration REGION_IDLE_WAIT = Duration.ofMillis(250);
 
+  @Bean
+  static OrdinaryFirstWalkPlaySwitches firstWalkPlaySwitches(Environment environment) {
+    return new OrdinaryFirstWalkPlaySwitches(environment);
+  }
+
   /** Connects only when an owner first needs it. */
   @Bean(destroyMethod = "shutdown")
   PinnedRedisClient firstWalkCoordinationRedis(FirstWalkWorkload workload) {
+    return PinnedRedisClient.create(
+        coordinationUri(workload),
+        SslOptions.builder().trustManager(workload.path(REDIS_MOUNT, "ca.crt").toFile()).build());
+  }
+
+  /** The one Coordination endpoint; its owners open pinned connections with the client above. */
+  static RedisURI coordinationUri(FirstWalkWorkload workload) {
     var password = workload.password(REDIS_MOUNT, REDIS_USER);
     try {
       var credentials = RedisCredentials.just(REDIS_USER, password);
-      var uri =
-          RedisURI.Builder.redis(REDIS_HOST, REDIS_PORT)
-              .withSsl(true)
-              .withVerifyPeer(true)
-              .withDatabase(0)
-              .withTimeout(REDIS_TIMEOUT)
-              .withAuthentication(RedisCredentialsProvider.from(() -> credentials))
-              .build();
-      return PinnedRedisClient.create(
-          uri,
-          SslOptions.builder().trustManager(workload.path(REDIS_MOUNT, "ca.crt").toFile()).build());
+      return RedisURI.Builder.redis(REDIS_HOST, REDIS_PORT)
+          .withSsl(true)
+          .withVerifyPeer(true)
+          .withDatabase(0)
+          .withTimeout(REDIS_TIMEOUT)
+          .withAuthentication(RedisCredentialsProvider.from(() -> credentials))
+          .build();
     } finally {
       Arrays.fill(password, '\0');
     }
@@ -184,7 +196,32 @@ class OrdinaryFirstWalkGameplayConfiguration {
                 Clock.systemUTC()));
   }
 
-  private static ServiceEndpointsProperties world(int port) {
+  @Bean(destroyMethod = "close")
+  @DependsOnDatabaseInitialization
+  OrdinaryFirstWalkPlayerSources firstWalkPlayerSources(
+      FirstWalkWorkload workload,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      GameplayAdmissionPointerEventRepository pointerEvents,
+      MeterRegistry meters)
+      throws IOException {
+    return new OrdinaryFirstWalkPlayerSources(workload, dsl, transactions, pointerEvents, meters);
+  }
+
+  /** The ordinary initial-admission owner reads its realm and pointer through these two. */
+  @Bean
+  GameSessionCanonicalRealmCatalogRepository firstWalkRealmCatalogs(
+      OrdinaryFirstWalkPlayerSources players) {
+    return players.catalogs();
+  }
+
+  @Bean
+  GameSessionCanonicalAdmissionPointerRepository firstWalkAdmissionPointers(
+      OrdinaryFirstWalkPlayerSources players) {
+    return players.pointers();
+  }
+
+  static ServiceEndpointsProperties world(int port) {
     var endpoints = new ServiceEndpointsProperties();
     endpoints.setWorldManagementService(FirstWalkWorkload.endpoint(WORLD, port));
     return endpoints;

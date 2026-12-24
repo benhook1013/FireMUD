@@ -112,7 +112,14 @@ class OrdinaryGameplayAdmissionOwnerTest {
 
     OrdinaryGameplayAdmissionOwner owner(OrdinaryGameplayAdmissionOwner.PreparationOwner prepare) {
       return new OrdinaryGameplayAdmissionOwner(
-          prepare, bridge, leases, finalOwners, reader, Clock.systemUTC(), 60_000);
+          prepare,
+          bridge,
+          leases,
+          finalOwners,
+          reader,
+          Clock.systemUTC(),
+          60_000,
+          (installation, target) -> {});
     }
   }
 
@@ -147,7 +154,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
             f.finalOwners,
             f.reader,
             clock,
-            60_000);
+            60_000,
+            (installation, target) -> {});
     var attempt = owner.begin(f.join);
     when(clock.instant()).thenReturn(Instant.parse("2026-01-01T00:00:29.999999999Z"));
     assertThat(owner.cancelExpiredUnstartedAttempt(attempt, f.scope, f.join.requestId())).isFalse();
@@ -189,7 +197,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
             f.finalOwners,
             f.reader,
             clock,
-            60_000);
+            60_000,
+            (installation, target) -> {});
     var attempt = owner.begin(f.join);
     when(clock.instant()).thenReturn(Instant.parse("2026-01-01T00:00:01Z"));
     assertThatThrownBy(() -> owner.admit(attempt, f.join, f.login, () -> true))
@@ -285,7 +294,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
             f.finalOwners,
             f.reader,
             clock,
-            60_000);
+            60_000,
+            (installation, target) -> {});
     var attempt = owner.begin(f.join);
     long leaseExpiry = 10_000L;
     var decision = mock(CanonicalGameplayAdmissionDecision.class);
@@ -350,7 +360,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
             f.finalOwners,
             f.reader,
             clock,
-            60_000);
+            60_000,
+            (installation, target) -> {});
     var attempt = owner.begin(f.join);
     var decision = mock(CanonicalGameplayAdmissionDecision.class);
     var lease = mock(AccountGameplayAdmissionLeaseEvidence.class);
@@ -514,7 +525,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
               f.finalOwners,
               f.reader,
               clock,
-              60_000);
+              60_000,
+              (installation, target) -> {});
       attempt = owner.begin(f.join);
       var character = UUID.randomUUID();
       var placement =

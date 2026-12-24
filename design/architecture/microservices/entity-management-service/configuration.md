@@ -20,7 +20,7 @@ This service uses the shared configuration described in [Environment Variables &
 
 ## Ordinary First Walk
 
-The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) starts Entity's private publication listener and turns the actor-condition expiry job off. It needs no extra settings.
+The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) starts Entity's private publication and assigned-character listeners and turns the actor-condition expiry job off. It needs no extra settings.
 
 ## Proto Files
 

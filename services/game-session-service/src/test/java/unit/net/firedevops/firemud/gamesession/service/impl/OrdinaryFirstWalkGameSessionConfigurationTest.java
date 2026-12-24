@@ -11,6 +11,7 @@ import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.grpc.BlockingGrpcStubCustomizer;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
+import net.firedevops.firemud.gamesession.repository.GameplayAdmissionPointerEventRepository;
 import net.firedevops.firemud.gamesession.repository.GameplayCommandRepository;
 import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.test.FirstWalkStartupContract;
@@ -28,7 +29,10 @@ class OrdinaryFirstWalkGameSessionConfigurationTest {
   private static final int[] PORTS = {
     FirstWalkPorts.GAME_SESSION_LAUNCH_READ,
     FirstWalkPorts.GAME_SESSION_MOVEMENT_DISPATCH,
-    FirstWalkPorts.GAME_SESSION_OPERATOR
+    FirstWalkPorts.GAME_SESSION_OPERATOR,
+    FirstWalkPorts.GAME_SESSION_ROSTER_READ,
+    FirstWalkPorts.GAME_SESSION_ASSIGNMENT_SOURCE,
+    FirstWalkPorts.GAME_SESSION_ASSIGNMENT_OPERATOR
   };
   @TempDir Path directory;
   private FirstWalkTestInstall install;
@@ -38,6 +42,9 @@ class OrdinaryFirstWalkGameSessionConfigurationTest {
           .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
           .withBean(GameLogicClient.class, () -> mock(GameLogicClient.class))
           .withBean(GameplayCommandRepository.class, () -> mock(GameplayCommandRepository.class))
+          .withBean(
+              GameplayAdmissionPointerEventRepository.class,
+              () -> mock(GameplayAdmissionPointerEventRepository.class))
           .withBean(TextCommandParser.class, () -> mock(TextCommandParser.class))
           .withBean(
               BlockingGrpcStubCustomizer.class,
@@ -77,7 +84,7 @@ class OrdinaryFirstWalkGameSessionConfigurationTest {
   }
 
   @Test
-  void bindsItsThreePrivateListenersAndReleasesThem() {
+  void bindsItsSixPrivateListenersAndReleasesThem() {
     @SuppressWarnings("unchecked")
     StatefulRedisConnection<String, String> connection = mock(StatefulRedisConnection.class);
     when(connection.isOpen()).thenReturn(true);
