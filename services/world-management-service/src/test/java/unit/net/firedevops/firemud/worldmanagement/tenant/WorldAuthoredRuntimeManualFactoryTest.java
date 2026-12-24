@@ -88,6 +88,30 @@ class WorldAuthoredRuntimeManualFactoryTest {
     verifyNoInteractions(dsl, tx, topologies, registry);
   }
 
+  @Test
+  void firstWalkCompositionExistsOnlyInPlayableDevWithItsOwnRegistry() {
+    var dsl = mock(DSLContext.class);
+    var tx = mock(PlatformTransactionManager.class);
+    var topologies = mock(WorldCanonicalFrozenTopologyRepository.class);
+    var installation = WorldFirstWalkInstallationFixture.INSTALLATION;
+    var registry = new WorldFirstWalkInstallationRegistry(dsl, tx, "playable-dev", installation);
+    var timeout = Duration.ofSeconds(2);
+    assertThat(
+            WorldAuthoredRuntimeManualFactory.createFirstWalk(
+                    "playable-dev", dsl, tx, timeout, topologies, registry, clients())
+                .preparation())
+        .isNotNull();
+    assertThatThrownBy(() ->
+            WorldAuthoredRuntimeManualFactory.createFirstWalk(
+                "test", dsl, tx, timeout, topologies, registry, clients()))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+            WorldAuthoredRuntimeManualFactory.createFirstWalk(
+                "playable-dev", dsl, tx, timeout, topologies, null, clients()))
+        .isInstanceOf(NullPointerException.class);
+    verifyNoInteractions(dsl, tx, topologies);
+  }
+
   private static WorldAuthoredRuntimeManualFactory.OwnerClients clients() {
     return new WorldAuthoredRuntimeManualFactory.OwnerClients(
         mock(AuthoredWorldSourceClient.class),
