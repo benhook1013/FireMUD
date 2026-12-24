@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -9,6 +10,8 @@ import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
+import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -27,6 +30,27 @@ class InstalledFixtureFinalAttemptTest {
       assertThatThrownBy(() -> finish(failures, leaseIsCurrent, expected)).isSameAs(expected);
     }
     assertThat(attempts).hasSize(expectedAttempts);
+  }
+
+  @Test
+  void originalScopeIsRetainedEvenBeforeProvisionalPreparationCompletes() {
+    var attempt = InstalledFixtureOriginalNewCandidate.Attempt.create();
+    var target = mock(CanonicalPlayableTarget.class);
+    var otherTarget = mock(CanonicalPlayableTarget.class);
+    var placement = CanonicalInitialPlayerLocationRequest.newBuilder().setSchemaVersion(3).build();
+    var otherPlacement = placement.toBuilder().setCharacterUuid(UUID.randomUUID().toString()).build();
+    var requestId = attempt.requestId();
+
+    attempt.requireOriginalScope(target, placement);
+    assertThat(attempt.matchesOriginalTarget(target)).isTrue();
+    assertThat(attempt.matchesOriginalTarget(otherTarget)).isFalse();
+    assertThatThrownBy(() -> attempt.requireOriginalScope(otherTarget, placement))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> attempt.requireOriginalScope(target, otherPlacement))
+        .isInstanceOf(IllegalStateException.class);
+
+    attempt.requireOriginalScope(target, placement.toBuilder().build());
+    assertThat(attempt.requestId()).isEqualTo(requestId);
   }
 
   @Test

@@ -98,6 +98,37 @@ class AuthenticatedGameplayRuntimeConfigurationTest {
   }
 
   @Test
+  void independentlyRegisteredFixtureConfigurationsStillRequireGameplayEnabled() {
+    for (String property :
+        new String[] {"", "firemud.game-session.authenticated-gameplay.enabled=false"}) {
+      var runner =
+          infrastructure()
+              .withUserConfiguration(
+                  AuthenticatedGameplayRuntimeConfiguration.InstalledFixturePlacementConfiguration
+                      .class,
+                  AuthenticatedGameplayRuntimeConfiguration.InstalledIssuerBootstrapConfiguration
+                      .InstalledFinalAdmissionConfiguration.class)
+              .withInitializer(
+                  context -> context.getEnvironment().setActiveProfiles("installed-play-kind"))
+              .withPropertyValues(
+                  "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true",
+                  "FIREMUD_SMOKE_ISSUER_BOOTSTRAP_ENABLED=true",
+                  "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT=true",
+                  "FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF=true",
+                  "FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER=true",
+                  "FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL=true",
+                  "FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL=true",
+                  "FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK=true");
+      if (!property.isEmpty()) runner = runner.withPropertyValues(property);
+      runner.run(context -> {
+        assertThat(context).hasNotFailed();
+        assertThat(context).doesNotHaveBean("installedFixtureActorPlacement");
+        assertThat(context).doesNotHaveBean("installedFixtureFinalAdmissionSql");
+      });
+    }
+  }
+
+  @Test
   void componentScanComposesRealOwnersFromSeparateAuthorities() {
     infrastructure()
         .withUserConfiguration(ScannedComposition.class)
