@@ -538,6 +538,39 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
     }
   }
 
+  @Test
+  void onlyAbandonedOriginalsWithoutATerminalReceiptAreUnfinished() {
+    var reserved = coordinates();
+    var held = coordinates();
+    var pending = coordinates();
+    var retired = coordinates();
+    var tokenless = coordinates();
+    var all = List.of(reserved, held, pending, retired, tokenless);
+    all.forEach(this::reserve);
+    transactions.executeWithoutResult(status -> {
+      journal.abandon(held);
+      for (var original : List.of(pending, retired, tokenless)) {
+        journal.abandon(original);
+        journal.freezeRetirementRequest(original);
+      }
+      journal.recordDisposalReceipt(
+          pending, receipt(pending, UUID.randomUUID(), Disposition.PENDING));
+      journal.recordDisposalReceipt(
+          tokenless, receipt(tokenless, UUID.randomUUID(), Disposition.NO_TOKEN));
+      journal.recordDisposalReceipt(
+          retired, receipt(retired, UUID.randomUUID(), Disposition.RETIRED));
+    });
+
+    var first = journal.readUnfinishedAbandonments(Optional.empty(), 1);
+    var second = journal.readUnfinishedAbandonments(Optional.of(first.getFirst().requestId()), 128);
+    assertThat(first).hasSize(1);
+    assertThat(second).hasSize(1);
+    assertThat(List.of(first.getFirst(), second.getFirst()))
+        .containsExactlyInAnyOrder(held, pending);
+    assertThat(journal.readUnfinishedAbandonments(Optional.of(second.getFirst().requestId()), 128))
+        .isEmpty();
+  }
+
   private void reserve(InitialGameplayLoginAttemptCoordinates original) {
     transactions.executeWithoutResult(status -> journal.reserve(original));
     assertThat(journal.readCommitted(original).orElseThrow().coordinates()).isEqualTo(original);
