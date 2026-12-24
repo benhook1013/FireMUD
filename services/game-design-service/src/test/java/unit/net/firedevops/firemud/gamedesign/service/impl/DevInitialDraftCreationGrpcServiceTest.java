@@ -39,7 +39,7 @@ import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationServiceGrpc;
 import org.junit.jupiter.api.Test;
 
 /** Adapter and bounded canonical codec checks with stipulated peer context, not socket proof. */
-class DevInitialDraftCreationGrpcServiceTest {
+final class DevInitialDraftCreationGrpcServiceTest {
   private static final String ACCOUNT_PEER = "spiffe://firemud/ns/playable-dev/sa/account-service";
   private static final String DIGEST = "sha256:" + "a".repeat(64);
   private final DevInitialDraftCreationService owner = mock(DevInitialDraftCreationService.class);

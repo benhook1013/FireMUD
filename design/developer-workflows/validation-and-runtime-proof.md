@@ -44,6 +44,14 @@ SIGKILL, WSL shutdown, unresponsive Docker, and cleanup exceeding the cancellati
 - Changes affecting runtime behavior, startup, authentication, wiring, migrations, or packaged artifacts require proof that rebuilds and boots fresh images rather than reusing containers or images.
 - Treat `77.42.29.156` (`firemud`, runner label `preview`) as preview infrastructure; check live host or runner state before heavier use.
 
+## Stop A PR Run On A Compile Error
+
+When a module's Gradle check in a same-repository PR run fails at a `compile*Java` task, the shard cancels the rest of its run ([stop-run-on-compile-error.sh](../../.github/scripts/stop-run-on-compile-error.sh)). A compile error fails every shard of that module and the run's verdict, so the other jobs would only spend runners. The Validation Gate still runs and reports the failure. Test failures, static checks and every other failure never stop a run, so one push still shows all of them, and push runs on `develop` and `main` are never stopped. The shard jobs get `actions: write` only for this step, which stops the shard's Gradle daemons before it uses the token.
+
+## Develop Push Reuse
+
+A push to `develop` made by GitHub's merge button has two parents: the previous `develop` tip and the PR head. When a `pull_request` CI run already passed for exactly that base and head, its Validation Gate enforced the full checks (not a preserved metadata-only result), it ran after the PR's last retarget, and the merged PR's merge commit is this push, the push run takes the light path: module checks are skipped and only the documentation, frontend and dev-tools README checks run ([develop-push-reuse.cjs](../../.github/scripts/develop-push-reuse.cjs)). The PR run tested the same merge tree with the same full `develop` scope. Squash merges, pushes of several commits, force pushes, `main` pushes and any lookup error run the push's own full checks. Module coverage is then not uploaded for that `develop` commit; later comparisons use the nearest earlier upload.
+
 ## Diagnostics
 
 - If a heavy Gradle run becomes quiet after test execution, use `dev-tools/validation/inspect-test-results.sh <service>` to inspect fresh parsed XML. It is diagnostic evidence, not proof that the task completed cleanly.

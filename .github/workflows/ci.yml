@@ -37,6 +37,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # Read the PR run a develop merge push may reuse (develop-push-reuse.cjs).
+      actions: read
+      pull-requests: read
     if: ${{ github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null }}
     outputs:
       run_all: ${{ steps.compute.outputs.run_all }}
@@ -163,7 +166,35 @@ jobs:
               }
             };
             let outputs;
-            if (fs.existsSync(classifierPath)) {
+            // A develop merge push whose exact merge already passed full PR CI
+            // reruns only the light checks (design/developer-workflows/validation-and-runtime-proof.md#develop-push-reuse).
+            let reuse = null;
+            const reusePath = `${process.env.GITHUB_WORKSPACE}/.github/scripts/develop-push-reuse.cjs`;
+            if (context.eventName === "push" && fs.existsSync(reusePath)) {
+              try {
+                reuse = await require(reusePath).findReusablePrRun(github, context);
+              } catch (error) {
+                core.warning(`Develop push reuse unavailable; running the push's own checks: ${error.message}`);
+                reuse = null;
+              }
+            }
+            if (reuse) {
+              core.notice(`This merge already passed full CI in PR #${reuse.pr}: ${reuse.url} (attempt ${reuse.runAttempt}). Running only the light checks.`);
+              await core.summary.addRaw(`Reused the passed PR #${reuse.pr} run ${reuse.url} for this exact merge; module checks were skipped.\n`).write();
+              outputs = {
+                run_all: false,
+                affected_services: [],
+                affected_modules: [],
+                bootable_modules: [],
+                docs_changed: false,
+                frontend_changed: false,
+                python_changed: false,
+                design_docs_changed: false,
+                validation_python_changed: false,
+                postgres_runtime_proof_changed: false,
+                lightweight_only: true,
+              };
+            } else if (fs.existsSync(classifierPath)) {
               const { classifyChangeScope, classifyGithubChangeScope, ALL_MODULES } = require(classifierPath);
               const isPullRequest = context.eventName === "pull_request";
               const eventFiles = isPullRequest ? await readEventFiles() : null;
@@ -1242,6 +1273,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      # Only to stop this PR run after a compile error (stop-run-on-compile-error.sh).
+      actions: write
     # The composite keeps Game Design checks capped at 30 minutes. Reserve
     # time for setup and required proof after a successful check.
     timeout-minutes: ${{ matrix.module == 'game-design-service' && 35 || 20 }}
@@ -1359,6 +1392,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      # Only to stop this PR run after a compile error (stop-run-on-compile-error.sh).
+      actions: write
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -1403,6 +1438,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      # Only to stop this PR run after a compile error (stop-run-on-compile-error.sh).
+      actions: write
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -1447,6 +1484,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      # Only to stop this PR run after a compile error (stop-run-on-compile-error.sh).
+      actions: write
     timeout-minutes: 60
     strategy:
       fail-fast: false
