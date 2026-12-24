@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
 import net.firedevops.firemud.accountservice.repository.AccountAuditOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
@@ -99,25 +100,24 @@ class OrdinaryFirstWalkAccountConfigurationTest {
   void opensNoListenerUntilTheSignerIsActiveThenReleasesEverything() {
     runner(EXTERNAL_OWNERS, true)
         .withPropertyValues(install.properties())
-        .run(
-            context -> {
-              assertThat(context).hasNotFailed();
-              assertThat(started.get().kid()).isEqualTo("playable-dev-test");
-              var health = context.getBean("firstWalkHealthIndicator", HealthIndicator.class);
-              Thread.sleep(1500);
-              assertThat(listening()).isEmpty();
-              assertThat(health.health().getStatus()).isEqualTo(Status.DOWN);
+        .run(context -> {
+          assertThat(context).hasNotFailed();
+          assertThat(started.get().kid()).isEqualTo("playable-dev-test");
+          var health = context.getBean("firstWalkHealthIndicator", HealthIndicator.class);
+          Thread.sleep(1500);
+          assertThat(listening()).isEmpty();
+          assertThat(health.health().getStatus()).isEqualTo(Status.DOWN);
 
-              active.set(true);
-              var deadline = System.nanoTime() + 20_000_000_000L;
-              while (health.health().getStatus() != Status.UP && System.nanoTime() < deadline) {
-                Thread.sleep(100);
-              }
-              assertThat(listening()).containsExactlyInAnyOrder(boxed());
+          active.set(true);
+          var deadline = System.nanoTime() + 20_000_000_000L;
+          while (health.health().getStatus() != Status.UP && System.nanoTime() < deadline) {
+            Thread.sleep(100);
+          }
+          assertThat(listening()).containsExactlyInAnyOrder(boxed());
 
-              active.set(false);
-              assertThat(health.health().getStatus()).isEqualTo(Status.DOWN);
-            });
+          active.set(false);
+          assertThat(health.health().getStatus()).isEqualTo(Status.DOWN);
+        });
     assertThat(signerClosed).isTrue();
     assertThat(listening()).isEmpty();
   }
@@ -141,18 +141,17 @@ class OrdinaryFirstWalkAccountConfigurationTest {
   void namesEveryOwnerThatNobodySupplies() {
     runner(List.of(), false)
         .withPropertyValues(install.properties())
-        .run(
-            context -> {
-              assertThat(context).hasFailed();
-              assertThat(context.getStartupFailure())
-                  .rootCause()
-                  .hasMessageContaining("the ordinary Account signer")
-                  .hasMessageContaining("the committed Control UI signer")
-                  .hasMessageContaining("hosted terms")
-                  .hasMessageContaining("the credential abuse policy")
-                  .hasMessageContaining("Coordination qualification")
-                  .hasMessageContaining("StartSession operator authorization");
-            });
+        .run(context -> {
+          assertThat(context).hasFailed();
+          assertThat(context.getStartupFailure())
+              .rootCause()
+              .hasMessageContaining("the ordinary Account signer")
+              .hasMessageContaining("the committed Control UI signer")
+              .hasMessageContaining("hosted terms")
+              .hasMessageContaining("the credential abuse policy")
+              .hasMessageContaining("Coordination qualification")
+              .hasMessageContaining("StartSession operator authorization");
+        });
   }
 
   @Test
@@ -163,14 +162,13 @@ class OrdinaryFirstWalkAccountConfigurationTest {
     active.set(true);
     runner(EXTERNAL_OWNERS, true)
         .withPropertyValues(install.properties())
-        .run(
-            context -> {
-              assertThat(context).hasFailed();
-              assertThat(context.getStartupFailure())
-                  .rootCause()
-                  .hasMessage(
-                      "First walk refuses to start: account-signer is not one mounted RSA signer");
-            });
+        .run(context -> {
+          assertThat(context).hasFailed();
+          assertThat(context.getStartupFailure())
+              .rootCause()
+              .hasMessage(
+                  "First walk refuses to start: account-signer is not one mounted RSA signer");
+        });
     assertThat(started.get()).isNull();
     assertThat(listening()).isEmpty();
   }

@@ -82,11 +82,11 @@ import net.firedevops.firemud.gamelogic.v1.GameLogicServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.AccountInitialAdmissionSettlementReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalInitialAdmissionOwnerProofReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatchReadServiceGrpc;
-import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc;
-import net.firedevops.firemud.worldmanagement.v1.CanonicalPlayerMovementServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.HistoricalOriginalStartSessionOwnerEvidenceReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.OriginalStartSessionCurrentAttemptReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalPlayerMovementServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredSourceIntakeServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredVersionIdentityServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
@@ -230,15 +230,13 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               CanonicalInitialPlayerLocationServiceGrpc.getPlaceInitialPlayerMethod(),
               CanonicalInitialPlayerLocationServiceGrpc.getReadInitialPlayerLocationMethod(),
               CanonicalInitialPlayerLocationServiceGrpc.getReadInitialPlayerLocationRegionMethod(),
-              CanonicalInitialPlayerLocationServiceGrpc
-                  .getReadCurrentPlacedPlayerLocationMethod(),
+              CanonicalInitialPlayerLocationServiceGrpc.getReadCurrentPlacedPlayerLocationMethod(),
               CanonicalPlayerMovementServiceGrpc.getReadMovementRouteMethod(),
               CanonicalPlayerMovementServiceGrpc.getReadMovementReceiptMethod(),
               CanonicalPlayerMovementServiceGrpc.getCommitMovementMethod());
       case GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH ->
           List.of(
-              CanonicalMovementDispatchReadServiceGrpc
-                  .getVerifyPendingMovementDispatchMethod());
+              CanonicalMovementDispatchReadServiceGrpc.getVerifyPendingMovementDispatchMethod());
       case WORLD_FIRST_WALK_LAUNCH ->
           List.of(
               WorldCanonicalInstancePreparationServiceGrpc.getPrepareCanonicalWorldInstanceMethod(),
@@ -283,7 +281,9 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               CanonicalInitialAdmissionOwnerProofReadServiceGrpc
                   .getGetCanonicalInitialAdmissionOwnerProofMethod(),
               AccountInitialAdmissionSettlementReadServiceGrpc
-                  .getGetAccountInitialAdmissionSettlementMethod());
+                  .getGetAccountInitialAdmissionSettlementMethod(),
+              net.firedevops.firemud.gamesession.v1.FirstWalkLaunchReceiptReadServiceGrpc
+                  .getReadFirstWalkLaunchReceiptMethod());
       case ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION ->
           List.of(
               AccountStartSessionWorldParticipationAcquisitionServiceGrpc

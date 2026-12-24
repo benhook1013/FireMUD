@@ -70,7 +70,8 @@ public record LoadedSignerMaterial(
       throw new GeneralSecurityException("Not a public key");
     }
     var der =
-        Base64.getMimeDecoder().decode(text.substring(begin.length(), text.length() - end.length()));
+        Base64.getMimeDecoder()
+            .decode(text.substring(begin.length(), text.length() - end.length()));
     return (RSAPublicKey) KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
   }
 

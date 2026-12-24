@@ -43,8 +43,8 @@ import tools.jackson.databind.ObjectMapper;
 
 /**
  * Starts World's private first-walk listeners in {@code playable-dev}. Default off. The listeners
- * answer only what their owners allow: before the install tool registers this process, every launch,
- * placement and move is still refused by {@link WorldFirstWalkInstallationRegistry}.
+ * answer only what their owners allow: before the install tool registers this process, every
+ * launch, placement and move is still refused by {@link WorldFirstWalkInstallationRegistry}.
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = FirstWalkWorkload.ENABLED, havingValue = "true")
@@ -227,8 +227,7 @@ class OrdinaryFirstWalkWorldConfiguration {
       WorldCanonicalFrozenTopologyRepository frozenTopologies)
       throws IOException {
     var owners =
-        endpoints(
-            FirstWalkPorts.ACCOUNT_LAUNCH_PROTECTION, FirstWalkPorts.GAME_DESIGN_LAUNCH_READ);
+        endpoints(FirstWalkPorts.ACCOUNT_LAUNCH_PROTECTION, FirstWalkPorts.GAME_DESIGN_LAUNCH_READ);
     owners.setGameSessionService(
         FirstWalkWorkload.endpoint(GAME_SESSION, FirstWalkPorts.GAME_SESSION_LAUNCH_READ));
     var tls = workload.tls();

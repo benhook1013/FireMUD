@@ -35,12 +35,12 @@ class OrdinaryFirstWalkGameSessionConfigurationTest {
   private final ApplicationContextRunner runner =
       FirstWalkStartupContract.runner()
           .withBean(DSLContext.class, () -> mock(DSLContext.class))
-          .withBean(
-              PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
+          .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
           .withBean(GameLogicClient.class, () -> mock(GameLogicClient.class))
           .withBean(GameplayCommandRepository.class, () -> mock(GameplayCommandRepository.class))
           .withBean(TextCommandParser.class, () -> mock(TextCommandParser.class))
-          .withBean(BlockingGrpcStubCustomizer.class, () -> mock(BlockingGrpcStubCustomizer.class))
+          .withBean(BlockingGrpcStubCustomizer.class, 
+ () -> mock(BlockingGrpcStubCustomizer.class, call -> call.getArgument(0)))
           .withInitializer(OrdinaryFirstWalkGameSessionConfigurationTest::registerGameplay)
           .withUserConfiguration(OrdinaryFirstWalkGameSessionConfiguration.class);
 
@@ -61,8 +61,7 @@ class OrdinaryFirstWalkGameSessionConfigurationTest {
   @BeforeEach
   void install() throws Exception {
     install =
-        FirstWalkTestInstall.create(
-            directory, OrdinaryFirstWalkGameSessionConfiguration.SERVICE);
+        FirstWalkTestInstall.create(directory, OrdinaryFirstWalkGameSessionConfiguration.SERVICE);
     install.write("game-session-coordination/username", "gamesession_coord_app");
     install.write("game-session-coordination/password", "test-only-password");
     install.write(
@@ -95,16 +94,15 @@ class OrdinaryFirstWalkGameSessionConfigurationTest {
   void isNotReadyWithoutCoordinationRedis() {
     runner
         .withPropertyValues(install.properties())
-        .run(
-            context -> {
-              assertThat(context).hasNotFailed();
-              assertThat(
-                      context
-                          .getBean("firstWalkHealthIndicator", HealthIndicator.class)
-                          .health()
-                          .getStatus())
-                  .isEqualTo(Status.DOWN);
-            });
+        .run(context -> {
+          assertThat(context).hasNotFailed();
+          assertThat(
+                  context
+                      .getBean("firstWalkHealthIndicator", HealthIndicator.class)
+                      .health()
+                      .getStatus())
+              .isEqualTo(Status.DOWN);
+        });
   }
 
   @Test
@@ -112,7 +110,6 @@ class OrdinaryFirstWalkGameSessionConfigurationTest {
     FirstWalkStartupContract.refusals(runner, install, PORTS);
     FirstWalkStartupContract.refusesWithout(runner, install, "pod-ip", "mount-root");
     install.write("game-session-coordination/username", "another_user");
-    FirstWalkStartupContract.refuses(
-        runner, install, "another Redis user", new String[0], PORTS);
+    FirstWalkStartupContract.refuses(runner, install, "another Redis user", new String[0], PORTS);
   }
 }

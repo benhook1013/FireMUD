@@ -18,6 +18,10 @@ This service uses the shared configuration described in [Environment Variables &
 | -------- | ------- | ------- |
 | `FIREMUD_CHARACTER_CACHE_TTL_SECONDS` | TTL for cached character graphs in Redis (seconds) | `60` |
 
+## Ordinary First Walk
+
+The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) starts Entity's private publication listener and turns the actor-condition expiry job off. It needs no extra settings.
+
 ## Proto Files
 
 Service interface definitions are stored in [`protos/entity-management/v1`](../../../../protos/entity-management/v1). After editing the proto files, run `./gradlew generateProto` to update generated sources.

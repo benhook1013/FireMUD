@@ -31,8 +31,7 @@ final class AccountFirstWalkCoordination {
               .withAuthentication(RedisCredentialsProvider.from(() -> credentials))
               .build();
       return new LettuceAccountCoordinationPinnedConnectionProvider(
-          uri,
-          SslOptions.builder().trustManager(workload.path(MOUNT, "ca.crt").toFile()).build());
+          uri, SslOptions.builder().trustManager(workload.path(MOUNT, "ca.crt").toFile()).build());
     } finally {
       Arrays.fill(password, '\0');
     }

@@ -4,7 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
 import io.grpc.ManagedChannel;
-import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
@@ -28,13 +27,13 @@ class OrdinaryFirstWalkGameLogicConfigurationTest {
   private final ApplicationContextRunner runner =
       FirstWalkStartupContract.runner()
           .withBean(DSLContext.class, () -> mock(DSLContext.class))
-          .withBean(
-              PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
+          .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
           .withUserConfiguration(OrdinaryFirstWalkGameLogicConfiguration.class);
 
   @BeforeEach
   void install() throws Exception {
-    install = FirstWalkTestInstall.create(
+    install =
+        FirstWalkTestInstall.create(
             directory,
             OrdinaryFirstWalkGameLogicConfiguration.SERVICE,
             "game-design-service",
@@ -62,32 +61,27 @@ class OrdinaryFirstWalkGameLogicConfigurationTest {
   void admitsOnlyGameDesignOverRealMtls() {
     runner
         .withPropertyValues(install.properties())
-        .run(
-            context -> {
-              assertThat(context).hasNotFailed();
-              assertThat(digestAs("game-design-service"))
-                  .isNotIn(
-                      Status.Code.UNAVAILABLE,
-                      Status.Code.UNAUTHENTICATED,
-                      Status.Code.PERMISSION_DENIED,
-                      Status.Code.UNIMPLEMENTED);
-              assertThat(digestAs("world-management-service"))
-                  .isIn(Status.Code.UNAUTHENTICATED, Status.Code.PERMISSION_DENIED);
-            });
+        .run(context -> {
+          assertThat(context).hasNotFailed();
+          // The empty request is Game Design's own mistake, seen only after it is admitted.
+          assertThat(digestAs("game-design-service")).isEqualTo("INVALID_ARGUMENT");
+          assertThat(digestAs("world-management-service")).isEqualTo("PERMISSION_DENIED");
+        });
   }
 
-  private Status.Code digestAs(String caller) throws Exception {
+  private String digestAs(String caller) throws Exception {
     ManagedChannel channel =
         new GrpcChannelFactory()
             .buildChannelWithoutRetries(
                 "127.0.0.1:" + PORT, PORT, install.caller(directory.resolve(caller), caller), true);
     try {
-      GameLogicServiceGrpc.newBlockingStub(channel)
+      return GameLogicServiceGrpc.newBlockingStub(channel)
           .withDeadlineAfter(10, TimeUnit.SECONDS)
-          .getDraftDesignDigest(GetDraftDesignDigestRequest.getDefaultInstance());
-      return Status.Code.OK;
+          .getDraftDesignDigest(GetDraftDesignDigestRequest.getDefaultInstance())
+          .getError()
+          .getCode();
     } catch (StatusRuntimeException refused) {
-      return refused.getStatus().getCode();
+      return refused.getStatus().getCode().name();
     } finally {
       channel.shutdownNow();
     }

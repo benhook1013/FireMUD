@@ -38,7 +38,11 @@ class OrdinaryFirstWalkGameLogicConfiguration {
   @Bean(destroyMethod = "close")
   @DependsOnDatabaseInitialization
   FirstWalkListeners firstWalkListeners(
-      FirstWalkWorkload workload, DSLContext dsl, PlatformTransactionManager transactions, MeterRegistry meters) throws IOException {
+      FirstWalkWorkload workload,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      MeterRegistry meters)
+      throws IOException {
     return FirstWalkListeners.start(listeners ->
         listeners.add(
             OrdinaryDevGameLogicPublicationRegistration.createUnstarted(
@@ -53,9 +57,9 @@ class OrdinaryFirstWalkGameLogicConfiguration {
                 dsl,
                 transactions,
                 meters,
+                FirstWalkWorkload.endpoint("account-service", FirstWalkPorts.ACCOUNT_PUBLICATION),
                 FirstWalkWorkload.endpoint(
-                    "account-service", FirstWalkPorts.ACCOUNT_PUBLICATION),
-                FirstWalkWorkload.endpoint("game-design-service", FirstWalkPorts.GAME_DESIGN_PUBLICATION),
+                    "game-design-service", FirstWalkPorts.GAME_DESIGN_PUBLICATION),
                 workload.tls())));
   }
 

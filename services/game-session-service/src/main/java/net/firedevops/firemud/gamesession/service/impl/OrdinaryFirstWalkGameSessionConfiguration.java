@@ -7,22 +7,22 @@ import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
+import net.firedevops.firemud.common.grpc.BlockingGrpcStubCustomizer;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
-import net.firedevops.firemud.common.grpc.BlockingGrpcStubCustomizer;
 import net.firedevops.firemud.gamesession.client.FirstWalkLaunchAuthorizationClient;
 import net.firedevops.firemud.gamesession.client.StartSessionOperatorRedemptionClient;
+import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkCurrentness;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerBootstrap;
-import net.firedevops.firemud.gamesession.service.OrdinaryFirstWalkLaunchCoordinator;
-import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkMovementDispatch;
 import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.gamesession.service.OrdinaryDevLaunchOwnerManualFactory;
+import net.firedevops.firemud.gamesession.service.OrdinaryFirstWalkLaunchCoordinator;
 import org.jooq.DSLContext;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.health.contributor.Health;
@@ -58,7 +58,8 @@ class OrdinaryFirstWalkGameSessionConfiguration {
 
   @Bean
   Launches firstWalkLaunches(FirstWalkWorkload workload, DSLContext dsl) {
-    return new Launches(new GameSessionStartSessionOperatorAttemptRepository(dsl, OWNER_CLAIM_LEASE));
+    return new Launches(
+        new GameSessionStartSessionOperatorAttemptRepository(dsl, OWNER_CLAIM_LEASE));
   }
 
   /** The launch owner and the clients it keeps open. */
@@ -102,61 +103,60 @@ class OrdinaryFirstWalkGameSessionConfiguration {
       BlockingGrpcStubCustomizer stubs,
       OrdinaryFirstWalkMovementDispatch dispatch)
       throws IOException {
-    return FirstWalkListeners.start(
-        listeners -> {
-          listeners.add(
-              OrdinaryDevLaunchReadRegistration.createUnstarted(
+    return FirstWalkListeners.start(listeners -> {
+      listeners.add(
+          OrdinaryDevLaunchReadRegistration.createUnstarted(
+              true,
+              NS,
+              workload.address(FirstWalkPorts.GAME_SESSION_LAUNCH_READ),
+              workload.keys(),
+              workload.trust(),
+              workload.logging(),
+              workload.metrics(),
+              workload.tracing(),
+              dsl,
+              transactions,
+              launches.attempts()));
+      listeners.add(
+          OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
+              true,
+              NS,
+              workload.address(FirstWalkPorts.GAME_SESSION_MOVEMENT_DISPATCH),
+              OrdinaryDevAuthoringPrivateServerFactory.Purpose
+                  .GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH,
+              workload.keys(),
+              workload.trust(),
+              workload.logging(),
+              workload.metrics(),
+              workload.tracing(),
+              List.of(dispatch.service())));
+      var tls = workload.tls();
+      var channels = new GrpcChannelFactory();
+      listeners.add(
+          OrdinaryFirstWalkLaunchOperatorRpcRegistration.createUnstarted(
+              true,
+              NS,
+              FirstWalkWorkload.operatorAddress(FirstWalkPorts.GAME_SESSION_OPERATOR),
+              workload.keys(),
+              workload.operatorTrust(),
+              OrdinaryFirstWalkLaunchCoordinator.create(
                   true,
                   NS,
-                  workload.address(FirstWalkPorts.GAME_SESSION_LAUNCH_READ),
-                  workload.keys(),
-                  workload.trust(),
-                  workload.logging(),
-                  workload.metrics(),
-                  workload.tracing(),
                   dsl,
                   transactions,
-                  launches.attempts()));
-          listeners.add(
-              OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
-                  true,
-                  NS,
-                  workload.address(FirstWalkPorts.GAME_SESSION_MOVEMENT_DISPATCH),
-                  OrdinaryDevAuthoringPrivateServerFactory.Purpose
-                      .GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH,
-                  workload.keys(),
-                  workload.trust(),
-                  workload.logging(),
-                  workload.metrics(),
-                  workload.tracing(),
-                  List.of(dispatch.service())));
-          var tls = workload.tls();
-          var channels = new GrpcChannelFactory();
-          listeners.add(
-              OrdinaryFirstWalkLaunchOperatorRpcRegistration.createUnstarted(
-                  true,
-                  NS,
-                  FirstWalkWorkload.operatorAddress(FirstWalkPorts.GAME_SESSION_OPERATOR),
-                  workload.keys(),
-                  workload.operatorTrust(),
-                  OrdinaryFirstWalkLaunchCoordinator.create(
-                      true,
-                      NS,
-                      dsl,
-                      transactions,
-                      launches.attempts(),
-                      listeners.open(
-                          new StartSessionOperatorRedemptionClient(
-                              account(6565), tls, channels, stubs, NS),
-                          StartSessionOperatorRedemptionClient::initialize),
-                      listeners.open(
-                          new FirstWalkLaunchAuthorizationClient(
-                              account(FirstWalkPorts.ACCOUNT_OPERATOR_CUSTODY), tls, channels, NS),
-                          FirstWalkLaunchAuthorizationClient::init),
-                      launchOwner.owner(),
-                      currentness,
-                      issuer)));
-        });
+                  launches.attempts(),
+                  listeners.open(
+                      new StartSessionOperatorRedemptionClient(
+                          account(6565), tls, channels, stubs, NS),
+                      StartSessionOperatorRedemptionClient::initialize),
+                  listeners.open(
+                      new FirstWalkLaunchAuthorizationClient(
+                          account(FirstWalkPorts.ACCOUNT_OPERATOR_CUSTODY), tls, channels, NS),
+                      FirstWalkLaunchAuthorizationClient::init),
+                  launchOwner.owner(),
+                  currentness,
+                  issuer)));
+    });
   }
 
   /**

@@ -71,6 +71,10 @@ Account alone resolves the effective policy and protected digest/store bindings 
 
 The controlled checkout receiver requires an explicitly seeded, single-generation Account PostgreSQL admission authority (policy scope, digest key ID and fixed window). Runtime does not seed or rotate it. A custody/cutover contract is required before any future rotation or production registration.
 
+## Ordinary First Walk
+
+With the [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) switched on, Account loads its RSA signer from `account-signer/` and keeps every private listener closed until that signer is ACTIVE. It also reads its Coordination user from `account-coordination/`, the Control UI keyring from `control-ui-keyring/`, and `firemud.first-walk.coordination-binding-id`. It never creates the owners that decide who may sign, accept terms or sign in: it refuses to start, naming each one that is missing. StartSession operator authorization must be enabled as well, and checkout receiving must be off.
+
 ## Proto Files
 
 The gRPC schemas for this service live in [`protos/account/v1`](../../../../protos/account/v1). Use `./gradlew generateProto` to regenerate Java stubs when the definitions change.

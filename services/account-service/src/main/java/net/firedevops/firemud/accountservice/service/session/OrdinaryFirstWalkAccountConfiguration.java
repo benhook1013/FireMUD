@@ -32,13 +32,13 @@ import net.firedevops.firemud.accountservice.service.AccountTenantCreationBootst
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinator;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
+import net.firedevops.firemud.common.account.startsession.GrpcAccountInitialAdmissionSettlementReadClient;
 import net.firedevops.firemud.common.authoring.GameDesignDraftTerminalReadClient;
 import net.firedevops.firemud.common.authoring.WorldDraftTerminalReadClient;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
-import net.firedevops.firemud.common.account.startsession.GrpcAccountInitialAdmissionSettlementReadClient;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationClient;
 import net.firedevops.firemud.common.gamesession.GrpcOriginalStartSessionCurrentAttemptClient;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
@@ -193,7 +193,8 @@ class OrdinaryFirstWalkAccountConfiguration {
     var restrictions =
         new AccountPlatformRestrictionOperationRepository(
             dsl, generations, outbox, upstream, restrictionBirths);
-    var drafts = new AccountDraftSourceCompositionService(dsl, parties, bootstraps, terms, upstream);
+    var drafts =
+        new AccountDraftSourceCompositionService(dsl, parties, bootstraps, terms, upstream);
     primary.warmGuardedPrimaryCredentialVerification();
     var owners =
         AccountDevHumanIssuerManualFactory.create(
@@ -223,8 +224,7 @@ class OrdinaryFirstWalkAccountConfiguration {
             recentPolicies,
             transactions,
             clock,
-            environment.getProperty(
-                "firemud.auth.session-safety-margin-ms", Long.class, 300_000L));
+            environment.getProperty("firemud.auth.session-safety-margin-ms", Long.class, 300_000L));
     return new Sources(
         fences,
         parties,
@@ -326,155 +326,152 @@ class OrdinaryFirstWalkAccountConfiguration {
             demos,
             new AccountCapacityRefusalBudgetRepository(dsl));
     var listeners =
-        FirstWalkListeners.compose(
-            composed -> {
-              composed.add(
-                  AccountDevDraftOrderRegistration.createUnstarted(
-                      true,
-                      NS,
-                      workload.address(FirstWalkPorts.ACCOUNT_DRAFT_ORDER),
-                      workload.keys(),
-                      workload.trust(),
-                      workload.logging(),
-                      workload.metrics(),
-                      workload.tracing(),
-                      actors,
-                      terms,
-                      sources.fences(),
-                      transactions));
-              composed.add(
-                  AccountDevPublicationRegistration.createUnstarted(
-                      true,
-                      NS,
-                      workload.address(FirstWalkPorts.ACCOUNT_PUBLICATION),
-                      workload.keys(),
-                      workload.trust(),
-                      workload.logging(),
-                      workload.metrics(),
-                      workload.tracing(),
-                      actors,
-                      registry,
-                      terms,
-                      sources.fences(),
-                      dsl,
-                      transactions,
-                      clock,
-                      new AccountDevPublicationRegistration.OwnerEndpoints(
-                          FirstWalkWorkload.endpoint(
-                              GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_PUBLICATION),
-                          FirstWalkWorkload.endpoint(
-                              "game-logic-service", FirstWalkPorts.GAME_LOGIC_PUBLICATION),
-                          FirstWalkWorkload.endpoint(WORLD, FirstWalkPorts.WORLD_AUTHORING),
-                          FirstWalkWorkload.endpoint(ENTITY, FirstWalkPorts.ENTITY_PUBLICATION),
-                          FirstWalkWorkload.endpoint(
-                              "automation-scripting-service",
-                              FirstWalkPorts.AUTOMATION_PUBLICATION)),
-                      workload.tls()));
-              launchProtection(composed, workload, dsl, transactions, startSession);
-              composed.add(
-                  AccountDevTenantAuthorizationManualFactory.openUnstarted(
-                      true,
-                      NS,
-                      workload.address(FirstWalkPorts.ACCOUNT_TENANT_AUTHORIZATION),
-                      workload.keys(),
-                      workload.trust(),
-                      dsl,
-                      intents,
-                      admissions,
-                      orders,
-                      issuances,
-                      actors,
-                      capture,
-                      sources.recent(),
-                      terms,
-                      transactions));
-              var operator =
-                  AccountDevOperatorManualFactory.create(
-                      true,
-                      NS,
-                      workload.address(FirstWalkPorts.ACCOUNT_OPERATOR_CUSTODY),
-                      workload.keys(),
-                      workload.trust(),
-                      dsl,
-                      actors,
-                      sources.fences(),
-                      terms,
-                      transactions,
-                      clock,
-                      OPERATOR_GRANT_MILLIS,
-                      channel(
-                          composed, workload, GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_INITIAL_DRAFT),
-                      channel(composed, workload, ENTITY, ORDINARY_PORT),
- channel(composed, workload, GAME_SESSION, FirstWalkPorts.GAME_SESSION_LAUNCH_READ),
- startSession);
-              composed.add(operator.unstartedServer());
+        FirstWalkListeners.compose(composed -> {
+          composed.add(
+              AccountDevDraftOrderRegistration.createUnstarted(
+                  true,
+                  NS,
+                  workload.address(FirstWalkPorts.ACCOUNT_DRAFT_ORDER),
+                  workload.keys(),
+                  workload.trust(),
+                  workload.logging(),
+                  workload.metrics(),
+                  workload.tracing(),
+                  actors,
+                  terms,
+                  sources.fences(),
+                  transactions));
+          composed.add(
+              AccountDevPublicationRegistration.createUnstarted(
+                  true,
+                  NS,
+                  workload.address(FirstWalkPorts.ACCOUNT_PUBLICATION),
+                  workload.keys(),
+                  workload.trust(),
+                  workload.logging(),
+                  workload.metrics(),
+                  workload.tracing(),
+                  actors,
+                  registry,
+                  terms,
+                  sources.fences(),
+                  dsl,
+                  transactions,
+                  clock,
+                  new AccountDevPublicationRegistration.OwnerEndpoints(
+                      FirstWalkWorkload.endpoint(
+                          GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_PUBLICATION),
+                      FirstWalkWorkload.endpoint(
+                          "game-logic-service", FirstWalkPorts.GAME_LOGIC_PUBLICATION),
+                      FirstWalkWorkload.endpoint(WORLD, FirstWalkPorts.WORLD_AUTHORING),
+                      FirstWalkWorkload.endpoint(ENTITY, FirstWalkPorts.ENTITY_PUBLICATION),
+                      FirstWalkWorkload.endpoint(
+                          "automation-scripting-service", FirstWalkPorts.AUTOMATION_PUBLICATION)),
+                  workload.tls()));
+          launchProtection(composed, workload, dsl, transactions, startSession);
+          composed.add(
+              AccountDevTenantAuthorizationManualFactory.openUnstarted(
+                  true,
+                  NS,
+                  workload.address(FirstWalkPorts.ACCOUNT_TENANT_AUTHORIZATION),
+                  workload.keys(),
+                  workload.trust(),
+                  dsl,
+                  intents,
+                  admissions,
+                  orders,
+                  issuances,
+                  actors,
+                  capture,
+                  sources.recent(),
+                  terms,
+                  transactions));
+          var operator =
+              AccountDevOperatorManualFactory.create(
+                  true,
+                  NS,
+                  workload.address(FirstWalkPorts.ACCOUNT_OPERATOR_CUSTODY),
+                  workload.keys(),
+                  workload.trust(),
+                  dsl,
+                  actors,
+                  sources.fences(),
+                  terms,
+                  transactions,
+                  clock,
+                  OPERATOR_GRANT_MILLIS,
+                  channel(
+                      composed, workload, GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_INITIAL_DRAFT),
+                  channel(composed, workload, ENTITY, ORDINARY_PORT),
+                  channel(
+                      composed, workload, GAME_SESSION, FirstWalkPorts.GAME_SESSION_LAUNCH_READ),
+                  startSession);
+          composed.add(operator.unstartedServer());
 
-              var tenantEndpoint = new ServiceEndpointsProperties();
-              tenantEndpoint.setGameDesignService(
-                  FirstWalkWorkload.endpoint(
-                      GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_TENANT_CREATION));
-              var terminals = new ServiceEndpointsProperties();
-              terminals.setGameDesignService(
-                  FirstWalkWorkload.endpoint(GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_SOURCE_READ));
-              terminals.setWorldManagementService(
-                  FirstWalkWorkload.endpoint(WORLD, FirstWalkPorts.WORLD_AUTHORING));
-              var tls = workload.tls();
-              var channels = new GrpcChannelFactory();
-              var outcomes =
+          var tenantEndpoint = new ServiceEndpointsProperties();
+          tenantEndpoint.setGameDesignService(
+              FirstWalkWorkload.endpoint(GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_TENANT_CREATION));
+          var terminals = new ServiceEndpointsProperties();
+          terminals.setGameDesignService(
+              FirstWalkWorkload.endpoint(GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_SOURCE_READ));
+          terminals.setWorldManagementService(
+              FirstWalkWorkload.endpoint(WORLD, FirstWalkPorts.WORLD_AUTHORING));
+          var tls = workload.tls();
+          var channels = new GrpcChannelFactory();
+          var outcomes =
+              composed.open(
+                  new GameDesignOriginalTenantCreationOutcomeClient(
+                      tenantEndpoint, tls, channels, NS),
+                  GameDesignOriginalTenantCreationOutcomeClient::init);
+          var tenants =
+              new AccountTenantCreationCoordinator(
+                  admission,
+                  dispatches,
                   composed.open(
-                      new GameDesignOriginalTenantCreationOutcomeClient(
+                      new GameDesignAuthorizedTenantCreationClient(
                           tenantEndpoint, tls, channels, NS),
-                      GameDesignOriginalTenantCreationOutcomeClient::init);
-              var tenants =
-                  new AccountTenantCreationCoordinator(
-                      admission,
+                      GameDesignAuthorizedTenantCreationClient::init),
+                  outcomes,
+                  completion,
+                  orders,
+                  transactions);
+          var human =
+              composed.own(
+                  AccountDevHumanIssuerManualFactory.openUnstarted(
+                      true,
+                      NS,
+                      FirstWalkWorkload.operatorAddress(FirstWalkPorts.ACCOUNT_OPERATOR),
+                      workload.keys(),
+                      workload.operatorTrust(),
+                      sources.owners(),
+                      terms,
+                      tenants,
+                      policy,
                       dispatches,
-                      composed.open(
-                          new GameDesignAuthorizedTenantCreationClient(
-                              tenantEndpoint, tls, channels, NS),
-                          GameDesignAuthorizedTenantCreationClient::init),
                       outcomes,
-                      completion,
-                      orders,
-                      transactions);
-              var human =
-                  composed.own(
-                      AccountDevHumanIssuerManualFactory.openUnstarted(
-                          true,
-                          NS,
-                          FirstWalkWorkload.operatorAddress(FirstWalkPorts.ACCOUNT_OPERATOR),
-                          workload.keys(),
-                          workload.operatorTrust(),
-                          sources.owners(),
-                          terms,
-                          tenants,
-                          policy,
-                          dispatches,
-                          outcomes,
-                          operator.owner(),
-                          dsl,
+                      operator.owner(),
+                      dsl,
+                      transactions,
+                      channels,
+                      tls,
+                      FirstWalkWorkload.endpoint(
+                          GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_INITIAL_DRAFT),
+                      FirstWalkWorkload.endpoint(
+                          GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_SOURCE_DELIVERY),
+                      FirstWalkWorkload.endpoint(
+                          GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_REVIEWED_DRAFT),
+                      new AccountDraftTerminalReconciliationService(
+                          sources.fences(),
                           transactions,
-                          channels,
-                          tls,
-                          FirstWalkWorkload.endpoint(
-                              GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_INITIAL_DRAFT),
-                          FirstWalkWorkload.endpoint(
-                              GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_SOURCE_DELIVERY),
-                          FirstWalkWorkload.endpoint(
-                              GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_REVIEWED_DRAFT),
-                          new AccountDraftTerminalReconciliationService(
-                              sources.fences(),
-                              transactions,
-                              composed.open(
-                                  new GameDesignDraftTerminalReadClient(
-                                      terminals, tls, channels, NS),
-                                  GameDesignDraftTerminalReadClient::init),
-                              composed.open(
-                                  new WorldDraftTerminalReadClient(terminals, tls, channels, NS),
-                                  WorldDraftTerminalReadClient::init),
-                              NS)));
-              composed.add(human.unstartedServer());
-            });
+                          composed.open(
+                              new GameDesignDraftTerminalReadClient(terminals, tls, channels, NS),
+                              GameDesignDraftTerminalReadClient::init),
+                          composed.open(
+                              new WorldDraftTerminalReadClient(terminals, tls, channels, NS),
+                              WorldDraftTerminalReadClient::init),
+                          NS)));
+          composed.add(human.unstartedServer());
+        });
     try {
       return new AccountFirstWalkServing(signer.start(material), listeners);
     } catch (RuntimeException | Error failure) {

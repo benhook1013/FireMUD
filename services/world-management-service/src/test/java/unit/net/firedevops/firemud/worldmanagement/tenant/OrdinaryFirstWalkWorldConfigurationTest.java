@@ -38,8 +38,7 @@ class OrdinaryFirstWalkWorldConfigurationTest {
   private final ApplicationContextRunner runner =
       FirstWalkStartupContract.runner()
           .withBean(DSLContext.class, () -> mock(DSLContext.class))
-          .withBean(
-              PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
+          .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
           .withBean(
               WorldDraftDesignDigestService.class, () -> mock(WorldDraftDesignDigestService.class))
           .withBean(ObjectMapper.class, ObjectMapper::new)
@@ -50,8 +49,7 @@ class OrdinaryFirstWalkWorldConfigurationTest {
     install =
         FirstWalkTestInstall.create(
                 directory, OrdinaryFirstWalkWorldConfiguration.SERVICE, "game-session-service")
-            .set(
-                "firemud.first-walk.world-deployment-uid", "77777777-7777-4777-8777-777777777777")
+            .set("firemud.first-walk.world-deployment-uid", "77777777-7777-4777-8777-777777777777")
             .set("firemud.first-walk.world-image", "firemud/world@sha256:" + "c".repeat(64));
   }
 
@@ -83,9 +81,7 @@ class OrdinaryFirstWalkWorldConfigurationTest {
         runner,
         install,
         "another installation's target",
-        new String[] {
-          "firemud.first-walk.namespace-uid=88888888-8888-4888-8888-888888888888"
-        },
+        new String[] {"firemud.first-walk.namespace-uid=88888888-8888-4888-8888-888888888888"},
         PORTS);
   }
 
@@ -104,16 +100,15 @@ class OrdinaryFirstWalkWorldConfigurationTest {
   void aWorkloadCertificateCannotReachTheOperatorListener() {
     runner
         .withPropertyValues(install.properties())
-        .run(
-            context -> {
-              assertThat(context).hasNotFailed();
-              assertThat(pingAsGameSession(FirstWalkPorts.WORLD_OPERATOR))
-                  .isEqualTo(Status.Code.UNAVAILABLE);
-              // The same certificate completes the handshake on a workload listener, where an
-              // unregistered method is refused by the server itself.
-              assertThat(pingAsGameSession(FirstWalkPorts.WORLD_PLAYER))
-                  .isNotIn(Status.Code.OK, Status.Code.UNAVAILABLE);
-            });
+        .run(context -> {
+          assertThat(context).hasNotFailed();
+          assertThat(pingAsGameSession(FirstWalkPorts.WORLD_OPERATOR))
+              .isEqualTo(Status.Code.UNAVAILABLE);
+          // The same certificate completes the handshake on a workload listener, where an
+          // unregistered method is refused by the server itself.
+          assertThat(pingAsGameSession(FirstWalkPorts.WORLD_PLAYER))
+              .isNotIn(Status.Code.OK, Status.Code.UNAVAILABLE);
+        });
   }
 
   private Status.Code pingAsGameSession(int port) throws Exception {

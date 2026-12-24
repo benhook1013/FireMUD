@@ -31,8 +31,7 @@ class OrdinaryFirstWalkGameDesignConfigurationTest {
   private final ApplicationContextRunner runner =
       FirstWalkStartupContract.runner()
           .withBean(DSLContext.class, () -> mock(DSLContext.class))
-          .withBean(
-              PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
+          .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
           .withBean(GameDesignGrpcService.class, () -> mock(GameDesignGrpcService.class))
           .withBean(
               CompleteLaunchBindingService.class, () -> mock(CompleteLaunchBindingService.class))
@@ -45,7 +44,7 @@ class OrdinaryFirstWalkGameDesignConfigurationTest {
   void install() throws Exception {
     install =
         FirstWalkTestInstall.create(directory, OrdinaryFirstWalkGameDesignConfiguration.SERVICE)
-            .set("firemud.first-walk.public-asset-origin", "https://assets.example.test");
+            .set("firemud.first-walk.public-asset-origin", "https://assets.example.test/assets");
   }
 
   @Test

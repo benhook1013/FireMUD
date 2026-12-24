@@ -20,8 +20,7 @@ import org.junit.jupiter.api.Test;
 
 class OrdinaryFirstWalkRegionExecutorsTest {
   private final Identity registered =
-      new Identity(
-          1L, "sha256:" + "a".repeat(64), UUID.randomUUID(), UUID.randomUUID(), "test-1");
+      new Identity(1L, "sha256:" + "a".repeat(64), UUID.randomUUID(), UUID.randomUUID(), "test-1");
   private final CanonicalPlayableTarget target = mock(CanonicalPlayableTarget.class);
   private final Installation installation = mock(Installation.class);
   private final OrdinaryFirstWalkRegionExecutors.Registration registration =
