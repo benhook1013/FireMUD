@@ -69,14 +69,14 @@ final class CanonicalGameplayAccountIssuerStateSource implements BudgetedCurrent
             : caller == null ? standalone : standalone.minimum(caller);
 
     requireActive(budget, context, deadline);
-    Incarnation before = protectedRedis.readCurrent(request.issuerId(), deadline);
+    Incarnation before = readProtectedRedis(deadline, budget);
     if (before == null) throw new IllegalStateException("Issuer Redis incarnation is unavailable");
     requireActive(budget, context, deadline);
     Deadline accountDeadline =
         budget == null ? deadline.minimum(Deadline.after(5, TimeUnit.SECONDS)) : deadline;
     var evidence = account.read(request, accountDeadline);
     requireActive(budget, context, deadline);
-    if (!before.equals(protectedRedis.readCurrent(request.issuerId(), deadline))) {
+    if (!before.equals(readProtectedRedis(deadline, budget))) {
       throw new IllegalStateException("Issuer Redis incarnation changed during Account read");
     }
     requireActive(budget, context, deadline);
@@ -91,6 +91,27 @@ final class CanonicalGameplayAccountIssuerStateSource implements BudgetedCurrent
             event,
             event == null ? null : CanonicalGameplayIssuerMemberV2Codec.sha256(event)),
         before);
+  }
+
+  private Incarnation readProtectedRedis(
+      Deadline deadline, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return protectedRedis instanceof BudgetedProtectedIssuerRedisSource bounded
+        ? bounded.readCurrent(request.issuerId(), deadline, budget)
+        : protectedRedis.readCurrent(request.issuerId(), deadline);
+  }
+
+  /** A source whose own reads stay inside the caller's bounded operation when there is one. */
+  @FunctionalInterface
+  interface BudgetedProtectedIssuerRedisSource extends ProtectedIssuerRedisSource {
+    Incarnation readCurrent(
+        String issuerId,
+        Deadline deadline,
+        CanonicalGameplayOriginalNewCapacityExecutionBudget budget);
+
+    @Override
+    default Incarnation readCurrent(String issuerId, Deadline deadline) {
+      return readCurrent(issuerId, deadline, null);
+    }
   }
 
   /** Supplies an independently verified current Redis observation for the exact issuer scope. */

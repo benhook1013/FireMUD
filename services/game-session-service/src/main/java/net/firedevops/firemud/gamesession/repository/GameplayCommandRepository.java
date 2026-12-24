@@ -14,6 +14,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.gamesession.jooq.tables.GameplayAdmissionPointer;
 import net.firedevops.firemud.gamesession.jooq.tables.records.GameplayCommandRecord;
@@ -289,6 +290,50 @@ public class GameplayCommandRepository {
         .orderBy(GAMEPLAY_COMMAND.ACCEPTED_AT.asc(), GAMEPLAY_COMMAND.ID.asc())
         .limit(pageSize)
         .fetch(this::toEntity);
+  }
+
+  /**
+   * The oldest accepted canonical MOVE that no movement batch has selected, for one exact region.
+   */
+  public Optional<GameplayCommand> findNextAcceptedCanonicalMove(
+      UUID tenantId, UUID gameInstanceId, UUID regionId, long regionEpoch) {
+    return dsl.selectFrom(GAMEPLAY_COMMAND)
+        .where(
+            GAMEPLAY_COMMAND
+                .EXECUTION_OUTCOME
+                .eq("ACCEPTED")
+                .and(GAMEPLAY_COMMAND.STAGED_AT.isNull())
+                .and(GAMEPLAY_COMMAND.COMPLETED_AT.isNull())
+                .and(GAMEPLAY_COMMAND.REGION_ID.eq(regionId.toString()))
+                .and(GAMEPLAY_COMMAND.REGION_EPOCH.eq(regionEpoch))
+                .and(
+                    DSL.exists(
+                        DSL.selectOne()
+                            .from(DSL.table("game_session_canonical_binding_transition").as("t"))
+                            .join(
+                                DSL.table("game_session_canonical_gameplay_binding_inventory")
+                                    .as("b"))
+                            .on(
+                                DSL.field("b.transition_id", UUID.class)
+                                    .eq(DSL.field("t.transition_id", UUID.class)))
+                            .where(
+                                DSL.field("t.transition_id", UUID.class)
+                                    .eq(GAMEPLAY_COMMAND.ORIGINAL_MOVE_TRANSITION_ID)
+                                    .and(DSL.field("b.tenant_id", UUID.class).eq(tenantId))
+                                    .and(
+                                        DSL.field("b.game_instance_id", UUID.class)
+                                            .eq(gameInstanceId))))))
+        .orderBy(GAMEPLAY_COMMAND.ACCEPTED_AT.asc(), GAMEPLAY_COMMAND.ID.asc())
+        .limit(1)
+        .fetchOptional(this::toEntity);
+  }
+
+  /** The exact retained command selected by a canonical movement batch. */
+  public Optional<GameplayCommand> findCanonicalMove(
+      long rowId, UUID transitionId, String finalSessionSha256) {
+    return findById(rowId)
+        .filter(command -> transitionId.equals(command.getOriginalMoveTransitionId()))
+        .filter(command -> finalSessionSha256.equals(command.getOriginalMoveFinalSessionSha256()));
   }
 
   public List<GameplayCommand> findQueuedAutomationCommandsForScriptPatch(
