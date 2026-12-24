@@ -956,6 +956,7 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
             "DOCS_CHANGED", "FRONTEND_CHANGED", "PYTHON_CHANGED", "DESIGN_DOCS_CHANGED",
             "VALIDATION_PYTHON_CHANGED", "POSTGRES_RUNTIME_PROOF_CHANGED", "OTHER_MODULES_AFFECTED",
             "ACCOUNT_MODULE_AFFECTED", "GAME_SESSION_MODULE_AFFECTED", "WORLD_MODULE_AFFECTED",
+            "QUICK_CHECKS",
         ), "true")
         validation_inputs["LIGHTWEIGHT_ONLY"] = "false"
         for changes, helm_proof, diagnostic in (

@@ -75,11 +75,19 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
   async function runPullRequest({entries, scopeClassifier = classifier, count = entries.length,
     response = {}, eventHead = head, eventBase = base, compareError = false,
     checkout = {sha: merge, parents: [{sha: base}, {sha: head}]},
-    expectCheckout = true, expectCompare = expectCheckout}) {
+    expectCheckout = true, expectCompare = expectCheckout,
+    baseRef = undefined, headRepo = undefined, labels = [], liveBaseRef = baseRef, pullError = false,
+    pullCalls = []}) {
     const outputs = {};
     const calls = [];
     const githubClient = {
-      rest: {repos: {
+      rest: {pulls: {
+        async get(options) {
+          pullCalls.push(options.pull_number);
+          if (pullError) throw new Error("pull lookup refused");
+          return {data: {base: {ref: liveBaseRef}, labels: labels.map(name => ({name}))}};
+        },
+      }, repos: {
         async getCommit(options) {
           calls.push(options);
           return {data: checkout};
@@ -96,14 +104,15 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
       }},
     };
     const eventContext = {eventName: "pull_request", repo, sha: merge,
-      payload: {pull_request: {number: 42, changed_files: count,
-        head: {sha: eventHead}, base: {sha: eventBase}}}};
+      payload: {repository: {full_name: "example/FireMUD"}, pull_request: {number: 42, changed_files: count,
+        head: {sha: eventHead, ...(headRepo ? {repo: {full_name: headRepo}} : {})},
+        base: {sha: eventBase, ...(baseRef ? {ref: baseRef} : {})}}}};
     await execute(name => {
       if (name === "node:fs") return {existsSync: () => true};
       assert.equal(name, expectedClassifierPath);
       return scopeClassifier;
     }, githubClient, eventContext,
-    {setOutput: (name, value) => outputs[name] = value, warning() {}});
+    {setOutput: (name, value) => outputs[name] = value, warning() {}, notice() {}});
     assert.deepEqual(calls, [
       ...(expectCheckout ? [{...repo, ref: merge}] : []),
       ...(expectCompare ? [{...repo, basehead: base + "..." + head, per_page: 100}] : []),
@@ -123,6 +132,44 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
   ]) {
     const outputs = await runPullRequest({entries: [{filename}]});
     assertModuleScope(outputs, runAll, lightweightOnly, expectedModules, expectedBootableModules);
+  }
+  // Stacked PRs: quick checks (compile only) unless full-ci is on the live PR,
+  // the live base moved, the lookup fails, or nothing compiles.
+  const javaFile = [{filename: "services/account-service/src/main/java/Example.java"}];
+  const stacked = {entries: javaFile, baseRef: "claude/parent", headRepo: "example/FireMUD"};
+  {
+    const pullCalls = [];
+    const outputs = await runPullRequest({...stacked, pullCalls});
+    assert.deepEqual(pullCalls, [42]);
+    assert.equal(outputs.quick_checks, "true");
+    assert.deepEqual(JSON.parse(outputs.quick_compile_modules), ["account-service"]);
+    assert.deepEqual(JSON.parse(outputs.affected_modules), []);
+    for (const name of ["module_check_matrix", "other_module_check_matrix", "account_module_check_matrix",
+      "game_session_module_check_matrix", "world_module_check_matrix"]) {
+      assert.deepEqual(JSON.parse(outputs[name]), [], `${name} must be empty on quick checks`);
+    }
+  }
+  for (const variant of [
+    {labels: ["full-ci"]},
+    {liveBaseRef: "develop"},
+    {pullError: true},
+    {headRepo: "fork/FireMUD"},
+    {baseRef: "develop"},
+    {baseRef: "main"},
+  ]) {
+    const outputs = await runPullRequest({...stacked, ...variant});
+    assert.equal(outputs.quick_checks, "false", JSON.stringify(variant));
+    assert.deepEqual(JSON.parse(outputs.quick_compile_modules), []);
+    assert.deepEqual(JSON.parse(outputs.affected_modules), ["account-service"], JSON.stringify(variant));
+    assert.equal(JSON.parse(outputs.account_module_check_matrix).length, 4);
+  }
+  {
+    const pullCalls = [];
+    await runPullRequest({...stacked, baseRef: "develop", pullCalls});
+    assert.deepEqual(pullCalls, [], "PRs into develop must not read the live PR for quick checks");
+    const docs = await runPullRequest({...stacked, entries: [{filename: "services/account-service/README.md"}]});
+    assert.equal(docs.quick_checks, "false");
+    assert.equal(docs.lightweight_only, "true");
   }
   const legacyClassifier = {
     ALL_MODULES: ALL_MODULES.filter(module => module !== "recovery-controller-service"),
@@ -1994,7 +2041,8 @@ require_equal(gate, ("env", "OTHER_MODULES_AFFECTED"),
 base_env = {name: "success" for name in gate["env"]}
 for name in ("DOCS_CHANGED", "FRONTEND_CHANGED", "PYTHON_CHANGED", "DESIGN_DOCS_CHANGED",
              "VALIDATION_PYTHON_CHANGED", "POSTGRES_RUNTIME_PROOF_CHANGED",
-             "ACCOUNT_MODULE_AFFECTED", "GAME_SESSION_MODULE_AFFECTED", "WORLD_MODULE_AFFECTED", "OTHER_MODULES_AFFECTED"):
+             "ACCOUNT_MODULE_AFFECTED", "GAME_SESSION_MODULE_AFFECTED", "WORLD_MODULE_AFFECTED", "OTHER_MODULES_AFFECTED",
+             "QUICK_CHECKS"):
     base_env[name] = "true"
 base_env["LIGHTWEIGHT_ONLY"] = "false"
 base_env["AFFECTED_MODULES"] = '["account-service","game-session-service","common-security"]'
@@ -2042,6 +2090,36 @@ gate_case({"OTHER_MODULES_AFFECTED": "false", "ACCOUNT_MODULE_AFFECTED": "false"
            "BUILD_AND_TEST_GAME_SESSION": "skipped", "ACCOUNT_COVERAGE_AGGREGATE": "skipped",
            "GAME_SESSION_COVERAGE_AGGREGATE": "skipped", "BUILD_AND_TEST_WORLD": "skipped",
            "WORLD_COVERAGE_AGGREGATE": "skipped"}, True)
+# Stacked PR quick checks: a compile replaces the module test shards, and the
+# compile result is required exactly when quick checks were selected.
+require_list_item(ci, ("jobs", "validation-gate", "needs"), "quick-compile", "ci workflow")
+require_equal(gate, ("env", "QUICK_CHECKS"), "${{ needs.changes.outputs.quick_checks }}", "ci workflow")
+require_equal(gate, ("env", "QUICK_COMPILE"), "${{ needs.quick-compile.result }}", "ci workflow")
+quick_only = {"OTHER_MODULES_AFFECTED": "false", "ACCOUNT_MODULE_AFFECTED": "false",
+              "GAME_SESSION_MODULE_AFFECTED": "false", "WORLD_MODULE_AFFECTED": "false",
+              "AFFECTED_MODULES": "[]",
+              "BUILD_AND_TEST": "skipped", "BUILD_AND_TEST_ACCOUNT": "skipped",
+              "BUILD_AND_TEST_GAME_SESSION": "skipped", "ACCOUNT_COVERAGE_AGGREGATE": "skipped",
+              "GAME_SESSION_COVERAGE_AGGREGATE": "skipped", "BUILD_AND_TEST_WORLD": "skipped",
+              "WORLD_COVERAGE_AGGREGATE": "skipped", "QUICK_CHECKS": "true", "QUICK_COMPILE": "success"}
+gate_case(quick_only, True)
+for outcome in ("failure", "cancelled", "skipped", "timed_out", ""):
+    gate_case({**quick_only, "QUICK_COMPILE": outcome}, False)
+gate_case({**quick_only, "QUICK_CHECKS": "false"}, False)
+gate_case({**quick_only, "QUICK_CHECKS": "false", "QUICK_COMPILE": "skipped"}, True)
+quick_job = ci["jobs"]["quick-compile"]
+require_equal(quick_job, ("needs",), ["changes"], "ci workflow")
+require_equal(quick_job, ("permissions",), {"contents": "read"}, "ci workflow")
+require_equal(quick_job, ("if",), "${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.quick_checks == 'true' }}", "ci workflow")
+status_steps = [step for step in ci["jobs"]["validation-gate"]["steps"] if step.get("name") == "Publish full-checks status"]
+if len(status_steps) != 1 or ci["jobs"]["validation-gate"]["steps"][-1] is not status_steps[0]:
+    raise SystemExit("Validation Gate must end by publishing the Full CI status")
+status_script = status_steps[0]["with"]["script"]
+for required in ('const state = quick ? "pending" : (passed ? "success" : "failure");', 'context: "Full CI"',
+                 "sha: context.payload.pull_request.head.sha"):
+    if required not in status_script:
+        raise SystemExit(f"Full CI status must keep {required}")
+require_equal(status_steps[0], ("env", "ENFORCE_OUTCOME"), "${{ steps.enforce.outcome }}", "ci workflow")
 require_equal(
     gate_enforcement_steps[0],
     ("env", "POSTGRES_RUNTIME_PROOF_CHANGED"),
