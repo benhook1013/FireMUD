@@ -5,7 +5,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -23,11 +25,13 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import javax.net.ssl.SSLSession;
+import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
 import net.firedevops.firemud.account.v1.DevHumanPrimary;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -186,6 +190,41 @@ class AccountDevOperatorInvocationTest {
       verify(validOut).onNext(response.capture());
       assertThat(response.getValue().getStateList()).containsExactly("PENDING");
       verify(validOut).onCompleted();
+    }
+
+    for (var failure :
+        List.of(
+            new AuthenticationException(
+                AuthenticationErrorCodes.INVALID_CREDENTIALS, "private owner detail"),
+            new AuthenticationException(
+                AuthenticationErrorCodes.ACCOUNT_LOCKED, "private owner detail"),
+            new AuthenticationException(
+                AuthenticationErrorCodes.UNAVAILABLE, "private owner detail"),
+            new IllegalStateException("private owner detail"))) {
+      doThrow(failure).when(runner).createTenant(any(), any(), eq("test-recent"));
+      StreamObserver<DevHumanTenantResponse> deniedOut = mock(StreamObserver.class);
+      interceptor.interceptCall(
+          call,
+          new Metadata(),
+          (ignored, headers) -> {
+            service.createTenant(valid, deniedOut);
+            return new ServerCall.Listener<>() {};
+          });
+      var error = ArgumentCaptor.forClass(Throwable.class);
+      verify(deniedOut).onError(error.capture());
+      var status = Status.fromThrowable(error.getValue());
+      boolean denied =
+          failure instanceof AuthenticationException auth
+              && !AuthenticationErrorCodes.UNAVAILABLE.equals(auth.getCode());
+      assertThat(status.getCode())
+          .isEqualTo(denied ? Status.Code.UNAUTHENTICATED : Status.Code.UNAVAILABLE);
+      assertThat(status.getDescription())
+          .isEqualTo(
+              denied
+                  ? "Developer authoring authentication failed"
+                  : "Exact developer authoring phase unavailable");
+      verify(deniedOut, never()).onNext(any());
+      verify(deniedOut, never()).onCompleted();
     }
   }
 }
