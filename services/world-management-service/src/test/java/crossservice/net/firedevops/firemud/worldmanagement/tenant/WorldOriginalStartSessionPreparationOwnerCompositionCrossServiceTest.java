@@ -33,6 +33,7 @@ import io.grpc.protobuf.ProtoUtils;
 import io.grpc.stub.ClientCalls;
 import io.grpc.stub.ServerCalls;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -127,6 +128,7 @@ import net.firedevops.firemud.common.grpc.GrpcKeepAlivePolicy;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
+import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.operator.StartSessionOperatorAction;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
 import net.firedevops.firemud.common.publication.AccountPublicationAuthorizationBinding;
@@ -273,6 +275,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 /**
  * Current-default owner composition with actual Account StartSession
@@ -299,7 +302,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   private static final Logger LOGGER =
       LoggerFactory.getLogger(
           WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.class);
-  private static final String NAMESPACE = "firemud";
+  private static final String NAMESPACE = "playable-dev";
   private static final tools.jackson.databind.ObjectMapper JSON = JsonMapper.builder().build();
   private static final Network NETWORK = Network.newNetwork();
 
@@ -354,6 +357,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               "6379");
 
   @TempDir Path temporary;
+  private boolean firstWalk;
 
   @Test
   void expiredLeaseAfterAccountAcquisitionRetainsProtectionWithoutWorldFence() throws Exception {
@@ -419,6 +423,25 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           throws Exception {
     compose(
         Refusal.NONE, 9_007_199_254_740_993L, temporary, ActivationFailure.NONE, false, true, true);
+  }
+
+  /**
+   * The ordinary owners under the first-walk registration only: preparation, activation, hold,
+   * placement and MOVE accept it, no complete-installation owner set is frozen, and revocation
+   * refuses a new MOVE while its retained results stay readable.
+   */
+  @Test
+  void ordinaryOwnersUseTheFirstWalkRegistrationWithoutACompleteInstallation() throws Exception {
+    firstWalk = true;
+    compose(
+        Refusal.NONE,
+        9_007_199_254_740_993L,
+        temporary,
+        ActivationFailure.NONE,
+        false,
+        true,
+        false,
+        true);
   }
 
   @Test
@@ -545,7 +568,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 proofDirectory.resolve("account"),
                 sharedCreation,
                 true);
-        var world = database(WORLD, "world-management-service", true);
+        var world = database(WORLD, "world-management-service", true, firstWalk);
         var gs = database(GS, "game-session-service", true)) {
       logCompositionTiming(compositionStartedNanos, "fixture-resources-ready");
       var issuer =
@@ -890,19 +913,21 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                   Duration.ofSeconds(10));
           var verifier = new WorldStartSessionAccountParticipationVerifier(NAMESPACE, acquisition);
           var identity = new AtomicReference<WorldCanonicalInstanceExecutionIdentity>();
+          WorldCanonicalInstancePreparationService.OriginalOperationCommitAuthorityVerifier fresh =
+              (supplied, suppliedOperation) -> {
+                var held = verifier.verifyAndHold(supplied, suppliedOperation);
+                identity.set(held.executionIdentity());
+                return held;
+              };
+          var recovery =
+              new WorldCanonicalInstanceOriginalOperationRecoveryVerifier(
+                  historicalAccount, historicalGs);
           var service =
-              new WorldCanonicalInstancePreparationService(
-                  repository,
-                  (WorldCanonicalInstancePreparationService
-                          .OriginalOperationCommitAuthorityVerifier)
-                      (supplied, suppliedOperation) -> {
-                        var held = verifier.verifyAndHold(supplied, suppliedOperation);
-                        identity.set(held.executionIdentity());
-                        return held;
-                      },
-                  new WorldCanonicalInstanceOriginalOperationRecoveryVerifier(
-                      historicalAccount, historicalGs),
-                  world.installationRegistry());
+              firstWalk
+                  ? new WorldCanonicalInstancePreparationService(
+                      repository, fresh, recovery, world.firstWalk())
+                  : new WorldCanonicalInstancePreparationService(
+                      repository, fresh, recovery, world.installationRegistry());
           var result = new AtomicReference<WorldCanonicalInstancePreparation.Result>();
           var ownerRefusal = new AtomicReference<RuntimeException>();
           var recovering = new AtomicBoolean();
@@ -956,9 +981,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               admissionOwner == null
                   ? null
                   : new WorldCanonicalInitialAdmissionHoldOwner(
-                      new WorldCanonicalInitialAdmissionHoldRepository(
-                          world.dsl(), world.manager(), association, lifecycleRepository),
-                      canonicalOwnerReadClient);
+                      world.holds(association, lifecycleRepository), canonicalOwnerReadClient);
           var terminalReadbackFault = new ActivationTerminalReadbackFault();
           var activationTransactionFault =
               activationFailure == ActivationFailure.NONE
@@ -971,8 +994,11 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                   activationTransactionFault == null ? world.manager() : activationTransactionFault,
                   lifecycleRepository);
           var activationService =
-              new WorldCanonicalInstanceActivationService(
-                  activationRepository, world.installationRegistry());
+              firstWalk
+                  ? new WorldCanonicalInstanceActivationService(
+                      activationRepository, world.firstWalk())
+                  : new WorldCanonicalInstanceActivationService(
+                      activationRepository, world.installationRegistry());
           var acquiredActivationProtection =
               new AtomicReference<AccountStartSessionActivationProtectionEvidence>();
           var accountProtectionRowsAfterAcquisition =
@@ -1135,26 +1161,40 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                         .startLocation());
             assertThat(prepared.runtimeRoomInstanceId()).isPositive();
             assertThat(prepared.runtimeRoomInstanceId()).isGreaterThan(127L);
-            assertThat(
-                    world
-                        .dsl()
-                        .fetchSingle(
-                            "SELECT s.required_owners="
-                                + "world_runtime_required_owners(r.artifact_bytes)"
-                                + " AND s.registry_revision=c.revision"
-                                + " AND s.artifact_digest=r.artifact_digest"
-                                + " AND jsonb_array_length(s.required_owners)=1"
-                                + " AND s.required_owners->0->>'ownerId'='world-management-service'"
-                                + " FROM world_runtime_required_owner_snapshot s"
-                                + " JOIN world_runtime_installation_current c"
-                                + " ON c.target_namespace=s.target_namespace"
-                                + " JOIN world_runtime_installation_registration r ON r.revision=c.revision"
-                                + " WHERE s.canonical_game_instance_id=?",
-                            input.canonicalGameInstanceId())
-                        .get(0, Boolean.class))
-                .as(
-                    "complete exact synthetic installation owner fixture frozen before materialization")
-                .isTrue();
+            if (firstWalk) {
+              assertThat(rows(world.dsl(), "world_runtime_required_owner_snapshot"))
+                  .isEqualTo(Map.of("world_runtime_required_owner_snapshot", List.of()));
+              assertThat(
+                      world
+                          .dsl()
+                          .fetchSingle(
+                              "SELECT launch_mode FROM world_runtime_instance_launch_mode"
+                                  + " WHERE canonical_game_instance_id=?",
+                              input.canonicalGameInstanceId())
+                          .get(0, String.class))
+                  .isEqualTo("FIRST_WALK");
+            } else {
+              assertThat(
+                      world
+                          .dsl()
+                          .fetchSingle(
+                              "SELECT s.required_owners="
+                                  + "world_runtime_required_owners(r.artifact_bytes)"
+                                  + " AND s.registry_revision=c.revision"
+                                  + " AND s.artifact_digest=r.artifact_digest"
+                                  + " AND jsonb_array_length(s.required_owners)=1"
+                                  + " AND s.required_owners->0->>'ownerId'='world-management-service'"
+                                  + " FROM world_runtime_required_owner_snapshot s"
+                                  + " JOIN world_runtime_installation_current c"
+                                  + " ON c.target_namespace=s.target_namespace"
+                                  + " JOIN world_runtime_installation_registration r ON r.revision=c.revision"
+                                  + " WHERE s.canonical_game_instance_id=?",
+                              input.canonicalGameInstanceId())
+                          .get(0, Boolean.class))
+                  .as(
+                      "complete exact synthetic installation owner fixture frozen before materialization")
+                  .isTrue();
+            }
             var after = rows(world.dsl(), worldBefore.keySet().toArray(String[]::new));
             var protectedAccount =
                 rows(issuer.sourceDsl(), accountBefore.keySet().toArray(String[]::new));
@@ -1842,6 +1882,33 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                   abortCanonicalInitialAdmission,
                   createdPublication.get());
             }
+            if (firstWalk) {
+              var registry = world.firstWalk();
+              var registered = registry.current().identity();
+              assertThat(
+                      lifecycleRepository
+                          .readFirstWalk(activeReadRequest, world.guard())
+                          .orElseThrow()
+                          .requireActive()
+                          .identity())
+                  .isEqualTo(registered);
+              registry.revoke(registered.revision(), registered.digest());
+              assertThatThrownBy(
+                      () -> lifecycleRepository.readFirstWalk(activeReadRequest, world.guard()))
+                  .isInstanceOf(
+                      WorldRuntimeInstallationRegistry.RegistryUnavailableException.class);
+              // Historical terminals stay readable; they authorize nothing new.
+              assertThat(worldProtectedActivation.activate(activationInput).canonicalBytes())
+                  .containsExactly(activationTerminal.canonicalBytes());
+              assertThat(service.recoverExactTerminal(identity.get())).isPresent();
+              var next = registry.register(firstWalkArtifact(UUID.randomUUID()));
+              assertThat(
+                      lifecycleRepository
+                          .readFirstWalk(activeReadRequest, world.guard())
+                          .orElseThrow()
+                          .identity())
+                  .isEqualTo(next.identity());
+            }
             // Current Game Session association remains STARTING; this is not admission or delivery.
           } finally {
             logCompositionTiming(compositionStartedNanos, "cleanup-start");
@@ -1913,9 +1980,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             association,
             active.lifecycleEpoch(),
             "controlled-canonical-admission-" + UUID.randomUUID());
-    var repository =
-        new WorldCanonicalInitialAdmissionHoldRepository(
-            world.dsl(), world.manager(), associationRepository, lifecycleRepository);
+    var repository = world.holds(associationRepository, lifecycleRepository);
     // This is a controlled World-boundary response source. The composition has no real
     // Game Session canonical-admission owner producer or pointer to claim here.
     var observedProof = new AtomicReference<GameSessionCanonicalInitialAdmissionOwnerProof>();
@@ -1936,8 +2001,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     assertThat(owner.acquire(request, lifecycleRequest)).isEqualTo(identity);
     var restartedOwner =
         new WorldCanonicalInitialAdmissionHoldOwner(
-            new WorldCanonicalInitialAdmissionHoldRepository(
-                world.dsl(), world.manager(), associationRepository, lifecycleRepository),
+            world.holds(associationRepository, lifecycleRepository),
             ignored -> {
               throw new AssertionError("Identity reconstruction must not read Game Session");
             });
@@ -2054,9 +2118,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       var lifecycle =
           new WorldCanonicalInstanceLifecycleReadRepository(
               world.dsl(), world.manager(), associations);
-      var holds =
-          new WorldCanonicalInitialAdmissionHoldRepository(
-              world.dsl(), world.manager(), associations, lifecycle);
+      var holds = world.holds(associations, lifecycle);
       var owner = new WorldCanonicalInitialAdmissionHoldOwner(holds, client);
       var settled = new AtomicReference<GameSessionCanonicalInitialAdmissionOwnerProof>();
       var visited = new java.util.ArrayList<WorldCanonicalInitialAdmissionHold.HoldIdentity>();
@@ -3420,12 +3482,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           var lifecycleRepository =
               new WorldCanonicalInstanceLifecycleReadRepository(
                   world.dsl(), world.manager(), associationRepository);
-          var holdRepository =
-              new WorldCanonicalInitialAdmissionHoldRepository(
-                  world.dsl(), world.manager(), associationRepository, lifecycleRepository);
-          var locationRepository =
-              new WorldCanonicalInitialPlayerLocationRepository(
-                  world.dsl(), world.manager(), lifecycleRepository);
+          var holdRepository = world.holds(associationRepository, lifecycleRepository);
+          var locationRepository = world.locations(lifecycleRepository);
           var entityReceiptClient =
               new EntityPreseededActorAssignmentReceiptClient(
                   entityEndpoints,
@@ -3630,14 +3688,24 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         var gsEndpoints = new ServiceEndpointsProperties();
         gsEndpoints.setGameSessionService("127.0.0.1:" + receiver.getPort());
         try (var movement =
-            CanonicalInitialPlayerLocationManualFactory.createMovement(
-                NAMESPACE,
-                world.dsl(),
-                world.manager(),
-                worldLocationOwner,
-                gsEndpoints,
-                pki.client("world-management-service"),
-                channels)) {
+            world.firstWalk() == null
+                ? CanonicalInitialPlayerLocationManualFactory.createMovement(
+                    NAMESPACE,
+                    world.dsl(),
+                    world.manager(),
+                    worldLocationOwner,
+                    gsEndpoints,
+                    pki.client("world-management-service"),
+                    channels)
+                : CanonicalInitialPlayerLocationManualFactory.createFirstWalkMovement(
+                    NAMESPACE,
+                    world.dsl(),
+                    world.manager(),
+                    world.firstWalk(),
+                    worldLocationOwner,
+                    gsEndpoints,
+                    pki.client("world-management-service"),
+                    channels)) {
           var movementReceiver = server("world-management-service", pki, movement);
           try {
             var worldEndpoints = new ServiceEndpointsProperties();
@@ -3693,7 +3761,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             "SHARED");
     var characterId = UUID.fromString(placement.getCharacterUuid());
     var actor = new WorldPlayerMovementRepository.Actor(scope, characterId);
-    var movement = new WorldPlayerMovementRepository(world.dsl(), world.manager());
+    var movement = world.movement();
     var startingLocation = movement.readCurrentLocation(actor).orElseThrow();
     assertThat(startingLocation.operationalRegionId()).isEqualTo(regionId);
     assertThat(startingLocation.lifecycleEpoch()).isEqualTo(placement.getActiveLifecycleEpoch());
@@ -3886,6 +3954,17 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("World movement effect differs");
     assertThat(movement.read(actor)).contains(current);
+    if (world.firstWalk() != null) {
+      var registered = world.firstWalk().current().identity();
+      world.firstWalk().revoke(registered.revision(), registered.digest());
+      assertThat(movement.commit(move).destination())
+          .as("the exact retained MOVE stays readable")
+          .isEqualTo(current);
+      assertThatThrownBy(() -> movement.commit(conflictingReplay))
+          .as("a new MOVE needs a current registration")
+          .isInstanceOf(WorldRuntimeInstallationRegistry.RegistryUnavailableException.class);
+      world.firstWalk().register(firstWalkArtifact(UUID.randomUUID()));
+    }
   }
 
   private static <T> T commitMovementBehindLifecycleGate(
@@ -4081,9 +4160,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       var lifecycleRepository =
           new WorldCanonicalInstanceLifecycleReadRepository(
               world.dsl(), world.manager(), associationRepository);
-      var locationRepository =
-          new WorldCanonicalInitialPlayerLocationRepository(
-              world.dsl(), world.manager(), lifecycleRepository);
+      var locationRepository = world.locations(lifecycleRepository);
       try (var createdClient =
               new EntityPlayerCreatedActorPlacementReceiptClient(
                   endpoints,
@@ -4100,8 +4177,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             new CanonicalInitialPlayerLocationService(
                 NAMESPACE,
                 associationRepository,
-                new WorldCanonicalInitialAdmissionHoldRepository(
-                    world.dsl(), world.manager(), associationRepository, lifecycleRepository),
+                world.holds(associationRepository, lifecycleRepository),
                 locationRepository,
                 gsOwnerClient,
                 ignored -> {
@@ -4563,16 +4639,21 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .build();
   }
 
-  private static WorldCanonicalInstancePreparation.Input preparationInputs(
+  /** One authored graph committed, frozen and published through World's own owners. */
+  record PublishedWorld(
+      AuthoredWorldSourceEvidence source,
+      WorldAuthoredSourceIntakeReceipt intake,
+      WorldAuthoredVersionIdentityReceipt version,
+      WorldCanonicalFrozenTopology captured,
+      RealmPolicyPublishedEvidence.PublishedSet publishedSet) {}
+
+  static PublishedWorld publishWorld(
       Database world,
-      Database gs,
-      StartSessionPostAuthorizationExecutionTuple tuple,
-      GameSessionStartSessionOperatorAttemptRepository.AttemptClaim claim,
-      UUID tenant,
-      boolean playerCreatedPlacement,
-      AtomicReference<RealmPolicyPublishedEvidence.PublishedSet> createdPublication,
-      AuthoredWorldSourceEvidence source)
+      UUID publicationActorId,
+      AuthoredWorldSourceEvidence source,
+      String characterCreationPolicy)
       throws Exception {
+    UUID tenant = source.canonicalTenantId();
     var intakeRepository = new WorldAuthoredSourceIntakeRepository(world.dsl());
     var versionRepository = new WorldAuthoredVersionIdentityRepository(world.dsl());
     var intake =
@@ -4606,7 +4687,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     // The earlier Draft/publication issuer is controlled, not this proof's Account StartSession
     // authority. World graph application, qualified first freeze, terminal, and selector readback
     // below use their actual current owners.
-    var application = application(plan);
+    var application = application(plan, publicationActorId);
     var applied =
         new WorldDraftGraphApplicationService(
                 applications,
@@ -4757,6 +4838,63 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 .readCommitted(captureRequest)
                 .orElseThrow());
 
+    // The published policy only takes its public realm values from this request.
+    var catalogRequest =
+        new CreateCanonicalRealmCatalogRequest(
+            UUID.randomUUID(),
+            NAMESPACE,
+            tenant,
+            source.operationId(),
+            source.worldSlug(),
+            source.worldDisplayName(),
+            true,
+            true,
+            "SHARED",
+            characterCreationPolicy,
+            null,
+            null);
+    var publishedSet =
+        publishedSet(
+            catalogRequest,
+            source,
+            version.canonicalVersionId(),
+            42L,
+            publicationId,
+            "controlled-immutable-release",
+            "controlled-generation-free",
+            2L,
+            selector,
+            inventoryEvidence);
+    assertThat(
+            GameDesignPublicationOperationBinding.fromStored(publishedSet.operationBytes())
+                .account()
+                .canonicalBytes())
+        .containsExactly(publicationAccountBinding.canonicalBytes());
+    commitControlledPublicationTerminal(world, publishedSet);
+    return new PublishedWorld(source, intake, version, captured, publishedSet);
+  }
+
+  private static WorldCanonicalInstancePreparation.Input preparationInputs(
+      Database world,
+      Database gs,
+      StartSessionPostAuthorizationExecutionTuple tuple,
+      GameSessionStartSessionOperatorAttemptRepository.AttemptClaim claim,
+      UUID tenant,
+      boolean playerCreatedPlacement,
+      AtomicReference<RealmPolicyPublishedEvidence.PublishedSet> createdPublication,
+      AuthoredWorldSourceEvidence source)
+      throws Exception {
+    var published =
+        publishWorld(
+            world,
+            UUID.randomUUID(),
+            source,
+            playerCreatedPlacement ? "PLAYER_CREATED" : "PRESEEDED_ONLY");
+    var intake = published.intake();
+    var version = published.version();
+    var captured = published.captured();
+    var publishedSet = published.publishedSet();
+    if (playerCreatedPlacement) createdPublication.set(publishedSet);
     var gsSources = new GameSessionAuthoredWorldSourceRepository(gs.dsl());
     var gsReceipt =
         Objects.requireNonNull(
@@ -4785,25 +4923,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             playerCreatedPlacement ? "PLAYER_CREATED" : "PRESEEDED_ONLY",
             null,
             null);
-    var publishedSet =
-        publishedSet(
-            catalogRequest,
-            source,
-            version.canonicalVersionId(),
-            42L,
-            publicationId,
-            "controlled-immutable-release",
-            "controlled-generation-free",
-            2L,
-            selector,
-            inventoryEvidence);
-    if (playerCreatedPlacement) createdPublication.set(publishedSet);
-    assertThat(
-            GameDesignPublicationOperationBinding.fromStored(publishedSet.operationBytes())
-                .account()
-                .canonicalBytes())
-        .containsExactly(publicationAccountBinding.canonicalBytes());
-    commitControlledPublicationTerminal(world, publishedSet);
     var catalog = new GameSessionCanonicalRealmCatalogRepository(gs.dsl());
     var preparedCatalog = catalog.prepareInitialPublicProduction(catalogRequest, publishedSet);
     gs.write().executeWithoutResult(s -> catalog.createInitialPublicProduction(preparedCatalog));
@@ -4923,7 +5042,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         WorldCanonicalInstanceTopologyPlan.create(captured));
   }
 
-  private static WorldDraftDesignDigestServiceImpl digestService(DSLContext dsl) {
+  static WorldDraftDesignDigestServiceImpl digestService(DSLContext dsl) {
     return new WorldDraftDesignDigestServiceImpl(
         new RegionRepository(dsl),
         new ZoneRepository(dsl),
@@ -5102,7 +5221,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     return new DataSourceTransactionManager(Objects.requireNonNull(source.getTargetDataSource()));
   }
 
-  private static void shutdown(Server server) throws InterruptedException {
+  static void shutdown(Server server) throws InterruptedException {
     server.shutdownNow();
     assertThat(server.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
   }
@@ -5124,7 +5243,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .isZero();
   }
 
-  private static Map<String, List<String>> rows(DSLContext dsl, String... tables) {
+  static Map<String, List<String>> rows(DSLContext dsl, String... tables) {
     var result = new TreeMap<String, List<String>>();
     for (String table : tables)
       result.put(
@@ -5148,7 +5267,12 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     return (CharacterRepository) proxy.getProxy();
   }
 
-  private static Database database(PostgreSQLContainer<?> postgres, String service, boolean saga) {
+  static Database database(PostgreSQLContainer<?> postgres, String service, boolean saga) {
+    return database(postgres, service, saga, false);
+  }
+
+  static Database database(
+      PostgreSQLContainer<?> postgres, String service, boolean saga, boolean firstWalk) {
     String schema = "original_prepare_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
@@ -5193,7 +5317,12 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       write.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
       var dsl = DSL.using(new TransactionAwareDataSourceProxy(ownerSource), SQLDialect.POSTGRES);
       WorldRuntimeInstallationRegistry installation = null;
-      if ("world-management-service".equals(service)) {
+      WorldFirstWalkInstallationRegistry firstWalkRegistry = null;
+      if (firstWalk) {
+        firstWalkRegistry =
+            new WorldFirstWalkInstallationRegistry(dsl, manager, NAMESPACE, FIRST_WALK_WORLD);
+        firstWalkRegistry.register(firstWalkArtifact(UUID.randomUUID()));
+      } else if ("world-management-service".equals(service)) {
         // This is a stipulated one-workload installation solely for this receiving-owner proof.
         // Real Account/GS/mTLS behavior remains exercised independently; none supplies global
         // installed membership, deployment completeness or production source custody.
@@ -5226,7 +5355,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                     });
         installation.register();
       }
-      return new Database(schema, dsl, manager, write, installation, pool);
+      return new Database(schema, dsl, manager, write, installation, firstWalkRegistry, pool);
     } catch (RuntimeException | Error failure) {
       try {
         DSL.using(source, SQLDialect.POSTGRES)
@@ -5337,14 +5466,65 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     return JSON.writeValueAsBytes(artifact);
   }
 
-  private record Database(
+  // The World process named by the controlled synthetic first-walk observation.
+  private static final WorldFirstWalkInstallationArtifact.Installation FIRST_WALK_WORLD =
+      new WorldFirstWalkInstallationArtifact.Installation(
+          new WorldFirstWalkInstallationArtifact.Scope(
+              UUID.fromString("00000000-0000-0000-0000-00000000000c"),
+              UUID.fromString("00000000-0000-0000-0000-00000000000d"),
+              "controlled-generation"),
+          UUID.fromString("00000000-0000-0000-0000-000000000071"),
+          "registry/world-management-service@sha256:" + "a".repeat(64),
+          UUID.fromString("00000000-0000-0000-0000-0000000001f4"));
+
+  private static byte[] firstWalkArtifact(UUID artifactId) {
+    try (var input =
+        WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.class
+            .getResourceAsStream("/controlled-first-walk-installation.json")) {
+      var root = (ObjectNode) JSON.readTree(input);
+      root.put("artifactId", artifactId.toString());
+      return Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(root));
+    } catch (IOException unreadable) {
+      throw new java.io.UncheckedIOException(unreadable);
+    }
+  }
+
+  record Database(
       String schema,
       DSLContext dsl,
       DataSourceTransactionManager manager,
       TransactionTemplate write,
       WorldRuntimeInstallationRegistry installationRegistry,
+      WorldFirstWalkInstallationRegistry firstWalk,
       HikariDataSource pool)
       implements AutoCloseable {
+    WorldFirstWalkConsumerGuard guard() {
+      return new WorldFirstWalkConsumerGuard(firstWalk);
+    }
+
+    WorldCanonicalInitialAdmissionHoldRepository holds(
+        WorldCanonicalInstanceAssociationRepository associations,
+        WorldCanonicalInstanceLifecycleReadRepository lifecycle) {
+      return firstWalk == null
+          ? new WorldCanonicalInitialAdmissionHoldRepository(dsl, manager, associations, lifecycle)
+          : WorldCanonicalInitialAdmissionHoldRepository.forFirstWalk(
+              dsl, manager, associations, lifecycle, guard());
+    }
+
+    WorldCanonicalInitialPlayerLocationRepository locations(
+        WorldCanonicalInstanceLifecycleReadRepository lifecycle) {
+      return firstWalk == null
+          ? new WorldCanonicalInitialPlayerLocationRepository(dsl, manager, lifecycle)
+          : WorldCanonicalInitialPlayerLocationRepository.forFirstWalk(
+              dsl, manager, lifecycle, guard());
+    }
+
+    WorldPlayerMovementRepository movement() {
+      return firstWalk == null
+          ? new WorldPlayerMovementRepository(dsl, manager)
+          : WorldPlayerMovementRepository.forFirstWalk(dsl, manager, guard());
+    }
+
     @Override
     public void close() {
       try (HikariDataSource ownedPool = pool) {
@@ -5746,7 +5926,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .setScopeId(regionId.toString());
   }
 
-  private static AuthoredWorldSourceEvidence controlledSource(String label, UUID canonicalTenant) {
+  static AuthoredWorldSourceEvidence controlledSource(String label, UUID canonicalTenant) {
     UUID registration = UUID.randomUUID();
     UUID operation = UUID.randomUUID();
     String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
@@ -5785,10 +5965,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             "NEW_GAME_ROW"));
   }
 
-  private static WorldDraftGraphApplication application(WorldDraftTopologyCommitPlan plan) {
+  private static WorldDraftGraphApplication application(
+      WorldDraftTopologyCommitPlan plan, UUID actorId) {
     UUID operationId = UUID.randomUUID();
     UUID authorizationFenceId = UUID.randomUUID();
-    UUID actorId = UUID.randomUUID();
     DraftCommitBinding binding = plan.binding();
     byte[] accountBytes =
         new DraftAuthorizationFenceBinding(
@@ -6147,10 +6327,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     return committed;
   }
 
-  private static net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence
-      completeBinding(
-          net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence descriptor,
-          RealmPolicyPublishedEvidence.PublishedSet publishedSet) {
+  static net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence completeBinding(
+      net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence descriptor,
+      RealmPolicyPublishedEvidence.PublishedSet publishedSet) {
     var terminal =
         GameDesignPublicationTerminalEvidence.fromStored(publishedSet.terminalEvidenceBytes());
     var release = terminal.releaseContent();
@@ -6195,18 +6374,18 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         descriptor, evidence);
   }
 
-  private static void pinLaunch(
-      DSLContext dsl,
-      TransactionTemplate transactions,
-      StartSessionPostAuthorizationExecutionTuple tuple,
-      AuthoredWorldSourceEvidence source,
-      RealmPolicyPublishedEvidence.PublishedSet publishedSet,
-      CompleteLaunchBindingEvidence binding,
-      GameSessionStartSessionOperatorAttemptRepository.AttemptClaim claim,
-      WorldAuthoredSourceIntakeReceipt intake) {
-    var attempts = new GameSessionStartSessionOperatorAttemptRepository(dsl, Duration.ofMinutes(5));
-    var selections = new GameSessionStartSessionTemplateAssociationRepository(dsl, attempts);
-    var descriptors = new GameSessionStartSessionLaunchDescriptorRepository(dsl, selections);
+  /**
+   * Game Design's configured template selection for one published world, as its reader sends it.
+   */
+  static net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence.Result
+      templateRead(
+          net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
+                  .Request
+              request,
+          AuthoredWorldSourceEvidence source,
+          RealmPolicyPublishedEvidence.PublishedSet publishedSet,
+          WorldAuthoredSourceIntakeReceipt intake,
+          AuthoredWorldLaunchDescriptorEvidence descriptor) {
     var terminal =
         GameDesignPublicationTerminalEvidence.fromStored(publishedSet.terminalEvidenceBytes());
     var release = terminal.releaseContent();
@@ -6229,7 +6408,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
             .Association(
             source.canonicalTenantId(),
-            binding.descriptor().gameTemplateId(),
+            descriptor.gameTemplateId(),
             publishedSet.target().canonicalVersionId(),
             publishedSet.sourceCommitId(),
             publishedSet.publishWorkflowId(),
@@ -6249,14 +6428,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 .ByIdReadRequest(
                 1,
                 source.targetNamespace(),
-                id("world-source-read:" + tuple.controlPlaneRequestId()),
+                id("world-source-read:" + descriptor.controlPlaneRequestId()),
                 worldRequest.intakeRequestId(),
                 source.canonicalTenantId()),
             receipt);
     var proto =
         net.firedevops.firemud.gamedesign.v1.PublishedReleaseBundle.newBuilder()
-            .setId(binding.descriptor().releaseBundleId())
-            .setVersionId(binding.descriptor().versionId())
+            .setId(descriptor.releaseBundleId())
+            .setVersionId(descriptor.versionId())
             .setVersionNumber(release.versionNumber())
             .setAttestationSchemaVersion(release.attestationSchemaVersion())
             .setPublishWorkflowId(release.publishWorkflowId())
@@ -6280,6 +6459,23 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             item.setAbilitySchemaDigest(participant.abilitySchemaDigest());
           proto.addParticipantDigests(item);
         });
+    return new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
+        .Result(
+        request, selected, proto.build(), world, publishedSet.publicationVersionStateEpoch());
+  }
+
+  private static void pinLaunch(
+      DSLContext dsl,
+      TransactionTemplate transactions,
+      StartSessionPostAuthorizationExecutionTuple tuple,
+      AuthoredWorldSourceEvidence source,
+      RealmPolicyPublishedEvidence.PublishedSet publishedSet,
+      CompleteLaunchBindingEvidence binding,
+      GameSessionStartSessionOperatorAttemptRepository.AttemptClaim claim,
+      WorldAuthoredSourceIntakeReceipt intake) {
+    var attempts = new GameSessionStartSessionOperatorAttemptRepository(dsl, Duration.ofMinutes(5));
+    var selections = new GameSessionStartSessionTemplateAssociationRepository(dsl, attempts);
+    var descriptors = new GameSessionStartSessionLaunchDescriptorRepository(dsl, selections);
     var initialRequest =
         new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
             .Request(
@@ -6291,14 +6487,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             claim.ownerFence(),
             new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
                 .InitialConfigured());
-    var initial =
-        new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
-            .Result(
-            initialRequest,
-            selected,
-            proto.build(),
-            world,
-            publishedSet.publicationVersionStateEpoch());
+    var initial = templateRead(initialRequest, source, publishedSet, intake, binding.descriptor());
+    var selected = initial.association();
     transactions.execute(status -> selections.pinInitialOrValidateExactReplay(claim, initial));
     var replayRequest =
         new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
@@ -6315,9 +6505,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 selected.selectedCommitId(),
                 selected.publishWorkflowId(),
                 selected.associationDigest()));
-    var replay =
-        new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
-            .Result(replayRequest, selected, proto.build(), world, initial.phaseEpoch());
+    var replay = templateRead(replayRequest, source, publishedSet, intake, binding.descriptor());
     var resolved =
         new net.firedevops.firemud.common.gamedesign.StartSessionLaunchDescriptorGrpcCodec.Resolved(
             replay,

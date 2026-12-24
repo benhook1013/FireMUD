@@ -253,11 +253,34 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
   private final TransactionTemplate writeTransaction;
   private final WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository;
   private final WorldPlayerMovementRepository movementRepository;
+  private final WorldFirstWalkConsumerGuard firstWalk;
 
   public WorldCanonicalInitialPlayerLocationRepository(
       DSLContext dsl,
       PlatformTransactionManager transactionManager,
       WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository) {
+    this(dsl, transactionManager, lifecycleRepository, null);
+  }
+
+  /** First-walk composition: a new placement also requires the current registration. */
+  static WorldCanonicalInitialPlayerLocationRepository forFirstWalk(
+      DSLContext dsl,
+      PlatformTransactionManager transactionManager,
+      WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository,
+      WorldFirstWalkConsumerGuard firstWalk) {
+    return new WorldCanonicalInitialPlayerLocationRepository(
+        dsl,
+        transactionManager,
+        lifecycleRepository,
+        Objects.requireNonNull(firstWalk, "firstWalk"));
+  }
+
+  private WorldCanonicalInitialPlayerLocationRepository(
+      DSLContext dsl,
+      PlatformTransactionManager transactionManager,
+      WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository,
+      WorldFirstWalkConsumerGuard firstWalk) {
+    this.firstWalk = firstWalk;
     this.dsl = Objects.requireNonNull(dsl, "dsl");
     this.lifecycleRepository = Objects.requireNonNull(lifecycleRepository, "lifecycleRepository");
     PlatformTransactionManager manager =
@@ -631,6 +654,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
       requireSameOperationBinding(prior, request);
       return true;
     }
+    if (firstWalk != null) firstWalk.requireCurrentForWrite(parsed.canonicalGameInstanceId());
     if (parsed.fixturePlacement() != null
         && dsl.fetchOne(
                 "SELECT 1 FROM world_canonical_initial_player_location_operation "

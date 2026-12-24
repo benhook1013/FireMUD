@@ -1,7 +1,11 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationSettlementClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationSettlementInput;
 import net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminal;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstancePreparation.Input;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstancePreparation.Result;
@@ -26,6 +30,8 @@ public final class WorldCanonicalInstancePreparationService {
   private final OriginalOperationCommitAuthorityVerifier originalOperationVerifier;
   private final OriginalOperationRecoveryVerifier recoveryVerifier;
   private final WorldRuntimeInstallationRegistry installationRegistry;
+  private final AccountStartSessionWorldParticipationSettlementClient settlement;
+  private final WorldFirstWalkInstallationRegistry firstWalkRegistry;
 
   /** Constructs the production-safe default: all attempts fail closed. */
   public WorldCanonicalInstancePreparationService(
@@ -35,7 +41,8 @@ public final class WorldCanonicalInstancePreparationService {
         null,
         WorldCanonicalInstancePreparationService::denyRecoveryByDefault,
         null,
-        true);
+        null,
+        null);
   }
 
   /** Retained legacy constructor; an untyped verifier cannot authorize a fresh execution. */
@@ -46,7 +53,8 @@ public final class WorldCanonicalInstancePreparationService {
         null,
         WorldCanonicalInstancePreparationService::denyRecoveryByDefault,
         null,
-        true);
+        null,
+        null);
     Objects.requireNonNull(verifier, "verifier");
   }
 
@@ -59,7 +67,8 @@ public final class WorldCanonicalInstancePreparationService {
         Objects.requireNonNull(verifier, "verifier"),
         WorldCanonicalInstancePreparationService::denyRecoveryByDefault,
         null,
-        true);
+        null,
+        null);
   }
 
   /**
@@ -70,7 +79,7 @@ public final class WorldCanonicalInstancePreparationService {
       WorldCanonicalInstancePreparationRepository repository,
       CommitAuthorityVerifier verifier,
       OriginalOperationRecoveryVerifier recoveryVerifier) {
-    this(repository, null, recoveryVerifier, null, true);
+    this(repository, null, recoveryVerifier, null, null, null);
     Objects.requireNonNull(verifier, "verifier");
   }
 
@@ -79,7 +88,13 @@ public final class WorldCanonicalInstancePreparationService {
       WorldCanonicalInstancePreparationRepository repository,
       OriginalOperationCommitAuthorityVerifier verifier,
       OriginalOperationRecoveryVerifier recoveryVerifier) {
-    this(repository, Objects.requireNonNull(verifier, "verifier"), recoveryVerifier, null, true);
+    this(
+        repository,
+        Objects.requireNonNull(verifier, "verifier"),
+        recoveryVerifier,
+        null,
+        null,
+        null);
   }
 
   /** Explicit installation owner composition; all existing constructors remain default denied. */
@@ -93,7 +108,27 @@ public final class WorldCanonicalInstancePreparationService {
         Objects.requireNonNull(verifier, "verifier"),
         recoveryVerifier,
         Objects.requireNonNull(installationRegistry, "installationRegistry"),
-        true);
+        null,
+        null);
+  }
+
+  /**
+   * Explicit first-walk composition: it has no complete-installation path, and it settles the
+   * original Account participation of every preparation it commits.
+   */
+  public WorldCanonicalInstancePreparationService(
+      WorldCanonicalInstancePreparationRepository repository,
+      OriginalOperationCommitAuthorityVerifier verifier,
+      OriginalOperationRecoveryVerifier recoveryVerifier,
+      WorldFirstWalkInstallationRegistry firstWalkRegistry,
+      AccountStartSessionWorldParticipationSettlementClient settlement) {
+    this(
+        repository,
+        Objects.requireNonNull(verifier, "verifier"),
+        recoveryVerifier,
+        null,
+        Objects.requireNonNull(firstWalkRegistry, "firstWalkRegistry"),
+        Objects.requireNonNull(settlement, "settlement"));
   }
 
   private WorldCanonicalInstancePreparationService(
@@ -101,11 +136,12 @@ public final class WorldCanonicalInstancePreparationService {
       OriginalOperationCommitAuthorityVerifier originalOperationVerifier,
       OriginalOperationRecoveryVerifier recoveryVerifier,
       WorldRuntimeInstallationRegistry installationRegistry,
-      boolean ownerTypedConstructor) {
+      WorldFirstWalkInstallationRegistry firstWalkRegistry,
+      AccountStartSessionWorldParticipationSettlementClient settlement) {
     this.repository = Objects.requireNonNull(repository, "repository");
     this.installationRegistry = installationRegistry;
-    if (!ownerTypedConstructor)
-      throw new IllegalArgumentException("Constructor marker is required");
+    this.firstWalkRegistry = firstWalkRegistry;
+    this.settlement = settlement;
     this.originalOperationVerifier = originalOperationVerifier;
     this.recoveryVerifier = Objects.requireNonNull(recoveryVerifier, "recoveryVerifier");
   }
@@ -166,25 +202,68 @@ public final class WorldCanonicalInstancePreparationService {
     operationInput.requireMatches(input, input.gameSessionReadEvidence().targetNamespace());
     // This candidate only skips preflight, never Account authentication or the exact retained read.
     if (!repository.hasRetainedCommittedCandidate(input, operationInput)) {
-      requireInstallationRegistry();
-      installationRegistry.preflightLaunchOwners(input.canonicalGameInstanceId());
+      if (firstWalkRegistry != null) {
+        firstWalkRegistry.preflightFirstWalkLaunch(input.canonicalGameInstanceId());
+      } else {
+        requireInstallationRegistry();
+        installationRegistry.preflightLaunchOwners(input.canonicalGameInstanceId());
+      }
     }
     HeldCommitAuthority held =
         Objects.requireNonNull(
             originalOperationVerifier.verifyAndHold(input, operationInput),
             "Canonical preparation verifier returned no held commit authority");
+    final WorldCanonicalInstanceExecutionIdentity identity;
+    final Result prepared;
     try (held) {
       held.requireHeld();
-      held.executionIdentity()
-          .requireMatches(
-              input, operationInput, WorldCanonicalInstancePreparationRepository.inputJson(input));
+      identity = held.executionIdentity();
+      identity.requireMatches(
+          input, operationInput, WorldCanonicalInstancePreparationRepository.inputJson(input));
       Optional<Result> retained = repository.readRetainedCommittedResult(input, held);
       if (retained.isPresent()) {
-        return retained.orElseThrow();
+        prepared = retained.orElseThrow();
+      } else {
+        if (firstWalkRegistry != null) {
+          prepared =
+              firstWalkRegistry.withFirstWalkLaunch(
+                  input.canonicalGameInstanceId(), () -> repository.materialize(input, held));
+        } else {
+          requireInstallationRegistry();
+          prepared =
+              installationRegistry.withLaunchOwners(
+                  input.canonicalGameInstanceId(), () -> repository.materialize(input, held));
+        }
       }
-      requireInstallationRegistry();
-      return installationRegistry.withLaunchOwners(
-          input.canonicalGameInstanceId(), () -> repository.materialize(input, held));
+    }
+    if (settlement != null) {
+      settlePrepared(identity);
+    }
+    return prepared;
+  }
+
+  private void settlePrepared(WorldCanonicalInstanceExecutionIdentity identity) {
+    // Account independently calls the existing authenticated World terminal reader. No local
+    // return value, timeout, or installation CLOSE can substitute for this durable settlement.
+    var terminal =
+        recoverExactTerminal(identity)
+            .orElseThrow(() ->
+                new PreparationDeniedException("Exact World preparation terminal is unavailable"));
+    if (terminal.outcome() != WorldStartSessionExecutionTerminal.Outcome.COMMITTED) {
+      throw new PreparationDeniedException("World preparation has not committed");
+    }
+    var request =
+        new AccountStartSessionWorldParticipationSettlementInput(
+            identity.targetNamespace(),
+            UUID.randomUUID(),
+            identity.accountWorldParticipationId(),
+            identity.accountWorldParticipationFence());
+    var settled = settlement.settle(request);
+    if (settled == null
+        || !request.settlementRequestId().equals(settled.settlementRequestId())
+        || !Arrays.equals(terminal.canonicalBytes(), settled.terminal().canonicalBytes())) {
+      throw new PreparationDeniedException(
+          "Account settlement differs from exact World preparation");
     }
   }
 

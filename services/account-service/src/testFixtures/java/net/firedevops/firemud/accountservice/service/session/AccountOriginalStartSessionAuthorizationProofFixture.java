@@ -341,6 +341,30 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
         namespace);
   }
 
+  /** The actual closed ordinary-launch protection listener over this fixture's issuer and SQL. */
+  public io.grpc.Server launchProtectionServer(
+      String address,
+      javax.net.ssl.KeyManagerFactory keys,
+      javax.net.ssl.TrustManagerFactory trust,
+      net.firedevops.firemud.common.grpc.LoggingInterceptor logging,
+      net.firedevops.firemud.common.grpc.MetricsInterceptor metrics,
+      net.firedevops.firemud.common.grpc.TracingInterceptor tracing,
+      AccountOrdinaryDevLaunchProtectionRegistration.OwnerClients clients) {
+    return AccountOrdinaryDevLaunchProtectionRegistration.createUnstarted(
+        true,
+        namespace,
+        address,
+        keys,
+        trust,
+        logging,
+        metrics,
+        tracing,
+        accountSources.dsl,
+        accountSources.manager,
+        authorizationService,
+        clients);
+  }
+
   /** Existing fixture SQL context for independent test-only retained-row inspection. */
   public DSLContext sourceDsl() {
     return accountSources.dsl;

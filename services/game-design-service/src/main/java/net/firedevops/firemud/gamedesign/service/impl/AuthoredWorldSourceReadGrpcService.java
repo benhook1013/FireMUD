@@ -4,6 +4,7 @@ import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.sql.SQLException;
 import java.util.Optional;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
@@ -23,23 +24,39 @@ public final class AuthoredWorldSourceReadGrpcService
     extends AuthoredWorldSourceReadServiceGrpc.AuthoredWorldSourceReadServiceImplBase {
   private final GameAuthoredWorldSourceRepository authoredWorldSourceRepository;
   private final String workloadNamespace;
+  private final String readerService;
 
   public AuthoredWorldSourceReadGrpcService(
       GameAuthoredWorldSourceRepository authoredWorldSourceRepository,
       @Value("${firemud.grpc.workload-namespace:}") String workloadNamespace) {
+    this(authoredWorldSourceRepository, workloadNamespace, "world-management-service");
+  }
+
+  private AuthoredWorldSourceReadGrpcService(
+      GameAuthoredWorldSourceRepository authoredWorldSourceRepository,
+      String workloadNamespace,
+      String readerService) {
     this.authoredWorldSourceRepository = authoredWorldSourceRepository;
     this.workloadNamespace = workloadNamespace;
+    this.readerService = readerService;
+  }
+
+  /** The same exact read for Game Session, which intakes the source for one ordinary launch. */
+  static AuthoredWorldSourceReadGrpcService forOrdinaryLaunch(
+      GameAuthoredWorldSourceRepository authoredWorldSourceRepository) {
+    return new AuthoredWorldSourceReadGrpcService(
+        authoredWorldSourceRepository, DevOperatorAction.NAMESPACE, "game-session-service");
   }
 
   @Override
   public void resolveAuthoredWorldSource(
       ResolveAuthoredWorldSourceRequest request,
       StreamObserver<ResolveAuthoredWorldSourceResponse> responseObserver) {
-    if (SessionContext.hasAuthenticatedCallerContext() || !isWorldManagementPeer()) {
+    if (SessionContext.hasAuthenticatedCallerContext() || !isExpectedReader()) {
       responseObserver.onError(
           Status.PERMISSION_DENIED
               .withDescription(
-                  "Verified same-namespace World Management workload identity without caller "
+                  "Verified same-namespace " + readerService + " workload identity without caller "
                       + "context is required")
               .asRuntimeException());
       return;
@@ -136,12 +153,12 @@ public final class AuthoredWorldSourceReadGrpcService
     return null;
   }
 
-  private boolean isWorldManagementPeer() {
+  private boolean isExpectedReader() {
     GrpcPeerIdentity peer = GrpcPeerIdentity.current();
     return peer != null
         && GrpcPeerIdentity.isValidNamespace(workloadNamespace)
         && peer.uri()
-            .equals("spiffe://firemud/ns/" + workloadNamespace + "/sa/world-management-service");
+            .equals("spiffe://firemud/ns/" + workloadNamespace + "/sa/" + readerService);
   }
 
   static boolean hasConnectionFailureSqlState(Throwable failure) {

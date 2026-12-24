@@ -1,0 +1,287 @@
+package net.firedevops.firemud.gamesession.repository;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.lettuce.core.AclSetuserArgs;
+import io.lettuce.core.protocol.CommandType;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import net.firedevops.firemud.gamesession.client.GameLogicClient;
+import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
+import net.firedevops.firemud.gamesession.entity.GameplayCommand;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.RetainedMove;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.WorldReceipt;
+import net.firedevops.firemud.test.TestContainerImages;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
+import org.awaitility.Awaitility;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.BeanUtils;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+/**
+ * Drives the region executor over the real admission, movement ledger, PostgreSQL and Redis owners.
+ * World's movement answers and Game Logic's plan are controlled inputs.
+ */
+@Testcontainers
+class OrdinaryFirstWalkRegionExecutorIntegrationTest
+    extends CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSupport {
+  private static final long FROM_ROOM = 101;
+  private static final long TO_ROOM = 102;
+
+  @Container
+  private static final GenericContainer<?> REDIS =
+      new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
+
+  private final CanonicalWorldMovementClient world = mock(CanonicalWorldMovementClient.class);
+  private final GameLogicClient planner = mock(GameLogicClient.class);
+  private final Map<UUID, WorldReceipt> worldReceipts = new ConcurrentHashMap<>();
+  private final AtomicBoolean loseWorldAnswers = new AtomicBoolean();
+  private OriginalNewFinalAdmissionSource committed;
+  private CanonicalMovementBatchRepository batches;
+  private GameplayCommandRepository commands;
+
+  @Override
+  GenericContainer<?> redisContainer() {
+    return REDIS;
+  }
+
+  @BeforeEach
+  void admitOnePlayer() throws Exception {
+    // The pending-move script also deletes; the shared admission fixture never needs that.
+    admin.aclSetuser(
+        PRINCIPAL, new AclSetuserArgs().addCommand(CommandType.HDEL).addCommand(CommandType.DEL));
+    committed = commitOriginalForRegionProof();
+    batches = new CanonicalMovementBatchRepository(fixture.dsl());
+    commands = new GameplayCommandRepository(fixture.dsl());
+    when(world.readRoute(any(), any(), eq("north"), any()))
+        .thenReturn(
+            Optional.of(
+                CanonicalWorldMovementRoute.newBuilder()
+                    .setFromRoomInstanceId(FROM_ROOM)
+                    .setFromLocationVersion(4)
+                    .setToRoomInstanceId(TO_ROOM)
+                    .build()));
+    when(world.readRoute(any(), any(), eq("south"), any())).thenReturn(Optional.empty());
+    when(planner.planCanonicalMove(any(), any(), any())).thenReturn(TO_ROOM);
+    when(world.commit(any(), any()))
+        .thenAnswer(call -> {
+          RetainedMove move = call.getArgument(0);
+          worldReceipts.put(
+              move.root().effectId(),
+              new WorldReceipt(move.root().effectId(), move.root().requestDigest(), TO_ROOM, 5));
+          if (loseWorldAnswers.get()) throw new IllegalStateException("World answer was lost");
+          return worldReceipts.get(move.root().effectId());
+        });
+    when(world.readReceipt(any(), any()))
+        .thenAnswer(call -> {
+          RetainedMove move = call.getArgument(0);
+          if (loseWorldAnswers.get() && worldReceipts.containsKey(move.root().effectId())) {
+            throw new IllegalStateException("World is unavailable");
+          }
+          return Optional.ofNullable(worldReceipts.get(move.root().effectId()));
+        });
+  }
+
+  @Test
+  void executesOneQueuedMoveRefusesAnImpossibleOneAndStopsCleanly() {
+    var installation = regionBinding.installation();
+    assertThat(installation.evidence).isNotNull();
+    var moved = queue("move north");
+    try (var executor = executor(installation, () -> {})) {
+      assertThat(executor.running()).isFalse();
+      executor.start();
+      assertThat(executor.running()).isTrue();
+      awaitOutcome(moved, "APPLIED");
+      // No exit that way: the command is refused without effect and does not block the region.
+      var blocked = queue("move south");
+      awaitOutcome(blocked, "FAILED");
+      assertThat(reread(blocked).getGameplayResult()).isEqualTo("NOT_APPLIED");
+      executor.close();
+      assertThat(executor.running()).isFalse();
+      assertThatThrownBy(executor::start).isInstanceOf(IllegalStateException.class);
+
+      var late = queue("move north");
+      assertThat(reread(late).getExecutionOutcome()).isEqualTo("ACCEPTED");
+    }
+    verify(world, times(1)).commit(any(), any());
+    var status =
+        new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl())
+            .find(installation.source)
+            .orElseThrow();
+    assertThat(status.lastCommittedTickId()).isZero();
+    assertThat(status.executorFence()).isEqualTo(installation.status.executorFence());
+    // Nothing here released or renewed login's lease.
+    assertThat(admin.pttl(ascii(installation.grant.key()))).isBetween(1L, 30_000L);
+  }
+
+  @Test
+  void restartSettlesTheMoveThatWasPendingWithoutSendingItAgain() throws Exception {
+    var command = queue("move north");
+    loseWorldAnswers.set(true);
+    try (var executor = executor(regionBinding.installation(), () -> {})) {
+      executor.start();
+      Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> !worldReceipts.isEmpty());
+      executor.close();
+    }
+    assertThat(reread(command).getExecutionOutcome()).isEqualTo("STAGED");
+
+    // The new process owns a later fence through the existing transfer and new command objects.
+    admin.pexpire(ascii(regionBinding.installation().grant.key()), 0);
+    var successor = actualTransferHandoff();
+    assertThat(successor.status.executorFence())
+        .isGreaterThan(regionBinding.installation().status.executorFence());
+    loseWorldAnswers.set(false);
+    try (var executor = executor(successor, () -> {})) {
+      executor.start();
+      awaitOutcome(command, "APPLIED");
+    }
+    verify(world, times(1)).commit(any(), any());
+  }
+
+  @Test
+  void stopsWhenTheLeaseIsLostOrTheRegistrationIsRevoked() {
+    var installation = regionBinding.installation();
+    var registered = new AtomicBoolean(true);
+    assertThatThrownBy(() -> executor(installation, () -> answer(false)).start())
+        .isInstanceOf(StatusRuntimeException.class);
+    try (var executor = executor(installation, () -> answer(registered.get()))) {
+      executor.start();
+      registered.set(false);
+      awaitStopped(executor);
+    }
+    var worldUp = new AtomicBoolean(false);
+    try (var executor =
+        executor(
+            installation,
+            () -> {
+              if (!worldUp.getAndSet(false)) throw Status.UNAVAILABLE.asRuntimeException();
+            })) {
+      worldUp.set(true);
+      executor.start();
+      // An unanswered check is not a revocation, but no move runs on it either.
+      var waiting = queue("move north");
+      assertThat(executor.running()).isTrue();
+      assertThat(reread(waiting).getExecutionOutcome()).isEqualTo("ACCEPTED");
+    }
+    try (var executor = executor(installation, () -> {})) {
+      admin.pexpire(ascii(installation.grant.key()), 0);
+      assertThatThrownBy(executor::start).isInstanceOf(IllegalStateException.class);
+    }
+  }
+
+  @Test
+  void leaseExpiryStopsARunningExecutorAndOtherNamespacesRefuse() {
+    var installation = regionBinding.installation();
+    try (var executor = executor(installation, () -> {})) {
+      executor.start();
+      admin.pexpire(ascii(installation.grant.key()), 0);
+      awaitStopped(executor);
+    }
+    assertThatThrownBy(() -> executor("dev", installation, () -> {}))
+        .hasMessageContaining("only in playable-dev");
+    verify(world, times(0)).commit(any(), any());
+  }
+
+  private OrdinaryFirstWalkRegionExecutor executor(
+      Installation installation, Runnable requireRegistration) {
+    return executor("playable-dev", installation, requireRegistration);
+  }
+
+  private OrdinaryFirstWalkRegionExecutor executor(
+      String namespace, Installation installation, Runnable requireRegistration) {
+    var receiving =
+        new CanonicalMovementReceivingOwner(
+            "test",
+            reader(),
+            new CanonicalMovementExecutor(new CanonicalMovementRootRepository(fixture.dsl())),
+            planner,
+            world);
+    return new OrdinaryFirstWalkRegionExecutor(
+        namespace,
+        installation,
+        receiving,
+        new CanonicalMovementReceiptRecoveryOwner(batches, world),
+        batches,
+        commands,
+        builtInParser(),
+        requireRegistration,
+        Duration.ofMillis(100),
+        CLOCK);
+  }
+
+  private static TextCommandParser builtInParser() {
+    try {
+      return BeanUtils.instantiateClass(TextCommandParser.class.getDeclaredConstructor());
+    } catch (NoSuchMethodException missing) {
+      throw new AssertionError(missing);
+    }
+  }
+
+  private GameplayCommand queue(String text) {
+    var identity = committed.candidate().bindingIdentity();
+    var target = committed.candidate().targetEvidence();
+    var command = new GameplayCommand();
+    command.setCommandId("move-" + UUID.randomUUID());
+    command.setCommandName("MOVE");
+    command.setCommandText(text);
+    command.setSanitizedCommandText(text);
+    command.setTenantId(target.gameSessionTenantId());
+    command.setGameInstanceId(identity.runtimeGameInstanceId());
+    command.setSessionId(0L);
+    command.setAccountUuid(identity.accountId());
+    command.setRegionId(identity.regionId().toString());
+    command.setRegionEpoch(identity.regionEpoch().longValueExact());
+    command.setPlayableStateScope(identity.playableStateScope());
+    command.setWorldSlug(target.worldSlug());
+    command.setRealmSlug(target.realmSlug());
+    command.setPointerVersion(target.pointerVersion());
+    command.setExecutionOutcome("ACCEPTED");
+    command.setGameplayResult("PENDING");
+    command.setAcceptedAt(Instant.ofEpochMilli(CLOCK.millis()));
+    command.setOriginalMoveTransitionId(fixture.transitionId());
+    command.setOriginalMoveFinalSessionSha256(
+        committed.finalReceipt().orElseThrow().finalSessionSha256());
+    return commands.save(command);
+  }
+
+  private GameplayCommand reread(GameplayCommand command) {
+    return commands
+        .findByTenantIdAndGameInstanceIdAndCommandId(
+            command.getTenantId(), command.getGameInstanceId(), command.getCommandId())
+        .orElseThrow();
+  }
+
+  private void awaitOutcome(GameplayCommand command, String outcome) {
+    Awaitility.await()
+        .atMost(Duration.ofSeconds(20))
+        .untilAsserted(() -> assertThat(reread(command).getExecutionOutcome()).isEqualTo(outcome));
+  }
+
+  /** World's own answer for a registration that is, or no longer is, current. */
+  private static void answer(boolean current) {
+    if (!current) throw Status.FAILED_PRECONDITION.asRuntimeException();
+  }
+
+  private static void awaitStopped(OrdinaryFirstWalkRegionExecutor executor) {
+    Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> !executor.running());
+  }
+}

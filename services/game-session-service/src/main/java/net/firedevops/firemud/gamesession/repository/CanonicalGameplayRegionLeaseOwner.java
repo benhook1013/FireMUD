@@ -1549,6 +1549,40 @@ final class CanonicalGameplayRegionLeaseOwner {
     redisOwner.requireCurrent(installation.grant);
   }
 
+  /**
+   * The movement view of this owner's own live grant, available only after the installation's
+   * original transition has committed. It is the same grant and fence: nothing is acquired, renewed
+   * or transferred, and the ledger proves World, SQL and Redis currentness again on every use.
+   */
+  private Installation servingInstallation(Installation installation) {
+    requireNoAmbientTransaction();
+    var source = installation.source;
+    if (source.runOwnedFixture()) throw unavailable();
+    if (installation.evidence == null) return installation;
+    if (bindingInventory
+            .readRegionTransferOriginal(installation.transitionId, null)
+            .committedSource()
+        == null) {
+      throw unavailable();
+    }
+    var current =
+        statusRepository.find(source).orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+    requireCurrentSuccessorOwnerStatus(source, installation.status, current);
+    redisOwner.requireGrantScope(
+        installation.grant, source, current.regionEpoch(), runtimeIdentity);
+    redisOwner.requireCurrent(installation.grant);
+    return new Installation(
+        installation.transitionId,
+        installation.worldRequest,
+        null,
+        source,
+        installation.incarnation,
+        installation.preparation,
+        installation.grant,
+        current,
+        installation.completedTransfer);
+  }
+
   // The ordinary operation uses the existing private live grant, authored World currentness,
   // and an exact durable/physical ledger observation. It never renews admission.
   private CanonicalGameplayRegionExecutionCurrentness.Ledger observeOrdinaryMovementLedger(
@@ -2920,6 +2954,20 @@ final class CanonicalGameplayRegionLeaseOwner {
         CanonicalMovementBatchRepository.Batch expected,
         OperationDeadline deadline) {
       return owner.observeOrdinaryMovementLedger(this, batches, phase, expected, deadline);
+    }
+
+    /** See {@link CanonicalGameplayRegionLeaseOwner#servingInstallation}. */
+    Installation serving() {
+      return owner.servingInstallation(this);
+    }
+
+    /**
+     * True only when Redis positively answered that this exact grant is gone. An unreachable Redis
+     * throws instead: that proves neither possession nor loss.
+     */
+    boolean leaseLost() {
+      requireNoAmbientTransaction();
+      return owner.redisOwner.isLost(grant);
     }
 
     OperationDeadline movementDeadline() {

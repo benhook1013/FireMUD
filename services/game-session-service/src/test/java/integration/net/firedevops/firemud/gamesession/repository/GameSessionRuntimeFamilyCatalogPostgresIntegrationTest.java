@@ -539,7 +539,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1076",
               "1077",
               "1078",
-              "1079")) {
+              "1079",
+              "1090")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =

@@ -41,6 +41,8 @@ import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalInitialAdmissionHo
 import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalInitialAdmissionHoldIdentityResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalInitialAdmissionHoldStateRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalInitialAdmissionHoldStateResponse;
+import net.firedevops.firemud.worldmanagement.v1.SettleCanonicalInitialAdmissionHoldRequest;
+import net.firedevops.firemud.worldmanagement.v1.SettleCanonicalInitialAdmissionHoldResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -226,6 +228,53 @@ class WorldCanonicalInitialAdmissionHoldGrpcServiceTest {
     }
     verify(associations, times(2)).readOwnerAssociation(GAME_INSTANCE);
     verifyNoInteractions(owner);
+  }
+
+  @Test
+  void onlyTheOrdinaryPlayableDevBoundarySettlesAnAuthoredHoldFromTheOwnersOwnTerminalRead() {
+    var owner = mock(WorldCanonicalInitialAdmissionHoldOwner.class);
+    var associations = mock(WorldCanonicalInstanceAssociationRepository.class);
+    var authored = mock(WorldCanonicalInstanceAssociation.class);
+    var fixture = mock(WorldCanonicalInstanceAssociation.class);
+    when(fixture.isRunOwnedFixture()).thenReturn(true);
+    var hold = holdRequest("playable-dev");
+    var identity = new HoldIdentity(hold, HOLD_ID, HOLD_FENCE);
+    var request =
+        SettleCanonicalInitialAdmissionHoldRequest.newBuilder()
+            .setSettlementRequestId(READ_ID.toString())
+            .setHoldIdentityBytes(ByteString.copyFrom(identity.canonicalBytes()))
+            .build();
+    var gameSession = peer("game-session-service", "playable-dev");
+    var ordinary =
+        WorldCanonicalInitialAdmissionHoldGrpcService.forAuthored(
+            owner, associations, "playable-dev");
+
+    assertThat(callSettle(ordinary, request, peer("account-service", "playable-dev")).error)
+        .isEqualTo(Status.Code.PERMISSION_DENIED);
+    when(associations.readOwnerAssociation(GAME_INSTANCE))
+        .thenReturn(Optional.of(fixture), Optional.empty(), Optional.of(authored));
+    assertThat(callSettle(ordinary, request, gameSession).error)
+        .isEqualTo(Status.Code.FAILED_PRECONDITION);
+    assertThat(callSettle(ordinary, request, gameSession).error)
+        .isEqualTo(Status.Code.FAILED_PRECONDITION);
+    assertThat(
+            callSettle(
+                    new WorldCanonicalInitialAdmissionHoldGrpcService(owner, "playable-dev"),
+                    request,
+                    gameSession)
+                .error)
+        .isEqualTo(Status.Code.PERMISSION_DENIED);
+    verifyNoInteractions(owner);
+
+    // The hold must be retained, and a missing Game Session terminal leaves it as it was.
+    assertThat(callSettle(ordinary, request, gameSession).error).isEqualTo(Status.Code.NOT_FOUND);
+    when(owner.readIdentity(hold)).thenReturn(Optional.of(identity));
+    when(owner.settleFromAuthenticatedOwnerRead(identity))
+        .thenThrow(Status.UNAVAILABLE.asRuntimeException());
+    var unavailable = callSettle(ordinary, request, gameSession);
+    assertThat(unavailable.error).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(unavailable.value).isNull();
+    verify(owner).settleFromAuthenticatedOwnerRead(identity);
   }
 
   private static void assertFixtureAcquireRefused(
@@ -554,6 +603,15 @@ class WorldCanonicalInitialAdmissionHoldGrpcServiceTest {
       GrpcPeerIdentity peer) {
     Collector<AcquireCanonicalInitialAdmissionHoldResponse> response = new Collector<>();
     attach(peer, () -> service.acquireCanonicalInitialAdmissionHold(request, response));
+    return response;
+  }
+
+  private static Collector<SettleCanonicalInitialAdmissionHoldResponse> callSettle(
+      WorldCanonicalInitialAdmissionHoldGrpcService service,
+      SettleCanonicalInitialAdmissionHoldRequest request,
+      GrpcPeerIdentity peer) {
+    Collector<SettleCanonicalInitialAdmissionHoldResponse> response = new Collector<>();
+    attach(peer, () -> service.settleCanonicalInitialAdmissionHold(request, response));
     return response;
   }
 
