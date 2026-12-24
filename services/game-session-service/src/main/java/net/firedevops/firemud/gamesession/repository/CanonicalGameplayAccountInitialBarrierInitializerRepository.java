@@ -9,6 +9,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
@@ -25,8 +26,8 @@ import tools.jackson.databind.json.JsonMapper;
  * Unregistered SQL owner for a single original-attempt INITIAL account barrier target.
  *
  * <p>This owner serializes with account-wide acquisition through inventory-clock then existing
- * account-control locks. It never inserts missing account control and never changes Account token,
- * admission-lease, or finalization authority.
+ * account-control locks. Only the explicitly composed pristine installed fixture may materialize a
+ * previously absent account control.
  */
 final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
   private static final String CONTROL = "game_session_canonical_account_coverage_control";
@@ -40,19 +41,32 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
 
   private final DSLContext dsl;
   private final Clock clock;
+  private final boolean installedFixtureBirth;
 
   CanonicalGameplayAccountInitialBarrierInitializerRepository(DSLContext dsl) {
     this(dsl, Clock.systemUTC());
   }
 
   CanonicalGameplayAccountInitialBarrierInitializerRepository(DSLContext dsl, Clock clock) {
+    this(dsl, clock, false);
+  }
+
+  private CanonicalGameplayAccountInitialBarrierInitializerRepository(
+      DSLContext dsl, Clock clock, boolean installedFixtureBirth) {
     this.dsl = Objects.requireNonNull(dsl, "dsl");
     this.clock = Objects.requireNonNull(clock, "clock");
+    this.installedFixtureBirth = installedFixtureBirth;
+  }
+
+  static CanonicalGameplayAccountInitialBarrierInitializerRepository forInstalledFixture(
+      DSLContext dsl, Clock clock) {
+    return new CanonicalGameplayAccountInitialBarrierInitializerRepository(dsl, clock, true);
   }
 
   CanonicalGameplayAccountInitialBarrierInitializerRepository forBudget(
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    return new CanonicalGameplayAccountInitialBarrierInitializerRepository(budget.sql(dsl), clock);
+    return new CanonicalGameplayAccountInitialBarrierInitializerRepository(
+        budget.sql(dsl), clock, installedFixtureBirth);
   }
 
   /**
@@ -77,6 +91,10 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
       BigInteger inventoryRevision = lockInventoryRevision(transaction);
+      if (installedFixtureBirth) {
+        prepareInstalledFixtureAccountControl(
+            transaction, inventoryRevision, accountEvidence.accountId());
+      }
       Record control = lockExistingControl(transaction, accountEvidence.accountId());
       AccountControlSource source = readNoActiveControl(control, accountEvidence.accountId());
       if (inventoryRevision.signum() <= 0) {
@@ -97,7 +115,11 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
         requireSameCurrentSource(snapshot, source);
         return snapshot;
       }
-
+      if (installedFixtureBirth
+          && hasRetainedTarget(
+              transaction, accountEvidence.accountId(), tenantId, playableStateNamespaceId)) {
+        throw conflict("Installed fixture cannot replace a retained INITIAL target");
+      }
       UUID initializerId = randomNonNilUuid();
       while (initializerId.equals(original.requestId())
           || initializerId.equals(original.callerContextId())
@@ -147,6 +169,30 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     });
   }
 
+  private static void prepareInstalledFixtureAccountControl(
+      DSLContext transaction, BigInteger inventoryRevision, UUID accountId) {
+    if (transaction.fetchOne(
+            "SELECT account_id FROM " + CONTROL + " WHERE account_id = ?", accountId)
+        != null) {
+      return;
+    }
+    var legacy =
+        CanonicalGameplayBindingInventoryRepository.readVerifiedLegacyDisposition(
+            transaction, inventoryRevision, true);
+    if (!legacy.canonicalInventoryRevision().equals(inventoryRevision)
+        || !Boolean.TRUE.equals(
+            transaction.fetchValue(
+                "SELECT NOT EXISTS (SELECT 1 FROM"
+                    + " game_session_canonical_gameplay_binding_inventory) AND NOT EXISTS (SELECT 1"
+                    + " FROM game_session_canonical_binding_transition) AND NOT EXISTS (SELECT 1"
+                    + " FROM game_session_canonical_account_coverage_control) AND NOT EXISTS"
+                    + " (SELECT 1 FROM game_session_canonical_account_coverage_operation)"))) {
+      throw conflict("Installed fixture no longer has a verified pristine account inventory");
+    }
+    CanonicalGameplayBindingInventoryRepository.insertMissingAccountCoverageControl(
+        transaction, accountId);
+  }
+
   /** Reads the exact live owner context for protected INITIAL incarnation observation. */
   InitialObservationContext readCurrentObservationContext(UUID originalRequestId) {
     requireNonNil(originalRequestId, "originalRequestId");
@@ -187,8 +233,20 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
    * lookup is read-only and checks the target's captured positive NO_ACTIVE control tuple; it does
    * not use original LOGIN liveness as storage authority or create a replacement target.
    */
-  InitializerSnapshot readInstalledOpenForTarget(
+  Optional<InitializerSnapshot> readInstalledOpenForTarget(
       UUID accountId, UUID tenantId, UUID playableStateNamespaceId) {
+    return readTarget(accountId, tenantId, playableStateNamespaceId, false);
+  }
+
+  /** Fixture-only lookup of the unique actual target, including a current original pending row. */
+  Optional<InitializerSnapshot> readInstalledFixtureTarget(
+      UUID accountId, UUID tenantId, UUID playableStateNamespaceId) {
+    if (!installedFixtureBirth) throw conflict("Installed fixture target read is unavailable");
+    return readTarget(accountId, tenantId, playableStateNamespaceId, true);
+  }
+
+  private Optional<InitializerSnapshot> readTarget(
+      UUID accountId, UUID tenantId, UUID playableStateNamespaceId, boolean includePending) {
     requireNonNil(accountId, "accountId");
     requireNonNil(tenantId, "tenantId");
     requireNonNil(playableStateNamespaceId, "playableStateNamespaceId");
@@ -216,20 +274,24 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
                   + " AND t.original_request_id = i.original_request_id"
                   + " WHERE i.account_id = ? AND t.account_id = ? AND t.tenant_id = ?"
                   + " AND t.playable_state_namespace_id = ?"
-                  + " AND t.target_state = 'OPEN_INSTALLED'"
+                  + (includePending ? "" : " AND t.target_state = 'OPEN_INSTALLED'")
                   + " ORDER BY i.initializer_id, t.target_ordinal",
               accountId,
               accountId,
               tenantId,
               playableStateNamespaceId);
+      if (rows.isEmpty()) {
+        if (hasRetainedTarget(transaction, accountId, tenantId, playableStateNamespaceId)) {
+          throw conflict("A retained INITIAL target has no verified OPEN receipt");
+        }
+        return Optional.empty();
+      }
       if (rows.size() != 1) {
         throw conflict(
-            rows.isEmpty()
-                ? "No retained installed INITIAL OPEN target matches the exact account scope"
-                : "Multiple retained installed INITIAL OPEN targets match the exact account scope");
+            "Multiple retained installed INITIAL OPEN targets match the exact account scope");
       }
       InitializerSnapshot snapshot = toSnapshot(rows.get(0));
-      if (snapshot.state() != State.OPEN_INSTALLED
+      if ((!includePending && snapshot.state() != State.OPEN_INSTALLED)
           || !accountId.equals(snapshot.accountId())
           || !tenantId.equals(snapshot.tenantId())
           || !playableStateNamespaceId.equals(snapshot.playableStateNamespaceId())) {
@@ -237,8 +299,23 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
       }
       AccountControlSource current = readCurrentNoActiveControl(transaction, accountId);
       requireSameCurrentSource(snapshot, current);
-      return snapshot;
+      if (snapshot.state() != State.OPEN_INSTALLED) {
+        requireOriginalJournalStillCurrent(transaction, snapshot);
+      }
+      return Optional.of(snapshot);
     });
+  }
+
+  private static boolean hasRetainedTarget(
+      DSLContext transaction, UUID accountId, UUID tenantId, UUID playableStateNamespaceId) {
+    return Boolean.TRUE.equals(
+        transaction.fetchValue(
+            "SELECT EXISTS (SELECT 1 FROM "
+                + TARGET
+                + " WHERE account_id = ? AND tenant_id = ? AND playable_state_namespace_id = ?)",
+            accountId,
+            tenantId,
+            playableStateNamespaceId));
   }
 
   /**
@@ -766,8 +843,8 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
             + INITIALIZER
             + " i JOIN "
             + TARGET
-            + " t ON t.initializer_id = i.initializer_id AND t.original_request_id = i.original_request_id"
-            + " WHERE i.original_request_id = ?"
+            + " t ON t.initializer_id = i.initializer_id AND t.original_request_id ="
+            + " i.original_request_id WHERE i.original_request_id = ?"
             + (forUpdate ? " FOR UPDATE OF i, t" : ""),
         requestId);
   }

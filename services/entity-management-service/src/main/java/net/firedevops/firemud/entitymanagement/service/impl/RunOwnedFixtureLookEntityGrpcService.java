@@ -1,5 +1,6 @@
 package net.firedevops.firemud.entitymanagement.service.impl;
 
+import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
@@ -13,6 +14,11 @@ import net.firedevops.firemud.common.security.GrpcWorkloadOnlyGuard;
 import net.firedevops.firemud.common.smoke.RunOwnedFixtureImmutableFileReader;
 import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
+import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentReceiptService;
+import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorAssignmentReceiptRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorAssignmentReceiptResponse;
+import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureActorReceiptRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureActorReceiptResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundResponse;
 import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServiceGrpc;
@@ -54,6 +60,7 @@ public final class RunOwnedFixtureLookEntityGrpcService
           + " UNION ALL SELECT 1 FROM item_stacks)";
 
   private final String installedGameLogicLeaf;
+  private final PreseededActorAssignmentReceiptService installedReceipts;
   private final DSLContext dsl;
   private final TransactionTemplate transaction;
   private final String namespace;
@@ -72,7 +79,16 @@ public final class RunOwnedFixtureLookEntityGrpcService
       @Value("${FIREMUD_SMOKE_COMPOSE_PROJECT_NAME:}") String composeProject,
       @Value("${FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH:}") String capabilityPath,
       @Value("${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH:}") String receiptPath) {
-    this(dsl, transactions, namespace, runId, composeProject, capabilityPath, receiptPath, null);
+    this(
+        dsl,
+        transactions,
+        namespace,
+        runId,
+        composeProject,
+        capabilityPath,
+        receiptPath,
+        null,
+        null);
     if (!PreV1GateWaivers.from(environment).enabled()) {
       throw new IllegalArgumentException("Pre-v1 waiver is required for Compose fixture LOOK");
     }
@@ -85,12 +101,21 @@ public final class RunOwnedFixtureLookEntityGrpcService
       String runId,
       String capabilityPath,
       String receiptPath,
-      String gameLogicLeaf) {
+      String gameLogicLeaf,
+      PreseededActorAssignmentReceiptService receipts) {
     if (!"dev".equals(namespace) || !gameLogicLeaf.matches("[0-9a-f]{64}")) {
       throw new IllegalArgumentException("Installed Entity LOOK requires the exact dev peer");
     }
     return new RunOwnedFixtureLookEntityGrpcService(
-        dsl, transactions, namespace, runId, runId, capabilityPath, receiptPath, gameLogicLeaf);
+        dsl,
+        transactions,
+        namespace,
+        runId,
+        runId,
+        capabilityPath,
+        receiptPath,
+        gameLogicLeaf,
+        java.util.Objects.requireNonNull(receipts));
   }
 
   private RunOwnedFixtureLookEntityGrpcService(
@@ -101,13 +126,15 @@ public final class RunOwnedFixtureLookEntityGrpcService
       String composeProject,
       String capabilityPath,
       String receiptPath,
-      String installedGameLogicLeaf) {
+      String installedGameLogicLeaf,
+      PreseededActorAssignmentReceiptService installedReceipts) {
     if (!GrpcPeerIdentity.isValidNamespace(namespace)
         || runId.isBlank()
         || composeProject.isBlank()) {
       throw new IllegalArgumentException("A run-owned fixture Entity scope is required");
     }
     this.installedGameLogicLeaf = installedGameLogicLeaf;
+    this.installedReceipts = installedReceipts;
     this.dsl = dsl;
     transaction = new TransactionTemplate(transactions);
     transaction.setReadOnly(true);
@@ -212,6 +239,87 @@ public final class RunOwnedFixtureLookEntityGrpcService
                     + ":"
                     + room.getRoomInstanceId())
             .setEmptyGroundVerified(true)
+            .build());
+    observer.onCompleted();
+  }
+
+  @Override
+  public void readRunOwnedFixtureActorReceipt(
+      ReadRunOwnedFixtureActorReceiptRequest wire,
+      StreamObserver<ReadRunOwnedFixtureActorReceiptResponse> observer) {
+    var refusal =
+        GrpcWorkloadOnlyGuard.refusal(GrpcPeerIdentity.current(), "game-logic-service", namespace);
+    if (refusal.isPresent()) {
+      observer.onError(refusal.get().asRuntimeException());
+      return;
+    }
+    var certificate = GrpcPeerCertificateEvidence.current();
+    if (installedReceipts == null
+        || certificate == null
+        || !installedGameLogicLeaf.equals(certificate.leafSha256())) {
+      observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
+      return;
+    }
+    final PreseededActorAssignmentGrpcCodec.ReceiptReadRequest selector;
+    final ReadPreseededActorAssignmentReceiptRequest request;
+    try {
+      if (wire.getSerializedSize() > 2048 || !wire.getUnknownFields().asMap().isEmpty()) {
+        throw new IllegalArgumentException("An exact installed fixture receipt is required");
+      }
+      request =
+          ReadPreseededActorAssignmentReceiptRequest.parseFrom(wire.getCanonicalReceiptSelector());
+      if (!request.toByteString().equals(wire.getCanonicalReceiptSelector())
+          || request.getSchemaVersion() != 2
+          || !request.hasExpectedTarget()
+          || !request.getExpectedTarget().hasFixturePolicySeal()) {
+        throw new IllegalArgumentException("An exact installed fixture receipt is required");
+      }
+      selector = PreseededActorAssignmentGrpcCodec.fromReceiptReadRequest(request);
+    } catch (IllegalArgumentException | InvalidProtocolBufferException invalid) {
+      observer.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+      return;
+    }
+    final ReadPreseededActorAssignmentReceiptResponse response;
+    try {
+      byte[] capability = readFixtureFile(capabilityPath);
+      byte[] source = readFixtureFile(receiptPath);
+      var fixture = readFixture(capability, source);
+      var target = request.getExpectedTarget();
+      if (!fixture
+              .creationEvidence()
+              .canonicalTenantId()
+              .toString()
+              .equals(target.getCanonicalTenantUuid())
+          || !fixture
+              .fixturePolicySeal()
+              .operationId()
+              .toString()
+              .equals(target.getFixturePolicySeal().getOperationUuid())
+          || !fixture
+              .fixturePolicySeal()
+              .evidenceDigest()
+              .equals(target.getFixturePolicySeal().getEvidenceDigest())) {
+        observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
+        return;
+      }
+      // The original receipt owner checks the committed assignment and live
+      // actor identity, including OWNER_RESOLVED and no quarantine reason.
+      var retained = installedReceipts.read(selector.receiptRequest());
+      if (retained.isEmpty()
+          || !Arrays.equals(capability, readFixtureFile(capabilityPath))
+          || !Arrays.equals(source, readFixtureFile(receiptPath))) {
+        observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+        return;
+      }
+      response =
+          PreseededActorAssignmentGrpcCodec.toReceiptReadResponse(selector, retained.orElseThrow());
+    } catch (IOException | RuntimeException unavailable) {
+      observer.onError(Status.UNAVAILABLE.asRuntimeException());
+      return;
+    }
+    observer.onNext(
+        ReadRunOwnedFixtureActorReceiptResponse.newBuilder()
+            .setCanonicalReceipt(response.toByteString())
             .build());
     observer.onCompleted();
   }

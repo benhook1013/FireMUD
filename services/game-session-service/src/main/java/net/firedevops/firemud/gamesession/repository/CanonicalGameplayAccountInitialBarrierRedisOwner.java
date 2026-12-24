@@ -151,6 +151,65 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     return verifyCurrentOpen(snapshot.originalRequestId());
   }
 
+  /**
+   * Installed fixture ingress may resume its own still-current pending INITIAL. The target lookup
+   * explicitly selects the unique current target; an unavailable target read is not evidence of
+   * absence or pending work.
+   */
+  CanonicalGameplayAccountInitialOpenProof verifyOrInitializeInstalledFixture(
+      InitialGameplayLoginAttemptCoordinates original,
+      CanonicalGameplayLoginResult login,
+      UUID tenantId,
+      UUID playableStateNamespaceId) {
+    UUID accountId = login.evidence().accountId();
+    if (isNil(accountId) || isNil(tenantId) || isNil(playableStateNamespaceId)) {
+      return refused(CanonicalGameplayAccountInitialOpenProof.Reason.ORIGINAL_ATTEMPT_MISMATCH);
+    }
+    CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot selected;
+    try {
+      requireNoAmbientTransaction();
+      var target =
+          repository.readInstalledFixtureTarget(accountId, tenantId, playableStateNamespaceId);
+      selected = target.orElse(null);
+    } catch (RuntimeException unavailable) {
+      return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
+    }
+    if (selected == null)
+      return initializeOnce(original, login, tenantId, playableStateNamespaceId);
+    try {
+      if (!accountId.equals(selected.accountId())
+          || !tenantId.equals(selected.tenantId())
+          || !playableStateNamespaceId.equals(selected.playableStateNamespaceId())) {
+        return refused(CanonicalGameplayAccountInitialOpenProof.Reason.ORIGINAL_ATTEMPT_MISMATCH);
+      }
+      if (selected.state()
+          == CanonicalGameplayAccountInitialBarrierInitializerRepository.State.OPEN_INSTALLED) {
+        return verifyCurrentOpen(selected.originalRequestId());
+      }
+      // Only a positively selected pending target for this exact original can resume.
+      // Re-read the original's live source before allowing beginOrRead to recheck it again.
+      boolean resumable =
+          selected.state()
+                  == CanonicalGameplayAccountInitialBarrierInitializerRepository.State
+                      .NEVER_DISPATCHED
+              || selected.state()
+                  == CanonicalGameplayAccountInitialBarrierInitializerRepository.State
+                      .DISPATCH_POSSIBLE;
+      if (!resumable
+          || !original.requestId().equals(selected.originalRequestId())
+          || !original.callerContextId().equals(selected.originalCallerContextId())
+          || original.expectedAttemptFence() != selected.originalAttemptFence()
+          || !selected.equals(repository.readCurrent(original.requestId()))) {
+        return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
+      }
+    } catch (RuntimeException unavailable) {
+      return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
+    }
+    // Retention excludes replacement between read and beginOrRead. NEVER_DISPATCHED can claim
+    // once; DISPATCH_POSSIBLE is verified by physical readback only.
+    return initializeOnce(original, login, tenantId, playableStateNamespaceId);
+  }
+
   /** Typed read-only current-OPEN proof or refusal; it cannot authorize final admission. */
   CanonicalGameplayAccountInitialOpenProof verifyCurrentOpen(UUID originalRequestId) {
     return verifyCurrentOpen(originalRequestId, null);
@@ -294,14 +353,17 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     try {
       if (budget == null) requireNoAmbientTransaction();
       checkBudget(budget);
-      snapshot =
+      var target =
           initializer(budget)
               .readInstalledOpenForTarget(accountId, tenantId, playableStateNamespaceId);
+      if (target.isEmpty()) {
+        return refused(CanonicalGameplayAccountInitialOpenProof.Reason.INITIAL_TARGET_ABSENT);
+      }
+      snapshot = target.orElseThrow();
     } catch (RuntimeException unavailable) {
       return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
     }
-    if (snapshot == null
-        || !accountId.equals(snapshot.accountId())
+    if (!accountId.equals(snapshot.accountId())
         || !tenantId.equals(snapshot.tenantId())
         || !playableStateNamespaceId.equals(snapshot.playableStateNamespaceId())) {
       return refused(CanonicalGameplayAccountInitialOpenProof.Reason.ORIGINAL_ATTEMPT_MISMATCH);

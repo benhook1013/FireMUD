@@ -423,10 +423,34 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
   void initialOwnerComposesSqlSignedObservationAndRedisWithoutRecreatingResetOpen()
       throws Exception {
     for (BigInteger epoch : List.of(BigInteger.ZERO, BigInteger.valueOf(8))) {
-      try (Fixture.InitialFixture fixture = Fixture.InitialFixture.open(epoch);
+      try (Fixture.InitialFixture fixture = Fixture.InitialFixture.openWithoutInitialTarget(epoch);
           InitialRedisFixture physical = InitialRedisFixture.open();
           CanonicalGameplayLoginResult login = fixture.originalLogin()) {
         var owner = fixture.initialOwner(physical.ownerClient(), fixture.initialRepository);
+        assertThat(
+                owner.verifyCurrentOpenForTarget(
+                    fixture.accountId, fixture.tenantId, fixture.namespaceId))
+            .isEqualTo(
+                new CanonicalGameplayAccountInitialOpenProof.Refused(
+                    CanonicalGameplayAccountInitialOpenProof.Reason.INITIAL_TARGET_ABSENT));
+
+        fixture.initialRepository.beginOrRead(
+            fixture.original, login, fixture.tenantId, fixture.namespaceId);
+        var retainedSnapshot = fixture.initialRepository.readCurrent(fixture.original.requestId());
+        assertThat(retainedSnapshot.state())
+            .isEqualTo(
+                CanonicalGameplayAccountInitialBarrierInitializerRepository.State.NEVER_DISPATCHED);
+        String prepared = fixture.initialTargetPostimage();
+        long redisKeys = physical.connection().sync().dbsize();
+        assertThat(
+                owner.verifyCurrentOpenForTarget(
+                    fixture.accountId, fixture.tenantId, fixture.namespaceId))
+            .isEqualTo(
+                new CanonicalGameplayAccountInitialOpenProof.Refused(
+                    CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE));
+        assertThat(fixture.initialTargetPostimage()).isEqualTo(prepared);
+        assertThat(physical.connection().sync().dbsize()).isEqualTo(redisKeys);
+
         var initialized =
             owner.initializeOnce(fixture.original, login, fixture.tenantId, fixture.namespaceId);
         assertThat(initialized)
@@ -1309,6 +1333,16 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
       }
 
       private static InitialFixture open(BigInteger sourceControlEpoch) throws Exception {
+        return open(sourceControlEpoch, true);
+      }
+
+      private static InitialFixture openWithoutInitialTarget(BigInteger sourceControlEpoch)
+          throws Exception {
+        return open(sourceControlEpoch, false);
+      }
+
+      private static InitialFixture open(BigInteger sourceControlEpoch, boolean createInitialTarget)
+          throws Exception {
         String schema = "gs_initial_incarnation_" + UUID.randomUUID().toString().replace("-", "");
         DriverManagerDataSource dataSource = Fixture.dataSource(schema);
         CanonicalGameplayIssuerTestFixtures.migrateSchema(
@@ -1377,11 +1411,13 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
             original.requestId());
         CanonicalGameplayAccountInitialBarrierInitializerRepository initialRepository =
             new CanonicalGameplayAccountInitialBarrierInitializerRepository(dsl);
-        initialRepository.beginOrRead(
-            original,
-            accountLogin,
-            runtime.canonicalTenantId(),
-            runtime.playableStateNamespaceId());
+        if (createInitialTarget) {
+          initialRepository.beginOrRead(
+              original,
+              accountLogin,
+              runtime.canonicalTenantId(),
+              runtime.playableStateNamespaceId());
+        }
         accountLogin.close();
 
         KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");

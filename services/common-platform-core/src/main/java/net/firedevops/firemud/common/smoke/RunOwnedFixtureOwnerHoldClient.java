@@ -29,7 +29,7 @@ import jdk.net.ExtendedSocketOptions;
 /** Private fixture transport for a lease held by an independent installation owner. */
 public final class RunOwnedFixtureOwnerHoldClient {
   private static final Duration DEFAULT_EXCHANGE_TIMEOUT = Duration.ofSeconds(5);
-  private static final Duration MAX_EXCHANGE_TIMEOUT = Duration.ofSeconds(10);
+  private static final Duration MAX_EXCHANGE_TIMEOUT = Duration.ofSeconds(30);
 
   private final Path socket;
   private final Path digestFile;
@@ -124,8 +124,8 @@ public final class RunOwnedFixtureOwnerHoldClient {
     }
   }
 
-  /** Issuer-only success notification, sent after the original scope confirmed CLOSE. */
-  public void acknowledgeIssuerCompletion(String exactFields) throws IOException {
+  /** Sends the exact closed-scope completion and distinguishes a refusal from lost transport. */
+  public boolean acknowledgeIssuerCompletion(String exactFields) throws IOException {
     if (exactFields == null || exactFields.length() > 768 || !exactFields.matches("[a-z0-9: -]+")) {
       throw new IOException("Invalid issuer completion fields");
     }
@@ -143,9 +143,11 @@ public final class RunOwnedFixtureOwnerHoldClient {
           throw new IOException("Owner socket peer belongs to another user");
         }
         exchange.send("ISSUER-COMPLETE " + exactFields + "\n");
-        if (!exchange.readLine(32).equals("OK ISSUER-COMPLETE")) {
-          throw new IOException("Invalid issuer completion acknowledgement");
-        }
+        return switch (exchange.readLine(32)) {
+          case "OK ISSUER-COMPLETE" -> true;
+          case "UNAVAILABLE" -> false;
+          default -> throw new IOException("Invalid issuer completion acknowledgement");
+        };
       }
     }
   }

@@ -317,6 +317,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
 
     volatile Deadline dispatchedWorldReadDeadline;
     volatile Runnable beforeEntityReply = () -> {};
+    volatile Runnable beforePlacementReply = () -> {};
 
     final CanonicalInitialPlayerLocationRequest request;
     private final Map<String, Placement> placements = new ConcurrentHashMap<>();
@@ -587,6 +588,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
                 withheldReadEntered.countDown();
                 return;
               }
+              beforePlacementReply.run();
               response.onNext(placement.observation());
               response.onCompleted();
             }
