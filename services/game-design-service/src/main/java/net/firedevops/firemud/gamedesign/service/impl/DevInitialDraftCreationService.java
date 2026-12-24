@@ -135,8 +135,13 @@ public final class DevInitialDraftCreationService {
    * creation still in progress. If none committed, a retained refusal blocks every later write.
    */
   public DevInitialDraftOutcome resolveExpired(DevInitialDraftCreationRequest request) {
-    var retained = readOutcome(request);
-    if (retained.isPresent()) return retained.orElseThrow();
+    try {
+      var retained = readOutcome(request);
+      if (retained.isPresent()) return retained.orElseThrow();
+    } catch (DevInitialDraftCreationRepository.OriginalDraftConflictException conflict) {
+      // A different initial Draft may have won. Only the authenticated original held
+      // order and the locked Game owner below can settle this request, never the winner.
+    }
     var custody =
         Objects.requireNonNull(
             account.readOriginal(request.action()), "Original Account order required");
@@ -149,10 +154,13 @@ public final class DevInitialDraftCreationService {
       authorizedDispatches.applyLocalWriteTimeouts();
       var source = request.tenantReceipt();
       var game = games.findByTenantIdForUpdate(source.sourceGameTenantKey());
-      if (game == null || !source.canonicalTenantId().equals(game.getCanonicalTenantId())) {
+      if (game == null
+          || !source.canonicalTenantId().equals(game.getCanonicalTenantId())
+          || source.sourceGameRowId() != game.getId()) {
         throw new IllegalStateException("Exact genuine Game owner row required");
       }
-      if (drafts.readRefusal(request).isEmpty() && drafts.read(request).isEmpty()) {
+      if (drafts.readRefusal(request).isEmpty()
+          && drafts.readForExpiredResolution(request).isEmpty()) {
         drafts.refuse(request, grant);
       }
     });
