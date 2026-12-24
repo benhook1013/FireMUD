@@ -75,7 +75,7 @@ public final class GameSessionStartSessionOperatorAuthorizationCoordinator {
    * The same reservation and single redemption for an ordinary {@code playable-dev} launch, which
    * Account issued to this workload itself. No remote peer may be the caller.
    */
-  AuthorizationResult authorizeFirstWalkLaunch(
+  public AuthorizationResult authorizeFirstWalkLaunch(
       StartSessionPostAuthorizationExecutionTuple tuple,
       String transientOperatorAuthorizationReference) {
     Objects.requireNonNull(tuple, "complete post-authorization tuple is required");

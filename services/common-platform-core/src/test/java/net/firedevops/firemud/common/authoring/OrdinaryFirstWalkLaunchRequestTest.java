@@ -28,6 +28,34 @@ class OrdinaryFirstWalkLaunchRequestTest {
   }
 
   @Test
+  void operatorActionNamesOneLaunchAndCannotCarryAnotherShape() {
+    var request = request("first-walk", DIGEST, new UUID(0, 9));
+    var action = request.operatorAction(new UUID(0, 11), DIGEST);
+
+    assertThat(action.kind()).isEqualTo(DevOperatorAction.Kind.LAUNCH_FIRST_WALK);
+    assertThat(action.kind().targetService()).isEqualTo("game-session-service");
+    assertThat(action.targetVersionId()).isEqualTo(request.canonicalVersionId());
+    assertThat(action.requestDigest()).isEqualTo(request.digest());
+    assertThat(request.operatorAction(new UUID(0, 11), DIGEST)).isEqualTo(action);
+    for (UUID[] shape :
+        new UUID[][] {{action.actorAccountId(), action.targetVersionId()}, {null, null}}) {
+      assertThatThrownBy(() ->
+              new DevOperatorAction(
+                  action.kind(),
+                  action.operatorOperationId(),
+                  action.targetOperationId(),
+                  action.tenantCreationOperationId(),
+                  action.tenantId(),
+                  action.actorAccountId(),
+                  shape[0],
+                  shape[1],
+                  DIGEST,
+                  action.requestDigest()))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+  }
+
+  @Test
   void refusesNonCanonicalTruncatedTrailingAndForeignNamespaceBytes() {
     byte[] exact = request("first-walk", DIGEST, new UUID(0, 9)).canonicalBytes();
     byte[] foreign =
