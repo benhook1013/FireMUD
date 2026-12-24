@@ -163,9 +163,6 @@ check_build() {
 run() {
     local head transports=("$@") transport result cleanup_result python kind version digest prior attempt number
     [[ ${#transports[@]} -gt 0 ]] || transports=(telnet websocket)
-    for transport in "${transports[@]}"; do
-        [[ $transport == telnet || $transport == websocket ]] || fail "unknown transport $transport"
-    done
     head=$(clean_head)
     check_build "$head"
     : "${FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON:?set FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON}"
@@ -234,20 +231,31 @@ run() {
     printf 'Player proof passed for %s on %s\n' "$head" "${transports[*]}"
 }
 
+# Own one local resource session for the complete selected stage, including
+# all runtime attempts and cleanup. An inherited descriptor must be verified,
+# never accepted as an environment flag.
+require_resource_session() {
+    local ci=${CI:-}
+    if [[ -n ${FIREMUD_LOCAL_RESOURCE_SESSION_FD+x} ]]; then
+        python3 "$root/dev-tools/validation/gradle-run-supervisor.py" --verify-resource-session
+    elif [[ $ci != 1 && ${ci,,} != true ]]; then
+        exec bash "$root/dev-tools/validation/run-locked-gradle.sh" --resource-session \
+            bash "$root/dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh" "$stage" "$run_directory" "$@"
+    fi
+}
+
 case $stage in
     build)
-        ci=${CI:-}
         [[ $# -eq 0 ]] || usage
         require_output_directory
-        # Own one local resource session for Gradle AND Docker. An inherited
-        # descriptor must be verified, never accepted as an environment flag.
-        if [[ -n ${FIREMUD_LOCAL_RESOURCE_SESSION_FD+x} ]]; then
-            python3 "$root/dev-tools/validation/gradle-run-supervisor.py" --verify-resource-session
-        elif [[ $ci != 1 && ${ci,,} != true ]]; then
-            exec bash "$root/dev-tools/validation/run-locked-gradle.sh" --resource-session \
-                bash "$root/dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh" build "$run_directory"
-        fi
+        require_resource_session
         build ;;
-    run) require_output_directory; run "$@" ;;
+    run)
+        require_output_directory
+        for transport in "$@"; do
+            [[ $transport == telnet || $transport == websocket ]] || fail "unknown transport $transport"
+        done
+        require_resource_session "$@"
+        run "$@" ;;
     *) usage ;;
 esac

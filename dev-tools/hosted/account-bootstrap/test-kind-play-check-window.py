@@ -223,9 +223,40 @@ class PlayCheckWindowTest(unittest.TestCase):
             self.window.open()
             sql.return_value = context
             reply()
+            self.assertEqual((read_binding.call_count, access.call_count, local.call_count), (1, 1, 0))
+            # Even a single full answer owes a closing check in the new window.
+            self.window.close(Mock())
+            self.assertEqual((read_binding.call_count, access.call_count), (2, 2))
+            self.window.open()
+            read_binding.return_value = {**binding, "attestorBinding": "replaced"}
+            signatures = key.sign.call_count
+            with self.assertRaisesRegex(RuntimeError, "deployment changed"):
+                reply()
+            self.assertEqual(key.sign.call_count, signatures)
+            read_binding.return_value = binding
+            reply()
+            self.assertEqual((read_binding.call_count, access.call_count, local.call_count), (1, 1, 0))
+            reply()
+            self.assertEqual((read_binding.call_count, access.call_count, local.call_count), (0, 0, 1))
             read_binding.return_value = {**binding, "attestorBinding": "replaced"}
             with self.assertRaisesRegex(RuntimeError, "deployment changed"):
                 self.window.close(Mock())
+
+    def test_generation_cannot_join_a_reopened_window(self):
+        self.window.open()
+        original = self.window.open_generation()
+        self.window.close(Mock())
+        self.assertIsNone(self.window.open_generation())
+        self.window.open()
+        self.assertNotEqual(self.window.open_generation(), original)
+        self.assertFalse(self.window.join("initial-account", Mock(), generation=original))
+        with self.assertRaisesRegex(RuntimeError, "has changed"):
+            self.window.require_open(generation=original)
+        current = self.window.open_generation()
+        check = Mock()
+        self.assertTrue(self.window.join("initial-account", check, generation=current))
+        self.window.close(Mock())
+        check.assert_called_once_with()
 
     def test_region_cache_probe_timeout_refuses_context_exit(self):
         (self.root / "coordination-hold").mkdir()

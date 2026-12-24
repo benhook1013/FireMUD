@@ -208,6 +208,9 @@ public final class AuthenticatedDirectTextSessions {
       if (!lifetime.writeLock().tryLock()) throw unavailable();
       try {
         requireLive();
+        // An admitted binding needs the actual durable termination owner. Closing the
+        // private LOGIN result is not proof of gameplay logout or replay revocation.
+        if (admittedFixture != null) throw new GameplayLogoutUnavailableException();
         var owned = outcome;
         outcome = null;
         menu = null;
@@ -425,6 +428,14 @@ public final class AuthenticatedDirectTextSessions {
 
     private LoginRequiredException() {
       super("LOGIN is required on this live connection");
+    }
+  }
+
+  static final class GameplayLogoutUnavailableException extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private GameplayLogoutUnavailableException() {
+      super("Canonical gameplay logout requires its actual owner");
     }
   }
 

@@ -54,6 +54,35 @@ class PostOpenBudgetTest(unittest.TestCase):
         self.assertTrue(finished.is_set())
         self.assertEqual(hold.post_open_read_seconds(17), 17)
 
+    def test_command_failure_remains_primary_when_step_observer_fails(self):
+        primary = smoke.ProbeCommandTimeout("PLAY timed out")
+        observer = Mock(side_effect=BrokenPipeError("diagnostic sink closed"))
+        execute = Mock(side_effect=primary)
+        with self.assertRaises(smoke.ProbeCommandTimeout) as caught:
+            smoke.run_command_plan(
+                [("PLAY fixture", [], "PLAY"), ("LOOK", [], "LOOK")], execute,
+                step_observer=observer,
+            )
+        self.assertIs(caught.exception, primary)
+        self.assertIn("Step observer failed (BrokenPipeError)", primary.__notes__)
+        execute.assert_called_once_with("PLAY fixture", [], "PLAY", None)
+        observer.assert_called_once()
+        self.assertEqual(observer.call_args.args[:2], ("PLAY", "failed"))
+
+    def test_successful_command_does_not_suppress_step_observer_failure(self):
+        observer_error = BrokenPipeError("diagnostic sink closed")
+        observer = Mock(side_effect=observer_error)
+        execute = Mock()
+        with self.assertRaises(BrokenPipeError) as caught:
+            smoke.run_command_plan(
+                [("PLAY fixture", [], "PLAY"), ("LOOK", [], "LOOK")], execute,
+                step_observer=observer,
+            )
+        self.assertIs(caught.exception, observer_error)
+        execute.assert_called_once()
+        observer.assert_called_once()
+        self.assertEqual(observer.call_args.args[:2], ("PLAY", "passed"))
+
     def test_existing_receiver_error_propagates_at_cooperative_boundary(self):
         receiver = Future()
         receiver.set_exception(hold.TerminalHoldUnavailable("receiver already failed"))
