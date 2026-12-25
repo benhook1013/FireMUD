@@ -299,7 +299,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
                   ? failure("FEATURE_UNAVAILABLE", "Canonical gameplay command owner unavailable")
                   : lookInstalledFixture(connection, command);
           case LOGOUT -> {
-            if (connection.ordinaryAttempt != null || connection.admittedOrdinary != null) {
+            if ((connection.ordinaryAttempt != null || connection.admittedOrdinary != null)
+                && !connection.endOrdinaryAdmission()) {
               yield failure(
                   "ADMISSION_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
             }

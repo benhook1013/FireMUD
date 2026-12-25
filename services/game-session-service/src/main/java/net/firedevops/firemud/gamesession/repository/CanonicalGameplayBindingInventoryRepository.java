@@ -817,8 +817,73 @@ public final class CanonicalGameplayBindingInventoryRepository {
       return CanonicalGameplayIssuerCleanupSource.negative(
           loadOriginalNewAbandonmentSource(transaction, transitionId, forUpdate));
     }
+    UUID settlementId =
+        (UUID) transaction.fetchValue("SELECT gs_settled_admission_id(?)", transitionId);
+    if (settlementId != null) {
+      return CanonicalGameplayIssuerCleanupSource.settled(
+          loadSettledAttempt(transaction, transitionId, settlementId, forUpdate));
+    }
+    UUID admittedTeardown =
+        transaction
+            .fetchSingle("SELECT gs_admitted_teardown_id(?) AS logout_id", transitionId)
+            .get("logout_id", UUID.class);
+    if (admittedTeardown != null) {
+      return CanonicalGameplayIssuerCleanupSource.admitted(
+          loadAdmittedTeardownSource(transaction, transitionId, admittedTeardown, forUpdate));
+    }
     return CanonicalGameplayIssuerCleanupSource.positive(
         loadFirstNewAdmissionAbortSource(transaction, transitionId, forUpdate, true));
+  }
+
+  private static CanonicalGameplayIssuerCleanupSource.SettledAttempt loadSettledAttempt(
+      DSLContext transaction, UUID transitionId, UUID settlementId, boolean forUpdate) {
+    String lock = forUpdate ? " FOR UPDATE" : "";
+    Record row =
+        transaction.fetchSingle(
+            "SELECT * FROM " + TRANSITION + " WHERE transition_id = ?" + lock, transitionId);
+    Record inventory =
+        transaction.fetchOne(
+            "SELECT * FROM " + INVENTORY + " WHERE binding_ref = ?" + lock,
+            row.get("candidate_binding_ref", byte[].class));
+    Record reservation =
+        transaction.fetchOne(
+            "SELECT * FROM " + RESERVATION + " WHERE reservation_id = ?" + lock,
+            row.get("issuer_reservation_id", UUID.class));
+    if (inventory == null || reservation == null)
+      throw conflict("Settled expired attempt lost its inventory or reservation");
+    return new CanonicalGameplayIssuerCleanupSource.SettledAttempt(
+        settlementId,
+        Boolean.TRUE.equals(
+            transaction.fetchValue("SELECT gs_settled_admission_unbound(?)", transitionId)),
+        toTransitionSnapshot(row, inventory, reservation),
+        toInventoryEntry(inventory),
+        toReservation(reservation));
+  }
+
+  private static CanonicalGameplayIssuerCleanupSource.AdmittedTeardown loadAdmittedTeardownSource(
+      DSLContext transaction, UUID transitionId, UUID logoutId, boolean forUpdate) {
+    String lock = forUpdate ? " FOR UPDATE" : "";
+    Record row =
+        transaction.fetchSingle(
+            "SELECT * FROM " + TRANSITION + " WHERE transition_id = ?" + lock, transitionId);
+    Record inventory =
+        transaction.fetchOne(
+            "SELECT * FROM " + INVENTORY + " WHERE binding_ref = ?" + lock,
+            row.get("candidate_binding_ref", byte[].class));
+    Record reservation =
+        transaction.fetchOne(
+            "SELECT * FROM " + RESERVATION + " WHERE reservation_id = ?" + lock,
+            row.get("issuer_reservation_id", UUID.class));
+    if (inventory == null || reservation == null)
+      throw conflict("Admitted teardown lost its inventory or reservation");
+    var transition = toTransitionSnapshot(row, inventory, reservation);
+    var entry = toInventoryEntry(inventory);
+    return new CanonicalGameplayIssuerCleanupSource.AdmittedTeardown(
+        logoutId,
+        toAdmissionDecision(row, transition, entry),
+        transition,
+        entry,
+        toReservation(reservation));
   }
 
   /**
@@ -1013,7 +1078,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
           candidate,
           digest,
           requireOriginalNewFinalRegionAcknowledgement(
-              transaction, candidate, aborted.transition(), aborted.candidate(), true));
+              transaction, candidate, aborted.transition(), aborted.candidate(), true, false));
     } finally {
       if (bytes != null) Arrays.fill(bytes, (byte) 0);
     }
@@ -1133,6 +1198,15 @@ public final class CanonicalGameplayBindingInventoryRepository {
       var reservation = toReservation(reservationRow);
       var transition = toTransitionSnapshot(row, inventoryRow, reservationRow);
       var storedDecision = toAdmissionDecision(row, transition, entry);
+      // An ended admission stays the region's retained topology for the players still in it.
+      boolean ended =
+          topologyOnly
+              && transaction
+                      .fetchSingle(
+                          "SELECT gs_admitted_teardown_id(?) AS logout_id",
+                          transition.transitionId())
+                      .get("logout_id", UUID.class)
+                  != null;
       if (transition.inventoryRevision().compareTo(revision) > 0
           || transition.expectedPriorBindingRef() != null
           || transition.expectedPriorBindingGeneration() != null
@@ -1144,22 +1218,23 @@ public final class CanonicalGameplayBindingInventoryRepository {
           || !entry.issuerReservationId().equals(transition.issuerReservationId())
           || !reservation.owner().equals(entry.identity())
           || !reservation.transitionId().equals(transition.transitionId())
-          || !reservation.inventoryRevision().equals(transition.inventoryRevision())
-          || !entry.inventoryRevision().equals(transition.inventoryRevision())
-          || entry.lifecycle()
-              != (committed
-                  ? CanonicalGameplayBindingInventoryEntry.Lifecycle.ACTIVE
-                  : CanonicalGameplayBindingInventoryEntry.Lifecycle.PROVISIONAL)
-          || reservation.lifecycle()
-              != (committed
-                  ? CanonicalIssuerPartitionReservation.Lifecycle.BOUND
-                  : CanonicalIssuerPartitionReservation.Lifecycle.RESERVED)
-          || entry.accountIndexState()
-              != CanonicalGameplayBindingInventoryEntry.IndexState.ACKNOWLEDGED
-          || entry.issuerIndexState()
-              != (committed
-                  ? CanonicalGameplayBindingInventoryEntry.IndexState.ACKNOWLEDGED
-                  : CanonicalGameplayBindingInventoryEntry.IndexState.REPAIR_REQUIRED)) {
+          || (!ended
+              && (!reservation.inventoryRevision().equals(transition.inventoryRevision())
+                  || !entry.inventoryRevision().equals(transition.inventoryRevision())
+                  || entry.lifecycle()
+                      != (committed
+                          ? CanonicalGameplayBindingInventoryEntry.Lifecycle.ACTIVE
+                          : CanonicalGameplayBindingInventoryEntry.Lifecycle.PROVISIONAL)
+                  || reservation.lifecycle()
+                      != (committed
+                          ? CanonicalIssuerPartitionReservation.Lifecycle.BOUND
+                          : CanonicalIssuerPartitionReservation.Lifecycle.RESERVED)
+                  || entry.accountIndexState()
+                      != CanonicalGameplayBindingInventoryEntry.IndexState.ACKNOWLEDGED
+                  || entry.issuerIndexState()
+                      != (committed
+                          ? CanonicalGameplayBindingInventoryEntry.IndexState.ACKNOWLEDGED
+                          : CanonicalGameplayBindingInventoryEntry.IndexState.REPAIR_REQUIRED)))) {
         throw conflict("Current SQL identity, reservation, or lifecycle differs from original NEW");
       }
       requireSameAdmissionDecision(originalDecision, storedDecision);
@@ -1238,10 +1313,10 @@ public final class CanonicalGameplayBindingInventoryRepository {
             revision);
         CanonicalGameplayIssuerBindingLocalAcknowledgement issuerAcknowledgement =
             requireOriginalNewFinalIssuerAcknowledgement(
-                transaction, candidate, transition, committed, !topologyOnly);
+                transaction, candidate, transition, committed, !topologyOnly, ended);
         CanonicalGameplayBindingRegionBridgeObligation regionAcknowledgement =
             requireOriginalNewFinalRegionAcknowledgement(
-                transaction, candidate, transition, entry, !topologyOnly);
+                transaction, candidate, transition, entry, !topologyOnly, ended);
 
         Optional<OriginalNewFinalAdmissionReceipt> receipt;
         if (committed) {
@@ -1639,6 +1714,19 @@ public final class CanonicalGameplayBindingInventoryRepository {
 
   private void requireRetainedRegionTransferAbort(
       DSLContext transaction, UUID transitionId, CanonicalGameplayOriginalNewCandidate candidate) {
+    UUID settlementId =
+        (UUID) transaction.fetchValue("SELECT gs_settled_admission_id(?)", transitionId);
+    if (settlementId != null) {
+      var settled = loadSettledAttempt(transaction, transitionId, settlementId, false);
+      if (!settled.transition().candidate().equals(candidate.bindingIdentity())
+          || !settled
+              .transition()
+              .bindingGeneration()
+              .equals(candidate.transition().bindingGeneration())) {
+        throw conflict("Region transfer retained settlement differs from its pinned original");
+      }
+      return;
+    }
     var aborted = loadFirstNewAdmissionAbortSource(transaction, transitionId, false, true);
     if (!aborted.isAccountAborted() || !sameRegionTransferCandidate(candidate, aborted)) {
       throw conflict("Region transfer retained Account abort differs from its pinned original");
@@ -3580,12 +3668,13 @@ public final class CanonicalGameplayBindingInventoryRepository {
           transaction, transition, entry, obligations.getFirst());
       CanonicalGameplayIssuerBindingLocalAcknowledgement issuerAcknowledgement =
           requireOriginalNewFinalIssuerAcknowledgement(
-              transaction, candidate, transition, committed, true);
+              transaction, candidate, transition, committed, true, false);
       if (!Arrays.equals(
           source.issuerAcknowledgement().exactBytes(), issuerAcknowledgement.exactBytes())) {
         throw conflict("Final issuer acknowledgement differs from the retained original source");
       }
-      requireOriginalNewFinalRegionAcknowledgement(transaction, candidate, transition, entry, true);
+      requireOriginalNewFinalRegionAcknowledgement(
+          transaction, candidate, transition, entry, true, false);
       if (committed) {
         requireOriginalNewFinalReceipt(row, verified, decision);
         CanonicalGameplayOriginalNewCapacityExecutionOwner.retainCommittedInTransaction(
@@ -3737,7 +3826,8 @@ public final class CanonicalGameplayBindingInventoryRepository {
           CanonicalGameplayOriginalNewCandidate candidate,
           CanonicalGameplayBindingTransitionSnapshot transition,
           CanonicalGameplayBindingInventoryEntry entry,
-          boolean forUpdate) {
+          boolean forUpdate,
+          boolean ended) {
     Record regionRow =
         transaction.fetchOne(
             "SELECT * FROM "
@@ -3759,7 +3849,9 @@ public final class CanonicalGameplayBindingInventoryRepository {
         || !region.sessionId().equals(identity.sessionId())
         || !region.regionId().equals(identity.regionId())
         || !region.regionEpoch().equals(identity.regionEpoch())
-        || !region.inventoryRevision().equals(transition.inventoryRevision())) {
+        || (ended
+            ? region.inventoryRevision().compareTo(transition.inventoryRevision()) > 0
+            : !region.inventoryRevision().equals(transition.inventoryRevision()))) {
       throw conflict("Original NEW region acknowledgement differs from its controller");
     }
     return region;
@@ -3771,7 +3863,8 @@ public final class CanonicalGameplayBindingInventoryRepository {
           CanonicalGameplayOriginalNewCandidate candidate,
           CanonicalGameplayBindingTransitionSnapshot transition,
           boolean committed,
-          boolean forUpdate) {
+          boolean forUpdate,
+          boolean ended) {
     Record obligation =
         transaction.fetchOne(
             "SELECT * FROM "
@@ -3791,10 +3884,12 @@ public final class CanonicalGameplayBindingInventoryRepository {
             .reservation()
             .reservationId()
             .equals(obligation.get("reservation_id", UUID.class))
-        || !(committed ? "ACKNOWLEDGED" : "REQUIRED").equals(obligation.get("status", String.class))
-        || !transition
-            .inventoryRevision()
-            .equals(readBigInteger(obligation, "inventory_revision"))) {
+        || (!ended
+            && (!(committed ? "ACKNOWLEDGED" : "REQUIRED")
+                    .equals(obligation.get("status", String.class))
+                || !transition
+                    .inventoryRevision()
+                    .equals(readBigInteger(obligation, "inventory_revision"))))) {
       throw conflict("Original NEW issuer obligation changed");
     }
     Record receipt =

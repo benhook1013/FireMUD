@@ -53,7 +53,8 @@ class AccountRuntimeStubServerCompatibilityTest {
       Set.of(
           "CommitTenantCapacityAdmission",
           "ReadTenantCapacityAdmissionOutcome",
-          "ReadTenantCapacityAdmissionReservation");
+          "ReadTenantCapacityAdmissionReservation",
+          "RetireFinalizedTenantCapacity");
 
   @Test
   void accountServiceMethodSetIsFullyCategorized() {

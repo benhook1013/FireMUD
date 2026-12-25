@@ -133,6 +133,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
     return readVerifiedFinalAdmission(
         selector.bindingDecisionId(),
         requestedNamespace,
+        false,
         source -> {
           requireAccountSelector(selector, source.candidate());
           if (ordinaryOnly && !source.ordinaryWorldSource()) {
@@ -151,6 +152,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
     return readVerifiedFinalAdmission(
         transitionId,
         requestedNamespace,
+        true,
         source -> {
           if (!source.ordinaryWorldSource()
               || !source.finalReceipt().sessionSha256().equals(confirmedSessionSha256)) {
@@ -189,6 +191,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
   private <T> T readVerifiedFinalAdmission(
       UUID transitionId,
       String requestedNamespace,
+      boolean settlesSelectedMove,
       Consumer<SourceSnapshot> requireSource,
       BiFunction<SourceSnapshot, byte[], T> readback) {
     Objects.requireNonNull(transitionId, "Original NEW transition required");
@@ -196,7 +199,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
       throw conflict("Original NEW read namespace differs from the configured workload");
     }
     requireNoAmbientTransaction();
-    SourceSnapshot before = readCurrentSource(transitionId);
+    SourceSnapshot before = readCurrentSource(transitionId, settlesSelectedMove);
     requireSource.accept(before);
 
     CanonicalGameplayTenantGameplayTagRepository.Assignment assignment;
@@ -215,7 +218,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
     byte[] physical = readPersistentSession(assignment, before.candidate());
     try {
       T result = readback.apply(before, physical);
-      SourceSnapshot after = readCurrentSource(transitionId);
+      SourceSnapshot after = readCurrentSource(transitionId, settlesSelectedMove);
       if (!before.fingerprint().equals(after.fingerprint())
           || !before.candidate().equals(after.candidate())
           || before.ordinaryWorldSource() != after.ordinaryWorldSource()) {
@@ -227,7 +230,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
     }
   }
 
-  private SourceSnapshot readCurrentSource(UUID transitionId) {
+  private SourceSnapshot readCurrentSource(UUID transitionId, boolean settlesSelectedMove) {
     requireNoAmbientTransaction();
     SourceRows rows =
         dsl.transactionResult(configuration -> {
@@ -237,6 +240,17 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
           Record transition =
               tx.fetchOne("SELECT * FROM " + TRANSITION + " WHERE transition_id = ?", transitionId);
           if (transition == null) throw conflict("Original NEW transition is unavailable");
+          // A retained logout intent closes the binding at once. Only a movement that was already
+          // selected may still read it, so that the effect can settle.
+          if (tx.fetchExists(
+                  DSL.selectOne()
+                      .from("game_session_original_new_admitted_logout_intent")
+                      .where("transition_id = ?", transitionId))
+              && !(settlesSelectedMove
+                  && Boolean.TRUE.equals(
+                      tx.fetchValue("SELECT gs_admitted_effects_unsettled(?)", transitionId)))) {
+            throw conflict("Original NEW binding is closed by its retained logout");
+          }
 
           byte[] bindingRef = requiredBytes(transition, "candidate_binding_ref");
           Record candidateRow =

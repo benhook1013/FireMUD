@@ -541,6 +541,8 @@ final class CanonicalMovementBatchRepository {
               AND t.original_new_final_session_sha256 = c.original_move_final_session_sha256
               AND t.admission_target_game_session_tenant_id = c.tenant_id
               AND b.lifecycle = 'ACTIVE' AND b.account_id = c.account_uuid
+              AND NOT EXISTS (SELECT 1 FROM game_session_original_new_admitted_logout_intent closing
+                  WHERE closing.transition_id = t.transition_id)
               AND b.runtime_game_instance_id = c.game_instance_id
               AND b.playable_state_scope = c.playable_state_scope
               AND b.region_id::text = c.region_id AND b.region_epoch = c.region_epoch
