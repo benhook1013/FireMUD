@@ -282,9 +282,9 @@ public final class AccountJwtJwksApiBinding {
     validateCallBody(call, requestBody);
     ProtectedState state = recheckProtectedState();
     TrustIdentity baseline = acceptedIdentity.get();
-    if (!baseline.equals(credentialSnapshot.identity())
-        || !credentialSnapshot.bearerIdentity().equals(state.bearerIdentity())) {
-      throw new BindingRejectedException();
+    if (!baseline.equals(credentialSnapshot.identity())) throw new BindingRejectedException();
+    if (!credentialSnapshot.bearerIdentity().equals(state.bearerIdentity())) {
+      throw new BearerRenewedException();
     }
 
     // The only write never risks a connection the server may already have closed.
@@ -329,9 +329,9 @@ public final class AccountJwtJwksApiBinding {
 
       // Catch changed or withdrawn trust after client construction and immediately before send.
       ProtectedState beforeSend = recheckProtectedState();
-      if (!baseline.equals(beforeSend.identity())
-          || !credentialSnapshot.bearerIdentity().equals(beforeSend.bearerIdentity())) {
-        throw new BindingRejectedException();
+      if (!baseline.equals(beforeSend.identity())) throw new BindingRejectedException();
+      if (!credentialSnapshot.bearerIdentity().equals(beforeSend.bearerIdentity())) {
+        throw new BearerRenewedException();
       }
       long responseDeadlineNanos = System.nanoTime() + requestTimeout.toNanos();
       try {
@@ -1261,11 +1261,14 @@ public final class AccountJwtJwksApiBinding {
     }
   }
 
-  public static final class BindingRejectedException extends RuntimeException {
+  public static class BindingRejectedException extends RuntimeException {
     public BindingRejectedException() {
       super("Account JWT JWKS API binding is unavailable or changed");
     }
   }
+
+  /** Kubernetes replaced only the projected token while this operation was running. */
+  public static final class BearerRenewedException extends BindingRejectedException {}
 
   public static final class ApiTransportException extends RuntimeException {
     public ApiTransportException() {

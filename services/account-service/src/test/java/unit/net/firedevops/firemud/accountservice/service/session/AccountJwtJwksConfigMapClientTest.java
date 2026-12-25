@@ -194,20 +194,51 @@ class AccountJwtJwksConfigMapClientTest {
   void bearerRotationMidVerificationCannotSplitSelfReviewFromConfigMapRead() {
     FakeKubernetesApi api = new FakeKubernetesApi();
     AccountJwtJwksConfigMapClient client = client(api);
-    api.rotateBearerAfterSelfReview = true;
+    api.bearerRotationsAfterSelfReview = 1;
 
-    assertThatThrownBy(client::observe)
-        .isInstanceOf(AccountJwtJwksConfigMapClient.BindingRejectedException.class);
-    assertThat(api.calls).containsExactly(ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL);
-
-    api.calls.clear();
+    // The interrupted read is discarded; every check runs again under the renewed token.
     assertThat(client.observe().uid()).isEqualTo(CONFIG_MAP_UID);
     assertThat(api.calls)
         .containsExactly(
             ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL,
+            ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL,
             ApiCall.READ_KUBE_SYSTEM_NAMESPACE,
             ApiCall.READ_TARGET_NAMESPACE,
             ApiCall.READ_JWKS_CONFIG_MAP);
+
+    api.calls.clear();
+    api.bearerRotationsAfterSelfReview = 2;
+    assertThatThrownBy(client::observe)
+        .isInstanceOf(AccountJwtJwksConfigMapClient.BindingRejectedException.class);
+    assertThat(api.calls)
+        .containsExactly(
+            ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL, ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL);
+  }
+
+  @org.junit.jupiter.api.Test
+  void aRenewalThatAlsoChangesTokenCustodyIsNotRepeated() {
+    FakeKubernetesApi api = new FakeKubernetesApi();
+    AccountJwtJwksConfigMapClient client = client(api);
+    api.bearerRotationsAfterSelfReview = 1;
+    api.rotatedBearerMode = "0444";
+
+    assertThatThrownBy(client::observe)
+        .isInstanceOf(AccountJwtJwksConfigMapClient.BindingRejectedException.class);
+    assertThat(api.calls).containsExactly(ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL);
+  }
+
+  @org.junit.jupiter.api.Test
+  void aRenewalBeforeAWriteIsNeverRepeated() {
+    FakeKubernetesApi api = new FakeKubernetesApi();
+    AccountJwtJwksConfigMapClient client = client(api);
+    var before = client.observe();
+    api.calls.clear();
+    api.bearerRotationsAfterSelfReview = 1;
+
+    assertThatThrownBy(() -> client.publish(before, desired("renewed")))
+        .isInstanceOf(AccountJwtJwksConfigMapClient.BindingRejectedException.class);
+    assertThat(api.calls).containsExactly(ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL);
+    assertThat(api.patchCount).isZero();
   }
 
   @org.junit.jupiter.api.Test
@@ -480,7 +511,8 @@ class AccountJwtJwksConfigMapClientTest {
     private boolean rejectPatchForChangedTrust;
     private boolean conflictNextPatch;
     private boolean loseNextPatchAcknowledgement;
-    private boolean rotateBearerAfterSelfReview;
+    private int bearerRotationsAfterSelfReview;
+    private String rotatedBearerMode = "0440";
     private int patchCount;
     private String lastPatch;
     private Long acceptedBearerOwnerUid;
@@ -526,10 +558,11 @@ class AccountJwtJwksConfigMapClientTest {
             case READ_VALIDATOR_DEPLOYMENT, LIST_VALIDATOR_PODS, READ_VALIDATOR_REPLICA_SET ->
                 throw new AssertionError("Unexpected validator call in ConfigMap client test");
           };
-      if (call == ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL && rotateBearerAfterSelfReview) {
-        rotateBearerAfterSelfReview = false;
-        bearerToken = "rotated-during-operation";
-        bearerFileKey = "rotated-during-operation-inode";
+      if (call == ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL && bearerRotationsAfterSelfReview > 0) {
+        bearerToken = "rotated-during-operation-" + bearerRotationsAfterSelfReview;
+        bearerFileKey = bearerToken + "-inode";
+        bearerMode = rotatedBearerMode;
+        bearerRotationsAfterSelfReview--;
       }
       return response;
     }
@@ -606,12 +639,14 @@ class AccountJwtJwksConfigMapClientTest {
     @Override
     public ApiResponse send(ApiCall call, byte[] body) {
       if (bearerTokenSnapshot == null
-          || !bearerTokenSnapshot.equals(api.bearerToken)
-          || !bearerFileKeySnapshot.equals(api.bearerFileKey)
           || api.acceptedBearerOwnerUid != api.bearerOwnerUid
           || api.acceptedBearerGroupId != api.bearerGroupId
           || !api.acceptedBearerMode.equals(api.bearerMode)) {
         throw new AccountJwtJwksApiBinding.BindingRejectedException();
+      }
+      if (!bearerTokenSnapshot.equals(api.bearerToken)
+          || !bearerFileKeySnapshot.equals(api.bearerFileKey)) {
+        throw new AccountJwtJwksApiBinding.BearerRenewedException();
       }
       return api.send(call, body);
     }
