@@ -86,7 +86,7 @@ public final class OrdinaryDevPreseededActorAssignmentOwner {
     var held = custody.read(request.assignmentUuid(), digest);
     var action = held.grant().action();
     requireExact(action, request, digest);
-    var retained = characters.readOrdinaryDevAssignmentByIntent(request);
+    var retained = storedAssignment(request);
     if (retained.isPresent()) {
       return settled(request, held, retained.get());
     }
@@ -110,15 +110,14 @@ public final class OrdinaryDevPreseededActorAssignmentOwner {
     if (result.outcome() != PreseededActorAssignmentResult.Outcome.ASSIGNED) {
       return result;
     }
-    return settled(request, held, committedReceipt(request));
+    return settled(request, held, storedAssignment(request).orElseThrow(Unsettled::new));
   }
 
-  /** The assignment has committed, so failing to read it back is retryable, not a refusal. */
-  private OrdinaryDevAssignmentReceipt committedReceipt(PreseededActorAssignmentRequest request) {
+  /** An assignment may have committed, so failing to read it is retryable, not a refusal. */
+  private Optional<OrdinaryDevAssignmentReceipt> storedAssignment(
+      PreseededActorAssignmentRequest request) {
     try {
-      return characters.readOrdinaryDevAssignmentByIntent(request).orElseThrow(Unsettled::new);
-    } catch (Unsettled missing) {
-      throw missing;
+      return characters.readOrdinaryDevAssignmentByIntent(request);
     } catch (RuntimeException unread) {
       var unsettled = new Unsettled();
       unsettled.initCause(unread);
@@ -246,7 +245,7 @@ public final class OrdinaryDevPreseededActorAssignmentOwner {
     }
   }
 
-  /** The character is assigned but Account has not confirmed it; the same request finishes it. */
+  /** The character is or may be assigned but not yet confirmed; the same request finishes it. */
   public static final class Unsettled extends IllegalStateException {
     private static final long serialVersionUID = 1L;
 
