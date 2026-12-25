@@ -56,12 +56,27 @@ class AccountServerTrustTest {
     assertEquals(Status.Code.UNAVAILABLE, call(ACCOUNT, ACCOUNT, "other.playable-dev.svc"));
   }
 
+  @Test
+  void refusesThePinnedAccountServerFromAnotherCa() throws Exception {
+    var other = LoopbackMtlsTestPki.createWorkloadsInProcess("another-ca", "playable-dev", ACCOUNT);
+    var account = other.identity(ACCOUNT);
+    assertEquals(Status.Code.UNAVAILABLE, call(other, ACCOUNT, account, ACCOUNT_NAME, pki));
+    // Only the trusted CA differs.
+    assertEquals(Status.Code.UNIMPLEMENTED, call(other, ACCOUNT, account, ACCOUNT_NAME, other));
+  }
+
   private static Status.Code call(String serving, String pinned, String name) throws Exception {
+    return call(pki, serving, pki.identity(pinned), name, pki);
+  }
+
+  private static Status.Code call(
+      Pki issuer, String serving, Identity pinned, String name, Pki trusted) throws Exception {
     var server =
         NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
             .sslContext(
                 GrpcSslContexts.configure(
-                        SslContextBuilder.forServer(pki.keyManagerFactory(pki.identity(serving))))
+                        SslContextBuilder.forServer(
+                            issuer.keyManagerFactory(issuer.identity(serving))))
                     .trustManager(pki.trustManagerFactory())
                     .clientAuth(ClientAuth.REQUIRE)
                     .build())
@@ -75,8 +90,7 @@ class AccountServerTrustTest {
             .overrideAuthority(name)
             .sslContext(
                 GrpcSslContexts.forClient()
-                    .trustManager(
-                        AccountClient.serverTrustManager(binding(pki.identity(pinned)), ca()))
+                    .trustManager(AccountClient.serverTrustManager(binding(pinned), ca(trusted)))
                     .keyManager(pki.keyManagerFactory(pki.identity("account-jwt-materializer")))
                     .build())
             .build();
@@ -111,7 +125,7 @@ class AccountServerTrustTest {
     }
   }
 
-  private static byte[] ca() throws Exception {
+  private static byte[] ca(Pki pki) throws Exception {
     return ("-----BEGIN CERTIFICATE-----\n"
             + Base64.getMimeEncoder().encodeToString(pki.caCertificate().getEncoded())
             + "\n-----END CERTIFICATE-----\n")
