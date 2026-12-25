@@ -123,6 +123,8 @@ class OrdinaryFirstWalkRegionServingTest {
     serving.admitted(first, target);
     assertThat(running).isFalse();
     assertThat(serving.serves(region)).isTrue();
+    assertThat(running).isTrue();
+    verify(executors, times(2)).start(first, target);
   }
 
   @Test

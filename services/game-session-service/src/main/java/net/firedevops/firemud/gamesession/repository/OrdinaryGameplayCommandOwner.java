@@ -82,7 +82,8 @@ public final class OrdinaryGameplayCommandOwner {
   /**
    * Retains one MOVE and waits a bounded time for its durable outcome. The database refuses the row
    * unless this exact admission is still the active one. Callers serialize one connection's
-   * commands, so an admission never has two unsettled moves.
+   * commands, so an admission never has two unsettled moves. Once the MOVE is retained, a failed
+   * read of its outcome answers {@link MoveOutcome#PENDING}: the executor may still apply it.
    */
   public MoveOutcome move(
       VerifiedAdmission admission,
@@ -96,7 +97,16 @@ public final class OrdinaryGameplayCommandOwner {
     if (commands.hasUnsettledCanonicalMove(admission.originalTransitionId())) {
       return MoveOutcome.EARLIER_MOVE_PENDING;
     }
-    var retained = commands.save(command(admission, target, move));
+    GameplayCommand retained;
+    try {
+      retained = commands.save(command(admission, target, move));
+    } catch (RuntimeException unanswered) {
+      // None was unsettled before this call, so an unsettled MOVE now is this one.
+      if (commands.hasUnsettledCanonicalMove(admission.originalTransitionId())) {
+        return MoveOutcome.PENDING;
+      }
+      throw unanswered;
+    }
     long started = System.nanoTime();
     while (true) {
       var outcome = outcome(retained.getId(), admission);
@@ -113,11 +123,16 @@ public final class OrdinaryGameplayCommandOwner {
   }
 
   private MoveOutcome outcome(long rowId, VerifiedAdmission admission) {
+    Optional<GameplayCommand> found;
+    try {
+      found =
+          commands.findCanonicalMove(
+              rowId, admission.originalTransitionId(), admission.finalSessionSha256());
+    } catch (RuntimeException unanswered) {
+      return MoveOutcome.PENDING;
+    }
     var current =
-        commands
-            .findCanonicalMove(
-                rowId, admission.originalTransitionId(), admission.finalSessionSha256())
-            .orElseThrow(() -> new IllegalStateException("Retained MOVE is unavailable"));
+        found.orElseThrow(() -> new IllegalStateException("Retained MOVE is unavailable"));
     if (current.getCompletedAt() == null) return MoveOutcome.PENDING;
     return "APPLIED".equals(current.getExecutionOutcome())
         ? MoveOutcome.APPLIED
