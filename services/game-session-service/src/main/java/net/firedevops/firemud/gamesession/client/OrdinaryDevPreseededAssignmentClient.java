@@ -50,9 +50,11 @@ public final class OrdinaryDevPreseededAssignmentClient
     requireNoAmbientSql("Ordinary Entity assignment requires no ambient SQL");
     OrdinaryDevPreseededAssignmentWire.canonicalIntent(request);
     var response =
-        requireInitializedStub(UNAVAILABLE)
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            .assignPreseededActor(request);
+        withPublishedInitializedStub(
+            UNAVAILABLE,
+            stub ->
+                stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .assignPreseededActor(request));
     CanonicalPreseededActorAssignmentClient.requireResponse(request, response);
     return response;
   }

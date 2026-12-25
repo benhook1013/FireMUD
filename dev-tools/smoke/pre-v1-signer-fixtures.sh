@@ -90,8 +90,7 @@ configure_run_owned_websocket_client() {
   unset FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256
   if [[ "${FIREMUD_SMOKE_CANONICAL_TRANSPORT_FIXTURE_ENABLED:-false}" == true &&
         "${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-baseline}" == baseline &&
-        "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" == true &&
-        -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+        "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" == true ]]; then
     prepare_run_owned_websocket_client "$cert_root" "$mode"
   fi
 }
