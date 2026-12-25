@@ -56,6 +56,7 @@ import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuse
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.CredentialSourceContext;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Outcome;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Transport;
+import net.firedevops.firemud.accountservice.service.session.AccountTenantCreationAdmissionCoordinationQualification.Lease;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.test.FiremudAuthTestProperties;
 import net.firedevops.firemud.test.FirstWalkTestInstall;
@@ -280,6 +281,10 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
     start();
     var limits = running.getBean(AccountCredentialAbuseService.class);
     var source = new CredentialSourceContext("192.0.2.7", Transport.HTTP);
+    // The limits count per window, so the whole sequence must fit in one.
+    long window = AccountFirstWalkCredentialAbuse.POLICY.window().toMillis();
+    long left = window - System.currentTimeMillis() % window;
+    if (left < 30_000) Thread.sleep(left);
     for (int i = 0; i < 5; i++) {
       var admitted = limits.admit(source, "first@example.test");
       assertThat(admitted.outcome()).isEqualTo(Outcome.ADMITTED);
@@ -311,7 +316,15 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
       assertThat(lock(installer)).isTrue();
       assertThat(qualification.acquire(scope, binding)).isEmpty();
     }
-    qualification.acquire(scope, binding).orElseThrow().close();
+    // Leases never take the whole pool, and every one of them comes back.
+    for (int round = 0; round < 2; round++) {
+      var leases = new ArrayList<Lease>();
+      for (int i = 0; i < AccountFirstWalkCoordinationQualification.LEASES; i++) {
+        leases.add(qualification.acquire(scope, binding).orElseThrow());
+      }
+      assertThat(qualification.acquire(scope, binding)).isEmpty();
+      leases.forEach(Lease::close);
+    }
     assertThat(installerCanReset()).isTrue();
   }
 

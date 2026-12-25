@@ -20,7 +20,6 @@ import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalCli
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationClient;
 import net.firedevops.firemud.common.gamesession.HistoricalOriginalStartSessionOwnerEvidenceReadClient;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
-import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
@@ -169,7 +168,7 @@ class OrdinaryFirstWalkWorldConfiguration {
     var publication =
         endpoints(FirstWalkPorts.ACCOUNT_PUBLICATION, FirstWalkPorts.GAME_DESIGN_PUBLICATION);
     var tls = workload.tls();
-    var channels = new GrpcChannelFactory();
+    var channels = workload.channels();
     var clients =
         new WorldPlayableDevAuthoringManualFactory.OwnerClients(
             listeners.open(
@@ -228,7 +227,7 @@ class OrdinaryFirstWalkWorldConfiguration {
     owners.setGameSessionService(
         FirstWalkWorkload.endpoint(GAME_SESSION, FirstWalkPorts.GAME_SESSION_LAUNCH_READ));
     var tls = workload.tls();
-    var channels = new GrpcChannelFactory();
+    var channels = workload.channels();
     var clients =
         new WorldAuthoredRuntimeManualFactory.OwnerClients(
             listeners.open(

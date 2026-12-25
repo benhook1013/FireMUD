@@ -146,8 +146,11 @@ class DevInitialDraftExpiryPostgresIntegrationTest {
 
   @AfterEach
   void closeOwners() throws Exception {
-    verifyNoInteractions(launches, startSession);
-    for (var resource : resources.reversed()) resource.close();
+    try {
+      verifyNoInteractions(launches, startSession);
+    } finally {
+      for (var resource : resources.reversed()) resource.close();
+    }
   }
 
   @Test
