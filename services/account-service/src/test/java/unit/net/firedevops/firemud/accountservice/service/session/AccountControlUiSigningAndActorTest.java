@@ -217,6 +217,42 @@ class AccountControlUiSigningAndActorTest {
   }
 
   @Test
+  void committedCurrentnessCanBeTheFirstUseOfTheSignerSourceAfterARestart() throws Exception {
+    Fixture f = new Fixture();
+    f.owner(f.sign(f.claims));
+    when(f.signers.requireOriginal(any(byte[].class)))
+        .thenReturn(mock(AccountControlUiSignerOwner.Capture.class));
+    var pinned = new java.util.concurrent.atomic.AtomicBoolean();
+    var loaded = f.source.load();
+    org.mockito.Mockito.reset(f.source);
+    when(f.source.sourceIdentity())
+        .thenAnswer(call -> {
+          pinned.set(true);
+          return f.pin;
+        });
+    when(f.source.load())
+        .thenAnswer(call -> {
+          if (!pinned.get()) throw new IllegalStateException("source is not pinned");
+          return loaded;
+        });
+    var restarted =
+        AccountControlUiActorService.beforeSignerPublication(
+            f.operations,
+            f.authority,
+            f.signers,
+            f.registry,
+            f.source,
+            f.fences,
+            f.transactions,
+            Clock.fixed(NOW, ZoneOffset.UTC));
+
+    assertThat(
+            restarted.<UUID>withCurrentCommitted(
+                f.actor, f.tenant, f.jti, f.environment, current -> current.source().actor()))
+        .isEqualTo(f.actor);
+  }
+
+  @Test
   void committedCurrentnessByJtiRejectsChangedAccountSourceBeforeReturningActor() throws Exception {
     Fixture f = new Fixture();
     String compact = f.sign(f.claims);

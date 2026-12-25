@@ -16,8 +16,6 @@ import net.firedevops.firemud.common.authoring.DevOperatorCustody.Outcome;
 import net.firedevops.firemud.common.authoring.GrpcPreseededAssignmentOperationClient;
 import net.firedevops.firemud.common.authoring.OrdinaryDevPreseededAssignmentWire;
 import net.firedevops.firemud.common.authoring.PreseededAssignmentOperationCodec.Result;
-import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec;
-import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec.Identity;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorRequest;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorResponse;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
@@ -55,8 +53,6 @@ class OrdinaryDevAssignmentOperatorOwnerTest {
   private final CanonicalPlayableTarget target = mock(CanonicalPlayableTarget.class);
   private final CanonicalPublishedPlayerRoute route =
       mock(CanonicalPublishedPlayerRoute.class, RETURNS_DEEP_STUBS);
-  private final FirstWalkInstanceSourceCodec.Result serving =
-      mock(FirstWalkInstanceSourceCodec.Result.class);
   private final OrdinaryDevAssignmentOperatorOwner owner =
       new OrdinaryDevAssignmentOperatorOwner(
           true, "playable-dev", custody, entity, routes, published, world);
@@ -118,8 +114,6 @@ class OrdinaryDevAssignmentOperatorOwnerTest {
     when(published.readCurrent(target)).thenReturn(route);
     when(route.selectedPolicyEvidence().policyDigest()).thenReturn("sha256:" + "a".repeat(64));
     when(route.policySetEvidence().publishedReleaseBundleRef()).thenReturn("release:test");
-    when(serving.identity()).thenReturn(identity());
-    when(world.requireServing(target)).thenReturn(serving);
     when(entity.assign(request))
         .thenReturn(
             AssignPreseededActorResponse.newBuilder()
@@ -155,17 +149,23 @@ class OrdinaryDevAssignmentOperatorOwnerTest {
   }
 
   @Test
-  void unsettledOrderOrChangedRegistrationIsNotSuccess() {
+  void unsettledOrderIsNotSuccess() {
     var held = result(Outcome.HELD, null);
     when(custody.read(operation)).thenReturn(held);
     assertThatThrownBy(() -> owner.assign(operation)).isInstanceOf(IllegalStateException.class);
+  }
 
+  @Test
+  void assignmentThatCommittedIsReturnedEvenWhenItsTargetMovedMeanwhile() {
+    var held = result(Outcome.HELD, null);
     var settled = result(Outcome.COMMITTED, character);
-    when(custody.read(operation)).thenReturn(held, settled);
-    var before = identity();
-    var after = identity();
-    when(serving.identity()).thenReturn(before, after);
-    assertThatThrownBy(() -> owner.assign(operation)).isInstanceOf(IllegalStateException.class);
+    when(custody.read(operation))
+        .thenReturn(held)
+        .thenAnswer(call -> {
+          when(target.canonicalGameInstanceId()).thenReturn(UUID.randomUUID());
+          return settled;
+        });
+    assertThat(owner.assign(operation)).isEqualTo(settled);
   }
 
   @Test
@@ -178,11 +178,6 @@ class OrdinaryDevAssignmentOperatorOwnerTest {
             new OrdinaryDevAssignmentOperatorOwner(
                 true, "prod", custody, entity, routes, published, world))
         .isInstanceOf(IllegalStateException.class);
-  }
-
-  private static Identity identity() {
-    return new Identity(
-        7, "sha256:" + "a".repeat(64), UUID.randomUUID(), UUID.randomUUID(), "generation");
   }
 
   private Result result(Outcome outcome, UUID assigned) {
