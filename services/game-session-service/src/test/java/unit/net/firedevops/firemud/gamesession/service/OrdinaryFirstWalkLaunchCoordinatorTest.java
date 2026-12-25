@@ -77,7 +77,8 @@ class OrdinaryFirstWalkLaunchCoordinatorTest {
     when(steps.settle(operation)).thenReturn(receipt.digest());
     when(steps.openIssuer(request, receipt)).thenReturn(issuer);
 
-    assertThat(coordinator.launch(operation)).isEqualTo(coordinator.launch(operation));
+    assertThat(coordinator.launch(operation)).isEqualTo(receipt);
+    assertThat(coordinator.launch(operation)).isEqualTo(receipt);
 
     verify(steps, never()).authorize(any());
     verify(steps, never()).redeem(any());

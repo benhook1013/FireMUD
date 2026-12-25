@@ -28,7 +28,11 @@ import java.net.InetSocketAddress;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
+import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.testing.AuthoringFixtures;
+import net.firedevops.firemud.gamedesign.dto.CompleteLaunchBindingDto;
 import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceRepository;
 import net.firedevops.firemud.gamedesign.service.CompleteLaunchBindingService;
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc;
@@ -112,6 +116,36 @@ class OrdinaryDevGdsLaunchReadRegistrationTest {
   }
 
   @Test
+  void gameSessionReceivesTheCompleteBindingOnlyFromPlayableDev() throws Exception {
+    var stub = GameDesignServiceGrpc.newBlockingStub(channel());
+    peer("game-session-service", "playable-dev");
+    for (String namespace : new String[] {"playable-dev", "test"}) {
+      var binding = binding(namespace);
+      var descriptor = binding.descriptor();
+      var request =
+          BINDING.toBuilder()
+              .setCanonicalTenantId(descriptor.canonicalTenantId().toString())
+              .setWorldSlug(descriptor.worldSlug())
+              .setExpectedRequestDigest(descriptor.requestDigest())
+              .setExpectedResultDigest(descriptor.resultDigest())
+              .build();
+      when(bindings.getCompleteLaunchBinding(any(), any(), any(), any(), any(), any()))
+          .thenReturn(binding);
+
+      if ("playable-dev".equals(namespace)) {
+        var response = stub.getCompleteLaunchBinding(request);
+        assertThat(response.getRequestId()).isEqualTo(request.getRequestId());
+        assertThat(response.getLaunchDescriptor().getAuthoredWorldBinding().getResultDigest())
+            .isEqualTo(descriptor.resultDigest());
+        assertThat(response.getReleaseAttestation().getEvidenceDigest())
+            .isEqualTo(binding.releaseAttestation().evidenceDigest());
+      } else {
+        refuses(Status.Code.FAILED_PRECONDITION, () -> stub.getCompleteLaunchBinding(request));
+      }
+    }
+  }
+
+  @Test
   void theOrdinaryLaunchSourceReadServesOnlyGameSessionInPlayableDev() throws Exception {
     var stub = AuthoredWorldSourceReadServiceGrpc.newBlockingStub(channel());
     var request =
@@ -180,5 +214,79 @@ class OrdinaryDevGdsLaunchReadRegistrationTest {
           headers,
           next);
     }
+  }
+
+  /** The shared fixture's launch, moved to this namespace and an ordinary launch request. */
+  private static CompleteLaunchBindingDto binding(String namespace) throws Exception {
+    var retained = AuthoringFixtures.lifecycleEvidence("PREPARING", 1L).launchBinding();
+    var base = retained.descriptor();
+    var descriptor =
+        AuthoredWorldLaunchDescriptorEvidence.create(
+            new AuthoredWorldLaunchDescriptorEvidence.Request(
+                namespace,
+                BINDING.getControlPlaneRequestId(),
+                base.canonicalTenantId(),
+                base.worldSlug(),
+                base.authoredWorldSourceOperationId(),
+                base.authoredWorldSourceEvidenceDigest(),
+                base.gameTemplateId(),
+                false,
+                null,
+                false,
+                null,
+                false,
+                null,
+                false,
+                null),
+            base.launchDescriptorId(),
+            base.versionId(),
+            false,
+            null,
+            "{}",
+            base.generationConfigRevision(),
+            9L,
+            base.versionStateEpoch(),
+            base.publishedReleaseBundleRef(),
+            false,
+            null);
+    var release = retained.releaseAttestation();
+    var participants =
+        release.participantDigests().stream()
+            .map(participant ->
+                new AuthoredWorldReleaseAttestationEvidence.Participant(
+                    participant.participantKey(),
+                    participant.scopeValue(),
+                    participant.baseVersionIdPresent(),
+                    participant.baseVersionId(),
+                    participant.appliedCommitId(),
+                    participant.contentDigest(),
+                    AuthoredWorldReleaseAttestationEvidence.supportedParticipantDigestSchema(
+                        participant.participantKey(),
+                        AuthoredWorldReleaseAttestationEvidence.SCHEMA_VERSION),
+                    participant.abilitySchemaDigestPresent(),
+                    participant.abilitySchemaDigest()))
+            .toList();
+    return new CompleteLaunchBindingDto(
+        descriptor,
+        AuthoredWorldReleaseAttestationEvidence.create(
+            namespace,
+            descriptor.resultDigest(),
+            release.canonicalTenantId(),
+            release.canonicalVersionId(),
+            release.worldSlug(),
+            release.authoredWorldSourceOperationId(),
+            release.authoredWorldSourceEvidenceDigest(),
+            release.launchDescriptorId(),
+            release.publishedReleaseBundleRef(),
+            release.versionStateEpoch(),
+            release.publishWorkflowId(),
+            release.commitId(),
+            participants,
+            release.manifestHash(),
+            release.manifestSchemaVersion(),
+            release.requiredManifestAssetKeys(),
+            release.artifactDigests(),
+            release.commandDefinitions(),
+            release.generationConfigRevision()));
   }
 }
