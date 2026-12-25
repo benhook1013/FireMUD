@@ -14,8 +14,8 @@ import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCoordinati
  *
  * <p>These checks detect a reset, restore or promotion but cannot hold one off. The exclusion that
  * a {@link Lease} promises comes from the maintenance order in Game Session's runtime-and-data.md:
- * revoke World's registration, which grants no new lease, then stop Game Session and let its last
- * Account call end, and only then change Coordination.
+ * revoke World's registration, which grants no new lease, then stop Game Session, then Account, and
+ * only then change Coordination.
  */
 final class OrdinaryFirstWalkLoginQualification
     implements InitialGameplayLoginCoordinationQualification {
