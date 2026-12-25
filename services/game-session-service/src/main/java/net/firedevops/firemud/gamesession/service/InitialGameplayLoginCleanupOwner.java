@@ -6,6 +6,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayLoginAccountClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
@@ -110,7 +111,10 @@ public final class InitialGameplayLoginCleanupOwner {
       // No potentially sensitive transport/SQL/parser diagnostics become retained evidence.
       String reason =
           unavailableOrConflicting instanceof JournalConflictException ? "CONFLICT" : "UNAVAILABLE";
-      LOG.warn("Initial LOGIN cleanup operation=ABANDON_AND_RETIRE reason={}", reason);
+      LOG.warn(
+          "Initial LOGIN cleanup operation=ABANDON_AND_RETIRE reason={} causes={}",
+          reason,
+          FailureCauses.of(unavailableOrConflicting));
       if (unavailableOrConflicting instanceof JournalConflictException) {
         unrecorded.remove(coordinates);
       } else if (!recorded) {

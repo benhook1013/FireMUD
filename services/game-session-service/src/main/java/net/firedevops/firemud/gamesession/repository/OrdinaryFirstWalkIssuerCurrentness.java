@@ -15,6 +15,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec.Identity;
 import net.firedevops.firemud.common.world.FirstWalkIssuerCohortSourceCodec;
@@ -44,6 +45,8 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
 
   private final CohortSource world;
   private final PinnedRedisClient redis;
+  private final AtomicReference<StatefulRedisConnection<byte[], byte[]>> live =
+      new AtomicReference<>();
   private final Path podUid;
   private final Map<String, Script> packagedScripts;
 
@@ -141,10 +144,7 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
       JsonNode registered,
       Deadline deadline,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    var connection =
-        budget == null
-            ? redis.connect(ByteArrayCodec.INSTANCE)
-            : CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(redis, budget);
+    var connection = live(budget);
     try {
       var commands = connection.async();
       if (!COORDINATION_USER.equals(await(commands.aclWhoami(), deadline))) {
@@ -163,18 +163,44 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
           || !registered.get("redisVersion").textValue().equals(server.get("redis_version"))) {
         throw differs("REDIS_RUN_OR_BUILD");
       }
-    } finally {
-      close(connection, budget);
+    } catch (RuntimeException unproven) {
+      // A caller that ran out of its own time says nothing about the shared connection.
+      if (!deadline.isExpired()) discard(connection);
+      throw unproven;
     }
   }
 
-  private static void close(
-      StatefulRedisConnection<byte[], byte[]> connection,
+  /**
+   * One connection answers every check: PLAY makes well over a hundred, and a TLS handshake for
+   * each took most of FINAL's five seconds. It cannot hide a change, because every check still asks
+   * the server for its run ID and this client never reconnects by itself.
+   */
+  private StatefulRedisConnection<byte[], byte[]> live(
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    if (budget == null) connection.close();
-    else
-      budget.awaitAsyncClose(
-          CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
+    var known = live.get();
+    if (known != null) {
+      if (known.isOpen()) return known;
+      discard(known);
+    }
+    var opened =
+        budget == null
+            ? redis.connect(ByteArrayCodec.INSTANCE)
+            : CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(redis, budget);
+    while (!live.compareAndSet(null, opened)) {
+      var first = live.get();
+      if (first == null) continue;
+      if (first.isOpen()) {
+        opened.closeAsync();
+        return first;
+      }
+      discard(first);
+    }
+    return opened;
+  }
+
+  private void discard(StatefulRedisConnection<byte[], byte[]> connection) {
+    live.compareAndSet(connection, null);
+    connection.closeAsync();
   }
 
   private static <T> T await(RedisFuture<T> pending, Deadline deadline) {

@@ -2,7 +2,9 @@ package net.firedevops.firemud.gamesession.websocket;
 
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Map;
+import java.util.Set;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -30,6 +32,7 @@ import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthentic
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -40,15 +43,19 @@ import org.springframework.web.socket.WebSocketSession;
  * Exact live backend-generation custody. Numeric session IDs and SQL observations cannot mint it.
  */
 @Component
-public final class AuthenticatedDirectTextSessions {
+public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
   private static final Logger LOG = LoggerFactory.getLogger(AuthenticatedDirectTextSessions.class);
   private static final String ATTRIBUTE = AuthenticatedDirectTextSessions.class.getName();
   private static final CloseStatus GENERATION_CLOSED =
       new CloseStatus(1012, "backend_generation_closed");
+  // An orderly stop waits this long for its players' admissions to end.
+  private static final Duration TEARDOWN_WAIT = Duration.ofSeconds(15);
   private final Map<String, Connection> current = new ConcurrentHashMap<>();
+  private final Set<Thread> ending = ConcurrentHashMap.newKeySet();
   private final Object lifecycleMonitor = new Object();
   private final ObjectProvider<AdmittedGameplayTeardown> teardowns;
   private boolean shuttingDown;
+  private volatile boolean running;
 
   /** Without a durable teardown owner, a LOGOUT of an ordinary admission stays refused. */
   AuthenticatedDirectTextSessions() {
@@ -62,6 +69,41 @@ public final class AuthenticatedDirectTextSessions {
 
   private AdmittedGameplayTeardown teardown() {
     return teardowns == null ? null : teardowns.getIfAvailable();
+  }
+
+  @Override
+  public void start() {
+    synchronized (lifecycleMonitor) {
+      shuttingDown = false;
+      running = true;
+    }
+  }
+
+  /**
+   * Ends every admission while Redis, PostgreSQL and Account can still be reached. Left to the next
+   * process, a character would stay taken for minutes, until its session continuity is over.
+   */
+  @Override
+  public void stop() {
+    running = false;
+    closeAll();
+    long deadline = System.nanoTime() + TEARDOWN_WAIT.toNanos();
+    for (var teardown : ending) {
+      try {
+        if (!teardown.join(Duration.ofNanos(Math.max(0, deadline - System.nanoTime())))) {
+          LOG.warn("Game Session stops before every teardown finished; its sweep resumes them");
+          return;
+        }
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
+  }
+
+  @Override
+  public boolean isRunning() {
+    return running;
   }
 
   @PreDestroy
@@ -501,15 +543,20 @@ public final class AuthenticatedDirectTextSessions {
   private void endClosedAdmission(UUID transitionId) {
     var owner = teardown();
     if (owner == null) return;
-    Thread.ofVirtual()
-        .name("admitted-teardown")
-        .start(() -> {
-          try {
-            owner.end(transitionId);
-          } catch (RuntimeException unresolved) {
-            LOG.warn("Closed gameplay connection left its teardown to be resumed", unresolved);
-          }
-        });
+    var teardown =
+        Thread.ofVirtual()
+            .name("admitted-teardown")
+            .unstarted(() -> {
+              try {
+                owner.end(transitionId);
+              } catch (RuntimeException unresolved) {
+                LOG.warn("Closed gameplay connection left its teardown to be resumed", unresolved);
+              } finally {
+                ending.remove(Thread.currentThread());
+              }
+            });
+    ending.add(teardown);
+    teardown.start();
   }
 
   /** A live connection has not installed a LOGIN result; this grants no custody or authority. */

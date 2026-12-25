@@ -374,16 +374,29 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         cluster.start();
         cluster.openIssuer();
         var first = cluster.accounts().player(PASSWORD);
+        String world;
         try (var player = cluster.connect()) {
-          var world = signIn(player, first);
+          world = signIn(player, first);
           say(player.type("JOIN " + world));
           cluster.assign(first, "First Walker", target);
           say(player.type("PLAY " + world));
           say(player.type("LOOK"));
           say(player.type("MOVE EAST"));
           say(player.type("LOOK"));
-          throw new AssertionError("end");
+          say("RESTART");
+          cluster.restartGameSession();
+          say("RESTARTED");
         }
+        for (int i = 0; i < 3; i++) {
+          try (var player = cluster.connect()) {
+            signIn(player, first);
+            say(player.type("JOIN " + world));
+            say(player.type("PLAY " + world));
+            say(player.type("LOOK"));
+          }
+          Thread.sleep(5000);
+        }
+        throw new AssertionError("end");
       }
     }
   }
