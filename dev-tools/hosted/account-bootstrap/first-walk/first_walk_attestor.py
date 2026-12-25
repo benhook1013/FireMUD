@@ -74,20 +74,25 @@ class FirstWalkInitialAccountAttestor(InstalledInitialAccountAttestor):
     def __init__(self, scope, grants, reads, *args, **options):
         self._grants = {exact_uuid(grant["accountId"]): grant for grant in grants}
         require(grants and len(self._grants) == len(grants), "INITIAL needs each player's account once")
-        self._answered, self._reads = {}, reads
+        self._answered, self._reads, self._new_requests = {}, reads, False
         self._changing, self._last_answer = Lock(), 0.0
         super().__init__(scope, None, *args, **options)
 
     def _reply(self, challenge, stop_admission, mark):
-        """Answer for the exact registered players only, and for one INITIAL request of each. Reads are serial."""
+        """Answer for the exact registered players only. Reads are serial.
+
+        Each player has one INITIAL request, except in a window for new players: there a player who left may come
+        back at any moment, and every request gets its own complete check.
+        """
         account = challenge["owner"]["accountId"]
         require(account in self._grants, "INITIAL asks for an account that is not a registered player")
         with self._changing:
             self.actor_grant = self._grants[account]
+            asked = account, challenge["owner"]["originalRequestId"] if self._new_requests else None
             self.original_request_id, self.answered_context, self.answered_generation = self._answered.get(
-                account, (None, None, None))
+                asked, (None, None, None))
             reply = super()._reply(challenge, stop_admission, mark)
-            self._answered[account] = self.original_request_id, self.answered_context, self.answered_generation
+            self._answered[asked] = self.original_request_id, self.answered_context, self.answered_generation
             self._last_answer = time.monotonic()
             return reply
 
@@ -100,6 +105,7 @@ class FirstWalkInitialAccountAttestor(InstalledInitialAccountAttestor):
         """
         with self._changing:
             self._require_registered()
+            self._new_requests = new_players
             if new_players:
                 self._answered.clear()
                 self._last_answer = time.monotonic()
