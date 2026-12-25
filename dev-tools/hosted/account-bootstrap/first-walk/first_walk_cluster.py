@@ -131,11 +131,12 @@ class FirstWalkCluster:
         (pod,) = pods
         (replica_set,) = pod["metadata"]["ownerReferences"]
         (owner,) = self.get("replicaset", replica_set["name"])["metadata"]["ownerReferences"]
-        (status,) = pod["status"]["containerStatuses"]
+        # A new Pod has no node and no container status at first.
+        statuses = pod["status"].get("containerStatuses") or ()
         require(
             owner["uid"] == live["metadata"]["uid"]
-            and status["ready"] is True
-            and pod["spec"]["nodeName"] == layout.NODE
+            and [status["ready"] for status in statuses] == [True]
+            and pod["spec"].get("nodeName") == layout.NODE
             and pod["spec"]["containers"][0]["image"] == live["spec"]["template"]["spec"]["containers"][0]["image"],
             f"The {deployment} Pod is not the ready one its Deployment describes",
         )

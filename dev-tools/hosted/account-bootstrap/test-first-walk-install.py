@@ -432,6 +432,23 @@ class ClusterCommandTest(unittest.TestCase):
                 change()
         self.assertEqual(self.calls, [])
 
+    def test_a_new_pod_without_a_status_is_only_not_ready_yet(self):
+        template = {"spec": {"containers": [{"image": "i@" + SHA}]}}
+        pod = {"metadata": {"ownerReferences": [{"name": "rs"}]}, "spec": dict(template["spec"]), "status": {}}
+        found = {"deployment": {"metadata": {"uid": A}, "spec": {"template": template}},
+                 "replicaset": {"metadata": {"ownerReferences": [{"uid": A}]}}}
+        with patch.object(self.cluster, "get", lambda kind, _name: found[kind]), \
+                patch.object(self.cluster, "items", lambda *_: [pod]):
+            for status, node in (({}, None), ({}, layout.NODE), ({"containerStatuses": []}, layout.NODE),
+                                 ({"containerStatuses": [{"ready": False}]}, layout.NODE)):
+                pod["status"], pod["spec"]["nodeName"] = status, node
+                if node is None:
+                    del pod["spec"]["nodeName"]
+                # The error that LocalPort.keep and wait_until take as "try again".
+                self.assertRaisesRegex(RuntimeError, "not the ready one", self.cluster.pod_of, "tcp-proxy-service")
+            pod["status"] = {"containerStatuses": [{"ready": True}]}
+            self.assertIs(self.cluster.pod_of("tcp-proxy-service")[1], pod)
+
     def test_secrets_travel_only_through_standard_input(self):
         keys = shared_keys()
         self.cluster.apply(keys.secrets(base_config()))

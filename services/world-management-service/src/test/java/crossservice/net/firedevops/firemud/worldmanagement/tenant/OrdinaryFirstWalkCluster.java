@@ -895,20 +895,23 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
 
   @Override
   public void close() throws Exception {
-    Exception failure = null;
+    // The next cluster is another installation on new databases, so it also needs an empty
+    // Coordination Redis: the issuer refuses to open over what an earlier installation left.
+    opened.addLast(() -> {
+      var emptied = coordination.execInContainer("redis-cli", "FLUSHALL");
+      assertThat(emptied.getStdout().strip()).isEqualTo("OK");
+    });
+    Throwable failure = null;
     while (!opened.isEmpty()) {
       try {
         opened.pop().close();
-      } catch (Exception closeFailure) {
+      } catch (Exception | AssertionError closeFailure) {
         if (failure == null) failure = closeFailure;
         else failure.addSuppressed(closeFailure);
       }
     }
-    if (failure != null) throw failure;
-    // The next cluster is another installation on new databases, so it also needs an empty
-    // Coordination Redis: the issuer refuses to open over what an earlier installation left.
-    var emptied = coordination.execInContainer("redis-cli", "FLUSHALL");
-    assertThat(emptied.getStdout().strip()).isEqualTo("OK");
+    if (failure instanceof AssertionError broken) throw broken;
+    if (failure instanceof Exception broken) throw broken;
   }
 
   static String ordinary(String service) {
