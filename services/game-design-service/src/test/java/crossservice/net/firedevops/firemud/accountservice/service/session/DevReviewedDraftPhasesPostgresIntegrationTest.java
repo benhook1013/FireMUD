@@ -995,11 +995,11 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
         .execute(
             """
             CREATE FUNCTION pin_test_tenant() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN NEW.canonical_tenant_id := '%s'; RETURN NEW; END $$;
+            BEGIN NEW.canonical_tenant_id := '$TENANT'; RETURN NEW; END $$;
             CREATE TRIGGER zz_pin_test_tenant BEFORE INSERT ON game
             FOR EACH ROW EXECUTE FUNCTION pin_test_tenant();
             """
-                .formatted(canonicalTenant));
+                .replace("$TENANT", canonicalTenant.toString()));
     var games = new GameRepository(store.dsl());
     var tenants = new GameTenantCreationRepository(store.dsl(), games);
     var originals = new GameTenantCreationOriginalOutcomeRepository(store.dsl());
