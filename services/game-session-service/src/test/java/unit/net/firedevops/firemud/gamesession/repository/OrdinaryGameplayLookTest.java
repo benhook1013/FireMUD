@@ -41,17 +41,21 @@ class OrdinaryGameplayLookTest {
 
   @BeforeEach
   void sameAdmission() {
-    var id = UUID.randomUUID();
-    when(admission.accountId()).thenReturn(id);
-    when(identity.accountId()).thenReturn(id);
-    when(admission.tenantId()).thenReturn(id);
-    when(identity.tenantId()).thenReturn(id);
-    when(admission.characterId()).thenReturn(id);
-    when(identity.characterId()).thenReturn(id);
-    when(admission.gameInstanceId()).thenReturn(id);
-    when(identity.gameInstanceId()).thenReturn(id);
-    when(admission.playableStateNamespaceId()).thenReturn(id);
-    when(identity.playableStateNamespaceId()).thenReturn(id);
+    var accountId = UUID.randomUUID();
+    when(admission.accountId()).thenReturn(accountId);
+    when(identity.accountId()).thenReturn(accountId);
+    var tenantId = UUID.randomUUID();
+    when(admission.tenantId()).thenReturn(tenantId);
+    when(identity.tenantId()).thenReturn(tenantId);
+    var characterId = UUID.randomUUID();
+    when(admission.characterId()).thenReturn(characterId);
+    when(identity.characterId()).thenReturn(characterId);
+    var gameInstanceId = UUID.randomUUID();
+    when(admission.gameInstanceId()).thenReturn(gameInstanceId);
+    when(identity.gameInstanceId()).thenReturn(gameInstanceId);
+    var playableStateNamespaceId = UUID.randomUUID();
+    when(admission.playableStateNamespaceId()).thenReturn(playableStateNamespaceId);
+    when(identity.playableStateNamespaceId()).thenReturn(playableStateNamespaceId);
     when(admission.regionId()).thenReturn(REGION);
     when(identity.regionId()).thenReturn(REGION);
     when(admission.sessionId()).thenReturn(SESSION);
@@ -76,7 +80,7 @@ class OrdinaryGameplayLookTest {
   }
 
   @Test
-  void refusesABindingOfAnyOtherSessionCharacterInstanceOrRegion() {
+  void refusesABindingOfAnyOtherAdmission() {
     when(identity.sessionId()).thenReturn(UUID.randomUUID().toString());
     refused();
     sameAdmission();
@@ -87,6 +91,15 @@ class OrdinaryGameplayLookTest {
     refused();
     sameAdmission();
     when(identity.regionId()).thenReturn(UUID.randomUUID());
+    refused();
+    sameAdmission();
+    when(identity.accountId()).thenReturn(UUID.randomUUID());
+    refused();
+    sameAdmission();
+    when(identity.tenantId()).thenReturn(UUID.randomUUID());
+    refused();
+    sameAdmission();
+    when(identity.playableStateNamespaceId()).thenReturn(UUID.randomUUID());
     refused();
     verifyNoInteractions(gameLogic);
   }

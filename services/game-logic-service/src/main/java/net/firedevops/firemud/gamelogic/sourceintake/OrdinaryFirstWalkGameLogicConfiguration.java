@@ -9,7 +9,6 @@ import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
-import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
@@ -88,7 +87,7 @@ class OrdinaryFirstWalkGameLogicConfiguration {
         FirstWalkWorkload.endpoint("world-management-service", FirstWalkPorts.WORLD_LOOK));
     sources.setEntityManagementService(
         FirstWalkWorkload.endpoint("entity-management-service", FirstWalkPorts.ENTITY_LOOK));
-    var channels = new GrpcChannelFactory();
+    var channels = workload.channels();
     var world =
         listeners.open(
             new OrdinaryLookWorldClient(sources, workload.tls(), channels),

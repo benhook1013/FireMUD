@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding;
@@ -96,17 +97,18 @@ class OrdinaryFirstWalkAccountConfigurationTest {
           var health = context.getBean("firstWalkHealthIndicator", HealthIndicator.class);
           Thread.sleep(1500);
           assertThat(listening()).isEmpty();
-          assertThat(health.health().getStatus()).isEqualTo(Status.DOWN);
+          assertThat(Objects.requireNonNull(health.health()).getStatus()).isEqualTo(Status.DOWN);
 
           active.set(true);
           var deadline = System.nanoTime() + 20_000_000_000L;
-          while (health.health().getStatus() != Status.UP && System.nanoTime() < deadline) {
+          while (Objects.requireNonNull(health.health()).getStatus() != Status.UP
+              && System.nanoTime() < deadline) {
             Thread.sleep(100);
           }
           assertThat(listening()).containsExactlyInAnyOrder(boxed());
 
           active.set(false);
-          assertThat(health.health().getStatus()).isEqualTo(Status.DOWN);
+          assertThat(Objects.requireNonNull(health.health()).getStatus()).isEqualTo(Status.DOWN);
         });
     assertThat(listening()).isEmpty();
   }

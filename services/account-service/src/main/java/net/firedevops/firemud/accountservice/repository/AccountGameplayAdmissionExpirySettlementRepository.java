@@ -11,8 +11,9 @@ import org.jooq.Record;
 
 /**
  * Account's side of ending an expired attempt that never was admitted: the lease can no longer
- * commit, any capacity it still held is released, and one immutable row fences every later step.
- * All of it happens under the original Account row lock in the caller's SERIALIZABLE transaction.
+ * commit, any capacity it still reserved is released, and one immutable row fences every later
+ * step. Capacity that was already quarantined stays held for its own remediation. All of it happens
+ * under the original Account row lock in the caller's SERIALIZABLE transaction.
  */
 final class AccountGameplayAdmissionExpirySettlementRepository {
   private static final String OWNER_SERVICE = "game-session-service";

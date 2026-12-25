@@ -187,8 +187,8 @@ DECLARE definition TEXT; original TEXT; replacement TEXT;
 BEGIN
     SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installers()')::regprocedure)
         INTO STRICT definition;
-    original := $needle$        ('1078','V1078__retain_canonical_move_admission.sql');$needle$;
-    replacement := left(original,-1)||E',\n'||$entry$        ('1079','V1079__original_new_admitted_teardown.sql');$entry$;
+    original := $needle$        ('1090','V1090__retain_ordinary_first_walk_launch.sql');$needle$;
+    replacement := left(original,-1)||E',\n'||$entry$        ('1091','V1091__original_new_admitted_teardown.sql');$entry$;
     IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
         RAISE EXCEPTION 'Expected exact predecessor catalog installer registry'; END IF;
     EXECUTE replace(definition,original,replacement);

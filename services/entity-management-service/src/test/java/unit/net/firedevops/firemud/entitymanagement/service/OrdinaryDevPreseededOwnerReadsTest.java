@@ -68,6 +68,11 @@ class OrdinaryDevPreseededOwnerReadsTest {
           .thenReturn(
               Optional.of(
                   new PreseededActorRuntimeReference(new RuntimeEntityId(71), 1, 1, invalid)));
+      // The order agrees with the wrong receipt, so only checking the receipt can refuse it.
+      when(characters.readOrdinaryDevAssignmentByIntent(intent))
+          .thenReturn(
+              Optional.of(
+                  new OrdinaryDevAssignmentReceipt(invalid, "sha256:" + "a".repeat(64), 1)));
       assertThat(reads.read(selector)).isEmpty();
       assertThat(reads.readRuntimeReference(selector)).isEmpty();
     }

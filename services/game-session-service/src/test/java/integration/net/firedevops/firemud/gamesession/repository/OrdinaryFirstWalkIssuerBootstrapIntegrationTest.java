@@ -43,7 +43,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  * Installs the ordinary first-walk issuer through the real SQL and Redis owners, including a real
  * Redis restart. World's registration and Account's issuer snapshot are controlled inputs.
  */
-@Testcontainers
+@Testcontainers(disabledWithoutDocker = true)
 class OrdinaryFirstWalkIssuerBootstrapIntegrationTest {
   private static final String MIGRATIONS =
       "filesystem:" + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize();

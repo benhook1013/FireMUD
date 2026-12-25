@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
@@ -68,6 +69,9 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
   private final Clock clock;
   private final ConcurrentMap<Region, Slot> slots = new ConcurrentHashMap<>();
   private final ScheduledExecutorService renewals;
+  // The process admits few background operations and refuses the rest at once, so regions take
+  // turns instead of losing the same race at every renewal.
+  private final Semaphore renewalTurn = new Semaphore(1, true);
   private volatile boolean closed;
 
   /**
@@ -78,10 +82,17 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
       CanonicalGameplayRegionLeaseOwner owner,
       CanonicalGameplayRegionOwnerTransferCoordinator transfers,
       Clock clock) {
+    this(owner, transfers, clock, owner.regionGrantRenewalInterval());
+  }
+
+  OrdinaryGameplayRegionCustody(
+      CanonicalGameplayRegionLeaseOwner owner,
+      CanonicalGameplayRegionOwnerTransferCoordinator transfers,
+      Clock clock,
+      Duration interval) {
     this.owner = Objects.requireNonNull(owner, "Region lease owner is required");
     this.transfers = transfers;
     this.clock = Objects.requireNonNull(clock, "Clock is required");
-    Duration interval = owner.regionGrantRenewalInterval();
     renewals =
         Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().daemon().name("ordinary-region-custody").factory());
@@ -267,7 +278,7 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
     }
   }
 
-  /** Runs each region separately so that one slow owner read cannot starve another's grant. */
+  /** Each region waits for its turn outside the scheduler. One owner read is itself bounded. */
   private void renewHeldRegions() {
     slots.forEach((region, slot) -> {
       if (slot.serving().isEmpty() || !slot.renewing.compareAndSet(false, true)) return;
@@ -275,7 +286,12 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
           .name("ordinary-region-renewal")
           .start(() -> {
             try {
-              renew(slot);
+              renewalTurn.acquireUninterruptibly();
+              try {
+                renew(slot);
+              } finally {
+                renewalTurn.release();
+              }
             } finally {
               slot.renewing.set(false);
             }

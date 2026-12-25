@@ -14,7 +14,6 @@ import net.firedevops.firemud.common.account.authority.AccountIssuerAuthoritySou
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
-import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.world.GrpcFirstWalkInstanceSourceClient;
 import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
@@ -78,13 +77,13 @@ class OrdinaryFirstWalkGameplayConfiguration {
   @Bean(initMethod = "init", destroyMethod = "close")
   GrpcFirstWalkIssuerCohortSourceClient firstWalkIssuerCohorts(FirstWalkWorkload workload) {
     return new GrpcFirstWalkIssuerCohortSourceClient(
-        world(FirstWalkPorts.WORLD_READ), workload.tls(), new GrpcChannelFactory());
+        world(FirstWalkPorts.WORLD_READ), workload.tls(), workload.channels());
   }
 
   @Bean(initMethod = "init", destroyMethod = "close")
   GrpcFirstWalkInstanceSourceClient firstWalkInstances(FirstWalkWorkload workload) {
     return new GrpcFirstWalkInstanceSourceClient(
-        world(FirstWalkPorts.WORLD_READ), workload.tls(), new GrpcChannelFactory());
+        world(FirstWalkPorts.WORLD_READ), workload.tls(), workload.channels());
   }
 
   /** Account's issuer source stays on Account's ordinary mTLS server. */
@@ -93,7 +92,7 @@ class OrdinaryFirstWalkGameplayConfiguration {
     var endpoints = new ServiceEndpointsProperties();
     endpoints.setAccountService(FirstWalkWorkload.endpoint("account-service", 6565));
     return new AccountIssuerAuthoritySourceClient(
-        endpoints, workload.tls(), new GrpcChannelFactory(), NS);
+        endpoints, workload.tls(), workload.channels(), NS);
   }
 
   @Bean
@@ -138,7 +137,7 @@ class OrdinaryFirstWalkGameplayConfiguration {
   @Bean(initMethod = "init", destroyMethod = "close")
   CanonicalWorldMovementClient firstWalkWorldMovement(FirstWalkWorkload workload) {
     return new CanonicalWorldMovementClient(
-        world(FirstWalkPorts.WORLD_PLAYER), workload.tls(), new GrpcChannelFactory(), NS);
+        world(FirstWalkPorts.WORLD_PLAYER), workload.tls(), workload.channels(), NS);
   }
 
   /** One owner both executes moves and answers World's callback about them. */
@@ -256,7 +255,7 @@ class OrdinaryFirstWalkGameplayConfiguration {
                         NS,
                         admission.finalSessionSha256(),
                         budget)),
-        new OrdinaryLookClient(endpoints, workload.tls(), new GrpcChannelFactory()));
+        new OrdinaryLookClient(endpoints, workload.tls(), workload.channels()));
   }
 
   static ServiceEndpointsProperties world(int port) {

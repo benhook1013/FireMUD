@@ -51,7 +51,8 @@ final class OrdinaryDevCurrentJoinAccountOwner {
 
   /**
    * Proves the player's INITIAL barrier OPEN for this realm, creating it for a player who has never
-   * entered it. A target that may already have been written is only read back, never created again.
+   * entered it and finishing one that an interrupted first PLAY left. A target that may already
+   * have been written is only read back, never created again.
    */
   void requireInitialOpen(
       CurrentJoin join, CanonicalGameplayLoginResult login, Identity registration) {
@@ -59,20 +60,11 @@ final class OrdinaryDevCurrentJoinAccountOwner {
     initial.loadTrust();
     var owner = owner(target, registration, Deadline.after(OBSERVATION_SECONDS, TimeUnit.SECONDS));
     var proof =
-        owner.verifyCurrentOpenForTarget(
-            login.evidence().accountId(),
+        owner.verifyOrInitialize(
+            join.scope().original(),
+            login,
             target.canonicalTenantId(),
             target.playableStateNamespaceId());
-    if (proof instanceof CanonicalGameplayAccountInitialOpenProof.Refused refused
-        && mayBelongToThisLogin(refused.reason())) {
-      // The owner resumes only this LOGIN's own original and refuses every other one.
-      proof =
-          owner.initializeOnce(
-              join.scope().original(),
-              login,
-              target.canonicalTenantId(),
-              target.playableStateNamespaceId());
-    }
     if (!(proof instanceof CanonicalGameplayAccountInitialOpenProof.CurrentOpen)) {
       if (proof instanceof CanonicalGameplayAccountInitialOpenProof.Refused refused) {
         logger.warn("INITIAL Account barrier refused reason={}", refused.reason());
@@ -90,13 +82,5 @@ final class OrdinaryDevCurrentJoinAccountOwner {
         target.playableStateNamespaceId(),
         deadline,
         null);
-  }
-
-  private static boolean mayBelongToThisLogin(
-      CanonicalGameplayAccountInitialOpenProof.Reason reason) {
-    return switch (reason) {
-      case INITIAL_TARGET_ABSENT, TARGET_NEVER_DISPATCHED, REMOTE_OUTCOME_UNCERTAIN -> true;
-      default -> false;
-    };
   }
 }

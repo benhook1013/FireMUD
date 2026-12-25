@@ -14,7 +14,6 @@ import static org.mockito.Mockito.when;
 import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.util.List;
 import java.util.concurrent.Executors;
@@ -200,8 +199,8 @@ class OrdinaryLookGrpcServiceTest {
     when(world.read(any(), any()))
         .thenThrow(Status.UNAVAILABLE.withDescription("jdbc:secret").asRuntimeException());
     var failure = failure(gameSession(), request());
-    assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
-    assertThat(failure.getStatus().getDescription()).isNull();
+    assertThat(failure.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(failure.getDescription()).isNull();
   }
 
   @Test
@@ -244,16 +243,15 @@ class OrdinaryLookGrpcServiceTest {
   }
 
   private Status.Code refusal(GrpcPeerIdentity peer, ResolveOrdinaryLookRequest request) {
-    return failure(peer, request).getStatus().getCode();
+    return failure(peer, request).getCode();
   }
 
-  private StatusRuntimeException failure(
-      GrpcPeerIdentity peer, ResolveOrdinaryLookRequest request) {
+  private Status failure(GrpcPeerIdentity peer, ResolveOrdinaryLookRequest request) {
     var result = call(peer, request);
     assertThat(result.response).isNull();
     assertThat(result.completed).isFalse();
-    assertThat(result.failure).isInstanceOf(StatusRuntimeException.class);
-    return (StatusRuntimeException) result.failure;
+    assertThat(result.failure).isNotNull();
+    return result.failure;
   }
 
   private Result call(GrpcPeerIdentity peer, ResolveOrdinaryLookRequest request) {
@@ -371,7 +369,7 @@ class OrdinaryLookGrpcServiceTest {
 
   private static final class Result implements StreamObserver<ResolveOrdinaryLookResponse> {
     private ResolveOrdinaryLookResponse response;
-    private Throwable failure;
+    private Status failure;
     private boolean completed;
 
     @Override
@@ -381,7 +379,7 @@ class OrdinaryLookGrpcServiceTest {
 
     @Override
     public void onError(Throwable error) {
-      failure = error;
+      failure = Status.fromThrowable(error);
     }
 
     @Override

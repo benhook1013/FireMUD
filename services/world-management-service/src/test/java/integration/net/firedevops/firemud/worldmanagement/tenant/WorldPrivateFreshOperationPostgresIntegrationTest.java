@@ -434,7 +434,7 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
           new WorldRuntimeFamilyCatalogRepository(f.dsl, f.manager, f.schema, NS)
               .read(new WorldRuntimeFamilyCatalog.Request(UUID.randomUUID(), NS))
               .catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(26);
+      assertThat(catalog.catalogEpoch()).isEqualTo(27);
       assertThat(catalog.families())
           .extracting(WorldRuntimeFamilyCatalog.Family::familyId)
           .contains(

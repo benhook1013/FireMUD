@@ -468,10 +468,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                   afterConfirmation = readSameSource(source, originalDecision, false, operation);
               Currentness afterConfirmationCurrentness =
                   currentness(
-                      afterConfirmation,
-                      privateRegionInstallation,
-                      beforeConfirmation,
-                      operation);
+                      afterConfirmation, privateRegionInstallation, beforeConfirmation, operation);
               requireSameCurrentness(beforeConfirmation, afterConfirmationCurrentness);
               source = afterConfirmation;
               if (recoveredConfirmation != null) {
@@ -666,8 +663,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     steps.accept("current_account");
     var currentOpen = openDeadline(accountOpen, operation);
     var issuerOpen = readIssuerOpen(source, currentOpen);
-    return withRegion(
-        source, privateRegionInstallation, accountOpen, issuerOpen, currentOpen);
+    return withRegion(source, privateRegionInstallation, accountOpen, issuerOpen, currentOpen);
   }
 
   /**

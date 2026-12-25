@@ -34,6 +34,7 @@ import tools.jackson.databind.JsonNode;
  */
 final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegionIncarnationSource {
   static final String PROFILE = "firemud-first-walk-region/v1";
+  private static final int READ_SECONDS = 5;
   private static final String PROCESS = "checked-live-against-world-registration";
   private static final String SCRIPTS = "first-walk-issuer-scripts/v1";
   private static final List<String> MEMBERS = List.of("redis-coord", "redis-coord-replica");
@@ -57,7 +58,7 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
     Objects.requireNonNull(scope, "scope");
     try {
       requireNoWorkBeforeItsFirstRun(scope);
-      return evidence(scope, world.apply(Deadline.after(5, TimeUnit.SECONDS)));
+      return evidence(scope, world.apply(Deadline.after(READ_SECONDS, TimeUnit.SECONDS)));
     } catch (IOException | RuntimeException unavailable) {
       throw new IllegalStateException(
           "Current first-walk region incarnation is unavailable", unavailable);
@@ -70,20 +71,22 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
    */
   private void requireNoWorkBeforeItsFirstRun(RegionScope scope) {
     if (withoutEarlierWork.contains(scope)) return;
-    if (dsl.fetchOne(
-            """
-            SELECT 1 FROM game_session_movement_root root
-            WHERE root.tenant_id = ? AND root.game_instance_id = ? AND root.region_id = ?
-              AND NOT EXISTS (
-                SELECT 1 FROM game_session_region_runtime_status status
-                WHERE status.tenant_id = root.tenant_id
-                  AND status.game_instance_id = root.game_instance_id
-                  AND status.region_id = root.region_id)
-            LIMIT 1
-            """,
-            scope.tenantId(),
-            scope.gameInstanceId(),
-            scope.regionId())
+    if (dsl.resultQuery(
+                """
+                SELECT 1 FROM game_session_movement_root root
+                WHERE root.tenant_id = ? AND root.game_instance_id = ? AND root.region_id = ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM game_session_region_runtime_status status
+                    WHERE status.tenant_id = root.tenant_id
+                      AND status.game_instance_id = root.game_instance_id
+                      AND status.region_id = root.region_id)
+                LIMIT 1
+                """,
+                scope.tenantId(),
+                scope.gameInstanceId(),
+                scope.regionId())
+            .queryTimeout(READ_SECONDS)
+            .fetchOne()
         != null) {
       throw new IllegalStateException("Region has a MOVE from before its first run");
     }

@@ -56,9 +56,12 @@ public final class GrpcAccountSelectedOwnerIntakeSettlementClient
     if (!namespace.equals(request.targetNamespace()))
       throw new IllegalArgumentException("Account selected-owner settlement namespace mismatch");
     var response =
-        requireInitializedStub("Account selected-owner intake settlement client unavailable")
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            .settleSelectedOwnerIntake(SelectedOwnerIntakeSettlementGrpcCodec.toRequest(request));
+        withPublishedInitializedStub(
+            "Account selected-owner intake settlement client unavailable",
+            stub ->
+                stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .settleSelectedOwnerIntake(
+                        SelectedOwnerIntakeSettlementGrpcCodec.toRequest(request)));
     try {
       return SelectedOwnerIntakeSettlementGrpcCodec.fromResponse(request, response);
     } catch (IllegalArgumentException malformed) {

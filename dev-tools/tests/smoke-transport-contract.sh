@@ -2512,7 +2512,6 @@ for mode in baseline held; do
     FIREMUD_SMOKE_HELD_PLAY_PHASE=login bash "$phase_wrapper"
 done
 
-grep -Fq 'FIREMUD_SMOKE_ADMISSION_QUALIFICATION: held' "$ROOT_DIR/.github/workflows/runtime-images.yml"
 grep -Fq 'does not prove host-published ingress' "$ROOT_DIR/dev-tools/smoke/held_admission_qualification.py"
 grep -Fq 'docker' "$ROOT_DIR/dev-tools/smoke/held_admission_qualification.py"
 grep -Fq 'Confirmed Telnet startup_unavailable denial and closed connection.' "$ROOT_DIR/dev-tools/smoke/held_admission_qualification.py"
@@ -3116,8 +3115,6 @@ ROOT_ENV_FILE="$2/mock-root-env"
 ROOT_ENV_BACKUP=
 FIREMUD_SMOKE_PROOF_CLAIMED=true
 FIREMUD_SMOKE_KEEP_RUNNING=false
-FIREMUD_SMOKE_RUNTIME_DIGESTS=
-stop_run_owned_compose_project() { printf 'ordinary\n' >"$2"; }
 stop_run_owned_mtls_compose_project() {
   [[ -z "${FIREMUD_PRE_V1_SIGNER_FIXTURES:-}" ]] || return 91
   printf 'config-only\n' >"$2"
@@ -3125,7 +3122,6 @@ stop_run_owned_mtls_compose_project() {
 COMPOSE_FILES=(-f "$2/tag-image-stopper")
 unset FIREMUD_PRE_V1_SIGNER_FIXTURES
 case "$mode" in
-  digest) FIREMUD_SMOKE_RUNTIME_DIGESTS=synthetic-digest-set ;;
   early) : ;;
   unclaimed) FIREMUD_SMOKE_PROOF_CLAIMED=false ;;
   keep) FIREMUD_SMOKE_KEEP_RUNNING=true ;;
@@ -3133,7 +3129,7 @@ esac
 trap cleanup EXIT
 exit 37
 EOF
-for image_cleanup_case in tag digest early unclaimed keep; do
+for image_cleanup_case in tag early unclaimed keep; do
   rm -f "$TEST_ROOT/tag-image-stopper"
   image_cleanup_status=0
   bash "$TEST_ROOT/tag-image-cleanup.sh" "$RUN_OWNED_COMPOSE_HELPER" "$TEST_ROOT" "$image_cleanup_case" ||
@@ -3141,7 +3137,6 @@ for image_cleanup_case in tag digest early unclaimed keep; do
   [[ "$image_cleanup_status" == 37 ]]
   case "$image_cleanup_case" in
     tag|early) [[ "$(cat "$TEST_ROOT/tag-image-stopper")" == config-only ]] ;;
-    digest) [[ "$(cat "$TEST_ROOT/tag-image-stopper")" == ordinary ]] ;;
     unclaimed|keep) [[ ! -e "$TEST_ROOT/tag-image-stopper" ]] ;;
   esac
 done

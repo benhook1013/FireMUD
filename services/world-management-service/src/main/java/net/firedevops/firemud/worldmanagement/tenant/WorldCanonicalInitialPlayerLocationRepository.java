@@ -629,8 +629,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
       ParsedRequest parsed,
       WorldCanonicalInstanceLifecycleEvidence currentLifecycle) {
     // The query names its unique keys in join order. Searching every order of its twelve tables
-    // took
-    // up to 200 ms for each of the first ten reads of every pooled connection.
+    // took up to 200 ms for each of the first ten reads of every pooled connection.
     dsl.fetch("SELECT set_config('join_collapse_limit', '1', true)");
     var rows =
         dsl.fetch(

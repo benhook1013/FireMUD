@@ -59,6 +59,7 @@ public final class OrdinaryDevGameLogicPublicationRegistration {
     var requiredTls = FileBackedMtls.require(tls, "Ordinary dev Game Logic publication");
     Objects.requireNonNull(dsl);
     Objects.requireNonNull(transactions);
+    Objects.requireNonNull(meters);
     var endpoints = new ServiceEndpointsProperties();
     endpoints.setAccountService(accountEndpoint);
     endpoints.setGameDesignService(gameDesignEndpoint);
@@ -94,7 +95,7 @@ public final class OrdinaryDevGameLogicPublicationRegistration {
                       new GameLogicGameplayRuleIntakeTerminalReadService(repository, NAMESPACE),
                       NAMESPACE)
                   .bindService(),
-              digestOnly(repository, Objects.requireNonNull(meters))));
+              digestOnly(repository, meters)));
     });
   }
 

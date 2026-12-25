@@ -46,6 +46,7 @@ import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpc
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitRequest;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftPhaseCredentials;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
@@ -56,7 +57,6 @@ import net.firedevops.firemud.common.authoring.WorldDraftTerminalReadClient;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalClient;
-import net.firedevops.firemud.common.grpc.AbstractReloadingBlockingGrpcClient;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
@@ -87,6 +87,9 @@ import net.firedevops.firemud.gamedesign.service.impl.OrdinaryDevGdsSourceReadRe
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
 import net.firedevops.firemud.gamelogic.sourceintake.OrdinaryDevGameLogicPublicationRegistration;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.Database;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.repository.GenerationRuleRepository;
 import net.firedevops.firemud.worldmanagement.repository.RegionRepository;
@@ -119,7 +122,6 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
-import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.ObjectMapper;
@@ -146,22 +148,15 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   private static final String DIGEST = "sha256:" + "a".repeat(64);
   private static final Network NETWORK = Network.newNetwork();
 
-  @Container
-  static final PostgreSQLContainer<?> GD =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
-
-  @Container
-  static final PostgreSQLContainer<?> WORLD =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
+  // Each owner is migrated once per test JVM; every case then works in its own copy.
+  static final ForkPostgresDatabaseTemplate ACCOUNTS =
+      new ForkPostgresDatabaseTemplate(AccountControlUiOwnerSourcesFixture::migrateCurrentTemplate);
+  static final ForkPostgresDatabaseTemplate GAME_DESIGNS = owners("game-design");
+  private static final ForkPostgresDatabaseTemplate WORLDS = owners("world-management");
 
   /** Game Logic, Entity and Automation keep separate schemas here. */
-  @Container
-  static final PostgreSQLContainer<?> CONTENT_OWNERS =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
-
-  @Container
-  static final PostgreSQLContainer<?> ACCOUNT =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
+  private static final ForkPostgresDatabaseTemplate CONTENT_OWNERS =
+      owners("game-logic", "entity-management", "automation-scripting");
 
   @Container
   static final GenericContainer<?> REDIS = redis().withNetworkAliases("dev-draft-primary");
@@ -209,21 +204,21 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     gameLogicAddress = freeAddress();
     entityAddress = freeAddress();
     automationAddress = freeAddress();
-    gameDesign = store(GD, "game-design");
-    world = store(WORLD, "world-management");
-    gameLogic = store(CONTENT_OWNERS, "game-logic");
-    entity = store(CONTENT_OWNERS, "entity-management");
-    automation = store(CONTENT_OWNERS, "automation-scripting");
+    gameDesign = store(opened(GAME_DESIGNS.checkout()), "game-design");
+    world = store(opened(WORLDS.checkout()), "world-management");
+    var content = opened(CONTENT_OWNERS.checkout());
+    gameLogic = store(content, "game-logic");
+    entity = store(content, "entity-management");
+    automation = store(content, "automation-scripting");
     var tenant = UUID.randomUUID();
     account =
         new AccountControlUiOriginalOrderFixture(
-            ACCOUNT.getJdbcUrl(),
-            ACCOUNT.getUsername(),
-            ACCOUNT.getPassword(),
+            opened(ACCOUNTS.checkout()),
             REDIS.getHost(),
             REDIS.getMappedPort(6379),
             temporary.resolve("account"),
-            tenant);
+            tenant,
+            Clock.systemUTC());
     resources.add(account);
     var signedIn = account.preparedOriginalCreator();
     creator = signedIn.compact();
@@ -453,6 +448,46 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     assertThat(actors().readRetainedOriginalDraft(other)).isEmpty();
     assertCommitted(reviewed);
     assertPhaseCredentialIsExact(new CommitRequest(initial, binding));
+  }
+
+  @Test
+  void anExactRetryReusesTheWinnersReservationAndACompetingCommitHoldsNothing() throws Exception {
+    deliverSource();
+    var winner = UUID.randomUUID();
+    var loser = UUID.randomUUID();
+    var reviewed = phase.prepare(initial, winner);
+    var competed = new java.util.concurrent.atomic.AtomicBoolean();
+    // The winner has reserved at Account but Game Design has not selected it yet.
+    Runnable compete =
+        () -> {
+          var other = phase.prepare(initial, loser);
+          assertThatThrownBy(() -> phase.commit(creator, initial, loser, other.digest()))
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessageContaining("already holds this Version");
+          // A retry that looked before the winner reserved asks for its own reservation too.
+          var retry =
+              actors()
+                  .reserveReviewedDraft(
+                      creator,
+                      new ProposalRequest(winner, initial),
+                      reviewed,
+                      account
+                          .preparedOriginalCreator()
+                          .sources()
+                          .terms
+                          .captureCurrentEnvironmentBoundary());
+          assertThat(retry.original().canonicalBytes())
+              .isEqualTo(retained(winner).canonicalBytes());
+          competed.set(true);
+        };
+    beforePhase.set(compete);
+
+    assertThat(phase.commit(creator, initial, winner, reviewed.digest()).outcome())
+        .isEqualTo(Outcome.COMMITTED);
+
+    assertThat(competed).isTrue();
+    assertThat(actors().readRetainedOriginalDraft(loser)).isEmpty();
+    assertCommitted(reviewed);
   }
 
   @Test
@@ -809,9 +844,9 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     return server.start();
   }
 
-  private <T extends AbstractReloadingBlockingGrpcClient<?>> T opened(T client) {
-    resources.add(client);
-    return client;
+  private <T extends AutoCloseable> T opened(T resource) {
+    resources.add(resource);
+    return resource;
   }
 
   private ClientInterceptor phaseFaults() {
@@ -911,12 +946,15 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
         .withCommand(command.toArray(String[]::new));
   }
 
-  static Store store(PostgreSQLContainer<?> postgres, String service) {
-    String schema = service.replace('-', '_') + "_" + UUID.randomUUID().toString().replace("-", "");
-    var data =
-        new DriverManagerDataSource(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-    data.setSchema(schema);
+  private static ForkPostgresDatabaseTemplate owners(String... services) {
+    return new ForkPostgresDatabaseTemplate(database -> {
+      for (String service : services) migrate(database, service);
+    });
+  }
+
+  private static void migrate(ConnectionSettings database, String service) {
+    var data = dataSource(database, service);
+    String schema = data.getSchema();
     var flyway =
         Flyway.configure()
             .dataSource(data)
@@ -936,6 +974,17 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
           .setTransactionalLock(false);
     }
     flyway.load().migrate();
+  }
+
+  private static DriverManagerDataSource dataSource(ConnectionSettings database, String service) {
+    var data =
+        new DriverManagerDataSource(database.url(), database.username(), database.password());
+    data.setSchema(service.replace('-', '_'));
+    return data;
+  }
+
+  static Store store(Database database, String service) {
+    var data = dataSource(database.connectionSettings(), service);
     // As Spring Boot configures it: a jOOQ transaction joins the owner's current transaction.
     var transactions = new DataSourceTransactionManager(data);
     var configuration = new DefaultConfiguration();

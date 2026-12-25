@@ -26,7 +26,7 @@ PROTECTED = {
     "License Gate": "license-scan.yml",
     "Smoke Gate": "runtime-images.yml",
 }
-SMOKE_NAME = "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || (github.event.action != 'labeled' && (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) && 'Smoke Gate' || 'Optional stacked Smoke' }}"
+SMOKE_NAME = "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || needs.changes.outputs.run_smoke_full == 'held' && 'Smoke waiting for review close' || ((github.event.action != 'labeled' && github.event.pull_request.base.ref == 'main') || (github.event.pull_request.base.ref == 'develop' && needs.changes.result != 'skipped')) && 'Smoke Gate' || 'Optional stacked Smoke' }}"
 
 owners = {}
 for path in sorted([*(root / ".github/workflows").glob("*.yml"), *(root / ".github/workflows").glob("*.yaml")]):

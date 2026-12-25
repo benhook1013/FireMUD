@@ -212,8 +212,9 @@ public final class AccountControlUiActorService {
   /**
    * Builds and reserves one original Draft operation from the current creator's own Account sources
    * in the transaction that captured them. The complete dispatch is checked before it can commit,
-   * so an operation that could never be sent is never reserved. The operation is only reserved
-   * here; its commit order is claimed later by the authenticated Game Design owner.
+   * so an operation that could never be sent is never reserved. A concurrent exact retry gets the
+   * reservation that won. The operation is only reserved here; its commit order is claimed later by
+   * the authenticated Game Design owner.
    */
   DevReviewedDraftGrpcCodec.CommitRequest reserveReviewedDraft(
       String compactJwt,
@@ -227,12 +228,19 @@ public final class AccountControlUiActorService {
         reviewed.target().canonicalTenantId(),
         environment,
         current -> {
+          fences.lockProducerSourcesNowait(current.source.sources());
+          // Only the fence identity is this call's own choice; everything else must be the same.
+          UUID fenceId =
+              fences
+                  .readOriginalBinding(proposal.commitOperationId())
+                  .map(DraftAuthorizationFenceBinding::fenceId)
+                  .orElseGet(UUID::randomUUID);
           var original =
               new DraftAuthorizationFenceBinding(
                       proposal.commitOperationId(),
                       reviewed.requestId(),
                       reviewed.commitId(),
-                      UUID.randomUUID(),
+                      fenceId,
                       current.stored.accountId,
                       reviewed.target().canonicalTenantId(),
                       reviewed.target().canonicalVersionId(),
@@ -244,7 +252,7 @@ public final class AccountControlUiActorService {
                       current.source.sources())
                   .withRequiredOwners();
           var dispatch = new DevReviewedDraftGrpcCodec.CommitRequest(proposal.initial(), original);
-          fences.lockProducerSourcesNowait(current.source.sources());
+          fences.requireOnlyOperationForVersion(original);
           fences.reserve(original);
           return dispatch;
         });
@@ -538,9 +546,10 @@ public final class AccountControlUiActorService {
   AcceptedSignerKey readAcceptedSignerKey(String keyId) {
     outsideSql();
     try {
+      // The source refuses to load before it is pinned, and after a restart this can be first.
+      var identity = pinned().identity();
       String fingerprint =
-          AccountJwtJwksTrustedSource.publicKeyFingerprint(
-                  publicSource.load(), pinned().identity(), keyId)
+          AccountJwtJwksTrustedSource.publicKeyFingerprint(publicSource.load(), identity, keyId)
               .orElseThrow(AccountControlUiActorService::denied);
       return new AcceptedSignerKey(keyId, fingerprint);
     } catch (AccountPublicJwksCache.SourceUnavailableException unavailable) {

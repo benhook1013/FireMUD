@@ -105,8 +105,8 @@ DECLARE definition TEXT; original TEXT; replacement TEXT;
 BEGIN
     SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installers()')::regprocedure)
         INTO STRICT definition;
-    original := $needle$        ('1091','V1091__settle_expired_gameplay_admission.sql');$needle$;
-    replacement := left(original,-1)||E',\n'||$entry$        ('1092','V1092__abandon_interrupted_canonical_move.sql');$entry$;
+    original := $needle$        ('1092','V1092__settle_expired_gameplay_admission.sql');$needle$;
+    replacement := left(original,-1)||E',\n'||$entry$        ('1093','V1093__abandon_interrupted_canonical_move.sql');$entry$;
     IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
         RAISE EXCEPTION 'Expected exact predecessor catalog installer registry'; END IF;
     EXECUTE replace(definition,original,replacement);

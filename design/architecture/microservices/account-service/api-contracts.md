@@ -347,7 +347,7 @@ The local lease owner accepts explicit `AccountGameplayAdmissionPaidSource` comp
 
 `SettleExpiredGameplayAdmissionLease` ends an expired original NEW attempt without the LOGIN credential, which nobody holds once its connection is lost. It exists only in `playable-dev`, on the [ordinary first walk's](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) existing admission listener. The caller is the exact same-namespace Game Session workload certificate. The request carries the complete original lease bytes, the binding transition and the identity of [Game Session's durable decision](../game-session-service/runtime-and-data.md#expired-attempts-that-never-reached-final) that this attempt never reaches FINAL. Game Session sends it only after that decision committed.
 
-Under the original Account row lock, one serializable transaction requires the exact retained lease and its expiry by the PostgreSQL clock. A `PENDING` lease becomes `ABORTED` with the settlement as its cleanup identity. A `COMMITTED` lease stays as it is, but only for its own transition. A `RESERVED` capacity place of that admission returns to the tenant. [V1060](../../../../services/account-service/src/main/resources/db/migration/V1060__settle_expired_gameplay_admission.sql) retains one immutable settlement for each lease and refuses any later credential, admission confirmation or capacity place for it. A finalized place or an admitted credential proves admission and refuses the settlement. A quarantined place stays with its own remediation.
+Under the original Account row lock, one serializable transaction requires the exact retained lease and its expiry by the PostgreSQL clock. A `PENDING` lease becomes `ABORTED` with the settlement as its cleanup identity. A `COMMITTED` lease stays as it is, but only for its own transition. A `RESERVED` capacity place of that admission returns to the tenant. [V1061](../../../../services/account-service/src/main/resources/db/migration/V1061__settle_expired_gameplay_admission.sql) retains one immutable settlement for each lease and refuses any later credential, admission confirmation or capacity place for it. A finalized place or an admitted credential proves admission and refuses the settlement. A quarantined place stays with its own remediation.
 
 An exact repeat returns the same result. An unexpired, unknown or different lease, another transition or a second settlement identity is refused without a change, as is a run-owned fixture tenant. The credentialed and never-admitted aborts keep their own checks.
 
@@ -379,13 +379,13 @@ The caller is the exact same-namespace Game Session workload certificate, which 
 
 Account answers ACTIVE only when all of the following hold:
 
-- the issuance is committed and confirmed, every supplied identity matches, and the confirmed continuity has not expired
+- the issuance is committed and confirmed, every supplied identity matches, and neither the confirmed continuity nor the bound token has expired; no refresh replaces that token yet
 - no Account-wide security intent is pending
 - the current issuance fence, authority tuple (including applicable security and billing cutoffs) and membership baseline equal those the lineage was issued under, and the membership is active and admits gameplay
 - the durable token-identity fence is ACTIVE
 - Coordination Redis holds the exact ACTIVE registry record
 
-A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds and refuses the live use on any failure. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
+A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds and refuses the live use on any failure; Account's SQL stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
 
 ### Operator Authorization References
 
@@ -428,8 +428,6 @@ The prepared original activation-protection methods authenticate the exact same-
 ### StartSession admission-protection acquisition
 
 `AccountStartSessionAdmissionProtectionService.AcquireStartSessionAdmissionProtection` is an internal schema-1 Game Session-to-Account method defined by the [acquisition proto](../../../../protos/account/v1/start_session_admission_protection_acquisition.proto). It transports the complete canonical Account protection request, bounded to 768 KiB, and returns complete owner-produced protection evidence, bounded to 8 MiB; the receiver's wire bound includes the codec's finite 8-byte protobuf envelope allowance. The manually constructed receiver requires the exact same-namespace Game Session mTLS identity and rejects authenticated end-user context before decoding or owner work. The request is binding/comparison input, not caller authority or terminal evidence. Account's acquisition owner independently checks the original attempt and current source, retains or replays the immutable protection, and verifies its exact current readback without extending the original lease. The method remains unregistered and is not a public API. Account's terminal settlement is a separate owner operation; its authenticated Game Session read contract is defined in [Game Session API Contracts](../game-session-service/api-contracts.md#account-purpose-initial-admission-settlement-read).
-
-`AccountStartSessionAdmissionProtectionSettlementService.SettleOriginalStartSessionAdmissionProtection` is the matching settlement method, defined by the [settlement proto](../../../../protos/account/v1/start_session_admission_protection_settlement.proto). Only the exact same-namespace Game Session mTLS identity may call it, without end-user context. The request names one protection by ID and fence and carries no terminal: Account reads the Game Session terminal itself, stores the settlement once, and returns the same evidence on an exact retry. A missing, pending or unreadable terminal leaves the protection held.
 
 ### Legacy credential RPC and local demo fixture
 

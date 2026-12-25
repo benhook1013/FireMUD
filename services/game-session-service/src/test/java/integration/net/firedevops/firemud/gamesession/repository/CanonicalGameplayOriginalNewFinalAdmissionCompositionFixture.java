@@ -111,6 +111,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private String initialBarrierKey;
   private Server server;
   private volatile boolean originReceivingEnabled;
+  private volatile long sessionDurationMillis = 120_000L;
 
   public static CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture open(
       DriverManagerDataSource accountDataSource,
@@ -797,6 +798,24 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     }
   }
 
+  /** Whether a region handoff can still read this committed admission as retained topology. */
+  public boolean isRegionTopologyReadable(UUID transitionId) {
+    return new CanonicalGameplayBindingInventoryRepository(binding.dsl())
+            .readRegionTransferOriginal(transitionId, null)
+            .committedSource()
+        != null;
+  }
+
+  /** Whether a region handoff can still read this settled attempt as retained topology. */
+  public boolean isSettledRegionTopologyReadable(UUID transitionId) {
+    var inventory = new CanonicalGameplayBindingInventoryRepository(binding.dsl());
+    var pinned = inventory.readRegionTransferOriginal(transitionId, null).topologyCandidate();
+    return inventory
+        .readRegionTransferAbortedSource(pinned.candidate())
+        .candidate()
+        .equals(pinned.candidate());
+  }
+
   /** The current Account members and region bindings, for exact index assertions. */
   public Set<String> servingIndexImage() {
     var commands = administration.sync();
@@ -1000,7 +1019,12 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var result =
         coordinator(account, jwks, capacityClient, coordinatorClock)
             .completeOriginalNew(
-                admission, originalLoginJwt, installation, 120_000L, deadline, capacityRequest);
+                admission,
+                originalLoginJwt,
+                installation,
+                sessionDurationMillis,
+                deadline,
+                capacityRequest);
     lastResult = result;
     return new Receipt(
         result.transitionId(),
@@ -1167,6 +1191,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     return new IssuerCutoff();
   }
 
+  @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The fixture that opened it owns this inner view.")
   public final class IssuerCutoff {
     private final CanonicalGameplayIssuerAdmissionBarrierRepository repository =
         new CanonicalGameplayIssuerAdmissionBarrierRepository(
@@ -1266,6 +1293,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                 new net.firedevops.firemud.gamesession.service
                     .CanonicalGameplayOriginalNewOriginFinalAdmissionRedisScriptContribution()));
     originReceivingEnabled = true;
+  }
+
+  /** Admits with the longest session, which outlives the bound token issued just before it. */
+  public void useLongestSession() {
+    sessionDurationMillis = 300_000L;
   }
 
   public void useOrdinaryFinalAdmission() {
@@ -1587,6 +1619,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var successorRegion = new CanonicalGameplayRegionBindingBridgeOwner(successor, sources.entity);
     regionInstallation = installed;
     region = successorRegion;
+    regionLeases = successor;
   }
 
   public Candidate candidate() {
@@ -1614,6 +1647,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         successor.installForTransition(
             null, original.transitionId, original.worldRequest, transfer, deadline);
     region = new CanonicalGameplayRegionBindingBridgeOwner(successor, sources.entity);
+    regionLeases = successor;
   }
 
   private CanonicalGameplayRegionLeaseOwner composeRegionLeaseOwner(String instanceId) {

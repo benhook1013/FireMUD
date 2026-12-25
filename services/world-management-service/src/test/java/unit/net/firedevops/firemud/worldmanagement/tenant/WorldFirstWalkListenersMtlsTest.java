@@ -3,6 +3,7 @@ package net.firedevops.firemud.worldmanagement.tenant;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -45,6 +46,7 @@ import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkInstallationOpera
 import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkIssuerCohortReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldStartSessionExecutionTerminalReadServiceGrpc;
 import org.junit.jupiter.api.Test;
+import org.springframework.transaction.CannotCreateTransactionException;
 
 /** Real loopback mTLS for the two first-walk listeners; World storage is mocked. */
 class WorldFirstWalkListenersMtlsTest {
@@ -140,9 +142,22 @@ class WorldFirstWalkListenersMtlsTest {
                   server,
                   channel -> operator(channel).registerFirstWalkInstallation(register)))
           .isEqualTo(Status.Code.FAILED_PRECONDITION);
+      doThrow(storageLost()).when(registry).register(any());
+      assertThat(
+              refusal(
+                  pki,
+                  "operator",
+                  server,
+                  channel -> operator(channel).registerFirstWalkInstallation(register)))
+          .isEqualTo(Status.Code.UNAVAILABLE);
     } finally {
       stop(server);
     }
+  }
+
+  private static RuntimeException storageLost() {
+    return new WorldRuntimeInstallationRegistry.RegistryUnavailableException(
+        "storage", new CannotCreateTransactionException("connection lost"));
   }
 
   @Test
@@ -151,22 +166,7 @@ class WorldFirstWalkListenersMtlsTest {
     when(registry.current()).thenReturn(registration);
     var lifecycle = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
     String address = address();
-    Server server =
-        WorldFirstWalkReadRpcRegistration.createUnstarted(
-                true,
-                "playable-dev",
-                address,
-                keys(pki),
-                pki.trustManagerFactory(),
-                new LoggingInterceptor(
-                    mock(net.firedevops.firemud.common.runtime.RuntimeIdentity.class)),
-                new MetricsInterceptor(
-                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
-                new TracingInterceptor(
-                    io.opentelemetry.api.OpenTelemetry.noop().getTracer("first-walk-test")),
-                lifecycle,
-                registry)
-            .start();
+    Server server = readServer(pki, "playable-dev", address, lifecycle).start();
     try {
       var request =
           ReadCurrentFirstWalkIssuerCohortRequest.newBuilder()
@@ -203,22 +203,54 @@ class WorldFirstWalkListenersMtlsTest {
                   server,
                   channel -> cohort(channel).readCurrentFirstWalkIssuerCohort(stale)))
           .isEqualTo(Status.Code.FAILED_PRECONDITION);
+      doThrow(storageLost()).when(registry).current();
+      assertThat(
+              refusal(
+                  pki,
+                  "game-session",
+                  server,
+                  channel -> cohort(channel).readCurrentFirstWalkIssuerCohort(request)))
+          .isEqualTo(Status.Code.UNAVAILABLE);
       verifyNoInteractions(lifecycle);
     } finally {
       stop(server);
     }
   }
 
+  private Server readServer(
+      Pki pki,
+      String namespace,
+      String address,
+      WorldCanonicalInstanceLifecycleReadRepository lifecycle)
+      throws Exception {
+    return WorldFirstWalkReadRpcRegistration.createUnstarted(
+        true,
+        namespace,
+        address,
+        keys(pki),
+        pki.trustManagerFactory(),
+        new LoggingInterceptor(mock(net.firedevops.firemud.common.runtime.RuntimeIdentity.class)),
+        new MetricsInterceptor(new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
+        new TracingInterceptor(
+            io.opentelemetry.api.OpenTelemetry.noop().getTracer("first-walk-test")),
+        lifecycle,
+        registry);
+  }
+
   @Test
   void bothListenersRefusePublicAddressesAndOtherNamespaces() throws Exception {
     var pki = pki();
+    var lifecycle = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
     for (var binding :
         new String[][] {{"playable-dev", "0.0.0.0:6570"}, {"dev", "127.0.0.1:6570"}}) {
       assertThatThrownBy(() ->
               WorldFirstWalkInstallationOperatorRpcRegistration.createUnstarted(
                   true, binding[0], binding[1], keys(pki), pki.trustManagerFactory(), registry))
           .isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(() -> readServer(pki, binding[0], binding[1], lifecycle))
+          .isInstanceOf(IllegalArgumentException.class);
     }
+    verifyNoInteractions(lifecycle);
     verifyNoInteractions(registry);
   }
 

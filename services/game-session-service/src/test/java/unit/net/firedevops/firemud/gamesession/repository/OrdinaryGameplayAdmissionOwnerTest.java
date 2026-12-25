@@ -133,49 +133,6 @@ class OrdinaryGameplayAdmissionOwnerTest {
       when(target.playableStateScope()).thenReturn("SHARED");
     }
 
-    /** The one placement shape an ordinary admission accepts, for this fixture's own target. */
-    CanonicalInitialPlayerLocationRequest assignedPlacement(UUID character) {
-      UUID tenant = UUID.randomUUID(),
-          realm = UUID.randomUUID(),
-          game = UUID.randomUUID(),
-          version = UUID.randomUUID(),
-          namespace = UUID.randomUUID(),
-          assignment = UUID.randomUUID();
-      when(target.canonicalTenantId()).thenReturn(tenant);
-      when(target.realmId()).thenReturn(realm);
-      when(target.worldSlug()).thenReturn("two-room");
-      when(target.realmSlug()).thenReturn("public");
-      when(target.canonicalGameInstanceId()).thenReturn(game);
-      when(target.catalogRevision()).thenReturn(4L);
-      when(target.canonicalVersionId()).thenReturn(version);
-      when(target.playableStateNamespaceId()).thenReturn(namespace);
-      when(target.activeWorldEpoch()).thenReturn(7L);
-      var expected =
-          PreseededActorAssignmentExpectedTarget.newBuilder()
-              .setCanonicalTenantUuid(tenant.toString())
-              .setRealmUuid(realm.toString())
-              .setWorldSlug("two-room")
-              .setRealmSlug("public")
-              .setGameInstanceId(game.toString())
-              .setCatalogRevision(4L)
-              .setCanonicalVersionUuid(version.toString())
-              .setFrozenPolicyDigest("a".repeat(64))
-              .setPlayableStateNamespaceUuid(namespace.toString())
-              .setPublishedReleaseBundleRef("retained-release")
-              .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
-              .build();
-      return CanonicalInitialPlayerLocationRequest.newBuilder()
-          .setSchemaVersion(1)
-          .setPlacementOperationUuid(UUID.randomUUID().toString())
-          .setCanonicalAccountUuid(account.toString())
-          .setCharacterUuid(character.toString())
-          .setAssignmentUuid(assignment.toString())
-          .setAssignmentIntentDigest("b".repeat(64))
-          .setExpectedTarget(expected)
-          .setActiveLifecycleEpoch(7L)
-          .build();
-    }
-
     OrdinaryGameplayAdmissionOwner owner(OrdinaryGameplayAdmissionOwner.PreparationOwner prepare) {
       return new OrdinaryGameplayAdmissionOwner(
           prepare,
@@ -762,7 +719,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
   @Test
   void ordinaryPreseededPlacementRequiresExactSchemaOneAssignmentAndSelectedTarget() {
     var f = new Fixture();
-    var placement = f.assignedPlacement(UUID.randomUUID());
+    var placement = preseededPlacement(f, UUID.randomUUID());
     var expected = placement.getExpectedTarget();
     assertThatCode(() ->
             OrdinaryGameplayAdmissionOwner.requireOrdinaryPreseededPlacement(f.target, placement))
@@ -851,6 +808,50 @@ class OrdinaryGameplayAdmissionOwnerTest {
     verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader, f.issuer);
   }
 
+  /** The exact published target and the placement of its already assigned character. */
+  private static CanonicalInitialPlayerLocationRequest preseededPlacement(
+      Fixture f, UUID character) {
+    UUID tenant = UUID.randomUUID(),
+        realm = UUID.randomUUID(),
+        game = UUID.randomUUID(),
+        version = UUID.randomUUID(),
+        namespace = UUID.randomUUID(),
+        assignment = UUID.randomUUID();
+    when(f.target.canonicalTenantId()).thenReturn(tenant);
+    when(f.target.realmId()).thenReturn(realm);
+    when(f.target.worldSlug()).thenReturn("two-room");
+    when(f.target.realmSlug()).thenReturn("public");
+    when(f.target.canonicalGameInstanceId()).thenReturn(game);
+    when(f.target.catalogRevision()).thenReturn(4L);
+    when(f.target.canonicalVersionId()).thenReturn(version);
+    when(f.target.playableStateNamespaceId()).thenReturn(namespace);
+    when(f.target.activeWorldEpoch()).thenReturn(7L);
+    var expected =
+        PreseededActorAssignmentExpectedTarget.newBuilder()
+            .setCanonicalTenantUuid(tenant.toString())
+            .setRealmUuid(realm.toString())
+            .setWorldSlug("two-room")
+            .setRealmSlug("public")
+            .setGameInstanceId(game.toString())
+            .setCatalogRevision(4L)
+            .setCanonicalVersionUuid(version.toString())
+            .setFrozenPolicyDigest("a".repeat(64))
+            .setPlayableStateNamespaceUuid(namespace.toString())
+            .setPublishedReleaseBundleRef("retained-release")
+            .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+            .build();
+    return CanonicalInitialPlayerLocationRequest.newBuilder()
+        .setSchemaVersion(1)
+        .setPlacementOperationUuid(UUID.randomUUID().toString())
+        .setCanonicalAccountUuid(f.account.toString())
+        .setCharacterUuid(character.toString())
+        .setAssignmentUuid(assignment.toString())
+        .setAssignmentIntentDigest("b".repeat(64))
+        .setExpectedTarget(expected)
+        .setActiveLifecycleEpoch(7L)
+        .build();
+  }
+
   /** One prepared original whose upstream steps succeed; only the final coordinator is scripted. */
   private static final class PreparedFixture implements AutoCloseable {
     static final long LEASE_EXPIRY = 10_000L;
@@ -888,7 +889,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
               (installation, target) -> {});
       attempt = owner.begin(f.join);
       var character = UUID.randomUUID();
-      var placement = f.assignedPlacement(character);
+      var placement = preseededPlacement(f, character);
       var source = mock(CanonicalGameplayRegionRuntimeStatusRepository.Source.class);
       var status = mock(CanonicalGameplayRegionRuntimeStatus.class);
       when(candidate.tenantId()).thenReturn(UUID.randomUUID());
@@ -1033,11 +1034,17 @@ class OrdinaryGameplayAdmissionOwnerTest {
       assertThatThrownBy(use::execute).isSameAs(closed);
       assertThatThrownBy(p::recover).isSameAs(closed);
 
-      var other = mock(CanonicalGameplayBindingIdentity.class);
-      when(other.tenantId()).thenReturn(UUID.randomUUID());
-      when(other.playableStateNamespaceId()).thenReturn(UUID.randomUUID());
-      p.f.issuerOpenFor(other);
-      assertThatThrownBy(use::execute).isInstanceOf(IllegalStateException.class);
+      var own = p.candidate;
+      for (boolean otherTenant : new boolean[] {true, false}) {
+        var tenantId = otherTenant ? UUID.randomUUID() : own.tenantId();
+        var namespaceId = otherTenant ? own.playableStateNamespaceId() : UUID.randomUUID();
+        var other = mock(CanonicalGameplayBindingIdentity.class);
+        when(other.tenantId()).thenReturn(tenantId);
+        when(other.playableStateNamespaceId()).thenReturn(namespaceId);
+        p.f.issuerOpenFor(other);
+        assertThatThrownBy(use::execute).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(p::recover).isInstanceOf(IllegalStateException.class);
+      }
       p.verifyFinalDispatches(1);
     }
   }

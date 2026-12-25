@@ -210,7 +210,7 @@ public final class WorldFirstWalkInstallationArtifact {
     return installationId;
   }
 
-  /** The World process and install scope this artifact was observed for. */
+  /** The World Pod and install scope this artifact was observed for. */
   public Installation installation() {
     return installation;
   }
@@ -236,7 +236,11 @@ public final class WorldFirstWalkInstallationArtifact {
     }
   }
 
-  /** The exact World process that may use a registration. */
+  /**
+   * The exact World Pod that may use a registration. The artifact also records the container the
+   * install tool saw, but that is evidence only: a container restarted in place keeps the Pod, its
+   * image and its settings, and no process can read its own container ID from Kubernetes.
+   */
   public record Installation(
       Scope scope, UUID worldDeploymentUid, String worldImage, UUID worldPodUid) {
     public Installation {

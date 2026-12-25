@@ -12,7 +12,6 @@ import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
-import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
@@ -102,19 +101,19 @@ class OrdinaryFirstWalkPlayConfiguration {
   @Bean(initMethod = "init", destroyMethod = "close")
   AccountPlayerAdmissionEntitlementClient firstWalkEntitlements(FirstWalkWorkload workload) {
     return new AccountPlayerAdmissionEntitlementClient(
-        account(), workload.tls(), new GrpcChannelFactory(), NS, Clock.systemUTC());
+        account(), workload.tls(), workload.channels(), NS, Clock.systemUTC());
   }
 
   @Bean(initMethod = "init", destroyMethod = "close")
   AccountGameplayAdmissionLeaseClient firstWalkAdmissionLeases(FirstWalkWorkload workload) {
     return new AccountGameplayAdmissionLeaseClient(
-        account(), workload.tls(), new GrpcChannelFactory(), NS);
+        account(), workload.tls(), workload.channels(), NS);
   }
 
   @Bean(initMethod = "init", destroyMethod = "close")
   AccountTenantCapacityClient firstWalkTenantCapacity(FirstWalkWorkload workload) {
     return new AccountTenantCapacityClient(
-        account(), workload.tls(), new GrpcChannelFactory(), NS, Clock.systemUTC());
+        account(), workload.tls(), workload.channels(), NS, Clock.systemUTC());
   }
 
   @Bean(initMethod = "init", destroyMethod = "close")
@@ -122,7 +121,7 @@ class OrdinaryFirstWalkPlayConfiguration {
     return new CanonicalInitialPlayerLocationClient(
         OrdinaryFirstWalkGameplayConfiguration.world(FirstWalkPorts.WORLD_PLAYER),
         workload.tls(),
-        new GrpcChannelFactory(),
+        workload.channels(),
         NS);
   }
 
@@ -132,7 +131,7 @@ class OrdinaryFirstWalkPlayConfiguration {
     return new WorldCanonicalInstanceLifecycleClient(
         OrdinaryFirstWalkGameplayConfiguration.world(FirstWalkPorts.WORLD_LAUNCH),
         workload.tls(),
-        new GrpcChannelFactory(),
+        workload.channels(),
         NS);
   }
 

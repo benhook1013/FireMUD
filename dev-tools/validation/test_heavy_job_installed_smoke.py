@@ -5,6 +5,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -114,6 +115,41 @@ class InstalledSmokeQueue(unittest.TestCase):
                 self.assertEqual(events, ["verify", "qualify"])
                 execute.assert_not_called()
 
+    def test_transport_enables_play_and_only_its_receipt_qualifies_images(self):
+        for transport, receipt, qualified in (
+            ("telnet", "telnet", True), ("websocket", "websocket", True),
+            ("telnet", "websocket", False), (None, "telnet", False),
+        ):
+            with self.subTest(transport=transport, receipt=receipt), tempfile.TemporaryDirectory() as root:
+                run, output = Path(root) / "run", Path(root) / "output"
+                run.mkdir()
+                seen = {}
+
+                def qualify(*_args, seen=seen, run=run, receipt=receipt):
+                    seen.update(os.environ)
+                    (run / f"positive-{receipt}-player-receipt.json").write_text("{}")
+
+                args = [str(SCRIPT), "--repo", root, "--run-directory", str(run), *ARGS[4:]]
+                with (
+                    patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}, clear=True),
+                    patch.object(sys, "argv", args + (["--transport", transport] if transport else [])),
+                    patch.object(sys, "path", list(sys.path)),
+                    patch.object(smoke.os, "umask"),
+                    patch.object(smoke.subprocess, "check_output", return_value=SHA),
+                    patch.object(smoke, "qualify_installed_smoke", side_effect=qualify),
+                ):
+                    if transport and not qualified:
+                        with self.assertRaises(FileNotFoundError):
+                            smoke.main()
+                    else:
+                        smoke.main()
+                self.assertEqual(seen.get("FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT"), transport)
+                self.assertEqual("FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK" in seen, transport is not None)
+                self.assertEqual(
+                    output.read_text() if output.exists() else "",
+                    "preview_artifact_qualified=true\n" if qualified else "",
+                )
+
     def test_invalid_inherited_session_fails_before_work(self):
         for fd_text, error, calls in (
             ("", None, 0), ("-1", None, 0), ("two", None, 0), ("2", None, 0),
@@ -140,7 +176,9 @@ class InstalledSmokeQueue(unittest.TestCase):
                 qualify.assert_not_called()
 
     def test_cleanup_modes_and_invalid_checkout_never_enter_queue(self):
+        # These modes lock the run directory first, so it has to exist.
         with (
+            tempfile.TemporaryDirectory() as run,
             patch.dict(os.environ, {"HEAVY_JOB_RUNNER": "fake-heavy --require-limit"}, clear=True),
             patch.object(smoke.Path, "resolve", autospec=True, side_effect=lambda p, **_: p),
             patch.object(smoke.os, "umask"),
@@ -151,11 +189,11 @@ class InstalledSmokeQueue(unittest.TestCase):
             patch.object(smoke, "qualify_installed_smoke") as qualify,
         ):
             for command in ("--resume-cleanup", "--verify-cleanup"):
-                with patch.object(sys, "argv", [str(SCRIPT), command, "/synthetic/run"]):
+                with patch.object(sys, "argv", [str(SCRIPT), command, run]):
                     smoke.main()
             checkout.assert_not_called()
-            resume.assert_called_once_with(Path("/synthetic/run"))
-            verify.assert_called_once_with(Path("/synthetic/run"))
+            resume.assert_called_once_with(Path(run))
+            verify.assert_called_once_with(Path(run))
             with (patch.object(sys, "argv", [str(SCRIPT), *ARGS]),
                   self.assertRaisesRegex(ValueError, "exact CI checkout")):
                 smoke.main()

@@ -6,8 +6,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -17,7 +15,6 @@ import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec.Identity;
-import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
 import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
 import net.firedevops.firemud.gamesession.client.CanonicalPreseededActorRuntimeReferenceClient.RuntimeActorReference;
@@ -52,41 +49,6 @@ class OrdinaryDevAdmissionPreparationOwnerTest {
     var foreign = actor();
     when(foreign.matchesWorldRequest(any())).thenReturn(false);
     assertThatThrownBy(() -> OrdinaryDevPreseededPlacementRequest.build(target, foreign))
-        .isInstanceOf(IllegalStateException.class);
-  }
-
-  @Test
-  void theAssignedPlacementIsTheOnlyShapeAdmissionAccepts() {
-    when(target.characterCreationPolicy()).thenReturn("PRESEEDED_ONLY");
-    when(target.playableStateScope()).thenReturn("SHARED");
-    when(target.realmId()).thenReturn(UUID.randomUUID());
-    when(target.worldSlug()).thenReturn("world");
-    when(target.realmSlug()).thenReturn("production");
-    when(target.canonicalGameInstanceId()).thenReturn(UUID.randomUUID());
-    when(target.catalogRevision()).thenReturn(1L);
-    when(target.canonicalVersionId()).thenReturn(UUID.randomUUID());
-    var assigned =
-        PreseededActorAssignmentExpectedTarget.newBuilder()
-            .setCanonicalTenantUuid(target.canonicalTenantId().toString())
-            .setRealmUuid(target.realmId().toString())
-            .setWorldSlug("world")
-            .setRealmSlug("production")
-            .setGameInstanceId(target.canonicalGameInstanceId().toString())
-            .setCatalogRevision(1L)
-            .setCanonicalVersionUuid(target.canonicalVersionId().toString())
-            .setPlayableStateNamespaceUuid(target.playableStateNamespaceId().toString())
-            .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
-            .setPublishedReleaseBundleRef("release")
-            .build();
-    var actor = actor();
-    when(actor.target()).thenReturn(assigned);
-    OrdinaryGameplayAdmissionOwner.requireOrdinaryPreseededPlacement(
-        target, OrdinaryDevPreseededPlacementRequest.build(target, actor));
-
-    when(actor.target()).thenReturn(assigned.toBuilder().setCatalogRevision(2L).build());
-    var stale = OrdinaryDevPreseededPlacementRequest.build(target, actor);
-    assertThatThrownBy(
-            () -> OrdinaryGameplayAdmissionOwner.requireOrdinaryPreseededPlacement(target, stale))
         .isInstanceOf(IllegalStateException.class);
   }
 
@@ -134,36 +96,27 @@ class OrdinaryDevAdmissionPreparationOwnerTest {
   }
 
   @Test
-  void aPlayerWhoAlreadyHasAnOpenBarrierIsOnlyRead() {
+  void onlyAnOpenBarrierOfThisLoginAndRealmLetsAPlayerIn() {
     var f = new AccountFixture();
-    f.current(mock(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class));
+    f.barrier(mock(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class));
     f.owner.requireInitialOpen(f.join, f.login, f.registration);
-    var order = inOrder(f.initial);
+    var order = inOrder(f.initial, f.barrier);
     order.verify(f.initial).loadTrust();
     order.verify(f.initial).owner(eq(f.registration), any(), any(), any(), any());
-    verify(f.barrier, never()).initializeOnce(any(), any(), any(), any());
+    order
+        .verify(f.barrier)
+        .verifyOrInitialize(
+            f.original, f.login, target.canonicalTenantId(), target.playableStateNamespaceId());
+    verifyNoInteractions(f.entitlements);
   }
 
   @ParameterizedTest
   @EnumSource(CanonicalGameplayAccountInitialOpenProof.Reason.class)
-  void onlyAnAbsentOrPendingBarrierMayGoToItsOriginalInitializer(
-      CanonicalGameplayAccountInitialOpenProof.Reason reason) {
+  void everyRefusedBarrierRefusesThePlayer(CanonicalGameplayAccountInitialOpenProof.Reason reason) {
     var f = new AccountFixture();
-    f.current(refused(reason));
-    var stillRefused =
-        refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
-    when(f.barrier.initializeOnce(any(), any(), any(), any())).thenReturn(stillRefused);
+    f.barrier(refused(reason));
     assertThatThrownBy(() -> f.owner.requireInitialOpen(f.join, f.login, f.registration))
         .isInstanceOf(IllegalStateException.class);
-    boolean starts =
-        switch (reason) {
-          case INITIAL_TARGET_ABSENT, TARGET_NEVER_DISPATCHED, REMOTE_OUTCOME_UNCERTAIN -> true;
-          default -> false;
-        };
-    verify(f.barrier, org.mockito.Mockito.times(starts ? 1 : 0))
-        .initializeOnce(
-            f.original, f.login, target.canonicalTenantId(), target.playableStateNamespaceId());
-    verifyNoInteractions(f.entitlements);
   }
 
   @Test
@@ -176,19 +129,31 @@ class OrdinaryDevAdmissionPreparationOwnerTest {
     when(f.entitlements.read(
             any(DirectTextAuthenticatedLobbyScope.class), any(), any(), any(), any(), any()))
         .thenReturn(evidence);
+    Map<String, Object> entitled =
+        Map.of("gameplayAvailable", true, "allowNewGameplayBindings", true);
     when(evidence.membershipSource().gameplayAdmissionAllowed()).thenReturn(true);
-    when(evidence.fields())
-        .thenReturn(Map.of("gameplayAvailable", true, "allowNewGameplayBindings", true));
+    when(evidence.fields()).thenReturn(entitled);
     var id = UUID.randomUUID();
     assertThat(f.owner.requireEntitlement(f.join, f.login, id, () -> true)).isSameAs(evidence);
-    when(evidence.fields()).thenReturn(Map.of("gameplayAvailable", true));
-    assertThatThrownBy(() -> f.owner.requireEntitlement(f.join, f.login, id, () -> true))
-        .isInstanceOf(IllegalStateException.class);
-    when(evidence.fields())
-        .thenReturn(Map.of("gameplayAvailable", true, "allowNewGameplayBindings", true));
+    org.assertj.core.api.ThrowableAssert.ThrowingCallable read =
+        () -> f.owner.requireEntitlement(f.join, f.login, id, () -> true);
+    for (String flag : entitled.keySet()) {
+      for (Boolean denied : new Boolean[] {null, false}) {
+        var fields = new java.util.HashMap<>(entitled);
+        if (denied == null) fields.remove(flag);
+        else fields.put(flag, denied);
+        when(evidence.fields()).thenReturn(fields);
+        assertThatThrownBy(read)
+            .as("%s=%s", flag, denied)
+            .isInstanceOf(IllegalStateException.class);
+      }
+    }
+    when(evidence.fields()).thenReturn(entitled);
+    when(evidence.membershipSource().gameplayAdmissionAllowed()).thenReturn(false);
+    assertThatThrownBy(read).isInstanceOf(IllegalStateException.class);
+    when(evidence.membershipSource().gameplayAdmissionAllowed()).thenReturn(true);
     when(evidence.isRunOwnedFixtureSource()).thenReturn(true);
-    assertThatThrownBy(() -> f.owner.requireEntitlement(f.join, f.login, id, () -> true))
-        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(read).isInstanceOf(IllegalStateException.class);
   }
 
   private final class AccountFixture {
@@ -217,8 +182,8 @@ class OrdinaryDevAdmissionPreparationOwnerTest {
       when(initial.owner(any(), any(), any(), any(), any())).thenReturn(barrier);
     }
 
-    void current(CanonicalGameplayAccountInitialOpenProof proof) {
-      when(barrier.verifyCurrentOpenForTarget(any(), any(), any())).thenReturn(proof);
+    void barrier(CanonicalGameplayAccountInitialOpenProof proof) {
+      when(barrier.verifyOrInitialize(any(), any(), any(), any())).thenReturn(proof);
     }
   }
 

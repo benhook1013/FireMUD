@@ -1,5 +1,7 @@
 package net.firedevops.firemud.gamesession.service;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
@@ -28,6 +30,12 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public final class OrdinaryFirstWalkLaunchCoordinator {
   private final Steps steps;
   private final ReentrantLock running = new ReentrantLock();
+
+  /**
+   * The redeemed claims of launches that have not finished in this process, by operation. Kept so a
+   * retry can still make its original template selection. Guarded by running.
+   */
+  private final Map<UUID, Live> live = new HashMap<>();
 
   /** The existing owners in the order they run; a closed seam for sequence tests. */
   interface Steps {
@@ -150,9 +158,12 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
   }
 
   private Launched run(UUID operation) {
-    var request = steps.retained(operation);
+    var original = live.get(operation);
+    var request = original != null ? original.request() : steps.retained(operation);
     OrdinaryFirstWalkLaunchResult receipt;
-    if (request != null) {
+    if (original != null) {
+      receipt = steps.launch(original.claim(), request);
+    } else if (request != null) {
       receipt = steps.continueRetained(request);
     } else {
       var authorization = steps.authorize(operation);
@@ -164,8 +175,11 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
         // The original claim is gone or Account's answer is unknown; nobody may redeem again.
         throw unavailable("original attempt is " + redeemed.progress());
       }
-      receipt = steps.launch(redeemed.claim().orElseThrow(), request);
+      var claim = redeemed.claim().orElseThrow();
+      live.put(operation, new Live(claim, request));
+      receipt = steps.launch(claim, request);
     }
+    live.remove(operation);
     if (!operation.equals(request.operatorOperationId())
         || !operation.equals(receipt.operatorOperationId())
         || !request.digest().equals(receipt.requestDigest())) {
@@ -176,6 +190,10 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
     }
     return new Launched(receipt, steps.openIssuer(request, receipt));
   }
+
+  private record Live(
+      GameSessionStartSessionOperatorAttemptRepository.AttemptClaim claim,
+      OrdinaryFirstWalkLaunchRequest request) {}
 
   private static IllegalStateException unavailable(String reason) {
     return new IllegalStateException("Ordinary first-walk launch unavailable: " + reason);

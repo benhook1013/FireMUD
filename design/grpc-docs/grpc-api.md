@@ -33,12 +33,7 @@ for conventions on schema evolution and error handling. See each service's
     - [IssueOriginalNewGameplayCredentialRequest](#account-v1-IssueOriginalNewGameplayCredentialRequest)
     - [OriginalNewAdmissionConfirmationResponse](#account-v1-OriginalNewAdmissionConfirmationResponse)
     - [OriginalNewGameplayCredentialResult](#account-v1-OriginalNewGameplayCredentialResult)
-    - [OriginalNewGameplayLineageIdentity](#account-v1-OriginalNewGameplayLineageIdentity)
-    - [ReadActiveOriginalNewGameplayLineageRequest](#account-v1-ReadActiveOriginalNewGameplayLineageRequest)
-    - [ReadActiveOriginalNewGameplayLineageResponse](#account-v1-ReadActiveOriginalNewGameplayLineageResponse)
     - [ReadGameplayAdmissionLeaseRequest](#account-v1-ReadGameplayAdmissionLeaseRequest)
-    - [SettleExpiredGameplayAdmissionLeaseRequest](#account-v1-SettleExpiredGameplayAdmissionLeaseRequest)
-    - [SettleExpiredGameplayAdmissionLeaseResponse](#account-v1-SettleExpiredGameplayAdmissionLeaseResponse)
 
     - [AccountGameplayAdmissionLeaseState](#account-v1-AccountGameplayAdmissionLeaseState)
 
@@ -1590,60 +1585,6 @@ codec and recipient keep diagnostics redacted; the opaque handle is never client
 
 
 
-<a name="account-v1-OriginalNewGameplayLineageIdentity"></a>
-
-### OriginalNewGameplayLineageIdentity
-Exact non-secret identity of one confirmed original lineage. It carries no JWT or rebind handle.
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| lineage_uuid | [string](#string) | repeated |  |
-| original_lease_uuid | [string](#string) | repeated |  |
-| original_lease_fence | [string](#string) | repeated |  |
-| original_lease_sha256 | [string](#string) | repeated |  |
-| token_sha256 | [string](#string) | repeated |  |
-| token_generation | [string](#string) | repeated |  |
-| issuance_fence | [string](#string) | repeated |  |
-
-
-
-
-
-
-<a name="account-v1-ReadActiveOriginalNewGameplayLineageRequest"></a>
-
-### ReadActiveOriginalNewGameplayLineageRequest
-
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| schema_version | [uint32](#uint32) | repeated |  |
-| lineage | [OriginalNewGameplayLineageIdentity](#account-v1-OriginalNewGameplayLineageIdentity) | repeated |  |
-
-
-
-
-
-
-<a name="account-v1-ReadActiveOriginalNewGameplayLineageResponse"></a>
-
-### ReadActiveOriginalNewGameplayLineageResponse
-Returned only for a lineage that is currently ACTIVE, echoing its exact identity. A revoked,
-superseded, expired or mismatched lineage is FAILED_PRECONDITION; unknown state is UNAVAILABLE.
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| schema_version | [uint32](#uint32) | repeated |  |
-| lineage | [OriginalNewGameplayLineageIdentity](#account-v1-OriginalNewGameplayLineageIdentity) | repeated |  |
-
-
-
-
-
-
 <a name="account-v1-ReadGameplayAdmissionLeaseRequest"></a>
 
 ### ReadGameplayAdmissionLeaseRequest
@@ -1655,42 +1596,6 @@ Read is exact-operation recovery; it neither renews nor recreates a lease.
 | schema_version | [uint32](#uint32) | repeated |  |
 | presented_initial_gsa_compact_jwt | [string](#string) | repeated | Transient credential input, bounded by the existing GSA profile; never echoed in a response. |
 | original_lease_evidence_utf8 | [bytes](#bytes) | repeated |  |
-
-
-
-
-
-
-<a name="account-v1-SettleExpiredGameplayAdmissionLeaseRequest"></a>
-
-### SettleExpiredGameplayAdmissionLeaseRequest
-The settlement UUID is the identity of Game Session&#39;s retained never-admitted decision.
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| schema_version | [uint32](#uint32) | repeated |  |
-| original_lease_evidence_utf8 | [bytes](#bytes) | repeated |  |
-| transition_uuid | [string](#string) | repeated |  |
-| settlement_uuid | [string](#string) | repeated |  |
-
-
-
-
-
-
-<a name="account-v1-SettleExpiredGameplayAdmissionLeaseResponse"></a>
-
-### SettleExpiredGameplayAdmissionLeaseResponse
-Durable: this exact attempt holds nothing at Account and can never be confirmed or charged.
-
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| schema_version | [uint32](#uint32) | repeated |  |
-| original_lease_sha256 | [string](#string) | repeated |  |
-| transition_uuid | [string](#string) | repeated |  |
-| settlement_uuid | [string](#string) | repeated |  |
 
 
 
@@ -1726,14 +1631,12 @@ Game Session certificate is the workload identity; no generic service JWT is acc
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|
 | AbortNeverAdmittedGameplayAdmissionLease | [AbortNeverAdmittedGameplayAdmissionLeaseRequest](#account-v1-AbortNeverAdmittedGameplayAdmissionLeaseRequest) | [AbortNeverAdmittedGameplayAdmissionLeaseResponse](#account-v1-AbortNeverAdmittedGameplayAdmissionLeaseResponse) |  |
-| SettleExpiredGameplayAdmissionLease | [SettleExpiredGameplayAdmissionLeaseRequest](#account-v1-SettleExpiredGameplayAdmissionLeaseRequest) | [SettleExpiredGameplayAdmissionLeaseResponse](#account-v1-SettleExpiredGameplayAdmissionLeaseResponse) | Settles an expired attempt that Game Session has durably excluded from FINAL. The workload identity and the exact original lease and transition authorize it; no login credential does. |
 | AcquireGameplayAdmissionLease | [AcquireGameplayAdmissionLeaseRequest](#account-v1-AcquireGameplayAdmissionLeaseRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) |  |
 | FinalizeGameplayAdmissionLease | [FinalizeGameplayAdmissionLeaseRequest](#account-v1-FinalizeGameplayAdmissionLeaseRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) |  |
 | ReadGameplayAdmissionLease | [ReadGameplayAdmissionLeaseRequest](#account-v1-ReadGameplayAdmissionLeaseRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) |  |
 | AbortGameplayAdmissionLease | [AbortGameplayAdmissionLeaseRequest](#account-v1-AbortGameplayAdmissionLeaseRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) |  |
 | IssueOriginalNewGameplayCredential | [IssueOriginalNewGameplayCredentialRequest](#account-v1-IssueOriginalNewGameplayCredentialRequest) | [AccountGameplayAdmissionLeaseResponse](#account-v1-AccountGameplayAdmissionLeaseResponse) | Issues the first purpose-bound credential only after Account&#39;s original COMMITTED lease and independent original-ACK receipt have been re-read. The returned handle is internal to Game Session and is never forwarded to a player client. |
 | ConfirmOriginalNewGameplayAdmission | [ConfirmOriginalNewGameplayAdmissionRequest](#account-v1-ConfirmOriginalNewGameplayAdmissionRequest) | [OriginalNewAdmissionConfirmationResponse](#account-v1-OriginalNewAdmissionConfirmationResponse) | Requests exact recovery of the final Account confirmation. Account performs the protected original-final-admission read itself; this request carries no proof or timestamps. |
-| ReadActiveOriginalNewGameplayLineage | [ReadActiveOriginalNewGameplayLineageRequest](#account-v1-ReadActiveOriginalNewGameplayLineageRequest) | [ReadActiveOriginalNewGameplayLineageResponse](#account-v1-ReadActiveOriginalNewGameplayLineageResponse) | Read-only currentness check for one confirmed original lineage. The workload certificate is the only caller authentication because the initial LOGIN may expire before the session does. Success means ACTIVE at the time of the read; it renews, repairs and admits nothing. |
 
 
 
@@ -18867,8 +18770,9 @@ region assignment map; consumers can re-read the authenticated owner and compare
 <a name="world_management-v1-CanonicalInitialPlayerLocationRegionResponse"></a>
 
 ### CanonicalInitialPlayerLocationRegionResponse
-Fresh, read-only region of the room in which the placed actor is now. This remains distinct from
-the immutable placement result above. A fixture actor must still be in its original initial room.
+Fresh, read-only initial-location consequence. This remains distinct from the immutable
+placement result above and does not establish current occupancy beyond confirming that the
+actor is still in its original initial room.
 
 
 | Field | Type | Label | Description |

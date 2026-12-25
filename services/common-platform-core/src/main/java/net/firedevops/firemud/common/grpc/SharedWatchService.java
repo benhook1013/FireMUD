@@ -27,6 +27,9 @@ import java.util.concurrent.TimeUnit;
  * directory, so an instance for each of them uses up the node.
  */
 final class SharedWatchService implements WatchService {
+  /** The same limit as the JDK's own watch keys. */
+  private static final int MAX_PENDING_EVENTS = 512;
+
   private static final Object LOCK = new Object();
   private static final Set<SharedWatchService> OPEN = new HashSet<>();
   private static final Map<WatchKey, Set<Key>> KEYS = new HashMap<>();
@@ -131,12 +134,32 @@ final class SharedWatchService implements WatchService {
     }
   }
 
+  /** Tells a slow reader that it missed changes, so it reloads whatever changed. */
+  private static final WatchEvent<Object> OVERFLOW =
+      new WatchEvent<>() {
+        @Override
+        public Kind<Object> kind() {
+          return StandardWatchEventKinds.OVERFLOW;
+        }
+
+        @Override
+        public int count() {
+          return 1;
+        }
+
+        @Override
+        public Object context() {
+          return null;
+        }
+      };
+
   private final class Key implements WatchKey {
     private final WatchKey nativeKey;
     private final Path directory;
     private final List<WatchEvent<?>> events = new ArrayList<>();
     private boolean valid = true;
     private boolean queued;
+    private boolean overflowed;
 
     private Key(WatchKey nativeKey, Path directory) {
       this.nativeKey = nativeKey;
@@ -149,13 +172,20 @@ final class SharedWatchService implements WatchService {
 
     private void deliver(List<WatchEvent<?>> changes, boolean stillValid) {
       synchronized (LOCK) {
-        // One pending event per entry is enough, which also bounds a slow reader's backlog.
         for (var change : changes) {
+          if (overflowed) break;
+          // One pending event per entry is enough.
           if (events.stream()
               .noneMatch(pending ->
                   pending.kind().equals(change.kind())
                       && Objects.equals(pending.context(), change.context()))) {
-            events.add(change);
+            if (events.size() < MAX_PENDING_EVENTS) {
+              events.add(change);
+            } else {
+              events.clear();
+              events.add(OVERFLOW);
+              overflowed = true;
+            }
           }
         }
         valid &= stillValid;
@@ -182,6 +212,7 @@ final class SharedWatchService implements WatchService {
       synchronized (LOCK) {
         var result = List.copyOf(events);
         events.clear();
+        overflowed = false;
         return result;
       }
     }

@@ -123,11 +123,13 @@ class BrowserPlayer(Player):
         require(world["worldSlug"] == layout.WORLD_SLUG, "The browser was shown another world")
         (realm,), _ = self._account(
             "realms", f"/bootstrap/worlds/{layout.WORLD_SLUG}/realms?tenantSlug={quote(world['tenantSlug'], safe='')}")
+        request_id = str(uuid4())
         _, cookies = self._account("connect token", "/connect-token", {
-            "connectScopeId": realm["connectScopeId"], "requestId": str(uuid4())})
+            "connectScopeId": realm["connectScopeId"], "requestId": request_id})
         (cookie,) = (row.split(";", 1)[0] for row in cookies if row.startswith(_COOKIE + "="))
         self.socket = websocket.create_connection(
-            f"ws://127.0.0.1:{self._port}/ws/game", timeout=30, origin=_ORIGIN, cookie=cookie)
+            f"ws://127.0.0.1:{self._port}/ws/game", timeout=30, origin=_ORIGIN, cookie=cookie,
+            subprotocols=["firemud.play", request_id])
         self.say("LOGIN", "OK LOGIN", "LOGIN", 100)
         with playing():
             self.say(f"PLAY {world['tenantSlug']}/{layout.WORLD_SLUG}", "OK PLAY", "PLAY", 110)

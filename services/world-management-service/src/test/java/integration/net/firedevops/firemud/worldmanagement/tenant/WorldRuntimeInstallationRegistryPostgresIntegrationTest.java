@@ -2,6 +2,7 @@ package net.firedevops.firemud.worldmanagement.tenant;
 
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.migration;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
@@ -993,6 +994,10 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       assertThatThrownBy(() -> f.lockFirstWalk(registry, instance))
           .as("another installation never adopts an earlier instance")
           .isInstanceOf(REFUSED);
+      assertThatThrownBy(() -> registry.preflightFirstWalkLaunch(instance))
+          .as("refused before the launch takes any Account protection")
+          .isInstanceOf(REFUSED);
+      registry.preflightFirstWalkLaunch(UUID.randomUUID());
     }
   }
 
@@ -1094,7 +1099,7 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
                         committedFirst.equals("FULL")
                             ? firstWalk.withFirstWalkLaunch(instance, calls::incrementAndGet)
                             : full.withLaunchOwners(instance, calls::incrementAndGet));
-                f.awaitBlockedSession();
+                f.awaitSessionBlockedByThisTransaction();
                 assertThat(pending.isDone()).isFalse();
                 return pending;
               });
@@ -1125,12 +1130,103 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
                 var pending =
                     worker.submit(
                         () -> registry.revoke(first.revision(), first.identity().digest()));
-                f.awaitBlockedSession();
+                f.awaitSessionBlockedByThisTransaction();
                 assertThat(pending.isDone()).isFalse();
                 return pending;
               });
       assertThat(revoking.get(30, TimeUnit.SECONDS).revoked()).isTrue();
       assertThatThrownBy(() -> f.lockFirstWalk(registry, instance)).isInstanceOf(REFUSED);
+    }
+  }
+
+  @Test
+  void aRevocationBetweenLaunchEntryAndTheOwnerWriteRefusesThatWrite() {
+    try (Fixture f = fixture(null)) {
+      var registry = f.firstWalk(FIRST_WALK_WORLD);
+      var first = registry.register(firstWalkArtifact(root -> {}));
+      UUID instance = UUID.randomUUID();
+      String receiver = f.createLaunchReceiver();
+      assertThatThrownBy(() ->
+              registry.withFirstWalkLaunch(
+                  instance,
+                  () -> {
+                    registry.revoke(first.revision(), first.identity().digest());
+                    return f.dsl.execute(
+                        "INSERT INTO " + receiver + " VALUES (?,?,'PREPARING')",
+                        instance,
+                        "playable-dev");
+                  }))
+          .hasMessageContaining("requires its current registration");
+      assertThat(f.dsl.fetchCount(DSL.table(receiver))).isZero();
+    }
+  }
+
+  /**
+   * A hold locks the instance row and then the registration. Activation enters with the
+   * registration but releases it before it asks for the instance row, so the two cannot wait on
+   * each other, even with a revocation between them.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void activationNeverKeepsTheRegistrationWhileItWaitsForTheInstanceRow(boolean revokeFirst)
+      throws Exception {
+    try (Fixture f = fixture(null);
+        var workers = Executors.newFixedThreadPool(2)) {
+      var registry = f.firstWalk(FIRST_WALK_WORLD);
+      var first = registry.register(firstWalkArtifact(root -> {}));
+      var guard = new WorldFirstWalkConsumerGuard(registry);
+      UUID instance = UUID.randomUUID();
+      String receiver = f.createLaunchReceiver();
+      String lockRow =
+          "SELECT status FROM " + receiver + " WHERE canonical_game_instance_id=? FOR UPDATE";
+      registry.withFirstWalkLaunch(
+          instance,
+          () ->
+              f.dsl.execute(
+                  "INSERT INTO " + receiver + " VALUES (?,?,'PREPARING')",
+                  instance,
+                  "playable-dev"));
+      var activating =
+          new TransactionTemplate(f.manager)
+              .execute(hold -> {
+                f.dsl.fetchSingle(lockRow, instance);
+                var pending =
+                    workers.submit(() ->
+                        registry.withFirstWalkLaunch(
+                            instance,
+                            () ->
+                                new TransactionTemplate(f.manager)
+                                    .execute(activation -> {
+                                      f.dsl.fetchSingle(lockRow, instance);
+                                      return f.dsl.execute(
+                                          "UPDATE "
+                                              + receiver
+                                              + " SET status='ACTIVE'"
+                                              + " WHERE canonical_game_instance_id=?",
+                                          instance);
+                                    })));
+                f.awaitSessionBlockedByThisTransaction();
+                if (revokeFirst) {
+                  // Only possible while the waiting activation holds no registration lock.
+                  var revoking =
+                      workers.submit(
+                          () -> registry.revoke(first.revision(), first.identity().digest()));
+                  assertThatCode(() -> revoking.get(20, TimeUnit.SECONDS))
+                      .doesNotThrowAnyException();
+                  assertThatThrownBy(() -> guard.requireCurrentForWrite(instance))
+                      .isInstanceOf(REFUSED);
+                } else {
+                  assertThat(guard.requireCurrentForWrite(instance)).isEqualTo(first.identity());
+                }
+                assertThat(pending.isDone()).isFalse();
+                return pending;
+              });
+      if (revokeFirst) {
+        assertThatThrownBy(() -> activating.get(30, TimeUnit.SECONDS))
+            .hasMessageContaining("requires its current registration");
+      } else {
+        assertThat(activating.get(30, TimeUnit.SECONDS)).isEqualTo(1);
+      }
     }
   }
 
@@ -1359,12 +1455,15 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
               status -> new WorldFirstWalkConsumerGuard(registry).requireCurrentForWrite(instance));
     }
 
-    void awaitBlockedSession() {
+    /** Call inside the transaction that holds the lock; only the tested worker can wait for it. */
+    void awaitSessionBlockedByThisTransaction() {
+      int holder = dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
       var observer = DSL.using(source, SQLDialect.POSTGRES);
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
       while (observer
               .fetchSingle(
-                  "SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid))>0")
+                  "SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",
+                  holder)
               .get(0, Long.class)
           == 0) {
         assertThat(System.nanoTime()).as("a session waits for the lock").isLessThan(deadline);

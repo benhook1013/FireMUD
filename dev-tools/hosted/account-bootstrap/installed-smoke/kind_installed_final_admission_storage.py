@@ -156,6 +156,7 @@ _UPDATE = {
         "canonical_region_id", "world_lifecycle_epoch", "world_lifecycle_row_version", "world_capture_id",
         "world_graph_sha256", "world_source_kind", "world_preparation_input_digest", "executor_fence",
         "lease_token_correlation", "status", "redis_readback_digest", "acknowledged_at",
+        "movement_placement_request",
     ),
     _PREFIX + "issuer_partition_reservation": ("inventory_revision", "lifecycle"),
     _TIMELINE: (

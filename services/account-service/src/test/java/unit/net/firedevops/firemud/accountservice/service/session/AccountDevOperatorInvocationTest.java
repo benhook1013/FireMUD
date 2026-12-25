@@ -13,15 +13,19 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.google.protobuf.ByteString;
 import io.grpc.Attributes;
 import io.grpc.Context;
 import io.grpc.Grpc;
 import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
 import io.grpc.ServerCall;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.net.InetSocketAddress;
 import java.security.cert.X509Certificate;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -33,6 +37,8 @@ import net.firedevops.firemud.account.v1.DevHumanAssignPreseededRequest;
 import net.firedevops.firemud.account.v1.DevHumanAssignPreseededResponse;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
 import net.firedevops.firemud.account.v1.DevHumanPrimary;
+import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftRequest;
+import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsRequest;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsResponse;
 import net.firedevops.firemud.account.v1.DevHumanRegisterHumanRequest;
@@ -40,8 +46,11 @@ import net.firedevops.firemud.account.v1.DevHumanRegisterHumanResponse;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
+import net.firedevops.firemud.accountservice.hostedterms.IndividualHostedTermsAcceptance;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.testing.DevInitialDraftReceiptFixture;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
@@ -283,13 +292,15 @@ class AccountDevOperatorInvocationTest {
             .addSecret("test-primary")
             .build();
     StreamObserver<DevHumanReadCreatorTermsResponse> read = observer();
-    asOperator(() ->
-        service.readCreatorTerms(
-            DevHumanReadCreatorTermsRequest.newBuilder()
-                .addSchemaVersion(1)
-                .addPrimary(primary)
-                .build(),
-            read));
+    asOperator(
+        DevHumanAuthoringOperatorServiceGrpc.getReadCreatorTermsMethod(),
+        () ->
+            service.readCreatorTerms(
+                DevHumanReadCreatorTermsRequest.newBuilder()
+                    .addSchemaVersion(1)
+                    .addPrimary(primary)
+                    .build(),
+                read));
     var response = ArgumentCaptor.forClass(DevHumanReadCreatorTermsResponse.class);
     verify(read).onNext(response.capture());
     assertThat(response.getValue().getAccountIdList()).containsExactly(account.toString());
@@ -318,17 +329,105 @@ class AccountDevOperatorInvocationTest {
             complete.toBuilder().setConfirmsAdultStatement(0, false).build(),
             complete.toBuilder().addAcceptsTerms(true).build())) {
       StreamObserver<DevHumanAcceptCreatorTermsResponse> out = observer();
-      asOperator(() -> service.acceptCreatorTerms(refused, out));
+      asOperator(
+          DevHumanAuthoringOperatorServiceGrpc.getAcceptCreatorTermsMethod(),
+          () -> service.acceptCreatorTerms(refused, out));
       var error = ArgumentCaptor.forClass(Throwable.class);
       verify(out).onError(error.capture());
       assertThat(Status.fromThrowable(error.getValue()).getCode())
           .isEqualTo(Status.Code.INVALID_ARGUMENT);
     }
     verify(installation, never()).accept(any(), any(), any());
+    byte[] evidence = {3};
+    var accepted =
+        new IndividualHostedTermsAcceptance(
+            UUID.randomUUID(),
+            UUID.fromString(complete.getAcceptanceRequestId(0)),
+            shown.creatorPartyId(),
+            account,
+            UUID.randomUUID(),
+            shown.termsVersionId(),
+            digest,
+            "Test-only Operator",
+            1L,
+            1L,
+            1L,
+            evidence,
+            DevOperatorAction.sha256(evidence),
+            evidence,
+            DevOperatorAction.sha256(evidence),
+            OffsetDateTime.now(ZoneOffset.UTC));
+    when(installation.accept(eq(account), eq(signIn), any())).thenReturn(accepted);
     StreamObserver<DevHumanAcceptCreatorTermsResponse> out = observer();
-    asOperator(() -> service.acceptCreatorTerms(complete, out));
+    asOperator(
+        DevHumanAuthoringOperatorServiceGrpc.getAcceptCreatorTermsMethod(),
+        () -> service.acceptCreatorTerms(complete, out));
     // The Account comes from the sign-in, never from the request.
     verify(installation).accept(eq(account), eq(signIn), any());
+    verify(out)
+        .onNext(
+            DevHumanAcceptCreatorTermsResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addAcceptanceRequestId(accepted.actionRequestId().toString())
+                .addAcceptanceEvidenceId(accepted.evidenceId().toString())
+                .addCreatorPartyId(accepted.creatorPartyId().toString())
+                .build());
+    verify(out).onCompleted();
+    verify(out, never()).onError(any());
+
+    doThrow(
+            new AuthenticationException(
+                AuthenticationErrorCodes.INVALID_CREDENTIALS, "private owner detail"))
+        .when(issuer)
+        .issueDevOperatorAccount(any());
+    StreamObserver<DevHumanAcceptCreatorTermsResponse> denied = observer();
+    asOperator(
+        DevHumanAuthoringOperatorServiceGrpc.getAcceptCreatorTermsMethod(),
+        () -> service.acceptCreatorTerms(complete, denied));
+    var error = ArgumentCaptor.forClass(Throwable.class);
+    verify(denied).onError(error.capture());
+    assertThat(Status.fromThrowable(error.getValue()).getCode())
+        .isEqualTo(Status.Code.UNAUTHENTICATED);
+  }
+
+  @Test
+  void aPublicationCannotReuseAnIdentityOfItsInitialDraft() throws Exception {
+    var runner = mock(AccountDevHumanAuthoringPhaseRunner.class);
+    var service = new AccountDevHumanOperatorRpcRegistration.OperatorService(runner);
+    var initial = DevInitialDraftReceiptFixture.create();
+    var commit = UUID.randomUUID();
+    var fresh = UUID.randomUUID();
+    var request =
+        DevHumanPublishCommittedDraftRequest.newBuilder()
+            .addSchemaVersion(1)
+            .addPrimary(
+                DevHumanPrimary.newBuilder()
+                    .addRequestId(UUID.randomUUID().toString())
+                    .addCallerContextId(UUID.randomUUID().toString())
+                    .addEmail("fixture@example.invalid")
+                    .addSecret("test-primary"))
+            .addInitialDraftReceipt(ByteString.copyFrom(initial.canonicalBytes()))
+            .addCommitOperationId(commit.toString())
+            .addPublishOperationId(fresh.toString())
+            .build();
+    for (var used : List.of(commit, initial.target().canonicalVersionId())) {
+      StreamObserver<DevHumanPublishCommittedDraftResponse> out = observer();
+      asOperator(
+          DevHumanAuthoringOperatorServiceGrpc.getPublishCommittedDraftMethod(),
+          () ->
+              service.publishCommittedDraft(
+                  request.toBuilder().setPublishOperationId(0, used.toString()).build(), out));
+      var error = ArgumentCaptor.forClass(Throwable.class);
+      verify(out).onError(error.capture());
+      assertThat(Status.fromThrowable(error.getValue()).getCode())
+          .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+    verifyNoInteractions(runner);
+
+    asOperator(
+        DevHumanAuthoringOperatorServiceGrpc.getPublishCommittedDraftMethod(),
+        () -> service.publishCommittedDraft(request, observer()));
+    verify(runner).publishCommittedDraft(any(), eq(initial), eq(commit), eq(fresh));
   }
 
   @SuppressWarnings("unchecked")
@@ -370,7 +469,9 @@ class AccountDevOperatorInvocationTest {
             valid.toBuilder().setOperationId(0, new UUID(0, 0).toString()).build(),
             valid.toBuilder().addSecret("test-secret").build())) {
       StreamObserver<DevHumanRegisterHumanResponse> out = observer();
-      asOperator(() -> service.registerHuman(invalid, out));
+      asOperator(
+          DevHumanAuthoringOperatorServiceGrpc.getRegisterHumanMethod(),
+          () -> service.registerHuman(invalid, out));
       assertThat(refusal(out)).isEqualTo(Status.Code.INVALID_ARGUMENT);
     }
     verifyNoInteractions(owner);
@@ -380,7 +481,9 @@ class AccountDevOperatorInvocationTest {
         .thenThrow(new AccountDevHumanRegistrationOwner.NotRegistered())
         .thenThrow(new IllegalStateException("test-secret"));
     StreamObserver<DevHumanRegisterHumanResponse> out = observer();
-    asOperator(() -> service.registerHuman(valid, out));
+    asOperator(
+        DevHumanAuthoringOperatorServiceGrpc.getRegisterHumanMethod(),
+        () -> service.registerHuman(valid, out));
     verify(out)
         .onNext(
             DevHumanRegisterHumanResponse.newBuilder()
@@ -393,7 +496,9 @@ class AccountDevOperatorInvocationTest {
     assertThat(registration.getValue().toString()).doesNotContain("test-secret", "walker");
     for (var expected : List.of(Status.Code.FAILED_PRECONDITION, Status.Code.UNAVAILABLE)) {
       StreamObserver<DevHumanRegisterHumanResponse> failed = observer();
-      asOperator(() -> service.registerHuman(valid, failed));
+      asOperator(
+          DevHumanAuthoringOperatorServiceGrpc.getRegisterHumanMethod(),
+          () -> service.registerHuman(valid, failed));
       var error = ArgumentCaptor.forClass(Throwable.class);
       verify(failed).onError(error.capture());
       assertThat(Status.fromThrowable(error.getValue()).getCode()).isEqualTo(expected);
@@ -425,7 +530,9 @@ class AccountDevOperatorInvocationTest {
             valid.toBuilder().setPlayerAccountId(0, "player").build(),
             valid.toBuilder().setPlayerAccountId(0, new UUID(0, 0).toString()).build())) {
       StreamObserver<DevHumanAssignPreseededResponse> out = observer();
-      asOperator(() -> service.assignPreseeded(invalid, out));
+      asOperator(
+          DevHumanAuthoringOperatorServiceGrpc.getAssignPreseededMethod(),
+          () -> service.assignPreseeded(invalid, out));
       assertThat(refusal(out)).isEqualTo(Status.Code.INVALID_ARGUMENT);
     }
     verifyNoInteractions(runner);
@@ -436,7 +543,9 @@ class AccountDevOperatorInvocationTest {
         .thenThrow(new AccountDevOperatorAuthority.AssignmentNotApplied())
         .thenThrow(new IllegalStateException("test-secret"));
     StreamObserver<DevHumanAssignPreseededResponse> refused = observer();
-    asOperator(() -> service.assignPreseeded(valid, refused));
+    asOperator(
+        DevHumanAuthoringOperatorServiceGrpc.getAssignPreseededMethod(),
+        () -> service.assignPreseeded(valid, refused));
     verify(refused)
         .onNext(
             DevHumanAssignPreseededResponse.newBuilder()
@@ -447,7 +556,9 @@ class AccountDevOperatorInvocationTest {
     verify(refused).onCompleted();
     for (var expected : List.of(Status.Code.FAILED_PRECONDITION, Status.Code.UNAVAILABLE)) {
       StreamObserver<DevHumanAssignPreseededResponse> out = observer();
-      asOperator(() -> service.assignPreseeded(valid, out));
+      asOperator(
+          DevHumanAuthoringOperatorServiceGrpc.getAssignPreseededMethod(),
+          () -> service.assignPreseeded(valid, out));
       assertThat(refusal(out)).isEqualTo(expected);
     }
   }
@@ -463,14 +574,14 @@ class AccountDevOperatorInvocationTest {
   }
 
   @SuppressWarnings("unchecked")
-  private static void asOperator(Runnable action) throws Exception {
-    var descriptor = DevHumanAuthoringOperatorServiceGrpc.getCreateTenantMethod();
+  private static <Q, R> void asOperator(MethodDescriptor<Q, R> descriptor, Runnable action)
+      throws Exception {
     var certificate = mock(X509Certificate.class);
     when(certificate.getSubjectAlternativeNames())
         .thenReturn(List.<List<?>>of(List.of(6, AccountDevOperatorInvocation.URI)));
     var session = mock(SSLSession.class);
     when(session.getPeerCertificates()).thenReturn(new X509Certificate[] {certificate});
-    ServerCall<DevHumanTenantRequest, DevHumanTenantResponse> call = mock(ServerCall.class);
+    ServerCall<Q, R> call = mock(ServerCall.class);
     when(call.getMethodDescriptor()).thenReturn(descriptor);
     when(call.getAttributes())
         .thenReturn(
@@ -478,7 +589,7 @@ class AccountDevOperatorInvocationTest {
                 .set(Grpc.TRANSPORT_ATTR_SSL_SESSION, session)
                 .set(Grpc.TRANSPORT_ATTR_REMOTE_ADDR, new InetSocketAddress("127.0.0.1", 12345))
                 .build());
-    new AccountDevOperatorInvocation(Set.of(descriptor.getFullMethodName()))
+    AccountDevHumanOperatorRpcRegistration.gate(true, true)
         .interceptCall(
             call,
             new Metadata(),

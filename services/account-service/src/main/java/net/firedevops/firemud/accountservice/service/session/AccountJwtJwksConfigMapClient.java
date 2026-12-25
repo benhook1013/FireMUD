@@ -93,8 +93,19 @@ public final class AccountJwtJwksConfigMapClient {
   /**
    * Reads only the fixed pre-created public ConfigMap after checking Account API identity and both
    * namespace incarnation pins. No list, create, delete, or Secret endpoint is available.
+   *
+   * <p>Kubernetes renews the projected token in place. A read that spans one renewal is discarded
+   * and repeated once from its first check, so no result combines two tokens.
    */
   public ConfigMapSnapshot observe() {
+    try {
+      return observeOnce();
+    } catch (BearerRenewedException renewed) {
+      return observeOnce();
+    }
+  }
+
+  private ConfigMapSnapshot observeOnce() {
     try (ApiSession operation = beginOperation()) {
       verifyEnvironment(operation);
       return readConfigMap(operation);
@@ -429,6 +440,8 @@ public final class AccountJwtJwksConfigMapClient {
   private ApiResponse send(ApiSession operation, ApiCall call, byte[] body) {
     try {
       return operation.send(call, body);
+    } catch (AccountJwtJwksApiBinding.BearerRenewedException ex) {
+      throw new BearerRenewedException();
     } catch (AccountJwtJwksApiBinding.BindingRejectedException ex) {
       throw new BindingRejectedException();
     } catch (AccountJwtJwksApiBinding.ApiTransportException ex) {
@@ -701,4 +714,6 @@ public final class AccountJwtJwksConfigMapClient {
       super("Account public JWKS API binding or identity was rejected");
     }
   }
+
+  private static final class BearerRenewedException extends BindingRejectedException {}
 }

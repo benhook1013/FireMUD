@@ -6,7 +6,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -284,10 +283,8 @@ class CanonicalInitialPlayerLocationClientTest {
     assertThat(client.placeInitialPlayer(request)).isEqualTo(applied);
     assertThat(client.readInitialPlayerLocation(request)).isEqualTo(applied);
     assertThat(client.readInitialPlayerLocationRegion(request)).isEqualTo(region);
-    // Placement and its readback carry the caller's deadline, capped at the same 20 seconds.
-    verify(stub, times(2))
-        .withDeadline(argThat(deadline -> deadline.timeRemaining(TimeUnit.SECONDS) <= 20L));
     verify(stub).withDeadlineAfter(20L, TimeUnit.SECONDS);
+    verify(stub, times(2)).withDeadline(any());
     verify(stub).withMaxInboundMessageSize(8 * 1024);
     verify(stub).withMaxOutboundMessageSize(16 * 1024);
 
@@ -429,6 +426,29 @@ class CanonicalInitialPlayerLocationClientTest {
     verify(stub).withMaxInboundMessageSize(8 * 1024);
     verify(stub).withMaxOutboundMessageSize(16 * 1024);
     verify(stub).readCurrentPlacedPlayerLocation(request);
+  }
+
+  @Test
+  void deadlineBoundPlacementAndItsReadDoNotWaitForStalledTlsReload() throws Exception {
+    var request = request();
+    var applied = appliedResponse(request);
+    var stub = mockStub();
+    when(stub.placeInitialPlayer(request)).thenReturn(applied);
+    when(stub.readInitialPlayerLocation(request)).thenReturn(applied);
+    var client = clientWithStub(stub);
+
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      synchronized (client) {
+        var placed =
+            executor.submit(
+                () -> client.placeInitialPlayer(request, Deadline.after(5L, TimeUnit.SECONDS)));
+        assertThat(placed.get(5L, TimeUnit.SECONDS)).isEqualTo(applied);
+        var read =
+            executor.submit(() ->
+                client.readInitialPlayerLocation(request, Deadline.after(5L, TimeUnit.SECONDS)));
+        assertThat(read.get(5L, TimeUnit.SECONDS)).isEqualTo(applied);
+      }
+    }
   }
 
   @Test

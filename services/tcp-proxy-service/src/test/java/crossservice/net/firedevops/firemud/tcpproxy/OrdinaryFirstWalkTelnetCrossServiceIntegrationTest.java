@@ -15,6 +15,7 @@ import java.net.http.WebSocketHandshakeException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Objects;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
@@ -94,7 +95,8 @@ class OrdinaryFirstWalkTelnetCrossServiceIntegrationTest {
             listenerPort,
             pki.clientProperties(directory, pki.identity("gateway-listener")),
             pki.clientProperties(directory, pki.identity("gateway-bridge")));
-    publicPort = ((WebServerApplicationContext) gateway).getWebServer().getPort();
+    publicPort =
+        Objects.requireNonNull(((WebServerApplicationContext) gateway).getWebServer()).getPort();
     var websocket = pki.clientProperties(directory, pki.identity("proxy-websocket"));
     var grpc = pki.clientProperties(directory, pki.identity("proxy-grpc"));
     registry.add("firemud.first-walk.enabled", () -> "true");

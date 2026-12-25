@@ -130,12 +130,11 @@ final class AccountDevReviewedDraftPhase {
   }
 
   private PublishResult outcome(PublishRequest request) {
-    var tenant = request.committed().reviewed().target().canonicalTenantId();
     return new PublishResult(
         request.publishOperationId(),
         request.publishRequestId(),
         publications
-            .readSettledWorldOutcome(tenant, request.publishRequestId())
+            .readSettledWorldOutcome(request.committed().reviewed(), request.publishRequestId())
             .map(PublishOutcome::valueOf)
             .orElse(PublishOutcome.UNRESOLVED));
   }

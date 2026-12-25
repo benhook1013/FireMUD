@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -24,6 +25,7 @@ import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOper
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerBootstrap.Open;
 import net.firedevops.firemud.gamesession.service.GameSessionStartSessionOperatorAuthorizationCoordinator.AuthorizationResult;
 import net.firedevops.firemud.gamesession.service.GameSessionStartSessionOperatorAuthorizationCoordinator.Progress;
+import net.firedevops.firemud.gamesession.service.OrdinaryFirstWalkLaunchCoordinator.Launched;
 import net.firedevops.firemud.gamesession.service.OrdinaryFirstWalkLaunchCoordinator.Steps;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -77,11 +79,40 @@ class OrdinaryFirstWalkLaunchCoordinatorTest {
     when(steps.settle(operation)).thenReturn(receipt.digest());
     when(steps.openIssuer(request, receipt)).thenReturn(issuer);
 
-    assertThat(coordinator.launch(operation)).isEqualTo(coordinator.launch(operation));
+    var launched = new Launched(receipt, issuer);
+    assertThat(coordinator.launch(operation)).isEqualTo(launched);
+    assertThat(coordinator.launch(operation)).isEqualTo(launched);
 
     verify(steps, never()).authorize(any());
     verify(steps, never()).redeem(any());
     verify(steps, never()).launch(any(), any());
+  }
+
+  @Test
+  void aRetryInTheSameProcessKeepsTheOriginalClaimUntilTheLaunchFinishes() {
+    redeemed(Progress.ACCOUNT_PROJECTION_ATTACHED);
+    when(steps.launch(claim, request))
+        .thenThrow(new IllegalStateException("template read failed"))
+        .thenReturn(receipt);
+    when(steps.settle(operation)).thenReturn(receipt.digest());
+    when(steps.openIssuer(request, receipt)).thenReturn(issuer);
+    var launched = new Launched(receipt, issuer);
+    assertThatThrownBy(() -> coordinator.launch(operation)).hasMessage("template read failed");
+
+    // Another operation that runs in between must not take the original claim away.
+    var other = new UUID(0, 99);
+    when(steps.retained(other)).thenReturn(request);
+    when(steps.continueRetained(request)).thenReturn(receipt);
+    assertThatThrownBy(() -> coordinator.launch(other)).hasMessageContaining("another operation");
+
+    when(steps.retained(operation)).thenReturn(request);
+    assertThat(coordinator.launch(operation)).isEqualTo(launched);
+    verify(steps, times(2)).launch(claim, request);
+    verify(steps, times(1)).redeem(any());
+    verify(steps, times(1)).continueRetained(any());
+
+    assertThat(coordinator.launch(operation)).isEqualTo(launched);
+    verify(steps, times(2)).continueRetained(request);
   }
 
   @Test
@@ -127,7 +158,7 @@ class OrdinaryFirstWalkLaunchCoordinatorTest {
     when(steps.retained(operation))
         .thenAnswer(ignored -> {
           entered.countDown();
-          release.await(10, TimeUnit.SECONDS);
+          assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
           throw new IllegalStateException("first call stopped");
         });
     try (var executor = Executors.newSingleThreadExecutor()) {

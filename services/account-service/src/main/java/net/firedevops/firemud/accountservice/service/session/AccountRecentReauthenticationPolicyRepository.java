@@ -23,7 +23,6 @@ public final class AccountRecentReauthenticationPolicyRepository {
     return resolveCurrentSourcesForGameCreation().effectivePolicy();
   }
 
-  /** Resolves the exact current policy and its immutable source participation values. */
   /**
    * Records the first policy of a new installation; an existing current policy is never changed.
    */
@@ -48,6 +47,7 @@ public final class AccountRecentReauthenticationPolicyRepository {
             + "(policy_scope, policy_version) VALUES ('PLATFORM', 1), ('DEPLOYMENT', 1)");
   }
 
+  /** Resolves the exact current policy and its immutable source participation values. */
   public CurrentSourcesForGameCreation resolveCurrentSourcesForGameCreation() {
     requireTransaction();
     Record row =

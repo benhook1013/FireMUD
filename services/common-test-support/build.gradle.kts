@@ -20,5 +20,7 @@ dependencies {
     testFixturesCompileOnly(libs.opentelemetry.api)
     testFixturesCompileOnly(libs.spring.boot.starter.actuator)
     testFixturesCompileOnly(libs.grpc.spring.boot.starter)
+    testFixturesCompileOnly(libs.junit.platform.launcher)
+    testImplementation(libs.junit.platform.launcher)
     testFixturesImplementation("io.grpc:grpc-netty-shaded:${libs.versions.grpc.get()}")
 }

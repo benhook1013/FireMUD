@@ -33,9 +33,10 @@ interface RealmRow {
   connectScopeId: string;
 }
 
-/** Holds the sign-in in memory only. Dropping the object ends it for this page. */
+/** Holds the sign-in in memory only, until `end`. */
 export class PlaySession {
   readonly #token: string;
+  readonly #ended = new AbortController();
 
   private constructor(token: string) {
     this.#token = token;
@@ -50,6 +51,11 @@ export class PlaySession {
       throw new PlayError('UNREACHABLE');
     }
     return new PlaySession(answer.bootstrapToken);
+  }
+
+  /** Stops every open call and refuses new ones, so a late answer cannot replace the cookie. */
+  end(): void {
+    this.#ended.abort();
   }
 
   async realms(): Promise<Realm[]> {
@@ -73,9 +79,12 @@ export class PlaySession {
     return open;
   }
 
-  /** Has Account set the connect cookie. The page itself never sees the token. */
-  async requestConnectCookie(realm: Realm): Promise<void> {
-    await this.#onRealm('/connect-token', realm);
+  /**
+   * Has Account set the connect cookie. The page itself never sees the token, and other tabs can
+   * replace the cookie, so the page keeps this request id to show which token is its own.
+   */
+  requestConnectCookie(realm: Realm): Promise<string> {
+    return this.#onRealm('/connect-token', realm);
   }
 
   async join(realm: Realm): Promise<void> {
@@ -83,15 +92,17 @@ export class PlaySession {
   }
 
   /** Scopes are short-lived, so every action starts from a fresh one. */
-  async #onRealm(path: string, realm: Realm): Promise<void> {
+  async #onRealm(path: string, realm: Realm): Promise<string> {
     const current = (await this.#realmRows(realm)).find(
       (row) => row.realmSlug === realm.realmSlug
     );
     if (!current) throw new PlayError('REALM_UNAVAILABLE');
+    const requestId = crypto.randomUUID();
     await this.#call(path, {
       connectScopeId: current.connectScopeId,
-      requestId: crypto.randomUUID(),
+      requestId,
     });
+    return requestId;
   }
 
   #realmRows(world: {
@@ -109,13 +120,19 @@ export class PlaySession {
       method: body === undefined ? 'GET' : 'POST',
       body,
       token: this.#token,
+      ended: this.#ended.signal,
     });
   }
 }
 
 async function call<T>(
   path: string,
-  options: { method: string; body?: unknown; token?: string }
+  options: {
+    method: string;
+    body?: unknown;
+    token?: string;
+    ended?: AbortSignal;
+  }
 ): Promise<T> {
   let response: Response;
   let envelope: { status?: string; data?: T; error?: { code?: string } };
@@ -133,7 +150,10 @@ async function call<T>(
       credentials: 'same-origin',
       cache: 'no-store',
       redirect: 'error',
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.any([
+        AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        ...(options.ended ? [options.ended] : []),
+      ]),
     });
     envelope = await response.json();
   } catch {

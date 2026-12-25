@@ -626,6 +626,7 @@ class PreOpenVerifyCleanupTest(unittest.TestCase):
         owner = {"scope": scope_record}
         entity = ModuleType("kind_entity_actor_cleanup")
         entity.fence_entity = Mock(return_value={"proof": "inert"})
+        entity.observe_exited_postgres = Mock(return_value=None)
         for stage, failure in (
             ("fence", RuntimeError("native owner refusal")),
             ("fence", TimeoutExpired("inert read", 1)),
@@ -715,6 +716,49 @@ class PreOpenVerifyCleanupTest(unittest.TestCase):
         run_installed_smoke.resume_cleanup(self.root)
         delete_completed_smoke_scope.assert_not_called()
         self.assertEqual(self.verify.call_count, 2)
+
+    def test_started_owner_work_without_termination_refuses_new_and_resumed_disposal(self):
+        from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope
+
+        retained = run_installed_smoke.read_cleanup_record(self.root / "scope.json")
+        scope = SimpleNamespace(
+            root=self.root, name=self.owner["cluster"], node=self.owner["node"],
+            container_id=self.owner["containerId"], node_uid=retained["nodeUid"],
+            namespace_uid=retained["namespaceUid"],
+        )
+        opened = {"fixture": scope.name, "operation": "00000000-0000-0000-0000-000000000003",
+                  "artifactDigest": "sha256:" + "a" * 64, "outcome": "committed"}
+        run_installed_smoke.publish_cleanup_record(self.root / "first-open-terminal-receipt.json", opened)
+        (self.root / "actor-owner").mkdir()
+        intent = {"scope": retained, "firstOpen": opened, "eligible": True}
+        volume = {"intent": intent, "volume": {"Name": "volume"}}
+        intent_path = self.root / run_installed_smoke.STOPPED_CLEANUP_INTENT
+        volume_path = self.root / run_installed_smoke.STOPPED_CLEANUP_VOLUME
+        message = "first-open-termination-receipt.json is missing"
+        for started in ("entity-actor-state-intent.json", "actor-owner/capability.json",
+                        run_installed_smoke.WORLD_TERMINATION_DISPATCH):
+            with self.subTest(started=started):
+                marker = self.root / started
+                run_installed_smoke.publish_cleanup_record(marker, {"started": "inert"})
+                failure = RuntimeError("PLAY stopped")
+                run_installed_smoke.dispose_stopped_run(scope, failure)
+                self.assertIn(message, failure.__notes__[-1])
+                self.assertIn(started, failure.__notes__[-1])
+                self.assertFalse(intent_path.exists())
+                for operation in (run_installed_smoke.resume_cleanup, run_installed_smoke.verify_cleanup):
+                    with self.assertRaisesRegex(run_installed_smoke.StartedOwnerWorkPending, message):
+                        operation(self.root)
+                # An eligible intent and pin retained by an interrupted disposal do not override it.
+                run_installed_smoke.publish_cleanup_record(intent_path, intent)
+                run_installed_smoke.publish_cleanup_record(volume_path, volume)
+                with self.assertRaisesRegex(run_installed_smoke.StartedOwnerWorkPending, message):
+                    run_installed_smoke.resume_cleanup(self.root)
+                self.assertEqual(run_installed_smoke.read_cleanup_record(volume_path), volume)
+                for path in (intent_path, volume_path, marker):
+                    path.unlink()
+        capture_cleanup_volume.assert_not_called()
+        delete_completed_smoke_scope.assert_not_called()
+        self.verify.assert_not_called()
 
     def test_first_open_receipts_keep_the_authenticated_path(self):
         self.fail_before_open()

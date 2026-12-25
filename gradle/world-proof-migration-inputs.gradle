@@ -5,8 +5,7 @@ import org.gradle.api.tasks.PathSensitivity
 def ownersByTask = [
     integrationTest: ['world-management-service', 'game-session-service', 'common-saga'],
     crossServiceTest: ['world-management-service', 'game-session-service',
-                       'account-service', 'entity-management-service', 'game-logic-service',
-                       'common-saga']
+                       'account-service', 'entity-management-service', 'common-saga']
 ]
 ownersByTask.each { taskName, owners ->
     def patterns = owners.collectMany { owner ->

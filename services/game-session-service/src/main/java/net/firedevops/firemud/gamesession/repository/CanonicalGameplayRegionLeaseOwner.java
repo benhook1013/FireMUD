@@ -1443,7 +1443,8 @@ final class CanonicalGameplayRegionLeaseOwner {
   /**
    * Extends the exact live private grant between player operations. The durable owner, epoch, fence
    * and storage incarnation must still match; a lapsed or replaced grant is refused. A paused
-   * region keeps its grant so that resuming needs no owner transfer. This is custody only: every
+   * region keeps its grant so that resuming needs no owner transfer, unless it was itself taken
+   * over by a transfer: that successor is only proven while it runs. This is custody only: every
    * later install, bridge, FINAL and movement repeats its own checks, including the pause.
    */
   void renewRegionGrant(Installation installation) {
@@ -1550,19 +1551,17 @@ final class CanonicalGameplayRegionLeaseOwner {
   }
 
   /**
-   * The movement view of this owner's own live grant, available only after the installation's
-   * original transition has committed. It is the same grant and fence: nothing is acquired, renewed
-   * or transferred, and the ledger proves World, SQL and Redis currentness again on every use.
+   * The movement view of this owner's own live grant, available only after the given transition in
+   * this region, usually the installation's own, has committed. It is the same grant and fence:
+   * nothing is acquired, renewed or transferred, and the ledger proves World, SQL and Redis
+   * currentness again on every use.
    */
-  private Installation servingInstallation(Installation installation) {
+  private Installation servingInstallation(Installation installation, UUID committed) {
     requireNoAmbientTransaction();
     var source = installation.source;
     if (source.runOwnedFixture()) throw unavailable();
     if (installation.evidence == null) return installation;
-    if (bindingInventory
-            .readRegionTransferOriginal(installation.transitionId, null)
-            .committedSource()
-        == null) {
+    if (bindingInventory.readRegionTransferOriginal(committed, null).committedSource() == null) {
       throw unavailable();
     }
     var current =
@@ -2958,7 +2957,15 @@ final class CanonicalGameplayRegionLeaseOwner {
 
     /** See {@link CanonicalGameplayRegionLeaseOwner#servingInstallation}. */
     Installation serving() {
-      return owner.servingInstallation(this);
+      return serving(transitionId);
+    }
+
+    /**
+     * The same view on the evidence of another committed admission in this region. Ending that
+     * admission's move must not wait for the player who was installed last to commit.
+     */
+    Installation serving(UUID committedTransitionId) {
+      return owner.servingInstallation(this, committedTransitionId);
     }
 
     /**

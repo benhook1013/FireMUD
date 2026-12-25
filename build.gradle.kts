@@ -397,6 +397,11 @@ subprojects {
             showCauses = true
             showStackTraces = true
         }
+        // A stuck test fails by name after ten minutes, with a dump of every thread. JUnit does this
+        // by interrupting it; StuckTestGuard ends the JVM where that cannot help.
+        systemProperty("junit.jupiter.execution.timeout.default", "10 m")
+        systemProperty("junit.jupiter.execution.timeout.threaddump.enabled", "true")
+        systemProperty("firemud.test.stuck-minutes", "15")
     }
 
     tasks.test {

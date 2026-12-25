@@ -30,6 +30,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
@@ -55,6 +56,7 @@ import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuse
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.CredentialSourceContext;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Outcome;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Transport;
+import net.firedevops.firemud.accountservice.service.session.AccountTenantCreationAdmissionCoordinationQualification.Lease;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.test.FiremudAuthTestProperties;
 import net.firedevops.firemud.test.FirstWalkTestInstall;
@@ -149,8 +151,9 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
               "--maxmemory-policy",
               "allkeys-lru");
 
+  private static final String SCHEMA = "account_service";
+
   @TempDir Path directory;
-  private final String schema = "account_service";
   private final Map<String, Supplier<Object>> properties = new TreeMap<>();
   private FirstWalkTestInstall install;
   private Path privateMount;
@@ -164,7 +167,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
   @BeforeEach
   void install() throws Exception {
     install = AccountFirstWalkTestInstall.create(directory, MATERIALIZER);
-    PostgresBackedServiceTestSupport.registerPostgresService(properties::put, postgres, schema);
+    PostgresBackedServiceTestSupport.registerPostgresService(properties::put, postgres, SCHEMA);
     PostgresBackedServiceTestSupport.registerRedisService(properties::put, coordination);
     install.register(properties::put);
     try (var socket = new ServerSocket(0)) {
@@ -222,6 +225,12 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
         };
   }
 
+  /** Both tests start on fresh or reused Redis, so neither depends on running second. */
+  @BeforeEach
+  void redisUsers() {
+    users();
+  }
+
   @AfterEach
   void stop() throws Exception {
     if (running != null) running.close();
@@ -229,7 +238,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
             DriverManager.getConnection(
                 postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
         var statement = connection.createStatement()) {
-      statement.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+      statement.execute("DROP SCHEMA IF EXISTS " + SCHEMA + " CASCADE");
     }
   }
 
@@ -270,13 +279,16 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
 
   @Test
   void signInLimitsAndTenantCreationUseTheRealRedisFacts() throws Exception {
-    users();
     properties.put("firemud.first-walk.browser.enabled", () -> "true");
     start();
     assertThat(running.getBeansOfType(AccountConnectTokenIssuanceOwner.class)).hasSize(1);
     assertThat(running.getBeansOfType(AccountConnectTokenLoginVerifier.class)).hasSize(1);
     var limits = running.getBean(AccountCredentialAbuseService.class);
     var source = new CredentialSourceContext("192.0.2.7", Transport.HTTP);
+    // The limits count per window, so the whole sequence must fit in one.
+    long window = AccountFirstWalkCredentialAbuse.POLICY.window().toMillis();
+    long left = window - System.currentTimeMillis() % window;
+    if (left < 30_000) Thread.sleep(left);
     for (int i = 0; i < 5; i++) {
       var admitted = limits.admit(source, "first@example.test");
       assertThat(admitted.outcome()).isEqualTo(Outcome.ADMITTED);
@@ -292,6 +304,9 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
     var binding = AccountFirstWalkTestInstall.BINDING_ID;
     assertThatThrownBy(() -> qualification.acquire(scope, binding))
         .hasMessageContaining("Coordination primary is unavailable");
+    install.write("coordination-binding/binding.json", "{}");
+    assertThatThrownBy(() -> qualification.acquire(scope, binding)).isNotNull();
+    assertThat(installerCanReset()).isTrue();
     AccountFirstWalkTestInstall.binding(install, 7, runId());
     assertThat(qualification.acquire(scope, "another-binding")).isEmpty();
     try (var held = qualification.acquire(scope, binding).orElseThrow()) {
@@ -305,7 +320,15 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
       assertThat(lock(installer)).isTrue();
       assertThat(qualification.acquire(scope, binding)).isEmpty();
     }
-    qualification.acquire(scope, binding).orElseThrow().close();
+    // Leases never take the whole pool, and every one of them comes back.
+    for (int round = 0; round < 2; round++) {
+      var leases = new ArrayList<Lease>();
+      for (int i = 0; i < AccountFirstWalkCoordinationQualification.LEASES; i++) {
+        leases.add(qualification.acquire(scope, binding).orElseThrow());
+      }
+      assertThat(qualification.acquire(scope, binding)).isEmpty();
+      leases.forEach(Lease::close);
+    }
     assertThat(installerCanReset()).isTrue();
   }
 
@@ -570,7 +593,8 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
   }
 
   private Status health() {
-    return running.getBean("firstWalkHealthIndicator", HealthIndicator.class).health().getStatus();
+    var health = running.getBean("firstWalkHealthIndicator", HealthIndicator.class).health();
+    return Objects.requireNonNull(health).getStatus();
   }
 
   private void awaitServing() throws Exception {

@@ -30,6 +30,10 @@ final class OrdinaryFirstWalkBrowser implements AutoCloseable {
   private static final JsonMapper JSON = JsonMapper.builder().build();
   private final HttpClient client = HttpClient.newHttpClient();
   private final int port;
+
+  /** Of the newest cookie; the page shows it with the cookie. */
+  private String requestId;
+
   private final String token;
   private final String tenantSlug;
   private final String worldSlug;
@@ -59,7 +63,9 @@ final class OrdinaryFirstWalkBrowser implements AutoCloseable {
 
   /** The one-use cookie that Account sets for the next connection. */
   String connectCookie() throws Exception {
-    var response = send(signedIn("/connect-token"), onRealm());
+    var asked = onRealm();
+    requestId = asked.get("requestId").textValue();
+    var response = send(signedIn("/connect-token"), asked);
     assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
     var cookie =
         response.headers().allValues("Set-Cookie").stream()
@@ -76,7 +82,9 @@ final class OrdinaryFirstWalkBrowser implements AutoCloseable {
     return new OrdinaryFirstWalkCluster.Connection(
         HttpClient.newHttpClient(),
         URI.create("ws://localhost:" + port + "/ws/game"),
-        List.of("Origin", ORIGIN, "Cookie", cookie));
+        List.of("Origin", ORIGIN, "Cookie", cookie),
+        "firemud.play",
+        requestId);
   }
 
   /** Gateway's reason for not opening a connection with this cookie. */

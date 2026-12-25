@@ -24,6 +24,7 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -138,7 +139,8 @@ class AccountDevHumanRegistrationPostgresIntegrationTest {
     var removed = new HashMap<String, byte[]>();
     try (var files = Files.list(mount)) {
       for (Path file : files.toList()) {
-        removed.put(file.getFileName().toString(), Files.readAllBytes(file));
+        Path name = Objects.requireNonNull(file.getFileName(), "listed file has no name");
+        removed.put(name.toString(), Files.readAllBytes(file));
         Files.delete(file);
       }
     }
@@ -158,6 +160,30 @@ class AccountDevHumanRegistrationPostgresIntegrationTest {
             dsl.fetch("SELECT payload FROM account_audit_outbox")
                 .getValues("payload", String.class))
         .containsExactly("{\"accountId\":\"" + account + "\"}");
+  }
+
+  @Test
+  void aRepeatAfterThePasswordWasReplacedStillReturnsTheOriginalAccount() throws Exception {
+    policies("CERTIFY_NEW_ACTIVE_ACCOUNT");
+    UUID operation = UUID.randomUUID();
+    UUID account = register(operation, "walker", "walker@example.invalid", SECRET);
+    String replaced = Argon2Factory.create().hash(1, 1024, 1, "replaced".toCharArray());
+    // Only the row a reset leaves behind matters here; the reset owner has its own tests.
+    dsl.execute("ALTER TABLE accounts DISABLE TRIGGER USER");
+    dsl.execute("UPDATE accounts SET password_hash = ? WHERE account_uuid = ?", replaced, account);
+    dsl.execute("ALTER TABLE accounts ENABLE TRIGGER USER");
+
+    assertThat(register(operation, "walker", "Walker@example.invalid", SECRET)).isEqualTo(account);
+    for (Callable<UUID> other :
+        List.<Callable<UUID>>of(
+            () -> register(operation, "other", "walker@example.invalid", SECRET),
+            () -> register(operation, "walker", "other@example.invalid", SECRET))) {
+      assertThatThrownBy(other::call)
+          .isInstanceOf(AccountDevHumanRegistrationOwner.NotRegistered.class);
+    }
+    assertThat(accounts.findByAccountUuid(account).orElseThrow().getPasswordHash())
+        .isEqualTo(replaced);
+    assertThat(dsl.fetchCount(DSL.table("accounts"))).isEqualTo(1);
   }
 
   @Test

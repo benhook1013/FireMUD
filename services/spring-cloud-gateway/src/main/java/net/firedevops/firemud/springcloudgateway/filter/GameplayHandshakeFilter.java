@@ -54,6 +54,13 @@ public final class GameplayHandshakeFilter implements WebFilter, Ordered {
   static final String CONNECTION_MODE_FIRST_PARTY_WEB = "first_party_web";
   static final String CSRF_HEADER = "X-CSRF-Token";
   static final String CONNECT_PATH = "/ws/game";
+
+  /**
+   * A browser can send nothing of its own with a WebSocket except the subprotocols it offers. The
+   * play page offers this one, which Gateway selects, and then the request id of its token.
+   */
+  public static final String PLAY_SUB_PROTOCOL = "firemud.play";
+
   static final String REVOKE_PATH = "/ws/game/connect-token/revoke";
   static final String CONNECT_TOKEN_REJECTED = "CONNECT_TOKEN_REJECTED";
   static final String HANDSHAKE_ERROR_REASON_HEADER = "X-Firemud-Handshake-Error-Reason";
@@ -165,7 +172,12 @@ public final class GameplayHandshakeFilter implements WebFilter, Ordered {
     if (!hasAllowedOrigin(exchange) || clientAddress == null) {
       return reject(exchange, POLICY_DENY, "origin not allowed");
     }
-    return Mono.fromCallable(() -> firstPartyAdmission.admit(connectToken, clientAddress))
+    List<String> offered = offeredSubProtocols(exchange.getRequest().getHeaders());
+    if (offered.size() != 2 || !PLAY_SUB_PROTOCOL.equals(offered.get(0))) {
+      return rejectCarrier(exchange);
+    }
+    return Mono.fromCallable(
+            () -> firstPartyAdmission.admit(connectToken, offered.get(1), clientAddress))
         .subscribeOn(Schedulers.boundedElastic())
         .map(context -> Optional.of(firstPartyExchange(exchange, context)))
         .onErrorResume(
@@ -204,6 +216,12 @@ public final class GameplayHandshakeFilter implements WebFilter, Ordered {
               CONNECT_TOKEN_REJECTED,
               CONNECT_TOKEN_INVALID_CONTENT,
               "connect token rejected");
+      case OTHER_PAGE ->
+          reject(
+              exchange,
+              CONNECT_TOKEN_REJECTED,
+              CONNECT_TOKEN_INVALID_CONTENT,
+              "connect token belongs to another page");
       case EXPIRED -> reject(exchange, CONNECT_TOKEN_EXPIRED, "connect token expired");
       case REPLAYED -> reject(exchange, CONNECT_TOKEN_REPLAYED, "connect token already used");
       case RETRY_LATER ->
@@ -271,6 +289,13 @@ public final class GameplayHandshakeFilter implements WebFilter, Ordered {
         && headers.getConnection().stream().anyMatch("upgrade"::equalsIgnoreCase)
         && "13".equals(headers.getFirst("Sec-WebSocket-Version"))
         && StringUtils.hasText(headers.getFirst("Sec-WebSocket-Key"));
+  }
+
+  private static List<String> offeredSubProtocols(HttpHeaders headers) {
+    return headers.getOrEmpty("Sec-WebSocket-Protocol").stream()
+        .flatMap(header -> Arrays.stream(header.split(",", -1)))
+        .map(String::trim)
+        .toList();
   }
 
   /** Every value sent under the exact cookie name, including duplicates a parser would drop. */

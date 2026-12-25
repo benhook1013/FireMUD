@@ -30,10 +30,16 @@ import net.firedevops.firemud.common.publication.WorldPublicationTerminalComplet
 import net.firedevops.firemud.common.world.CanonicalGameplayRosterRetirementEvidence;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignmentServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.OrdinaryLookEntityServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
+import net.firedevops.firemud.gamelogic.v1.OrdinaryLookServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalGameplayRosterOwnerReadServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatchReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalPlayerMovementServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.OrdinaryLookWorldServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredSourceIntakeServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredVersionIdentityServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldDraftTerminalReadServiceGrpc;
@@ -280,6 +286,124 @@ public final class GrpcRequestBytePolicy {
               .MAX_CANONICAL_TUPLE_BYTES
           + AUTHORING_SELECTOR_BYTES;
 
+  // World accepts at most two 64KiB canonical values plus a read UUID in one hold request.
+  private static final int INITIAL_ADMISSION_HOLD_REQUEST_BYTES =
+      2 * 64 * 1024 + AUTHORING_SELECTOR_BYTES;
+
+  /** World's player placement and movement owners for Game Session in the first walk. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkWorldPlayer() {
+    var bounds = new ArrayList<MethodBound>();
+    for (var service :
+        List.of(
+            CanonicalInitialPlayerLocationServiceGrpc.getServiceDescriptor(),
+            CanonicalPlayerMovementServiceGrpc.getServiceDescriptor())) {
+      for (var method : service.getMethods()) {
+        bounds.add(new MethodBound(method, ORDINARY_MAXIMUM_BYTES));
+      }
+    }
+    return new GrpcRequestBytePolicy(bounds);
+  }
+
+  /** World's current room of one admitted first-walk player, asked for by Game Logic. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkWorldLook() {
+    return ordinaryFirstWalkLook(OrdinaryLookWorldServiceGrpc.getReadOrdinaryLookRoomMethod());
+  }
+
+  /** Entity's part of one first-walk LOOK, asked for by Game Logic. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkEntityLook() {
+    return ordinaryFirstWalkLook(OrdinaryLookEntityServiceGrpc.getReadOrdinaryLookGroundMethod());
+  }
+
+  /** Game Logic's first-walk LOOK, asked for by Game Session. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkGameLogicLook() {
+    return ordinaryFirstWalkLook(OrdinaryLookServiceGrpc.getResolveOrdinaryLookMethod());
+  }
+
+  private static GrpcRequestBytePolicy ordinaryFirstWalkLook(MethodDescriptor<?, ?> method) {
+    return new GrpcRequestBytePolicy(List.of(new MethodBound(method, 32 * 1024)));
+  }
+
+  /** Game Session's read of the original movement dispatch, asked for by World before a move. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkGameSessionMovementDispatch() {
+    return new GrpcRequestBytePolicy(
+        CanonicalMovementDispatchReadServiceGrpc.getServiceDescriptor().getMethods().stream()
+            .map(method -> new MethodBound(method, ORDINARY_MAXIMUM_BYTES))
+            .toList());
+  }
+
+  /** World's preparation, protected activation and first-admission hold for one ordinary launch. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkWorldLaunch() {
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
+                    .WorldCanonicalInstancePreparationServiceGrpc
+                    .getPrepareCanonicalWorldInstanceMethod(),
+                LAUNCH_TUPLE_REQUEST_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
+                    .WorldStartSessionExecutionTerminalReadServiceGrpc
+                    .getReadWorldStartSessionExecutionTerminalMethod(),
+                net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminal
+                        .MAX_CANONICAL_BYTES
+                    + LAUNCH_TUPLE_REQUEST_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
+                    .WorldStartSessionExecutionTerminalReadServiceGrpc
+                    .getResolveExpiredWorldStartSessionExecutionMethod(),
+                net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminal
+                        .MAX_CANONICAL_BYTES
+                    + LAUNCH_TUPLE_REQUEST_BYTES
+                    + net.firedevops.firemud.common.gamesession
+                        .OriginalStartSessionCurrentAttemptEvidenceGrpcCodec.MAX_RESPONSE_BYTES
+                    + 32),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
+                    .WorldOriginalStartSessionProtectedActivationServiceGrpc
+                    .getActivateOriginalStartSessionProtectedMethod(),
+                net.firedevops.firemud.common.world
+                    .WorldOriginalStartSessionProtectedActivationGrpcCodec.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
+                    .WorldOriginalStartSessionActivationTerminalReadServiceGrpc
+                    .getReadOriginalStartSessionActivationTerminalEvidenceMethod(),
+                net.firedevops.firemud.common.world
+                    .WorldOriginalStartSessionActivationTerminalReadGrpcCodec
+                    .MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
+                    .WorldOriginalStartSessionActivationTerminalReadServiceGrpc
+                    .getResolveExpiredOriginalStartSessionActivationMethod(),
+                net.firedevops.firemud.common.world
+                    .WorldOriginalStartSessionActivationTerminalReadGrpcCodec
+                    .MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
+                    .WorldCanonicalInstanceLifecycleReadServiceGrpc
+                    .getReadWorldCanonicalInstanceLifecycleMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
+                    .WorldCanonicalInitialAdmissionHoldServiceGrpc
+                    .getAcquireCanonicalInitialAdmissionHoldMethod(),
+                INITIAL_ADMISSION_HOLD_REQUEST_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
+                    .WorldCanonicalInitialAdmissionHoldServiceGrpc
+                    .getReadCanonicalInitialAdmissionHoldIdentityMethod(),
+                INITIAL_ADMISSION_HOLD_REQUEST_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
+                    .WorldCanonicalInitialAdmissionHoldServiceGrpc
+                    .getReadCanonicalInitialAdmissionHoldStateMethod(),
+                INITIAL_ADMISSION_HOLD_REQUEST_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
+                    .WorldCanonicalInitialAdmissionHoldServiceGrpc
+                    .getSettleCanonicalInitialAdmissionHoldMethod(),
+                INITIAL_ADMISSION_HOLD_REQUEST_BYTES)));
+  }
+
   // One operation id, one request digest and protobuf framing.
   private static final int FIRST_WALK_LAUNCH_SELECTOR_BYTES = 256;
 
@@ -415,139 +539,6 @@ public final class GrpcRequestBytePolicy {
                 net.firedevops.firemud.common.account.startsession
                     .AccountStartSessionAdmissionProtectionSettlementGrpcCodec
                     .MAX_REQUEST_WIRE_BYTES)));
-  }
-
-  /** World's player placement and movement owners for Game Session in the first walk. */
-  public static GrpcRequestBytePolicy ordinaryFirstWalkWorldPlayer() {
-    var bounds = new java.util.ArrayList<MethodBound>();
-    for (var service :
-        List.of(
-            net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc
-                .getServiceDescriptor(),
-            net.firedevops.firemud.worldmanagement.v1.CanonicalPlayerMovementServiceGrpc
-                .getServiceDescriptor())) {
-      for (var method : service.getMethods()) {
-        bounds.add(new MethodBound(method, ORDINARY_MAXIMUM_BYTES));
-      }
-    }
-    return new GrpcRequestBytePolicy(bounds);
-  }
-
-  /** World's current room of one admitted first-walk player, asked for by Game Logic. */
-  public static GrpcRequestBytePolicy ordinaryFirstWalkWorldLook() {
-    return ordinaryFirstWalkLook(
-        net.firedevops.firemud.worldmanagement.v1.OrdinaryLookWorldServiceGrpc
-            .getReadOrdinaryLookRoomMethod());
-  }
-
-  /** Entity's part of one first-walk LOOK, asked for by Game Logic. */
-  public static GrpcRequestBytePolicy ordinaryFirstWalkEntityLook() {
-    return ordinaryFirstWalkLook(
-        net.firedevops.firemud.entitymanagement.v1.OrdinaryLookEntityServiceGrpc
-            .getReadOrdinaryLookGroundMethod());
-  }
-
-  /** Game Logic's first-walk LOOK, asked for by Game Session. */
-  public static GrpcRequestBytePolicy ordinaryFirstWalkGameLogicLook() {
-    return ordinaryFirstWalkLook(
-        net.firedevops.firemud.gamelogic.v1.OrdinaryLookServiceGrpc.getResolveOrdinaryLookMethod());
-  }
-
-  private static GrpcRequestBytePolicy ordinaryFirstWalkLook(MethodDescriptor<?, ?> method) {
-    return new GrpcRequestBytePolicy(List.of(new MethodBound(method, 32 * 1024)));
-  }
-
-  /** Game Session's read of the original movement dispatch, asked for by World before a move. */
-  public static GrpcRequestBytePolicy ordinaryFirstWalkGameSessionMovementDispatch() {
-    return new GrpcRequestBytePolicy(
-        net
-            .firedevops
-            .firemud
-            .gamesession
-            .v1
-            .CanonicalMovementDispatchReadServiceGrpc
-            .getServiceDescriptor()
-            .getMethods()
-            .stream()
-            .map(method -> new MethodBound(method, ORDINARY_MAXIMUM_BYTES))
-            .toList());
-  }
-
-  // World accepts at most two 64KiB canonical values plus a read UUID in one hold request.
-  private static final int INITIAL_ADMISSION_HOLD_REQUEST_BYTES =
-      2 * 64 * 1024 + AUTHORING_SELECTOR_BYTES;
-
-  /** World's preparation, protected activation and first-admission hold for one ordinary launch. */
-  public static GrpcRequestBytePolicy ordinaryFirstWalkWorldLaunch() {
-    return new GrpcRequestBytePolicy(
-        List.of(
-            new MethodBound(
-                net.firedevops.firemud.worldmanagement.v1
-                    .WorldCanonicalInstancePreparationServiceGrpc
-                    .getPrepareCanonicalWorldInstanceMethod(),
-                LAUNCH_TUPLE_REQUEST_BYTES),
-            new MethodBound(
-                net.firedevops.firemud.worldmanagement.v1
-                    .WorldStartSessionExecutionTerminalReadServiceGrpc
-                    .getReadWorldStartSessionExecutionTerminalMethod(),
-                net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminal
-                        .MAX_CANONICAL_BYTES
-                    + LAUNCH_TUPLE_REQUEST_BYTES),
-            new MethodBound(
-                net.firedevops.firemud.worldmanagement.v1
-                    .WorldStartSessionExecutionTerminalReadServiceGrpc
-                    .getResolveExpiredWorldStartSessionExecutionMethod(),
-                net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminal
-                        .MAX_CANONICAL_BYTES
-                    + LAUNCH_TUPLE_REQUEST_BYTES
-                    + net.firedevops.firemud.common.gamesession
-                        .OriginalStartSessionCurrentAttemptEvidenceGrpcCodec.MAX_RESPONSE_BYTES
-                    + 32),
-            new MethodBound(
-                net.firedevops.firemud.worldmanagement.v1
-                    .WorldOriginalStartSessionProtectedActivationServiceGrpc
-                    .getActivateOriginalStartSessionProtectedMethod(),
-                net.firedevops.firemud.common.world
-                    .WorldOriginalStartSessionProtectedActivationGrpcCodec.MAX_REQUEST_WIRE_BYTES),
-            new MethodBound(
-                net.firedevops.firemud.worldmanagement.v1
-                    .WorldOriginalStartSessionActivationTerminalReadServiceGrpc
-                    .getReadOriginalStartSessionActivationTerminalEvidenceMethod(),
-                net.firedevops.firemud.common.world
-                    .WorldOriginalStartSessionActivationTerminalReadGrpcCodec
-                    .MAX_REQUEST_WIRE_BYTES),
-            new MethodBound(
-                net.firedevops.firemud.worldmanagement.v1
-                    .WorldOriginalStartSessionActivationTerminalReadServiceGrpc
-                    .getResolveExpiredOriginalStartSessionActivationMethod(),
-                net.firedevops.firemud.common.world
-                    .WorldOriginalStartSessionActivationTerminalReadGrpcCodec
-                    .MAX_REQUEST_WIRE_BYTES),
-            new MethodBound(
-                net.firedevops.firemud.worldmanagement.v1
-                    .WorldCanonicalInstanceLifecycleReadServiceGrpc
-                    .getReadWorldCanonicalInstanceLifecycleMethod(),
-                AUTHORING_SELECTOR_BYTES),
-            new MethodBound(
-                net.firedevops.firemud.worldmanagement.v1
-                    .WorldCanonicalInitialAdmissionHoldServiceGrpc
-                    .getAcquireCanonicalInitialAdmissionHoldMethod(),
-                INITIAL_ADMISSION_HOLD_REQUEST_BYTES),
-            new MethodBound(
-                net.firedevops.firemud.worldmanagement.v1
-                    .WorldCanonicalInitialAdmissionHoldServiceGrpc
-                    .getReadCanonicalInitialAdmissionHoldIdentityMethod(),
-                INITIAL_ADMISSION_HOLD_REQUEST_BYTES),
-            new MethodBound(
-                net.firedevops.firemud.worldmanagement.v1
-                    .WorldCanonicalInitialAdmissionHoldServiceGrpc
-                    .getReadCanonicalInitialAdmissionHoldStateMethod(),
-                INITIAL_ADMISSION_HOLD_REQUEST_BYTES),
-            new MethodBound(
-                net.firedevops.firemud.worldmanagement.v1
-                    .WorldCanonicalInitialAdmissionHoldServiceGrpc
-                    .getSettleCanonicalInitialAdmissionHoldMethod(),
-                INITIAL_ADMISSION_HOLD_REQUEST_BYTES)));
   }
 
   /** Account custody keeps its server bound; the operation read has a smaller request cap. */

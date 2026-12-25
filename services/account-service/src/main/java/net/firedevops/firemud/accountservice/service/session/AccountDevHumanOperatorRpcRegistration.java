@@ -87,6 +87,13 @@ final class AccountDevHumanOperatorRpcRegistration {
             TlsServerCredentials.ClientAuth.REQUIRE,
             policy,
             MAX_REQUEST_BYTES);
+    var gate = gate(runner.assignmentAvailable(), runner.registrationAvailable());
+    factory.addService(ServerInterceptors.interceptForward(service, gate));
+    return factory.createServer();
+  }
+
+  /** Admits only the exact operator, and only to these methods. */
+  static AccountDevOperatorInvocation gate(boolean assignment, boolean registration) {
     var methods =
         new HashSet<>(
             Set.of(
@@ -107,19 +114,17 @@ final class AccountDevHumanOperatorRpcRegistration {
                     .getFullMethodName(),
                 DevHumanAuthoringOperatorServiceGrpc.getClaimFirstWalkLaunchMethod()
                     .getFullMethodName()));
-    if (runner.assignmentAvailable()) {
+    if (assignment) {
       methods.add(
           DevHumanAuthoringOperatorServiceGrpc.getAssignPreseededMethod().getFullMethodName());
       methods.add(
           DevHumanAuthoringOperatorServiceGrpc.getReadPreseededReceiptMethod().getFullMethodName());
     }
-    if (runner.registrationAvailable()) {
+    if (registration) {
       methods.add(
           DevHumanAuthoringOperatorServiceGrpc.getRegisterHumanMethod().getFullMethodName());
     }
-    var gate = new AccountDevOperatorInvocation(methods);
-    factory.addService(ServerInterceptors.interceptForward(service, gate));
-    return factory.createServer();
+    return new AccountDevOperatorInvocation(methods);
   }
 
   static final class OperatorService
@@ -199,7 +204,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out, unresolved);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -241,7 +246,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out, unresolved);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -408,7 +413,7 @@ final class AccountDevHumanOperatorRpcRegistration {
       try {
         envelope(wire, wire.getSchemaVersionList());
         initial = initialReceipt(single(wire.getInitialDraftReceiptList()));
-        operation = commitOperation(single(wire.getCommitOperationIdList()), initial);
+        operation = reviewedOperation(single(wire.getCommitOperationIdList()), initial);
         login = selected(primary(single(wire.getPrimaryList())), initial.request());
       } catch (RuntimeException malformed) {
         invalid(out);
@@ -425,7 +430,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out, unresolved);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -441,7 +446,7 @@ final class AccountDevHumanOperatorRpcRegistration {
       try {
         envelope(wire, wire.getSchemaVersionList());
         initial = initialReceipt(single(wire.getInitialDraftReceiptList()));
-        operation = commitOperation(single(wire.getCommitOperationIdList()), initial);
+        operation = reviewedOperation(single(wire.getCommitOperationIdList()), initial);
         reviewedDigest = single(wire.getReviewedDraftDigestList());
         if (!GameTenantCreationDigest.isDigest(reviewedDigest)) throw invalid();
         login = selected(primary(single(wire.getPrimaryList())), initial.request());
@@ -460,7 +465,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out, unresolved);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -476,8 +481,8 @@ final class AccountDevHumanOperatorRpcRegistration {
       try {
         envelope(wire, wire.getSchemaVersionList());
         initial = initialReceipt(single(wire.getInitialDraftReceiptList()));
-        commit = commitOperation(single(wire.getCommitOperationIdList()), initial);
-        publish = uuid(single(wire.getPublishOperationIdList()));
+        commit = reviewedOperation(single(wire.getCommitOperationIdList()), initial);
+        publish = reviewedOperation(single(wire.getPublishOperationIdList()), initial);
         if (publish.equals(commit)) throw invalid();
         login = selected(primary(single(wire.getPrimaryList())), initial.request());
       } catch (RuntimeException malformed) {
@@ -495,7 +500,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out, unresolved);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -529,11 +534,12 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out, unresolved);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
-    private static UUID commitOperation(String text, DevInitialDraftCreationReceipt initial) {
+    /** Refuses an ID that the initial Draft already uses, for a commit or a publication. */
+    private static UUID reviewedOperation(String text, DevInitialDraftCreationReceipt initial) {
       return new DevReviewedDraftGrpcCodec.ProposalRequest(uuid(text), initial).commitOperationId();
     }
 
@@ -582,7 +588,7 @@ final class AccountDevHumanOperatorRpcRegistration {
       } catch (AccountDevOperatorAuthority.AssignmentNotApplied refused) {
         notApplied(out);
       } catch (RuntimeException unresolved) {
-        unavailable(out, unresolved);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -613,7 +619,7 @@ final class AccountDevHumanOperatorRpcRegistration {
       } catch (AccountDevOperatorAuthority.AssignmentNotApplied refused) {
         notApplied(out);
       } catch (RuntimeException unresolved) {
-        unavailable(out, unresolved);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 

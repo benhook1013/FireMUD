@@ -141,6 +141,9 @@ class CanonicalWorldMovementClientTest {
       var deadline = OperationDeadline.start(Clock.systemUTC(), Long.MAX_VALUE);
       when(f.stub.settleMovement(any())).thenReturn(f.settlement().setExcluded(true).build());
       assertThat(f.client.settle(f.move, deadline)).isEmpty();
+      var actual = ArgumentCaptor.forClass(Deadline.class);
+      verify(f.stub).withDeadline(actual.capture());
+      assertThat(actual.getValue().compareTo(deadline.toGrpcDeadline())).isLessThanOrEqualTo(0);
       for (var wrong :
           java.util.List.of(
               f.settlement(),
@@ -167,15 +170,23 @@ class CanonicalWorldMovementClientTest {
       assertThatThrownBy(() -> f.client.commit(f.move, expired))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Movement operation deadline expired");
+      assertThatThrownBy(() -> f.client.settle(f.move, expired))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Movement operation deadline expired");
       TransactionSynchronizationManager.setActualTransactionActive(true);
       try {
         assertThatThrownBy(() -> f.client.commit(f.move))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("World movement requires no ambient Game Session transaction");
+        var live = OperationDeadline.start(clock, Long.MAX_VALUE);
+        assertThatThrownBy(() -> f.client.settle(f.move, live))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("World movement requires no ambient Game Session transaction");
       } finally {
         TransactionSynchronizationManager.setActualTransactionActive(false);
       }
       verify(f.stub, never()).commitMovement(any());
+      verify(f.stub, never()).settleMovement(any());
       verify(f.stub, never()).readMovementReceipt(any());
       verify(f.stub, never()).readMovementRoute(any());
     }

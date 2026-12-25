@@ -130,16 +130,29 @@ class TlsCertificateWatcherTest {
     try {
       CountDownLatch reloaded = new CountDownLatch(19);
       CountDownLatch otherReloaded = new CountDownLatch(1);
+      AtomicInteger earlyOtherReloads = new AtomicInteger();
+      AtomicBoolean otherChanged = new AtomicBoolean();
       AtomicBoolean closedReloaded = new AtomicBoolean();
       TlsCertificateWatcher closed =
           TlsCertificateWatcher.createAndStart(
               List.of(certificate), () -> closedReloaded.set(true));
       watchers.add(closed);
       long nativeWatches = nativeWatches();
-      watchers.add(TlsCertificateWatcher.createAndStart(List.of(other), otherReloaded::countDown));
+      watchers.add(
+          TlsCertificateWatcher.createAndStart(
+              List.of(other),
+              () -> {
+                if (otherChanged.get()) otherReloaded.countDown();
+                else earlyOtherReloads.incrementAndGet();
+              }));
       for (int i = 0; i < 19; i++) {
+        AtomicBoolean counted = new AtomicBoolean();
         watchers.add(
-            TlsCertificateWatcher.createAndStart(List.of(certificate), reloaded::countDown));
+            TlsCertificateWatcher.createAndStart(
+                List.of(certificate),
+                () -> {
+                  if (counted.compareAndSet(false, true)) reloaded.countDown();
+                }));
       }
       assertEquals(nativeWatches, nativeWatches());
       closed.close();
@@ -147,10 +160,15 @@ class TlsCertificateWatcherTest {
       Files.writeString(certificate, "certificate-2");
 
       assertTrue(reloaded.await(10, TimeUnit.SECONDS));
-      assertEquals(1, otherReloaded.getCount());
+      // A reload that should not happen has no signal to wait for, so leave it time to arrive.
+      Thread.sleep(500L);
+      assertEquals(0, earlyOtherReloads.get());
       assertFalse(closedReloaded.get());
+      otherChanged.set(true);
       Files.writeString(other, "certificate-2");
       assertTrue(otherReloaded.await(10, TimeUnit.SECONDS));
+      for (TlsCertificateWatcher watcher : watchers) watcher.close();
+      assertFalse(closedReloaded.get());
     } finally {
       for (TlsCertificateWatcher watcher : watchers) watcher.close();
     }

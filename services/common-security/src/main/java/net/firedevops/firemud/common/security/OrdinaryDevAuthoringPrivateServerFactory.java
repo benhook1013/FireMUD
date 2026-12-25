@@ -35,6 +35,7 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     GDS_TENANT_CREATION,
     GDS_DRAFT_SOURCE_DELIVERY,
     GDS_SOURCE_READ,
+    GDS_REVIEWED_DRAFT,
     WORLD_FIRST_WALK_READ,
     WORLD_FIRST_WALK_PLAYER,
     GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH,
@@ -45,7 +46,6 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     GDS_FIRST_WALK_LAUNCH_READ,
     GAME_SESSION_FIRST_WALK_LAUNCH_READ,
     ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION,
-    GDS_REVIEWED_DRAFT,
     ACCOUNT_DRAFT_ORDER,
     ACCOUNT_PUBLICATION,
     GDS_PUBLICATION,
@@ -109,11 +109,6 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     Objects.requireNonNull(tracing);
     var policy =
         switch (Objects.requireNonNull(purpose)) {
-          case WORLD -> GrpcRequestBytePolicy.ordinaryDevWorldAuthoring();
-          case GDS_TENANT_CREATION -> GrpcRequestBytePolicy.ordinaryDevGdsTenantCreation();
-          case GDS_DRAFT_SOURCE_DELIVERY ->
-              GrpcRequestBytePolicy.ordinaryDevGdsDraftSourceDelivery();
-          case GDS_SOURCE_READ -> GrpcRequestBytePolicy.ordinaryDevGdsSourceReads();
           case WORLD_FIRST_WALK_READ -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldReads();
           case WORLD_FIRST_WALK_PLAYER -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldPlayer();
           case GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH ->
@@ -128,12 +123,11 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
               GrpcRequestBytePolicy.ordinaryFirstWalkGameSessionLaunchReads();
           case ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION ->
               GrpcRequestBytePolicy.ordinaryFirstWalkAccountLaunchProtections();
-          case ENTITY_PRESEEDED_ASSIGNMENT ->
-              GrpcRequestBytePolicy.ordinaryDevEntityPreseededAssignment();
-          case GAME_SESSION_PRESEEDED_ROSTER_READ ->
-              GrpcRequestBytePolicy.ordinaryDevGameSessionPreseededRosterReads();
-          case GAME_SESSION_ASSIGNMENT_SOURCE_READ ->
-              GrpcRequestBytePolicy.ordinaryDevGameSessionAssignmentSource();
+          case WORLD -> GrpcRequestBytePolicy.ordinaryDevWorldAuthoring();
+          case GDS_TENANT_CREATION -> GrpcRequestBytePolicy.ordinaryDevGdsTenantCreation();
+          case GDS_DRAFT_SOURCE_DELIVERY ->
+              GrpcRequestBytePolicy.ordinaryDevGdsDraftSourceDelivery();
+          case GDS_SOURCE_READ -> GrpcRequestBytePolicy.ordinaryDevGdsSourceReads();
           case GDS_REVIEWED_DRAFT -> GrpcRequestBytePolicy.ordinaryDevGdsReviewedDraft();
           case ACCOUNT_DRAFT_ORDER -> GrpcRequestBytePolicy.ordinaryDevAccountDraftOrder();
           case ACCOUNT_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.account();
@@ -141,6 +135,12 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
           case GAME_LOGIC_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.gameLogic();
           case ENTITY_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.entity();
           case AUTOMATION_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.automation();
+          case ENTITY_PRESEEDED_ASSIGNMENT ->
+              GrpcRequestBytePolicy.ordinaryDevEntityPreseededAssignment();
+          case GAME_SESSION_PRESEEDED_ROSTER_READ ->
+              GrpcRequestBytePolicy.ordinaryDevGameSessionPreseededRosterReads();
+          case GAME_SESSION_ASSIGNMENT_SOURCE_READ ->
+              GrpcRequestBytePolicy.ordinaryDevGameSessionAssignmentSource();
         };
     // Only these purposes carry a creator credential in protected metadata; every other
     // private listener keeps the transport's smaller default.

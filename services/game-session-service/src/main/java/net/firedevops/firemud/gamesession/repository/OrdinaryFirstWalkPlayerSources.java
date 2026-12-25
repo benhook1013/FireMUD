@@ -9,7 +9,6 @@ import java.util.Deque;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
-import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.security.OrdinaryDevPrivateListener;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayRosterClient;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayRosterRecoveryClient;
@@ -71,7 +70,7 @@ public final class OrdinaryFirstWalkPlayerSources implements AutoCloseable {
     routes = new CanonicalPlayerRouteReadService(NS, catalogs, admissions, launches);
 
     var tls = workload.tls();
-    var channels = new GrpcChannelFactory();
+    var channels = workload.channels();
     var gameDesign = new ServiceEndpointsProperties();
     gameDesign.setGameDesignService(
         FirstWalkWorkload.endpoint("game-design-service", FirstWalkPorts.GAME_DESIGN_LAUNCH_READ));

@@ -226,6 +226,27 @@ public final class DraftAuthorizationFenceRepository {
   }
 
   /**
+   * Admits one reviewed operation for a Version. The caller already holds the source locks that
+   * every operation of this tenant's creator shares, so two of them cannot both pass. Another
+   * operation frees the Version only by its settled failure, because an unsettled one may still
+   * commit.
+   */
+  public void requireOnlyOperationForVersion(DraftAuthorizationFenceBinding binding) {
+    requireTransaction();
+    for (UUID operationId : affectedOperations(binding.sources())) {
+      if (operationId.equals(binding.operationId())) continue;
+      Record row = Objects.requireNonNull(inspectOperation(operationId));
+      DraftAuthorizationFenceBinding other = originalBinding(row);
+      if (other.tenantId().equals(binding.tenantId())
+          && other.versionId().equals(binding.versionId())
+          && settlement(other, Ordering.valueOf(row.get("ordering", String.class)))
+              != Settlement.FAILED_NONPUBLICATION) {
+        throw new IllegalStateException("Another reviewed operation already holds this Version");
+      }
+    }
+  }
+
+  /**
    * Irrevocable exact operation order; revalidate actual source state under its locks before
    * calling.
    */

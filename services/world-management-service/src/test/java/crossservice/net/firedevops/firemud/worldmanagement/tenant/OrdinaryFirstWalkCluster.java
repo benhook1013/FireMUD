@@ -774,11 +774,14 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     /**
      * @param headers names and values in turn
      */
-    Connection(HttpClient client, URI address, List<String> headers) {
+    Connection(HttpClient client, URI address, List<String> headers, String... subProtocols) {
       this.client = client;
       var opening = client.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(10));
       for (int i = 0; i < headers.size(); i += 2)
         opening.header(headers.get(i), headers.get(i + 1));
+      if (subProtocols.length > 0)
+        opening.subprotocols(
+            subProtocols[0], Arrays.copyOfRange(subProtocols, 1, subProtocols.length));
       try {
         socket = opening.buildAsync(address, this).join();
       } catch (RuntimeException refused) {

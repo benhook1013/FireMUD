@@ -316,8 +316,9 @@ public class AccountServiceImpl implements AccountService {
   /**
    * {@link #createAccount} for a caller that owns an enrollment ID: the same verifier, uniqueness,
    * unverified email and audit, plus the certified restriction results that every protected sign-in
-   * reads. A repeat must present the original details, including the password, and returns the
-   * original account.
+   * reads. A repeat must present the original details and returns the original account. The
+   * password is one of those details only until it is replaced: the original verifier is not kept,
+   * so a repeat after a password reset returns the original account without checking the password.
    */
   @Transactional(propagation = Propagation.MANDATORY)
   public UUID registerFreshEnrollment(
@@ -325,25 +326,29 @@ public class AccountServiceImpl implements AccountService {
       CreateAccountRequest request,
       AccountFreshEnrollmentRepository enrollments) {
     Optional<UUID> original = enrollments.originalAccount(enrollmentId);
-    String verifier =
-        original
-            .map(accountUuid ->
-                accountRepository
-                    .findByAccountUuid(accountUuid)
-                    .map(Account::getPasswordHash)
-                    .filter(stored -> verifyPassword(request.password(), stored))
-                    .orElseThrow(() ->
-                        new AccountAuthorityOutboxRepository.IdempotencyConflictException(
-                            "Registration input changed")))
-            .orElseGet(() -> hashPassword(request.password()));
+    Optional<String> retained =
+        original.map(accountUuid ->
+            accountRepository
+                .findByAccountUuid(accountUuid)
+                .filter(account -> request.username().equals(account.getUsername()))
+                .filter(account ->
+                    EmailCanonicalization.normalize(request.email()).equals(account.getEmail()))
+                .map(Account::getPasswordHash)
+                .orElseThrow(AccountServiceImpl::registrationInputChanged));
     var enrollment =
         new AccountFreshEnrollmentRequest(
             enrollmentId,
             request.username(),
             request.email(),
-            verifier,
+            retained.orElseGet(() -> hashPassword(request.password())),
             false,
             AccountLoginAuthModes.DEFAULT_SERIALIZED);
+    if (original.isPresent()) {
+      if (!enrollments.isOriginalRequest(enrollment)) return original.get();
+      if (!verifyPassword(request.password(), retained.orElseThrow())) {
+        throw registrationInputChanged();
+      }
+    }
     final UUID accountUuid;
     try {
       accountUuid = enrollments.enroll(enrollment).accountUuid();
@@ -352,6 +357,12 @@ public class AccountServiceImpl implements AccountService {
     }
     if (original.isEmpty()) auditRegistration(accountUuid.toString());
     return accountUuid;
+  }
+
+  private static AccountAuthorityOutboxRepository.IdempotencyConflictException
+      registrationInputChanged() {
+    return new AccountAuthorityOutboxRepository.IdempotencyConflictException(
+        "Registration input changed");
   }
 
   @Override

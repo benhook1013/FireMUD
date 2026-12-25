@@ -5,11 +5,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
@@ -34,18 +35,15 @@ public final class FirstWalkTestInstall {
     this.operator = operator;
   }
 
-  /** {@code callers} also get client certificates from the same workload CA. */
+  /** Service and {@code callers} each get the client and server certificate a workload has. */
   public static FirstWalkTestInstall create(Path directory, String service, String... callers)
       throws Exception {
-    var identities = new ArrayList<LoopbackMtlsTestPki.IdentitySpec>();
-    identities.add(new LoopbackMtlsTestPki.IdentitySpec("server", uri(service), true));
-    for (var caller : callers) {
-      identities.add(new LoopbackMtlsTestPki.IdentitySpec(caller, uri(caller), false));
-    }
+    var services = new LinkedHashSet<>(List.of(callers));
+    services.add(service);
     var pki =
-        LoopbackMtlsTestPki.createInProcess(
-            "first-walk-workload-ca", identities.toArray(LoopbackMtlsTestPki.IdentitySpec[]::new));
-    return create(directory, pki, "server");
+        LoopbackMtlsTestPki.createWorkloadsInProcess(
+            "first-walk-workload-ca", "playable-dev", services.toArray(String[]::new));
+    return create(directory, pki, service);
   }
 
   /** One service of an installation whose workloads share one CA; the alias names its identity. */
@@ -112,7 +110,7 @@ public final class FirstWalkTestInstall {
 
   public Path write(String relative, String content) throws Exception {
     var file = root.resolve(relative);
-    Files.createDirectories(file.getParent());
+    Files.createDirectories(Objects.requireNonNull(file.getParent()));
     return Files.writeString(file, content);
   }
 

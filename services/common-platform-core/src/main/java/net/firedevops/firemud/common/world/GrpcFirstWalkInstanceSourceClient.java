@@ -50,9 +50,16 @@ public final class GrpcFirstWalkInstanceSourceClient
     var wire = FirstWalkInstanceSourceCodec.toRequest(request);
     return FirstWalkInstanceSourceCodec.fromResponse(
         request,
-        requireInitializedStub(UNAVAILABLE)
-            .withDeadline(Deadline.after(5, TimeUnit.SECONDS).minimum(deadline))
-            .readCurrentFirstWalkInstance(wire));
+        withPublishedInitializedStub(
+            UNAVAILABLE,
+            stub ->
+                stub.withDeadline(Deadline.after(5, TimeUnit.SECONDS).minimum(deadline))
+                    .readCurrentFirstWalkInstance(wire)));
+  }
+
+  @Override
+  protected boolean channelRetriesEnabled() {
+    return false;
   }
 
   @Override

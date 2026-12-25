@@ -42,6 +42,28 @@ class InstalledFinalAdmissionStorageTest(unittest.TestCase):
         self.assertNotIn(cutoff, grants["table_select"])
         self.assertFalse(any(cutoff in tables for tables in grants["column_grants"].values()))
 
+    def test_region_bridge_acknowledgement_may_update_every_column_it_sets(self):
+        repository = (
+            Path(__file__).resolve().parents[3]
+            / "services/game-session-service/src/main/java/net/firedevops/firemud/gamesession/repository"
+            / "CanonicalGameplayBindingInventoryRepository.java"
+        ).read_text(encoding="utf-8")
+        statements = [
+            assignments for assignments in re.findall(
+                r'"UPDATE "\s*\+ REGION_OBLIGATION\s*\+ " SET (.*?) WHERE ', repository, re.DOTALL)
+            if "'ACKNOWLEDGED'" in assignments
+        ]
+        self.assertEqual(len(statements), 1)
+        updated = set(re.findall(r"\b([a-z_]+) = ", statements[0]))
+        self.assertIn("redis_readback_digest", updated)
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            storage = importlib.import_module("kind_installed_final_admission_storage")
+        with patch.object(storage, "provision_pinned_game_session_storage") as provision:
+            storage.provision_final_admission_storage(Mock())
+        granted = provision.call_args.kwargs["column_grants"]["UPDATE"]
+        self.assertLessEqual(updated, set(granted["game_session_canonical_binding_region_bridge_obligation"]))
+
     def test_both_admission_owners_read_only_the_fence_columns_of_the_fixture_completion(self):
         installed_smoke = Path(__file__).with_name("installed-smoke")
         completion = "game_session_run_owned_fixture_runtime_completion"

@@ -45,7 +45,7 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
       CanonicalInitialPlayerLocationClient placements,
       CanonicalInitialPlayerLocationRegionResolver regions) {}
 
-  /** The launch thread's owners of the current first-walk registration. */
+  /** The owners behind World's current first-walk registration. */
   record RegistrationSources(
       OrdinaryFirstWalkCurrentness serving,
       OrdinaryFirstWalkIssuerBootstrap issuers,

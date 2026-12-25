@@ -31,8 +31,10 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.Objects;
 import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
@@ -75,6 +77,7 @@ import reactor.netty.http.server.HttpServer;
 @Testcontainers(disabledWithoutDocker = true)
 class BrowserGameplaySocketIntegrationTest {
   private static final String IDENTITY = "spiffe://firemud/ns/playable-dev/sa/";
+  private static final String[] PAGE = {"firemud.play", "request-1"};
   private static final String ORIGIN = "https://play.example.test";
   private static final String PASSWORD = "gateway-coordination-test-password";
   private static final Network NETWORK = Network.newNetwork();
@@ -120,7 +123,7 @@ class BrowserGameplaySocketIntegrationTest {
         startGateway(
             pki.clientProperties(directory, pki.identity("gateway-listener")),
             pki.clientProperties(directory, pki.identity("gateway-bridge")));
-    port = ((WebServerApplicationContext) gateway).getWebServer().getPort();
+    port = Objects.requireNonNull(((WebServerApplicationContext) gateway).getWebServer()).getPort();
     // The quarantine every new Redis starts with; nobody may connect before an operator ends it.
     var replay = gateway.getBean(ConnectTokenReplayOwner.class);
     var started = replay.observe();
@@ -145,16 +148,25 @@ class BrowserGameplaySocketIntegrationTest {
     String token = token(accountKeys, fence, 0);
     var answers = new LinkedBlockingQueue<String>();
     try (var client = HttpClient.newHttpClient()) {
-      var socket = open(client, ORIGIN, "theme=dark; Firemud-Connect-Token=" + token, answers);
-      for (var command : List.of("LOGIN", "PLAY small-world", "LOOK", "MOVE north")) {
-        socket.sendText(command, true).join();
-        assertThat(answers.poll(10, TimeUnit.SECONDS)).isEqualTo("answered " + command);
+      var socket =
+          open(client, ORIGIN, "theme=dark; Firemud-Connect-Token=" + token, answers, PAGE);
+      try {
+        // Without this answer a browser closes the socket itself.
+        assertThat(socket.getSubprotocol()).isEqualTo("firemud.play");
+        for (var command : List.of("LOGIN", "PLAY small-world", "LOOK", "MOVE north")) {
+          socket.sendText(command, true).join();
+          assertThat(answers.poll(10, TimeUnit.SECONDS)).isEqualTo("answered " + command);
+        }
+        assertThat(refusal(ORIGIN, token)).isEqualTo("403 CONNECT_TOKEN_REPLAYED");
+        // Using the token again does not disturb the player it already let in.
+        socket.sendText("LOOK", true).join();
+        assertThat(answers.poll(10, TimeUnit.SECONDS)).isEqualTo("answered LOOK");
+        socket.sendClose(WebSocket.NORMAL_CLOSURE, "").join();
+        assertThat(answers.poll(10, TimeUnit.SECONDS)).isEqualTo("closed 1000");
+      } finally {
+        // An open socket would keep the client from closing, and hide a failed check.
+        socket.abort();
       }
-      assertThat(refusal(ORIGIN, token)).isEqualTo("403 CONNECT_TOKEN_REPLAYED");
-      // Using the token again does not disturb the player it already let in.
-      socket.sendText("LOOK", true).join();
-      assertThat(answers.poll(10, TimeUnit.SECONDS)).isEqualTo("answered LOOK");
-      socket.sendClose(WebSocket.NORMAL_CLOSURE, "").join();
     }
     assertThat(PEERS).isNotEmpty().allMatch((IDENTITY + "spring-cloud-gateway")::equals);
     assertThat(PLAYERS).hasSize(1);
@@ -171,6 +183,11 @@ class BrowserGameplaySocketIntegrationTest {
     assertThat(refusal("https://evil.example.test", token)).isEqualTo("403 POLICY_DENY");
     assertThat(refusal(ORIGIN, token + "; Firemud-Connect-Token=" + token))
         .isEqualTo("403 CONNECT_TOKEN_REJECTED");
+    // Another tab of the same browser holds the cookie, but not this page's request id.
+    assertThat(refusal(ORIGIN, token, "firemud.play", "request-2"))
+        .isEqualTo("403 CONNECT_TOKEN_REJECTED");
+    assertThat(refusal(ORIGIN, token, "firemud.play")).isEqualTo("403 CONNECT_TOKEN_REJECTED");
+    assertThat(refusal(ORIGIN, token, "request-1")).isEqualTo("403 CONNECT_TOKEN_REJECTED");
     assertThat(refusal(ORIGIN, "guess")).isEqualTo("403 CONNECT_TOKEN_REJECTED");
     assertThat(refusal(ORIGIN, token(accountKeys, fence, 60)))
         .isEqualTo("403 CONNECT_TOKEN_EXPIRED");
@@ -205,10 +222,19 @@ class BrowserGameplaySocketIntegrationTest {
   }
 
   private static String refusal(String origin, String token) {
+    return refusal(origin, token, PAGE);
+  }
+
+  private static String refusal(String origin, String token, String... offered) {
     try (var client = HttpClient.newHttpClient()) {
       var refused =
           catchThrowable(() ->
-              open(client, origin, "Firemud-Connect-Token=" + token, new LinkedBlockingQueue<>()));
+              open(
+                  client,
+                  origin,
+                  "Firemud-Connect-Token=" + token,
+                  new LinkedBlockingQueue<>(),
+                  offered));
       assertThat(refused).hasCauseInstanceOf(WebSocketHandshakeException.class);
       var response = ((WebSocketHandshakeException) refused.getCause()).getResponse();
       return response.statusCode()
@@ -218,10 +244,12 @@ class BrowserGameplaySocketIntegrationTest {
   }
 
   private static WebSocket open(
-      HttpClient client, String origin, String cookies, Queue<String> answers) throws Exception {
+      HttpClient client, String origin, String cookies, Queue<String> answers, String... offered)
+      throws Exception {
     var builder =
         client
             .newWebSocketBuilder()
+            .subprotocols(offered[0], Arrays.copyOfRange(offered, 1, offered.length))
             .connectTimeout(Duration.ofSeconds(10))
             .header("Cookie", cookies);
     if (origin != null) builder.header("Origin", origin);
@@ -233,6 +261,12 @@ class BrowserGameplaySocketIntegrationTest {
               public CompletionStage<?> onText(WebSocket socket, CharSequence text, boolean last) {
                 answers.add(text.toString());
                 socket.request(1);
+                return null;
+              }
+
+              @Override
+              public CompletionStage<?> onClose(WebSocket socket, int code, String reason) {
+                answers.add("closed " + code);
                 return null;
               }
             })

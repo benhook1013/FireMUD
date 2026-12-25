@@ -42,7 +42,7 @@ final class OrdinaryFirstWalkMovementSettlement {
     var open =
         dsl.fetchOne(
             """
-            SELECT batch.tenant_id, batch.game_instance_id, batch.region_id,
+            SELECT batch.batch_id, batch.tenant_id, batch.game_instance_id, batch.region_id,
                    bridge.movement_placement_request
             FROM game_session_canonical_movement_batch batch
             JOIN game_session_canonical_binding_region_bridge_obligation bridge
@@ -67,7 +67,12 @@ final class OrdinaryFirstWalkMovementSettlement {
             placement(open.get("movement_placement_request", byte[].class)),
             clock.millis()
                 + CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_OPERATION_MILLIS);
-    recovery.recoverCurrent(installation.serving(), installation.movementDeadline());
+    // An executor may have started since the check above and selected another player's move, so
+    // only the move that was found is settled.
+    recovery.recoverSelected(
+        open.get("batch_id", UUID.class),
+        installation.serving(transitionId),
+        installation.movementDeadline());
   }
 
   private static CanonicalInitialPlayerLocationRequest placement(byte[] retained) {

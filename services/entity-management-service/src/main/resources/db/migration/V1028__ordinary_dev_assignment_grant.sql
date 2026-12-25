@@ -50,12 +50,11 @@ $$;
 CREATE FUNCTION protect_entity_preseeded_original_grant() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'INSERT' THEN
-        IF NEW.original_grant_digest IS NOT NULL THEN
-            PERFORM lock_entity_ordinary_dev_assignment(NEW.assignment_uuid);
-            IF NEW.original_grant_valid_before_epoch_millis
-                <= floor(extract(epoch FROM clock_timestamp()) * 1000) THEN
-                RAISE EXCEPTION 'Entity assignment grant has expired' USING ERRCODE = '23514';
-            END IF;
+        -- Every writer takes the lock: a refusal blocks an assignment without a grant too.
+        PERFORM lock_entity_ordinary_dev_assignment(NEW.assignment_uuid);
+        IF NEW.original_grant_valid_before_epoch_millis
+            <= floor(extract(epoch FROM clock_timestamp()) * 1000) THEN
+            RAISE EXCEPTION 'Entity assignment grant has expired' USING ERRCODE = '23514';
         END IF;
         IF EXISTS (SELECT 1 FROM entity_ordinary_dev_assignment_refusals refusal
             WHERE refusal.assignment_uuid = NEW.assignment_uuid) THEN

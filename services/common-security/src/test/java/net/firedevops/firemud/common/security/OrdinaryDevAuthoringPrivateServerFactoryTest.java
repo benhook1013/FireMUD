@@ -2,14 +2,18 @@ package net.firedevops.firemud.common.security;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.grpc.MethodDescriptor;
 import io.grpc.Server;
 import io.grpc.ServerCall;
 import io.grpc.ServerServiceDefinition;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -43,6 +47,7 @@ import net.firedevops.firemud.common.account.startsession.AccountInitialAdmissio
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftPhaseCredentials;
 import net.firedevops.firemud.common.authoring.DraftTerminalReadGrpcLimits;
 import net.firedevops.firemud.common.authoring.OrdinaryDevPreseededAssignmentWire;
 import net.firedevops.firemud.common.automation.sourceintake.AutomationSelectedSourceIntakeCommandGrpcCodec;
@@ -117,6 +122,7 @@ import net.firedevops.firemud.worldmanagement.v1.WorldSelectedDraftPublicationFr
 import net.firedevops.firemud.worldmanagement.v1.WorldSelectedOwnerInventoryReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldStartSessionExecutionTerminalReadServiceGrpc;
 import org.junit.jupiter.api.Test;
+import org.springframework.grpc.server.ServerBuilderCustomizer;
 
 class OrdinaryDevAuthoringPrivateServerFactoryTest {
   @Test
@@ -151,13 +157,13 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                           GAME_LOGIC_FIRST_WALK_LOOK,
                           GDS_FIRST_WALK_LAUNCH_READ ->
                           GrpcRequestBytePolicy.ORDINARY_MAXIMUM_BYTES;
-                      case WORLD_FIRST_WALK_LAUNCH ->
-                          WorldOriginalStartSessionActivationTerminalReadGrpcCodec
-                              .MAX_REQUEST_WIRE_BYTES;
                       case GAME_SESSION_FIRST_WALK_LAUNCH_READ ->
                           AccountInitialAdmissionSettlementReadGrpcCodec.MAX_REQUEST_WIRE_BYTES;
                       case ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION ->
                           AccountStartSessionActivationProtectionAcquisitionGrpcCodec
+                              .MAX_REQUEST_WIRE_BYTES;
+                      case WORLD_FIRST_WALK_LAUNCH ->
+                          WorldOriginalStartSessionActivationTerminalReadGrpcCodec
                               .MAX_REQUEST_WIRE_BYTES;
                       case GDS_SOURCE_READ, ACCOUNT_DRAFT_ORDER ->
                           DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES;
@@ -179,14 +185,21 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                     };
                 assertThat(actual.transportMaximumBytes()).isEqualTo(maximum);
                 assertThat(arguments.get(6)).isEqualTo(maximum);
-                // Every listener permits the clients' pings; only the creator-credential ones also
+                // Every listener permits the clients' pings. Only the creator-credential ones also
                 // widen the transport's metadata bound.
-                assertThat((List<?>) arguments.get(1))
-                    .hasSize(
-                        switch (purpose) {
-                          case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION -> 2;
-                          default -> 1;
-                        });
+                @SuppressWarnings("unchecked")
+                var customizers =
+                    (List<ServerBuilderCustomizer<NettyServerBuilder>>) arguments.get(1);
+                var builder = mock(NettyServerBuilder.class, RETURNS_SELF);
+                customizers.forEach(customizer -> customizer.customize(builder));
+                verify(builder).permitKeepAliveWithoutCalls(true);
+                boolean credentials =
+                    switch (purpose) {
+                      case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION -> true;
+                      default -> false;
+                    };
+                verify(builder, times(credentials ? 1 : 0))
+                    .maxInboundMetadataSize(DevReviewedDraftPhaseCredentials.MAX_METADATA_BYTES);
                 when(factory.createServer()).thenReturn(server);
               })) {
         assertThat(create(purpose, definitions(exact))).isSameAs(server);
@@ -332,6 +345,32 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                   .getAcquireStartSessionAdmissionProtectionMethod(),
               AccountStartSessionAdmissionProtectionSettlementServiceGrpc
                   .getSettleOriginalStartSessionAdmissionProtectionMethod());
+      case ENTITY_PRESEEDED_ASSIGNMENT ->
+          List.of(
+              OrdinaryDevPreseededActorAssignmentServiceGrpc.getAssignPreseededActorMethod(),
+              OrdinaryDevPreseededActorAssignmentServiceGrpc.getReadAssignmentReceiptMethod(),
+              OrdinaryDevPreseededActorAssignmentServiceGrpc.getResolveExpiredAssignmentMethod(),
+              OrdinaryDevPreseededActorAssignmentServiceGrpc.getReadAssignmentOutcomeMethod(),
+              CanonicalPreseededActorAssignmentServiceGrpc
+                  .getReadPreseededActorRuntimeReferenceMethod(),
+              CanonicalPreseededActorAssignmentServiceGrpc
+                  .getReadPreseededActorAssignmentReceiptMethod(),
+              CanonicalGameplayRosterServiceGrpc.getListPreseededRosterMethod(),
+              CanonicalGameplayRosterServiceGrpc.getReadSelectedPreseededAssignmentMethod());
+      case GAME_SESSION_PRESEEDED_ROSTER_READ ->
+          List.of(
+              CanonicalGameplayRosterOwnerReadServiceGrpc
+                  .getGetCanonicalGameplayRosterOwnerReadMethod(),
+              CanonicalGameplayRosterOwnerReadServiceGrpc
+                  .getGetPreseededActorAssignmentOwnerReadMethod(),
+              CanonicalGameplayRosterOwnerReadServiceGrpc
+                  .getGetCanonicalGameplayRosterReferenceMethod());
+      case GAME_SESSION_ASSIGNMENT_SOURCE_READ ->
+          List.of(
+              CanonicalGameplayAdmissionDecisionReadServiceGrpc
+                  .getListVisiblePublicProductionAdmissionTargetsMethod(),
+              CanonicalGameplayAdmissionDecisionReadServiceGrpc
+                  .getGetPublishedRealmAdmissionOwnerReadMethod());
       case GDS_REVIEWED_DRAFT ->
           List.of(
               DevReviewedDraftProposalServiceGrpc.getPrepareReviewedDraftMethod(),
@@ -389,32 +428,6 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               AutomationSelectedSourceIntakeTerminalReadServiceGrpc
                   .getReadSelectedSourceIntakeTerminalMethod(),
               AutomationScriptingServiceGrpc.getGetDraftDesignDigestMethod());
-      case ENTITY_PRESEEDED_ASSIGNMENT ->
-          List.of(
-              OrdinaryDevPreseededActorAssignmentServiceGrpc.getAssignPreseededActorMethod(),
-              OrdinaryDevPreseededActorAssignmentServiceGrpc.getReadAssignmentReceiptMethod(),
-              OrdinaryDevPreseededActorAssignmentServiceGrpc.getResolveExpiredAssignmentMethod(),
-              OrdinaryDevPreseededActorAssignmentServiceGrpc.getReadAssignmentOutcomeMethod(),
-              CanonicalPreseededActorAssignmentServiceGrpc
-                  .getReadPreseededActorRuntimeReferenceMethod(),
-              CanonicalPreseededActorAssignmentServiceGrpc
-                  .getReadPreseededActorAssignmentReceiptMethod(),
-              CanonicalGameplayRosterServiceGrpc.getListPreseededRosterMethod(),
-              CanonicalGameplayRosterServiceGrpc.getReadSelectedPreseededAssignmentMethod());
-      case GAME_SESSION_PRESEEDED_ROSTER_READ ->
-          List.of(
-              CanonicalGameplayRosterOwnerReadServiceGrpc
-                  .getGetCanonicalGameplayRosterOwnerReadMethod(),
-              CanonicalGameplayRosterOwnerReadServiceGrpc
-                  .getGetPreseededActorAssignmentOwnerReadMethod(),
-              CanonicalGameplayRosterOwnerReadServiceGrpc
-                  .getGetCanonicalGameplayRosterReferenceMethod());
-      case GAME_SESSION_ASSIGNMENT_SOURCE_READ ->
-          List.of(
-              CanonicalGameplayAdmissionDecisionReadServiceGrpc
-                  .getListVisiblePublicProductionAdmissionTargetsMethod(),
-              CanonicalGameplayAdmissionDecisionReadServiceGrpc
-                  .getGetPublishedRealmAdmissionOwnerReadMethod());
     };
   }
 

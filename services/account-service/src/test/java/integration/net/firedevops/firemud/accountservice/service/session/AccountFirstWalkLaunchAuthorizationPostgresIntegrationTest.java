@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
@@ -445,7 +446,10 @@ class AccountFirstWalkLaunchAuthorizationPostgresIntegrationTest {
     }
 
     int rows(String table) {
-      return sources.dsl.fetchOne("SELECT count(*)::INTEGER FROM " + table).get(0, Integer.class);
+      return sources
+          .dsl
+          .fetchSingle("SELECT count(*)::INTEGER FROM " + table)
+          .get(0, Integer.class);
     }
 
     private AccountDevOperatorAuthority authority(long lifetimeMillis) {
@@ -576,6 +580,9 @@ class AccountFirstWalkLaunchAuthorizationPostgresIntegrationTest {
     }
 
     @Override
+    @SuppressFBWarnings(
+        value = "EI_EXPOSE_REP2",
+        justification = "The observer keeps the exact transport failure for assertions.")
     public void onError(Throwable failure) {
       error = failure;
     }

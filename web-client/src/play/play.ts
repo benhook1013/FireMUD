@@ -15,6 +15,14 @@ const MESSAGES: Record<string, string> = {
   UNREACHABLE: 'The server did not answer. Try again.',
 };
 
+/** Codes that mean the player must sign in again. */
+const SIGN_IN_ENDED: Record<string, string> = {
+  CONNECT_CONTEXT_INVALID: 'Your sign-in has ended. Sign in again.',
+  AUTH_TOKEN_EXPIRED: 'Session expired. Sign in again.',
+  AUTH_SESSION_REVOKED:
+    'You were signed out because your account security changed.',
+};
+
 /** Runs the page in `play.html`. Nothing here is kept after the page closes. */
 export function startPlayPage(): void {
   const status = byId('status');
@@ -50,13 +58,24 @@ export function startPlayPage(): void {
     signOut.hidden = session === null;
   }
 
-  function leave(message: string): void {
-    session = null;
-    realm = null;
-    running = null;
+  /** The same world again, or another one when there was a choice. */
+  function offerAgain(): void {
+    show(game, reconnect, ...(realms.childElementCount ? [realms] : []));
+  }
+
+  /** The page owns at most one connection. */
+  function disconnect(): void {
     const old = socket;
     socket = null;
     old?.close();
+  }
+
+  function leave(message: string): void {
+    session?.end();
+    session = null;
+    realm = null;
+    running = null;
+    disconnect();
     terminal.clear();
     realms.replaceChildren();
     status.textContent = message;
@@ -80,11 +99,11 @@ export function startPlayPage(): void {
     } catch (failure) {
       if (running !== mine) return;
       const code = failure instanceof PlayError ? failure.code : 'UNREACHABLE';
-      if (code === 'JOIN_REQUIRED') {
+      if (signedIn && SIGN_IN_ENDED[code]) {
+        leave(SIGN_IN_ENDED[code]);
+      } else if (code === 'JOIN_REQUIRED') {
         status.textContent = '';
         show(join);
-      } else if (signedIn && code === 'CONNECT_CONTEXT_INVALID') {
-        leave('Your sign-in has ended. Sign in again.');
       } else {
         status.textContent = MESSAGES[code] ?? `Refused: ${code}`;
         onFailure();
@@ -97,21 +116,28 @@ export function startPlayPage(): void {
   function connect(joinFirst = false): Promise<void> {
     const chosen = realm;
     const current = session;
-    if (!chosen || !current) return Promise.resolve();
+    if (running || !chosen || !current) return Promise.resolve();
+    // Nothing offers a second connection until this one has opened or failed.
+    show(...(game.hidden ? [] : [game]));
     return step(
       'Connecting…',
       async () => {
         if (joinFirst) await current.join(chosen);
-        await current.requestConnectCookie(chosen);
-        if (session === current) open();
+        const requestId = await current.requestConnectCookie(chosen);
+        if (session === current) open(chosen, requestId);
       },
-      () => show(game, reconnect)
+      offerAgain
     );
   }
 
-  function open(): void {
+  function open(chosen: Realm, requestId: string): void {
+    disconnect();
     const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const next = new WebSocket(`${scheme}://${window.location.host}/ws/game`);
+    // The request id shows Gateway that the cookie's token is this page's own.
+    const next = new WebSocket(`${scheme}://${window.location.host}/ws/game`, [
+      'firemud.play',
+      requestId,
+    ]);
     socket = next;
     let opened = false;
     next.addEventListener('open', () => {
@@ -119,9 +145,7 @@ export function startPlayPage(): void {
       opened = true;
       // The connect cookie allows one LOGIN, and only for its first seconds.
       next.send('LOGIN');
-      status.textContent = realm
-        ? `Connected. Type PLAY ${realm.tenantSlug}/${realm.worldSlug}`
-        : 'Connected.';
+      status.textContent = `Connected. Type PLAY ${chosen.tenantSlug}/${chosen.worldSlug}`;
       show(game);
       terminal.focus();
     });
@@ -137,7 +161,7 @@ export function startPlayPage(): void {
       status.textContent = opened
         ? 'Disconnected.'
         : 'The game refused the connection.';
-      show(game, reconnect);
+      offerAgain();
     });
   }
 
@@ -152,6 +176,7 @@ export function startPlayPage(): void {
         button.type = 'button';
         button.textContent = choice.label;
         button.addEventListener('click', () => {
+          if (running) return;
           realm = choice;
           void connect();
         });
@@ -184,7 +209,11 @@ export function startPlayPage(): void {
     ).then(() => connect());
   });
   byId('join-yes').addEventListener('click', () => void connect(true));
-  byId('join-no').addEventListener('click', () => leave(''));
+  byId('join-no').addEventListener('click', () => {
+    if (running) return;
+    status.textContent = '';
+    offerAgain();
+  });
   reconnect.addEventListener('click', () => void connect());
   signOut.addEventListener('click', () => leave('Signed out.'));
 

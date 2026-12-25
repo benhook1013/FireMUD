@@ -5,6 +5,8 @@ import java.sql.SQLException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -21,6 +23,12 @@ final class AccountFirstWalkCoordinationQualification
   private static final String LOCK = "firemud-first-walk-account-coordination/";
   private static final Pattern RUN_ID = Pattern.compile("[0-9a-f]{40}");
   private static final int VALIDATION_SECONDS = 5;
+
+  /** Each lease keeps one pooled connection while its caller opens SQL on another. */
+  static final int LEASES = 3;
+
+  private static final int LEASE_WAIT_SECONDS = 2;
+  private final Semaphore leases = new Semaphore(LEASES);
   private final DataSource database;
   private final AccountCoordinationPinnedConnectionProvider redis;
   private final Supplier<byte[]> bindingFile;
@@ -44,24 +52,43 @@ final class AccountFirstWalkCoordinationQualification
         || !bindingId.equals(protectedBindingId)) {
       return Optional.empty();
     }
+    if (!permitted()) return Optional.empty();
     Connection session = null;
     Held held = null;
+    boolean leased = false;
     try {
       session = database.getConnection();
       if (!query(session, "SELECT pg_try_advisory_lock_shared(hashtextextended(?, 0))")) {
         return Optional.empty();
       }
-      held = new Held(session, binding());
+      // Owns the lock before the file is read, so an unreadable binding releases it too.
+      held = new Held(session);
+      held.original = binding();
       held.requireCurrent();
       var acquired = held;
       held = null;
       session = null;
+      leased = true;
       return Optional.of(acquired);
     } catch (SQLException unavailable) {
       throw unavailable();
     } finally {
-      if (held != null) held.close();
-      else if (session != null) close(session);
+      try {
+        if (held != null) held.close();
+        else if (session != null) close(session);
+      } finally {
+        // A held lease that failed here has already returned its own permit.
+        if (!leased && held == null) leases.release();
+      }
+    }
+  }
+
+  private boolean permitted() {
+    try {
+      return leases.tryAcquire(LEASE_WAIT_SECONDS, TimeUnit.SECONDS);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      return false;
     }
   }
 
@@ -135,12 +162,11 @@ final class AccountFirstWalkCoordinationQualification
 
   private final class Held implements Lease {
     private final Connection session;
-    private final Binding original;
+    private Binding original;
     private final AtomicBoolean closed = new AtomicBoolean();
 
-    private Held(Connection session, Binding original) {
+    private Held(Connection session) {
       this.session = session;
-      this.original = original;
     }
 
     @Override
@@ -195,6 +221,7 @@ final class AccountFirstWalkCoordinationQualification
           throw unavailable();
         }
       } finally {
+        leases.release();
         AccountFirstWalkCoordinationQualification.close(session);
       }
     }
