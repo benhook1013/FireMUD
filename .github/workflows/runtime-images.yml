@@ -1661,6 +1661,7 @@ jobs:
           build-args: |
             BASE_IMAGE=ghcr.io/benhook1013/firemud-base@${{ needs.build-base-image.outputs.digest }}
           tags: ghcr.io/benhook1013/${{ matrix.service }}:${{ needs.image-meta.outputs.candidate_tag }}
+          labels: net.firedevops.firemud.play.source=${{ needs.image-meta.outputs.head_sha }}
           cache-from: |
             type=registry,ref=ghcr.io/benhook1013/${{ matrix.service }}:buildcache
             type=registry,ref=ghcr.io/benhook1013/${{ matrix.service }}:latest
@@ -1681,6 +1682,7 @@ jobs:
           build-args: |
             BASE_IMAGE=ghcr.io/benhook1013/firemud-base@${{ needs.build-base-image.outputs.digest }}
           tags: ghcr.io/benhook1013/${{ matrix.service }}:${{ needs.image-meta.outputs.candidate_tag }}
+          labels: net.firedevops.firemud.play.source=${{ needs.image-meta.outputs.head_sha }}
           cache-from: |
             type=registry,ref=ghcr.io/benhook1013/${{ matrix.service }}:buildcache
             type=registry,ref=ghcr.io/benhook1013/${{ matrix.service }}:latest
@@ -2868,3 +2870,65 @@ jobs:
               promote_alias "$candidate" "ghcr.io/benhook1013/${service}:latest" false
             fi
           done
+
+  publish-playable-release:
+    name: Publish Playtest Release
+    needs: [image-meta, pin-protected-runtime-digests, publish-runtime-images]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && needs.publish-runtime-images.result == 'success' && needs.image-meta.outputs.head_branch == 'develop' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: playable-release-develop
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+    env:
+      HEAD_SHA: ${{ needs.image-meta.outputs.head_sha }}
+      RUNTIME_DIGESTS: ${{ needs.pin-protected-runtime-digests.outputs.runtime_digests }}
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.image-meta.outputs.head_sha }}
+          fetch-depth: 0 # The release pointer only moves to a newer commit.
+          persist-credentials: false
+
+      - name: Configure Docker Hub mirror
+        uses: ./.github/actions/docker-hub-mirror
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          build-scan-publish: true
+          build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
+          build-scan-terms-of-use-agree: 'yes'
+          cache-read-only: false
+
+      - name: Set up Python for Gradle recovery
+        uses: ./.github/actions/setup-python
+        with:
+          requirements: none
+
+      - name: Build the installer programs
+        run: bash ./dev-tools/validation/run-gradle-with-dependency-recovery.sh --runner ./gradlew -- :account-jwt-materializer:installDist :game-session-service:gameSessionMigrationDriverDist
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish the release
+        run: bash ./dev-tools/hosted/playtest/publish-release.sh
