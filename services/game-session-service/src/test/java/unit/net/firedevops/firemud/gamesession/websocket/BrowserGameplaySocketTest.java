@@ -253,6 +253,9 @@ class BrowserGameplaySocketTest {
     var attributes = new HashMap<String, Object>();
     var response = new MockHttpServletResponse();
     assertThat(handshake(request, attributes, response)).isTrue();
+    // Without a connection mode the output projector answers in the same plain text as Telnet.
+    assertThat(attributes)
+        .doesNotContainKey(GameSessionWebSocketHandshakeInterceptor.CONNECTION_MODE_ATTR);
     return (AuthenticatedDirectTextIngress)
         attributes.get(AuthenticatedDirectTextIngress.ATTRIBUTE);
   }
