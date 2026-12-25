@@ -17,6 +17,14 @@ const MESSAGES: Record<string, string> = {
   UNREACHABLE: 'The server did not answer. Try again.',
 };
 
+/** Codes that mean the player must sign in again. */
+const SIGN_IN_ENDED: Record<string, string> = {
+  CONNECT_CONTEXT_INVALID: 'Your sign-in has ended. Sign in again.',
+  AUTH_TOKEN_EXPIRED: 'Session expired. Sign in again.',
+  AUTH_SESSION_REVOKED:
+    'You were signed out because your account security changed.',
+};
+
 /** Runs the page in `play.html`. Nothing here is kept after the page closes. */
 export function startPlayPage(): void {
   const status = byId('status');
@@ -92,8 +100,8 @@ export function startPlayPage(): void {
     } catch (failure) {
       if (running !== mine) return;
       const code = failure instanceof PlayError ? failure.code : 'UNREACHABLE';
-      if (signedIn && code === 'CONNECT_CONTEXT_INVALID') {
-        leave('Your sign-in has ended. Sign in again.');
+      if (signedIn && SIGN_IN_ENDED[code]) {
+        leave(SIGN_IN_ENDED[code]);
       } else {
         status.textContent = MESSAGES[code] ?? `Refused: ${code}`;
         onFailure();
