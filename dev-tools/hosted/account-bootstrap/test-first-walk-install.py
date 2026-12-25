@@ -1956,7 +1956,7 @@ class WalkingProofTest(unittest.TestCase):
         world = ScriptedWorld()
         proof.join_world(None, self.keys, "second-player", telnet=world.telnet)
         self.assertEqual(world.lines, [f"second-player: {line}" for line in (
-            "LOGIN", "WORLDS", "REALMS school-and-forest", "JOIN school-and-forest", "LOGOUT")])
+            "LOGIN", "WORLDS", "REALMS first-walk/school-and-forest", "JOIN first-walk/school-and-forest", "LOGOUT")])
         self.assertEqual(world.members, {"second-player"})
 
     def test_two_players_then_a_browser_then_restart(self):
@@ -1972,7 +1972,7 @@ class WalkingProofTest(unittest.TestCase):
         self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 5)
         self.assertEqual(world.lines[restarts[0]:][:2], ["WAIT 60", "player: LOGIN"])
         self.assertEqual(world.lines[:8], [f"player: {line}" for line in (
-            "LOGIN", "WORLDS", "REALMS school-and-forest", "JOIN school-and-forest", "PLAY school-and-forest", "LOOK",
+            "LOGIN", "WORLDS", "REALMS first-walk/school-and-forest", "JOIN first-walk/school-and-forest", "PLAY first-walk/school-and-forest", "LOOK",
             "MOVE EAST", "LOOK")])
         self.assertFalse(any(line.startswith("creator") for line in world.lines))
         self.assertEqual(len(restarts), 1)

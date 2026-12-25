@@ -43,9 +43,9 @@ class Player:
 
     def join(self, person, password):
         self.say(f"LOGIN {layout.PEOPLE[person][1]} {password}", "OK LOGIN", "LOGIN", 100)
-        self.say("WORLDS", layout.WORLD_SLUG, "WORLDS")
-        self.say(f"REALMS {layout.WORLD_SLUG}", "OK REALMS", "REALMS")
-        self.say(f"JOIN {layout.WORLD_SLUG}", "OK JOIN", "JOIN", 65)
+        self.say("WORLDS", layout.WORLD_CHOICE, "WORLDS")
+        self.say(f"REALMS {layout.WORLD_CHOICE}", "OK REALMS", "REALMS")
+        self.say(f"JOIN {layout.WORLD_CHOICE}", "OK JOIN", "JOIN", 65)
 
     def leave(self):
         self.say("LOGOUT", "OK LOGOUT", "LOGOUT")
@@ -53,7 +53,7 @@ class Player:
     def enter(self, person, password):
         """JOIN of a member changes nothing, so every visit types the same lines."""
         self.join(person, password)
-        self.say(f"PLAY {layout.WORLD_SLUG}", "OK PLAY", "PLAY", 110)
+        self.say(f"PLAY {layout.WORLD_CHOICE}", "OK PLAY", "PLAY", 110)
 
     def look(self):
         return shown_room(self.say("LOOK", "OK LOOK", "LOOK"))

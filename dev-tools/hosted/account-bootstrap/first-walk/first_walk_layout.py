@@ -53,6 +53,8 @@ SIGNER_SECRET = "jwt-signing-keys"
 
 TENANT_SLUG = "first-walk"
 WORLD_SLUG = "school-and-forest"
+# What WORLDS shows, and so what a player types to choose this world.
+WORLD_CHOICE = f"{TENANT_SLUG}/{WORLD_SLUG}"
 WORLD_NAME = "School and Forest"
 REALM_SLUG = "main"
 CHARACTER_CHOICE = "FIRST_WALK_ACTOR"
