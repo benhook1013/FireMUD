@@ -113,13 +113,18 @@ public final class OrdinaryDevGdsLaunchReadRegistration {
                         dsl, transactions, NAMESPACE, associations, releases, mapper),
                     NAMESPACE),
                 gameSessionRole),
-            ServerInterceptors.interceptForward(
-                launchDescriptors(gameDesign, completeBindings),
-                new OrdinaryDevGdsReadRoleGuard(GAME_SESSION, WORLD))));
+            guardedLaunchDescriptors(gameDesign, completeBindings)));
+  }
+
+  static ServerServiceDefinition guardedLaunchDescriptors(
+      GameDesignGrpcService gameDesign, CompleteLaunchBindingService completeBindings) {
+    return ServerInterceptors.interceptForward(
+        launchDescriptors(gameDesign, completeBindings),
+        new OrdinaryDevGdsReadRoleGuard(GAME_SESSION, WORLD));
   }
 
   /** Only the three launch descriptor methods, never the rest of the Game Design service. */
-  static ServerServiceDefinition launchDescriptors(
+  private static ServerServiceDefinition launchDescriptors(
       GameDesignGrpcService gameDesign, CompleteLaunchBindingService completeBindings) {
     return ServerServiceDefinition.builder(GameDesignServiceGrpc.SERVICE_NAME)
         .addMethod(
