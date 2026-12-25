@@ -17,7 +17,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract.Readiness;
@@ -42,8 +42,14 @@ public final class ConnectTokenReplayOwner {
   private final Settings settings;
   private final MeterRegistry metrics;
 
-  /** An uncertain write whose quarantine Redis has not accepted yet. Lost with this process. */
-  private final AtomicBoolean quarantineOwed = new AtomicBoolean();
+  /**
+   * Uncertain writes so far, and how many of them a started quarantine covers. A difference is an
+   * owed quarantine; it is lost with this process.
+   */
+  private final AtomicLong uncertainWrites = new AtomicLong();
+
+  private volatile long quarantinedWrites;
+  private final Object quarantineStart = new Object();
 
   public ConnectTokenReplayOwner(
       Connections connections, Settings settings, MeterRegistry metrics) {
@@ -226,7 +232,7 @@ public final class ConnectTokenReplayOwner {
       return write.get();
     } catch (UncertainWriteException uncertain) {
       // A write that may not survive ends continuity for every token under this fence.
-      quarantineOwed.set(true);
+      uncertainWrites.incrementAndGet();
       try {
         // Opening a connection starts the owed quarantine; if this one can't, the next one does.
         pinned().close();
@@ -237,14 +243,17 @@ public final class ConnectTokenReplayOwner {
     }
   }
 
-  /** Nothing here reads, spends or reopens anything before an owed quarantine has started. */
+  /**
+   * Nothing here reads, spends or reopens anything before an owed quarantine has started. While one
+   * caller starts it, the others wait; if that fails it stays owed and the next one tries.
+   */
   private void settleOwedQuarantine(Pinned redis) {
-    if (!quarantineOwed.getAndSet(false)) return;
-    try {
+    if (uncertainWrites.get() == quarantinedWrites) return;
+    synchronized (quarantineStart) {
+      long owed = uncertainWrites.get();
+      if (owed == quarantinedWrites) return;
       redis.quarantine(redis.readiness().map(Readiness::replayAdmissionFence), "write_uncertain");
-    } catch (RuntimeException notStarted) {
-      quarantineOwed.set(true);
-      throw notStarted;
+      quarantinedWrites = owed;
     }
   }
 

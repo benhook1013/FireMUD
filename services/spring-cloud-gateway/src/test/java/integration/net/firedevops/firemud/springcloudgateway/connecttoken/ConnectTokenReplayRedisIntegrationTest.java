@@ -27,7 +27,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract;
@@ -363,6 +366,43 @@ class ConnectTokenReplayRedisIntegrationTest {
 
   @Test
   @Order(10)
+  void nothingRunsWhileAnOwedQuarantineIsStillStarting() throws Exception {
+    Readiness reopened = reopened();
+    var token = verified(token(reopened.replayAdmissionFence(), 0));
+    var starting = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var interrupted =
+        losing(
+            "eval",
+            1,
+            2,
+            () -> {
+              starting.countDown();
+              assertThat(release.await(20, TimeUnit.SECONDS)).isTrue();
+              return null;
+            });
+    assertThatThrownBy(() -> interrupted.consume(token))
+        .isInstanceOf(ReplayUnavailableException.class);
+
+    try (var threads = Executors.newFixedThreadPool(2)) {
+      try {
+        var first = threads.submit(interrupted::observe);
+        assertThat(starting.await(20, TimeUnit.SECONDS)).isTrue();
+        var second = threads.submit(interrupted::observe);
+        assertThatThrownBy(() -> second.get(1, TimeUnit.SECONDS))
+            .isInstanceOf(TimeoutException.class);
+        release.countDown();
+
+        assertThat(first.get(20, TimeUnit.SECONDS).state()).isEqualTo(State.QUARANTINED);
+        assertThat(second.get(20, TimeUnit.SECONDS)).isEqualTo(first.get());
+      } finally {
+        release.countDown();
+      }
+    }
+  }
+
+  @Test
+  @Order(11)
   void losingTheRecordStartsAHigherFenceAndAMalformedOneChangesNothing() {
     long earlier = owner.observe().replayAdmissionFence();
     admin.sync().del(GatewayConnectTokenReplayContract.READINESS_KEY);
@@ -404,11 +444,16 @@ class ConnectTokenReplayRedisIntegrationTest {
     return losing(method, nth, 0);
   }
 
+  private static ConnectTokenReplayOwner losing(String method, int nth, int failedOpen) {
+    return losing(method, nth, failedOpen, () -> null);
+  }
+
   /**
    * An owner that never sees the reply to its nth call of one Redis method, and that cannot open
-   * its {@code failedOpen}th connection.
+   * its {@code failedOpen}th connection. Every later call of the method waits for {@code before}.
    */
-  private static ConnectTokenReplayOwner losing(String method, int nth, int failedOpen) {
+  private static ConnectTokenReplayOwner losing(
+      String method, int nth, int failedOpen, Callable<?> before) {
     var calls = new AtomicInteger();
     var opens = new AtomicInteger();
     return new ConnectTokenReplayOwner(
@@ -423,7 +468,10 @@ class ConnectTokenReplayRedisIntegrationTest {
                   RedisCommands.class,
                   commands,
                   (name, call) -> {
-                    if (!name.equals(method) || calls.incrementAndGet() != nth) return call.call();
+                    if (!name.equals(method)) return call.call();
+                    int current = calls.incrementAndGet();
+                    if (current > nth) before.call();
+                    if (current != nth) return call.call();
                     try {
                       call.call();
                     } catch (RedisCommandExecutionException refused) {
