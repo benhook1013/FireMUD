@@ -305,7 +305,7 @@ class FirstWalkInstall:
     def step_publish(self):
         self.operators.publish(self._receipt())
         return owners.read_published_release(self.cluster, decode_initial_draft_receipt(self._receipt()),
-                                             self.journal.operation("draft-commit"))
+                                             self.journal.receipt("commit")["commitId"])
 
     def step_game_session(self):
         self.cluster.start(layout.GAME_SESSION)

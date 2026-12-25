@@ -332,7 +332,7 @@ def launch_is_active(cluster, operation):
         f"AND control_plane_request_id='first-walk-launch-{exact_uuid(operation)}';")) != "0"
 
 
-def read_published_release(cluster, initial, commit_operation):
+def read_published_release(cluster, initial, commit_id):
     """The selectors of the one sealed release. The launch owner verifies them again."""
     raw = cluster.sql("game_design_service", f"""
 SELECT json_build_object('templateId', a.template_id, 'publishWorkflowId', p.publish_workflow_id,
@@ -343,7 +343,7 @@ JOIN game_design_selected_template_world_source_association a
  AND a.commit_id=p.source_commit_id AND a.publish_workflow_id=p.publish_workflow_id
 WHERE p.sealed AND p.canonical_tenant_id='{exact_uuid(initial["tenantId"])}'
   AND p.canonical_version_id='{exact_uuid(initial["versionId"])}'
-  AND p.source_commit_id='{exact_uuid(commit_operation)}'
+  AND p.source_commit_id='{exact_uuid(commit_id)}'
   AND a.target_namespace='{layout.NAMESPACE}' AND a.world_slug='{layout.WORLD_SLUG}';""")
     require(len(raw.splitlines()) == 1, "Expected exactly one published release of the first walk")
     return json.loads(raw)

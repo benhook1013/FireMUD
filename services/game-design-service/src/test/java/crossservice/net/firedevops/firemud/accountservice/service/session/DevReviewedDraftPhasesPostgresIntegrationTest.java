@@ -73,6 +73,7 @@ import net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeGrpcCodec;
 import net.firedevops.firemud.entitymanagement.sourceintake.OrdinaryDevEntityPublicationRegistration;
 import net.firedevops.firemud.gamedesign.model.VersionLifecycleState;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
+import net.firedevops.firemud.gamedesign.publication.TemplateReferenceRepository;
 import net.firedevops.firemud.gamedesign.repository.AccountAuthorizedTenantCreationRepository;
 import net.firedevops.firemud.gamedesign.repository.DevInitialDraftCreationRepository;
 import net.firedevops.firemud.gamedesign.repository.GameRepository;
@@ -579,6 +580,28 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
                 initial.target().canonicalTenantId(), initial.target().canonicalVersionId())
             .orElseThrow();
     assertThat(version.getVersionState()).isEqualTo(VersionLifecycleState.PUBLISHED);
+    assertOneLaunchableTemplate();
+  }
+
+  /** A launch names a template, and reads it only once the tenant's references are enforced. */
+  private void assertOneLaunchableTemplate() {
+    var tenant = initial.target().canonicalTenantId();
+    var references = new TemplateReferenceRepository(gameDesign.dsl());
+    var phase = references.requireEnforced(tenant);
+    assertThat(phase.inventoryTemplateCount()).isEqualTo(1);
+    var published =
+        gameDesign
+            .dsl()
+            .fetchSingle(
+                "SELECT template_id, commit_id "
+                    + "FROM game_design_selected_template_world_source_association "
+                    + "WHERE canonical_tenant_id = ?",
+                tenant);
+    assertThat(references.readExactBaseReference(tenant, published.get("template_id", Long.class)))
+        .hasValueSatisfying(base -> {
+          assertThat(base.canonicalVersionId()).isEqualTo(initial.target().canonicalVersionId());
+          assertThat(base.sourceCommitId()).isEqualTo(published.get("commit_id", UUID.class));
+        });
   }
 
   private int accountCount(String table) {
