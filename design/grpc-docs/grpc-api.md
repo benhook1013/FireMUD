@@ -18867,9 +18867,8 @@ region assignment map; consumers can re-read the authenticated owner and compare
 <a name="world_management-v1-CanonicalInitialPlayerLocationRegionResponse"></a>
 
 ### CanonicalInitialPlayerLocationRegionResponse
-Fresh, read-only initial-location consequence. This remains distinct from the immutable
-placement result above and does not establish current occupancy beyond confirming that the
-actor is still in its original initial room.
+Fresh, read-only region of the room in which the placed actor is now. This remains distinct from
+the immutable placement result above. A fixture actor must still be in its original initial room.
 
 
 | Field | Type | Label | Description |

@@ -387,17 +387,46 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           cluster.restartGameSession();
           say("RESTARTED");
         }
-        for (int i = 0; i < 3; i++) {
-          try (var player = cluster.connect()) {
-            signIn(player, first);
-            say(player.type("JOIN " + world));
-            say(player.type("PLAY " + world));
-            say(player.type("LOOK"));
+        var second = cluster.accounts().player(PASSWORD);
+        try (var returning = playing(cluster, first, world, null, target)) {
+          say(returning.type("LOOK"));
+          try (var other = playing(cluster, second, world, "Second Walker", target)) {
+            say(other.type("LOOK"));
+            say(returning.type("LOOK"));
           }
-          Thread.sleep(5000);
+          say("LOGOUT " + returning.type("LOGOUT"));
+        }
+        try (var returning = playing(cluster, first, world, null, target)) {
+          say(returning.type("LOOK"));
         }
         throw new AssertionError("end");
       }
+    }
+  }
+
+  /** Signs in and plays again until the region has passed from the stopped process to the new one. */
+  private static OrdinaryFirstWalkCluster.Connection playing(
+      OrdinaryFirstWalkCluster cluster, Player account, String world, String newCharacter,
+      CanonicalPlayableTarget target)
+      throws Exception {
+    long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
+    while (true) {
+      var player = cluster.connect();
+      try {
+        signIn(player, account);
+        say(player.type("JOIN " + world));
+        if (newCharacter != null) {
+          cluster.assign(account, newCharacter, target);
+          newCharacter = null;
+        }
+        if (say(player.type("PLAY " + world)).startsWith("OK")) return player;
+      } catch (Throwable failure) {
+        player.close();
+        throw failure;
+      }
+      player.close();
+      if (System.nanoTime() > end) throw new AssertionError("PLAY stayed unavailable");
+      TimeUnit.SECONDS.sleep(10);
     }
   }
 

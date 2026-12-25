@@ -194,7 +194,7 @@ public final class CanonicalInitialPlayerLocationService {
   }
 
   /**
-   * Reads a fresh initial-room region consequence after revalidating the immutable Entity receipt.
+   * Reads the fresh region of the actor's current room after revalidating the immutable Entity receipt.
    * The repository performs the retained placement, current location, topology, and ACTIVE
    * lifecycle checks together in one read-only owner snapshot.
    */

@@ -9,6 +9,8 @@ import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.common.security.WorkloadGrpcMethods;
+import net.firedevops.firemud.gamesession.v1.OriginalNewCapacityExecutionReadServiceGrpc;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
@@ -320,6 +322,13 @@ class OrdinaryFirstWalkPlayConfiguration {
             NS);
     return () ->
         ServerInterceptors.interceptForward(receiver, new GrpcPeerIdentityInterceptor(), guard);
+  }
+
+  /** Account presents only its certificate, which the receiver's own guard checks. */
+  @Bean
+  WorkloadGrpcMethods firstWalkCapacityExecutionMethods() {
+    return WorkloadGrpcMethods.ofServices(
+        OriginalNewCapacityExecutionReadServiceGrpc.getServiceDescriptor());
   }
 
   private static CanonicalGameplayTenantGameplayTagRepository tags(DSLContext dsl) {

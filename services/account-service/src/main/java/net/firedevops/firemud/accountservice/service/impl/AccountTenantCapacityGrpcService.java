@@ -148,7 +148,7 @@ public final class AccountTenantCapacityGrpcService
   }
 
   private static void logRefusal(RuntimeException refusal) {
-    LOG.warn("Tenant capacity admission refused causes={}", FailureCauses.of(refusal));
+    LOG.warn("Tenant capacity request refused causes={}", FailureCauses.of(refusal));
   }
 
   @Override
@@ -290,6 +290,7 @@ public final class AccountTenantCapacityGrpcService
     try {
       peer = guard.requireFinalizedCapacityRetirer();
     } catch (StatusRuntimeException denied) {
+      logRefusal(denied);
       observer.onError(Failure.AUTH_UNAVAILABLE.toStatusException());
       return;
     }
@@ -309,6 +310,7 @@ public final class AccountTenantCapacityGrpcService
     try {
       retirements.retire(receipt, peer);
     } catch (CapacityException denied) {
+      logRefusal(denied);
       Failure code =
           switch (denied.code()) {
             case INVALID_ARGUMENT, PERMISSION_DENIED, IDEMPOTENCY_CONFLICT -> denied.code();
@@ -320,10 +322,12 @@ public final class AccountTenantCapacityGrpcService
         | org.jooq.exception.DataAccessException
         | org.springframework.dao.DataAccessException
         | org.springframework.transaction.TransactionException unavailable) {
+      logRefusal(unavailable);
       // The exact receipt is redelivered; an unknown outcome never becomes a refusal.
       observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
       return;
     } catch (RuntimeException internal) {
+      logRefusal(internal);
       observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }
