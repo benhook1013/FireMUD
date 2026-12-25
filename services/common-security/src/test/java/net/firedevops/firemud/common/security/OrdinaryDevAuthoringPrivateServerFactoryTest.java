@@ -144,7 +144,9 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                       case GDS_TENANT_CREATION -> 4096;
                       case GDS_DRAFT_SOURCE_DELIVERY ->
                           DevInitialDraftSourceDeliveryGrpcCodec.MAX_REQUEST_WIRE_BYTES;
-                      case WORLD_FIRST_WALK_READ, WORLD_FIRST_WALK_PLAYER, GDS_FIRST_WALK_LAUNCH_READ ->
+                      case WORLD_FIRST_WALK_READ,
+                          WORLD_FIRST_WALK_PLAYER,
+                          GDS_FIRST_WALK_LAUNCH_READ ->
                           GrpcRequestBytePolicy.ORDINARY_MAXIMUM_BYTES;
                       case GAME_SESSION_FIRST_WALK_LAUNCH_READ ->
                           AccountInitialAdmissionSettlementReadGrpcCodec.MAX_REQUEST_WIRE_BYTES;
