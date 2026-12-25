@@ -14,10 +14,13 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
+import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayActorOrigins;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
+import net.firedevops.firemud.gamesession.client.CanonicalGameplayRuntimeActorReference.AssignmentOrigin;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
@@ -97,6 +100,7 @@ public final class OrdinaryGameplayAdmissionOwner {
         requireAdmitted(retained, join.scope(), join.requestId(), login, current);
         return retained;
       }
+      requireSupportedOrdinaryTarget(attempt.target);
       if (attempt.prepared == null) {
         // Set before calling the owner: a thrown or lost preparation reply
         // is not evidence that no upstream effect was attempted.
@@ -281,6 +285,7 @@ public final class OrdinaryGameplayAdmissionOwner {
     var placement = Objects.requireNonNull(prepared.placement());
     var installation = Objects.requireNonNull(prepared.regionInstallation());
     Objects.requireNonNull(prepared.capacityRequest());
+    requireOrdinaryPreseededPlacement(attempt.target, placement);
     if (!attempt.requestId.equals(decision.requestId())
         || !attempt.transitionId.equals(decision.bindingDecisionId())
         || !attempt.sessionId.toString().equals(candidate.sessionId())
@@ -289,10 +294,6 @@ public final class OrdinaryGameplayAdmissionOwner {
         || decision.expectedOldBindingGeneration() != null
         || !candidate.accountId().toString().equals(placement.getCanonicalAccountUuid())
         || !candidate.characterId().toString().equals(placement.getCharacterUuid())
-        || placement.getSchemaVersion() != 2
-        || !placement.hasPlayerCreatedOrigin()
-        || placement.getExpectedTarget().hasFixturePolicySeal()
-        || placement.getExpectedTarget().getPublishedReleaseBundleRef().isBlank()
         || !installation.transitionId.equals(attempt.transitionId)
         || !installation.worldRequest.equals(placement)
         || installation.source.runOwnedFixture()
@@ -300,6 +301,45 @@ public final class OrdinaryGameplayAdmissionOwner {
         || !installation.source.gameInstanceId().equals(candidate.gameInstanceId())
         || !installation.source.regionId().equals(candidate.regionId())
         || installation.status.regionEpoch() != candidate.regionEpoch().longValueExact()) {
+      throw unavailable();
+    }
+  }
+
+  private static void requireSupportedOrdinaryTarget(CanonicalPlayableTarget target) {
+    // The current original-NEW capacity owner supports only this published policy and scope.
+    if (!"PRESEEDED_ONLY".equals(target.characterCreationPolicy())
+        || !"SHARED".equals(target.playableStateScope())) throw unavailable();
+  }
+
+  /** Structural precondition only; the private bridge must revalidate actual Entity and World. */
+  static void requireOrdinaryPreseededPlacement(
+      CanonicalPlayableTarget target, CanonicalInitialPlayerLocationRequest placement) {
+    requireSupportedOrdinaryTarget(target);
+    var expected = placement.getExpectedTarget();
+    if (placement.getSchemaVersion() != 1
+        || placement.hasPlayerCreatedOrigin()
+        || !placement.hasExpectedTarget()
+        || expected.hasFixturePolicySeal()
+        || expected.getPublishedReleaseBundleRef().isBlank()
+        || !target.canonicalTenantId().toString().equals(expected.getCanonicalTenantUuid())
+        || !target.realmId().toString().equals(expected.getRealmUuid())
+        || !target.worldSlug().equals(expected.getWorldSlug())
+        || !target.realmSlug().equals(expected.getRealmSlug())
+        || !target.canonicalGameInstanceId().toString().equals(expected.getGameInstanceId())
+        || target.catalogRevision() != expected.getCatalogRevision()
+        || !target.canonicalVersionId().toString().equals(expected.getCanonicalVersionUuid())
+        || !target
+            .playableStateNamespaceId()
+            .toString()
+            .equals(expected.getPlayableStateNamespaceUuid())
+        || expected.getPlayableStateScope() != PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED
+        || target.activeWorldEpoch() != placement.getActiveLifecycleEpoch()) {
+      throw unavailable();
+    }
+    try {
+      if (!(CanonicalGameplayActorOrigins.fromWorldRequest(placement) instanceof AssignmentOrigin))
+        throw unavailable();
+    } catch (IllegalArgumentException malformed) {
       throw unavailable();
     }
   }
