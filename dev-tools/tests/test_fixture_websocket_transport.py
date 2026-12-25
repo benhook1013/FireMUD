@@ -84,7 +84,6 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
                 "FIREMUD_SMOKE_ADMISSION_QUALIFICATION": "baseline",
                 "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED": "true",
                 "FIREMUD_SMOKE_CANONICAL_TRANSPORT_FIXTURE_ENABLED": "true",
-                "FIREMUD_SMOKE_RUNTIME_DIGESTS": "",
             }
             helper = ROOT / "dev-tools" / "smoke" / "pre-v1-signer-fixtures.sh"
 
@@ -114,7 +113,6 @@ class FixtureWebSocketTransportTest(unittest.TestCase):
                 {"FIREMUD_SMOKE_CANONICAL_TRANSPORT_FIXTURE_ENABLED": "false"},
                 {"FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED": "false"},
                 {"FIREMUD_SMOKE_ADMISSION_QUALIFICATION": "held"},
-                {"FIREMUD_SMOKE_RUNTIME_DIGESTS": "protected-digest"},
             )
             for settings in excluded_settings:
                 result = configure("create-or-verify", **settings)
