@@ -546,9 +546,10 @@ public final class AccountControlUiActorService {
   AcceptedSignerKey readAcceptedSignerKey(String keyId) {
     outsideSql();
     try {
+      // The source refuses to load before it is pinned, and after a restart this can be first.
+      var identity = pinned().identity();
       String fingerprint =
-          AccountJwtJwksTrustedSource.publicKeyFingerprint(
-                  publicSource.load(), pinned().identity(), keyId)
+          AccountJwtJwksTrustedSource.publicKeyFingerprint(publicSource.load(), identity, keyId)
               .orElseThrow(AccountControlUiActorService::denied);
       return new AcceptedSignerKey(keyId, fingerprint);
     } catch (AccountPublicJwksCache.SourceUnavailableException unavailable) {
