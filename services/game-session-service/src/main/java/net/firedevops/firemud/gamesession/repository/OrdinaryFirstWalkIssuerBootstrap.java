@@ -60,7 +60,8 @@ public final class OrdinaryFirstWalkIssuerBootstrap {
   /**
    * Installs and opens the issuer, or reads back the already open one and proves its physical
    * partition again. Call it only after the realm pointer is OPEN and the instance is RUNNING, and
-   * call it again with the same registration after any unknown outcome.
+   * call it again with the same registration after any unknown outcome. The legacy disposition must
+   * already be VERIFIED: the install tool runs the migration driver for it, and no retry here can.
    */
   public Open ensureOpen(Identity registration) {
     var layout =
