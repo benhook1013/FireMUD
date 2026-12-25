@@ -437,7 +437,6 @@ assert "installed-smoke/run_installed_smoke.py" in installed_smoke_run
 assert '--image-tag "$SMOKE_IMAGE_TAG" --checkout-sha "$MERGE_SHA"' in installed_smoke_run
 assert "bash ./dev-tools/verify-smoke-images.sh --keep-running" in installed_smoke_run
 assert '--resume-cleanup "$cleanup_root"' in stop_smoke_step["run"]
-assert '-f "$cleanup_root/smoke-cleanup-intent.json" && ! -e "$cleanup_root/smoke-cleanup-receipt.json"' in stop_smoke_step["run"]
 assert '--verify-cleanup "$RUNNER_TEMP/firemud-installed-smoke"' in stop_smoke_step["run"]
 assert 'if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then' in stop_smoke_step["run"]
 
@@ -506,6 +505,33 @@ with tempfile.TemporaryDirectory() as fixture_dir:
     observed = run_mocked_smoke_shell(stop_smoke_step["run"], "pull_request", runner)
     assert observed.returncode == 0, observed.stderr
     assert observed.stdout.splitlines() == ["kind --verify-cleanup"], observed.stdout
+
+    # A pending Entity proof resumes only once all three of its records exist, and
+    # a stopped or pre-OPEN run resumes from its own intent until its own receipt is written.
+    entity = ["first-open-terminal-receipt.json", "first-open-termination-receipt.json", "entity-actor-state-intent.json"]
+    for records, resumes in (
+        (entity[:2], False),
+        (entity[1:], False),
+        (entity, True),
+        ([*entity, "smoke-cleanup-receipt.json"], False),
+        (["stopped-cleanup-intent.json"], True),
+        (["stopped-cleanup-intent.json", "stopped-cleanup-receipt.json"], False),
+        (["pre-open-cleanup-intent.json"], True),
+        (["pre-open-cleanup-intent.json", "pre-open-cleanup-receipt.json"], False),
+        (["pre-open-cleanup-receipt.json"], False),
+    ):
+        for retained in cleanup_root.iterdir():
+            retained.unlink()
+        for name in records:
+            (cleanup_root / name).touch()
+        observed = run_mocked_smoke_shell(stop_smoke_step["run"], "pull_request", runner)
+        assert observed.returncode == 0, observed.stderr
+        expected = ["kind --resume-cleanup"] * resumes + ["kind --verify-cleanup"]
+        assert observed.stdout.splitlines() == expected, (records, observed.stdout)
+        if records == ["pre-open-cleanup-intent.json"]:
+            failed_resume = run_mocked_smoke_shell(stop_smoke_step["run"], "pull_request", runner, resume_rc=43)
+            assert failed_resume.returncode == 43, failed_resume.stderr
+            assert failed_resume.stdout.splitlines() == ["kind --resume-cleanup"], failed_resume.stdout
 
 assert dump_logs_step["if"] == (
     "${{ always() && steps.runtime-smoke.outcome == 'failure' && github.event_name != 'pull_request' && "

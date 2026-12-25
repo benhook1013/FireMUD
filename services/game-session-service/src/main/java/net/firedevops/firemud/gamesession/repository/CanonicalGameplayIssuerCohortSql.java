@@ -82,7 +82,9 @@ final class CanonicalGameplayIssuerCohortSql {
           // Before V1072 every region obligation used Human capture. Keep that frozen shape
           // and retain an explicit run-owned World source in every fixture cohort.
           + " - CASE WHEN to_jsonb(g)->>'world_source_kind' = 'HUMAN_CAPTURE'"
-          + " THEN ARRAY['world_source_kind'] ELSE ARRAY[]::text[] END)::text AS source_row_json"
+          + " THEN ARRAY['world_source_kind'] ELSE ARRAY[]::text[] END"
+          // V1076's placement selector belongs to movement, outside the issuer cohort.
+          + " - 'movement_placement_request')::text AS source_row_json"
           + " FROM game_session_canonical_binding_region_bridge_obligation g"
           + " WHERE g.inventory_revision <= ?"
           + ") captured_cohort ORDER BY source_kind COLLATE \"C\", source_key COLLATE \"C\"";

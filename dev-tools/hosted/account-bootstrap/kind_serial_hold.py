@@ -5,7 +5,7 @@ import socket
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from threading import Event, Timer
 
 from kind_application_owner import is_exact_terminal_evidence
@@ -34,6 +34,20 @@ def current_read_seconds(cap):
     if remaining <= 0:
         raise TerminalHoldUnavailable("native CURRENT read exceeded the fixture hold deadline")
     return min(cap, remaining)
+
+
+def parallel_current_reads(**reads):
+    """Collect independent owner facts under the caller's existing observation deadlines."""
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="fixture-owner-read") as workers:
+        pending = {
+            name: workers.submit(copy_context().run, read)
+            for name, read in reads.items()
+        }
+        try:
+            return {name: future.result() for name, future in pending.items()}
+        finally:
+            for future in pending.values():
+                future.cancel()
 
 
 def _serve_current(hold, connection, idle_seconds, deadline, **admission):
@@ -155,7 +169,7 @@ def serve_bound_until_terminal(
 def serve_late_pinned_installation(
     path, custody, artifact, *, operation_id, digest, verify_installation, verify_terminal,
     total_seconds=120, idle_seconds=5, after_terminal=None, after_receiver=None, terminal_deadline=False,
-    post_open_seconds=None,
+    post_open_seconds=None, before_publication=None,
 ):
     """Release World only after the independent installer seals the bound listener."""
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
@@ -186,6 +200,11 @@ def serve_late_pinned_installation(
             require_bound_listener()
 
         hold = custody.seal(operation_id, artifact, verify_current, installation_digest=digest)
+        # The bound listener and the exclusive installation are verified, but World
+        # has not received the late pin. Transfer cleanup custody before publishing,
+        # even if publication subsequently fails with an unknown outcome.
+        if before_publication is not None:
+            before_publication()
         pin_identity = publish_hold_digest(pin, digest)
 
         # An independently authenticated terminal result may end quarantine.

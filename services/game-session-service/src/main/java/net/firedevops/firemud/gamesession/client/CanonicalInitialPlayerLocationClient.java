@@ -20,6 +20,8 @@ import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEviden
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayActorOrigins;
+import net.firedevops.firemud.gamesession.service.GameplayRuntimeRoomIds;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalCurrentPlacedPlayerLocationResponse;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRegionResponse;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationResponse;
@@ -134,6 +136,42 @@ public final class CanonicalInitialPlayerLocationClient
                   .readInitialPlayerLocationRegion(request);
             });
     requireRegionResponse(request, response);
+    return response;
+  }
+
+  /** Reads the same actor's current World location, including after movement. */
+  public CanonicalCurrentPlacedPlayerLocationResponse readCurrentPlacedPlayerLocation(
+      CanonicalInitialPlayerLocationRequest request) {
+    requireNoAmbientSql("Current player location RPC requires no ambient SQL");
+    requireRequest(request);
+    if (request.getSerializedSize() > MAX_REGION_REQUEST_BYTES) {
+      throw new IllegalArgumentException("Current player location request exceeds its bound");
+    }
+    var response =
+        withPublishedInitializedStub(
+            "World current player location client is unavailable",
+            stub ->
+                stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .withMaxInboundMessageSize(MAX_REGION_RESPONSE_BYTES)
+                    .withMaxOutboundMessageSize(MAX_REGION_REQUEST_BYTES)
+                    .readCurrentPlacedPlayerLocation(request));
+    var target = request.getExpectedTarget();
+    var room = response.getRoomInstance();
+    if (response.getSchemaVersion() != 1
+        || !response.getUnknownFields().asMap().isEmpty()
+        || !request.getPlacementOperationUuid().equals(response.getPlacementOperationUuid())
+        || !request.getCharacterUuid().equals(response.getCharacterUuid())
+        || request.getActiveLifecycleEpoch() != response.getLifecycleEpoch()
+        || response.getLocationVersion() < 0
+        || !response.hasRoomInstance()
+        || !room.getUnknownFields().asMap().isEmpty()
+        || !target.getCanonicalTenantUuid().equals(room.getTenantId())
+        || !target.getGameInstanceId().equals(room.getGameInstanceId())
+        || !GameplayRuntimeRoomIds.isCanonical(room.getRoomInstanceId())) {
+      throw new IllegalStateException(
+          "World current location differs from the exact placement scope");
+    }
+    requireResponseUuid(response.getOperationalRegionUuid(), "operational_region_uuid");
     return response;
   }
 

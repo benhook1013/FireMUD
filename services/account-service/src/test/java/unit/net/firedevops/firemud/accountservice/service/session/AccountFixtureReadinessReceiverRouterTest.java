@@ -7,6 +7,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Status;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessReceiverInvocationPort.AuthenticatedAcceptance;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessReceiverInvocationPort.Invocation;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessReceiverInvocationPort.PodTarget;
@@ -40,6 +41,24 @@ class AccountFixtureReadinessReceiverRouterTest {
     doThrow(new ReceiverUnavailableException()).when(gameSession).requireAvailable();
     var router = new AccountFixtureReadinessReceiverRouter(account, gameSession);
     assertThatThrownBy(router::requireAvailable).isInstanceOf(ReceiverUnavailableException.class);
+  }
+
+  @Test
+  void namesTheFailedCallWithoutChangingTheFailure() {
+    var account = mock(AccountJwtReadinessReceiverInvocationPort.class);
+    var router =
+        new AccountFixtureReadinessReceiverRouter(
+            account, mock(AccountJwtReadinessReceiverInvocationPort.class));
+    var request = invocation("account-service");
+    var failure = new ReceiverUnavailableException();
+    failure.initCause(Status.DEADLINE_EXCEEDED.asRuntimeException());
+    when(account.invoke(request)).thenThrow(failure);
+
+    assertThatThrownBy(() -> router.invoke(request)).isSameAs(failure);
+    assertThat(AccountFixtureReadinessReceiverRouter.status(failure))
+        .isEqualTo("DEADLINE_EXCEEDED");
+    assertThat(AccountFixtureReadinessReceiverRouter.status(new ReceiverUnavailableException()))
+        .isEqualTo("ReceiverUnavailableException");
   }
 
   private static Invocation invocation(String validator) {

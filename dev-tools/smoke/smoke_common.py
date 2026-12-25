@@ -215,7 +215,7 @@ def wait_for_http_readiness(name, base_url, startup_wait_seconds, timeout_second
     raise RuntimeError(f"{name} readiness did not report UP at {readiness_url}")
 
 
-def run_command_plan(steps, executor, first_step_precondition=None):
+def run_command_plan(steps, executor, first_step_precondition=None, *, step_observer=None):
     for index, step in enumerate(steps):
         if len(step) == 3:
             line, expected_substrings, label = step
@@ -224,12 +224,25 @@ def run_command_plan(steps, executor, first_step_precondition=None):
             line, expected_substrings, label, timeout = step
         else:
             raise ValueError(f"Unsupported command-plan step: {step!r}")
+        execute = executor
         if index == 0 and first_step_precondition is not None:
             if line.strip().casefold() != "worlds" or label != "WORLDS":
                 raise ValueError("World discovery requires the command plan to begin with WORLDS")
-            first_step_precondition(line, expected_substrings, label, timeout)
+            execute = first_step_precondition
+        if step_observer is None:
+            execute(line, expected_substrings, label, timeout)
+            continue
+        started = time.monotonic()
+        try:
+            execute(line, expected_substrings, label, timeout)
+        except BaseException as primary:
+            try:
+                step_observer(label, "failed", round((time.monotonic() - started) * 1000))
+            except Exception as observer_error:  # noqa: BLE001 -- diagnostics must not replace the primary failure
+                primary.add_note(f"Step observer failed ({type(observer_error).__name__})")
+            raise
         else:
-            executor(line, expected_substrings, label, timeout)
+            step_observer(label, "passed", round((time.monotonic() - started) * 1000))
 
 
 def worlds_response_contains_selector(response, selector):
@@ -1096,6 +1109,7 @@ def send_websocket_command_and_expect(
 def run_websocket_command_plan(
     ws, steps, timeout_seconds, step_results=None, discovery_selector=None,
     discovery_response_contains_selector=worlds_response_contains_selector, cap_timeout=None,
+    *, step_observer=None,
 ):
     responses = []
 
@@ -1150,6 +1164,7 @@ def run_websocket_command_plan(
         steps,
         execute,
         first_step_precondition=(precondition if discovery_selector is not None else None),
+        step_observer=step_observer,
     )
     return responses
 
@@ -1206,6 +1221,8 @@ def run_websocket_smoke_session(
     discovery_selector=None,
     discovery_response_contains_selector=worlds_response_contains_selector,
     cap_timeout=None,
+    *,
+    step_observer=None,
 ):
     return run_transport_session(
         open_session,
@@ -1217,6 +1234,7 @@ def run_websocket_smoke_session(
             discovery_selector=discovery_selector,
             discovery_response_contains_selector=discovery_response_contains_selector,
             cap_timeout=cap_timeout,
+            step_observer=step_observer,
         ),
         session_label,
         retry_window_seconds=retry_window_seconds,

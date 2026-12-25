@@ -1,5 +1,7 @@
 import hashlib
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from unittest.mock import Mock, patch
 
@@ -17,6 +19,24 @@ ARTIFACT = b'{"disposableTest":true}\n'
 PIN = "sha256:" + hashlib.sha256(ARTIFACT).hexdigest()
 NS = "run-fixture"
 IMAGE = "example.invalid/fixture@" + PIN
+
+
+class ObservedLock:
+    """Report when enough callers have reached a lock; require_current notes its asking time before that."""
+
+    def __init__(self, lock, expected, reached):
+        self.lock, self.expected, self.reached = lock, expected, reached
+        self.count, self.count_lock = 0, threading.Lock()
+
+    def __enter__(self):
+        with self.count_lock:
+            self.count += 1
+            if self.count == self.expected:
+                self.reached.set()
+        return self.lock.__enter__()
+
+    def __exit__(self, *exc):
+        return self.lock.__exit__(*exc)
 
 
 class FixtureApplicationCustodyTest(unittest.TestCase):
@@ -165,6 +185,39 @@ class FixtureApplicationCustodyTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "operation failed"):
             custody.mutate_installation(fail)
         custody.seal("operation", ARTIFACT, lambda: None)
+
+    def test_queued_callers_share_only_a_complete_check_that_began_after_they_asked(self):
+        for fails in (False, True):
+            with self.subTest(fails=fails):
+                custody = FixtureInstallationCustody("run", PIN)
+                running, release, checks = threading.Event(), threading.Event(), []
+
+                def verify(*, events=(running, release), seen=checks, refuse=fails):
+                    seen.append(len(seen))
+                    if len(seen) == 2:
+                        events[0].set()
+                        self.assertTrue(events[1].wait(5))
+                    elif len(seen) == 3 and refuse:
+                        raise FixtureCustodyUnavailable("changed")
+
+                custody.seal("operation", ARTIFACT, verify)
+                with ThreadPoolExecutor(max_workers=4) as callers:
+                    first = callers.submit(custody.require_current)
+                    self.assertTrue(running.wait(5))
+                    registered = threading.Event()
+                    custody._lock = ObservedLock(custody._lock, 3, registered)
+                    try:
+                        queued = [callers.submit(custody.require_current) for _ in range(3)]
+                        self.assertTrue(registered.wait(5))
+                    finally:
+                        release.set()
+                    first.result(5)
+                    refused = [type(call.exception(5)) for call in queued]
+                self.assertEqual(len(checks), 3)
+                self.assertEqual(refused, [FixtureCustodyUnavailable if fails else type(None)] * 3)
+                if not fails:
+                    custody.require_current()
+                    self.assertEqual(len(checks), 4)
 
     def test_currentness_loss_quarantines_but_retains_exact_terminal_cleanup(self):
         custody = FixtureInstallationCustody("run", PIN)

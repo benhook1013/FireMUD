@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.BindableService;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
@@ -33,11 +34,16 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
+import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
+import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
+import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
@@ -62,6 +68,7 @@ import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionBinding
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.impl.DSL;
@@ -1092,6 +1099,88 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         java.util.Objects.requireNonNull(secondBinding, "secondBinding"));
   }
 
+  /** Runs the World movement check while the genuine region grant and its owner client are live. */
+  public static TwoBindingProof installAndBridgeTwoCandidates(
+      DSLContext dsl,
+      String redisHost,
+      int redisPort,
+      CanonicalInitialPlayerLocationRequest worldRequest,
+      CanonicalPlayableTarget currentTarget,
+      CanonicalInitialPlayerLocationRegionResolver worldRegionResolver,
+      CanonicalPreseededActorRuntimeReferenceClient entityReferenceClient,
+      SecondBinding secondBinding,
+      String namespace,
+      Consumer<LiveMovementDispatch> exerciseMovement)
+      throws Exception {
+    return installAndBridgeInternal(
+        dsl,
+        redisHost,
+        redisPort,
+        worldRequest,
+        currentTarget,
+        worldRegionResolver,
+        entityReferenceClient,
+        secondBinding,
+        null,
+        null,
+        existing -> {
+          var installation = existing.installation();
+          var status =
+              new CanonicalGameplayRegionRuntimeStatusRepository(dsl)
+                  .find(installation.source)
+                  .orElseThrow();
+          var service =
+              new CanonicalMovementDispatchReadGrpcService(
+                  namespace,
+                  new CanonicalMovementRootRepository(dsl),
+                  plan -> Optional.of(installation));
+          var retainedPlacement =
+              dsl.fetchSingle(
+                      "SELECT movement_placement_request"
+                          + " FROM game_session_canonical_binding_region_bridge_obligation WHERE transition_id = ?",
+                      existing.acknowledgement().obligation().transitionId())
+                  .get(0, byte[].class);
+          if (!java.util.Arrays.equals(retainedPlacement, worldRequest.toByteArray())) {
+            throw new IllegalStateException("Region acknowledgement lost the exact World selector");
+          }
+          final CanonicalInitialPlayerLocationRequest placement;
+          try {
+            placement = CanonicalInitialPlayerLocationRequest.parseFrom(retainedPlacement);
+          } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
+            throw new IllegalStateException("Retained World selector is unavailable", invalid);
+          }
+          exerciseMovement.accept(
+              new LiveMovementDispatch(
+                  service,
+                  placement,
+                  status.regionId(),
+                  status.regionEpoch(),
+                  status.executorFence().longValueExact()));
+        },
+        null);
+  }
+
+  public record LiveMovementDispatch(
+      BindableService service,
+      CanonicalInitialPlayerLocationRequest placement,
+      UUID regionId,
+      long regionEpoch,
+      long executorFence) {
+    public LiveMovementDispatch {
+      placement = copyPlacement(placement);
+    }
+
+    @Override
+    public CanonicalInitialPlayerLocationRequest placement() {
+      return copyPlacement(placement);
+    }
+
+    private static CanonicalInitialPlayerLocationRequest copyPlacement(
+        CanonicalInitialPlayerLocationRequest placement) {
+      return placement == null ? null : placement.toBuilder().build();
+    }
+  }
+
   private static TwoBindingProof installAndBridgeInternal(
       DSLContext dsl,
       String redisHost,
@@ -1260,6 +1349,9 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
           || status.lastCommittedTickId() != -1L
           || !"game-session-service".equals(status.ownerService())) {
         throw new IllegalStateException("Initial region SQL fence is not the expected live owner");
+      }
+      if (secondBinding != null) {
+        requireWorldMovementGrant(identity, installation, status.executorFence().longValueExact());
       }
       String initialMetaKey =
           CanonicalGameplayRegionRedisKeys.meta(
@@ -1946,7 +2038,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         && left.targetEvidence().equals(right.targetEvidence());
   }
 
-  /** Verifies the materialized bridge obligation appears exactly in the current issuer cohort. */
+  /** Verifies the issuer-owned fields of the materialized bridge in the current cohort. */
   private static void requireMaterializedBridgeCaptured(DSLContext dsl, UUID transitionId) {
     String exactRow =
         dsl.fetchSingle(
@@ -1954,7 +2046,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
                 SELECT (to_jsonb(g) - array_remove(ARRAY[
                     CASE WHEN entity_created_origin IS NULL THEN 'entity_created_origin' END,
                     CASE WHEN world_source_kind = 'HUMAN_CAPTURE' THEN 'world_source_kind' END
-                  ], NULL))::text
+                  ], NULL) - 'movement_placement_request')::text
                 FROM game_session_canonical_binding_region_bridge_obligation g
                 WHERE transition_id = ? AND bridge_operation_id IS NOT NULL
                 """,
@@ -2577,6 +2669,234 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
 
   private static byte[] ascii(String value) {
     return value.getBytes(StandardCharsets.US_ASCII);
+  }
+
+  private static void requireWorldMovementGrant(
+      CanonicalGameplayBindingIdentity identity,
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      long executorFence) {
+    var scope =
+        new MovementCommand(
+            identity.tenantId(),
+            identity.gameInstanceId(),
+            "current-world-movement",
+            identity.playableStateNamespaceId(),
+            identity.playableStateScope(),
+            identity.characterId());
+    var plan =
+        new CanonicalMovementPlan(
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            scope.namespaceId(),
+            scope.playableStateScope(),
+            scope.characterId(),
+            identity.regionId(),
+            identity.regionEpoch().longValueExact(),
+            executorFence,
+            scope.commandId(),
+            1,
+            0,
+            2);
+    installation.requireMovementExecutor(plan);
+    var stale =
+        new CanonicalMovementPlan(
+            plan.tenantId(),
+            plan.gameInstanceId(),
+            plan.namespaceId(),
+            plan.playableStateScope(),
+            plan.characterId(),
+            plan.regionId(),
+            plan.regionEpoch(),
+            Math.incrementExact(plan.executorFence()),
+            plan.commandId(),
+            plan.fromRoomId(),
+            plan.fromLocationVersion(),
+            plan.toRoomId());
+    try {
+      installation.requireMovementExecutor(stale);
+    } catch (IllegalStateException expected) {
+      return;
+    }
+    throw new IllegalStateException("Mismatched World movement executor fence was accepted");
+  }
+
+  /** Drives the same Game Session executor against the composed World owner. */
+  public static MovementReceipt executeMovement(
+      DSLContext dsl,
+      MovementCommand command,
+      Supplier<MovementRoute> planner,
+      MovementWorld world) {
+    var executor = new CanonicalMovementExecutor(new CanonicalMovementRootRepository(dsl));
+    var receipt =
+        executor.execute(
+            command.actor(),
+            () -> {
+              var route = planner.get();
+              return new CanonicalMovementPlan(
+                  command.tenantId(),
+                  command.gameInstanceId(),
+                  command.namespaceId(),
+                  command.playableStateScope(),
+                  command.characterId(),
+                  route.regionId(),
+                  route.regionEpoch(),
+                  route.executorFence(),
+                  command.commandId(),
+                  route.fromRoomId(),
+                  route.fromLocationVersion(),
+                  route.toRoomId());
+            },
+            new CanonicalMovementExecutor.World() {
+              @Override
+              public Optional<CanonicalMovementRootRepository.WorldReceipt> readReceipt(
+                  CanonicalMovementRootRepository.RetainedMove move) {
+                return world
+                    .readReceipt(new MovementRoot(move.plan(), move.root()))
+                    .map(MovementReceipt::toOwnerReceipt);
+              }
+
+              @Override
+              public CanonicalMovementRootRepository.WorldReceipt commit(
+                  CanonicalMovementRootRepository.RetainedMove move) {
+                return world.commit(new MovementRoot(move.plan(), move.root())).toOwnerReceipt();
+              }
+            });
+    return new MovementReceipt(
+        receipt.effectId(), receipt.requestDigest(), receipt.roomId(), receipt.locationVersion());
+  }
+
+  /** Reconstructs the original plan using the command actor alone after World has moved it. */
+  public static MovementRoot readMovementRoot(DSLContext dsl, MovementCommand command) {
+    var retained =
+        new CanonicalMovementRootRepository(dsl)
+            .readRetained(command.actor())
+            .orElseThrow(() -> new IllegalStateException("Retained Game Session root disappeared"));
+    return new MovementRoot(retained.plan(), retained.root());
+  }
+
+  public record MovementCommand(
+      UUID tenantId,
+      UUID gameInstanceId,
+      String commandId,
+      UUID namespaceId,
+      String playableStateScope,
+      UUID characterId) {
+    private CanonicalMovementRootRepository.CommandActor actor() {
+      return new CanonicalMovementRootRepository.CommandActor(
+          tenantId, gameInstanceId, commandId, namespaceId, playableStateScope, characterId);
+    }
+  }
+
+  public record MovementRoute(
+      UUID regionId,
+      long regionEpoch,
+      long executorFence,
+      long fromRoomId,
+      long fromLocationVersion,
+      long toRoomId) {}
+
+  public record MovementReceipt(
+      UUID effectId, String requestDigest, long roomId, long locationVersion) {
+    private CanonicalMovementRootRepository.WorldReceipt toOwnerReceipt() {
+      return new CanonicalMovementRootRepository.WorldReceipt(
+          effectId, requestDigest, roomId, locationVersion);
+    }
+  }
+
+  public interface MovementWorld {
+    Optional<MovementReceipt> readReceipt(MovementRoot root);
+
+    MovementReceipt commit(MovementRoot root);
+  }
+
+  public static final class RemoteMovementWorld implements MovementWorld, AutoCloseable {
+    private final CanonicalWorldMovementClient client;
+
+    public RemoteMovementWorld(
+        ServiceEndpointsProperties endpoints,
+        CommonGrpcClientProperties tls,
+        GrpcChannelFactory channels,
+        String namespace)
+        throws IOException {
+      client = new CanonicalWorldMovementClient(endpoints, tls, channels, namespace);
+      client.init();
+    }
+
+    public Optional<CanonicalWorldMovementRoute> readRoute(
+        CanonicalInitialPlayerLocationRequest placement, UUID expectedRegion, String direction) {
+      return client.readRoute(placement, expectedRegion, direction);
+    }
+
+    @Override
+    public Optional<MovementReceipt> readReceipt(MovementRoot root) {
+      return client.readReceipt(root.retained()).map(RemoteMovementWorld::fromOwnerReceipt);
+    }
+
+    @Override
+    public MovementReceipt commit(MovementRoot root) {
+      return fromOwnerReceipt(client.commit(root.retained()));
+    }
+
+    private static MovementReceipt fromOwnerReceipt(
+        CanonicalMovementRootRepository.WorldReceipt receipt) {
+      return new MovementReceipt(
+          receipt.effectId(), receipt.requestDigest(), receipt.roomId(), receipt.locationVersion());
+    }
+
+    @Override
+    public void close() throws IOException {
+      client.close();
+    }
+  }
+
+  public static final class MovementRoot {
+    private final CanonicalMovementPlan plan;
+    private final CanonicalMovementRootRepository.Root root;
+
+    private MovementRoot(CanonicalMovementPlan plan, CanonicalMovementRootRepository.Root root) {
+      this.plan = plan;
+      this.root = root;
+    }
+
+    private CanonicalMovementRootRepository.RetainedMove retained() {
+      return new CanonicalMovementRootRepository.RetainedMove(plan, root);
+    }
+
+    public UUID regionId() {
+      return plan.regionId();
+    }
+
+    public long regionEpoch() {
+      return plan.regionEpoch();
+    }
+
+    public long executorFence() {
+      return plan.executorFence();
+    }
+
+    public UUID effectId() {
+      return root.effectId();
+    }
+
+    public String requestDigest() {
+      return root.requestDigest();
+    }
+
+    public long fromRoomId() {
+      return plan.fromRoomId();
+    }
+
+    public long fromLocationVersion() {
+      return plan.fromLocationVersion();
+    }
+
+    public long toRoomId() {
+      return plan.toRoomId();
+    }
+
+    public boolean applied() {
+      return root.applied();
+    }
   }
 
   public record Proof(

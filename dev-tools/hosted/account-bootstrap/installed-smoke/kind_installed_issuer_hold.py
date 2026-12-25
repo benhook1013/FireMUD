@@ -7,6 +7,8 @@ import re
 import socket
 import stat
 import struct
+import sys
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +26,8 @@ _SCRIPT = "game-session-issuer-bootstrap-partition-build"
 _ISSUER = "firemud-account-service"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _NATIVE_ID = re.compile(r"[0-9a-f]{40}\Z")
+ISSUER_EXCHANGE_SECONDS = 240
+
 _COMPLETION_FILE = "qualified-completion-digest"
 _COMPLETION_COMMAND = "ISSUER-COMPLETE"
 _COMPLETION_MAX = 800
@@ -63,6 +67,7 @@ class IssuerCompletionHold:
         self.layout_digest = layout_digest
         self.witness_path = witness_path
         self.last_close = None
+        self.completed_close = None
 
     @property
     def uncertain(self):
@@ -77,8 +82,15 @@ class IssuerCompletionHold:
         fields = line.decode("ascii").removesuffix("\n").split(" ")
         _require(line.endswith(b"\n") and len(fields) == 11 and fields[0] == _COMPLETION_COMMAND)
         _, challenge, request, operation, epoch, anchor, layout, incarnation, partition, checkpoint, event = fields
-        _require(not self.uncertain and self.last_close is not None
-                 and challenge == self.last_close and re.fullmatch(r"[0-9a-f]{32}", challenge))
+        _require(not self.uncertain and re.fullmatch(r"[0-9a-f]{32}", challenge))
+        if challenge == self.completed_close:
+            # This only replays the acknowledgement of the immutable witness. The current
+            # issuer partition can legitimately differ from its original bootstrap baseline.
+            digest = issuer_completion_digest(self.capability_digest, fields[2:])
+            _require(read_issuer_completion(self.witness_path) == digest)
+            self.require_current()
+            return digest
+        _require(self.last_close is not None and challenge == self.last_close)
         # Any attempted completion of the exact closed scope consumes its challenge.
         # A refused or ambiguous retry must qualify a new scope and revalidate the original evidence.
         self.last_close = None
@@ -98,6 +110,7 @@ class IssuerCompletionHold:
             os.fsync(directory)
         finally:
             os.close(directory)
+        self.completed_close = challenge
         return digest
 
     def serve(self, connection, *, idle_seconds, stop_admission=None):
@@ -195,14 +208,13 @@ class IssuerDeploymentObservation:
                      self.ops_acl_digest, self.observed_config_digest, self.durable_probe_digest, self.registry_digest,
                  )))
 
-    def exact_bytes(self, run, namespace, capability, layout):
-        _require(layout == installed_issuer_layout(run, namespace, capability))
-        target = {
+    def deployment_evidence(self, registry_version):
+        return {
             "deploymentIdentity": self.deployment,
             "deploymentGeneration": str(self.generation),
             "canonicalNodeSet": sorted(m.pod_uid for m in self.members),
             "redisBuildIdentity": self.redis_image,
-            "luaScriptRegistryVersion": _REGISTRY,
+            "luaScriptRegistryVersion": registry_version,
             "luaScriptRegistryDigest": self.registry_digest,
             "startupState": "READY",
             "bootGeneration": _digest(_encode([m.redis_run_id for m in self.members])),
@@ -216,6 +228,9 @@ class IssuerDeploymentObservation:
                 [m.volume_uid, m.aof_device, m.aof_inode] for m in self.members
             ])),
         }
+
+    def exact_bytes(self, run, namespace, capability, layout):
+        _require(layout == installed_issuer_layout(run, namespace, capability))
         payload = {
             "schema": _SCHEMA,
             "runId": run,
@@ -224,7 +239,7 @@ class IssuerDeploymentObservation:
             "capabilitySha256": _digest(capability)[7:],
             "authorizedLayoutSha256": _digest(layout)[7:],
             "attestorBinding": "firemud-kind-run-owner:" + run,
-            "targetDeploymentEvidence": target,
+            "targetDeploymentEvidence": self.deployment_evidence(_REGISTRY),
             "coordOpsRoAclDigest": self.ops_acl_digest,
             "coordRedisConfigObservedDigest": self.observed_config_digest,
         }
@@ -235,7 +250,7 @@ class IssuerDeploymentObservation:
         return _encode(payload)
 
 
-def seal_issuer_hold(endpoint, *, read_current, run, namespace, capability, layout, witness_path=None):
+def seal_issuer_hold(endpoint, *, read_current, run, namespace, capability, layout, witness_path=None, window=None):
     """Bind an immutable transcript and reread the exact owner facts throughout each lease."""
     read_current = bind_post_open_owner_read(read_current)
     before = read_current()
@@ -250,7 +265,10 @@ def seal_issuer_hold(endpoint, *, read_current, run, namespace, capability, layo
     require_current()
     endpoint.publish_digest(digest)
     require_current()
-    hold = KindInstallationHold(contents, digest, require_current)
+    hold = KindInstallationHold(
+        contents, digest, require_current, diagnostic_scope="issuer", window=window,
+        require_local_current=None if window is None else bind_post_open_owner_read(endpoint.require_current),
+    )
     if witness_path is None:
         return hold
     capability_digest = _digest(capability)[7:]
@@ -262,7 +280,7 @@ def seal_issuer_hold(endpoint, *, read_current, run, namespace, capability, layo
 
 
 @contextmanager
-def serve_installed_issuer_hold(scope, owner, repo, root, require_custody):
+def serve_installed_issuer_hold(scope, owner, repo, root, require_custody, *, window=None):
     from kind_live_coordination_owner import read_installed_issuer_deployment
 
     certificate_scope = owner.protection.scope
@@ -271,11 +289,28 @@ def serve_installed_issuer_hold(scope, owner, repo, root, require_custody):
     registry = issuer_registry(repo / "services/game-session-service/src/main/resources")
     directory = root / "coordination-hold/issuer"
     directory.mkdir(mode=0o700)
+
     def read_current():
-        require_custody()
-        observation = read_installed_issuer_deployment(scope, owner, registry)
-        require_custody()
-        return observation
+        started = time.monotonic()
+        first_custody = deployment = None
+        try:
+            require_custody()
+            first_custody = time.monotonic()
+            observation = read_installed_issuer_deployment(scope, owner, registry)
+            deployment = time.monotonic()
+            require_custody()
+            return observation
+        finally:
+            ended = time.monotonic()
+            details = ""
+            if first_custody is not None and deployment is not None:
+                details = (
+                    f" custody_before_ms={int((first_custody - started) * 1000)}"
+                    f" deployment_ms={int((deployment - first_custody) * 1000)}"
+                    f" custody_after_ms={int((ended - deployment) * 1000)}"
+                )
+            print(f"Installed issuer owner recheck took {ended - started:.3f}s{details}",
+                  file=sys.stderr, flush=True)
 
     with private_coordination_socket(directory / "coordination.sock") as endpoint:
         hold = seal_issuer_hold(
@@ -286,6 +321,9 @@ def serve_installed_issuer_hold(scope, owner, repo, root, require_custody):
             capability=capability,
             layout=layout,
             witness_path=directory / _COMPLETION_FILE,
+            window=window,
         )
-        with serve_coordination_during_play(endpoint, hold, exchange_seconds=int(post_open_read_seconds(90))):
+        with serve_coordination_during_play(
+            endpoint, hold, exchange_seconds=int(post_open_read_seconds(ISSUER_EXCHANGE_SECONDS)),
+        ):
             yield

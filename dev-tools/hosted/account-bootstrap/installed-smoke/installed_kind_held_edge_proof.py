@@ -1,4 +1,4 @@
-"""Qualify held Gateway and TCP Proxy in a caller-owned, disposable Kind run.
+"""Qualify installed Gateway and TCP Proxy edges in a caller-owned, disposable Kind run.
 
 The invoking smoke gate supplies independently recorded Pod and container IDs,
 the disposable Kind kubeconfig/context, and the Telnet server CA and hostname.
@@ -21,11 +21,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import smoke_common as smoke
 from held_admission_qualification import (
     GATEWAY_CONTAINER_PROBE_SCRIPT,
     MAX_HTTP_RESPONSE_BYTES,
     QualificationFailure,
-    _http_request,
     parse_gateway_container_probe_output,
     validate_gateway_container_first_party_result,
     validate_out_of_service_response,
@@ -38,6 +38,8 @@ PROXY_CONTAINER = "tcp-proxy-service"
 LOOPBACK = "127.0.0.1"
 TELNET_PORT = 2323
 READINESS_URL = f"http://{LOOPBACK}:8080/actuator/health/readiness"
+PROTECTED_PROXY_READINESS_WAIT_SECONDS = 40
+POSITIVE_PLAYER_COMMAND_BUDGETS = {"LOGIN": 100, "JOIN": 65, "PLAY": 110}
 
 
 @dataclass(frozen=True)
@@ -267,13 +269,12 @@ def _readiness(kind: _Kind, pod: PodIdentity, container: str, component: str) ->
     return code
 
 
-def _proxy_readiness(kind: _Kind, port: int) -> tuple[int, bytes]:
-    if kind.cap_timeout is None:
-        status, _, body = _http_request(LOOPBACK, port, "GET", "/actuator/health/readiness", kind.timeout)
-        return status, body
-    # A socket inactivity timeout is not a total HTTP budget. Bound both the
-    # loopback-only request and the parent wait, with no curl config or proxy.
-    timeout = kind.read_seconds(kind.timeout)
+def _proxy_readiness(kind: _Kind, port: int, timeout: float | None = None) -> tuple[int, bytes]:
+    timeout = kind.timeout if timeout is None else timeout
+    # A socket inactivity timeout is not a total HTTP budget, even without an
+    # injected owner deadline. Bound both the loopback request and the parent
+    # wait, with no curl config or proxy.
+    timeout = kind.read_seconds(timeout)
     try:
         result = subprocess.run(
             [
@@ -291,6 +292,29 @@ def _proxy_readiness(kind: _Kind, port: int) -> tuple[int, bytes]:
     if result.returncode or not separator or not re.fullmatch(rb"[0-9]{3}", code) or len(body) > MAX_HTTP_RESPONSE_BYTES:
         raise QualificationFailure("TCP Proxy readiness returned a malformed or unsuccessful response")
     return int(code), body
+
+
+def _await_proxy_readiness(kind: _Kind, pod: PodIdentity) -> None:
+    """Let the pinned proxy observe the protected readiness publisher before LOGIN."""
+    deadline = time.monotonic() + kind.read_seconds(PROTECTED_PROXY_READINESS_WAIT_SECONDS)
+    with kind.proxy_forward(pod, 8080) as port:
+        while (remaining := deadline - time.monotonic()) > 0:
+            status, body = _proxy_readiness(kind, port, remaining)
+            if status == 200:
+                try:
+                    readiness = json.loads(body)
+                except (ValueError, UnicodeError) as exc:
+                    raise QualificationFailure("TCP Proxy positive readiness was malformed") from exc
+                if not isinstance(readiness, dict) or readiness.get("status") != "UP":
+                    raise QualificationFailure("TCP Proxy positive readiness was not UP")
+                if time.monotonic() >= deadline:
+                    break
+                kind.read_seconds(1)
+                return
+            validate_out_of_service_response(status, body, PROXY_CONTAINER, "trafficAdmissionReadiness")
+            if (remaining := deadline - time.monotonic()) > 0:
+                time.sleep(kind.read_seconds(min(0.25, remaining)))
+    raise QualificationFailure("Pinned TCP Proxy never reported UP before fresh Telnet LOGIN")
 
 
 def _telnet_denial(
@@ -369,3 +393,68 @@ def prove_held_edges(
     kind.check_pod(gateway, GATEWAY_CONTAINER)
     kind.read_seconds(timeout_seconds)
     return HeldEdgeObservation(gateway, tcp_proxy, gateway_status, proxy_status, trust, handshake, denial)
+
+
+def prove_open_telnet(
+    *,
+    kubeconfig: Path,
+    context: str,
+    tcp_proxy: PodIdentity,
+    telnet_ca_file: Path,
+    telnet_hostname: str,
+    selector: str,
+    username: str,
+    password: str,
+    timeout_seconds: int = 20,
+    cap_timeout=None,
+    step_results=None,
+    step_observer=None,
+) -> list[dict]:
+    """Prove the installed fixture's positive flow after its runtime and edge owners open."""
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 120:
+        raise QualificationFailure("Expected a Telnet probe timeout between one and 120 seconds")
+    if not telnet_hostname.strip() or not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+", selector):
+        raise QualificationFailure("Expected the Telnet TLS hostname and exact tenant/world selector")
+    if not telnet_ca_file.is_file():
+        raise QualificationFailure("Expected the pinned Telnet TLS CA file")
+
+    kind = _Kind(kubeconfig, context, timeout_seconds, cap_timeout=cap_timeout)
+    plan = smoke.canonical_fixture_play_steps(
+        username, password, selector, "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK",
+    )
+    plan = plan[1:]  # The positive receipt starts with LOGIN.
+    if step_results is None:
+        step_results = []
+
+    def execute(sock):
+        responses = []
+
+        def step(line, expected, label, timeout):
+            checks = [*expected, selector] if label == "WORLDS" else expected
+            budget = POSITIVE_PLAYER_COMMAND_BUDGETS.get(label, timeout or timeout_seconds)
+            response = smoke.send_telnet_command_and_expect(
+                sock, responses, line, checks, label, kind.read_seconds(budget),
+                drain_timeout=1.0 if label == "PLAY" else 0.25,
+                step_results=step_results, retry_upstream_failure=False,
+            )
+            kind.read_seconds(timeout_seconds)
+            status = ["OK", label]
+            if not any(row.split(maxsplit=2)[:2] == status for row in response.splitlines()):
+                raise QualificationFailure(f"Telnet did not return the {label} success status")
+            if label == "WORLDS" and not smoke.fixture_worlds_response_contains_selector(response, selector):
+                raise QualificationFailure("Telnet WORLDS did not list the exact installed fixture")
+
+        smoke.run_command_plan(plan, step, step_observer=step_observer)
+
+    _await_proxy_readiness(kind, tcp_proxy)
+    with kind.proxy_forward(tcp_proxy, TELNET_PORT) as port:
+        smoke.run_transport_session(
+            lambda: smoke.open_telnet_socket(
+                LOOPBACK, port, kind.read_seconds(timeout_seconds),
+                tls_enabled=True, tls_server_hostname=telnet_hostname, tls_ca_file=telnet_ca_file,
+            ),
+            execute,
+            "Installed TLS Telnet",
+        )
+    kind.read_seconds(timeout_seconds)
+    return step_results

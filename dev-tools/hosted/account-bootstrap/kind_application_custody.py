@@ -69,6 +69,8 @@ class FixtureInstallationCustody:
         self._world_hold: _GuardedHold | None = None
         self._post_open_world_active = False
         self._post_open_world_uncertain = False
+        self._current_checks_started = 0
+        self._current_check_passed = 0
 
     def mutate_installation(self, operation: Callable[[], object]) -> object:
         with self._lock:
@@ -127,14 +129,24 @@ class FixtureInstallationCustody:
                 self._post_open_world_active = False
 
     def require_current(self) -> None:
+        """Give every caller a complete check that began after it asked.
+
+        Checks run one at a time. Callers that queued behind a running check share the next one.
+        """
+        asked_after = self._current_checks_started
         with self._lock:
             _require(self._phase == "sealed" and self._verify_current is not None,
                      "installation is not held")
+            if self._current_check_passed > asked_after:
+                return
+            self._current_checks_started += 1
+            check = self._current_checks_started
             try:
                 self._verify_current()
             except Exception:
                 self._phase = "quarantined"
                 raise
+            self._current_check_passed = check
 
     def bind_initial_login_coordination(
         self,
@@ -173,7 +185,9 @@ class FixtureInstallationCustody:
             require_protection_current()
             digest = f"sha256:{hashlib.sha256(artifact).hexdigest()}"
             endpoint.publish_digest(digest)
-            hold = KindInstallationHold(artifact, digest, require_protection_current)
+            hold = KindInstallationHold(
+                artifact, digest, require_protection_current, diagnostic_scope="initial-login",
+            )
             self._coordination_hold = hold
             return _GuardedHold(hold, self._scope_lock)
 

@@ -1,8 +1,11 @@
 """Exercise the installed issuer hold's exact capability and current storage checks."""
 
 import hashlib
+import io
 import json
+import os
 import socket
+import struct
 import sys
 import tempfile
 import unittest
@@ -20,6 +23,7 @@ import kind_live_coordination_owner
 import kind_native_backing
 import kind_serial_hold
 from kind_installed_issuer_hold import (
+    IssuerCompletionHold,
     IssuerDeploymentObservation,
     IssuerStorageMember,
     issuer_completion_digest,
@@ -28,6 +32,7 @@ from kind_installed_issuer_hold import (
 )
 from kind_installed_issuer_layout import installed_issuer_layout
 from kind_login_coordination_hold import private_coordination_socket
+from kind_play_check_window import PlayCheckWindow
 
 
 def _uid(number):
@@ -158,6 +163,47 @@ class InstalledIssuerHoldTest(unittest.TestCase):
             self.assertEqual(len(failures), 1)
             self.assertEqual(calls, [10, 10, 10, 3])
 
+    def test_windowed_current_keeps_original_post_open_receiver_lifetime(self):
+        capability = b"exact installed capability"
+        layout = installed_issuer_layout("proof", "dev", capability)
+        for stopped in ("deadline", "receiver"):
+            with self.subTest(stopped=stopped), tempfile.TemporaryDirectory() as directory:
+                window = PlayCheckWindow(Path(directory))
+                endpoint = Mock()
+                read = Mock(return_value=_observation())
+                receiver = Mock(done=Mock(return_value=False))
+                clock = [0]
+                holds = []
+
+                def seal(_terminal, endpoint=endpoint, read=read, window=window, holds=holds):
+                    holds.append(seal_issuer_hold(
+                        endpoint, read_current=read, run="proof", namespace="dev",
+                        capability=capability, layout=layout, window=window,
+                    ))
+
+                with patch.object(kind_serial_hold.time, "monotonic", side_effect=lambda clock=clock: clock[0]):
+                    kind_serial_hold._check_post_open_clients(seal, None, 10, receiver, Mock())
+                    self.assertIsNone(kind_serial_hold.post_open_read_deadline())
+                    hold = holds[0]
+                    # A new receiver thread has no ambient context. Use the real
+                    # acquisition verifier and the held CURRENT command path.
+                    clock[0] = 7
+                    hold._require_sealed_current()
+                    window.open()
+                    reads, local = read.call_count, endpoint.require_current.call_count
+                    hold._verify_held_command(b"CURRENT")
+                    self.assertEqual(read.call_count, reads)
+                    self.assertEqual(endpoint.require_current.call_count, local + 1)
+
+                    if stopped == "deadline":
+                        clock[0] = 10
+                    else:
+                        receiver.done.return_value = True
+                    with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
+                        hold._verify_held_command(b"CURRENT")
+                    self.assertEqual(read.call_count, reads)
+                    self.assertEqual(endpoint.require_current.call_count, local + 1)
+
     def test_external_owner_reads_use_remaining_time_and_stop_when_expired(self):
         receiver = Mock()
         receiver.done.return_value = False
@@ -204,7 +250,7 @@ class InstalledIssuerHoldTest(unittest.TestCase):
                 digest = "sha256:" + "b" * 64
                 fields = [hold.request, _uid(50), "1", digest, hold.layout_digest, digest, digest, digest, "-"]
 
-                def exchange(challenge, command=None):
+                def exchange(challenge, command=None, *, drop_reply=False):
                     def serve():
                         with owner.listener.accept()[0] as remote:
                             hold.serve(remote, idle_seconds=2)
@@ -224,7 +270,7 @@ class InstalledIssuerHoldTest(unittest.TestCase):
                             else:
                                 client.sendall(("ISSUER-COMPLETE " + challenge + " "
                                                 + " ".join(command) + "\n").encode("ascii"))
-                                result = response.readline()
+                                result = None if drop_reply else response.readline()
                     thread.join(3)
                     self.assertFalse(thread.is_alive())
                     return result
@@ -245,18 +291,57 @@ class InstalledIssuerHoldTest(unittest.TestCase):
                 current = _observation()
                 self.assertEqual(exchange("4" * 32, fields), b"UNAVAILABLE\n")
                 self.assertEqual(exchange("5" * 32), b"OK CLOSE " + b"5" * 32 + b"\n")
-                self.assertEqual(exchange("5" * 32, fields), b"OK ISSUER-COMPLETE\n")
+                self.assertIsNone(exchange("5" * 32, fields, drop_reply=True))
                 expected = issuer_completion_digest(hashlib.sha256(capability).hexdigest(), fields)
                 self.assertEqual(read_issuer_completion(witness), expected)
+                self.assertEqual(exchange("5" * 32, fields), b"OK ISSUER-COMPLETE\n")
                 self.assertEqual(exchange("3" * 32), b"OK CLOSE " + b"3" * 32 + b"\n")
                 different = [*fields]
                 different[3] = "sha256:" + "c" * 64
+                self.assertEqual(exchange("5" * 32, different), b"UNAVAILABLE\n")
+                self.assertEqual(exchange("5" * 32, fields), b"OK ISSUER-COMPLETE\n")
                 self.assertEqual(exchange("3" * 32, different), b"UNAVAILABLE\n")
                 self.assertEqual(read_issuer_completion(witness), expected)
                 self.assertEqual(exchange("3" * 32, fields), b"UNAVAILABLE\n")
                 self.assertEqual(exchange("6" * 32), b"OK CLOSE " + b"6" * 32 + b"\n")
                 self.assertEqual(exchange("6" * 32, fields), b"OK ISSUER-COMPLETE\n")
                 self.assertEqual(read_issuer_completion(witness), expected)
+
+    def test_lost_completion_reply_replays_exact_immutable_witness(self):
+        digest = "sha256:" + "b" * 64
+        require_current = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            witness = Path(directory) / "qualified-completion-digest"
+            hold = IssuerCompletionHold(Mock(uncertain=False), require_current, "a" * 64,
+                                        _uid(49), digest, witness)
+            fields = [hold.request, _uid(50), "1", digest, digest, digest, digest, digest, "-"]
+
+            def exchange(challenge, *, lose_response=False, tuple_fields=fields):
+                connection = Mock()
+                connection.recv.return_value = b"I"
+                connection.getsockopt.return_value = struct.pack("3i", 1, os.getuid(), os.getgid())
+                connection.makefile.return_value = io.BytesIO(
+                    ("ISSUER-COMPLETE " + challenge + " " + " ".join(tuple_fields) + "\n").encode("ascii"))
+                if lose_response:
+                    connection.sendall.side_effect = OSError("response lost")
+                hold.serve(connection, idle_seconds=2)
+                return connection
+
+            hold.confirmed_close("1" * 32)
+            lost = exchange("1" * 32, lose_response=True)
+            lost.sendall.assert_any_call(b"OK ISSUER-COMPLETE\n")
+            expected = issuer_completion_digest("a" * 64, fields)
+            self.assertEqual(read_issuer_completion(witness), expected)
+            original = witness.stat()
+            different = [*fields]
+            different[3] = "sha256:" + "c" * 64
+            refused = exchange("1" * 32, tuple_fields=different)
+            refused.sendall.assert_called_once_with(b"UNAVAILABLE\n")
+            recovered = exchange("1" * 32)
+            recovered.sendall.assert_called_once_with(b"OK ISSUER-COMPLETE\n")
+            self.assertEqual(read_issuer_completion(witness), expected)
+            self.assertTrue(os.path.samestat(original, witness.stat()))
+            self.assertEqual(require_current.call_count, 2)
 
     def test_observer_requires_owner_completion_before_sql_and_matching_readback(self):
         capability = b"exact installed capability"

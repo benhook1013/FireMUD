@@ -19,10 +19,13 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.SSLContext;
+import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.boot.ssl.SslBundle;
 import org.springframework.boot.ssl.SslBundles;
 import org.springframework.boot.ssl.SslStoreBundle;
@@ -45,7 +48,11 @@ class AuthenticatedGameplayListenerConfigurationTest {
             new LoopbackMtlsTestPki.IdentitySpec(
                 "gateway", "spiffe://firemud/ns/test/sa/spring-cloud-gateway", false),
             new LoopbackMtlsTestPki.IdentitySpec(
+                "gateway-dev", "spiffe://firemud/ns/dev/sa/spring-cloud-gateway", false),
+            new LoopbackMtlsTestPki.IdentitySpec(
                 "wrong-service", "spiffe://firemud/ns/test/sa/account-service", false),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "wrong-service-dev", "spiffe://firemud/ns/dev/sa/account-service", false),
             new LoopbackMtlsTestPki.IdentitySpec(
                 "wrong-namespace", "spiffe://firemud/ns/other/sa/spring-cloud-gateway", false));
   }
@@ -74,7 +81,18 @@ class AuthenticatedGameplayListenerConfigurationTest {
     var factory = new TomcatServletWebServerFactory(0);
     config.authenticatedGameplayConnector(bundles, port, 0).customize(factory);
     var received = new AtomicInteger();
-    var filter = config.authenticatedGameplayPathFilter(port);
+    var beans = new StaticListableBeanFactory();
+    var owner = mock(InstalledFixtureFinalAdmission.class);
+    var worlds = mock(DirectTextWorldSelectionService.class);
+    when(owner.readyForFreshFixture(worlds)).thenReturn(true, false);
+    beans.addBean("owner", owner);
+    beans.addBean("worlds", worlds);
+    var filter =
+        config.authenticatedGameplayPathFilter(
+            port,
+            "dev",
+            beans.getBeanProvider(InstalledFixtureFinalAdmission.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class));
     var web =
         factory.getWebServer(context -> {
           var servlet =
@@ -110,6 +128,12 @@ class AuthenticatedGameplayListenerConfigurationTest {
       assertThat(call("wrong-service", port, "/ws/game/tcp").statusCode()).isEqualTo(403);
       assertThat(call("wrong-namespace", port, "/ws/game/tcp").statusCode()).isEqualTo(403);
       assertThat(call("gateway", port, "/actuator/health").statusCode()).isEqualTo(404);
+      String readiness = "/internal/gameplay/tcp/readiness";
+      assertThat(call("gateway", port, readiness).statusCode()).isEqualTo(404);
+      assertThat(call("wrong-service", port, readiness).statusCode()).isEqualTo(404);
+      assertThat(call("wrong-service-dev", port, readiness).statusCode()).isEqualTo(404);
+      assertThat(call("gateway-dev", port, readiness).statusCode()).isEqualTo(204);
+      assertThat(call("gateway-dev", port, readiness).statusCode()).isEqualTo(503);
       assertThatThrownBy(() -> call(null, port, "/ws/game/tcp"))
           .isInstanceOf(java.io.IOException.class);
       try (var publicClient = HttpClient.newHttpClient()) {

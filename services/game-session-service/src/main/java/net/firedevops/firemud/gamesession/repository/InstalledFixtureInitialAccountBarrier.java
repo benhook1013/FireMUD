@@ -3,9 +3,11 @@ package net.firedevops.firemud.gamesession.repository;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
@@ -85,6 +87,46 @@ public final class InstalledFixtureInitialAccountBarrier {
         "Installed fixture initial Account barrier was refused reason={}",
         ((CanonicalGameplayAccountInitialOpenProof.Refused) current).reason());
     return false;
+  }
+
+  /**
+   * Qualifies the already-installed INITIAL Account owner inside the checked PLAY window, before
+   * acquiring the original admission lease. This is read-only and retains no proof; FINAL still
+   * obtains its own current signed observations and SQL/Redis checks.
+   */
+  public void warmCurrentForPlay(
+      InitialGameplayLoginAttemptCoordinates original,
+      CanonicalGameplayLoginResult login,
+      CanonicalPlayableTarget target) {
+    var evidence = login.evidence();
+    if (!"dev".equals(target.targetNamespace())
+        || !original.requestId().equals(evidence.requestId())
+        || !original.callerContextId().equals(evidence.callerContextId())) {
+      throw new IllegalStateException("Exact installed INITIAL Account currentness unavailable");
+    }
+    long started = System.nanoTime();
+    var operation =
+        OperationDeadline.start(clock, Math.multiplyExact(evidence.expiresAtEpochSecond(), 1000L));
+    var proof =
+        currentOwner()
+            .verifyCurrentOpenForTarget(
+                evidence.accountId(),
+                target.canonicalTenantId(),
+                target.playableStateNamespaceId(),
+                clock,
+                operation);
+    // OPEN is retained target-scoped storage evidence. Its creation coordinates may belong
+    // to an earlier LOGIN; the current LOGIN was bound above, not by those historical fields.
+    if (!(proof instanceof CanonicalGameplayAccountInitialOpenProof.CurrentOpen current)
+        || !evidence.accountId().equals(current.accountId())
+        || !target.canonicalTenantId().equals(current.tenantId())
+        || !target.playableStateNamespaceId().equals(current.playableStateNamespaceId())
+        || operation.toGrpcDeadline(clock).isExpired()) {
+      throw new IllegalStateException("Exact installed INITIAL Account currentness unavailable");
+    }
+    LOG.info(
+        "Installed fixture initial Account prelease currentness verified elapsed_ms={}",
+        Duration.ofNanos(System.nanoTime() - started).toMillis());
   }
 
   CanonicalGameplayAccountInitialBarrierRedisOwner currentOwner() {

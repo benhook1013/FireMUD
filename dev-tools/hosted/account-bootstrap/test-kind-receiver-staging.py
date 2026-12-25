@@ -3,6 +3,7 @@
 import ast
 import hashlib
 import json
+import re
 import sys
 import unittest
 from copy import deepcopy
@@ -299,6 +300,31 @@ class ReadinessReceiptQueryTest(unittest.TestCase):
         self.assertIn("ORDER BY validator_id, token_profile, probe_kind", after.value)
 
 
+class ReadinessFailureDetailsTest(unittest.TestCase):
+    def test_only_bounded_fields_from_accounts_log_lines_are_kept(self):
+        root = Path(__file__).resolve().parents[3]
+        source = (Path(__file__).with_name("installed-smoke") / "kind_smoke_receivers.py").read_text()
+        selected = [node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "readiness_failure_details"]
+        namespace = {"re": re}
+        exec(compile(ast.Module(selected, []), "kind_smoke_receivers.py", "exec"), namespace)  # noqa: S102 - runs one pure helper from this repo
+        details = namespace["readiness_failure_details"]
+        delivery = "Installed readiness delivery failed phase=claim-delivery error=a.b.C$D"
+        probe = "Installed readiness probe failed validator=account-service status=DEADLINE_EXCEEDED elapsed_ms=15003"
+        self.assertEqual(
+            [line.removeprefix("Installed readiness ") for line in (probe, delivery)],
+            details(f"x {probe}\nsecret=1\ny {delivery}\nz {delivery} token=abc\n"),
+        )
+        # A reworded log line would silently lose the reason again.
+        service = root / "services/account-service/src/main/java/net/firedevops/firemud/accountservice/service/session"
+        for name, template in (
+            ("AccountInstalledFixtureReadiness", "Installed readiness delivery failed phase={} error={}"),
+            ("AccountFixtureReadinessReceiverRouter",
+             "Installed readiness probe failed validator={} status={} elapsed_ms={}"),
+        ):
+            self.assertIn(template, (service / f"{name}.java").read_text())
+
+
 class CatalogMarkerOrderingTest(unittest.TestCase):
     def test_same_private_mount_and_receiver_are_rechecked_before_marker(self):
         source = Path(__file__).with_name("installed-smoke") / "kind_smoke_receivers.py"
@@ -409,6 +435,8 @@ class CatalogMarkerOrderingTest(unittest.TestCase):
             "docker": ["docker"], "kube": ["kubectl"], "get": get, "run": run, "json": json,
             "hashlib": hashlib, "os": SimpleNamespace(getuid=lambda: 1000, environ={}),
             "issuer_bootstrap_enabled": False,
+            "initial_account_barrier_enabled": False, "original_new_enabled": False,
+            "final_admission_enabled": False,
             "time": SimpleNamespace(monotonic=lambda: 0), "sys": SimpleNamespace(stderr=None),
             "print": Mock(), "fixture": {"api_binding_digest": lambda _api: "fixture-binding"},
             "stage": object(), "jwks_uri": "fixture-jwks", "leaf_inputs": lambda _work: "fixture-leaf",

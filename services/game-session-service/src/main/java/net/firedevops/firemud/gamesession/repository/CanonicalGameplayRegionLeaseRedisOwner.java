@@ -105,6 +105,40 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           new RedisScriptDescriptor.KeySpec(
               "regionSessionBinding", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED));
 
+  private static final String MOVEMENT_SCHEMA = "gs_region_movement_pending/v1";
+  private static final List<String> MOVEMENT_ARGUMENTS =
+      List.of(
+          "schema",
+          "action",
+          "token",
+          "expectedRegionEpoch",
+          "currentFence",
+          "currentTokenCorrelation",
+          "initializationOperationId",
+          "preparationDigest",
+          "lastCommittedTickId",
+          "lastCommittedBatchId",
+          "durablePhase",
+          "batchId",
+          "tickId",
+          "originalFence",
+          "originalTokenCorrelation",
+          "effectId",
+          "requestDigest",
+          "effectCount",
+          "lastCommittedOriginalFence",
+          "lastCommittedOriginalTokenCorrelation",
+          "lastCommittedEffectId",
+          "lastCommittedRequestDigest",
+          "lastCommittedEffectCount",
+          "absoluteDeadlineMillis");
+  private static final List<RedisScriptDescriptor.KeySpec> MOVEMENT_KEYS =
+      List.of(
+          EXPECTED_KEYS.get(0),
+          EXPECTED_KEYS.get(1),
+          new RedisScriptDescriptor.KeySpec(
+              "regionPendingMovement", "tick:", RedisScriptDescriptor.HashTagDeclaration.REQUIRED));
+
   private final RedisClient redisClient;
   private final HandoffRedisDialer handoffDialer;
   private final RedisURI coordinationUri;
@@ -1067,6 +1101,226 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         durableOwner.leaseTokenCorrelation(),
         CanonicalGameplayRegionBindingBridgeProofs.redisReadbackDigest(
             durableOwner, runtimeEntityId, sessionId, bindingGeneration.toString()));
+  }
+
+  /** Exact atomic Redis observation against an independently retained SQL owner snapshot. */
+  enum PendingObservation {
+    ABSENT,
+    STAGED,
+    APPLIED
+  }
+
+  PendingObservation readMovementPending(
+      LeaseGrant grant,
+      CanonicalGameplayRegionRuntimeStatus status,
+      UUID initializationOperationId,
+      String preparationDigest,
+      CanonicalMovementBatchRepository.Snapshot snapshot) {
+    return movementPending(
+        "READ", grant, status, initializationOperationId, preparationDigest, snapshot);
+  }
+
+  /** SQL PREPARED must already be durable. This operation never dispatches the spatial effect. */
+  PendingObservation stageMovementPending(
+      LeaseGrant grant,
+      CanonicalGameplayRegionRuntimeStatus status,
+      UUID initializationOperationId,
+      String preparationDigest,
+      CanonicalMovementBatchRepository.Snapshot snapshot) {
+    return movementPending(
+        "STAGE", grant, status, initializationOperationId, preparationDigest, snapshot);
+  }
+
+  /** SQL COMMITTED must already be durable; only the actual live current grant can clear. */
+  PendingObservation cleanupCommittedMovement(
+      LeaseGrant grant,
+      CanonicalGameplayRegionRuntimeStatus status,
+      UUID initializationOperationId,
+      String preparationDigest,
+      CanonicalMovementBatchRepository.Snapshot snapshot) {
+    return movementPending(
+        "CLEANUP", grant, status, initializationOperationId, preparationDigest, snapshot);
+  }
+
+  private PendingObservation movementPending(
+      String action,
+      LeaseGrant grant,
+      CanonicalGameplayRegionRuntimeStatus status,
+      UUID initializationOperationId,
+      String preparationDigest,
+      CanonicalMovementBatchRepository.Snapshot snapshot) {
+    requireNoAmbientTransaction();
+    // Use the caller's frozen operation budget. Do not make a new per-stage deadline.
+    if (handoffClock == null
+        || grant == null
+        || status == null
+        || snapshot == null
+        || initializationOperationId == null
+        || preparationDigest == null
+        || !preparationDigest.matches("[0-9a-f]{64}")
+        || status.runOwnedFixture()) {
+      throw unavailable();
+    }
+    requireMovementGrantBackedStatus(grant, status);
+    var snapshotOwner = snapshot.owner();
+    if (snapshotOwner == null
+        || !snapshotOwner.tenantId().equals(status.tenantId())
+        || !snapshotOwner.gameInstanceId().equals(status.gameInstanceId())
+        || !snapshotOwner.regionId().equals(status.regionId())
+        || snapshotOwner.regionEpoch() != status.regionEpoch()
+        || !BigInteger.valueOf(snapshotOwner.executorFence()).equals(status.executorFence())
+        || !snapshotOwner.leaseTokenCorrelation().equals(status.leaseTokenCorrelation())
+        || !snapshotOwner.ownerService().equals(status.ownerService())
+        || !snapshotOwner.ownerInstanceId().equals(status.ownerInstanceId())) {
+      throw unavailable();
+    }
+    String floorBatch =
+        snapshot.lastCommittedBatchId() == null ? "" : snapshot.lastCommittedBatchId().toString();
+    if (snapshot.lastCommittedTickId() != status.lastCommittedTickId()
+        || !Objects.equals(
+            snapshot.lastCommittedBatchId() == null ? null : floorBatch,
+            status.lastCommittedTickBatchId())) {
+      throw unavailable();
+    }
+    var floor = snapshot.lastCommitted();
+    if (snapshot.lastCommittedTickId() == -1L) {
+      if (floor != null || snapshot.lastCommittedBatchId() != null) throw unavailable();
+    } else if (floor == null
+        || floor.state() != CanonicalMovementBatchRepository.State.COMMITTED
+        || !Objects.equals(floor.batchId(), snapshot.lastCommittedBatchId())
+        || floor.tickId() != snapshot.lastCommittedTickId()
+        || floor.originalFence() <= 0
+        || floor.originalTokenCorrelation() == null
+        || floor.effectId() == null
+        || floor.requestDigest() == null) {
+      throw unavailable();
+    }
+    var active = snapshot.active();
+    if (floor != null
+        && floor.cleared()
+            != (active == null
+                || active.state() != CanonicalMovementBatchRepository.State.COMMITTED)) {
+      throw unavailable();
+    }
+    if (active == null) {
+      if (!"READ".equals(action)) throw unavailable();
+    } else {
+      if (active.cleared()
+          || active.batchId() == null
+          || active.effectId() == null
+          || active.state() == null
+          || active.originalFence() <= 0
+          || active.originalTokenCorrelation() == null
+          || active.requestDigest() == null
+          || active.tickId() < 0) throw unavailable();
+      int comparison = status.executorFence().compareTo(BigInteger.valueOf(active.originalFence()));
+      if (comparison < 0
+          || (comparison == 0) != active.originalTokenCorrelation().equals(grant.tokenCorrelation())
+          || ("STAGE".equals(action)
+              && (active.state() != CanonicalMovementBatchRepository.State.PREPARED
+                  || comparison != 0))
+          || ("CLEANUP".equals(action)
+              && active.state() != CanonicalMovementBatchRepository.State.COMMITTED)) {
+        throw unavailable();
+      }
+    }
+    RedisScriptDescriptor descriptor = requireMovementDescriptor();
+    byte[][] keys = {
+      ascii(grant.key()),
+      ascii(
+          CanonicalGameplayRegionRedisKeys.meta(
+              grant.source.tenantId(), grant.source.gameInstanceId(), grant.source.regionId())),
+      ascii(
+          CanonicalGameplayRegionRedisKeys.pendingMovement(
+              grant.source.tenantId(), grant.source.gameInstanceId(), grant.source.regionId()))
+    };
+    byte[][] arguments = {
+      ascii(MOVEMENT_SCHEMA),
+      ascii(action),
+      ascii(grant.token),
+      ascii(Long.toString(grant.regionEpoch)),
+      ascii(status.executorFence().toString()),
+      ascii(grant.tokenCorrelation()),
+      ascii(initializationOperationId.toString()),
+      ascii(preparationDigest),
+      ascii(Long.toString(snapshot.lastCommittedTickId())),
+      ascii(floorBatch),
+      ascii(active == null ? "NONE" : active.state().name()),
+      ascii(active == null ? "" : active.batchId().toString()),
+      ascii(active == null ? "" : Long.toString(active.tickId())),
+      ascii(active == null ? "" : Long.toString(active.originalFence())),
+      ascii(active == null ? "" : active.originalTokenCorrelation()),
+      ascii(active == null ? "" : active.effectId().toString()),
+      ascii(active == null ? "" : active.requestDigest()),
+      ascii(active == null ? "" : "1"),
+      ascii(floor == null ? "" : Long.toString(floor.originalFence())),
+      ascii(floor == null ? "" : floor.originalTokenCorrelation()),
+      ascii(floor == null ? "" : floor.effectId().toString()),
+      ascii(floor == null ? "" : floor.requestDigest()),
+      ascii(floor == null ? "" : "1"),
+      ascii("0")
+    };
+    long result = executeInteger(scriptSource(descriptor), keys, arguments, true);
+    if (result == 1L && "READ".equals(action)) return PendingObservation.ABSENT;
+    if ((result == 2L && !"CLEANUP".equals(action)) || (result == 4L && "STAGE".equals(action)))
+      return PendingObservation.STAGED;
+    if ((result == 3L && !"STAGE".equals(action)) || (result == 5L && "CLEANUP".equals(action)))
+      return PendingObservation.APPLIED;
+    throw unavailable();
+  }
+
+  private static void requireMovementGrantBackedStatus(
+      LeaseGrant grant, CanonicalGameplayRegionRuntimeStatus status) {
+    if (!status.tenantId().equals(grant.source.tenantId())
+        || !status.gameInstanceId().equals(grant.source.gameInstanceId())
+        || !status.canonicalRegionId().equals(grant.source.canonicalRegionId())
+        || !status.regionId().equals(grant.source.regionId())
+        || status.lifecycleEpoch() != grant.source.lifecycleEpoch()
+        || status.lifecycleRowVersion() != grant.source.lifecycleRowVersion()
+        || !CanonicalGameplayRegionRuntimeStatusRepository.sameLifecycleRequestExceptReadRequestId(
+            status.lifecycleRequest(), grant.source.lifecycleRequest())
+        || !Objects.equals(status.captureId(), grant.source.captureId())
+        || !Objects.equals(status.graphSha256(), grant.source.graphSha256())
+        || !status.preparationInputDigest().equals(grant.source.preparationInputDigest())
+        || !status
+            .tenantRegionTag()
+            .equals(
+                CanonicalGameplayRegionRedisKeys.tenantRegionTag(
+                    grant.source.tenantId(),
+                    grant.source.gameInstanceId(),
+                    grant.source.regionId()))
+        || status.regionEpoch() != grant.regionEpoch
+        || !status.leaseTokenCorrelation().equals(grant.tokenCorrelation())
+        || !status.ownerService().equals(grant.ownerService)
+        || !status.ownerInstanceId().equals(grant.ownerInstanceId)
+        || status.paused()) {
+      throw unavailable();
+    }
+  }
+
+  private RedisScriptDescriptor requireMovementDescriptor() {
+    try {
+      RedisScriptDescriptor descriptor =
+          catalog.require(CanonicalGameplayRegionLeaseRedisScriptContribution.MOVEMENT_PENDING_ID);
+      if (!CanonicalGameplayRegionLeaseRedisScriptContribution.MOVEMENT_PENDING_ID.equals(
+              descriptor.scriptId())
+          || !CanonicalGameplayRegionLeaseRedisScriptContribution.MOVEMENT_PENDING_PATH.equals(
+              descriptor.resourcePath())
+          || !"game-session-service".equals(descriptor.owner())
+          || !PRINCIPAL.equals(descriptor.principal())
+          || descriptor.role() != RedisScriptDescriptor.RedisRole.COORDINATION
+          || descriptor.category() != RedisScriptDescriptor.ScriptCategory.TICK_LOCK
+          || !MOVEMENT_KEYS.equals(descriptor.keys())
+          || !MOVEMENT_ARGUMENTS.equals(
+              descriptor.arguments().stream()
+                  .map(RedisScriptDescriptor.ArgumentSpec::name)
+                  .toList())) {
+        throw unavailable();
+      }
+      return descriptor;
+    } catch (RuntimeException failure) {
+      throw unavailable(failure);
+    }
   }
 
   private long executeBinding(

@@ -23,14 +23,15 @@ from kind_endpoint_readback import _complete_items
 from kind_first_open_lifecycle import first_open_owner_families
 from kind_first_open_storage import FIRST_OPEN_DATABASE_ROLE, FIRST_OPEN_LIFECYCLE_PASSWORD, FIRST_OPEN_LIFECYCLE_ROLE
 from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_play_fixture
+from kind_live_coordination_owner import _api_client, read_current_kind_lists
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
-from kind_serial_hold import current_read_deadline, current_read_seconds, terminal_read_seconds
-from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_serial_hold import current_read_deadline, current_read_seconds, parallel_current_reads, terminal_read_seconds
+from kind_shared_backing import ACTOR_CAPABILITY_CLAIM, CATALOG_OUTPUT_CLAIM, ENTITY_WRITER_CLAIM
 from kind_smoke_catalog_provenance import write_catalog_provenance
 from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
 from kind_smoke_fence_http import read_fence_status
-from kind_smoke_scope import DOCKER_ARGV_PREFIX
+from kind_smoke_scope import ACTOR_OWNER_PATH, DOCKER_ARGV_PREFIX, ENTITY_WRITER_PATH
 from kind_world_socket_backing import (
     NODE_SOCKET_DIR,
     SOCKET_NAME,
@@ -38,9 +39,27 @@ from kind_world_socket_backing import (
     OwnerSocketWitness,
     verify_world_socket_backing,
 )
-from native_owner_migrations import first_open_migration_bindings
+from native_owner_migrations import GAME_LOGIC_MIGRATION_RECEIPT, first_open_migration_bindings
+from stage_game_logic import GAME_LOGIC, GAME_LOGIC_STAGE_RECEIPT
 
 _HELD_GRPC_SERVICES = ("account-service", "game-design-service", "game-session-service", "world-management-service")
+_WORLD_LIST_RESOURCES = {
+    "pods": ("v1", "Pod", "dev"),
+    "deployments": ("apps/v1", "Deployment", "dev"),
+    "replicasets": ("apps/v1", "ReplicaSet", "dev"),
+    "services": ("v1", "Service", "dev"),
+    "configmaps": ("v1", "ConfigMap", "dev"),
+    "secrets": ("v1", "Secret", "dev"),
+    "persistentvolumeclaims": ("v1", "PersistentVolumeClaim", "dev"),
+    "serviceaccounts": ("v1", "ServiceAccount", "dev"),
+    "roles": ("rbac.authorization.k8s.io/v1", "Role", "dev"),
+    "rolebindings": ("rbac.authorization.k8s.io/v1", "RoleBinding", "dev"),
+    "nodes": ("v1", "Node", None),
+    "persistentvolumes": ("v1", "PersistentVolume", None),
+    "namespaces": ("v1", "Namespace", None),
+    "clusterroles": ("rbac.authorization.k8s.io/v1", "ClusterRole", None),
+    "clusterrolebindings": ("rbac.authorization.k8s.io/v1", "ClusterRoleBinding", None),
+}
 
 
 def _read_current_kube_json(kube, *args):
@@ -59,16 +78,47 @@ def _read_current_resource_list(kube, resources):
     return _read_current_kube_json(kube, *resources, "-o", "json")
 
 
+def _read_current_world_objects(api, resources):
+    selections = [(resource, *_WORLD_LIST_RESOURCES[resource]) for resource in resources.split(",")]
+    paths = tuple(
+        f"/{'api' if version == 'v1' else 'apis'}/{version}"
+        f"{'/namespaces/dev' if namespace else ''}/{resource}"
+        for resource, version, _, namespace in selections
+    )
+    objects = []
+    for (_, version, kind, namespace), document in zip(selections, read_current_kind_lists(api, paths), strict=True):
+        members = _complete_items(document, version, f"{kind}List")
+        list_meta = document["metadata"]
+        remaining = list_meta.get("remainingItemCount", 0)
+        if list_meta.get("continue", "") != "" or type(remaining) is not int or remaining != 0:
+            raise ValueError("Installed World API read requires a complete list")
+        names = set()
+        for member in members:
+            metadata = member.get("metadata") if type(member) is dict else None
+            if (
+                type(metadata) is not dict
+                or type(metadata.get("name")) is not str or not metadata["name"] or metadata["name"] in names
+                or type(metadata.get("uid")) is not str or not metadata["uid"]
+                or metadata.get("namespace") != namespace
+                or member.get("apiVersion", version) != version
+                or member.get("kind", kind) != kind
+            ):
+                raise ValueError("Installed World API list member differs from its kind or scope")
+            names.add(metadata["name"])
+            objects.append({**member, "apiVersion": version, "kind": kind})
+    return objects
+
+
 def _read_owned_content(command):
     # Outside the serial CURRENT scope this retains the preflight timeout.
     return subprocess.check_output(command, timeout=current_read_seconds(15))
 
 
-def application_endpoint_witness(resource, services, pods, node):
+def application_endpoint_witness(resource, services, pods, node, *, workloads=_HELD_GRPC_SERVICES):
     """Pin the ready application endpoints used by first OPEN behind the fence."""
     slices = _complete_items(resource, "discovery.k8s.io/v1", "EndpointSliceList")
     witness = {}
-    for name in _HELD_GRPC_SERVICES:
+    for name in workloads:
         service = services[name]
         pod = pods[name]
         service_uid = service["metadata"]["uid"]
@@ -168,7 +218,8 @@ def _complete_with_held_client_check(serve, before_check_clients, after_terminal
 
 def hold_installed_world(
     repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None, held_login_storage=False,
-    issuer_backing=None, include_actor_placement=False,
+    issuer_backing=None, include_actor_placement=False, include_game_logic=False,
+    before_publication,
 ):
     """Use actual installed owner evidence from this fresh run through first OPEN."""
     scope = json.loads((root / "scope.json").read_bytes())
@@ -183,6 +234,7 @@ def hold_installed_world(
     if (home / "expected-digest").exists():
         raise RuntimeError("This run already issued an immutable World installation hold")
     kube = ["kubectl", "--kubeconfig", str(root / "kubeconfig"), "-n", "dev", "--request-timeout=8s"]
+    current_api = _api_client(kube, scope["cluster"], root)
     node_exec = [*DOCKER_ARGV_PREFIX, "exec", scope["containerId"]]
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     assert re.fullmatch(r"[0-9a-f]{40}", head)
@@ -202,6 +254,10 @@ def hold_installed_world(
         "spring-cloud-gateway",
         "tcp-proxy-service",
     }
+    held_grpc_services = _HELD_GRPC_SERVICES
+    if include_game_logic:
+        nonowners.add(GAME_LOGIC)
+        held_grpc_services = (*held_grpc_services, GAME_LOGIC)
     stage_paths = sorted(
         (*root.glob("authored-*.yaml"), *((root / "coordination").glob("authored-stage-*.yaml"))),
         key=lambda p: (p.stat().st_mtime_ns, str(p)),
@@ -251,23 +307,26 @@ def hold_installed_world(
             )
         return expected == live
 
-    def actual_objects(*, current_scope=False):
+    def actual_objects(*, current_scope=False, native_api=None):
         # The fixture administrator owns this one cluster. No returned payload is printed.
-        items = {}
-        for resources in (
-            (
-                "pods,deployments,replicasets,services,configmaps,secrets,persistentvolumeclaims,serviceaccounts,roles,rolebindings",
-            ),
-            ("nodes,persistentvolumes,namespaces,clusterroles,clusterrolebindings",),
-        ):
-            if current_scope:
-                # These existing GETs never mutate. Preserve the kube API cap
-                # and reap the local child when the owner has less time left.
-                observed = _read_current_resource_list(kube, resources)
-            else:
-                observed = read(*resources)
-            items.update({oid(x): x for x in observed["items"]})
-        return items
+        workload_resources = "pods,deployments,replicasets,services,configmaps"
+        namespace_resources = "secrets,persistentvolumeclaims,serviceaccounts,roles,rolebindings"
+        cluster_resources = "nodes,persistentvolumes,namespaces,clusterroles,clusterrolebindings"
+        if current_scope:
+            def read_group(resources):
+                if native_api is not None:
+                    return _read_current_world_objects(native_api, resources)
+                return _read_current_resource_list(kube, (resources,))["items"]
+
+            groups = parallel_current_reads(
+                workloads=lambda: read_group(workload_resources),
+                namespace=lambda: read_group(namespace_resources),
+                cluster=lambda: read_group(cluster_resources),
+            ).values()
+        else:
+            snapshots = (read(f"{workload_resources},{namespace_resources}"), read(cluster_resources))
+            groups = (snapshot["items"] for snapshot in snapshots)
+        return {oid(item): item for group in groups for item in group}
 
     @lru_cache(maxsize=32)
     def image_chain(root_digest):
@@ -409,9 +468,10 @@ def hold_installed_world(
             ]
             return pod
 
-        owner_pods = {
-            name: pod_for(name) for name in ("account-service", "game-session-service", "account-jwt-materializer")
-        }
+        materialized_workloads = ["account-service", "game-session-service", "account-jwt-materializer"]
+        if include_actor_placement:
+            materialized_workloads.append("entity-management-service")
+        owner_pods = {name: pod_for(name) for name in materialized_workloads}
         reference_fields = {
             "secret": ("Secret", "secretName"),
             "configMap": ("ConfigMap", "name"),
@@ -432,6 +492,14 @@ def hold_installed_world(
                 }:
                     # Retained in the exact authored Pod spec. The token is never read here.
                     continue
+                if (workload, mount["name"], kind) == ("entity-management-service", "temporary", "emptyDir"):
+                    if mount != {"name": "temporary", "mountPath": "/tmp"} or source[kind] != {
+                        "medium": "Memory", "sizeLimit": "32Mi",
+                    }:
+                        raise ValueError("Entity temporary mount differs from its bounded runtime scratch")
+                    continue
+                if kind not in reference_fields:
+                    raise ValueError(f"Unexpected installed mount source: {workload}/{mount['name']}/{kind}")
                 resource_kind, field = reference_fields[kind]
                 resource = (resource_kind, "dev", source[kind][field])
                 assert resource in lineage, f"Mounted input is absent from the owner roster: {workload}/{mount['name']}"
@@ -487,14 +555,34 @@ def hold_installed_world(
             f"{signer_location}/current.key": signer_digest,
         }
         assert mounted_file_digests(node_exec, files) == files
-        return {"sourceBacking": source_pin, "signerBacking": signer_pin, "signerKid": marker, "files": files}
+        observed = {"sourceBacking": source_pin, "signerBacking": signer_pin, "signerKid": marker, "files": files}
+        if include_actor_placement:
+            account_source_key = pod_mounts["account-service", source_mount]
+            assert account_source_key == ("ConfigMap", "dev", "account-authored-world-source")
+            account_source = items[account_source_key]
+            assert account_source["immutable"] is True and set(account_source["data"]) == {"source-receipt.json"}
+            assert digest(account_source["data"]["source-receipt.json"].encode()) == "sha256:" + expected_source
+            assert mounted_file_digests(pod_command("account-service"), [source_file])[source_file] == expected_source
+            assignments = backing("game-session-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM)
+            assert backing("entity-management-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM) == assignments
+            writer = backing("entity-management-service", ENTITY_WRITER_PATH, ENTITY_WRITER_CLAIM)
+            actor_claims = {ACTOR_CAPABILITY_CLAIM, ENTITY_WRITER_CLAIM}
+            actor_mounts = {(workload, path, resource[2]) for (workload, path), resource in pod_mounts.items()
+                            if resource[0] == "PersistentVolumeClaim" and resource[2] in actor_claims}
+            assert actor_mounts == {
+                ("game-session-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM),
+                ("entity-management-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM),
+                ("entity-management-service", ENTITY_WRITER_PATH, ENTITY_WRITER_CLAIM),
+            }
+            observed.update(actorAssignmentBacking=assignments, entityWriterBacking=writer)
+        return observed
 
     def observe_application_endpoints(items, lineage):
         by_uid = {obj["metadata"]["uid"]: obj for key, obj in items.items() if key[:2] == ("Pod", "dev")}
-        service_objects = {name: items[("Service", "dev", name)] for name in _HELD_GRPC_SERVICES}
-        selected_pods = {name: by_uid[lineage[("active", name)][0]] for name in _HELD_GRPC_SERVICES}
+        service_objects = {name: items[("Service", "dev", name)] for name in held_grpc_services}
+        selected_pods = {name: by_uid[lineage[("active", name)][0]] for name in held_grpc_services}
         slices = _read_current_kube_json(kube, "--raw", "/apis/discovery.k8s.io/v1/namespaces/dev/endpointslices")
-        return application_endpoint_witness(slices, service_objects, selected_pods, node)
+        return application_endpoint_witness(slices, service_objects, selected_pods, node, workloads=held_grpc_services)
 
     def catalog_backing(items, call=run):
         [pod] = [
@@ -600,22 +688,24 @@ def hold_installed_world(
         native = home / SOCKET_NAME
         local = (home.stat(), native.lstat())
         assert local[0].st_uid == local[1].st_uid == os.getuid()
+        args = ["stat", "-c", "%d:%i:%u:%a", "--"]
+        world_exec = kube + ["exec", "world-management-service", "--"]
+        observed = parallel_current_reads(
+            node=lambda: invoke(node_exec + args + [node_path, f"{node_path}/{socket}"]).splitlines(),
+            pod=lambda: invoke(world_exec + args + [WORLD_SOCKET_DIR, f"{WORLD_SOCKET_DIR}/{socket}"]).splitlines(),
+            uid=lambda: int(invoke(world_exec + ["id", "-u"]).strip()),
+        )
+        node_rows, pod_rows = observed["node"], observed["pod"]
+        assert node_rows == pod_rows
         quantities = []
-        for host_path, pod_path, original in zip(
-            (node_path, f"{node_path}/{socket}"),
-            (WORLD_SOCKET_DIR, f"{WORLD_SOCKET_DIR}/{socket}"),
-            local,
-            strict=True,
-        ):
-            args = ["stat", "-c", "%d:%i:%u:%a"]
-            row = invoke(node_exec + args + [host_path])
-            assert row == invoke(kube + ["exec", "world-management-service", "--"] + args + [pod_path])
-            dev, ino, uid, mode = row.decode().strip().split(":")
+        for row, original in zip(node_rows, local, strict=True):
+            dev, ino, uid, mode = row.decode().split(":")
             assert (int(ino), int(uid)) == (original.st_ino, os.getuid())
             quantities.append(((int(dev), int(ino)), int(mode, 8)))
         [(directory, directory_mode), (socket_identity, socket_mode)] = quantities
-        uid = int(invoke(kube + ["exec", "world-management-service", "--", "id", "-u"]).strip())
-        return OwnerSocketWitness(node_uid, directory, socket_identity, os.getuid(), directory_mode, socket_mode, uid)
+        return OwnerSocketWitness(
+            node_uid, directory, socket_identity, os.getuid(), directory_mode, socket_mode, observed["uid"],
+        )
 
     def pg(owner, statement, fields, *, restricted=False, read_only=True, deadline=None):
         if deadline is not None:
@@ -680,6 +770,18 @@ def hold_installed_world(
     operation = UUID(json.loads((root / "capability.json").read_bytes())["operationId"])
     live = actual_objects()
     lineage = installed_identity(live)
+    if include_game_logic:
+        game_logic_stage = json.loads((root / GAME_LOGIC_STAGE_RECEIPT).read_bytes())
+        migration = live[("ConfigMap", "dev", GAME_LOGIC + "-migration")]
+        assert (
+            lineage["active", GAME_LOGIC][:2] == (game_logic_stage["podUid"], game_logic_stage["containerId"])
+            and live["Pod", "dev", "postgres"]["metadata"]["uid"] == game_logic_stage["postgresPodUid"]
+            and migration["metadata"]["uid"] == game_logic_stage["migrationConfigMapUid"]
+            and migration["immutable"] is True
+            and migration["data"] == {
+                GAME_LOGIC_MIGRATION_RECEIPT: (root / GAME_LOGIC_MIGRATION_RECEIPT).read_text(),
+            }
+        ), "Game Logic startup evidence differs from the held roster"
     mounted_inputs = observe_materialized_inputs(live, lineage)
     ready_catalog, retained_catalog_backing = initial_catalog_readiness(live)
     live = actual_objects()
@@ -712,14 +814,28 @@ def hold_installed_world(
             time.sleep(0.25)
 
         def check_fence(*, current_scope=False):
-            def read_fence_object(item):
-                resources = item["kind"].lower(), item["metadata"]["name"]
-                if current_scope:
-                    return _read_current_resource_list(kube, resources)
-                return read(*resources)
+            policy, binding = fence
 
-            observed = tuple(read_fence_object(item) for item in fence)
-            verify_fence(fence, observed, *fence_identities, fence_probe(fence[0], current_scope=current_scope))
+            def read_fence_objects():
+                if current_scope:
+                    api = "/apis/admissionregistration.k8s.io/v1"
+                    return read_current_kind_lists(current_api, (
+                        f"{api}/validatingadmissionpolicies/{policy['metadata']['name']}",
+                        f"{api}/validatingadmissionpolicybindings/{binding['metadata']['name']}",
+                    ))
+                observed = parallel_current_reads(
+                    policy=lambda: read("validatingadmissionpolicy", policy["metadata"]["name"]),
+                    binding=lambda: read("validatingadmissionpolicybinding", binding["metadata"]["name"]),
+                )
+                return observed["policy"], observed["binding"]
+
+            observed = parallel_current_reads(
+                objects=read_fence_objects,
+                denied=lambda: fence_probe(policy, current_scope=current_scope),
+            )
+            verify_fence(
+                fence, observed["objects"], *fence_identities, observed["denied"],
+            )
 
         check_fence()
         observed = actual_objects()
@@ -829,32 +945,39 @@ def hold_installed_world(
         def verify_installation(artifact, path):
             assert path == home / SOCKET_NAME
             check_fence(current_scope=True)
-            observed = actual_objects(current_scope=True)
+            observed = actual_objects(current_scope=True, native_api=current_api)
             assert installed_identity(observed) == lineage, "Installed owner changed under the hold"
-            assert observe_application_endpoints(observed, lineage) == application_routes, (
-                "Installed application endpoints changed under the hold"
-            )
-            files = mounted_inputs["files"]
-            assert mounted_file_digests(node_exec, files, current_scope=True) == files, (
-                "Installed materialized inputs changed under the hold"
-            )
+
             def read_current_socket(node_uid, node_path, socket):
                 return observe_world_socket(node_uid, node_path, socket, current_scope=True)
 
-            witness = read_current_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
-            retained.setdefault("witness", witness)
-            verify_world_socket_backing(
-                namespace="dev",
-                node=node,
-                pins=pins,
-                namespace_read=observed[("Namespace", None, "dev")],
-                node_read=observed[("Node", None, node)],
-                pv_read=observed[("PersistentVolume", None, "dev-world-installation-hold")],
-                claim_read=observed[("PersistentVolumeClaim", "dev", "world-installation-hold")],
-                world_pod=observed[("Pod", "dev", "world-management-service")],
-                retained_witness=retained["witness"],
-                read_held_socket=read_current_socket,
+            if "witness" not in retained:
+                retained["witness"] = read_current_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
+
+            def verify_current_socket():
+                verify_world_socket_backing(
+                    namespace="dev",
+                    node=node,
+                    pins=pins,
+                    namespace_read=observed[("Namespace", None, "dev")],
+                    node_read=observed[("Node", None, node)],
+                    pv_read=observed[("PersistentVolume", None, "dev-world-installation-hold")],
+                    claim_read=observed[("PersistentVolumeClaim", "dev", "world-installation-hold")],
+                    world_pod=observed[("Pod", "dev", "world-management-service")],
+                    retained_witness=retained["witness"],
+                    read_held_socket=read_current_socket,
+                )
+
+            files = mounted_inputs["files"]
+            current = parallel_current_reads(
+                endpoints=lambda: observe_application_endpoints(observed, lineage),
+                mounted_digests=lambda: mounted_file_digests(node_exec, files, current_scope=True),
+                socket=verify_current_socket,
             )
+            assert current["endpoints"] == application_routes, (
+                "Installed application endpoints changed under the hold"
+            )
+            assert current["mounted_digests"] == files, "Installed materialized inputs changed under the hold"
             if not (root / "consumed-installation.json").exists():
                 (root / "consumed-installation.json").write_bytes(artifact)
 
@@ -917,11 +1040,13 @@ def hold_installed_world(
                 (manifest.input_stage,),
                 declared_bytes,
                 socket_path=home / SOCKET_NAME,
+                before_publication=before_publication,
                 operation_id=operation,
                 verify_installation=verify_installation,
                 read_first_open_sql=pg,
                 read_first_open_sql_until=lambda deadline, *args: pg(*args, deadline=deadline),
                 held_login_storage=held_login_storage,
+                positive_join_storage=include_actor_placement,
                 read_game_session_runtime_sql=lambda *args: pg(
                     *args, restricted=True, deadline=current_read_deadline(),
                 ),
@@ -932,6 +1057,7 @@ def hold_installed_world(
                 coordination_endpoint=coordination_endpoint,
                 read_coordination_owner=read_coordination_owner if coordinate is not None else None,
                 coordination_exchange_seconds=90,
+                post_open_seconds=480 if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true" else None,
                 termination_request_id=uuid4(),
                 execute_owner_sql=lambda *args: pg(*args, read_only=False),
                 placement_cleanup_result=placement_cleanup_results.append if include_actor_placement else None,
@@ -942,14 +1068,41 @@ def hold_installed_world(
                 return after_terminal(terminal) if after_terminal is not None else None
 
             from kind_installed_issuer_hold import serve_installed_issuer_hold
+            from kind_play_check_window import PlayCheckWindow
+
+            final_admission = os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL") == "true"
+            window = PlayCheckWindow(root) if final_admission else None
 
             # The ordinary Coordination owner was independently sealed before this callback.
             if native_coordination is None or issuer_backing is None:
                 raise RuntimeError("The issuer requires the held Coordination owner")
+
+            def serve_initial_account(scope, actor_grant):
+                from kind_initial_account_barrier_attestor import serve_installed_initial_account_observations
+
+                return serve_installed_initial_account_observations(
+                    scope, actor_grant, issuer_backing, native_coordination, repo, custody.require_current,
+                    window=window,
+                )
+
+            def serve_final_region(scope, actor_grant):
+                from kind_installed_region_hold import serve_installed_region_hold
+
+                return serve_installed_region_hold(
+                    scope, actor_grant, issuer_backing, native_coordination, repo, custody.require_current,
+                    window=window,
+                )
+
             with serve_installed_issuer_hold(
-                issuer_backing, native_coordination, repo, root, custody.require_current,
+                issuer_backing, native_coordination, repo, root, custody.require_current, window=window,
             ):
-                return after_terminal(terminal) if after_terminal is not None else None
+                if after_terminal is not None:
+                    if os.environ.get("FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER") == "true":
+                        if final_admission:
+                            return after_terminal(terminal, serve_initial_account, serve_final_region)
+                        return after_terminal(terminal, serve_initial_account)
+                    return after_terminal(terminal)
+                return None
 
         def record_termination(result):
             termination = {

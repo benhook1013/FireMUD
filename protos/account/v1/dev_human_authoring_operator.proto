@@ -1,0 +1,83 @@
+syntax = "proto3";
+
+package account.v1;
+option java_package = "net.firedevops.firemud.account.v1";
+option java_multiple_files = true;
+
+// Explicit private dedicated operator mTLS listener only. No credential is returned.
+service DevHumanAuthoringOperatorService {
+  rpc CreateTenant(DevHumanTenantRequest) returns (DevHumanTenantResponse);
+  rpc CreateInitialDraft(DevHumanInitialDraftRequest) returns (DevHumanInitialDraftResponse);
+  // After exact World target mount; never creates a Draft, grant or Version.
+  rpc DeliverInitialDraftSource(DevHumanDeliverInitialDraftSourceRequest)
+      returns (DevHumanDeliverInitialDraftSourceResponse);
+}
+
+// Repeated fields retain duplicate occurrence visibility. Human primary inputs are transient.
+message DevHumanPrimary {
+  repeated string request_id = 1;
+  repeated string caller_context_id = 2;
+  repeated string email = 3;
+  repeated string secret = 4;
+}
+message DevHumanTenantRequest {
+  repeated int32 schema_version = 1;
+  repeated DevHumanPrimary primary = 2;
+  repeated string reauthentication_secret = 3;
+  repeated string request_id = 4;
+  repeated string creation_operation_id = 5;
+  repeated string game_design_creation_request_id = 6;
+  repeated string policy_operation_id = 7;
+  repeated string reauthentication_request_id = 8;
+  repeated string expected_creator_account_id = 9;
+  repeated string source_game_tenant_key = 10;
+  repeated string name = 11;
+  repeated string description = 12; // zero occurrences is null
+  repeated string creator_party_id = 13;
+  repeated string consent_operation_id = 14;
+  repeated int32 consent_statement_version = 15;
+  repeated bool affirmative_consent = 16;
+  repeated string draft_operator_operation_id = 17;
+  repeated string draft_target_operation_id = 18;
+  repeated string draft_notes = 19;
+  repeated string source_registration_request_id = 20;
+  repeated string tenant_slug = 21;
+  repeated string world_slug = 22;
+  repeated string world_display_name = 23;
+}
+message DevHumanTenantResponse {
+  repeated int32 schema_version = 1;
+  repeated string creation_operation_id = 2;
+  repeated string state = 3;
+  // Exact canonical initial Draft request only for a real COMPLETED tenant; no bearer.
+  repeated bytes initial_draft_request = 4;
+}
+message DevHumanInitialDraftRequest {
+  repeated int32 schema_version = 1;
+  repeated DevHumanPrimary primary = 2;
+  repeated bytes initial_draft_request = 3;
+}
+message DevHumanInitialDraftResponse {
+  enum Refusal {
+    REFUSAL_UNSPECIFIED = 0;
+    NOT_APPLIED = 1;
+  }
+  repeated int32 schema_version = 1;
+  // Exactly one receipt OR one NOT_APPLIED refusal, never both.
+  // A refused original will never create a Draft; a new request needs new operation ids.
+  repeated bytes initial_draft_receipt = 2;
+  repeated Refusal refusal = 3;
+}
+
+
+// Explicit subsequent phase: the same actual human creator and exact committed receipt.
+// No caller-selected target or new owner identity; original delivery correlations are deterministic.
+message DevHumanDeliverInitialDraftSourceRequest {
+  repeated int32 schema_version = 1;
+  repeated DevHumanPrimary primary = 2;
+  repeated bytes initial_draft_receipt = 3;
+}
+message DevHumanDeliverInitialDraftSourceResponse {
+  repeated int32 schema_version = 1;
+  repeated bytes world_identity_receipt = 2;
+}

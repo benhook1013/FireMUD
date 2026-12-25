@@ -374,6 +374,57 @@ class SerialHoldTest(unittest.TestCase):
             self.assertFalse(path.exists())
 
 
+    def test_handoff_stays_before_publication_and_after_seal(self):
+        artifact = b"exact installed fixture"
+        digest = "sha256:" + sha256(artifact).hexdigest()
+        for phase in ("seal", "publish", "serve"):
+            with self.subTest(phase=phase), _socket_test_directory() as directory:
+                path = Path(directory).resolve() / "installation.sock"
+                pin = path.with_name("expected-digest")
+                path.touch()  # Inert listener backing; no socket or owner dispatch.
+                custody = FixtureInstallationCustody("run")
+                failure = ValueError("controlled " + phase + " failure")
+                seen = []
+
+                def verify_installation(*_args, pin=pin, seen=seen, phase=phase, failure=failure):
+                    self.assertFalse(pin.exists())
+                    seen.append("seal")
+                    if phase == "seal":
+                        raise failure
+
+                def handoff(pin=pin, seen=seen):
+                    self.assertFalse(pin.exists())
+                    seen.append("handoff")
+
+                def publish(*_args, seen=seen, phase=phase, failure=failure):
+                    self.assertEqual(seen, ["seal", "handoff"])
+                    seen.append("publish")
+                    if phase == "publish":
+                        raise failure
+
+                def serve(*_args, seen=seen, failure=failure, **_kwargs):
+                    seen.append("serve")
+                    raise failure
+
+                with (
+                    patch("kind_serial_hold.private_hold_socket", return_value=nullcontext(Mock())),
+                    patch("kind_serial_hold.publish_hold_digest", side_effect=publish),
+                    patch("kind_serial_hold.serve_bound_until_terminal", side_effect=serve),
+                    self.assertRaises(ValueError) as raised,
+                ):
+                    serve_late_pinned_installation(
+                        path, custody, artifact, operation_id="op", digest=digest,
+                        verify_installation=verify_installation, verify_terminal=Mock(),
+                        before_publication=handoff,
+                    )
+                if phase == "seal":
+                    self.assertEqual(seen, ["seal"])
+                    self.assertIs(raised.exception, failure)
+                else:
+                    self.assertEqual(seen, ["seal", "handoff", "publish"]
+                                     + (["serve"] if phase == "serve" else []))
+                    self.assertIs(raised.exception, failure)
+
     def test_post_receiver_owner_stage_stays_in_sealed_custody(self):
         artifact = b"exact installed fixture"
         digest = "sha256:" + sha256(artifact).hexdigest()

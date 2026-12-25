@@ -8,6 +8,8 @@ import net.firedevops.firemud.common.grpc.AbstractBlockingGrpcClient;
 import net.firedevops.firemud.common.grpc.BlockingGrpcStubCustomizer;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
+import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.common.security.GameplaySessionAttestationService;
 import net.firedevops.firemud.common.security.JwtClaims;
 import net.firedevops.firemud.entitymanagement.v1.ApplyActorConditionRequest;
@@ -46,8 +48,10 @@ import net.firedevops.firemud.gamelogic.v1.MoveResult;
 import net.firedevops.firemud.gamelogic.v1.PickupVisibleRoomItemRequest;
 import net.firedevops.firemud.gamelogic.v1.PingRequest;
 import net.firedevops.firemud.gamelogic.v1.PingResponse;
+import net.firedevops.firemud.gamelogic.v1.PlanCanonicalMoveRequest;
 import net.firedevops.firemud.gamelogic.v1.SendCommunicationRequest;
 import net.firedevops.firemud.gamelogic.v1.SendCommunicationResponse;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.service.GameplayAdmissionPointerSnapshots;
 import net.firedevops.firemud.gamesession.service.GameplayRuntimeRoomIds;
 import net.firedevops.firemud.gamesession.service.SessionContext;
@@ -199,6 +203,40 @@ public class GameLogicClient
             .setSessionAttestation(sessionAttestation(context, canonicalRoomId))
             .build();
     return callStub().resolveMove(request);
+  }
+
+  /** Sends an admitted movement route to the authenticated Game Logic planner. */
+  public long planCanonicalMove(String workloadNamespace, PlanCanonicalMoveRequest request) {
+    return planCanonicalMove(workloadNamespace, request, null);
+  }
+
+  /** Ordinary movement borrows the original operation cutoff; never renew the call budget. */
+  public long planCanonicalMove(
+      String workloadNamespace, PlanCanonicalMoveRequest request, OperationDeadline deadline) {
+    String peer = "spiffe://firemud/ns/" + workloadNamespace + "/sa/game-logic-service";
+    var movementStub = callStub();
+    if (deadline != null) {
+      if (deadline.isExpired())
+        throw new IllegalStateException("Movement operation deadline expired");
+      movementStub =
+          movementStub.withDeadline(
+              OperationDeadline.capGrpcDeadline(
+                  deadline.toGrpcDeadline(), CALL_DEADLINE_SECONDS, TimeUnit.SECONDS));
+    }
+    var response =
+        movementStub
+            .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
+            .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer))
+            .withMaxOutboundMessageSize(2048)
+            .withMaxInboundMessageSize(128)
+            .planCanonicalMove(request);
+    if (response.getSchemaVersion() != 1
+        || !response.getUnknownFields().asMap().isEmpty()
+        || response.getToRoomInstanceId() <= 0
+        || response.getToRoomInstanceId() != request.getRoute().getToRoomInstanceId()) {
+      throw new IllegalStateException("Game Logic changed the exact World movement destination");
+    }
+    return response.getToRoomInstanceId();
   }
 
   public QueryInventoryResponse queryInventory(SessionContext context) {

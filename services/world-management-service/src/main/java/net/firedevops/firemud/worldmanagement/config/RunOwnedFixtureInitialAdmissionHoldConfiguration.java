@@ -32,6 +32,7 @@ import net.firedevops.firemud.worldmanagement.v1.RunOwnedFixtureLookWorldService
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
 import org.jooq.DSLContext;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
@@ -162,7 +163,8 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
   @Bean
   @ConditionalOnProperty(name = "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT", havingValue = "true")
   BindableService installedFixtureLocation(
-      CanonicalInitialPlayerLocationManualFactory.Components components) {
+      @Qualifier("installedFixtureLocationComponents")
+          CanonicalInitialPlayerLocationManualFactory.Components components) {
     return () -> ServerInterceptors.intercept(components.service(), components.peerInterceptor());
   }
 
@@ -184,7 +186,8 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
   RunOwnedFixtureLookWorldGrpcService installedFixtureLookWorldGrpcService(
       WorldCanonicalInstanceLifecycleReadRepository lifecycle,
       RoomService rooms,
-      CanonicalInitialPlayerLocationManualFactory.Components components,
+      @Qualifier("installedFixtureLocationComponents")
+          CanonicalInitialPlayerLocationManualFactory.Components components,
       Environment environment,
       @Value("${firemud.grpc.workload-namespace:}") String namespace,
       @Value("${FIREMUD_SMOKE_GAME_LOGIC_LEAF_SHA256:}") String gameLogicLeaf) {

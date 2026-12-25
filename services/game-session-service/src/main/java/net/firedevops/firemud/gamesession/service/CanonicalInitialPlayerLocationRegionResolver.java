@@ -70,6 +70,15 @@ public final class CanonicalInitialPlayerLocationRegionResolver {
     return new ResolvedRegion(observed, current);
   }
 
+  /** Reads live region assignment independently of the actor's original or current room. */
+  public CanonicalRegionBootstrapAssignmentResolver.Assignment resolveCurrentRegion(
+      WorldCanonicalInstanceLifecycleEvidence.Request request,
+      UUID canonicalRegionId,
+      Deadline operationDeadline) {
+    return lifecycleResolver.resolve(
+        request, canonicalRegionId, Objects.requireNonNull(operationDeadline, "operationDeadline"));
+  }
+
   private ResolvedRegion resolveFixture(
       CanonicalInitialPlayerLocationRequest request,
       CanonicalInitialPlayerLocationRegionResponse observed,

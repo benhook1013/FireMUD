@@ -1,10 +1,12 @@
 """Private local transport for a run owner's already-sealed installation."""
 
 import hashlib
+import logging
 import os
 import re
 import socket
 import stat
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -14,6 +16,7 @@ MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
 _MAX_ACQUIRE_BYTES = 16
 _MAX_COMMAND_BYTES = len(b"CURRENT ") + 32 + 1
 _SCOPED_COMMAND = re.compile(rb"(CURRENT|CLOSE) ([0-9a-f]{32})\n")
+_LOG = logging.getLogger(__name__)
 
 
 def _scoped_command(line):
@@ -72,13 +75,20 @@ class KindInstallationHold:
     remains a separate owner decision based on exact terminal evidence.
     """
 
-    def __init__(self, artifact: bytes, expected_digest: str, require_sealed_current):
+    def __init__(self, artifact: bytes, expected_digest: str, require_sealed_current, *, diagnostic_scope=None,
+                 window=None, require_local_current=None):
         if not 0 < len(artifact) <= MAX_ARTIFACT_BYTES:
             raise ValueError("installation artifact is outside the bounded size")
         if f"sha256:{hashlib.sha256(artifact).hexdigest()}" != expected_digest:
             raise ValueError("installation artifact differs from its owner pin")
+        if (window is None) != (require_local_current is None):
+            raise ValueError("a check window needs its local currentness check")
         self._artifact = bytes(artifact)
         self._require_sealed_current = require_sealed_current
+        self._diagnostic_scope = diagnostic_scope
+        # With a window, complete checks bracket the scope and CURRENT is a local check.
+        self._window = window
+        self._require_local_current = require_local_current
         self._lock = Lock()
         self._uncertain = False
 
@@ -87,6 +97,15 @@ class KindInstallationHold:
         """Report an issued exchange that ended without confirmed release."""
         with self._lock:
             return self._uncertain
+
+    def _verify_held_command(self, command):
+        if self._window is None:
+            self._require_sealed_current()
+        elif command == b"CLOSE":
+            self._window.close(self._require_sealed_current)
+        else:
+            self._require_local_current()
+            self._window.require_open()
 
     def serve(self, connection: socket.socket, *, idle_seconds: float = 120, stop_admission=None, on_close=None) -> None:
         """Handle one exchange. Interrupted issued scopes quarantine this owner."""
@@ -100,10 +119,13 @@ class KindInstallationHold:
                 return
             issued = False
             closed = False
+            phase = "read-acquire"
+            started = time.monotonic()
             try:
                 if requests.readline(_MAX_ACQUIRE_BYTES) != b"ACQUIRE\n":
                     connection.sendall(b"UNAVAILABLE\n")
                     return
+                phase = "verify-acquire"
                 self._require_sealed_current()
                 # This read is the admission decision for a fresh scope, not
                 # for CURRENT/CLOSE on one that the receiver already holds.
@@ -111,20 +133,32 @@ class KindInstallationHold:
                     connection.sendall(b"UNAVAILABLE\n")
                     return
                 issued = True
+                if self._window is not None:
+                    self._window.open()
+                phase = "reply-acquire"
                 connection.sendall(f"OK {len(self._artifact)}\n".encode("ascii") + self._artifact)
                 while True:
+                    phase = "read-held-command"
                     scoped = _scoped_command(requests.readline(_MAX_COMMAND_BYTES + 1))
                     if scoped is None:
                         return
                     command, exchange_id = scoped
-                    self._require_sealed_current()
+                    phase = f"verify-{command.decode('ascii').lower()}"
+                    self._verify_held_command(command)
+                    phase = f"reply-{command.decode('ascii').lower()}"
                     connection.sendall(b"OK " + command + b" " + exchange_id + b"\n")
                     if command == b"CLOSE":
                         closed = True
                         if on_close is not None:
                             on_close(exchange_id.decode("ascii"))
                         return
-            except Exception:  # noqa: BLE001 -- verifier failure denies the handle without leaking its inputs
+            except Exception as failure:  # noqa: BLE001 -- verifier failure denies the handle without leaking its inputs
+                if self._diagnostic_scope is not None:
+                    _LOG.warning(
+                        "Installed owner hold scope=%s phase=%s error=%s issued=%s elapsed_ms=%d",
+                        self._diagnostic_scope, phase, type(failure).__name__, issued,
+                        int((time.monotonic() - started) * 1000),
+                    )
                 try:
                     connection.sendall(b"UNAVAILABLE\n")
                 except OSError:
@@ -132,3 +166,5 @@ class KindInstallationHold:
             finally:
                 if issued and not closed:
                     self._uncertain = True
+                    if self._window is not None:
+                        self._window.abandon()

@@ -8,6 +8,8 @@ import java.util.Optional;
 import java.util.Set;
 import net.firedevops.firemud.common.smoke.RunOwnedFixtureOwnerHoldClient;
 import net.firedevops.firemud.common.smoke.RunOwnedFixtureOwnerHoldClient.HeldRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
@@ -16,6 +18,8 @@ import tools.jackson.databind.json.JsonMapper;
 /** Uses the disposable installation owner's continuously held Coordination lease. */
 public final class KindInitialGameplayLoginCoordinationQualification
     implements InitialGameplayLoginCoordinationQualification {
+  private static final Logger LOG =
+      LoggerFactory.getLogger(KindInitialGameplayLoginCoordinationQualification.class);
   private static final int MAX_LEASE_BYTES = 2048;
   // The disposable Coordination owner checks both Kubernetes and native Redis on every exchange.
   private static final Duration OWNER_EXCHANGE_TIMEOUT = Duration.ofSeconds(10);
@@ -50,20 +54,28 @@ public final class KindInitialGameplayLoginCoordinationQualification
   public Optional<Lease> acquire(String globalFamilyScope, String protectedBindingId) {
     if (!InitialGameplayLoginContextRedisKeys.FAMILY_SCOPE.equals(globalFamilyScope)
         || !bindingId.equals(protectedBindingId)) {
+      LOG.warn("Installed initial LOGIN owner refused the requested scope");
       return Optional.empty();
     }
+    String phase = "acquire";
     try {
       HeldRecord held = owner.acquire();
       try {
+        phase = "verify-record";
         long fence = verifiedFence(held.exactRecordBytes(), globalFamilyScope);
+        phase = "confirm-current";
         held.requireCurrent();
         return Optional.of(new HeldLease(held, globalFamilyScope, bindingId, fence));
       } catch (IOException | RuntimeException refused) {
         try (held) {
-          return Optional.empty();
+          throw refused;
         }
       }
     } catch (IOException | RuntimeException refused) {
+      LOG.warn(
+          "Installed initial LOGIN owner exchange failed phase={} type={}",
+          phase,
+          refused.getClass().getSimpleName());
       return Optional.empty();
     }
   }

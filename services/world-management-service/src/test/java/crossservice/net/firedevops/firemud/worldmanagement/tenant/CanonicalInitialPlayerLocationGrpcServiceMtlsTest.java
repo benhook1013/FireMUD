@@ -223,7 +223,7 @@ class CanonicalInitialPlayerLocationGrpcServiceMtlsTest {
   }
 
   @Test
-  void bothRpcMethodsRequireTheExactSameNamespaceGameSessionCertificate(@TempDir Path temporary)
+  void allRpcMethodsRequireTheExactSameNamespaceGameSessionCertificate(@TempDir Path temporary)
       throws Exception {
     var pki =
         LoopbackMtlsTestPki.create(
@@ -250,6 +250,7 @@ class CanonicalInitialPlayerLocationGrpcServiceMtlsTest {
         .thenThrow(Status.NOT_FOUND.withDescription("secret Entity absence").asRuntimeException());
     when(service.read(any())).thenReturn(Optional.of(retained), Optional.empty());
     when(service.readRegion(any())).thenReturn(Optional.empty());
+    when(service.readCurrentPlacedLocation(any())).thenReturn(Optional.empty());
     Server server = startServer(pki, service);
     try {
       ManagedChannel channel = channel(pki, "game-session", server.getPort());
@@ -276,6 +277,11 @@ class CanonicalInitialPlayerLocationGrpcServiceMtlsTest {
             .satisfies(failure ->
                 assertThat(Status.fromThrowable(failure).getCode())
                     .isEqualTo(Status.Code.NOT_FOUND));
+        assertThatThrownBy(() -> stub.readCurrentPlacedPlayerLocation(request))
+            .isInstanceOfSatisfying(
+                StatusRuntimeException.class,
+                failure ->
+                    assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.NOT_FOUND));
         assertThatThrownBy(() -> stub.placeInitialPlayer(request))
             .isInstanceOf(StatusRuntimeException.class)
             .satisfies(failure -> {
@@ -306,6 +312,9 @@ class CanonicalInitialPlayerLocationGrpcServiceMtlsTest {
             .read(CanonicalInitialPlayerLocationGrpcCodec.fromRequest(request));
         verify(service)
             .readRegion(CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(request));
+        verify(service)
+            .readCurrentPlacedLocation(
+                CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(request));
 
         assertThatThrownBy(() ->
                 stub.placeInitialPlayer(CanonicalInitialPlayerLocationRequest.getDefaultInstance()))
@@ -323,13 +332,14 @@ class CanonicalInitialPlayerLocationGrpcServiceMtlsTest {
           var stub =
               CanonicalInitialPlayerLocationServiceGrpc.newBlockingStub(rejectedPeerChannel)
                   .withDeadlineAfter(10, TimeUnit.SECONDS);
-          for (int method : new int[] {0, 1, 2}) {
+          for (int method : new int[] {0, 1, 2, 3}) {
             assertThatThrownBy(
                     () -> {
                       switch (method) {
                         case 0 -> stub.placeInitialPlayer(request());
                         case 1 -> stub.readInitialPlayerLocation(request());
-                        default -> stub.readInitialPlayerLocationRegion(request());
+                        case 2 -> stub.readInitialPlayerLocationRegion(request());
+                        default -> stub.readCurrentPlacedPlayerLocation(request());
                       }
                     })
                 .isInstanceOf(StatusRuntimeException.class)

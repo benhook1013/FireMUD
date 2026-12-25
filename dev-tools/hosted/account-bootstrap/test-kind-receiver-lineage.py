@@ -25,7 +25,7 @@ from kind_receiver_deployments import (
     build_receiver_deployments,
     stage_protected_pod_uid,
 )
-from kind_receiver_lineage import ReceiverPin, verify_receiver_lineages
+from kind_receiver_lineage import ReceiverPin, account_database_reference, verify_receiver_lineages
 
 
 def object_(kind, api, name, uid, namespace=None):
@@ -111,6 +111,38 @@ class FixtureReceiverTest(unittest.TestCase):
 
         self.assertEqual(self.verify(witness).pods, {name: pin.pods for name, pin in self.pins.items()})
         self.assertEqual(calls, [("ns", "node", frozenset(("deployment-1", "deployment-2")))] * 2)
+
+    def test_installed_account_requires_exact_database_secret_reference_at_every_level(self):
+        self.use_installed_namespace()
+        name = "account-service"
+        deployment, replica_set, (pod,) = self.observed[name]
+        specs = (deployment["spec"]["template"]["spec"], replica_set["spec"]["template"]["spec"], pod["spec"])
+        reference = account_database_reference()
+        for spec in specs:
+            spec["containers"][0]["env"].append(deepcopy(reference))
+        self.pins[name] = replace(self.pins[name], account_database_credential=True)
+        self.verify(lambda *_: True)
+
+        for spec in specs:
+            entry = spec["containers"][0]["env"][-1]
+            entry["valueFrom"]["secretKeyRef"]["name"] = "substituted-account-secret"
+            with self.assertRaises(ValueError):
+                self.verify(lambda *_: True)
+            spec["containers"][0]["env"][-1] = deepcopy(reference)
+            entry = spec["containers"][0]["env"][-1]
+            entry["valueFrom"]["secretKeyRef"]["key"] = "substituted-key"
+            with self.assertRaises(ValueError):
+                self.verify(lambda *_: True)
+
+            env = spec["containers"][0]["env"]
+            env[-1] = {"name": reference["name"], "value": "fixture-literal"}
+            with self.assertRaises(ValueError):
+                self.verify(lambda *_: True)
+            env.pop()
+            with self.assertRaises(ValueError):
+                self.verify(lambda *_: True)
+            env.append(deepcopy(reference))
+        self.verify(lambda *_: True)
 
     def test_receiver_cannot_use_the_other_replicaset_name_with_its_own_uid(self):
         other_rs = self.observed["account-service"][1]["metadata"]
@@ -380,7 +412,11 @@ class FixtureReceiverTest(unittest.TestCase):
             self.verify(lambda *_: True)
         entries[-1] = first_open_database_reference()
 
-        from kind_installed_issuer_layout import issuer_database_reference
+        from kind_installed_issuer_layout import (
+            ADMISSION_DATABASE_CREDENTIALS,
+            admission_database_reference,
+            issuer_database_reference,
+        )
 
         for spec in specs:
             entries = spec["containers"][0]["env"]
@@ -393,6 +429,44 @@ class FixtureReceiverTest(unittest.TestCase):
         self.pins[name] = replace(self.pins[name], literal_env_sha256=digest, issuer_credential=True)
         self.verify(lambda *_: True)
         specs[2]["containers"][0]["env"][-2]["valueFrom"]["secretKeyRef"]["name"] = "different-issuer-database"
+        with self.assertRaises(ValueError):
+            self.verify(lambda *_: True)
+        specs[2]["containers"][0]["env"][-2] = issuer_database_reference()
+
+        prior_credentials = ADMISSION_DATABASE_CREDENTIALS[:-1]
+        for spec in specs:
+            entries = spec["containers"][0]["env"]
+            entries[-2:-2] = [{"name": flag, "value": "true"} for flag, _, _ in prior_credentials]
+            entries[-1:-1] = [admission_database_reference(variable, role)
+                              for _, variable, role in prior_credentials]
+        literals = specs[0]["containers"][0]["env"][2:-4]
+        digest = sha256(json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.pins[name] = replace(
+            self.pins[name],
+            literal_env_sha256=digest,
+            initial_account_credential=True,
+            original_new_credential=True,
+        )
+        self.verify(lambda *_: True)
+        specs[2]["containers"][0]["env"][-2]["valueFrom"]["secretKeyRef"]["name"] = "different-original-new-owner"
+        with self.assertRaises(ValueError):
+            self.verify(lambda *_: True)
+
+        selector, variable, role = ADMISSION_DATABASE_CREDENTIALS[-1]
+        for spec in specs:
+            entries = spec["containers"][0]["env"]
+            entries[-2] = admission_database_reference(*prior_credentials[-1][1:])
+            entries[-4:-4] = [
+                {"name": selector, "value": "true"},
+                {"name": "FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK", "value": "true"},
+            ]
+            entries.insert(-1, admission_database_reference(variable, role))
+        entries = specs[0]["containers"][0]["env"]
+        literals = entries[2:-5]
+        digest = sha256(json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.pins[name] = replace(self.pins[name], literal_env_sha256=digest, final_admission_credential=True)
+        self.verify(lambda *_: True)
+        specs[2]["containers"][0]["env"][-2]["valueFrom"]["secretKeyRef"]["name"] = "different-final-admission-owner"
         with self.assertRaises(ValueError):
             self.verify(lambda *_: True)
 

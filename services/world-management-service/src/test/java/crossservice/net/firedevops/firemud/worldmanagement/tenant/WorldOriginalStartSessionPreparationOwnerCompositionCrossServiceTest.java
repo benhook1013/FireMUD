@@ -53,6 +53,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
@@ -240,6 +241,7 @@ import org.flywaydb.core.Flyway;
 import org.flywaydb.database.postgresql.PostgreSQLConfigurationExtension;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -3497,6 +3499,40 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                           .CANONICAL_INITIAL_PLAYER_LOCATION_OUTCOME_APPLIED);
               var placementRetry = initialLocationClient.placeInitialPlayer(placementRequest);
               assertThat(placementRetry.toByteArray()).containsExactly(placed.toByteArray());
+              var conflictingPlacement =
+                  placementRequest.toBuilder()
+                      .setPlacementOperationUuid(UUID.randomUUID().toString())
+                      .build();
+              assertThat(
+                      initialLocationClient.placeInitialPlayer(conflictingPlacement).getOutcome())
+                  .isEqualTo(
+                      net.firedevops.firemud.worldmanagement.v1
+                          .CanonicalInitialPlayerLocationOutcome
+                          .CANONICAL_INITIAL_PLAYER_LOCATION_OUTCOME_CONFLICT);
+
+              var unavailableEntity =
+                  Mockito.mock(CanonicalInitialPlayerLocationService.EntityReceiptReader.class);
+              when(unavailableEntity.read(Mockito.any()))
+                  .thenThrow(Status.UNAVAILABLE.asRuntimeException());
+              var movementLocationOwner =
+                  new CanonicalInitialPlayerLocationService(
+                      NAMESPACE,
+                      associationRepository,
+                      holdRepository,
+                      locationRepository,
+                      gsOwnerClient,
+                      unavailableEntity);
+              // Non-MOVE reads still require the real Entity receipt.
+              assertThatThrownBy(() ->
+                      movementLocationOwner.read(
+                          CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(
+                              placementRequest)))
+                  .isInstanceOfSatisfying(
+                      StatusRuntimeException.class,
+                      failure ->
+                          assertThat(failure.getStatus().getCode())
+                              .isEqualTo(Status.Code.UNAVAILABLE));
+              Mockito.clearInvocations(unavailableEntity);
 
               var regionResolver =
                   new CanonicalInitialPlayerLocationRegionResolver(
@@ -3527,7 +3563,20 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                       currentTarget,
                       secondBinding.worldRegionResolver(),
                       runtimeReferenceClient,
-                      secondBinding.binding());
+                      secondBinding.binding(),
+                      NAMESPACE,
+                      dispatch ->
+                          exerciseAuthenticatedMovement(
+                              gs,
+                              world,
+                              movementLocationOwner,
+                              initialLocationClient,
+                              placementRequest,
+                              conflictingPlacement,
+                              worldPki,
+                              channels,
+                              dispatch));
+              Mockito.verifyNoInteractions(unavailableEntity);
               var regionProof = regionProofs.first();
               var secondRegionProof = regionProofs.second();
               assertThat(regionProof.operationalRegionId())
@@ -3568,6 +3617,12 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               assertThat(regionProofs.regionLeaseStillLive()).isTrue();
               assertThat(regionProofs.foreignOwnerCapabilityRejectedWithoutStateChange()).isTrue();
               assertThat(regionProofs.expiredGrantRejectedWithoutStateChange()).isTrue();
+
+              assertThat(
+                      initialLocationClient
+                          .readInitialPlayerLocation(placementRequest)
+                          .toByteArray())
+                  .containsExactly(placed.toByteArray());
             }
             // Run the genuine second-player DEMO mutation after original placement assertions.
             WorldPublishedAdmissionSourceComposition.exercise(
@@ -3592,6 +3647,354 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       } finally {
         shutdown(entityServer);
       }
+    }
+  }
+
+  private static void exerciseAuthenticatedMovement(
+      Database gs,
+      Database world,
+      CanonicalInitialPlayerLocationService worldLocationOwner,
+      CanonicalInitialPlayerLocationClient locationClient,
+      CanonicalInitialPlayerLocationRequest placement,
+      CanonicalInitialPlayerLocationRequest conflictingPlacement,
+      WorldOriginalStartSessionPreparationProofPki pki,
+      GrpcChannelFactory channels,
+      CanonicalGameplayRegionOwnerCompositionFixture.LiveMovementDispatch live) {
+    try {
+      assertThat(live.placement()).isEqualTo(placement);
+      var receiver = server("game-session-service", pki, live.service());
+      try {
+        var gsEndpoints = new ServiceEndpointsProperties();
+        gsEndpoints.setGameSessionService("127.0.0.1:" + receiver.getPort());
+        try (var movement =
+            CanonicalInitialPlayerLocationManualFactory.createMovement(
+                NAMESPACE,
+                world.dsl(),
+                world.manager(),
+                worldLocationOwner,
+                gsEndpoints,
+                pki.client("world-management-service"),
+                channels)) {
+          var movementReceiver = server("world-management-service", pki, movement);
+          try {
+            var worldEndpoints = new ServiceEndpointsProperties();
+            worldEndpoints.setWorldManagementService("127.0.0.1:" + movementReceiver.getPort());
+            try (var mover =
+                    new CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld(
+                        worldEndpoints, pki.client("game-session-service"), channels, NAMESPACE);
+                var otherCaller =
+                    new CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld(
+                        worldEndpoints,
+                        pki.client("world-management-service"),
+                        channels,
+                        NAMESPACE)) {
+              exerciseWorldLocalMovement(
+                  gs,
+                  world,
+                  locationClient,
+                  live.placement(),
+                  conflictingPlacement,
+                  live.regionId(),
+                  live.regionEpoch(),
+                  live.executorFence(),
+                  mover,
+                  otherCaller);
+            }
+          } finally {
+            shutdown(movementReceiver);
+          }
+        }
+      } finally {
+        shutdown(receiver);
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Authenticated World movement proof failed", failure);
+    }
+  }
+
+  private static void exerciseWorldLocalMovement(
+      Database gs,
+      Database world,
+      CanonicalInitialPlayerLocationClient locationClient,
+      CanonicalInitialPlayerLocationRequest placement,
+      CanonicalInitialPlayerLocationRequest conflictingPlacement,
+      UUID regionId,
+      long regionEpoch,
+      long executorFence,
+      CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld mover,
+      CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld otherCaller) {
+    var target = placement.getExpectedTarget();
+    var scope =
+        new WorldPlayerMovementRepository.Scope(
+            UUID.fromString(target.getCanonicalTenantUuid()),
+            UUID.fromString(target.getGameInstanceId()),
+            UUID.fromString(target.getPlayableStateNamespaceUuid()),
+            "SHARED");
+    var characterId = UUID.fromString(placement.getCharacterUuid());
+    var actor = new WorldPlayerMovementRepository.Actor(scope, characterId);
+    var movement = new WorldPlayerMovementRepository(world.dsl(), world.manager());
+    var startingLocation = movement.readCurrentLocation(actor).orElseThrow();
+    assertThat(startingLocation.operationalRegionId()).isEqualTo(regionId);
+    assertThat(startingLocation.lifecycleEpoch()).isEqualTo(placement.getActiveLifecycleEpoch());
+    var otherScope =
+        new WorldPlayerMovementRepository.Scope(
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            UUID.randomUUID(),
+            scope.playableStateScope());
+    assertThat(
+            movement.readCurrentLocation(
+                new WorldPlayerMovementRepository.Actor(otherScope, characterId)))
+        .isEmpty();
+    var from = startingLocation.location();
+    var initialRead = locationClient.readCurrentPlacedPlayerLocation(placement);
+    assertThat(initialRead.getRoomInstance().getRoomInstanceId())
+        .isEqualTo("R-" + from.roomInstanceId());
+    assertThat(initialRead.getOperationalRegionUuid()).isEqualTo(regionId.toString());
+    assertThat(initialRead.getLocationVersion()).isEqualTo(from.version());
+    assertThatThrownBy(() ->
+            locationClient.readCurrentPlacedPlayerLocation(
+                placement.toBuilder()
+                    .setPlacementOperationUuid(UUID.randomUUID().toString())
+                    .build()))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure -> assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.NOT_FOUND));
+    var command =
+        new CanonicalGameplayRegionOwnerCompositionFixture.MovementCommand(
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            UUID.randomUUID().toString(),
+            scope.namespaceId(),
+            scope.playableStateScope(),
+            characterId);
+    assertThat(mover.readRoute(placement, regionId, "up")).isEmpty();
+    var wrongPlacement =
+        placement.toBuilder().setPlacementOperationUuid(UUID.randomUUID().toString()).build();
+    assertThat(mover.readRoute(wrongPlacement, regionId, "east")).isEmpty();
+    assertThat(mover.readRoute(conflictingPlacement, regionId, "east")).isEmpty();
+    var wrongAssignment =
+        placement.toBuilder().setAssignmentUuid(UUID.randomUUID().toString()).build();
+    assertThatThrownBy(() -> mover.readRoute(wrongAssignment, regionId, "east"))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode())
+                    .isEqualTo(Status.Code.FAILED_PRECONDITION));
+    var wrongDigest =
+        placement.toBuilder()
+            .setAssignmentIntentDigest(
+                ("a".equals(placement.getAssignmentIntentDigest().substring(0, 1)) ? "b" : "a")
+                    + placement.getAssignmentIntentDigest().substring(1))
+            .build();
+    assertThatThrownBy(() -> mover.readRoute(wrongDigest, regionId, "east"))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode())
+                    .isEqualTo(Status.Code.FAILED_PRECONDITION));
+    var wrongPointer =
+        placement.toBuilder()
+            .setCommittedPointerVersion(placement.getCommittedPointerVersion() + 1)
+            .build();
+    assertThatThrownBy(() -> mover.readRoute(wrongPointer, regionId, "east"))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT));
+    var wrongAuditEvent =
+        placement.toBuilder().setAuditEventId(placement.getAuditEventId() + 1).build();
+    assertThatThrownBy(() -> mover.readRoute(wrongAuditEvent, regionId, "east"))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode())
+                    .isEqualTo(Status.Code.FAILED_PRECONDITION));
+    assertThatThrownBy(() -> otherCaller.readRoute(placement, regionId, "east"))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.PERMISSION_DENIED));
+    var observedRoute = mover.readRoute(placement, regionId, "east").orElseThrow();
+    assertThat(observedRoute.getFromRoomInstanceId()).isEqualTo(from.roomInstanceId());
+    assertThat(observedRoute.getFromLocationVersion()).isEqualTo(from.version());
+    assertThat(observedRoute.getLifecycleEpoch()).isEqualTo(startingLocation.lifecycleEpoch());
+    long destination = observedRoute.getToRoomInstanceId();
+    var route =
+        new CanonicalGameplayRegionOwnerCompositionFixture.MovementRoute(
+            regionId,
+            regionEpoch,
+            executorFence,
+            from.roomInstanceId(),
+            from.version(),
+            destination);
+    var submitted = new AtomicReference<WorldPlayerMovementRepository.Move>();
+    var committed =
+        new AtomicReference<CanonicalGameplayRegionOwnerCompositionFixture.MovementReceipt>();
+    var worldOwner =
+        new CanonicalGameplayRegionOwnerCompositionFixture.MovementWorld() {
+          @Override
+          public Optional<CanonicalGameplayRegionOwnerCompositionFixture.MovementReceipt>
+              readReceipt(CanonicalGameplayRegionOwnerCompositionFixture.MovementRoot root) {
+            return mover.readReceipt(root);
+          }
+
+          @Override
+          public CanonicalGameplayRegionOwnerCompositionFixture.MovementReceipt commit(
+              CanonicalGameplayRegionOwnerCompositionFixture.MovementRoot root) {
+            var move = worldMove(root);
+            assertThat(submitted.compareAndSet(null, move)).isTrue();
+            assertThatThrownBy(() -> otherCaller.commit(root))
+                .isInstanceOfSatisfying(
+                    StatusRuntimeException.class,
+                    failure ->
+                        assertThat(failure.getStatus().getCode())
+                            .isEqualTo(Status.Code.PERMISSION_DENIED));
+            assertThat(movement.read(actor)).contains(from);
+            committed.set(commitMovementBehindLifecycleGate(world, move, () -> mover.commit(root)));
+            throw new IllegalStateException("Controlled lost World reply");
+          }
+
+          private WorldPlayerMovementRepository.Move worldMove(
+              CanonicalGameplayRegionOwnerCompositionFixture.MovementRoot root) {
+            return new WorldPlayerMovementRepository.Move(
+                actor,
+                root.effectId(),
+                root.requestDigest(),
+                root.regionId(),
+                root.regionEpoch(),
+                root.executorFence(),
+                new WorldPlayerMovementRepository.Location(
+                    root.fromRoomId(), root.fromLocationVersion()),
+                root.toRoomId());
+          }
+        };
+    assertThat(movement.listOccupants(scope, from.roomInstanceId(), null, 10))
+        .contains(characterId);
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionOwnerCompositionFixture.executeMovement(
+                gs.dsl(), command, () -> route, worldOwner))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Controlled lost World reply");
+    var move = submitted.get();
+    var current = new WorldPlayerMovementRepository.Location(destination, from.version() + 1);
+    assertThat(committed.get().roomId()).isEqualTo(current.roomInstanceId());
+    assertThat(committed.get().locationVersion()).isEqualTo(current.version());
+    assertThat(movement.read(actor)).contains(current);
+    var currentRead = locationClient.readCurrentPlacedPlayerLocation(placement);
+    assertThat(currentRead.getRoomInstance().getRoomInstanceId())
+        .isEqualTo("R-" + current.roomInstanceId());
+    assertThat(currentRead.getLocationVersion()).isEqualTo(current.version());
+    assertThat(
+            CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), command)
+                .applied())
+        .isFalse();
+    var recovered =
+        CanonicalGameplayRegionOwnerCompositionFixture.executeMovement(
+            gs.dsl(),
+            command,
+            () -> {
+              throw new AssertionError("Recovery must use the retained plan");
+            },
+            worldOwner);
+    assertThat(recovered.effectId()).isEqualTo(move.effectId());
+    assertThat(recovered.requestDigest()).isEqualTo(move.requestDigest());
+    assertThat(recovered.roomId()).isEqualTo(current.roomInstanceId());
+    assertThat(recovered.locationVersion()).isEqualTo(current.version());
+    var replayedRoot =
+        CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), command);
+    assertThat(replayedRoot.applied()).isTrue();
+    assertThatThrownBy(() -> mover.commit(replayedRoot))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode())
+                    .isEqualTo(Status.Code.FAILED_PRECONDITION));
+    assertThat(movement.read(actor)).contains(current);
+    assertThat(movement.readCurrentLocation(actor))
+        .contains(
+            new WorldPlayerMovementRepository.CurrentLocation(
+                current, regionId, startingLocation.lifecycleEpoch()));
+    assertThat(movement.listOccupants(scope, from.roomInstanceId(), null, 10))
+        .doesNotContain(characterId);
+    assertThat(movement.listOccupants(scope, destination, null, 10)).contains(characterId);
+    assertThat(movement.commit(move).destination()).isEqualTo(current);
+    assertThat(
+            world
+                .dsl()
+                .fetchSingle(
+                    "SELECT count(*) FROM world_player_movement_receipt"
+                        + " WHERE canonical_tenant_id = ? AND canonical_game_instance_id = ?"
+                        + " AND effect_id = ?",
+                    scope.tenantId(),
+                    scope.gameInstanceId(),
+                    move.effectId())
+                .get(0, Long.class))
+        .isEqualTo(1L);
+
+    var conflictingReplay =
+        new WorldPlayerMovementRepository.Move(
+            actor,
+            move.effectId(),
+            "sha256:" + "b".repeat(64),
+            regionId,
+            regionEpoch,
+            executorFence,
+            from,
+            destination);
+    assertThatThrownBy(() -> movement.commit(conflictingReplay))
+        .isInstanceOf(DataAccessException.class)
+        .hasMessageContaining("World movement effect differs");
+    assertThat(movement.read(actor)).contains(current);
+  }
+
+  private static <T> T commitMovementBehindLifecycleGate(
+      Database world,
+      WorldPlayerMovementRepository.Move move,
+      java.util.concurrent.Callable<T> commit) {
+    var actor = move.actor();
+    var scope = actor.scope();
+    var workers = Executors.newSingleThreadExecutor();
+    try (Connection gate = dataSource(world.dsl()).getConnection()) {
+      gate.setAutoCommit(false);
+      try {
+        DSLContext gateSql = DSL.using(gate, SQLDialect.POSTGRES);
+        int gatePid = gateSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+        gateSql.fetchSingle(
+            "SELECT w.id FROM world_instance w JOIN character_location l ON l.world_instance_id=w.id"
+                + " WHERE l.canonical_tenant_id=? AND l.canonical_game_instance_id=?"
+                + " AND l.playable_state_namespace_id=? AND l.character_id=? FOR UPDATE OF w",
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            scope.namespaceId(),
+            actor.characterId());
+        Future<T> pending = workers.submit(commit);
+        int movePid = awaitAcquisitionBlockedBy(world.dsl(), gatePid, pending);
+        assertThat(
+                world
+                    .dsl()
+                    .fetchSingle("SELECT query FROM pg_stat_activity WHERE pid=?", movePid)
+                    .get(0, String.class))
+            .contains("world_commit_player_movement");
+        // Placement owns lifecycle first and can still lock the character to record
+        // its conflict. The old reversed MOVE order fails immediately with 55P03 here.
+        gateSql.fetchSingle(
+            "SELECT 1 FROM character_location WHERE canonical_tenant_id=?"
+                + " AND canonical_game_instance_id=? AND playable_state_namespace_id=?"
+                + " AND character_id=? FOR UPDATE NOWAIT",
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            scope.namespaceId(),
+            actor.characterId());
+        gate.commit();
+        return pending.get(20, TimeUnit.SECONDS);
+      } finally {
+        gate.rollback();
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("World movement lifecycle-first lock proof failed", failure);
+    } finally {
+      workers.shutdownNow();
     }
   }
 

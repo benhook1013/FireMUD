@@ -23,7 +23,7 @@ public final class GameSessionJwtReadinessProbeOwnerClient
     implements GameSessionJwtReadinessProbeOwnerReadPort,
         GameSessionJwtReadinessReceiverMetadataReadPort {
   private static final int DEFAULT_ACCOUNT_PORT = 6565;
-  private static final long DEADLINE_SECONDS = 5L;
+  private static final long DEADLINE_SECONDS = 15L;
   private static final long SHUTDOWN_SECONDS = 2L;
 
   private final ServiceEndpointsProperties endpoints;

@@ -297,6 +297,7 @@ def serve_installed_play_fixture(
     read_first_open_sql_until=None,
     read_game_session_runtime_sql=None,
     held_login_storage: bool = False,
+    positive_join_storage: bool = False,
     read_catalog_capture=None,
     after_terminal=None,
     coordination_endpoint=None,
@@ -306,6 +307,7 @@ def serve_installed_play_fixture(
     termination_request_id=None,
     execute_owner_sql=None,
     placement_cleanup_result=None,
+    before_publication=None,
 ):
     """Seal an exact applied installation and hold its World operation through terminal readback.
 
@@ -320,6 +322,8 @@ def serve_installed_play_fixture(
         raise ValueError("Actor placement cleanup requires the restricted first-OPEN fixture")
     if held_login_storage and not manifest.first_open_only:
         raise ValueError("Held LOGIN storage readback requires first-OPEN mode")
+    if positive_join_storage and not held_login_storage:
+        raise ValueError("Positive JOIN storage requires the installed LOGIN storage boundary")
     if manifest.first_open_only and read_game_session_runtime_sql is None:
         raise ValueError("First OPEN requires readback from the installed Game Session runtime role")
     coordination_requested = coordination_endpoint is not None or read_coordination_owner is not None
@@ -372,7 +376,9 @@ def serve_installed_play_fixture(
             raise ValueError("Installed fixture owner catalog publication changed")
         if manifest.first_open_only:
             if held_login_storage:
-                require_first_open_game_session_storage(read_game_session_runtime_sql, held_login=True)
+                require_first_open_game_session_storage(
+                    read_game_session_runtime_sql, held_login=True, positive_join=positive_join_storage,
+                )
             else:
                 require_first_open_game_session_storage(read_game_session_runtime_sql)
         verify_installation(artifact, path)
@@ -421,6 +427,7 @@ def serve_installed_play_fixture(
 
     first_open = serve_late_pinned_installation(
         socket_path, custody, artifact,
+        before_publication=before_publication,
         operation_id=str(operation_id),
         digest=digest,
         verify_installation=verify_current,

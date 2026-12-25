@@ -26,16 +26,21 @@ import net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorParty
 import net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorPartySource;
 import net.firedevops.firemud.accountservice.dto.AccountAuditEnvelope;
 import net.firedevops.firemud.accountservice.dto.AccountTenantCreationBootstrapResult;
+import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
+import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementSnapshot;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
 import net.firedevops.firemud.accountservice.repository.AccountAuditOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
+import net.firedevops.firemud.accountservice.repository.AccountCapacityRefusalBudgetRepository;
+import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.repository.AccountInitialTenantBillingOwnerRepository;
 import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
 import net.firedevops.firemud.accountservice.service.AccountTenantCreationBootstrapService;
 import net.firedevops.firemud.accountservice.service.session.AccountTenantCreationAdmissionRepository.Admitted;
 import net.firedevops.firemud.accountservice.service.session.AccountTenantCreationIntentRepository.OriginalIntent;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
+import net.firedevops.firemud.common.tenant.FreshTenantCreatorEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence;
 import org.jooq.ConnectionRunnable;
@@ -43,6 +48,7 @@ import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -442,6 +448,152 @@ class AccountTenantCreationCompletionOwnerTest {
     assertNoFreshAuthorityOrCreatorEffects(changed);
   }
 
+  @Test
+  void explicitDevNonpaidCompletionUsesSameOriginalAuthorityButNeverPaidBillingOwner()
+      throws Exception {
+    var f = new Fixture("playable-dev");
+    var demos = mock(AccountDemoTenantEntitlementRepository.class);
+    var refusals = mock(AccountCapacityRefusalBudgetRepository.class);
+    var quotas = new DemoTenantEntitlementRequest.Quotas(4, 1, 8192);
+    var policy =
+        new AccountDevNonpaidCompletionPolicy(true, "playable-dev", quotas, 16, demos, refusals)
+            .operation(UUID.randomUUID(), f.operation);
+    Record mode = mock(Record.class);
+    f.policyRow = mode;
+    when(mode.get("policy_operation_id", UUID.class)).thenReturn(policy.requestId());
+    when(mode.get("initiating_account_uuid", UUID.class)).thenReturn(f.account);
+    when(mode.get("policy_version", String.class))
+        .thenReturn(AccountDevNonpaidCompletionPolicy.VERSION);
+    when(mode.get("max_active_sessions", Long.class)).thenReturn(4L);
+    when(mode.get("max_concurrent_game_instances", Long.class)).thenReturn(1L);
+    when(mode.get("max_storage_bytes", Long.class)).thenReturn(8192L);
+    when(mode.get("maximum_refusals", Integer.class)).thenReturn(16);
+    var demo = mock(DemoTenantEntitlementSnapshot.class);
+    when(demo.sourceEvidence()).thenReturn(f.receipt);
+    when(demo.entitlementVersion()).thenReturn(1L);
+    when(demo.entitlementKind()).thenReturn("NON_PAID_DEMO");
+    when(demo.gameplayAvailable()).thenReturn(true);
+    when(demo.allowPublicJoin()).thenReturn(true);
+    when(demo.allowNewGameplayBindings()).thenReturn(true);
+    when(demo.allowNewInstanceStarts()).thenReturn(true);
+    when(demo.quotas()).thenReturn(quotas);
+    when(demo.eventId()).thenReturn(UUID.randomUUID());
+    when(demo.eventDigest()).thenReturn("sha256:" + "a".repeat(64));
+    when(demo.snapshotIdentity()).thenReturn("sha256:" + "b".repeat(64));
+    when(demos.provision(any(), any())).thenReturn(demo);
+    when(demos.readCurrent(f.tenant)).thenReturn(demo);
+    assertThatThrownBy(f::complete).isInstanceOf(IllegalStateException.class);
+    verifyNoInteractions(f.owners, demos, refusals);
+    var result = f.completeDev(policy);
+    assertThat(result.state()).isEqualTo(AccountTenantCreationCompletionOwner.State.COMPLETED);
+    verify(f.identities).importVerified(f.receipt);
+    verify(f.identities).read(f.tenant);
+    verify(f.generations).initializeTenantIfAbsent(f.tenant);
+    verify(f.bootstraps).bootstrapForCompletion(any(), any());
+    var creator = ArgumentCaptor.forClass(FreshTenantCreatorEvidence.class);
+    var party = ArgumentCaptor.forClass(IndividualCreatorPartySource.class);
+    InOrder partyOrder = Mockito.inOrder(f.parties);
+    partyOrder.verify(f.parties).readIndividualSource(f.partyId, f.account);
+    partyOrder
+        .verify(f.parties)
+        .associateFresh(Mockito.eq(f.operation), creator.capture(), party.capture());
+    assertThat(creator.getValue().creationEvidence()).isEqualTo(f.receipt);
+    assertThat(creator.getValue().initiatingAccountId()).isEqualTo(f.account);
+    assertThat(creator.getValue().accountAuthorizationOperationId()).isEqualTo(f.operation);
+    assertThat(creator.getValue().accountAuthorizationDigest())
+        .isEqualTo(f.evidence.binding().accountAuthorizationDigest());
+    partyOrder
+        .verify(f.parties)
+        .readInitialAssociation(f.operation, creator.getValue(), party.getValue());
+    verify(demos)
+        .provision(
+            Mockito.argThat(request ->
+                request.requestId().equals(policy.requestId())
+                    && request.canonicalTenantId().equals(f.tenant)
+                    && request.quotas().equals(quotas)),
+            Mockito.eq(f.receipt));
+    verify(refusals).provision(f.tenant, 16);
+    verify(f.reauth)
+        .validateAndConsumeLocked(
+            f.recent, f.account, AccountRecentReauthenticationPolicy.PURPOSE, f.operation);
+    verify(f.audits)
+        .appendCanonicalTenant(
+            any(),
+            Mockito.eq(f.tenant.toString()),
+            Mockito.eq("ACCOUNT_DEV_NONPAID_TENANT_CREATION_COMPLETED"),
+            anyString());
+    verify(f.orders).settleLocked(f.holder, f.terminal);
+    verifyNoInteractions(f.owners);
+    clearInvocations(
+        demos,
+        refusals,
+        f.identities,
+        f.generations,
+        f.bootstraps,
+        f.parties,
+        f.owners,
+        f.reauth,
+        f.audits,
+        f.actors);
+    var replay = f.completeDev(policy);
+    assertThat(replay.state()).isEqualTo(AccountTenantCreationCompletionOwner.State.COMPLETED);
+    assertThat(replay.payload()).isEqualTo(result.payload());
+    assertThat(replay.digest()).isEqualTo(result.digest());
+    verifyNoInteractions(
+        demos,
+        refusals,
+        f.identities,
+        f.generations,
+        f.bootstraps,
+        f.parties,
+        f.owners,
+        f.reauth,
+        f.audits,
+        f.actors);
+    var changed =
+        new AccountDevNonpaidCompletionPolicy(true, "playable-dev", quotas, 16, demos, refusals)
+            .operation(UUID.randomUUID(), f.operation);
+    assertThatThrownBy(() -> f.completeDev(changed)).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(f::complete).isInstanceOf(IllegalStateException.class);
+    verifyNoInteractions(
+        demos,
+        refusals,
+        f.identities,
+        f.generations,
+        f.bootstraps,
+        f.parties,
+        f.owners,
+        f.reauth,
+        f.audits,
+        f.actors);
+  }
+
+  @Test
+  void policyDisabledOtherNamespacesAndUnboundedQuotasRefuseBeforeOwnerEffects() {
+    var demos = mock(AccountDemoTenantEntitlementRepository.class);
+    var refusals = mock(AccountCapacityRefusalBudgetRepository.class);
+    var quota = new DemoTenantEntitlementRequest.Quotas(4, 1, 8192);
+    assertThatThrownBy(() ->
+            new AccountDevNonpaidCompletionPolicy(
+                false, "playable-dev", quota, 16, demos, refusals))
+        .isInstanceOf(IllegalStateException.class);
+    for (String namespace : List.of("dev", "production", "prod")) {
+      assertThatThrownBy(() ->
+              new AccountDevNonpaidCompletionPolicy(true, namespace, quota, 16, demos, refusals))
+          .isInstanceOf(IllegalStateException.class);
+    }
+    assertThatThrownBy(() ->
+            new AccountDevNonpaidCompletionPolicy(
+                true,
+                "playable-dev",
+                new DemoTenantEntitlementRequest.Quotas(17, 1, 8192),
+                16,
+                demos,
+                refusals))
+        .isInstanceOf(IllegalStateException.class);
+    verifyNoInteractions(demos, refusals);
+  }
+
   private static void assertNoFreshAuthorityOrCreatorEffects(Fixture f) {
     verifyNoInteractions(f.actors);
     assertNoCreatorEffects(f);
@@ -514,11 +666,17 @@ class AccountTenantCreationCompletionOwnerTest {
     final GameTenantCreationOriginalOutcomeEvidence evidence;
     final FreshTenantCreationEvidence receipt;
     Record resultRow;
+    Record devResultRow;
+    Record policyRow;
     Instant databaseNow = Instant.ofEpochMilli(PREPARED_AT);
     boolean settled;
     Runnable beforeSignerRead = () -> {};
 
     Fixture() throws Exception {
+      this("dev");
+    }
+
+    Fixture(String namespace) throws Exception {
       when(manager.getTransaction(any()))
           .thenAnswer(invocation -> {
             TransactionSynchronizationManager.setActualTransactionActive(true);
@@ -548,11 +706,11 @@ class AccountTenantCreationCompletionOwnerTest {
           .when(dsl)
           .connection(any(ConnectionRunnable.class));
       String gdDigest =
-          GameTenantCreationDigest.requestDigest("dev", gdRequest, "new", "name", null);
+          GameTenantCreationDigest.requestDigest(namespace, gdRequest, "new", "name", null);
       receipt =
           new FreshTenantCreationEvidence(
               1,
-              "dev",
+              namespace,
               gdRequest,
               gdOperation,
               gdDigest,
@@ -561,11 +719,11 @@ class AccountTenantCreationCompletionOwnerTest {
               "new",
               "NEW_GAME_ROW",
               GameTenantCreationDigest.evidenceDigest(
-                  "dev", gdRequest, gdOperation, gdDigest, tenant, 1L, "new", "NEW_GAME_ROW"));
+                  namespace, gdRequest, gdOperation, gdDigest, tenant, 1L, "new", "NEW_GAME_ROW"));
       String authorization = "sha256:" + "a".repeat(64);
       var outcomeBinding =
           new GameTenantCreationOriginalOutcomeEvidence.Binding(
-              "dev", gdRequest, operation, account, gdDigest, authorization);
+              namespace, gdRequest, operation, account, gdDigest, authorization);
       evidence =
           new GameTenantCreationOriginalOutcomeEvidence(
               1,
@@ -575,6 +733,9 @@ class AccountTenantCreationCompletionOwnerTest {
       when(terminal.binding()).thenReturn(outcomeBinding);
       when(terminal.evidence()).thenReturn(evidence);
       when(intent.creationOperationId()).thenReturn(operation);
+      when(intent.targetNamespace()).thenReturn(namespace);
+      when(intent.gameDesignCreationRequestId()).thenReturn(gdRequest);
+      when(intent.gameDesignRequestDigest()).thenReturn(gdDigest);
       when(intent.requestId()).thenReturn(request);
       when(intent.recentReauthenticationEvidenceId()).thenReturn(recentId);
       when(intent.initiatingAccountId()).thenReturn(account);
@@ -593,7 +754,7 @@ class AccountTenantCreationCompletionOwnerTest {
               operation,
               issuanceId,
               account,
-              "dev",
+              namespace,
               gdRequest,
               gdDigest,
               "sha256:" + "b".repeat(64),
@@ -739,10 +900,39 @@ class AccountTenantCreationCompletionOwnerTest {
               "SELECT * FROM account_tenant_creation_completions WHERE creation_operation_id = ?",
               operation))
           .thenAnswer(invocation -> resultRow);
+      when(dsl.fetchOne(
+              "SELECT * FROM account_dev_nonpaid_tenant_creation_completions WHERE creation_operation_id = ?",
+              operation))
+          .thenAnswer(invocation -> devResultRow);
+      when(dsl.fetchOne(
+              """
+              SELECT * FROM account_dev_nonpaid_tenant_creation_policies WHERE creation_operation_id = ?
+              """,
+              operation))
+          .thenAnswer(invocation -> policyRow);
       when(dsl.execute(anyString(), any(Object[].class)))
           .thenAnswer(invocation -> {
             Object[] values = (Object[]) invocation.getRawArguments()[1];
             Map<String, Object> stored = new HashMap<>();
+            if (((String) invocation.getArgument(0))
+                .contains("INSERT INTO account_dev_nonpaid_tenant_creation_completions")) {
+              stored.put("intent_request_id", values[1]);
+              stored.put("tenant_uuid", values[2]);
+              stored.put("policy_operation_id", values[3]);
+              stored.put("policy_version", values[4]);
+              stored.put("max_active_sessions", values[5]);
+              stored.put("max_concurrent_game_instances", values[6]);
+              stored.put("max_storage_bytes", values[7]);
+              stored.put("maximum_refusals", values[8]);
+              stored.put("terminal_payload", values[9]);
+              stored.put("terminal_digest", values[10]);
+              stored.put("result_payload", values[11]);
+              stored.put("result_digest", values[12]);
+              devResultRow = mock(Record.class);
+              when(devResultRow.get(anyString(), any(Class.class)))
+                  .thenAnswer(read -> stored.get(read.getArgument(0)));
+              return 1;
+            }
             stored.put("intent_request_id", values[1]);
             stored.put("tenant_uuid", values[2]);
             stored.put("terminal_payload", values[3]);
@@ -757,24 +947,32 @@ class AccountTenantCreationCompletionOwnerTest {
     }
 
     AccountTenantCreationCompletionOwner.Result complete() {
+      return owner().complete(operation, terminal, environment, recent);
+    }
+
+    AccountTenantCreationCompletionOwner.Result completeDev(
+        AccountDevNonpaidCompletionPolicy.Operation policy) {
+      return owner().completeDevNonpaid(operation, terminal, environment, recent, policy);
+    }
+
+    AccountTenantCreationCompletionOwner owner() {
       return new AccountTenantCreationCompletionOwner(
-              dsl,
-              intents,
-              admissions,
-              orders,
-              issuances,
-              actors,
-              capture,
-              identities,
-              generations,
-              bootstraps,
-              parties,
-              owners,
-              reauth,
-              recentEvidence,
-              audits,
-              manager)
-          .complete(operation, terminal, environment, recent);
+          dsl,
+          intents,
+          admissions,
+          orders,
+          issuances,
+          actors,
+          capture,
+          identities,
+          generations,
+          bootstraps,
+          parties,
+          owners,
+          reauth,
+          recentEvidence,
+          audits,
+          manager);
     }
   }
 }

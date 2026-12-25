@@ -3,10 +3,12 @@
 import json
 import subprocess
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import installed_kind_held_edge_proof as held
+import installed_kind_ingress_spec as ingress
 
 
 class HeldEdgeOwnerDeadlineTest(unittest.TestCase):
@@ -174,3 +176,159 @@ class HeldEdgeOwnerDeadlineTest(unittest.TestCase):
             child.terminate.assert_called_once_with()
             child.wait.assert_called_once()
             child.stdout.close.assert_called_once_with()
+
+
+    def test_default_proxy_readiness_has_a_total_budget_even_on_trickling_reply(self):
+        kind = held._Kind.__new__(held._Kind)
+        kind.timeout = 20
+        kind.cap_timeout = None
+        remaining = 1.25
+        # A trickling peer may keep the old socket inactivity timeout alive. The
+        # bounded curl process must time out even if bytes have already arrived.
+        partial = b'{"status":'
+        with (
+            patch(
+                "held_admission_qualification.http.client.HTTPConnection",
+                side_effect=AssertionError("unbounded socket path must not be used"),
+            ) as raw_http,
+            patch.object(
+                held.subprocess, "run",
+                side_effect=subprocess.TimeoutExpired("curl", remaining, output=partial),
+            ) as run,
+            self.assertRaisesRegex(held.QualificationFailure, "readiness failed to complete"),
+        ):
+            held._proxy_readiness(kind, 31999, remaining)
+
+        raw_http.assert_not_called()
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        self.assertEqual(command[:2], ["curl", "--disable"])
+        self.assertEqual(command[command.index("--max-time") + 1], str(remaining))
+        self.assertEqual(command[command.index("--max-filesize") + 1], str(held.MAX_HTTP_RESPONSE_BYTES))
+        self.assertEqual(command[command.index("--noproxy") + 1], "*")
+        self.assertEqual(command[-1], "http://127.0.0.1:31999/actuator/health/readiness")
+        self.assertEqual(run.call_args.kwargs["timeout"], remaining)
+
+    def test_default_proxy_readiness_keeps_held_and_positive_statuses(self):
+        kind = held._Kind.__new__(held._Kind)
+        kind.timeout = 20
+        kind.cap_timeout = None
+        for code, body in ((503, b'{"status":"OUT_OF_SERVICE"}'), (200, b'{"status":"UP"}')):
+            with self.subTest(code=code), patch.object(
+                held.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0, body + b"\n" + str(code).encode()),
+            ) as run:
+                self.assertEqual(held._proxy_readiness(kind, 31999), (code, body))
+                self.assertEqual(run.call_args.kwargs["timeout"], kind.timeout)
+
+    def test_positive_telnet_waits_for_pinned_proxy_readiness_before_connecting(self):
+        events = []
+        proxy = held.PodIdentity("proxy", "fixture-proxy", "container-proxy")
+        kind = Mock(timeout=20)
+        kind.read_seconds.side_effect = lambda seconds: min(seconds, 80)
+
+        @contextmanager
+        def forward(pod, port):
+            self.assertEqual(pod, proxy)
+            events.append(("forward", port))
+            yield 31999
+
+        def readiness(_kind, port, timeout):
+            self.assertEqual(port, 31999)
+            self.assertGreater(timeout, 0)
+            events.append(("readiness", port))
+            if events.count(("readiness", port)) == 1:
+                return 503, b'{"status":"OUT_OF_SERVICE"}'
+            return 200, b'{"status":"UP"}'
+
+        def play_session(_open, execute, _label):
+            events.append(("client", None))
+            execute(object())
+
+        def command(_sock, _responses, _line, _checks, label, _timeout, **_options):
+            return f"OK {label}\ntenant/world"
+
+        kind.proxy_forward.side_effect = forward
+        with (
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(held, "_Kind", return_value=kind),
+            patch.object(held, "_proxy_readiness", side_effect=readiness),
+            patch.object(held.time, "monotonic", side_effect=[0, 1, 21, 22, 23]),
+            patch.object(held.time, "sleep"),
+            patch.object(held.smoke, "run_transport_session", side_effect=play_session),
+            patch.object(held.smoke, "send_telnet_command_and_expect", side_effect=command) as send,
+        ):
+            held.prove_open_telnet(
+                kubeconfig=Path("fixture-kubeconfig"), context="kind-fixture", tcp_proxy=proxy,
+                telnet_ca_file=Path("fixture-ca"), telnet_hostname="fixture", selector="tenant/world",
+                username="fixture", password="demo",
+            )
+
+        self.assertEqual(events, [
+            ("forward", 8080), ("readiness", 31999), ("readiness", 31999),
+            ("forward", held.TELNET_PORT), ("client", None),
+        ])
+        kind.read_seconds.assert_any_call(110)
+        play = next(args for args, _ in send.call_args_list if args[4] == "PLAY")
+        self.assertEqual(play[5], 80)
+
+    def test_positive_telnet_uses_a_bounded_readiness_window(self):
+        proxy = held.PodIdentity("proxy", "fixture-proxy", "container-proxy")
+        kind = Mock(timeout=20, read_seconds=lambda seconds: seconds)
+
+        @contextmanager
+        def forward(pod, port):
+            self.assertEqual((pod, port), (proxy, 8080))
+            yield 31999
+
+        kind.proxy_forward.side_effect = forward
+        with (
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(held, "_Kind", return_value=kind),
+            patch.object(held, "_proxy_readiness", return_value=(503, b'{"status":"OUT_OF_SERVICE"}')),
+            patch.object(held.time, "monotonic", side_effect=[0, 1, 40, 40]),
+            patch.object(held.smoke, "run_transport_session") as client,
+            self.assertRaisesRegex(held.QualificationFailure, "never reported UP"),
+        ):
+            held.prove_open_telnet(
+                kubeconfig=Path("fixture-kubeconfig"), context="kind-fixture", tcp_proxy=proxy,
+                telnet_ca_file=Path("fixture-ca"), telnet_hostname="fixture", selector="tenant/world",
+                username="fixture", password="demo",
+            )
+        client.assert_not_called()
+
+
+    def test_only_the_opt_in_private_listener_is_discoverable_during_held_pod_readiness(self):
+        common = {
+            "node": "fixture-node",
+            "gateway_image": "gateway@sha256:" + "a" * 64,
+            "tcp_proxy_image": "tcp-proxy@sha256:" + "b" * 64,
+            "gateway_service_account": ingress.GATEWAY,
+            "tcp_proxy_service_account": ingress.TCP_PROXY,
+            "gateway_jwt": ingress.SecretKey("gateway-jwt", "value"),
+            "tcp_proxy_jwt": ingress.SecretKey("proxy-jwt", "value"),
+            "cache_host": "redis-cache",
+            "cache_port": 6379,
+        }
+        for name in (
+            "gateway_grpc", "tcp_proxy_grpc", "gateway_ws_server",
+            "tcp_proxy_ws_client", "gateway_gameplay_client", "tcp_proxy_telnet_server",
+        ):
+            common[name] = ingress.TlsSecret(name.replace("_", "-"))
+
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                services = {
+                    resource["metadata"]["name"]: resource["spec"]
+                    for resource in ingress.render_ingress(**common, installed_tcp_readiness=enabled)
+                    if resource["kind"] == "Service"
+                }
+                self.assertEqual(
+                    services[ingress.GATEWAY_MTLS].get("publishNotReadyAddresses", False), enabled,
+                )
+                self.assertEqual(
+                    services[ingress.GATEWAY_MTLS]["ports"],
+                    [{"name": "gateway-ws-mtls", "port": 443, "targetPort": "gateway-ws-mtls"}],
+                )
+                self.assertNotIn("publishNotReadyAddresses", services[ingress.GATEWAY])
+                self.assertNotIn("publishNotReadyAddresses", services[ingress.TCP_PROXY])

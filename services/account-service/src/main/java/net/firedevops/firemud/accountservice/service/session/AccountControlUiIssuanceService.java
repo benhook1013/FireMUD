@@ -170,6 +170,50 @@ public final class AccountControlUiIssuanceService {
             java.util.Optional.of(request.sourceContext)));
   }
 
+  /** Explicit non-workload operator route only. Ordinary Gateway issuance remains unchanged. */
+  IssuedCredential issueDevOperatorAccount(AccountSignInRequest request) {
+    Objects.requireNonNull(request);
+    var source = AccountDevOperatorInvocation.requireCurrent();
+    requireDevOperatorComposition();
+    if (!source.equals(request.sourceContext())) throw denied();
+    return issueInternal(
+        new Invocation(
+            request.requestId,
+            request.email,
+            request.secret,
+            request.callerContextId,
+            AccountControlUiAuthority.ScopeKind.ACCOUNT,
+            java.util.Optional.empty(),
+            java.util.Optional.empty(),
+            java.util.Optional.of(source)),
+        true);
+  }
+
+  IssuedCredential issueDevOperatorTenant(
+      Request request, CapturedEnvironmentBoundary environment) {
+    Objects.requireNonNull(request);
+    AccountDevOperatorInvocation.requireCurrent();
+    requireDevOperatorComposition();
+    return issueInternal(
+        new Invocation(
+            request.requestId,
+            request.email,
+            request.secret,
+            request.callerContextId,
+            AccountControlUiAuthority.ScopeKind.TENANT,
+            java.util.Optional.of(request.tenantId),
+            java.util.Optional.of(Objects.requireNonNull(environment)),
+            java.util.Optional.empty()),
+        true);
+  }
+
+  void requireDevOperatorComposition() {
+    if (!"spiffe://firemud/ns/playable-dev/sa/spring-cloud-gateway".equals(protectedCallerUri)
+        || !(authority instanceof AccountControlUiAuthority)
+        || credentialAbuse == null
+        || subjectCustody == null) throw denied();
+  }
+
   private void completeVerificationWithoutFailure(GuardedAdmission admission) {
     if (admission != null && admission.custody() != null) {
       subjectCustody.completeVerificationWithoutFailure(admission.custody());
@@ -221,14 +265,24 @@ public final class AccountControlUiIssuanceService {
   }
 
   private IssuedCredential issueInternal(Invocation request) {
+    return issueInternal(request, false);
+  }
+
+  private IssuedCredential issueInternal(Invocation request, boolean dedicatedOperator) {
     if (TransactionSynchronizationManager.isActualTransactionActive()) {
       throw new IllegalStateException("Control-ui workflow cannot inherit owner SQL locks");
     }
     Objects.requireNonNull(request);
     var environment = request.environment;
-    var peer = GrpcPeerIdentity.current();
-    if (peer == null || !protectedCallerUri.equals(peer.uri())) {
-      throw denied();
+    final String actualCaller;
+    if (dedicatedOperator) {
+      requireDevOperatorComposition();
+      AccountDevOperatorInvocation.requireCurrent();
+      actualCaller = AccountDevOperatorInvocation.URI;
+    } else {
+      var peer = GrpcPeerIdentity.current();
+      if (peer == null || !protectedCallerUri.equals(peer.uri())) throw denied();
+      actualCaller = peer.uri();
     }
     String email = EmailCanonicalization.normalize(request.email);
     Map<String, Object> requestFields = new java.util.LinkedHashMap<>();
@@ -243,7 +297,7 @@ public final class AccountControlUiIssuanceService {
     } else {
       requestFields.put("authorizationScope", AccountControlUiAuthority.ScopeKind.ACCOUNT.name());
     }
-    requestFields.put("callerWorkload", peer.uri());
+    requestFields.put("callerWorkload", actualCaller);
     requestFields.put("callerContextId", request.callerContextId.toString());
     byte[] exactRequest = AccountControlUiAuthority.canonical(requestFields);
     try {
@@ -252,7 +306,7 @@ public final class AccountControlUiIssuanceService {
       // again under the same request lock before local password/OTP verification.
       InitialPreparation initial =
           request.scopeKind == AccountControlUiAuthority.ScopeKind.ACCOUNT
-              ? transaction.execute(ignored -> selectReplay(request, peer.uri(), exactRequest))
+              ? transaction.execute(ignored -> selectReplay(request, actualCaller, exactRequest))
               : null;
       GuardedAdmission admission = null;
       AccountCredentialAbuseRefusal admissionRefusal = null;
@@ -275,7 +329,7 @@ public final class AccountControlUiIssuanceService {
                   if (selectedAdmission != null && selectedAdmission.custody() != null) {
                     subjectCustody.lockVerification(selectedAdmission.custody());
                   }
-                  var replay = selectReplay(request, peer.uri(), exactRequest);
+                  var replay = selectReplay(request, actualCaller, exactRequest);
                   if (replay != null) {
                     completeVerificationWithoutFailure(selectedAdmission);
                     return replay;
@@ -370,7 +424,7 @@ public final class AccountControlUiIssuanceService {
                   var stored =
                       operations.prepare(
                           request.requestId,
-                          peer.uri(),
+                          actualCaller,
                           request.callerContextId,
                           macKey,
                           requestDigest,

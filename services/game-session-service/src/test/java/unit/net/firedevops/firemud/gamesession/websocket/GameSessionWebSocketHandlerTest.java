@@ -146,6 +146,26 @@ class GameSessionWebSocketHandlerTest {
     Mockito.verifyNoInteractions(interpreter);
   }
 
+  @Test
+  void refusedAuthenticatedLogoutDoesNotCloseCustody() throws Exception {
+    var authenticatedSessions =
+        authenticatedLogoutReceiving(
+            CommandEnqueueResult.failure(
+                "LOGOUT_UNAVAILABLE", "Canonical gameplay logout requires its actual owner"),
+            "ERROR LOGOUT_UNAVAILABLE Canonical gameplay logout requires its actual owner");
+
+    handler.handleMessage(session, new TextMessage("LOGOUT"));
+
+    verify(session)
+        .sendMessage(
+            argThat(message ->
+                "ERROR LOGOUT_UNAVAILABLE Canonical gameplay logout requires its actual owner"
+                    .equals(message.getPayload())));
+    verify(authenticatedSessions, never()).close(any(), any());
+    verify(session, never()).close(any());
+    Mockito.verifyNoInteractions(interpreter);
+  }
+
   @ParameterizedTest
   @CsvSource({"8, fr-CA", "8,", ", fr-CA", ","})
   void authenticatedResponseUsesOnlyHandshakeLocaleWithoutReadingRetainedContext(
@@ -250,6 +270,11 @@ class GameSessionWebSocketHandlerTest {
   }
 
   private AuthenticatedDirectTextSessions authenticatedLogoutReceiving() {
+    return authenticatedLogoutReceiving(CommandEnqueueResult.success(), "OK LOGOUT");
+  }
+
+  private AuthenticatedDirectTextSessions authenticatedLogoutReceiving(
+      CommandEnqueueResult result, String response) {
     var authenticatedSessions = Mockito.mock(AuthenticatedDirectTextSessions.class);
     var receiver = Mockito.mock(AuthenticatedDirectTextCommandReceiver.class);
     handler.authenticatedDirectTextReceiving(authenticatedSessions, receiver);
@@ -261,7 +286,7 @@ class GameSessionWebSocketHandlerTest {
                 AuthenticatedDirectTextIngress.ATTRIBUTE,
                 Mockito.mock(AuthenticatedDirectTextIngress.class)));
     TextCommand command = new TextCommand(TextCommandType.LOGOUT, List.of(), "LOGOUT");
-    var interpretation = new TextCommandInterpretationResult(CommandEnqueueResult.success());
+    var interpretation = new TextCommandInterpretationResult(result);
     when(parser.parse("LOGOUT")).thenReturn(command);
     when(receiver.receive(session, command)).thenReturn(interpretation);
     when(activeTransportSessionRegistry.find(41L)).thenReturn(Optional.empty());
@@ -273,7 +298,7 @@ class GameSessionWebSocketHandlerTest {
             Mockito.nullable(String.class),
             any(PresentationProperties.class),
             Mockito.isNull()))
-        .thenReturn("OK LOGOUT");
+        .thenReturn(response);
     return authenticatedSessions;
   }
 

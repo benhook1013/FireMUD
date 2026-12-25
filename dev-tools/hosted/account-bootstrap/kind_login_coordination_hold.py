@@ -3,8 +3,10 @@
 import json
 import re
 import socket
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from threading import Event, Thread, Timer
@@ -140,10 +142,15 @@ def private_coordination_socket(path: Path) -> Iterator[PrivateCoordinationSocke
 
 
 @contextmanager
-def serve_coordination_during_play(endpoint, hold, *, exchange_seconds=20):
+def serve_coordination_during_play(endpoint, hold, *, exchange_seconds=20, wait_for_owner_completion=False):
     """Keep the sealed Coordination receiver available while the run owner drives PLAY."""
-    if type(exchange_seconds) is not int or not 1 <= exchange_seconds <= 120:
+    if type(exchange_seconds) is not int or not 1 <= exchange_seconds <= 240:
         raise ValueError("Coordination exchange requires a bounded lifetime")
+    if wait_for_owner_completion:
+        from kind_serial_hold import post_open_read_deadline
+
+        if post_open_read_deadline() is None:
+            raise ValueError("Waiting for owner completion requires the bounded post-OPEN receiver")
     stop = Event()
     errors = []
 
@@ -172,11 +179,19 @@ def serve_coordination_during_play(endpoint, hold, *, exchange_seconds=20):
                         hold.serve(connection, idle_seconds=exchange_seconds, stop_admission=stop)
                     finally:
                         timer.cancel()
+                        if wait_for_owner_completion:
+                            timer.join()
         except (OSError, RuntimeError, ValueError):
             errors.append("Coordination receiver stopped during the player checks")
 
     endpoint.require_current()
-    server = Thread(target=serve, name="kind-protected-coordination-hold", daemon=True)
+    # The bounded caller's post-OPEN receiver and any tighter current-read
+    # deadline must reach every owner read (including nested worker reads).
+    # Thread context defaults differ across Python builds; never rely on them
+    # for the non-abandoning join's absolute bound.
+    context = copy_context() if wait_for_owner_completion else None
+    target = (lambda: context.run(serve)) if context is not None else serve
+    server = Thread(target=target, name="kind-protected-coordination-hold", daemon=True)
     server.start()
     try:
         yield
@@ -184,7 +199,19 @@ def serve_coordination_during_play(endpoint, hold, *, exchange_seconds=20):
         stop.set()
         server.join(exchange_seconds + 1)
         if server.is_alive():
-            raise RuntimeError("Coordination receiver did not finish its held exchange")
+            message = "Coordination receiver did not finish its held exchange"
+            if wait_for_owner_completion:
+                # The timer bounds transport, not an in-progress owner read.
+                # That read has the original receiver's absolute deadline.
+                # Keep the socket/custody alive until the reader actually exits.
+                failure = sys.exc_info()[1]
+                server.join()
+                if failure is not None:
+                    failure.add_note(message)
+                else:
+                    raise RuntimeError(message)
+            else:
+                raise RuntimeError(message)
     if errors:
         raise RuntimeError(errors[0])
     if hold.uncertain:

@@ -1,9 +1,11 @@
 """Focus the protected Coordination renderer on exact TLS and ACL inputs."""
 
+import re
 import subprocess
 import unittest
 from base64 import b64decode
 from dataclasses import replace
+from fnmatch import fnmatchcase
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,6 +16,7 @@ from kind_coordination_tls import (
     ACCOUNT_PREFIX,
     ENDPOINT,
     GAME_SESSION_PREFIX,
+    OWNER_PRINCIPAL,
     PRIMARY_HOST,
     REDIS_ROOT,
     REPLICA_HOST,
@@ -108,17 +111,152 @@ class CoordinationTransportTest(unittest.TestCase):
         for name in ("ca.crt", "tls.crt", "tls.key", "replica.crt", "replica.key"):
             (self.root / name).write_bytes(self.certificates[name])
 
-    def pins(self):
+    def pins(self, scope=SCOPE):
         names = ("redis.conf", "ca.crt", "tls.crt", "tls.key", "replica.crt", "replica.key")
-        return PinnedInputs(SCOPE, self.root, {
+        return PinnedInputs(scope, self.root, {
             name: sha256((self.root / name).read_bytes()).hexdigest() for name in names
         })
 
     def render(self, *, scope=SCOPE, pins=None, replica=REPLICA, uris=URIS, command_timeout=2000,
-               ack_timeout=1500, owner_probe=None, installed_issuer_bootstrap=False):
+               ack_timeout=1500, owner_probe=None, **installed_options):
         return render(scope, pins or self.pins(), replica=replica, client_uris=uris,
                       command_timeout_ms=command_timeout, acknowledgement_timeout_ms=ack_timeout, owner_probe=owner_probe,
-                      installed_issuer_bootstrap=installed_issuer_bootstrap)
+                      **installed_options)
+
+    def render_installed_provisional(self, scope, **overrides):
+        return self.render(
+            scope=scope, pins=self.pins(scope), replica=replace(REPLICA, scope=scope),
+            owner_probe=OwnerProbeInput(scope, "a" * 64, "b" * 64, "c" * 64),
+            **({
+                "installed_issuer_bootstrap": True,
+                "installed_initial_account_barrier": True,
+                "installed_actor_assignment": True,
+                "installed_original_new_provisional": True,
+            } | overrides),
+        )
+
+    def test_installed_original_new_provisional_adds_only_typed_primary_selectors(self):
+        scope = replace(SCOPE, run_id="firemud-play-acde0123")
+        held = self.render_installed_provisional(scope, installed_original_new_provisional=False)
+        enabled = self.render_installed_provisional(scope)
+        self.assertFalse(held.installed_original_new_provisional)
+        self.assertTrue(enabled.installed_original_new_provisional)
+        self.assertEqual(held.replica_files, enabled.replica_files)
+        self.assertEqual(held.client_env, enabled.client_env)
+        held_acl = held.redis_files["users.acl"].decode().splitlines()
+        enabled_acl = enabled.redis_files["users.acl"].decode().splitlines()
+        self.assertEqual(held_acl[:2] + held_acl[3:], enabled_acl[:2] + enabled_acl[3:])
+
+        tag = "{g1-" + "[0-9a-f]" * 32 + "}"
+        uuid = "-".join("[0-9a-f]" * count for count in (8, 4, 4, 4, 12))
+        strings = f"~session:game:{tag}:{uuid}:{uuid} ~session:game:index:character:{tag}:{uuid}:{uuid}"
+        tenant_sets = f"~session:game:index:account-tenant:{tag}:{uuid} ~session:game:index:tenant:{tag}"
+        account_set = f"~session:game:index:account:{uuid}"
+        self.assertEqual(
+            enabled_acl[2],
+            held_acl[2] + (
+                f" (~{installed_issuer_partition_key()} +hget)"
+                f" ({strings} {tenant_sets} +evalsha)"
+                f" ({strings} +type +pttl +get +set)"
+                f" ({tenant_sets} +type +pttl +sismember +sadd)"
+                f" ({account_set} +evalsha +type +pttl +sismember +sadd)"
+            ),
+        )
+
+    def test_installed_original_new_provisional_rejects_missing_qualifiers(self):
+        scope = replace(SCOPE, run_id="firemud-play-acde0123")
+        for option, error in (
+            ("installed_issuer_bootstrap", "installed protected fixture ops profile"),
+            ("installed_initial_account_barrier", "requires INITIAL Account, issuer and actor owners"),
+            ("installed_actor_assignment", "requires INITIAL Account, issuer and actor owners"),
+        ):
+            with self.subTest(option=option), self.assertRaisesRegex(ValueError, error):
+                self.render_installed_provisional(scope, **{option: False})
+        with self.assertRaisesRegex(ValueError, "installed protected fixture ops profile"):
+            self.render_installed_provisional(SCOPE)
+
+    def test_final_admission_keeps_exact_selectors_and_host_inventory(self):
+        scope = replace(SCOPE, run_id="firemud-play-acde0123")
+        held = self.render_installed_provisional(scope)
+        final = self.render_installed_provisional(scope, installed_original_new_final=True)
+        self.assertFalse(held.installed_original_new_final)
+        self.assertTrue(final.installed_original_new_final)
+        self.assertEqual(held.client_env, final.client_env)
+
+        principal = f"user {OWNER_PRINCIPAL} "
+        for old_files, new_files in (
+            (held.redis_files, final.redis_files), (held.replica_files, final.replica_files),
+        ):
+            old_lines = old_files["users.acl"].decode().splitlines()
+            new_lines = new_files["users.acl"].decode().splitlines()
+            for old, new in zip(old_lines, new_lines, strict=True):
+                if old.startswith(principal):
+                    self.assertNotIn("+acl|users", old)
+                    self.assertEqual(new, old.replace("+config|get", "+config|get +acl|users"))
+                elif not old.startswith("user gamesession_coord_app "):
+                    self.assertEqual(new, old)
+
+        old = held.redis_files["users.acl"].decode().splitlines()[2]
+        new = final.redis_files["users.acl"].decode().splitlines()[2]
+        self.assertTrue(new.startswith(old))
+        # A rule outside parentheses would widen the principal's root permissions.
+        self.assertRegex(new[len(old):], r"\A(?: \([^()]*\))+\Z")
+        self.assertRegex(old, r"\(~session:game:account-admission:[^()]* \+hlen \+hgetall \+hset\)")
+        selectors = [rule.split() for rule in re.findall(r"\(([^()]*)\)", new[len(old):])]
+
+        def allows(command, *keys):
+            return any(
+                command in selector
+                and all(any(pattern.startswith("~") and fnmatchcase(key, pattern[1:]) for pattern in selector)
+                        for key in keys)
+                for selector in selectors
+            )
+
+        ids = "a" * 32, "b" * 32, "c" * 32
+        region = "{r1-" + "-".join(ids) + "}"
+        tenant = "{g1-" + ids[0] + "}"
+        uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        meta, lease = f"tick:{region}:meta", f"tick-executor-lease:{region}"
+        binding = f"tick:{region}:session-binding:"
+        session = f"session:game:{tenant}:{uuid}:{uuid}"
+        character = f"session:game:index:character:{tenant}:{uuid}:{uuid}"
+        account_index = f"session:game:index:account-tenant:{tenant}:{uuid}"
+        tenant_index = f"session:game:index:tenant:{tenant}"
+        account = f"session:game:account-admission:{tenant}:{uuid}:{uuid}"
+        issuer = f"session:game:issuer-admission:{tenant}:firemud-account-service:{uuid}:{uuid}"
+        execution = f"session:game:capacity-execution:{tenant}:{uuid}"
+        origin = f"session:game:capacity-origin:{tenant}:{uuid}"
+
+        self.assertTrue(allows("+time"))
+        self.assertTrue(allows("+evalsha", meta, lease, binding + "9"))
+        self.assertTrue(allows("+evalsha", meta, lease, binding + "9223372036854775807"))
+        self.assertTrue(allows("+evalsha", session, character, account_index, tenant_index,
+                               account, issuer, execution, origin))
+        for command, key in (
+            ("+set", lease), ("+pexpire", lease), ("+hset", meta), ("+hlen", binding + "9"),
+            ("+hget", account), ("+hlen", account), ("+hgetall", issuer), ("+hset", issuer),
+            ("+hset", execution), ("+hgetall", execution), ("+hset", origin), ("+hgetall", origin),
+        ):
+            self.assertTrue(allows(command, key), (command, key))
+        for extra in ("", "0", "09", "9:tail", "1" * 20):
+            self.assertFalse(allows("+evalsha", meta, lease, binding + extra), extra)
+        for command, key in (
+            ("+hset", lease), ("+set", meta), ("+hset", account),
+            ("+hset", issuer.replace("firemud-account-service", "other-issuer")),
+            ("+hset", execution + ":extra"), ("+hset", f"tick:{region}:transfer-receipt:{uuid}"),
+            ("+del", execution), ("+flushall", execution), ("+acl|users", execution),
+        ):
+            self.assertFalse(allows(command, key), (command, key))
+        self.assertFalse(allows("+evalsha", meta, execution))
+
+    def test_final_admission_requires_explicit_opt_in_and_provisional_owner(self):
+        scope = replace(SCOPE, run_id="firemud-play-acde0123")
+        with self.assertRaisesRegex(ValueError, "requires the installed Original NEW provisional owner"):
+            self.render_installed_provisional(
+                scope, installed_original_new_provisional=False, installed_original_new_final=True,
+            )
+        with self.assertRaisesRegex(ValueError, "requires the installed Original NEW provisional owner"):
+            self.render_installed_provisional(scope, installed_original_new_final="true")
 
     def test_installed_issuer_bootstrap_grants_one_exact_partition_to_game_session(self):
         default_acl = self.render().redis_files["users.acl"].decode().splitlines()

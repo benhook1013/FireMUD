@@ -1,6 +1,8 @@
 package net.firedevops.firemud.gamesession.config;
 
+import com.zaxxer.hikari.HikariDataSource;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.BindableService;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -14,17 +16,33 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
+import net.firedevops.firemud.common.security.AccountPublicJwksCache;
+import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleClient;
 import net.firedevops.firemud.gamesession.client.AccountClient;
+import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
+import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayLoginAccountClient;
+import net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient;
+import net.firedevops.firemud.gamesession.client.CanonicalPreseededActorAssignmentClient;
+import net.firedevops.firemud.gamesession.client.CanonicalPreseededActorRuntimeReferenceClient;
+import net.firedevops.firemud.gamesession.client.InstalledFixtureLookClient;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.GameplayWorldCatalog;
+import net.firedevops.firemud.gamesession.command.text.LookTextRenderer;
 import net.firedevops.firemud.gamesession.repository.DirectTextAuthenticatedLobbyRepository;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.InstalledIssuerCoordinationPublisher;
 import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.gamesession.repository.RunOwnedIssuerBootstrap;
+import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
 import net.firedevops.firemud.gamesession.service.CanonicalPlayerRouteReadService;
+import net.firedevops.firemud.gamesession.service.CanonicalRegionBootstrapAssignmentResolver;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginContextRedisClient;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCoordinationQualification;
@@ -32,6 +50,7 @@ import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisAttemptClosure;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisScriptContribution;
+import net.firedevops.firemud.gamesession.service.InstalledFixtureActorPlacement;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
@@ -53,6 +72,70 @@ import org.springframework.transaction.PlatformTransactionManager;
     name = "enabled",
     havingValue = "true")
 public class AuthenticatedGameplayRuntimeConfiguration {
+  @Configuration(proxyBeanMethods = false)
+  @Profile("installed-play-kind & !prod & !production")
+  @ConditionalOnProperty(
+      name = {
+        "firemud.game-session.authenticated-gameplay.enabled",
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
+        "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT"
+      },
+      havingValue = "true")
+  @ConditionalOnProperty(
+      name = PreV1GateWaivers.PROPERTY,
+      havingValue = "false",
+      matchIfMissing = true)
+  static class InstalledFixturePlacementConfiguration {
+    @Bean(initMethod = "init", destroyMethod = "close")
+    CanonicalPreseededActorAssignmentClient installedFixtureEntityAssignment(
+        ServiceEndpointsProperties endpoints,
+        CommonGrpcClientProperties tls,
+        GrpcChannelFactory channels,
+        @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+      return new CanonicalPreseededActorAssignmentClient(endpoints, tls, channels, namespace);
+    }
+
+    @Bean(initMethod = "init", destroyMethod = "close")
+    CanonicalInitialPlayerLocationClient installedFixtureWorldPlacement(
+        ServiceEndpointsProperties endpoints,
+        CommonGrpcClientProperties tls,
+        GrpcChannelFactory channels,
+        @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+      return new CanonicalInitialPlayerLocationClient(endpoints, tls, channels, namespace);
+    }
+
+    @Bean
+    @SuppressFBWarnings(
+        value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
+        justification = "The installed fixture pins its actor capability to this read-only mount.")
+    InstalledFixtureActorPlacement installedFixtureActorPlacement(
+        CanonicalPreseededActorAssignmentClient entity,
+        CanonicalInitialPlayerLocationClient world,
+        WorldCanonicalInstanceLifecycleClient lifecycle,
+        @Value("${FIREMUD_SMOKE_RUN_ID:}") String runId) {
+      return new InstalledFixtureActorPlacement(
+          Path.of("/firemud-owner-fixture-actor/capability.json"),
+          runId,
+          entity,
+          world,
+          new CanonicalInitialPlayerLocationRegionResolver(
+              world, new CanonicalRegionBootstrapAssignmentResolver(lifecycle)));
+    }
+
+    @Bean(initMethod = "init", destroyMethod = "close")
+    @ConditionalOnProperty(
+        name = "FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF",
+        havingValue = "true")
+    AccountPlayerAdmissionEntitlementClient installedPlayerAdmissionEntitlement(
+        ServiceEndpointsProperties endpoints,
+        CommonGrpcClientProperties tls,
+        GrpcChannelFactory channels,
+        @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+      return new AccountPlayerAdmissionEntitlementClient(
+          endpoints, tls, channels, namespace, Clock.systemUTC());
+    }
+  }
+
   @Configuration(proxyBeanMethods = false)
   @Profile("installed-play-kind & !prod & !production")
   @ConditionalOnProperty(
@@ -108,6 +191,248 @@ public class AuthenticatedGameplayRuntimeConfiguration {
         @Qualifier("installedIssuerCoordinationWriter") PinnedRedisClient writer) {
       return new InstalledIssuerCoordinationPublisher(
           Path.of("/run/firemud-kind-coordination/issuer/coordination.sock"), writer);
+    }
+
+    @Bean(destroyMethod = "close")
+    @ConditionalOnProperty(
+        name = {
+          "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT",
+          "FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF",
+          "FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER"
+        },
+        havingValue = "true")
+    InitialAccountSql installedFixtureInitialAccountSql(
+        @Value("${FIREMUD_SMOKE_INITIAL_ACCOUNT_POSTGRES_PASSWORD:}") String password) {
+      requireFixtureDatabasePassword(password);
+      var pool = new HikariDataSource();
+      pool.setPoolName("installed-fixture-initial-account");
+      pool.setJdbcUrl(FIXTURE_ADMISSION_JDBC_URL);
+      pool.setUsername("game_session_fixture_initial_account");
+      pool.setPassword(password);
+      pool.setMinimumIdle(0);
+      pool.setMaximumPoolSize(4);
+      pool.setConnectionTimeout(5_000);
+      return new InitialAccountSql(pool);
+    }
+
+    @Bean
+    @ConditionalOnProperty(
+        name = {
+          "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT",
+          "FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF",
+          "FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER"
+        },
+        havingValue = "true")
+    InstalledFixtureInitialAccountBarrier installedFixtureInitialAccountBarrier(
+        InitialAccountSql sql,
+        @Qualifier("installedIssuerCoordinationWriter") PinnedRedisClient writer,
+        @Value("${firemud.grpc.workload-namespace:}") String namespace,
+        @Value("${FIREMUD_SMOKE_RUN_ID:}") String runId) {
+      return new InstalledFixtureInitialAccountBarrier(sql.context(), writer, namespace, runId);
+    }
+
+    // FINAL's bounded INITIAL reads require the exact INITIAL role's retireable connection
+    // loans. Own this pool privately, never as the application's DataSource.
+    static final class InitialAccountSql implements AutoCloseable {
+      private final HikariDataSource pool;
+
+      private InitialAccountSql(HikariDataSource pool) {
+        this.pool = pool;
+      }
+
+      DSLContext context() {
+        return DSL.using(pool, SQLDialect.POSTGRES);
+      }
+
+      @Override
+      public void close() {
+        pool.close();
+      }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @Profile("installed-play-kind & !prod & !production")
+    @ConditionalOnProperty(
+        name = {
+          "firemud.game-session.authenticated-gameplay.enabled",
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
+          "FIREMUD_SMOKE_ISSUER_BOOTSTRAP_ENABLED",
+          "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT",
+          "FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF",
+          "FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER",
+          "FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL"
+        },
+        havingValue = "true")
+    @ConditionalOnProperty(
+        name = PreV1GateWaivers.PROPERTY,
+        havingValue = "false",
+        matchIfMissing = true)
+    static class InstalledOriginalNewConfiguration {
+      @Bean(initMethod = "init", destroyMethod = "close")
+      AccountGameplayAdmissionLeaseClient installedFixtureAdmissionLeaseClient(
+          ServiceEndpointsProperties endpoints,
+          CommonGrpcClientProperties tls,
+          GrpcChannelFactory channels,
+          @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+        return new AccountGameplayAdmissionLeaseClient(endpoints, tls, channels, namespace);
+      }
+
+      @Bean
+      InstalledFixtureOriginalNewCandidate installedFixtureOriginalNewCandidate(
+          RunOwnedIssuerBootstrap issuers,
+          AccountGameplayAdmissionLeaseClient leases,
+          @Qualifier("installedIssuerCoordinationWriter") PinnedRedisClient writer,
+          @Value("${FIREMUD_SMOKE_ORIGINAL_NEW_POSTGRES_PASSWORD:}") String databasePassword) {
+        var sql = fixtureAdmissionSql("game_session_fixture_original_new", databasePassword);
+        return new InstalledFixtureOriginalNewCandidate(sql, issuers, leases, writer);
+      }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @Profile("installed-play-kind & !prod & !production")
+    @ConditionalOnProperty(
+        name = {
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
+          "FIREMUD_SMOKE_ISSUER_BOOTSTRAP_ENABLED",
+          "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT",
+          "FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF",
+          "FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER",
+          "FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL",
+          "FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL",
+          "FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK",
+          "firemud.game-session.authenticated-gameplay.enabled"
+        },
+        havingValue = "true")
+    @ConditionalOnProperty(
+        name = PreV1GateWaivers.PROPERTY,
+        havingValue = "false",
+        matchIfMissing = true)
+    static class InstalledFinalAdmissionConfiguration {
+      @Bean(destroyMethod = "close")
+      FinalAdmissionSql installedFixtureFinalAdmissionSql(
+          @Value("${FIREMUD_SMOKE_FINAL_ADMISSION_POSTGRES_PASSWORD:}") String password) {
+        requireFixtureDatabasePassword(password);
+        var pool = new HikariDataSource();
+        pool.setPoolName("installed-fixture-final-admission");
+        pool.setJdbcUrl(FIXTURE_ADMISSION_JDBC_URL);
+        pool.setUsername("game_session_fixture_final_admission");
+        pool.setPassword(password);
+        pool.setMinimumIdle(0);
+        pool.setMaximumPoolSize(4);
+        pool.setConnectionTimeout(5_000);
+        return new FinalAdmissionSql(pool);
+      }
+
+      @Bean(initMethod = "init", destroyMethod = "close")
+      AccountTenantCapacityClient installedFixtureTenantCapacityClient(
+          ServiceEndpointsProperties endpoints,
+          CommonGrpcClientProperties tls,
+          GrpcChannelFactory channels,
+          @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+        if (!"dev".equals(namespace))
+          throw new IllegalArgumentException("Installed final admission requires dev");
+        return new AccountTenantCapacityClient(
+            endpoints, tls, channels, namespace, Clock.systemUTC());
+      }
+
+      @Bean(initMethod = "init", destroyMethod = "close")
+      CanonicalPreseededActorRuntimeReferenceClient installedFixtureEntityReferenceClient(
+          ServiceEndpointsProperties endpoints,
+          CommonGrpcClientProperties tls,
+          GrpcChannelFactory channels,
+          @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+        return new CanonicalPreseededActorRuntimeReferenceClient(
+            endpoints, tls, channels, namespace);
+      }
+
+      @Bean(initMethod = "init", destroyMethod = "close")
+      InstalledFixtureLookClient installedFixtureLookClient(
+          ServiceEndpointsProperties endpoints,
+          CommonGrpcClientProperties tls,
+          GrpcChannelFactory channels,
+          LookTextRenderer renderer) {
+        return new InstalledFixtureLookClient(endpoints, tls, channels, renderer);
+      }
+
+      @Bean
+      InstalledFixtureFinalAdmission installedFixtureFinalAdmission(
+          FinalAdmissionSql sql,
+          RunOwnedIssuerBootstrap issuers,
+          InstalledFixtureInitialAccountBarrier initial,
+          AccountGameplayAdmissionLeaseClient leases,
+          AccountTenantCapacityClient capacity,
+          AccountPublicJwksCache jwks,
+          CanonicalInitialPlayerLocationClient world,
+          WorldCanonicalInstanceLifecycleClient lifecycle,
+          CanonicalPreseededActorRuntimeReferenceClient entity,
+          RuntimeIdentity identity,
+          @Qualifier("installedIssuerCoordinationWriter") PinnedRedisClient writer,
+          @Value("${FIREMUD_SMOKE_RUN_ID:}") String runId,
+          @Value(
+                  "${firemud.game-session.initial-gameplay-login.protected-sources.coordination.uri:}")
+              String configuredUri,
+          @Value(
+                  "${firemud.game-session.initial-gameplay-login.protected-sources.coordination.command-timeout-millis:0}")
+              int commandTimeoutMillis) {
+        return new InstalledFixtureFinalAdmission(
+            sql.context(),
+            writer,
+            InitialGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
+                configuredUri, commandTimeoutMillis),
+            issuers,
+            initial,
+            leases,
+            capacity,
+            jwks,
+            new CanonicalInitialPlayerLocationRegionResolver(
+                world, new CanonicalRegionBootstrapAssignmentResolver(lifecycle)),
+            entity,
+            identity,
+            Clock.systemUTC(),
+            runId);
+      }
+
+      @Bean
+      BindableService installedFixtureFinalAdmissionAccountRead(
+          InstalledFixtureFinalAdmission owner) {
+        return owner.protectedAccountRead();
+      }
+
+      // Own this role's retireable pool without exposing it as the application's DataSource.
+      static final class FinalAdmissionSql implements AutoCloseable {
+        private final HikariDataSource pool;
+
+        private FinalAdmissionSql(HikariDataSource pool) {
+          this.pool = pool;
+        }
+
+        DSLContext context() {
+          return DSL.using(pool, SQLDialect.POSTGRES);
+        }
+
+        @Override
+        public void close() {
+          pool.close();
+        }
+      }
+    }
+
+    private static final String FIXTURE_ADMISSION_JDBC_URL =
+        "jdbc:postgresql://postgres:5432/game_session_service?currentSchema=game_session_service"
+            + "&connectTimeout=5&loginTimeout=10&socketTimeout=30&options=-c%20statement_timeout%3D20000";
+
+    private static void requireFixtureDatabasePassword(String password) {
+      if (!password.matches("[a-f0-9]{64}")) {
+        throw new IllegalArgumentException(
+            "Installed fixture admission database credentials are unavailable");
+      }
+    }
+
+    private static DSLContext fixtureAdmissionSql(String role, String password) {
+      requireFixtureDatabasePassword(password);
+      return DSL.using(
+          new DriverManagerDataSource(FIXTURE_ADMISSION_JDBC_URL, role, password),
+          SQLDialect.POSTGRES);
     }
 
     @Bean
