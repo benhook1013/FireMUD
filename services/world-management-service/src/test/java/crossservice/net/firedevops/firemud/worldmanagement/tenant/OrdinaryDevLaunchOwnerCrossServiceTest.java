@@ -408,13 +408,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       launch.revokeRegistration();
       assertThatThrownBy(() -> launch.owner().continueRetained(launch.request))
           .isInstanceOf(RuntimeException.class);
-      assertThat(
-              launch
-                  .world
-                  .dsl()
-                  .fetchSingle("SELECT status FROM world_instance")
-                  .get(0, String.class))
-          .isNotEqualTo("ACTIVE");
+      // The lost preparation may never have reached World, so there may be no row at all.
+      assertThat(launch.activeWorldInstances()).isZero();
       assertThat(count(launch.gameSession, "gameplay_admission_pointer")).isZero();
 
       launch.world.firstWalk().register(firstWalkArtifact(UUID.randomUUID()));
