@@ -19,6 +19,7 @@ import io.lettuce.core.protocol.CommandType;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -390,7 +391,9 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
   /** The first step of teardown, which the end of the move follows. */
   private void retainLogout() {
     var work =
-        new CanonicalGameplayAdmittedTeardownRepository(fixture.dsl()).read(fixture.transitionId());
+        Objects.requireNonNull(
+            new CanonicalGameplayAdmittedTeardownRepository(fixture.dsl())
+                .read(fixture.transitionId()));
     var session =
         admin.get(
             ascii(
