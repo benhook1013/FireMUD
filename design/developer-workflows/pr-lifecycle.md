@@ -5,6 +5,7 @@ FireMUD's own PR rules. FireController's `firecontroller-reviews` skill covers h
 ## Branch And PR Hygiene
 
 - Product PRs go on top of the one open stack. Only dependency updates and urgent fixes target `develop` directly.
+- Plan feature PRs at around 80 files, to leave room for fixes under the 100-file limit.
 - Add every PR you open to the FireController queue when it opens, drafts included (not Renovate or throwaway proof PRs). Enqueue tiny docs-only PRs with review closed.
 - Never enable paid review capacity.
 - Every PR body follows the [PR template](../../.github/pull_request_template.md) headings. Avoid needless title or body edits: each one starts metadata-only gate runs.
@@ -32,15 +33,8 @@ Check these before any merge or auto-merge the user asked for.
 
 These aren't specific to FireMUD. Each line is deleted once FireController has it, as skill guidance or a project setting.
 
-Good practice for any project:
-
-- If substantial new work lands after a PR's reviews finish, you may suggest another round to the user. Don't add one yourself, and don't hold the PR for it. Fixes to findings don't count.
-- Don't retarget a PR while its Hosted review is running.
-- A file limit changes how work is split, never what is correct. Do not drop needed changes, move code to the wrong owner, or mix unrelated risk to fit under it.
-
 The user's preferences:
 
-- Plan feature PRs at around 80 files, to leave room for fixes under the 100-file limit.
 - Prefer the fewest PRs that stay reviewable: group related or small changes, even across domains, and split only for unrelated risk or when a PR gets hard to review.
 - Workers may split, add or retarget their own PRs within assigned work without asking. Take a much more fragmented stack, or an unclear owner, to the coordinator.
 - Only the user adds rounds beyond a cap, removes a PR from the queue, or waives Hosted review. The waiver is for one oversized PR whose feature work CodeRabbit has already substantially covered; record the waived review as not run.
