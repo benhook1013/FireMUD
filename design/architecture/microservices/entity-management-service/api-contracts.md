@@ -136,6 +136,8 @@ The created-origin reads return no partial response or response-level error: wro
 
 `OrdinaryDevPreseededActorAssignmentService` assigns the first authored character in the dedicated `playable-dev` namespace. It is default-off, is not a Spring bean and has its own private listener, which an installation composes and starts. Game Session alone may assign. Account alone may read the receipt or outcome and resolve an expired order. The request is the schema 1 intent of the [protected ingress](#protected-preseeded-actor-assignment), without a fixture seal.
 
+The world's creator orders the assignment with their own sign-in, and a separate player account receives the character. Account's `AssignPreseeded` names that player. Account orders only for an ACTIVE account with an ACTIVE membership of this world that may play, checks that again in the transaction that records the order, and otherwise answers `PLAYER_NOT_ELIGIBLE`. That answer means nothing was ordered, so the same operation ID may be used after the player's JOIN. An uncertain result is never reported that way.
+
 Entity takes its authority from the original order that Account holds for this assignment, not from a capability file. It reads the order, runs the same Account and Game Session currentness checks as the protected ingress, asks Account again whether the order is still current, and then writes. The character, its runtime projection and the order's digest and expiry commit in one transaction. PostgreSQL refuses an order that has already expired and any later change to the stored one.
 
 - Repeating the request with the same order returns the same character and writes nothing.

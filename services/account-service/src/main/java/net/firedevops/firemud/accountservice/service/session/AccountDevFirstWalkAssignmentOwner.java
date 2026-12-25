@@ -25,7 +25,8 @@ import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpect
 
 /**
  * Single authored ordinary first-walk preset, derived solely from actual Account and published
- * GS/World owners.
+ * GS/World owners. The world's creator orders it; a separate player who has already joined the
+ * world receives it.
  */
 final class AccountDevFirstWalkAssignmentOwner {
   static final String CHOICE = "FIRST_WALK_ACTOR";
@@ -52,11 +53,16 @@ final class AccountDevFirstWalkAssignmentOwner {
       AssignPreseededActorRequest request,
       Optional<PreseededAssignmentOperationCodec.Result> existing) {
     UUID primaryRequestId() {
-      return stable(birth, action.operatorOperationId(), "primary-request");
+      return stable("primary-request");
     }
 
     UUID primaryContextId() {
-      return stable(birth, action.operatorOperationId(), "primary-context");
+      return stable("primary-context");
+    }
+
+    private UUID stable(String purpose) {
+      return AccountDevFirstWalkAssignmentOwner.stable(
+          birth, action.targetAccountId(), action.operatorOperationId(), purpose);
     }
 
     boolean committed() {
@@ -64,15 +70,24 @@ final class AccountDevFirstWalkAssignmentOwner {
     }
   }
 
-  Prepared prepare(UUID operation, String choice) {
+  /**
+   * Refuses an ineligible player before the creator signs in, so the same operation can be ordered
+   * again after that player's JOIN.
+   */
+  Prepared prepare(UUID operation, UUID player, String choice) {
     AccountDevOperatorInvocation.requireCurrent();
-    if (!CHOICE.equals(choice) || operation == null || operation.equals(new UUID(0, 0)))
-      throw unavailable();
+    if (!CHOICE.equals(choice)
+        || operation == null
+        || operation.equals(new UUID(0, 0))
+        || player == null
+        || player.equals(new UUID(0, 0))) throw unavailable();
     var birth = operator.firstWalkBirth();
     var original = birth.request().action();
     var tenant = birth.target().canonicalTenantId();
     var version = birth.target().canonicalVersionId();
-    UUID assignment = stable(birth, operation, "assignment");
+    var retained = operator.findFirstWalkAssignment(operation);
+    if (retained.isEmpty()) operator.requireEligiblePlayer(tenant, player);
+    UUID assignment = stable(birth, player, operation, "assignment");
     if (operation.equals(original.operatorOperationId())
         || operation.equals(original.targetOperationId())
         || assignment.equals(operation)) throw unavailable();
@@ -93,7 +108,7 @@ final class AccountDevFirstWalkAssignmentOwner {
     var selector =
         new CanonicalGameplayRosterOwnerReadEvidence.Request(
             assignment,
-            original.actorAccountId(),
+            player,
             target.targetNamespace(),
             target.canonicalTenantId(),
             target.worldSlug(),
@@ -135,7 +150,7 @@ final class AccountDevFirstWalkAssignmentOwner {
             AssignPreseededActorRequest.newBuilder()
                 .setSchemaVersion(1)
                 .setAssignmentUuid(assignment.toString())
-                .setCanonicalAccountUuid(original.actorAccountId().toString())
+                .setCanonicalAccountUuid(player.toString())
                 .setExpectedTarget(expected)
                 .setCorePayload(
                     PreseededActorAssignmentCorePayload.newBuilder()
@@ -151,11 +166,10 @@ final class AccountDevFirstWalkAssignmentOwner {
             original.tenantCreationOperationId(),
             tenant,
             original.actorAccountId(),
-            original.actorAccountId(),
+            player,
             version,
             original.tenantCreationReceiptDigest(),
             "sha256:" + request.getMutationIntentDigest());
-    var retained = operator.findFirstWalkAssignment(operation);
     if (retained.isPresent()
         && (!retained.get().action().equals(action) || !retained.get().request().equals(request)))
       throw unavailable();
@@ -174,12 +188,17 @@ final class AccountDevFirstWalkAssignmentOwner {
             .isPresent();
     if (!expired) return held;
     operator.settleExpiredAssignment(held.action());
-    return prepare(held.action().operatorOperationId(), CHOICE);
+    return again(held);
+  }
+
+  private Prepared again(Prepared before) {
+    return prepare(
+        before.action().operatorOperationId(), before.action().targetAccountId(), CHOICE);
   }
 
   PreseededAssignmentOperationCodec.Result claimOrRead(String jwt, Prepared before) {
     AccountDevOperatorInvocation.requireCurrent();
-    var after = prepare(before.action().operatorOperationId(), CHOICE);
+    var after = again(before);
     if (!Arrays.equals(before.birth().canonicalBytes(), after.birth().canonicalBytes())
         || !before.action().equals(after.action())
         || !before.request().equals(after.request())) throw unavailable();
@@ -197,14 +216,22 @@ final class AccountDevFirstWalkAssignmentOwner {
   PreseededAssignmentOperationCodec.Result readCommitted(UUID operation) {
     // Exact operator mTLS and this install's unique actual birth/creator/publication
     // are rechecked by prepare; never issue a human primary or extend source custody.
-    var prepared = prepare(operation, CHOICE);
+    // The receiving player comes only from the retained order.
+    var player =
+        operator
+            .findFirstWalkAssignment(operation)
+            .orElseThrow(AccountDevFirstWalkAssignmentOwner::unavailable)
+            .action()
+            .targetAccountId();
+    var prepared = prepare(operation, player, CHOICE);
     return prepared
         .existing()
         .filter(result -> result.outcome() == DevOperatorCustody.Outcome.COMMITTED)
         .orElseThrow(AccountDevFirstWalkAssignmentOwner::unavailable);
   }
 
-  static UUID stable(DevInitialDraftCreationReceipt birth, UUID operation, String purpose) {
+  static UUID stable(
+      DevInitialDraftCreationReceipt birth, UUID player, UUID operation, String purpose) {
     String input =
         "firemud/playable-dev/human-authoring/v1/assign/"
             + purpose
@@ -213,7 +240,7 @@ final class AccountDevFirstWalkAssignmentOwner {
             + "/"
             + birth.target().canonicalVersionId()
             + "/"
-            + birth.request().action().actorAccountId()
+            + player
             + "/"
             + operation;
     String digest = DevOperatorAction.sha256(input.getBytes(StandardCharsets.US_ASCII));

@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.List;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiOriginalOrderFixture.IssuedCreator;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
@@ -135,6 +136,97 @@ class AccountDevOperatorAssignmentPostgresIntegrationTest {
     }
   }
 
+  @Test
+  void onlyAnActiveMemberWhoMayPlayCanReceiveACharacter() throws Exception {
+    try (var fixture = fixture()) {
+      var issued = fixture.issueCreator();
+      var f = issued.sources();
+      var owner = owner(issued, new EntityStandIn(null));
+      UUID player = f.createGlobalAccount("test-only player secret").getAccountUuid();
+      UUID stranger = f.createGlobalAccount("test-only player secret").getAccountUuid();
+      // A creator's own membership never allows play, and nobody else is a member before JOIN.
+      for (UUID refused :
+          List.of(f.account.getAccountUuid(), player, stranger, UUID.randomUUID())) {
+        assertNotEligible(owner, f.tenant, refused);
+      }
+      join(f, player);
+      DevOperatorInvocationFixture.asOperator(() -> {
+        owner.requireEligiblePlayer(f.tenant, player);
+        return null;
+      });
+      assertNotEligible(owner, UUID.randomUUID(), player);
+      assertNotEligible(owner, f.tenant, stranger);
+      for (String change :
+          List.of(
+              "UPDATE account_tenant_membership SET lifecycle_state = 'INACTIVE'"
+                  + " WHERE tenant_uuid = ? AND gameplay_admission_allowed",
+              "UPDATE account_tenant_membership SET lifecycle_state = 'ACTIVE',"
+                  + " gameplay_admission_allowed = FALSE WHERE tenant_uuid = ?")) {
+        retained(f, () -> f.dsl.execute(change, f.tenant));
+        assertNotEligible(owner, f.tenant, player);
+      }
+      retained(
+          f,
+          () ->
+              f.dsl.execute(
+                  "UPDATE account_tenant_membership SET gameplay_admission_allowed = TRUE"
+                      + " WHERE tenant_uuid = ?",
+                  f.tenant));
+      retained(
+          f,
+          () ->
+              f.dsl.execute(
+                  "UPDATE accounts SET lifecycle_state = 'security_locked' WHERE account_uuid = ?",
+                  player));
+      assertNotEligible(owner, f.tenant, player);
+      // The operator certificate is needed even for this read.
+      assertThatThrownBy(() -> owner.requireEligiblePlayer(f.tenant, player))
+          .isInstanceOf(IllegalStateException.class);
+    }
+  }
+
+  private static void assertNotEligible(
+      AccountDevOperatorAuthority owner, UUID tenant, UUID player) {
+    assertThatThrownBy(() ->
+            DevOperatorInvocationFixture.asOperator(() -> {
+              owner.requireEligiblePlayer(tenant, player);
+              return null;
+            }))
+        .isInstanceOf(AccountDevOperatorAuthority.PlayerNotEligible.class);
+  }
+
+  /** Only the row that a real first JOIN leaves; the JOIN owner has its own proof. */
+  private static void join(AccountControlUiOwnerSourcesFixture f, UUID player) {
+    retained(
+        f,
+        () ->
+            assertThat(
+                    f.dsl.execute(
+                        """
+                        INSERT INTO account_tenant_membership (
+                            account_id, tenant_id, tenant_uuid, tenant_provenance_kind,
+                            tenant_source_operation_id, tenant_provenance_digest,
+                            gameplay_admission_allowed, lifecycle_state, membership_version,
+                            membership_authority_generation, authority_provenance)
+                        SELECT account.id, NULL, member.tenant_uuid, member.tenant_provenance_kind,
+                            member.tenant_source_operation_id, member.tenant_provenance_digest,
+                            TRUE, 'ACTIVE', 1, 1, 'EXPLICIT_JOIN'
+                        FROM accounts account, account_tenant_membership member
+                        WHERE account.account_uuid = ? AND member.tenant_uuid = ?
+                        """,
+                        player,
+                        f.tenant))
+                .isEqualTo(1));
+  }
+
+  private static void retained(AccountControlUiOwnerSourcesFixture f, Runnable change) {
+    f.tx(() -> {
+      f.dsl.execute("SET LOCAL session_replication_role = replica");
+      change.run();
+      return null;
+    });
+  }
+
   private static PreseededAssignmentOperationCodec.Result find(
       AccountDevOperatorAuthority owner, DevOperatorAction action) {
     return DevOperatorInvocationFixture.asOperator(
@@ -214,7 +306,8 @@ class AccountDevOperatorAssignmentPostgresIntegrationTest {
   /** The tenant completion owner has its own proof; only its retained rows are needed here. */
   private static Assignment assignment(IssuedCreator issued) {
     var f = issued.sources();
-    UUID account = f.account.getAccountUuid();
+    UUID creator = f.account.getAccountUuid();
+    UUID player = f.createGlobalAccount("test-only player secret").getAccountUuid();
     UUID intent = UUID.randomUUID(), creation = UUID.randomUUID();
     byte[] result = "completed dev tenant".getBytes(StandardCharsets.UTF_8);
     String completed = DevOperatorAction.sha256(result);
@@ -234,7 +327,7 @@ class AccountDevOperatorAssignmentPostgresIntegrationTest {
           intent,
           creation,
           UUID.randomUUID(),
-          account,
+          creator,
           DIGEST,
           result,
           completed);
@@ -263,7 +356,7 @@ class AccountDevOperatorAssignmentPostgresIntegrationTest {
             AssignPreseededActorRequest.newBuilder()
                 .setSchemaVersion(1)
                 .setAssignmentUuid(UUID.randomUUID().toString())
-                .setCanonicalAccountUuid(account.toString())
+                .setCanonicalAccountUuid(player.toString())
                 .setExpectedTarget(
                     PreseededActorAssignmentExpectedTarget.newBuilder()
                         .setCanonicalTenantUuid(f.tenant.toString())
@@ -290,8 +383,8 @@ class AccountDevOperatorAssignmentPostgresIntegrationTest {
             UUID.fromString(request.getAssignmentUuid()),
             creation,
             f.tenant,
-            account,
-            account,
+            creator,
+            player,
             version,
             completed,
             "sha256:" + request.getMutationIntentDigest()),

@@ -29,12 +29,14 @@ import javax.net.ssl.SSLSession;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.DevHumanAcceptCreatorTermsRequest;
 import net.firedevops.firemud.account.v1.DevHumanAcceptCreatorTermsResponse;
+import net.firedevops.firemud.account.v1.DevHumanAssignPreseededRequest;
+import net.firedevops.firemud.account.v1.DevHumanAssignPreseededResponse;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
 import net.firedevops.firemud.account.v1.DevHumanPrimary;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsRequest;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsResponse;
-import net.firedevops.firemud.account.v1.DevHumanRegisterFirstHumanRequest;
-import net.firedevops.firemud.account.v1.DevHumanRegisterFirstHumanResponse;
+import net.firedevops.firemud.account.v1.DevHumanRegisterHumanRequest;
+import net.firedevops.firemud.account.v1.DevHumanRegisterHumanResponse;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
@@ -331,8 +333,8 @@ class AccountDevOperatorInvocationTest {
 
   @SuppressWarnings("unchecked")
   @Test
-  void firstHumanRegistrationKeepsAccountRulesAndNeverRepeatsTheSecret() throws Exception {
-    var owner = mock(AccountDevFirstHumanOwner.class);
+  void humanRegistrationKeepsAccountRulesAndNeverRepeatsTheSecret() throws Exception {
+    var owner = mock(AccountDevHumanRegistrationOwner.class);
     var installation = mock(AccountDevCreatorTermsInstallation.class);
     when(installation.hostedTerms()).thenReturn(mock(AccountHostedTermsService.class));
     var service =
@@ -348,15 +350,15 @@ class AccountDevOperatorInvocationTest {
                 owner));
     UUID operation = UUID.randomUUID(), account = UUID.randomUUID();
     var valid =
-        DevHumanRegisterFirstHumanRequest.newBuilder()
+        DevHumanRegisterHumanRequest.newBuilder()
             .addSchemaVersion(1)
             .addOperationId(operation.toString())
             .addUsername("walker")
             .addEmail("walker@example.invalid")
             .addSecret("test-secret")
             .build();
-    StreamObserver<DevHumanRegisterFirstHumanResponse> denied = observer();
-    service.registerFirstHuman(valid, denied);
+    StreamObserver<DevHumanRegisterHumanResponse> denied = observer();
+    service.registerHuman(valid, denied);
     assertThat(refusal(denied)).isEqualTo(Status.Code.PERMISSION_DENIED);
     for (var invalid :
         List.of(
@@ -367,35 +369,86 @@ class AccountDevOperatorInvocationTest {
             valid.toBuilder().setEmail(0, "not an address").build(),
             valid.toBuilder().setOperationId(0, new UUID(0, 0).toString()).build(),
             valid.toBuilder().addSecret("test-secret").build())) {
-      StreamObserver<DevHumanRegisterFirstHumanResponse> out = observer();
-      asOperator(() -> service.registerFirstHuman(invalid, out));
+      StreamObserver<DevHumanRegisterHumanResponse> out = observer();
+      asOperator(() -> service.registerHuman(invalid, out));
       assertThat(refusal(out)).isEqualTo(Status.Code.INVALID_ARGUMENT);
     }
     verifyNoInteractions(owner);
 
     when(owner.register(any()))
         .thenReturn(account)
-        .thenThrow(new AccountDevFirstHumanOwner.NotRegistered())
+        .thenThrow(new AccountDevHumanRegistrationOwner.NotRegistered())
         .thenThrow(new IllegalStateException("test-secret"));
-    StreamObserver<DevHumanRegisterFirstHumanResponse> out = observer();
-    asOperator(() -> service.registerFirstHuman(valid, out));
+    StreamObserver<DevHumanRegisterHumanResponse> out = observer();
+    asOperator(() -> service.registerHuman(valid, out));
     verify(out)
         .onNext(
-            DevHumanRegisterFirstHumanResponse.newBuilder()
+            DevHumanRegisterHumanResponse.newBuilder()
                 .addSchemaVersion(1)
                 .addOperationId(operation.toString())
                 .addAccountId(account.toString())
                 .build());
-    var registration = ArgumentCaptor.forClass(AccountDevFirstHumanOwner.Registration.class);
+    var registration = ArgumentCaptor.forClass(AccountDevHumanRegistrationOwner.Registration.class);
     verify(owner).register(registration.capture());
     assertThat(registration.getValue().toString()).doesNotContain("test-secret", "walker");
     for (var expected : List.of(Status.Code.FAILED_PRECONDITION, Status.Code.UNAVAILABLE)) {
-      StreamObserver<DevHumanRegisterFirstHumanResponse> failed = observer();
-      asOperator(() -> service.registerFirstHuman(valid, failed));
+      StreamObserver<DevHumanRegisterHumanResponse> failed = observer();
+      asOperator(() -> service.registerHuman(valid, failed));
       var error = ArgumentCaptor.forClass(Throwable.class);
       verify(failed).onError(error.capture());
       assertThat(Status.fromThrowable(error.getValue()).getCode()).isEqualTo(expected);
       assertThat(error.getValue().getMessage()).doesNotContain("test-secret");
+    }
+  }
+
+  @Test
+  void assignmentNamesOneExactPlayerAndTellsAnIneligibleOneFromAnUnknownResult() throws Exception {
+    var runner = mock(AccountDevHumanAuthoringPhaseRunner.class);
+    var service = new AccountDevHumanOperatorRpcRegistration.OperatorService(runner);
+    UUID operation = UUID.randomUUID(), player = UUID.randomUUID();
+    var valid =
+        DevHumanAssignPreseededRequest.newBuilder()
+            .addSchemaVersion(1)
+            .addOperatorOperationId(operation.toString())
+            .addCharacterChoice("FIRST_WALK_ACTOR")
+            .addPrimaryEmail("creator@example.invalid")
+            .addPrimarySecret("test-secret")
+            .addPlayerAccountId(player.toString())
+            .build();
+    StreamObserver<DevHumanAssignPreseededResponse> denied = observer();
+    service.assignPreseeded(valid, denied);
+    assertThat(refusal(denied)).isEqualTo(Status.Code.PERMISSION_DENIED);
+    for (var invalid :
+        List.of(
+            valid.toBuilder().clearPlayerAccountId().build(),
+            valid.toBuilder().addPlayerAccountId(player.toString()).build(),
+            valid.toBuilder().setPlayerAccountId(0, "player").build(),
+            valid.toBuilder().setPlayerAccountId(0, new UUID(0, 0).toString()).build())) {
+      StreamObserver<DevHumanAssignPreseededResponse> out = observer();
+      asOperator(() -> service.assignPreseeded(invalid, out));
+      assertThat(refusal(out)).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+    verifyNoInteractions(runner);
+
+    when(runner.assignPreseeded(
+            operation, player, "FIRST_WALK_ACTOR", "creator@example.invalid", "test-secret"))
+        .thenThrow(new AccountDevOperatorAuthority.PlayerNotEligible())
+        .thenThrow(new AccountDevOperatorAuthority.AssignmentNotApplied())
+        .thenThrow(new IllegalStateException("test-secret"));
+    StreamObserver<DevHumanAssignPreseededResponse> refused = observer();
+    asOperator(() -> service.assignPreseeded(valid, refused));
+    verify(refused)
+        .onNext(
+            DevHumanAssignPreseededResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addOperatorOperationId(operation.toString())
+                .addRefusal(DevHumanAssignPreseededResponse.Refusal.PLAYER_NOT_ELIGIBLE)
+                .build());
+    verify(refused).onCompleted();
+    for (var expected : List.of(Status.Code.FAILED_PRECONDITION, Status.Code.UNAVAILABLE)) {
+      StreamObserver<DevHumanAssignPreseededResponse> out = observer();
+      asOperator(() -> service.assignPreseeded(valid, out));
+      assertThat(refusal(out)).isEqualTo(expected);
     }
   }
 

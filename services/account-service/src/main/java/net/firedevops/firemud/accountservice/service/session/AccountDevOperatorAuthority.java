@@ -69,6 +69,11 @@ final class AccountDevOperatorAuthority {
     private static final long serialVersionUID = 1L;
   }
 
+  /** Nothing was ordered. The same operation may be ordered again once the player has joined. */
+  static final class PlayerNotEligible extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+  }
+
   AccountDevOperatorAuthority(
       boolean enabled,
       String workloadNamespace,
@@ -110,8 +115,7 @@ final class AccountDevOperatorAuthority {
       byte[] canonicalRequest,
       byte[] ownerRequest,
       DevInitialDraftCreationReceipt birth) {
-    if (action.kind() != DevOperatorAction.Kind.ASSIGN_PRESEEDED
-        || !action.actorAccountId().equals(action.targetAccountId())) throw unavailable();
+    if (action.kind() != DevOperatorAction.Kind.ASSIGN_PRESEEDED) throw unavailable();
     return claim(
         compactJwt,
         environment,
@@ -174,6 +178,9 @@ final class AccountDevOperatorAuthority {
           }
           // Source-order acquisition refuses a waiting source mutation or admitted disclosure.
           fences.requirePublicationAdmission(sources);
+          if (firstWalkBirth != null) {
+            requireEligiblePlayerInTransaction(action.tenantId(), action.targetAccountId());
+          }
           byte[] authority = current.source().evidence();
           long now = clock.millis();
           long validBefore =
@@ -333,6 +340,28 @@ final class AccountDevOperatorAuthority {
       throw unavailable();
     requireCompletedTenant(stored.grant().action());
     return receipt;
+  }
+
+  /** Definitely refuses a player who has not joined this world or may not play in it. */
+  void requireEligiblePlayer(UUID tenant, UUID player) {
+    outsideSql();
+    AccountDevOperatorInvocation.requireCurrent();
+    transactions.executeWithoutResult(status -> requireEligiblePlayerInTransaction(tenant, player));
+  }
+
+  /** The decision Entity asks of Account's staging owner again before it assigns anything. */
+  private void requireEligiblePlayerInTransaction(UUID tenant, UUID player) {
+    if (dsl.fetchOne(
+            """
+            SELECT 1 FROM account_tenant_membership member
+            JOIN accounts account ON account.id = member.account_id
+            WHERE account.account_uuid = ? AND account.lifecycle_state = 'active'
+              AND member.tenant_uuid = ? AND member.lifecycle_state = 'ACTIVE'
+              AND member.gameplay_admission_allowed
+            """,
+            player,
+            tenant)
+        == null) throw new PlayerNotEligible();
   }
 
   /** Operator-only preflight, no grant or receipt exposed before actual primary authentication. */

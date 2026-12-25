@@ -36,8 +36,8 @@ import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsRequest;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsResponse;
 import net.firedevops.firemud.account.v1.DevHumanReadPreseededReceiptRequest;
-import net.firedevops.firemud.account.v1.DevHumanRegisterFirstHumanRequest;
-import net.firedevops.firemud.account.v1.DevHumanRegisterFirstHumanResponse;
+import net.firedevops.firemud.account.v1.DevHumanRegisterHumanRequest;
+import net.firedevops.firemud.account.v1.DevHumanRegisterHumanResponse;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
 import net.firedevops.firemud.accountservice.dto.CreateAccountRequest;
@@ -108,9 +108,9 @@ final class AccountDevHumanOperatorRpcRegistration {
       methods.add(
           DevHumanAuthoringOperatorServiceGrpc.getReadPreseededReceiptMethod().getFullMethodName());
     }
-    if (runner.firstHumanAvailable()) {
+    if (runner.registrationAvailable()) {
       methods.add(
-          DevHumanAuthoringOperatorServiceGrpc.getRegisterFirstHumanMethod().getFullMethodName());
+          DevHumanAuthoringOperatorServiceGrpc.getRegisterHumanMethod().getFullMethodName());
     }
     var gate = new AccountDevOperatorInvocation(methods);
     factory.addService(ServerInterceptors.interceptForward(service, gate));
@@ -126,15 +126,14 @@ final class AccountDevHumanOperatorRpcRegistration {
     }
 
     @Override
-    public void registerFirstHuman(
-        DevHumanRegisterFirstHumanRequest wire,
-        StreamObserver<DevHumanRegisterFirstHumanResponse> out) {
+    public void registerHuman(
+        DevHumanRegisterHumanRequest wire, StreamObserver<DevHumanRegisterHumanResponse> out) {
       if (!authorized(out)) return;
-      final AccountDevFirstHumanOwner.Registration registration;
+      final AccountDevHumanRegistrationOwner.Registration registration;
       try {
         envelope(wire, wire.getSchemaVersionList());
         registration =
-            new AccountDevFirstHumanOwner.Registration(
+            new AccountDevHumanRegistrationOwner.Registration(
                 uuid(single(wire.getOperationIdList())),
                 new CreateAccountRequest(
                     single(wire.getUsernameList()),
@@ -145,19 +144,20 @@ final class AccountDevHumanOperatorRpcRegistration {
         return;
       }
       try {
-        var account = runner.registerFirstHuman(registration);
+        var account = runner.registerHuman(registration);
         out.onNext(
-            DevHumanRegisterFirstHumanResponse.newBuilder()
+            DevHumanRegisterHumanResponse.newBuilder()
                 .addSchemaVersion(1)
                 .addOperationId(registration.operationId().toString())
                 .addAccountId(account.toString())
                 .build());
         out.onCompleted();
-      } catch (AccountDevFirstHumanOwner.NotRegistered refused) {
+      } catch (AccountDevHumanRegistrationOwner.NotRegistered refused) {
         out.onError(
             Status.FAILED_PRECONDITION
                 .withDescription(
-                    "Nothing was registered: another account or other details already exist")
+                    "Nothing was registered: the name, address or operation is taken, or the"
+                        + " installation already has its eight accounts")
                 .asRuntimeException());
       } catch (RuntimeException unresolved) {
         unavailable(out);
@@ -537,6 +537,7 @@ final class AccountDevHumanOperatorRpcRegistration {
         DevHumanAssignPreseededRequest wire, StreamObserver<DevHumanAssignPreseededResponse> out) {
       if (!authorized(out)) return;
       final UUID operation;
+      final UUID player;
       final String choice, email, primarySecret;
       try {
         envelope(wire, wire.getSchemaVersionList());
@@ -544,6 +545,7 @@ final class AccountDevHumanOperatorRpcRegistration {
         choice = single(wire.getCharacterChoiceList());
         email = single(wire.getPrimaryEmailList());
         primarySecret = secret(single(wire.getPrimarySecretList()));
+        player = uuid(single(wire.getPlayerAccountIdList()));
         if (!AccountDevFirstWalkAssignmentOwner.CHOICE.equals(choice)
             || email.isBlank()
             || email.length() > 254) throw invalid();
@@ -552,7 +554,7 @@ final class AccountDevHumanOperatorRpcRegistration {
         return;
       }
       try {
-        var result = runner.assignPreseeded(operation, choice, email, primarySecret);
+        var result = runner.assignPreseeded(operation, player, choice, email, primarySecret);
         var response =
             DevHumanAssignPreseededResponse.newBuilder()
                 .addSchemaVersion(1)
@@ -563,6 +565,14 @@ final class AccountDevHumanOperatorRpcRegistration {
               .addCommittedReceipt(result.receipt().toByteString())
               .addCommittedReceiptDigest(result.receiptDigest());
         out.onNext(response.build());
+        out.onCompleted();
+      } catch (AccountDevOperatorAuthority.PlayerNotEligible refused) {
+        out.onNext(
+            DevHumanAssignPreseededResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addOperatorOperationId(operation.toString())
+                .addRefusal(DevHumanAssignPreseededResponse.Refusal.PLAYER_NOT_ELIGIBLE)
+                .build());
         out.onCompleted();
       } catch (AccountDevOperatorAuthority.AssignmentNotApplied refused) {
         notApplied(out);

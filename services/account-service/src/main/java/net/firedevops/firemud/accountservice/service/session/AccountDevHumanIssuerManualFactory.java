@@ -138,7 +138,7 @@ final class AccountDevHumanIssuerManualFactory {
       KeyManagerFactory keys,
       TrustManagerFactory dedicatedOperatorOnlyTrust,
       Owners owners,
-      AccountDevFirstHumanOwner firstHuman,
+      AccountDevHumanRegistrationOwner registrations,
       AccountDevCreatorTermsInstallation creatorTerms,
       AccountTenantCreationCoordinator tenants,
       AccountDevNonpaidCompletionPolicy policy,
@@ -212,7 +212,7 @@ final class AccountDevHumanIssuerManualFactory {
                   ? null
                   : new AccountDevFirstWalkAssignmentOwner(
                       enabled, namespace, operator, terms, assignmentSource),
-              firstHuman);
+              registrations);
       var server =
           AccountDevHumanOperatorRpcRegistration.createUnstarted(
               enabled, namespace, privateAddress, keys, dedicatedOperatorOnlyTrust, runner);

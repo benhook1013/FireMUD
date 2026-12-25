@@ -22,11 +22,13 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Registers the one person of an empty playable-dev installation for its operator. Account's own
- * registration and fresh-enrollment owners decide everything; the enrollment policies come only
- * from the deployment's protected mount.
+ * Registers the few people of one playable-dev installation for its operator: first the world's
+ * creator, then its players. Account's own registration and fresh-enrollment owners decide
+ * everything; the enrollment policies come only from the deployment's protected mount.
  */
-final class AccountDevFirstHumanOwner {
+final class AccountDevHumanRegistrationOwner {
+  static final int MAXIMUM_ACCOUNTS = 8;
+
   private final AccountServiceImpl primary;
   private final AccountFreshEnrollmentPolicyRepository policies;
   private final AccountFreshEnrollmentRepository enrollments;
@@ -35,7 +37,7 @@ final class AccountDevFirstHumanOwner {
   private final TransactionTemplate transactions;
 
   /** The policy mount is read only for a new registration, so nothing else depends on it. */
-  AccountDevFirstHumanOwner(
+  AccountDevHumanRegistrationOwner(
       boolean enabled,
       String namespace,
       AccountServiceImpl primary,
@@ -45,7 +47,7 @@ final class AccountDevFirstHumanOwner {
       DSLContext dsl,
       PlatformTransactionManager manager) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) {
-      throw new IllegalArgumentException("Explicit playable-dev first registration required");
+      throw new IllegalArgumentException("Explicit playable-dev registration required");
     }
     this.primary = Objects.requireNonNull(primary);
     this.dsl = Objects.requireNonNull(dsl);
@@ -73,7 +75,7 @@ final class AccountDevFirstHumanOwner {
 
     @Override
     public String toString() {
-      return "FirstHumanRegistration[" + operationId + "]";
+      return "HumanRegistration[" + operationId + "]";
     }
   }
 
@@ -82,7 +84,7 @@ final class AccountDevFirstHumanOwner {
     private static final long serialVersionUID = 1L;
 
     NotRegistered() {
-      super("Another account or other details already exist");
+      super("Other details already exist or the installation is full");
     }
   }
 
@@ -92,12 +94,11 @@ final class AccountDevFirstHumanOwner {
     try {
       return Objects.requireNonNull(
           transactions.execute(status -> {
-            // Excludes every other registration, so "the only account" holds until commit.
+            // Excludes every other registration, so the count holds until commit.
             dsl.execute("LOCK TABLE accounts IN SHARE ROW EXCLUSIVE MODE");
             if (enrollments.originalAccount(registration.operationId()).isEmpty()) {
-              if (!Boolean.FALSE.equals(dsl.fetchValue("SELECT EXISTS (SELECT 1 FROM accounts)"))) {
-                throw new NotRegistered();
-              }
+              var accounts = dsl.fetchSingle("SELECT count(*) FROM accounts").get(0, Long.class);
+              if (accounts >= MAXIMUM_ACCOUNTS) throw new NotRegistered();
               installPolicies();
             }
             return primary.registerFreshEnrollment(

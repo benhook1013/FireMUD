@@ -19,18 +19,21 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLSession;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
-import net.firedevops.firemud.account.v1.DevHumanRegisterFirstHumanRequest;
-import net.firedevops.firemud.account.v1.DevHumanRegisterFirstHumanResponse;
+import net.firedevops.firemud.account.v1.DevHumanRegisterHumanRequest;
+import net.firedevops.firemud.account.v1.DevHumanRegisterHumanResponse;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority;
 import net.firedevops.firemud.accountservice.dto.AccountPlatformRestrictionBirthSource.Category;
 import net.firedevops.firemud.accountservice.dto.CreateAccountRequest;
@@ -60,7 +63,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.json.JsonMapper;
 
 /** Real registration, enrollment policy files, migrations and PostgreSQL guards. */
-class AccountDevFirstHumanPostgresIntegrationTest {
+class AccountDevHumanRegistrationPostgresIntegrationTest {
   private static final AccountPostgresIntegrationFixture POSTGRES =
       new AccountPostgresIntegrationFixture();
   private static final String SECRET = "first-walk test secret";
@@ -72,7 +75,7 @@ class AccountDevFirstHumanPostgresIntegrationTest {
   private AccountPlatformRestrictionOperationRepository restrictions;
   private AccountAuthoritySourceEvidenceRepository sources;
   private AccountServiceImpl primary;
-  private AccountDevFirstHumanOwner owner;
+  private AccountDevHumanRegistrationOwner owner;
 
   @BeforeAll
   static void start() {
@@ -90,7 +93,7 @@ class AccountDevFirstHumanPostgresIntegrationTest {
         ((Number) Files.getAttribute(mount, "unix:uid")).longValue() == 0,
         "The protected policy mount must be root-owned, as Kubernetes makes it");
     Files.setPosixFilePermissions(mount, PosixFilePermissions.fromString("rwxr-xr-x"));
-    String schema = "first_human_" + UUID.randomUUID().toString().replace("-", "");
+    String schema = "human_reg_" + UUID.randomUUID().toString().replace("-", "");
     var source = POSTGRES.dataSource(schema);
     Flyway.configure()
         .dataSource(source)
@@ -132,24 +135,67 @@ class AccountDevFirstHumanPostgresIntegrationTest {
     assertThat(captured).isNotNull();
 
     // The operator folder is not needed again: a repeat reads only the original.
+    var removed = new HashMap<String, byte[]>();
     try (var files = Files.list(mount)) {
-      for (Path file : files.toList()) Files.delete(file);
+      for (Path file : files.toList()) {
+        removed.put(file.getFileName().toString(), Files.readAllBytes(file));
+        Files.delete(file);
+      }
     }
     assertThat(register(operation, "walker", "walker@example.invalid", SECRET)).isEqualTo(account);
+    for (var file : removed.entrySet()) write(file.getKey(), file.getValue());
     for (Callable<UUID> other :
         List.<Callable<UUID>>of(
             () -> register(operation, "walker", "walker@example.invalid", SECRET + "x"),
             () -> register(operation, "other", "walker@example.invalid", SECRET),
             () -> register(operation, "walker", "other@example.invalid", SECRET),
-            () -> register(UUID.randomUUID(), "walker", "walker@example.invalid", SECRET),
-            () -> register(UUID.randomUUID(), "second", "second@example.invalid", SECRET))) {
-      assertThatThrownBy(other::call).isInstanceOf(AccountDevFirstHumanOwner.NotRegistered.class);
+            () -> register(UUID.randomUUID(), "walker", "walker@example.invalid", SECRET))) {
+      assertThatThrownBy(other::call)
+          .isInstanceOf(AccountDevHumanRegistrationOwner.NotRegistered.class);
     }
     assertThat(dsl.fetchCount(DSL.table("accounts"))).isEqualTo(1);
     assertThat(
             dsl.fetch("SELECT payload FROM account_audit_outbox")
                 .getValues("payload", String.class))
         .containsExactly("{\"accountId\":\"" + account + "\"}");
+  }
+
+  @Test
+  void furtherPeopleRegisterUntilTheInstallationHasEightAccounts() throws Exception {
+    policies("CERTIFY_NEW_ACTIVE_ACCOUNT");
+    UUID creatorOperation = UUID.randomUUID();
+    UUID creator = register(creatorOperation, "creator", "creator@example.invalid", SECRET);
+    var registered = new HashSet<UUID>(Set.of(creator));
+    for (int number = 1; number < 7; number++) {
+      registered.add(
+          register(UUID.randomUUID(), "player" + number, number + "@example.invalid", SECRET));
+    }
+    assertThat(registered).hasSize(7);
+    // Two people race for the one remaining place.
+    try (var workers = Executors.newFixedThreadPool(2)) {
+      var results =
+          workers.invokeAll(
+              List.<Callable<UUID>>of(
+                  () -> register(UUID.randomUUID(), "last", "last@example.invalid", SECRET),
+                  () -> register(UUID.randomUUID(), "late", "late@example.invalid", SECRET)));
+      int refused = 0;
+      for (var result : results) {
+        try {
+          registered.add(result.get());
+        } catch (ExecutionException failure) {
+          assertThat(failure)
+              .hasCauseInstanceOf(AccountDevHumanRegistrationOwner.NotRegistered.class);
+          refused++;
+        }
+      }
+      assertThat(refused).isEqualTo(1);
+    }
+    assertThat(registered).hasSize(AccountDevHumanRegistrationOwner.MAXIMUM_ACCOUNTS);
+    assertThatThrownBy(() -> register(UUID.randomUUID(), "ninth", "ninth@example.invalid", SECRET))
+        .isInstanceOf(AccountDevHumanRegistrationOwner.NotRegistered.class);
+    assertThat(register(creatorOperation, "creator", "creator@example.invalid", SECRET))
+        .isEqualTo(creator);
+    assertThat(dsl.fetchCount(DSL.table("accounts"))).isEqualTo(8);
   }
 
   @Test
@@ -182,14 +228,14 @@ class AccountDevFirstHumanPostgresIntegrationTest {
     assertThatThrownBy(() -> owner("dev")).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
             owner.register(
-                new AccountDevFirstHumanOwner.Registration(
+                new AccountDevHumanRegistrationOwner.Registration(
                     operation,
                     new CreateAccountRequest("walker", "walker@example.invalid", SECRET))))
         .isInstanceOf(IllegalStateException.class);
   }
 
-  private AccountDevFirstHumanOwner owner(String namespace) {
-    return new AccountDevFirstHumanOwner(
+  private AccountDevHumanRegistrationOwner owner(String namespace) {
+    return new AccountDevHumanRegistrationOwner(
         true,
         namespace,
         primary,
@@ -263,13 +309,13 @@ class AccountDevFirstHumanPostgresIntegrationTest {
   @SuppressWarnings("unchecked")
   private UUID register(UUID operation, String username, String email, String secret)
       throws Exception {
-    var method = DevHumanAuthoringOperatorServiceGrpc.getRegisterFirstHumanMethod();
+    var method = DevHumanAuthoringOperatorServiceGrpc.getRegisterHumanMethod();
     var certificate = mock(X509Certificate.class);
     when(certificate.getSubjectAlternativeNames())
         .thenReturn(List.<List<?>>of(List.of(6, AccountDevOperatorInvocation.URI)));
     var session = mock(SSLSession.class);
     when(session.getPeerCertificates()).thenReturn(new X509Certificate[] {certificate});
-    ServerCall<DevHumanRegisterFirstHumanRequest, DevHumanRegisterFirstHumanResponse> call =
+    ServerCall<DevHumanRegisterHumanRequest, DevHumanRegisterHumanResponse> call =
         mock(ServerCall.class);
     when(call.getMethodDescriptor()).thenReturn(method);
     when(call.getAttributes())
@@ -286,7 +332,7 @@ class AccountDevFirstHumanPostgresIntegrationTest {
             (ignored, headers) -> {
               result.set(
                   owner.register(
-                      new AccountDevFirstHumanOwner.Registration(
+                      new AccountDevHumanRegistrationOwner.Registration(
                           operation, new CreateAccountRequest(username, email, secret))));
               return new ServerCall.Listener<>() {};
             });

@@ -32,7 +32,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
   private final AccountDevCreatorTermsInstallation creatorTerms;
   private final AccountDevAuthoringPhaseDriver phases;
   private final AccountDevFirstWalkAssignmentOwner assignment;
-  private final AccountDevFirstHumanOwner firstHuman;
+  private final AccountDevHumanRegistrationOwner registrations;
 
   AccountDevHumanAuthoringPhaseRunner(
       boolean enabled,
@@ -44,7 +44,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
     this(enabled, namespace, issuer, reauthentication, creatorTerms, phases, null, null);
   }
 
-  /** A null assignment or first-human owner keeps its own methods unregistered. */
+  /** A null assignment or registration owner keeps its own methods unregistered. */
   AccountDevHumanAuthoringPhaseRunner(
       boolean enabled,
       String namespace,
@@ -53,7 +53,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
       AccountDevCreatorTermsInstallation creatorTerms,
       AccountDevAuthoringPhaseDriver phases,
       AccountDevFirstWalkAssignmentOwner assignment,
-      AccountDevFirstHumanOwner firstHuman) {
+      AccountDevHumanRegistrationOwner registrations) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) throw unavailable();
     this.issuer = Objects.requireNonNull(issuer);
     this.reauthentication = Objects.requireNonNull(reauthentication);
@@ -61,16 +61,16 @@ final class AccountDevHumanAuthoringPhaseRunner {
     this.terms = Objects.requireNonNull(creatorTerms.hostedTerms());
     this.phases = Objects.requireNonNull(phases);
     this.assignment = assignment;
-    this.firstHuman = firstHuman;
+    this.registrations = registrations;
   }
 
-  boolean firstHumanAvailable() {
-    return firstHuman != null;
+  boolean registrationAvailable() {
+    return registrations != null;
   }
 
-  UUID registerFirstHuman(AccountDevFirstHumanOwner.Registration registration) {
-    if (firstHuman == null) throw unavailable();
-    return firstHuman.register(registration);
+  UUID registerHuman(AccountDevHumanRegistrationOwner.Registration registration) {
+    if (registrations == null) throw unavailable();
+    return registrations.register(registration);
   }
 
   /** Caller retains these original nonsecret inputs across an incomplete creation. */
@@ -298,15 +298,16 @@ final class AccountDevHumanAuthoringPhaseRunner {
   }
 
   /**
-   * A new or held assignment reuses the operation's own sign-in identities, so an expired held
-   * order is never renewed: Entity first confirms or permanently refuses it. A settled receipt
-   * needs only a fresh sign-in by the same creator.
+   * The creator signs in and orders the character for {@code player}. A new or held assignment
+   * reuses the operation's own sign-in identities, so an expired held order is never renewed:
+   * Entity first confirms or permanently refuses it. A settled receipt needs only a fresh sign-in
+   * by the same creator.
    */
   PreseededAssignmentOperationCodec.Result assignPreseeded(
-      UUID operation, String choice, String email, String secret) {
+      UUID operation, UUID player, String choice, String email, String secret) {
     AccountDevOperatorInvocation.requireCurrent();
     if (assignment == null) throw unavailable();
-    var prepared = assignment.settleExpired(assignment.prepare(operation, choice));
+    var prepared = assignment.settleExpired(assignment.prepare(operation, player, choice));
     var signIn =
         new AccountControlUiIssuanceService.Request(
             prepared.committed() ? UUID.randomUUID() : prepared.primaryRequestId(),

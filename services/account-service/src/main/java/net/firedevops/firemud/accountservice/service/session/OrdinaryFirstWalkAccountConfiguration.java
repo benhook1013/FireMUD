@@ -162,7 +162,7 @@ class OrdinaryFirstWalkAccountConfiguration {
       AccountRecentReauthenticationPolicyRepository recentPolicies,
       AccountControlUiAuthority authority,
       AccountDevHumanIssuerManualFactory.Owners owners,
-      AccountDevFirstHumanOwner firstHuman) {}
+      AccountDevHumanRegistrationOwner registrations) {}
 
   @Bean
   @DependsOnDatabaseInitialization
@@ -236,7 +236,7 @@ class OrdinaryFirstWalkAccountConfiguration {
         recentPolicies,
         new AccountControlUiAuthority(drafts, accounts, upstream, restrictions, dsl),
         owners,
-        new AccountDevFirstHumanOwner(
+        new AccountDevHumanRegistrationOwner(
             true,
             NS,
             primary,
@@ -466,7 +466,7 @@ class OrdinaryFirstWalkAccountConfiguration {
                       workload.keys(),
                       workload.operatorTrust(),
                       sources.owners(),
-                      sources.firstHuman(),
+                      sources.registrations(),
                       creatorTerms,
                       tenants,
                       policy,
