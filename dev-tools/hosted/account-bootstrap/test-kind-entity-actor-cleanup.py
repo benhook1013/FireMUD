@@ -1,6 +1,7 @@
 """Inert tests of exact fixture Entity retirement and companion proof."""
 import copy
 import json
+import os
 import re
 import sys
 import tempfile
@@ -234,6 +235,7 @@ class Retirement(unittest.TestCase):
         return scope, intent
 
     def test_only_the_exact_exited_postgres_allows_unverified_disposal(self):
+        import kind_smoke_abandon as abandon
         import kind_smoke_scope as smoke_scope
         import run_installed_smoke as runner
 
@@ -272,6 +274,9 @@ class Retirement(unittest.TestCase):
                         patch.object(smoke_scope, "capture_cleanup_volume", return_value=volume) as pin,
                         patch.object(smoke_scope, "delete_completed_smoke_scope") as delete,
                         patch.object(smoke_scope, "verify_smoke_scope_disposed"),
+                        patch.dict(os.environ, {"CI": "", "GITHUB_ACTIONS": ""}),
+                        patch.object(abandon, "retain_evidence",
+                                     side_effect=RuntimeError("could not save")) as retain,
                     ):
                         if not allowed:
                             with self.assertRaises(runner.PlacementCleanupPending):
@@ -279,7 +284,16 @@ class Retirement(unittest.TestCase):
                             self.assertFalse((root / runner.ENTITY_PROOF_UNAVAILABLE).exists())
                             pin.assert_not_called()
                             delete.assert_not_called()
+                            retain.assert_not_called()
                             continue
+                        # A local run keeps its cluster until its only database files are copied out.
+                        with self.assertRaisesRegex(runner.PlacementCleanupPending, "could not be saved"):
+                            runner.complete_cleanup(root, live_scope=live_scope)
+                        pin.assert_not_called()
+                        delete.assert_not_called()
+                        retain.reset_mock()
+                        retain.side_effect = None
+                        retain.return_value = (root / "saved", {})
                         if live:
                             # The qualifying run still fails after its physical disposal.
                             with self.assertRaisesRegex(runner.EntityProofUnavailable, "was not verified"):
@@ -287,6 +301,8 @@ class Retirement(unittest.TestCase):
                         else:
                             runner.complete_cleanup(root)
                         delete.assert_called_once_with(scope, volume)
+                        retain.assert_called_once_with(
+                            root, {key: scope[key] for key in ("cluster", "node", "containerId")})
                         runner.verify_cleanup(root)
                     receipt = runner.read_cleanup_record(root / "smoke-cleanup-receipt.json")
                     self.assertTrue(receipt["disposed"])
