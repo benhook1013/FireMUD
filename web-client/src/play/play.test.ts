@@ -9,10 +9,12 @@ class FakeSocket extends EventTarget {
   readyState = 0;
   readonly sent: string[] = [];
   readonly url: string;
+  readonly protocols: string[];
 
-  constructor(url: string) {
+  constructor(url: string, protocols: string[]) {
     super();
     this.url = url;
+    this.protocols = protocols;
     FakeSocket.all.push(this);
   }
 
@@ -63,6 +65,7 @@ beforeEach(() => {
     '/bootstrap/worlds': [WORLD],
     '/bootstrap/worlds/small/realms?tenantSlug=t': [REALM],
     '/connect-token': { requestId: 'r' },
+    '/bootstrap/join': { success: true },
   };
   vi.stubGlobal('WebSocket', FakeSocket);
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
@@ -125,6 +128,11 @@ it('signs in, connects, logs in at once and shows replies as plain text', async 
   expect(JSON.parse(connect.init.body as string).connectScopeId).toBe(
     'scope-1'
   );
+  // Gateway checks that this page, not another tab, asked for the cookie's token.
+  expect(socket.protocols).toEqual([
+    'firemud.play',
+    JSON.parse(connect.init.body as string).requestId,
+  ]);
   expect(localStorage).toHaveLength(0);
   expect(sessionStorage).toHaveLength(0);
 
@@ -165,16 +173,19 @@ it('stays on the sign-in boxes after a wrong password', async () => {
   expect(FakeSocket.all).toHaveLength(0);
 });
 
-it('offers no way to join a world the player has not joined', async () => {
+it('asks before joining and joins only on yes', async () => {
   answers['/connect-token'] = { refuse: 'JOIN_REQUIRED' };
   signIn();
-  await vi.waitFor(() =>
-    expect(status()).toBe(
-      'You have not joined this world yet, and this page cannot do that yet.'
-    )
-  );
+  await vi.waitFor(() => expect(find('join').hidden).toBe(false));
   expect(calls.some((call) => call.path === '/bootstrap/join')).toBe(false);
-  expect(FakeSocket.all).toHaveLength(0);
+
+  answers['/connect-token'] = { requestId: 'r' };
+  find('join-yes').click();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+  expect(calls.filter((call) => call.path === '/bootstrap/join')).toHaveLength(
+    1
+  );
+  expect(find('join').hidden).toBe(true);
 });
 
 it('offers several worlds and leaves out one that is closed', async () => {
@@ -348,8 +359,12 @@ it('lets the player pick another world after one could not be entered', async ()
   const [small, big] = find('realms').querySelectorAll('button');
   small.click();
   expect(find('realms').hidden).toBe(true);
-  await vi.waitFor(() => expect(find('reconnect').hidden).toBe(false));
+  await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+  find('join-no').click();
+  expect(find('join').hidden).toBe(true);
+  expect(find('reconnect').hidden).toBe(false);
   expect(find('realms').hidden).toBe(false);
+  expect(calls.some((call) => call.path === '/bootstrap/join')).toBe(false);
 
   answers['/connect-token'] = { requestId: 'r' };
   small.click();

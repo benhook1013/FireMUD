@@ -51,7 +51,7 @@ These are target-only gates. The current frontend must keep missing or non-admit
 
 ## Implementation Notes
 
-- `/play` is a separate plain TypeScript page in `web-client`: sign-in, one scrolling text area and one input line. It connects by single-use token under [ADR 0029](./decisions/adr-0029-single-use-gameplay-connect-token-carriage.md), which no FireMUD service answers yet, so it cannot sign a player in to a game. It consumes plain text, not structured `PlayerOutput`, and is a stand-in until the player interface is designed.
+- `/play` is a separate plain TypeScript page in `web-client`: sign-in, one scrolling text area and one input line over the default-off `playable-dev` [browser connection](./microservices/spring-cloud-gateway/configuration.md#browser-connection). It consumes plain text, not structured `PlayerOutput`, and is a stand-in until the player interface is designed.
 - The current `web-client` baseline now uses `TanStack Query` plus local feature state rather than Redux starter scaffolding.
 - The current frontend baseline and its broader gaps are recorded in [Player Experience, Commands, and Communication implementation tracking](../project-management/implementation-tracking/player-experience-commands-and-communication.md); later frontend/editor work should treat Redux as an explicit exception rather than silently reintroducing it as default infrastructure.
 
