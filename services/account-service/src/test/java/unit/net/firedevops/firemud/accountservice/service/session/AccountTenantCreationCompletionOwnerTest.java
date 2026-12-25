@@ -40,6 +40,7 @@ import net.firedevops.firemud.accountservice.service.AccountTenantCreationBootst
 import net.firedevops.firemud.accountservice.service.session.AccountTenantCreationAdmissionRepository.Admitted;
 import net.firedevops.firemud.accountservice.service.session.AccountTenantCreationIntentRepository.OriginalIntent;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
+import net.firedevops.firemud.common.tenant.FreshTenantCreatorEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence;
 import org.jooq.ConnectionRunnable;
@@ -47,6 +48,7 @@ import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -484,7 +486,25 @@ class AccountTenantCreationCompletionOwnerTest {
     verifyNoInteractions(f.owners, demos, refusals);
     var result = f.completeDev(policy);
     assertThat(result.state()).isEqualTo(AccountTenantCreationCompletionOwner.State.COMPLETED);
+    verify(f.identities).importVerified(f.receipt);
+    verify(f.identities).read(f.tenant);
+    verify(f.generations).initializeTenantIfAbsent(f.tenant);
     verify(f.bootstraps).bootstrapForCompletion(any(), any());
+    var creator = ArgumentCaptor.forClass(FreshTenantCreatorEvidence.class);
+    var party = ArgumentCaptor.forClass(IndividualCreatorPartySource.class);
+    InOrder partyOrder = Mockito.inOrder(f.parties);
+    partyOrder.verify(f.parties).readIndividualSource(f.partyId, f.account);
+    partyOrder
+        .verify(f.parties)
+        .associateFresh(Mockito.eq(f.operation), creator.capture(), party.capture());
+    assertThat(creator.getValue().creationEvidence()).isEqualTo(f.receipt);
+    assertThat(creator.getValue().initiatingAccountId()).isEqualTo(f.account);
+    assertThat(creator.getValue().accountAuthorizationOperationId()).isEqualTo(f.operation);
+    assertThat(creator.getValue().accountAuthorizationDigest())
+        .isEqualTo(f.evidence.binding().accountAuthorizationDigest());
+    partyOrder
+        .verify(f.parties)
+        .readInitialAssociation(f.operation, creator.getValue(), party.getValue());
     verify(demos)
         .provision(
             Mockito.argThat(request ->
@@ -496,6 +516,13 @@ class AccountTenantCreationCompletionOwnerTest {
     verify(f.reauth)
         .validateAndConsumeLocked(
             f.recent, f.account, AccountRecentReauthenticationPolicy.PURPOSE, f.operation);
+    verify(f.audits)
+        .appendCanonicalTenant(
+            any(),
+            Mockito.eq(f.tenant.toString()),
+            Mockito.eq("ACCOUNT_DEV_NONPAID_TENANT_CREATION_COMPLETED"),
+            anyString());
+    verify(f.orders).settleLocked(f.holder, f.terminal);
     verifyNoInteractions(f.owners);
     clearInvocations(
         demos,

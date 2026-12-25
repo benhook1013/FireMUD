@@ -643,9 +643,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
               finish.requireAdmitted(admitted, current);
               return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
             }
-            // The command monitor and borrowed LOGIN pin this fresh attempt until the
-            // exact entitlement response has been classified.
-            boolean freshAttempt = provisional != null && !connection.hasFixtureAttempt();
+            // The command monitor and borrowed LOGIN pin the original attempt through the
+            // entitlement response and any subsequent owner invocation.
             var attempt = provisional == null ? null : connection.fixtureAttempt(joined);
             var evidence =
                 entitlements.read(
@@ -662,15 +661,14 @@ public final class AuthenticatedDirectTextCommandReceiver {
                 || !membershipAllowed
                 || !Boolean.TRUE.equals(facts.get("gameplayAvailable"))
                 || !Boolean.TRUE.equals(facts.get("allowNewGameplayBindings"))) {
-              // The evaluation retains Account evidence, but no initializer, provisional
-              // candidate or admission lease has been dispatched for a fresh denied PLAY.
-              // A retained attempt, wrong source or unavailable read proves no such absence.
-              if (freshAttempt
+              // A definitive denial can release only an original attempt that has never
+              // invoked INITIAL. Wrong source and unavailable reads prove no such absence.
+              if (attempt != null
                   && fixtureSource
                   && (!membershipAllowed
                       || Boolean.FALSE.equals(facts.get("gameplayAvailable"))
                       || Boolean.FALSE.equals(facts.get("allowNewGameplayBindings")))) {
-                connection.releaseFreshDeniedFixtureAttempt(joined, attempt);
+                connection.releasePreDispatchDeniedFixtureAttempt(joined, attempt);
               }
               return failure(
                   "ENTITLEMENT_UNAVAILABLE", "Current Account gameplay entitlement unavailable");
@@ -681,6 +679,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
             if (fixtureInitialAccount != null) {
               var initial = fixtureInitialAccount.getIfAvailable();
               if (initial != null) {
+                if (attempt != null) connection.markFixtureAttemptMayHaveEffects(joined, attempt);
                 if (!initial.verifyOrInitialize(
                     original, login, joined.scope().publicTarget(), joined.placement())) {
                   return failure("ADMISSION_UNAVAILABLE", "Initial Account barrier unavailable");

@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -41,6 +42,10 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFin
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.Selector;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
+import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
+import net.firedevops.firemud.entitymanagement.v1.PlayerCreatedActorOrigin;
+import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
+import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
@@ -124,6 +129,51 @@ class OrdinaryGameplayAdmissionOwnerTest {
       when(scope.encode()).thenReturn(account.toString().getBytes(StandardCharsets.US_ASCII));
       when(scope.evidence()).thenReturn(evidence);
       when(scope.publicTarget()).thenReturn(target);
+      when(target.characterCreationPolicy()).thenReturn("PRESEEDED_ONLY");
+      when(target.playableStateScope()).thenReturn("SHARED");
+    }
+
+    /** The one placement shape an ordinary admission accepts, for this fixture's own target. */
+    CanonicalInitialPlayerLocationRequest assignedPlacement(UUID character) {
+      UUID tenant = UUID.randomUUID(),
+          realm = UUID.randomUUID(),
+          game = UUID.randomUUID(),
+          version = UUID.randomUUID(),
+          namespace = UUID.randomUUID(),
+          assignment = UUID.randomUUID();
+      when(target.canonicalTenantId()).thenReturn(tenant);
+      when(target.realmId()).thenReturn(realm);
+      when(target.worldSlug()).thenReturn("two-room");
+      when(target.realmSlug()).thenReturn("public");
+      when(target.canonicalGameInstanceId()).thenReturn(game);
+      when(target.catalogRevision()).thenReturn(4L);
+      when(target.canonicalVersionId()).thenReturn(version);
+      when(target.playableStateNamespaceId()).thenReturn(namespace);
+      when(target.activeWorldEpoch()).thenReturn(7L);
+      var expected =
+          PreseededActorAssignmentExpectedTarget.newBuilder()
+              .setCanonicalTenantUuid(tenant.toString())
+              .setRealmUuid(realm.toString())
+              .setWorldSlug("two-room")
+              .setRealmSlug("public")
+              .setGameInstanceId(game.toString())
+              .setCatalogRevision(4L)
+              .setCanonicalVersionUuid(version.toString())
+              .setFrozenPolicyDigest("a".repeat(64))
+              .setPlayableStateNamespaceUuid(namespace.toString())
+              .setPublishedReleaseBundleRef("retained-release")
+              .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+              .build();
+      return CanonicalInitialPlayerLocationRequest.newBuilder()
+          .setSchemaVersion(1)
+          .setPlacementOperationUuid(UUID.randomUUID().toString())
+          .setCanonicalAccountUuid(account.toString())
+          .setCharacterUuid(character.toString())
+          .setAssignmentUuid(assignment.toString())
+          .setAssignmentIntentDigest("b".repeat(64))
+          .setExpectedTarget(expected)
+          .setActiveLifecycleEpoch(7L)
+          .build();
     }
 
     OrdinaryGameplayAdmissionOwner owner(OrdinaryGameplayAdmissionOwner.PreparationOwner prepare) {
@@ -267,7 +317,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
             Outcome.COMMITTED,
             false,
             now.minusSeconds(1),
-            "ALLOW_NEW");
+            "PRESEEDED_ONLY");
     var login = InitialGameplayLoginContextState.installed(original, f.login);
     var transport = new ObservedDirectTextTransport("00042", UUID.randomUUID());
     var response =
@@ -710,6 +760,67 @@ class OrdinaryGameplayAdmissionOwnerTest {
   }
 
   @Test
+  void ordinaryPreseededPlacementRequiresExactSchemaOneAssignmentAndSelectedTarget() {
+    var f = new Fixture();
+    var placement = f.assignedPlacement(UUID.randomUUID());
+    var expected = placement.getExpectedTarget();
+    assertThatCode(() ->
+            OrdinaryGameplayAdmissionOwner.requireOrdinaryPreseededPlacement(f.target, placement))
+        .doesNotThrowAnyException();
+    for (var invalid :
+        List.of(
+            placement.toBuilder()
+                .setSchemaVersion(2)
+                .setPlayerCreatedOrigin(PlayerCreatedActorOrigin.getDefaultInstance())
+                .build(),
+            placement.toBuilder().setSchemaVersion(3).build(),
+            placement.toBuilder().setAssignmentUuid(new UUID(0, 0).toString()).build(),
+            placement.toBuilder().setAssignmentIntentDigest("inexact").build(),
+            placement.toBuilder()
+                .setExpectedTarget(
+                    expected.toBuilder()
+                        .setFixturePolicySeal(
+                            PreseededActorAssignmentFixturePolicySeal.getDefaultInstance()))
+                .build(),
+            placement.toBuilder()
+                .setExpectedTarget(expected.toBuilder().clearPublishedReleaseBundleRef())
+                .build(),
+            placement.toBuilder()
+                .setExpectedTarget(expected.toBuilder().setRealmUuid(UUID.randomUUID().toString()))
+                .build(),
+            placement.toBuilder()
+                .setExpectedTarget(
+                    expected.toBuilder().setGameInstanceId(UUID.randomUUID().toString()))
+                .build(),
+            placement.toBuilder().setActiveLifecycleEpoch(8L).build())) {
+      assertThatThrownBy(() ->
+              OrdinaryGameplayAdmissionOwner.requireOrdinaryPreseededPlacement(f.target, invalid))
+          .isInstanceOf(IllegalStateException.class);
+    }
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+  }
+
+  @Test
+  void unsupportedOrdinaryPolicyCannotDispatchPreparation() {
+    var f = new Fixture();
+    var owner =
+        f.owner((attempt, join, login, current) -> {
+          throw new AssertionError("Unsupported ordinary policy must not dispatch preparation");
+        });
+    for (String policy : List.of("PLAYER_CREATED", "AUTO_PROVISIONED")) {
+      when(f.target.characterCreationPolicy()).thenReturn(policy);
+      var attempt = owner.begin(f.join);
+      assertThatThrownBy(() -> owner.admit(attempt, f.join, f.login, () -> true))
+          .isInstanceOf(IllegalStateException.class);
+    }
+    when(f.target.characterCreationPolicy()).thenReturn("PRESEEDED_ONLY");
+    when(f.target.playableStateScope()).thenReturn("ISOLATED");
+    assertThatThrownBy(() -> owner.admit(owner.begin(f.join), f.join, f.login, () -> true))
+        .isInstanceOf(IllegalStateException.class);
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+  }
+
+  @Test
   void ordinaryAdmissionCannotPromoteFixturePlacement() {
     var f = new Fixture();
     var owner =
@@ -777,13 +888,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
               (installation, target) -> {});
       attempt = owner.begin(f.join);
       var character = UUID.randomUUID();
-      var placement =
-          CanonicalInitialPlayerLocationRequest.newBuilder()
-              .setSchemaVersion(2)
-              .setCanonicalAccountUuid(f.account.toString())
-              .setCharacterUuid(character.toString());
-      placement.getPlayerCreatedOriginBuilder();
-      placement.getExpectedTargetBuilder().setPublishedReleaseBundleRef("controlled-release");
+      var placement = f.assignedPlacement(character);
       var source = mock(CanonicalGameplayRegionRuntimeStatusRepository.Source.class);
       var status = mock(CanonicalGameplayRegionRuntimeStatus.class);
       when(candidate.tenantId()).thenReturn(UUID.randomUUID());
@@ -809,7 +914,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
               constructor.newInstance(
                   mock(CanonicalGameplayRegionLeaseOwner.class),
                   attempt.transitionId(),
-                  placement.build(),
+                  placement,
                   null,
                   source,
                   null,

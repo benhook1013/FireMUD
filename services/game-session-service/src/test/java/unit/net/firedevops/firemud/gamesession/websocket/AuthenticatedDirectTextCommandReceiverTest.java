@@ -3,9 +3,11 @@ package net.firedevops.firemud.gamesession.websocket;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -19,7 +21,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.stream.Stream;
 import net.firedevops.firemud.account.v1.JoinPublicProductionMembershipResponse;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
@@ -443,6 +448,127 @@ class AuthenticatedDirectTextCommandReceiverTest {
     verify(connection).withLogin(any());
     verify(connection).endCommand();
     verifyNoInteractions(ordinary);
+  }
+
+  @Test
+  void joinedOrdinaryPlayRetainsAdmissionAndRevalidatesAfterMenuExpiry() {
+    var socket = mock(WebSocketSession.class);
+    var sessions = mock(AuthenticatedDirectTextSessions.class);
+    var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(sessions.require(socket)).thenReturn(connection);
+    when(connection.isOrdinaryTransport()).thenReturn(true);
+    when(connection.beginCommand()).thenReturn(true);
+    when(connection.isCurrent()).thenReturn(true);
+    var original = mock(InitialGameplayLoginAttemptCoordinates.class);
+    var login = mock(CanonicalGameplayLoginResult.class);
+    when(connection.withLogin(any()))
+        .thenAnswer(invocation -> {
+          BiFunction<InitialGameplayLoginAttemptCoordinates, CanonicalGameplayLoginResult, Object>
+              action = invocation.getArgument(0);
+          return action.apply(original, login);
+        });
+    var menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
+    var scope = mock(DirectTextAuthenticatedLobbyScope.class);
+    var target = mock(CanonicalPlayableTarget.class);
+    var scopeId = UUID.randomUUID();
+    var joinId = UUID.randomUUID();
+    when(scope.recordId()).thenReturn(scopeId);
+    when(scope.publicTarget()).thenReturn(target);
+    when(target.realmDisplayName()).thenReturn("Production");
+    connection.menu = menu;
+    connection.selectedScope = scope;
+    var selections = mock(DirectTextWorldSelectionService.class);
+    var expired = new AtomicBoolean();
+    when(selections.resolve(menu, "demo"))
+        .thenAnswer(invocation -> {
+          if (expired.get()) throw new ExpiredWorldSelectionException();
+          return Optional.of(target);
+        });
+    var lobby = mock(DirectTextAuthenticatedLobbyOwner.class);
+    when(lobby.join(original, login, connection))
+        .thenReturn(
+            new DirectTextAuthenticatedLobbyOwner.Observation(
+                scopeId,
+                joinId,
+                DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING,
+                Optional.of(JoinPublicProductionMembershipResponse.getDefaultInstance())));
+    var currentJoin = mock(DirectTextAuthenticatedLobbyOwner.CurrentJoin.class);
+    when(lobby.withCurrentCompletedJoin(
+            eq(original), eq(login), eq(connection), eq(scopeId), eq(joinId), any()))
+        .thenAnswer(invocation -> {
+          Function<DirectTextAuthenticatedLobbyOwner.CurrentJoin, Object> action =
+              invocation.getArgument(5);
+          return action.apply(currentJoin);
+        });
+    var ordinary = mock(OrdinaryGameplayAdmissionOwner.class);
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    when(ordinary.begin(currentJoin)).thenReturn(attempt);
+    when(ordinary.admit(eq(attempt), eq(currentJoin), eq(login), any()))
+        .thenAnswer(invocation -> {
+          assertThat(invocation.<BooleanSupplier>getArgument(3).getAsBoolean()).isTrue();
+          return admitted;
+        });
+    when(ordinary.requireAdmitted(eq(admitted), eq(scope), eq(joinId), eq(login), any()))
+        .thenAnswer(invocation -> {
+          assertThat(invocation.<BooleanSupplier>getArgument(4).getAsBoolean()).isTrue();
+          return mock(OrdinaryGameplayAdmissionOwner.VerifiedAdmission.class);
+        });
+    var beans =
+        new StaticListableBeanFactory(
+            Map.of("ordinary", ordinary, "lobby", lobby, "selections", selections));
+    var receiver =
+        new AuthenticatedDirectTextCommandReceiver(
+            sessions,
+            beans.getBeanProvider(InitialGameplayLoginOwner.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class),
+            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class),
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class));
+
+    var join =
+        receiver.receive(
+            socket, new TextCommand(TextCommandType.JOIN, List.of("demo"), "JOIN demo"));
+    assertThat(join.commandResult().accepted()).isTrue();
+    assertThat(connection.joinedOrdinary.scope()).isSameAs(scope);
+    assertThat(connection.joinedOrdinary.joinRequestId()).isEqualTo(joinId);
+    var command = new TextCommand(TextCommandType.PLAY, List.of("demo"), "PLAY demo");
+    var first = receiver.receive(socket, command);
+
+    assertThat(first.commandResult().accepted()).isTrue();
+    assertThat(connection.ordinaryAttempt).isSameAs(attempt);
+    assertThat(connection.admittedOrdinary).isSameAs(admitted);
+    assertThat(connection.ordinaryPlaySelector).isEqualTo("demo");
+    verify(ordinary).begin(currentJoin);
+    verify(ordinary).admit(eq(attempt), eq(currentJoin), eq(login), any());
+    verify(ordinary, never()).requireAdmitted(any(), any(), any(), any(), any());
+
+    // Any new menu resolution would refuse expiry, so retained PLAY must not consult it.
+    expired.set(true);
+    var retry = receiver.receive(socket, command);
+
+    assertThat(retry.commandResult().accepted()).isTrue();
+    assertThat(
+            new TextPlayerOutputRenderer(new PresentationProperties())
+                .renderAll(command, retry.commandResult(), retry.outputs()))
+        .contains("Now playing Production");
+    assertThat(connection.ordinaryAttempt).isSameAs(attempt);
+    assertThat(connection.admittedOrdinary).isSameAs(admitted);
+    verify(ordinary).requireAdmitted(eq(admitted), eq(scope), eq(joinId), eq(login), any());
+    verify(ordinary).begin(currentJoin);
+    verify(ordinary).admit(eq(attempt), eq(currentJoin), eq(login), any());
+    verify(ordinary, never()).recoverAdmitted(any(), any(), any(), any(), any());
+    verify(selections, times(2)).resolve(menu, "demo");
+    verify(lobby).join(original, login, connection);
+    verify(lobby)
+        .withCurrentCompletedJoin(
+            eq(original), eq(login), eq(connection), eq(scopeId), eq(joinId), any());
+    verifyNoMoreInteractions(ordinary, lobby, selections);
   }
 
   @Test
