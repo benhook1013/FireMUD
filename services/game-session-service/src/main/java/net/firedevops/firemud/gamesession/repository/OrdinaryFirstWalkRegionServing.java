@@ -52,6 +52,9 @@ final class OrdinaryFirstWalkRegionServing implements AutoCloseable {
       LOG.warn("First-walk region is not executed: another region is already executing here");
       return;
     }
+    // A slow admission may report after its grant was replaced. It must not stop the newer one.
+    var held = custody.apply(admitted).orElse(null);
+    if (region != null && held != null && held.grant != installation.grant) return;
     region = admitted;
     committed = installation;
     target = admittedTarget;

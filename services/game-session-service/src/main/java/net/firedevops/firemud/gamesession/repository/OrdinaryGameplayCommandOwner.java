@@ -44,6 +44,7 @@ public final class OrdinaryGameplayCommandOwner {
     REGION_UNAVAILABLE
   }
 
+  private static final int STATEMENT_SECONDS = 2;
   private final GameplayCommandRepository commands;
   private final Predicate<UUID> regionServing;
   private final @Nullable Look look;
@@ -61,7 +62,8 @@ public final class OrdinaryGameplayCommandOwner {
       @Nullable Look look,
       Duration moveWait,
       Clock clock) {
-    this.commands = Objects.requireNonNull(commands);
+    // A connection runs one command at a time, so a stalled database must not hold it for long.
+    this.commands = commands.withStatementTimeout(STATEMENT_SECONDS);
     this.regionServing = Objects.requireNonNull(regionServing);
     this.look = look;
     this.moveWait = Objects.requireNonNull(moveWait);
