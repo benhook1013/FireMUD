@@ -5,6 +5,7 @@ import io.grpc.StatusRuntimeException;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Function;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionActivationProtectionRepository;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionActivationProtectionRepository.StoredProtection;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionActivationProtectionRepository.StoredSettlement;
@@ -51,6 +52,24 @@ public final class AccountStartSessionActivationProtectionSettlementService {
   public AccountStartSessionActivationProtectionSettlementEvidence settle(
       AccountStartSessionActivationProtectionSettlementInput input) {
     requireWorldPeer();
+    return settle(input, worldClient::read);
+  }
+
+  /**
+   * Account's own recovery, after the original authorization ended: World returns its terminal or
+   * aborts the activation for good. Only that authenticated terminal settles the protection.
+   */
+  AccountStartSessionActivationProtectionSettlementEvidence settleExpired(
+      AccountStartSessionActivationProtectionSettlementInput input) {
+    return settle(input, worldClient::resolveExpired);
+  }
+
+  private AccountStartSessionActivationProtectionSettlementEvidence settle(
+      AccountStartSessionActivationProtectionSettlementInput input,
+      Function<
+              WorldOriginalStartSessionActivationTerminalReadInput,
+              WorldOriginalStartSessionActivationTerminalEvidence>
+          world) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(input, "activation settlement input is required");
     if (!workloadNamespace.equals(input.targetNamespace())) {
@@ -98,7 +117,7 @@ public final class AccountStartSessionActivationProtectionSettlementService {
     requireNoAmbientTransaction();
     WorldOriginalStartSessionActivationTerminalEvidence terminal;
     try {
-      terminal = worldClient.read(readInput);
+      terminal = world.apply(readInput);
     } catch (StatusRuntimeException failure) {
       throw dependencyFailure(failure, "Account World activation-terminal dependency failed");
     }

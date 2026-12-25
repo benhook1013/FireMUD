@@ -31,7 +31,7 @@ class TickSchedulerTest {
     SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
     TickScheduler scheduler = new TickScheduler(repository, tickService, executor, meterRegistry);
     GameInstance instance = runningInstance(1L, 2L);
-    when(repository.findByStatus("RUNNING")).thenReturn(List.of(instance));
+    when(repository.findRunningForNumericTick()).thenReturn(List.of(instance));
 
     scheduler.runTicks();
     scheduler.runTicks();
@@ -58,7 +58,7 @@ class TickSchedulerTest {
     SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
     TickScheduler scheduler =
         new TickScheduler(repository, tickService, rejectingExecutor, meterRegistry);
-    when(repository.findByStatus("RUNNING")).thenReturn(List.of(runningInstance(1L, 2L)));
+    when(repository.findRunningForNumericTick()).thenReturn(List.of(runningInstance(1L, 2L)));
 
     scheduler.runTicks();
 
@@ -83,7 +83,7 @@ class TickSchedulerTest {
 
     assertThat(meterRegistry.get("game_session_tick_scheduler_paused_total").counter().count())
         .isEqualTo(1.0);
-    verify(repository, times(0)).findByStatus("RUNNING");
+    verify(repository, times(0)).findRunningForNumericTick();
   }
 
   @Test
@@ -98,7 +98,7 @@ class TickSchedulerTest {
     TickScheduler scheduler =
         new TickScheduler(
             repository, tickService, rejectingExecutor, meterRegistry, () -> -1, 2, 1, 5, 75, 3);
-    when(repository.findByStatus("RUNNING")).thenReturn(List.of(runningInstance(1L, 2L)));
+    when(repository.findRunningForNumericTick()).thenReturn(List.of(runningInstance(1L, 2L)));
 
     scheduler.runTicks();
     scheduler.runTicks();
@@ -127,7 +127,7 @@ class TickSchedulerTest {
         new TickScheduler(
             repository, tickService, executor, meterRegistry, () -> -1, 3, 1, 2, 75, 3);
     GameInstance instance = runningInstance(1L, 2L);
-    when(repository.findByStatus("RUNNING")).thenReturn(List.of(instance));
+    when(repository.findRunningForNumericTick()).thenReturn(List.of(instance));
 
     scheduler.runTicks();
     scheduler.runTicks();
@@ -153,7 +153,7 @@ class TickSchedulerTest {
     TickScheduler scheduler =
         new TickScheduler(
             repository, tickService, executor, meterRegistry, queueDepth::get, 3, 1, 5, 75, 2);
-    when(repository.findByStatus("RUNNING")).thenReturn(List.of(runningInstance(1L, 2L)));
+    when(repository.findRunningForNumericTick()).thenReturn(List.of(runningInstance(1L, 2L)));
 
     scheduler.runTicks();
     scheduler.runTicks();
@@ -185,7 +185,7 @@ class TickSchedulerTest {
     SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
     TickScheduler scheduler =
         new TickScheduler(repository, tickService, executor, meterRegistry, 2, 1, 2, 1, 2);
-    when(repository.findByStatus("RUNNING"))
+    when(repository.findRunningForNumericTick())
         .thenReturn(
             List.of(runningInstance(1L, 2L), runningInstance(1L, 3L), runningInstance(1L, 4L)))
         .thenReturn(

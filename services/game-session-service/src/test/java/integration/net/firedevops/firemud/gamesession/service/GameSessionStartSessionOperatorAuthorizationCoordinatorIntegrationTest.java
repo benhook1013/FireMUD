@@ -202,6 +202,71 @@ class GameSessionStartSessionOperatorAuthorizationCoordinatorIntegrationTest {
     verify(redemptionClient, times(1)).redeem(eq(tuple), eq(OPAQUE_REFERENCE), any());
   }
 
+  @Test
+  void playableDevLaunchTupleIsReservedAndRedeemedOnceWithoutALoggingPeer() throws Exception {
+    Fixture fixture = fixture(Duration.ofSeconds(30));
+    StartSessionPostAuthorizationExecutionTuple tuple = launchTuple(UUID.randomUUID());
+    StartSessionOperatorRedemptionClient redemptionClient = mockRedemptionClient();
+    when(redemptionClient.redeem(any(), eq(OPAQUE_REFERENCE), any()))
+        .thenAnswer(invocation ->
+            new StartSessionOperatorRedemptionClient.RedemptionResult(
+                invocation.getArgument(2), projection(tuple), false));
+    var coordinator =
+        new GameSessionStartSessionOperatorAuthorizationCoordinator(
+            fixture.repository, redemptionClient, fixture.transactionManager, "playable-dev");
+
+    assertThatThrownBy(() -> withLoggingPeer(() -> coordinator.authorize(tuple, OPAQUE_REFERENCE)))
+        .isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() ->
+            withLoggingPeer(() -> coordinator.authorizeFirstWalkLaunch(tuple, OPAQUE_REFERENCE)))
+        .isInstanceOf(SecurityException.class);
+    assertThatThrownBy(
+            () -> coordinator.authorizeFirstWalkLaunch(tuple("logging-tuple"), OPAQUE_REFERENCE))
+        .isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() ->
+            coordinator(fixture, redemptionClient)
+                .authorizeFirstWalkLaunch(tuple, OPAQUE_REFERENCE))
+        .isInstanceOf(SecurityException.class);
+    verify(redemptionClient, times(0)).redeem(any(), any(), any());
+
+    var first = coordinator.authorizeFirstWalkLaunch(tuple, OPAQUE_REFERENCE);
+    var retry = coordinator.authorizeFirstWalkLaunch(tuple, OPAQUE_REFERENCE);
+
+    assertThat(first.progress())
+        .isEqualTo(
+            GameSessionStartSessionOperatorAuthorizationCoordinator.Progress
+                .ACCOUNT_PROJECTION_ATTACHED);
+    assertThat(retry.progress())
+        .isEqualTo(GameSessionStartSessionOperatorAuthorizationCoordinator.Progress.EXACT_REPLAY);
+    assertThat(retry.snapshot().ownerAttemptId()).isEqualTo(first.snapshot().ownerAttemptId());
+    verify(redemptionClient, times(1)).redeem(any(), any(), any());
+  }
+
+  private static StartSessionPostAuthorizationExecutionTuple launchTuple(UUID operation) {
+    var action =
+        new StartSessionOperatorAction(
+            StartSessionOperatorAction.ACTION_FAMILY_SCHEMA_ID,
+            StartSessionOperatorAction.ACTION_FAMILY_SCHEMA_VERSION,
+            new StartSessionOperatorAction.Scope(TENANT, "playable-dev"),
+            new StartSessionOperatorAction.Target(91L, TARGET_OWNER),
+            StartSessionOperatorAction.ExpectedVersion.ABSENT,
+            new StartSessionOperatorAction.Mutation(StartSessionOperatorAction.ClientIp.absent()),
+            "Game Session first-walk launch PostgreSQL proof");
+    var pre =
+        StartSessionPreAuthorizationReservationTuple.createHuman(
+            "first-walk-launch-" + operation, ACTOR, action);
+    return StartSessionPostAuthorizationExecutionTuple.createFirstWalkLaunch(
+        pre,
+        FINGERPRINT,
+        operation,
+        authorityBundle(pre),
+        new StartSessionAuthorityEvidenceBundle.BundleReference(
+            StartSessionAuthorityEvidenceBundle.BUNDLE_VERSION,
+            "17",
+            "23",
+            "18446744073709551615"));
+  }
+
   private static GameSessionStartSessionOperatorAuthorizationCoordinator coordinator(
       Fixture fixture, StartSessionOperatorRedemptionClient redemptionClient) {
     return new GameSessionStartSessionOperatorAuthorizationCoordinator(
@@ -246,7 +311,12 @@ class GameSessionStartSessionOperatorAuthorizationCoordinatorIntegrationTest {
             StartSessionAuthorityEvidenceBundle.BUNDLE_VERSION,
             "authorityScope",
             Map.of(
-                "scope", Map.of("tenantId", tenantId, "targetNamespace", NAMESPACE),
+                "scope",
+                    Map.of(
+                        "tenantId",
+                        tenantId,
+                        "targetNamespace",
+                        tuple.action().scope().targetNamespace()),
                 "actionFamily", tuple.actionFamily(),
                 "applicableAccountId", ACTOR.toString(),
                 "applicableTenantId", tenantId),

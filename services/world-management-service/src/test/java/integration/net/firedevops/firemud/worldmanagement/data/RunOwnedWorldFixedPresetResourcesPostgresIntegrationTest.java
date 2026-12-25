@@ -3646,6 +3646,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     versions.add("1077");
     versions.add("1078");
     versions.add("1079");
+    versions.add("1080");
     return List.copyOf(versions);
   }
 

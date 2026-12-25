@@ -9,6 +9,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import tools.jackson.core.StreamReadFeature;
@@ -26,7 +27,20 @@ import tools.jackson.databind.json.JsonMapper;
 public final class StartSessionPostAuthorizationExecutionTuple {
   public static final String TUPLE_SCHEMA_ID = "postAuthorizationExecutionTuple";
   public static final String TUPLE_SCHEMA_VERSION = "1";
+
+  /**
+   * The {@code playable-dev} launch variant. The human authority, reservation tuple and evidence
+   * bundle are the same as version 1; only the authenticated workload and the reservation differ.
+   */
+  public static final String FIRST_WALK_LAUNCH_TUPLE_SCHEMA_VERSION = "2";
+
+  public static final String FIRST_WALK_LAUNCH_WORKLOAD =
+      "spiffe://firemud/ns/"
+          + OrdinaryFirstWalkLaunchRequest.NAMESPACE
+          + "/sa/game-session-service";
   public static final int MAX_CANONICAL_TUPLE_BYTES = 256 * 1_024;
+
+  public static final long FIRST_WALK_LAUNCH_CLAIM_FENCE = 1L;
 
   private static final long MAX_SAFE_JSON_INTEGER = 9_007_199_254_740_991L;
   private static final Pattern AUTHORIZATION_REFERENCE_FINGERPRINT =
@@ -106,13 +120,64 @@ public final class StartSessionPostAuthorizationExecutionTuple {
       long reservationClaimFence,
       byte[] exactCanonicalAuthorityEvidenceBundle,
       StartSessionAuthorityEvidenceBundle.BundleReference bundleReference) {
+    return create(
+        TUPLE_SCHEMA_VERSION,
+        preAuthorizationTuple,
+        authenticatedWorkloadIdentity,
+        authorizationReferenceFingerprint,
+        reservationOwnerId,
+        reservationClaimFence,
+        exactCanonicalAuthorityEvidenceBundle,
+        bundleReference);
+  }
+
+  /**
+   * Creates the tuple of one ordinary first-walk launch, which Account issues to Game Session for a
+   * creator's held operator operation. That operation owns the reservation, always at fence 1.
+   */
+  public static StartSessionPostAuthorizationExecutionTuple createFirstWalkLaunch(
+      StartSessionPreAuthorizationReservationTuple preAuthorizationTuple,
+      String authorizationReferenceFingerprint,
+      UUID operatorOperationId,
+      byte[] exactCanonicalAuthorityEvidenceBundle,
+      StartSessionAuthorityEvidenceBundle.BundleReference bundleReference) {
+    return create(
+        FIRST_WALK_LAUNCH_TUPLE_SCHEMA_VERSION,
+        preAuthorizationTuple,
+        FIRST_WALK_LAUNCH_WORKLOAD,
+        authorizationReferenceFingerprint,
+        operatorOperationId,
+        FIRST_WALK_LAUNCH_CLAIM_FENCE,
+        exactCanonicalAuthorityEvidenceBundle,
+        bundleReference);
+  }
+
+  private static StartSessionPostAuthorizationExecutionTuple create(
+      String schemaVersion,
+      StartSessionPreAuthorizationReservationTuple preAuthorizationTuple,
+      String authenticatedWorkloadIdentity,
+      String authorizationReferenceFingerprint,
+      UUID reservationOwnerId,
+      long reservationClaimFence,
+      byte[] exactCanonicalAuthorityEvidenceBundle,
+      StartSessionAuthorityEvidenceBundle.BundleReference bundleReference) {
     Objects.requireNonNull(preAuthorizationTuple, "pre-authorization tuple is required");
     Objects.requireNonNull(bundleReference, "original Account bundle reference is required");
-    requireLoggingWorkload(authenticatedWorkloadIdentity, preAuthorizationTuple);
+    boolean firstWalkLaunch = FIRST_WALK_LAUNCH_TUPLE_SCHEMA_VERSION.equals(schemaVersion);
+    if (!firstWalkLaunch) {
+      requireLoggingWorkload(authenticatedWorkloadIdentity, preAuthorizationTuple);
+    }
     requireFingerprint(authorizationReferenceFingerprint);
     requireNonNil(reservationOwnerId, "reservationOwnerId");
     if (reservationClaimFence <= 0L) {
       throw new IllegalArgumentException("reservationClaimFence must be positive");
+    }
+    if (firstWalkLaunch) {
+      requireFirstWalkLaunch(
+          preAuthorizationTuple,
+          authenticatedWorkloadIdentity,
+          reservationOwnerId,
+          reservationClaimFence);
     }
 
     StartSessionAuthorityEvidenceBundle bundle =
@@ -121,6 +186,7 @@ public final class StartSessionPostAuthorizationExecutionTuple {
     bundle.requireReferenceBinding(bundleReference);
     byte[] canonical =
         encode(
+            schemaVersion,
             preAuthorizationTuple,
             authenticatedWorkloadIdentity,
             authorizationReferenceFingerprint,
@@ -154,9 +220,10 @@ public final class StartSessionPostAuthorizationExecutionTuple {
       }
       Map<String, Object> root = JSON.readValue(json, new TypeReference<>() {});
       requireExactFields(root, ROOT_FIELDS, "post-authorization tuple");
+      String schemaVersion = string(root.get("tupleSchemaVersion"), "tupleSchemaVersion");
       if (!TUPLE_SCHEMA_ID.equals(string(root.get("tupleSchemaId"), "tupleSchemaId"))
-          || !TUPLE_SCHEMA_VERSION.equals(
-              string(root.get("tupleSchemaVersion"), "tupleSchemaVersion"))) {
+          || (!TUPLE_SCHEMA_VERSION.equals(schemaVersion)
+              && !FIRST_WALK_LAUNCH_TUPLE_SCHEMA_VERSION.equals(schemaVersion))) {
         throw invalid("unsupported post-authorization tuple schema");
       }
 
@@ -188,7 +255,8 @@ public final class StartSessionPostAuthorizationExecutionTuple {
           canonicalObject(root.get("authorityEvidenceBundle"), "authorityEvidenceBundle")
               .getBytes(StandardCharsets.UTF_8);
       StartSessionPostAuthorizationExecutionTuple result =
-          createHuman(
+          create(
+              schemaVersion,
               preTuple,
               string(workloadValue.get("uri"), "authenticatedWorkloadIdentity.uri"),
               string(
@@ -271,6 +339,7 @@ public final class StartSessionPostAuthorizationExecutionTuple {
   }
 
   private static byte[] encode(
+      String schemaVersion,
       StartSessionPreAuthorizationReservationTuple preTuple,
       String workloadIdentity,
       String fingerprint,
@@ -281,7 +350,7 @@ public final class StartSessionPostAuthorizationExecutionTuple {
     Map<String, Object> preValue = readCanonicalObject(preTuple.canonicalJson());
     Map<String, Object> root = new LinkedHashMap<>();
     root.put("tupleSchemaId", TUPLE_SCHEMA_ID);
-    root.put("tupleSchemaVersion", TUPLE_SCHEMA_VERSION);
+    root.put("tupleSchemaVersion", schemaVersion);
     root.put("preAuthorizationReservationTuple", preValue);
     root.put("controlPlaneRequestId", preTuple.controlPlaneRequestId());
     root.put("mutationDigest", preTuple.mutationDigest());
@@ -335,6 +404,21 @@ public final class StartSessionPostAuthorizationExecutionTuple {
     if (!"logging-admin-service".equals(peer.service())
         || !peer.namespace().equals(preTuple.action().scope().targetNamespace())) {
       throw invalid("StartSession requires the same-namespace Logging & Admin mTLS workload");
+    }
+  }
+
+  private static void requireFirstWalkLaunch(
+      StartSessionPreAuthorizationReservationTuple preTuple,
+      String workloadIdentity,
+      UUID operatorOperationId,
+      long claimFence) {
+    if (!FIRST_WALK_LAUNCH_WORKLOAD.equals(workloadIdentity)
+        || !OrdinaryFirstWalkLaunchRequest.NAMESPACE.equals(
+            preTuple.action().scope().targetNamespace())
+        || !OrdinaryFirstWalkLaunchRequest.controlPlaneRequestId(operatorOperationId)
+            .equals(preTuple.controlPlaneRequestId())
+        || claimFence != FIRST_WALK_LAUNCH_CLAIM_FENCE) {
+      throw invalid("Launch tuple requires the exact playable-dev Game Session operator operation");
     }
   }
 

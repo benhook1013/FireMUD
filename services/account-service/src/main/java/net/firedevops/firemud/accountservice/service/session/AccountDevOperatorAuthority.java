@@ -3,7 +3,9 @@ package net.firedevops.firemud.accountservice.service.session;
 import java.time.Clock;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
@@ -12,10 +14,13 @@ import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.DevOperatorTerminal;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -26,7 +31,12 @@ import org.springframework.transaction.support.TransactionTemplate;
  * tenant. No public receiver, credentials, default enablement, or target-side authority supplied.
  */
 final class AccountDevOperatorAuthority {
+  private static final Logger LOGGER = LoggerFactory.getLogger(AccountDevOperatorAuthority.class);
   private static final String TABLE = "account_dev_operator_operations";
+
+  /** Lets a call that began under a live grant finish before the sweep asks for its refusal. */
+  private static final long EXPIRED_GRACE_MILLIS = 30_000L;
+
   private final DSLContext dsl;
   private final AccountControlUiActorService actors;
   private final DraftAuthorizationFenceRepository fences;
@@ -43,6 +53,12 @@ final class AccountDevOperatorAuthority {
 
     DevOperatorTerminal readOriginal(
         DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest);
+
+    /** Asks the target to decide an expired request. The answer is not itself a settlement. */
+    default void resolveExpired(
+        DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest) {
+      throw unavailable();
+    }
   }
 
   AccountDevOperatorAuthority(
@@ -168,7 +184,7 @@ final class AccountDevOperatorAuthority {
    * Account-local authenticated creator lookup. Historical custody never grants a new dispatch,
    * extends an existing grant, or releases a source hold. The target still checks currentness.
    */
-  java.util.Optional<DevOperatorCustody> readLocalCustody(
+  Optional<DevOperatorCustody> readLocalCustody(
       String compactJwt,
       CapturedEnvironmentBoundary environment,
       DevOperatorAction action,
@@ -188,11 +204,11 @@ final class AccountDevOperatorAuthority {
           requireActor(action, current);
           requireCompletedTenant(action);
           Stored original = readByOperation(action.operatorOperationId());
-          if (original == null) return java.util.Optional.empty();
+          if (original == null) return Optional.empty();
           requireExact(original, action);
           if (!Arrays.equals(original.canonicalRequest(), canonical)
               || !Arrays.equals(original.ownerRequest(), wire)) throw unavailable();
-          return java.util.Optional.of(custody(original));
+          return Optional.of(custody(original));
         });
   }
 
@@ -247,6 +263,39 @@ final class AccountDevOperatorAuthority {
         });
   }
 
+  /** The creator's exact launch request and its still-current grant. */
+  record HeldLaunch(OrdinaryFirstWalkLaunchRequest request, DevOperatorGrant grant) {}
+
+  /** The same current-hold check, for a target that knows only the operator operation. */
+  HeldLaunch requireCurrentLaunch(
+      UUID operatorOperationId, CapturedEnvironmentBoundary environment) {
+    Stored stored = readLaunch(operatorOperationId);
+    var request = OrdinaryFirstWalkLaunchRequest.decode(stored.canonicalRequest());
+    return new HeldLaunch(request, requireCurrent(stored.grant().action(), environment));
+  }
+
+  /** Cheap recheck between the steps of one issuance; it never replaces {@link #requireCurrent}. */
+  void requireUnexpired(DevOperatorGrant grant) {
+    if (clock.millis() >= grant.validBeforeEpochMillis()) throw unavailable();
+  }
+
+  /** Settles a launch by its operation, only from the receipt that this owner reads back. */
+  DevOperatorCustody settleLaunch(UUID operatorOperationId) {
+    return settle(readLaunch(operatorOperationId).grant().action());
+  }
+
+  private Stored readLaunch(UUID operatorOperationId) {
+    outsideSql();
+    requireTarget(DevOperatorAction.Kind.LAUNCH_FIRST_WALK);
+    Stored stored =
+        Objects.requireNonNull(
+            transactions.execute(status -> requireStored(readByOperation(operatorOperationId))));
+    if (stored.grant().action().kind() != DevOperatorAction.Kind.LAUNCH_FIRST_WALK) {
+      throw unavailable();
+    }
+    return stored;
+  }
+
   /**
    * Only an independently authenticated exact target terminal settles source custody. A missing,
    * ambiguous or expired target result never frees the hold. No RPC in the SQL settlement.
@@ -254,6 +303,53 @@ final class AccountDevOperatorAuthority {
   DevOperatorCustody settle(DevOperatorAction action) {
     outsideSql();
     requireTarget(action.kind());
+    return settleFromTarget(action);
+  }
+
+  /**
+   * Settles at most one page of this install's expired holds after {@code after} and returns the
+   * next start. It needs no creator, token or caller: each target gets only the exact request it
+   * was first asked for, and decides under its own lock. A hold without a definite answer stays.
+   */
+  UUID settleExpired(UUID after, int limit) {
+    outsideSql();
+    var due =
+        Objects.requireNonNull(
+            transactions.execute(status ->
+                dsl.fetch(
+                        """
+                        SELECT operator_operation_id FROM account_dev_operator_operations held
+                        WHERE operator_operation_id > ? AND valid_before_epoch_millis <= ?
+                          AND NOT EXISTS (SELECT 1 FROM account_dev_operator_settlements settled
+                            WHERE settled.operator_operation_id = held.operator_operation_id)
+                        ORDER BY operator_operation_id LIMIT ?
+                        """,
+                        after,
+                        clock.millis() - EXPIRED_GRACE_MILLIS,
+                        limit)
+                    .map(row -> row.get("operator_operation_id", UUID.class))));
+    for (UUID operation : due) {
+      try {
+        Stored held = requireStored(transactions.execute(status -> readByOperation(operation)));
+        if (held.terminal() == null) settleExpired(held);
+      } catch (RuntimeException unresolved) {
+        // Repeated every sweep, so without a stack trace.
+        LOGGER.warn(
+            "Expired developer operation {} stays held and will be retried: {}",
+            operation,
+            unresolved.toString());
+      }
+    }
+    return due.size() < limit ? new UUID(0L, 0L) : due.getLast();
+  }
+
+  private void settleExpired(Stored held) {
+    readback.resolveExpired(
+        held.grant(), held.canonicalRequest().clone(), held.ownerRequest().clone());
+    settleFromTarget(held.grant().action());
+  }
+
+  private DevOperatorCustody settleFromTarget(DevOperatorAction action) {
     Stored before =
         Objects.requireNonNull(
             transactions.execute(
@@ -320,7 +416,7 @@ final class AccountDevOperatorAuthority {
         || !current
             .source()
             .scopedRoles()
-            .equals(java.util.Map.of(action.tenantId().toString(), List.of("tenantAdmin"))))
+            .equals(Map.of(action.tenantId().toString(), List.of("tenantAdmin"))))
       throw unavailable();
   }
 

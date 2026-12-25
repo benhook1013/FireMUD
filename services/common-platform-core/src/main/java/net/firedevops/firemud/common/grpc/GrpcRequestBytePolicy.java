@@ -357,6 +357,143 @@ public final class GrpcRequestBytePolicy {
                 INITIAL_ADMISSION_HOLD_REQUEST_BYTES)));
   }
 
+  // One operation id, one request digest and protobuf framing.
+  private static final int FIRST_WALK_LAUNCH_SELECTOR_BYTES = 256;
+
+  /** Game Design's immutable reads for one ordinary launch; no publication or draft write. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkGameDesignLaunchReads() {
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc
+                    .getResolveAuthoredWorldSourceMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.TenantIdentityServiceGrpc
+                    .getResolveFreshTenantCreationMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc
+                    .getResolvePublishedRealmEntryPolicyMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc
+                    .getListPublishedRealmEntryPoliciesMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1
+                    .GameDesignStartSessionTemplateAssociationReadServiceGrpc
+                    .getReadStartSessionTemplateAssociationMethod(),
+                LAUNCH_TUPLE_REQUEST_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1
+                    .GameDesignStartSessionLaunchDescriptorServiceGrpc
+                    .getResolveStartSessionLaunchDescriptorMethod(),
+                LAUNCH_TUPLE_REQUEST_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.GameDesignServiceGrpc
+                    .getResolveLaunchDescriptorMethod(),
+                LAUNCH_TUPLE_REQUEST_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.GameDesignServiceGrpc
+                    .getGetLaunchDescriptorMethod(),
+                LAUNCH_TUPLE_REQUEST_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.GameDesignServiceGrpc
+                    .getGetCompleteLaunchBindingMethod(),
+                LAUNCH_TUPLE_REQUEST_BYTES)));
+  }
+
+  /** Game Session's original launch and admission evidence for World, Account and Game Design. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkGameSessionLaunchReads() {
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.gamesession.v1
+                    .HistoricalOriginalStartSessionOwnerEvidenceReadServiceGrpc
+                    .getReadHistoricalOriginalStartSessionOwnerEvidenceMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamesession.v1
+                    .OriginalStartSessionCurrentAttemptReadServiceGrpc
+                    .getReadOriginalStartSessionCurrentAttemptMethod(),
+                net.firedevops.firemud.common.gamesession.OriginalStartSessionCurrentAttemptEvidence
+                    .MAX_REQUEST_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc
+                    .getGetCanonicalGameInstanceLaunchAssociationMethod(),
+                LAUNCH_TUPLE_REQUEST_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc
+                    .getVerifyPendingWorldLaunchReadMethod(),
+                LAUNCH_TUPLE_REQUEST_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamesession.v1
+                    .CanonicalInitialAdmissionOwnerProofReadServiceGrpc
+                    .getGetCanonicalInitialAdmissionOwnerProofMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamesession.v1
+                    .AccountInitialAdmissionSettlementReadServiceGrpc
+                    .getGetAccountInitialAdmissionSettlementMethod(),
+                net.firedevops.firemud.common.account.startsession
+                    .AccountInitialAdmissionSettlementReadGrpcCodec.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamesession.v1.FirstWalkLaunchReceiptReadServiceGrpc
+                    .getReadFirstWalkLaunchReceiptMethod(),
+                FIRST_WALK_LAUNCH_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamesession.v1.FirstWalkLaunchReceiptReadServiceGrpc
+                    .getResolveExpiredFirstWalkLaunchMethod(),
+                net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRefusal
+                        .MAX_CANONICAL_BYTES
+                    + 16)));
+  }
+
+  /** Account's three protections of one original launch, each acquired and settled exactly. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkAccountLaunchProtections() {
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.account.v1
+                    .AccountStartSessionWorldParticipationAcquisitionServiceGrpc
+                    .getAcquireStartSessionWorldParticipationMethod(),
+                ORDINARY_MAXIMUM_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.account.v1
+                    .AccountStartSessionWorldParticipationSettlementServiceGrpc
+                    .getSettleOriginalStartSessionWorldParticipationMethod(),
+                net.firedevops.firemud.common.account.startsession
+                    .AccountStartSessionWorldParticipationSettlementGrpcCodec
+                    .MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.account.v1
+                    .AccountStartSessionWorldParticipationHistoricalReadServiceGrpc
+                    .getReadHistoricalStartSessionWorldParticipationMethod(),
+                net.firedevops.firemud.common.account.startsession
+                    .AccountStartSessionWorldParticipationHistoricalReadGrpcCodec
+                    .MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                AccountStartSessionActivationProtectionAcquisitionServiceGrpc
+                    .getAcquireOriginalStartSessionActivationProtectionMethod(),
+                AccountStartSessionActivationProtectionAcquisitionGrpcCodec.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                AccountStartSessionActivationProtectionSettlementServiceGrpc
+                    .getSettleOriginalStartSessionActivationProtectionMethod(),
+                AccountStartSessionActivationProtectionSettlementGrpcCodec.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                AccountStartSessionAdmissionProtectionServiceGrpc
+                    .getAcquireStartSessionAdmissionProtectionMethod(),
+                AccountStartSessionAdmissionProtectionAcquisitionGrpcCodec.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.account.v1
+                    .AccountStartSessionAdmissionProtectionSettlementServiceGrpc
+                    .getSettleOriginalStartSessionAdmissionProtectionMethod(),
+                net.firedevops.firemud.common.account.startsession
+                    .AccountStartSessionAdmissionProtectionSettlementGrpcCodec
+                    .MAX_REQUEST_WIRE_BYTES)));
+  }
+
   public void requireExactlyRegistered(List<ServerServiceDefinition> services) {
     Set<MethodDescriptor<?, ?>> found =
         java.util.Collections.newSetFromMap(new IdentityHashMap<>());

@@ -385,6 +385,28 @@ class GameSessionCanonicalLaunchPreparationServiceTest {
     verify(preparationRepository, never()).persistPrepared(any(), any(), any(), any());
   }
 
+  private static CreateCanonicalLaunchPreparationRequest withRuntimeFlags(
+      CreateCanonicalLaunchPreparationRequest request, String runtimeFlagsJson) {
+    return new CreateCanonicalLaunchPreparationRequest(
+        request.controlPlaneRequestId(),
+        request.actingAccountUuid(),
+        request.targetNamespace(),
+        request.canonicalTenantId(),
+        request.realmId(),
+        request.catalogCreationRequestId(),
+        request.catalogRevision(),
+        request.sourceIntakeOperationId(),
+        request.gameTemplateId(),
+        false,
+        null,
+        false,
+        null,
+        false,
+        null,
+        true,
+        runtimeFlagsJson);
+  }
+
   @Test
   void rejectsAuthorizedActorTenantTemplateAndDescriptorOverrideSubstitutionBeforeUpstreamCalls()
       throws Exception {
@@ -415,8 +437,12 @@ class GameSessionCanonicalLaunchPreparationServiceTest {
                 claim, requestVariant(request, ACTOR, TENANT, 71L, true, 72L)))
         .isInstanceOf(LaunchPreparationConflictException.class)
         .hasMessageContaining("does not authorize launch descriptor overrides");
+    assertThatThrownBy(() ->
+            authorizedService.prepareAuthorized(claim, withRuntimeFlags(request, "{\"pvp\":true}")))
+        .isInstanceOf(LaunchPreparationConflictException.class)
+        .hasMessageContaining("does not authorize launch descriptor overrides");
 
-    verify(attemptRepository, times(4)).validateCurrentClaim(claim);
+    verify(attemptRepository, times(5)).validateCurrentClaim(claim);
     verifyNoInteractions(
         descriptorClient, catalogRepository, sourceRepository, preparationRepository);
   }

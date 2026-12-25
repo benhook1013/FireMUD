@@ -162,7 +162,8 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
             "1070.9", "1070.10");
 
     for (String frontier :
-        List.of("1070.10", "1071", "1072", "1073", "1074", "1076", "1077", "1078", "1079")) {
+        List.of(
+            "1070.10", "1071", "1072", "1073", "1074", "1076", "1077", "1078", "1079", "1080")) {
       migration(isolated, schema, frontier).migrate();
       assertThat(
               one(context, "SELECT world_runtime_family_catalog_installed()").get(0, Boolean.class))
