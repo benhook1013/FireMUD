@@ -7,7 +7,11 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import com.google.protobuf.ByteString;
 import io.grpc.BindableService;
+import io.grpc.ManagedChannel;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -25,18 +29,32 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import javax.crypto.spec.SecretKeySpec;
+import net.firedevops.firemud.account.v1.AuthorizeFirstWalkLaunchRequest;
+import net.firedevops.firemud.account.v1.AuthorizeFirstWalkLaunchResponse;
+import net.firedevops.firemud.account.v1.SettleFirstWalkLaunchRequest;
+import net.firedevops.firemud.account.v1.SettleFirstWalkLaunchResponse;
 import net.firedevops.firemud.accountservice.client.StartSessionReservationEvidenceClient;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionAdmissionProtectionRepository;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionOperatorAuthorizationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionWorldOriginalAttemptEvidenceRepository;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionWorldParticipationRepository;
 import net.firedevops.firemud.accountservice.service.impl.StartSessionOperatorAuthorizationGrpcService;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DevOperatorCustody;
+import net.firedevops.firemud.common.authoring.DevOperatorGrant;
+import net.firedevops.firemud.common.authoring.DevOperatorTerminal;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.common.gamesession.OriginalStartSessionCurrentAttemptClient;
 import net.firedevops.firemud.common.operator.StartSessionAuthorityEvidenceBundle;
 import net.firedevops.firemud.common.operator.StartSessionOperatorAction;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
 import net.firedevops.firemud.common.operator.StartSessionPreAuthorizationReservationTuple;
+import net.firedevops.firemud.gamesession.v1.ReadFirstWalkLaunchReceiptResponse;
 import net.firedevops.firemud.loggingadmin.v1.ReadCurrentClaimEvidenceResponse;
 import net.firedevops.firemud.loggingadmin.v1.StartSessionReservationEvidencePurpose;
 import org.jooq.DSLContext;
@@ -74,11 +92,24 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
   private final AccountStartSessionAuthorityCaptureRepository captureRepository;
   private final AccountStartSessionOperatorAuthorizationService authorizationService;
   private final StartSessionOperatorAuthorizationGrpcService grpcService;
+  // One tenant is created once, however many launches it asks for.
+  private UUID completedCreation;
+  private String completedCreationReceipt;
 
   public AccountOriginalStartSessionAuthorizationProofFixture(
       AccountControlUiOriginalOrderFixture controlUi, Path temporary, String namespace)
       throws Exception {
-    this(controlUi, temporary, namespace, stipulatedLoggingClaimClient());
+    this(controlUi, temporary, namespace, REFERENCE_LIFETIME);
+  }
+
+  /** The same stipulated Logging claim with a chosen lifetime of Account's authorization. */
+  public AccountOriginalStartSessionAuthorizationProofFixture(
+      AccountControlUiOriginalOrderFixture controlUi,
+      Path temporary,
+      String namespace,
+      Duration referenceLifetime)
+      throws Exception {
+    this(controlUi, temporary, namespace, stipulatedLoggingClaimClient(), referenceLifetime);
   }
 
   /**
@@ -90,6 +121,16 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
       Path temporary,
       String namespace,
       StartSessionReservationEvidenceClient claimClient)
+      throws Exception {
+    this(controlUi, temporary, namespace, claimClient, REFERENCE_LIFETIME);
+  }
+
+  private AccountOriginalStartSessionAuthorizationProofFixture(
+      AccountControlUiOriginalOrderFixture controlUi,
+      Path temporary,
+      String namespace,
+      StartSessionReservationEvidenceClient claimClient,
+      Duration referenceLifetime)
       throws Exception {
     Objects.requireNonNull(controlUi, "Account control-ui fixture is required");
     Objects.requireNonNull(temporary, "temporary test directory is required");
@@ -117,7 +158,7 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
             new SecureRandom(),
             loggingPeerUri,
             gameSessionPeerUri,
-            REFERENCE_LIFETIME,
+            referenceLifetime,
             RESPONSE_RECOVERY_WINDOW);
     grpcService = new StartSessionOperatorAuthorizationGrpcService(authorizationService, namespace);
   }
@@ -290,6 +331,273 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
         retained.referenceExpiresAt());
   }
 
+  /**
+   * Issues and redeems the held version 2 tuple of an ordinary first-walk launch: the creator's
+   * real custody holds {@code launch}, Account's first-walk receiver authorizes it for Game Session
+   * and the same issuer redeems it once. The completed tenant creation is stipulated.
+   */
+  public synchronized StartSessionPostAuthorizationExecutionTuple issueAndRedeemFirstWalkLaunch(
+      OrdinaryFirstWalkLaunchRequest launch, OwnerAttemptLifecycle ownerAttemptLifecycle) {
+    if (completedCreation == null) {
+      completedCreation = UUID.randomUUID();
+      completedCreationReceipt = seedCompletedTenant(completedCreation);
+    }
+    byte[] request = launch.canonicalBytes();
+    var custody =
+        launchAuthority(30_000L, () -> null)
+            .claim(
+                creator.compact(),
+                creator.environment(),
+                launch.operatorAction(completedCreation, completedCreationReceipt),
+                request,
+                request);
+    assertThat(custody.outcome()).isEqualTo(DevOperatorCustody.Outcome.HELD);
+    var answer = new AtomicReference<AuthorizeFirstWalkLaunchResponse>();
+    var refused = new AtomicReference<Throwable>();
+    withPeer(
+        gameSessionPeerUri,
+        () -> {
+          new AccountFirstWalkLaunchAuthorizationGrpcService(
+                  launchAuthority(30_000L, () -> null), authorizationService, accountSources.terms)
+              .authorizeFirstWalkLaunch(
+                  AuthorizeFirstWalkLaunchRequest.newBuilder()
+                      .setSchemaVersion(1)
+                      .setOperatorOperationId(launch.operatorOperationId().toString())
+                      .build(),
+                  new StreamObserver<>() {
+                    @Override
+                    public void onNext(AuthorizeFirstWalkLaunchResponse next) {
+                      answer.set(next);
+                    }
+
+                    @Override
+                    public void onError(Throwable failure) {
+                      refused.set(failure);
+                    }
+
+                    @Override
+                    public void onCompleted() {}
+                  });
+          return null;
+        });
+    assertThat(refused.get()).isNull();
+    var tuple =
+        StartSessionPostAuthorizationExecutionTuple.decode(
+            answer.get().getOriginalAccountPostAuthorizationTuple().toByteArray());
+    var owner = ownerAttemptLifecycle.reserve(tuple);
+    var redemption =
+        withPeer(
+            gameSessionPeerUri,
+            () ->
+                authorizationService.redeem(
+                    new AccountStartSessionOperatorAuthorizationService.RedeemRequest(
+                        tuple
+                            .preAuthorizationTuple()
+                            .canonicalJson()
+                            .getBytes(StandardCharsets.UTF_8),
+                        answer.get().getOperatorAuthorizationReference(),
+                        tuple.authorizationReferenceFingerprint(),
+                        tuple.reservationOwnerId(),
+                        tuple.reservationClaimFence(),
+                        owner.ownerAttemptId(),
+                        owner.ownerFence())));
+    assertThat(redemption.replay()).isFalse();
+    ownerAttemptLifecycle.attachAccountRedemptionProjection(owner, tuple);
+    return tuple;
+  }
+
+  /** Settles the held launch with Game Session's own receipt, as the launch operator does last. */
+  public synchronized void settleFirstWalkLaunch(OrdinaryFirstWalkLaunchResult launched) {
+    var receipt =
+        ReadFirstWalkLaunchReceiptResponse.newBuilder()
+            .setSchemaVersion(1)
+            .setOperatorOperationId(launched.operatorOperationId().toString())
+            .setCanonicalLaunchReceipt(ByteString.copyFrom(launched.canonicalBytes()))
+            .build();
+    var settled = new AtomicReference<SettleFirstWalkLaunchResponse>();
+    var refused = new AtomicReference<Throwable>();
+    withPeer(
+        gameSessionPeerUri,
+        () -> {
+          new AccountFirstWalkLaunchAuthorizationGrpcService(
+                  launchAuthority(30_000L, () -> receipt),
+                  authorizationService,
+                  accountSources.terms)
+              .settleFirstWalkLaunch(
+                  SettleFirstWalkLaunchRequest.newBuilder()
+                      .setSchemaVersion(1)
+                      .setOperatorOperationId(launched.operatorOperationId().toString())
+                      .build(),
+                  new StreamObserver<>() {
+                    @Override
+                    public void onNext(SettleFirstWalkLaunchResponse next) {
+                      settled.set(next);
+                    }
+
+                    @Override
+                    public void onError(Throwable failure) {
+                      refused.set(failure);
+                    }
+
+                    @Override
+                    public void onCompleted() {}
+                  });
+          return null;
+        });
+    assertThat(refused.get()).isNull();
+    assertThat(settled.get().getReceiptDigest()).isEqualTo(launched.digest());
+  }
+
+  /**
+   * One sweep of the real creator custody, without the creator, against Game Session's real private
+   * listener. Its clock is past the grace period. Returns the settled outcome, or null while held.
+   */
+  @org.springframework.lang.Nullable
+  public synchronized String sweepExpiredLaunch(
+      UUID operation,
+      ManagedChannel gameSession,
+      AccountOrdinaryDevLaunchProtectionRegistration.OwnerClients clients) {
+    var expired =
+        new AccountExpiredLaunchProtections(
+            accountSources.dsl,
+            accountSources.manager,
+            clients.preparationTerminals(),
+            clients.activationTerminals());
+    launchAuthority(
+            30_000L,
+            new AccountDevOperatorTargetReadback(
+                gameSession, gameSession, gameSession, expired::settleAndExcludeActivation),
+            Clock.offset(Clock.systemUTC(), Duration.ofSeconds(90)))
+        .settleExpired(new UUID(0L, 0L), 32);
+    var settled =
+        accountSources.dsl.fetchOne(
+            "SELECT outcome FROM account_dev_operator_settlements WHERE operator_operation_id = ?",
+            operation);
+    return settled == null ? null : settled.get(0, String.class);
+  }
+
+  /** The real creator custody; only Game Session's launch receipt is supplied by the test. */
+  AccountDevOperatorAuthority launchAuthority(
+      long lifetimeMillis, Supplier<ReadFirstWalkLaunchReceiptResponse> launchReceipt) {
+    return launchAuthority(lifetimeMillis, launchReceipt, Clock.systemUTC());
+  }
+
+  AccountDevOperatorAuthority launchAuthority(
+      long lifetimeMillis,
+      Supplier<ReadFirstWalkLaunchReceiptResponse> launchReceipt,
+      Clock clock) {
+    // Only the static exact-request codec of the real readback runs; no channel is ever used.
+    ManagedChannel unused = NettyChannelBuilder.forAddress("127.0.0.1", 1).usePlaintext().build();
+    unused.shutdownNow();
+    var codec = new AccountDevOperatorTargetReadback(unused, unused, unused, request -> false);
+    return launchAuthority(
+        lifetimeMillis,
+        new AccountDevOperatorAuthority.TargetReadback() {
+          @Override
+          public void requireExactRequest(
+              DevOperatorAction action, byte[] canonicalRequest, byte[] ownerRequest) {
+            codec.requireExactRequest(action, canonicalRequest, ownerRequest);
+          }
+
+          @Override
+          public void resolveExpired(
+              DevOperatorGrant held, byte[] canonicalRequest, byte[] ownerRequest) {
+            // Game Session's decision is whatever the test supplies for the readback.
+          }
+
+          @Override
+          public DevOperatorTerminal readOriginal(
+              DevOperatorGrant held, byte[] canonicalRequest, byte[] ownerRequest) {
+            var receipt = launchReceipt.get();
+            if (receipt == null) throw new IllegalStateException("receipt unavailable");
+            return AccountDevOperatorTargetReadback.launchTerminal(
+                held, OrdinaryFirstWalkLaunchRequest.decode(ownerRequest), receipt);
+          }
+        },
+        clock);
+  }
+
+  private AccountDevOperatorAuthority launchAuthority(
+      long lifetimeMillis, AccountDevOperatorAuthority.TargetReadback readback, Clock clock) {
+    return new AccountDevOperatorAuthority(
+        true,
+        namespace,
+        accountSources.dsl,
+        creator.actors(),
+        accountSources.fences,
+        readback,
+        accountSources.manager,
+        clock,
+        lifetimeMillis);
+  }
+
+  /** Stipulates only the already completed creation; every later guard reads it for real. */
+  String seedCompletedTenant(UUID creationOperation) {
+    byte[] payload = "stipulated".getBytes(StandardCharsets.UTF_8);
+    String digest = DevOperatorAction.sha256(payload);
+    UUID intent = UUID.randomUUID();
+    accountSources.tx(() -> {
+      DSLContext dsl = accountSources.dsl;
+      dsl.execute("SET LOCAL session_replication_role = replica");
+      insert(
+          dsl,
+          "account_tenant_creation_original_intents",
+          row -> {
+            row.put("request_id", intent);
+            row.put("creation_operation_id", creationOperation);
+            row.put("game_design_creation_request_id", UUID.randomUUID());
+            row.put("initiating_account_uuid", accountSources.account.getAccountUuid());
+            row.put("target_namespace", namespace);
+            row.put("source_game_tenant_key", UUID.randomUUID().toString());
+            row.put("name", "Two rooms");
+            row.put("recent_reauthentication_evidence_id", UUID.randomUUID());
+            row.put("creator_party_id", UUID.randomUUID());
+            row.put("consent_operation_id", UUID.randomUUID());
+            row.put("consent_statement_version", 1);
+            row.put("affirmative_consent", true);
+            row.put("game_design_request_digest", digest);
+            row.put("request_payload", payload);
+            row.put("request_digest", digest);
+          });
+      insert(
+          dsl,
+          "account_dev_nonpaid_tenant_creation_completions",
+          row -> {
+            row.put("creation_operation_id", creationOperation);
+            row.put("intent_request_id", intent);
+            row.put("tenant_uuid", accountSources.tenant);
+            row.put("policy_operation_id", UUID.randomUUID());
+            row.put("policy_version", "dev-nonpaid-tenant/v1");
+            row.put("max_active_sessions", 2L);
+            row.put("max_concurrent_game_instances", 1L);
+            row.put("max_storage_bytes", 1_048_576L);
+            row.put("maximum_refusals", 2);
+            row.put("terminal_payload", payload);
+            row.put("terminal_digest", digest);
+            row.put("result_payload", payload);
+            row.put("result_digest", digest);
+            row.put("audit_event_id", UUID.randomUUID());
+            row.put("valid_before", java.sql.Timestamp.from(Instant.now().plusSeconds(300L)));
+          });
+      return null;
+    });
+    return digest;
+  }
+
+  private static void insert(DSLContext dsl, String table, Consumer<Map<String, Object>> populate) {
+    var row = new java.util.LinkedHashMap<String, Object>();
+    populate.accept(row);
+    dsl.execute(
+        "INSERT INTO "
+            + table
+            + " ("
+            + String.join(", ", row.keySet())
+            + ") VALUES ("
+            + "?, ".repeat(row.size() - 1)
+            + "?)",
+        row.values().toArray());
+  }
+
   /** Creates the actual Account acquisition owner over this fixture's existing issuer and SQL. */
   public AccountStartSessionWorldParticipationAcquisitionService
       worldParticipationAcquisitionService(
@@ -339,6 +647,35 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
         currentAttemptClient,
         accountSources.manager,
         namespace);
+  }
+
+  /** The actual closed ordinary-launch protection listener over this fixture's issuer and SQL. */
+  public io.grpc.Server launchProtectionServer(
+      String address,
+      javax.net.ssl.KeyManagerFactory keys,
+      javax.net.ssl.TrustManagerFactory trust,
+      net.firedevops.firemud.common.grpc.LoggingInterceptor logging,
+      net.firedevops.firemud.common.grpc.MetricsInterceptor metrics,
+      net.firedevops.firemud.common.grpc.TracingInterceptor tracing,
+      AccountOrdinaryDevLaunchProtectionRegistration.OwnerClients clients) {
+    return AccountOrdinaryDevLaunchProtectionRegistration.createUnstarted(
+        true,
+        namespace,
+        address,
+        keys,
+        trust,
+        logging,
+        metrics,
+        tracing,
+        accountSources.dsl,
+        accountSources.manager,
+        authorizationService,
+        clients);
+  }
+
+  /** The same real issuer, for tests of the held first-walk launch path. */
+  AccountStartSessionOperatorAuthorizationService authorizationService() {
+    return authorizationService;
   }
 
   /** Existing fixture SQL context for independent test-only retained-row inspection. */
