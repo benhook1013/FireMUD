@@ -143,11 +143,13 @@ public final class OrdinaryFirstWalkLaunchOperatorRpcRegistration {
                 .setIssuerLiveEpoch(launched.issuer().liveEpoch())
                 .build();
       } catch (RuntimeException unfinished) {
-        // The cause stays in this service's log; the caller only learns that it may call again.
+        // The cause stays in this service's log. Some launches can never finish, so the caller only
+        // learns that calling again does no harm.
         LOG.warn("First-walk launch {} did not finish", operation, unfinished);
         observer.onError(
             Status.UNAVAILABLE
-                .withDescription("First-walk launch unfinished; repeat with the same operation")
+                .withDescription(
+                    "First-walk launch unfinished; repeating the same operation is safe")
                 .asRuntimeException());
         return;
       }
