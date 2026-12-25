@@ -100,6 +100,7 @@ import net.firedevops.firemud.gamedesign.v1.TenantIdentityServiceGrpc;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunchAssociationRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionRepository;
+import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalAdmissionPointerRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCatalogRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository;
@@ -917,6 +918,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           gameSession.dsl().fetchSingle("SELECT game_instance_uuid,status FROM game_instances");
       assertThat(instance.get("game_instance_uuid", UUID.class)).isEqualTo(result.gameInstanceId());
       assertThat(instance.get("status", String.class)).isEqualTo("RUNNING");
+      // Its region executors run a source-bound instance, never the numeric tick.
+      assertThat(new GameInstanceRepository(gameSession.dsl()).findRunningForNumericTick())
+          .isEmpty();
       var pointer =
           gameSession
               .dsl()
