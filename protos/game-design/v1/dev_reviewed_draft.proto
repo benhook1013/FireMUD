@@ -1,0 +1,61 @@
+syntax = "proto3";
+
+package gamedesign.v1;
+
+option java_package = "net.firedevops.firemud.gamedesign.v1";
+option java_multiple_files = true;
+
+// Explicit private playable-dev Account-only receiver for the fixed small World proposal.
+// Read-only: no claim, reservation, creator credential or owner mutation.
+service DevReviewedDraftProposalService {
+  rpc PrepareReviewedDraft(DevReviewedDraftProposalRequest)
+      returns (DevReviewedDraftProposalResponse);
+}
+
+// Explicit private playable-dev Account-only receiver. The creator credential travels only in
+// protected metadata bound to this method, operation and request digest.
+service DevReviewedDraftPhaseService {
+  rpc CommitReviewedDraft(DevReviewedDraftCommitRequest) returns (DevReviewedDraftCommitResponse);
+  // Publishes only the Version this exact committed operation produced.
+  rpc PublishCommittedDraft(DevCommittedDraftPublishRequest)
+      returns (DevCommittedDraftPublishResponse);
+}
+
+message DevReviewedDraftProposalRequest {
+  int32 schema_version = 1;
+  string commit_operation_id = 2;
+  bytes canonical_initial_receipt = 3;
+}
+message DevReviewedDraftProposalResponse {
+  int32 schema_version = 1;
+  string commit_operation_id = 2;
+  string initial_receipt_digest = 3;
+  bytes canonical_draft_binding = 4;
+}
+
+message DevReviewedDraftCommitRequest {
+  int32 schema_version = 1;
+  bytes canonical_initial_receipt = 2;
+  // Account's reserved original authorization, which embeds the exact reviewed proposal.
+  bytes canonical_account_binding = 3;
+}
+// Acknowledgement only. Account settles from the independent durable owner readbacks.
+message DevReviewedDraftCommitResponse {
+  int32 schema_version = 1;
+  string commit_operation_id = 2;
+  string request_digest = 3;
+}
+
+message DevCommittedDraftPublishRequest {
+  int32 schema_version = 1;
+  string publish_operation_id = 2;
+  bytes canonical_initial_receipt = 3;
+  // Account's original authorization for the commit it already settled as COMMITTED.
+  bytes canonical_account_binding = 4;
+}
+// Acknowledgement only. Account decides the outcome from its own durable settlement.
+message DevCommittedDraftPublishResponse {
+  int32 schema_version = 1;
+  string publish_operation_id = 2;
+  string request_digest = 3;
+}

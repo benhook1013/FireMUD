@@ -168,15 +168,7 @@ public final class OrdinaryDevAuthoredSourceDeliveryFactory {
                 Objects.requireNonNull(existingPrivateAccountChannel)));
     var endpoints = new ServiceEndpointsProperties();
     endpoints.setWorldManagementService(worldEndpoint);
-    var channels =
-        new GrpcChannelFactory() {
-          @Override
-          public ManagedChannel buildChannel(
-              String target, int defaultPort, CommonGrpcClientProperties props, boolean keepAlive)
-              throws SSLException {
-            return buildChannelWithoutRetries(target, defaultPort, props, keepAlive);
-          }
-        };
+    var channels = withoutRetries();
     var source = new WorldAuthoredSourceIntakeClient(endpoints, requiredTls, channels, NAMESPACE);
     var version =
         new WorldAuthoredVersionIdentityClient(endpoints, requiredTls, channels, NAMESPACE);
@@ -210,7 +202,19 @@ public final class OrdinaryDevAuthoredSourceDeliveryFactory {
     }
   }
 
-  private static void requireWorldEndpoint(String worldEndpoint) {
+  /** A phase retry is always an explicit operator action, never a hidden transport retry. */
+  static GrpcChannelFactory withoutRetries() {
+    return new GrpcChannelFactory() {
+      @Override
+      public ManagedChannel buildChannel(
+          String target, int defaultPort, CommonGrpcClientProperties props, boolean keepAlive)
+          throws SSLException {
+        return buildChannelWithoutRetries(target, defaultPort, props, keepAlive);
+      }
+    };
+  }
+
+  static void requireWorldEndpoint(String worldEndpoint) {
     if (worldEndpoint == null
         || !worldEndpoint.matches(
             "(?:localhost|127\\.0\\.0\\.1|world-management-service"

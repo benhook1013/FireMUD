@@ -63,15 +63,25 @@ public final class WorldAuthoredVersionIdentityGrpcService
     }
     try {
       var receipt =
-          identities.associate(
-              request.targetNamespace(),
-              request.canonicalTenantId(),
-              request.worldSlug(),
-              request.sourceOperationId(),
-              request.sourceEvidenceDigest(),
-              request.expectedCanonicalVersionId(),
-              request.gameDesignVersionId(),
-              request.readRequestId());
+          request.retainedOnly()
+              ? identities.readRetained(
+                  request.targetNamespace(),
+                  request.canonicalTenantId(),
+                  request.worldSlug(),
+                  request.sourceOperationId(),
+                  request.sourceEvidenceDigest(),
+                  request.expectedCanonicalVersionId(),
+                  request.gameDesignVersionId(),
+                  request.readRequestId())
+              : identities.associate(
+                  request.targetNamespace(),
+                  request.canonicalTenantId(),
+                  request.worldSlug(),
+                  request.sourceOperationId(),
+                  request.sourceEvidenceDigest(),
+                  request.expectedCanonicalVersionId(),
+                  request.gameDesignVersionId(),
+                  request.readRequestId());
       var intake = receipt.sourceIntakeReceipt();
       var publicIntake =
           new WorldAuthoredSourceIntakeGrpcCodec.CommittedReceipt(
@@ -90,6 +100,8 @@ public final class WorldAuthoredVersionIdentityGrpcService
               request, receipt.operationId(), publicIntake, receipt.versionStateEvidence());
       observer.onNext(WorldAuthoredVersionIdentityGrpcCodec.toResponse(result));
       observer.onCompleted();
+    } catch (WorldAuthoredVersionIdentityService.NotAssociatedException absent) {
+      deny(observer, Status.NOT_FOUND, "World Version is not associated");
     } catch (SecurityException denied) {
       deny(observer, Status.PERMISSION_DENIED, "World Version association authorization denied");
     } catch (IllegalArgumentException invalid) {

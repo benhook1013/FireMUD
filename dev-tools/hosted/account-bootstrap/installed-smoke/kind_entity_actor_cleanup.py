@@ -55,8 +55,7 @@ class _RetainedEntityCleanupScope:
         )
 
 
-def recover_entity_cleanup_scope(root, scope_record, intent, deadline):
-    """Reconstruct only an already-authenticated original cleanup target, then observe it."""
+def _retained_cleanup_scope(root, scope_record, intent):
     require(scope_record["directory"] == str(root)
             and intent["fixture"] == scope_record["cluster"]
             and intent["nodeUid"] == scope_record["nodeUid"]
@@ -67,6 +66,12 @@ def recover_entity_cleanup_scope(root, scope_record, intent, deadline):
         scope_record["nodeUid"], scope_record["namespaceUid"],
     )
     scope.require_private_kubeconfig()
+    return scope
+
+
+def recover_entity_cleanup_scope(root, scope_record, intent, deadline):
+    """Reconstruct only an already-authenticated original cleanup target, then observe it."""
+    scope = _retained_cleanup_scope(root, scope_record, intent)
     owner = intent.get("owner")
     require(isinstance(owner, dict) and set(owner) == {"postgres", "sql"},
             "Entity recovery lacks its retained PostgreSQL owner identity")
@@ -76,7 +81,24 @@ def recover_entity_cleanup_scope(root, scope_record, intent, deadline):
     return scope
 
 
-def _pod_pin(scope, deadline):
+def observe_exited_postgres(root, scope_record, intent, deadline):
+    """Observe that the exact original PostgreSQL process exited, so its proof can never be read.
+
+    Only a positive terminated state of the pinned container counts. An absent, replaced or
+    unreadable Pod returns no observation. This never describes the actor rows.
+    """
+    scope = _retained_cleanup_scope(root, scope_record, intent)
+    pinned = intent["owner"]["postgres"]
+    pod, container = _read_postgres(scope, deadline)
+    terminated = container["state"].get("terminated")
+    if (pod["metadata"]["uid"] != pinned["pod"] or container["restartCount"] != 0
+            or container["containerID"] != pinned["container"] or not isinstance(terminated, dict)
+            or type(terminated.get("exitCode")) is not int):
+        return None
+    return {"intent": intent, "disposition": "UNVERIFIED_POSTGRES_EXITED", "exitCode": terminated["exitCode"]}
+
+
+def _read_postgres(scope, deadline):
     from kind_smoke_scope import _cleanup_node
     require(_cleanup_node({"cluster": scope.name, "node": scope.node, "containerId": scope.container_id})
             is not None, "Entity cleanup lost its disposable node")
@@ -88,10 +110,16 @@ def _pod_pin(scope, deadline):
     require(ns["metadata"]["uid"] == scope.namespace_uid
             and node["metadata"]["uid"] == scope.node_uid
             and pod["spec"]["nodeName"] == scope.node
-            and pod["metadata"].get("deletionTimestamp") is None
-            and pod["status"]["phase"] == "Running",
+            and pod["metadata"].get("deletionTimestamp") is None,
             "Entity cleanup lost its exact disposable PostgreSQL scope")
     (container,) = pod["status"]["containerStatuses"]
+    return pod, container
+
+
+def _pod_pin(scope, deadline):
+    pod, container = _read_postgres(scope, deadline)
+    require(pod["status"]["phase"] == "Running",
+            "Entity cleanup lost its exact disposable PostgreSQL scope")
     require(container["state"].get("running") is not None and container["restartCount"] == 0,
             "Entity cleanup PostgreSQL container is not the retained process")
     return {"pod": pod["metadata"]["uid"], "container": container["containerID"]}

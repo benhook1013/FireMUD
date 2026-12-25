@@ -11,6 +11,12 @@ service WorldAuthoredVersionIdentityService {
   rpc AssociateAuthoredWorldVersion(AssociateAuthoredWorldVersionRequest)
       returns (AssociateAuthoredWorldVersionResponse);
 }
+// Unset keeps the ordinary associate-or-return-original behaviour.
+enum AuthoredWorldVersionAssociationMode {
+  AUTHORED_WORLD_VERSION_ASSOCIATION_MODE_UNSPECIFIED = 0;
+  // Returns only an association World already committed; never reads Game Design or writes.
+  AUTHORED_WORLD_VERSION_ASSOCIATION_MODE_RETAINED_ONLY = 1;
+}
 message AssociateAuthoredWorldVersionRequest {
   int32 schema_version = 1;
   string target_namespace = 2;
@@ -21,6 +27,7 @@ message AssociateAuthoredWorldVersionRequest {
   string expected_canonical_version_id = 7;
   int64 game_design_version_id = 8;
   string read_request_id = 9;
+  AuthoredWorldVersionAssociationMode association_mode = 10;
 }
 message AssociateAuthoredWorldVersionResponse {
   AssociateAuthoredWorldVersionRequest request = 1;

@@ -1,6 +1,7 @@
 """Inert tests of exact fixture Entity retirement and companion proof."""
 import copy
 import json
+import os
 import re
 import sys
 import tempfile
@@ -205,6 +206,144 @@ class Retirement(unittest.TestCase):
                     delete.assert_called_once_with(scope, volume)
                     verify.assert_called_once_with(scope, volume)
                     self.assertTrue(runner.read_cleanup_record(root / "smoke-cleanup-receipt.json")["disposed"])
+
+    def terminated_fixture(self, root):
+        import run_installed_smoke as runner
+
+        cluster = "firemud-play-01234567"
+        scope = {"cluster": cluster, "directory": str(root), "node": cluster + "-control-plane",
+                 "containerId": "f" * 64, "nodeUid": str(UUID(int=1)), "namespaceUid": str(UUID(int=2))}
+        opened = {"fixture": cluster, "artifactDigest": "sha256:" + "d" * 64,
+                  "operation": str(UUID(int=3)), "outcome": "committed"}
+        terminated = {**opened, "operation": str(UUID(int=4)), "outcome": "terminated",
+                      "placementCleanupRequired": False}
+        grant, _ = sample()
+        grant["expectedTarget"]["fixturePolicySeal"]["operationUuid"] = opened["operation"]
+        intent = {"schema": "firemud.installed-fixture-entity-state/v1", "fixture": cluster,
+                  "nodeUid": scope["nodeUid"], "namespaceUid": scope["namespaceUid"], "grant": grant,
+                  "owner": {"postgres": {"pod": "pod-uid", "container": "containerd://original"},
+                            "sql": {"role": 11, "database": 22, "system": "33"}}}
+        for name, record in (("scope.json", scope), ("first-open-terminal-receipt.json", opened),
+                             ("first-open-termination-receipt.json", terminated),
+                             (runner.WORLD_TERMINATION_DISPATCH, {
+                                 "operation": terminated["operation"], "firstOpen": opened["operation"],
+                                 "fixture": cluster}),
+                             ("entity-actor-state-intent.json", intent)):
+            runner.publish_cleanup_record(root / name, record)
+        (root / "kubeconfig").write_text("inert original config")
+        (root / "kubeconfig").chmod(0o600)
+        return scope, intent
+
+    def test_only_the_exact_exited_postgres_allows_unverified_disposal(self):
+        import kind_smoke_abandon as abandon
+        import kind_smoke_scope as smoke_scope
+        import run_installed_smoke as runner
+
+        exited = {"terminated": {"exitCode": 137}}
+        for case, uid, container, restarts, state, allowed in (
+            ("exited", "pod-uid", "containerd://original", 0, exited, True),
+            ("running", "pod-uid", "containerd://original", 0, {"running": {}}, False),
+            ("restarted", "pod-uid", "containerd://original", 1, exited, False),
+            ("other-container", "pod-uid", "containerd://other", 0, exited, False),
+            ("other-pod", "other-uid", "containerd://original", 0, exited, False),
+        ):
+            for live in (False, True):
+                with self.subTest(case=case, live=live), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp).resolve()
+                    scope, intent = self.terminated_fixture(root)
+                    objects = {
+                        "namespace": {"metadata": {"uid": scope["namespaceUid"]}},
+                        "node": {"metadata": {"uid": scope["nodeUid"]}},
+                        "pod": {"metadata": {"uid": uid}, "spec": {"nodeName": scope["node"]},
+                                "status": {"phase": "Failed", "containerStatuses": [
+                                    {"containerID": container, "restartCount": restarts, "state": state}]}},
+                    }
+
+                    def native(command, *_args, objects=objects, **_options):
+                        return json.dumps(objects[command[command.index("get") + 1]])
+
+                    live_scope = SimpleNamespace(
+                        root=root, name=scope["cluster"], node=scope["node"], container_id=scope["containerId"],
+                        node_uid=scope["nodeUid"], namespace_uid=scope["namespaceUid"],
+                    ) if live else None
+                    volume = {"Name": "inert"}
+                    with (
+                        patch.object(cleanup, "run", side_effect=native),
+                        patch.object(cleanup, "fence_entity", side_effect=RuntimeError("process lost")),
+                        patch.object(smoke_scope, "_cleanup_node", return_value={}),
+                        patch.object(smoke_scope, "capture_cleanup_volume", return_value=volume) as pin,
+                        patch.object(smoke_scope, "delete_completed_smoke_scope") as delete,
+                        patch.object(smoke_scope, "verify_smoke_scope_disposed"),
+                        patch.dict(os.environ, {"CI": "", "GITHUB_ACTIONS": ""}),
+                        patch.object(abandon, "retain_evidence",
+                                     side_effect=RuntimeError("could not save")) as retain,
+                    ):
+                        if not allowed:
+                            with self.assertRaises(runner.PlacementCleanupPending):
+                                runner.complete_cleanup(root, live_scope=live_scope)
+                            self.assertFalse((root / runner.ENTITY_PROOF_UNAVAILABLE).exists())
+                            pin.assert_not_called()
+                            delete.assert_not_called()
+                            retain.assert_not_called()
+                            continue
+                        # A local run keeps its cluster until its only database files are copied out.
+                        with self.assertRaisesRegex(runner.PlacementCleanupPending, "could not be saved"):
+                            runner.complete_cleanup(root, live_scope=live_scope)
+                        pin.assert_not_called()
+                        delete.assert_not_called()
+                        retain.reset_mock()
+                        retain.side_effect = None
+                        retain.return_value = (root / "saved", {})
+                        if live:
+                            # The qualifying run still fails after its physical disposal.
+                            with self.assertRaisesRegex(runner.EntityProofUnavailable, "was not verified"):
+                                runner.complete_cleanup(root, live_scope=live_scope)
+                        else:
+                            runner.complete_cleanup(root)
+                        delete.assert_called_once_with(scope, volume)
+                        retain.assert_called_once_with(
+                            root, {key: scope[key] for key in ("cluster", "node", "containerId")})
+                        runner.verify_cleanup(root)
+                    receipt = runner.read_cleanup_record(root / "smoke-cleanup-receipt.json")
+                    self.assertTrue(receipt["disposed"])
+                    self.assertEqual(receipt["entityProofUnavailable"], {
+                        "intent": intent, "disposition": "UNVERIFIED_POSTGRES_EXITED", "exitCode": 137})
+                    self.assertNotIn("entity", receipt)
+                    self.assertNotIn("entityRowsRetiredByPhysicalDisposal", receipt)
+                    self.assertFalse((root / "entity-actor-cleanup-proof.json").exists())
+
+    def test_termination_must_match_its_retained_dispatch(self):
+        import run_installed_smoke as runner
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            scope, _ = self.terminated_fixture(root)
+            runner.cleanup_owner(root, entity_proof_pending=True)
+            (root / runner.WORLD_TERMINATION_DISPATCH).unlink()
+            runner.publish_cleanup_record(root / runner.WORLD_TERMINATION_DISPATCH, {
+                "operation": str(UUID(int=5)), "firstOpen": str(UUID(int=3)), "fixture": scope["cluster"]})
+            with self.assertRaisesRegex(ValueError, "differs from its retained dispatch"):
+                runner.cleanup_owner(root, entity_proof_pending=True)
+
+    def test_dispatch_is_retained_before_the_first_owner_mutation(self):
+        import kind_smoke_world_hold as world
+        import run_installed_smoke as runner
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            dispatch = {"operation": "request", "firstOpen": "opened", "fixture": "fixture"}
+
+            def execute(*args):
+                self.assertEqual(runner.read_cleanup_record(root / runner.WORLD_TERMINATION_DISPATCH), dispatch)
+                return args
+
+            write = world.retained_termination_sql(root, dispatch, execute)
+            self.assertFalse((root / runner.WORLD_TERMINATION_DISPATCH).exists())
+            for statement in ("drain", "terminate"):
+                self.assertEqual(write("owner", statement), ("owner", statement))
+            changed = world.retained_termination_sql(root, {**dispatch, "operation": "other"}, self.fail)
+            with self.assertRaisesRegex(ValueError, "record changed"):
+                changed("owner", "drain")
 
     def test_queries_close_every_bracket(self):
         # The other tests replace the database call, so they never parse this SQL.

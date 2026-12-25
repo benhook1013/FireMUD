@@ -3,8 +3,10 @@ package net.firedevops.firemud.accountservice.service.session;
 import java.sql.Connection;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence;
 import net.firedevops.firemud.common.publication.AccountPublicationAuthorizationBinding;
 import net.firedevops.firemud.common.publication.GameDesignPublicationOperationBinding;
@@ -83,6 +85,29 @@ public final class AccountPublicationAuthorizationRepository {
             binding.operationId());
     requireExact(retained, binding, input, current);
     return binding;
+  }
+
+  /**
+   * The outcome Account settled for this publication after reading both owners' terminals, or empty
+   * while it is open. The settlement table admits only matching Game Design and World outcomes. A
+   * publication ID already used for another committed Draft is refused, never answered.
+   */
+  Optional<String> readSettledWorldOutcome(DraftCommitBinding committed, String publishRequestId) {
+    return dsl.fetchOptional(
+            "SELECT s.world_outcome, a.binding FROM account_selected_publication_authorizations a"
+                + " LEFT JOIN account_selected_publication_settlements s"
+                + " ON s.operation_id = a.operation_id AND s.account_binding = a.binding"
+                + " WHERE a.tenant_uuid = ? AND a.publish_request_id = ?",
+            committed.target().canonicalTenantId(),
+            publishRequestId)
+        .map(row -> {
+          var original =
+              AccountPublicationAuthorizationBinding.fromStored(row.get("binding", byte[].class));
+          if (!original.input().selection().selectedCommit().equals(committed)) {
+            throw new IllegalArgumentException("Publication belongs to another committed Draft");
+          }
+          return row.get("world_outcome", String.class);
+        });
   }
 
   /** Exact owner read; caller-carried structure alone can never establish HELD. */

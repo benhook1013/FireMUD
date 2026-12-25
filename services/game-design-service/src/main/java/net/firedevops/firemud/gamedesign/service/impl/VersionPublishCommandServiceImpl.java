@@ -203,7 +203,8 @@ public class VersionPublishCommandServiceImpl {
         publishAttemptRepository.findByPublishWorkflowId(request.publishWorkflowId()).orElse(null);
     if (attempt == null) {
       requireSelectedIntent(request);
-      requireCanonicalOwnerPublicationCarrier(request);
+      // Only admission creates a selected attempt, together with its owners' reservation.
+      requireCanonicalOwnerPublicationCarrier(request, null);
       attempt = reserveDraftAttempt(request);
     }
     if (attempt.getStatus() == PublishAttemptStatus.SUCCEEDED
@@ -212,7 +213,7 @@ public class VersionPublishCommandServiceImpl {
     }
     requireSelectedIntent(request);
     validateFullVersionAttempt(attempt, request);
-    requireCanonicalOwnerPublicationCarrier(request);
+    requireCanonicalOwnerPublicationCarrier(request, attempt);
 
     Version version = requireAttemptVersion(attempt, request);
     PublicationReadback existingPublication = readPublication(request, attempt);
@@ -1136,8 +1137,17 @@ public class VersionPublishCommandServiceImpl {
     return selection;
   }
 
-  private void requireCanonicalOwnerPublicationCarrier(PublishWorkflowRequest request) {
-    if (request.intent() != null) {
+  /**
+   * The reserved publication operation is the only carrier: admission writes it with this attempt
+   * after Account confirmed its held authorization and World confirmed the selected freeze.
+   */
+  private void requireCanonicalOwnerPublicationCarrier(
+      PublishWorkflowRequest request, PublishAttempt attempt) {
+    if (request.intent() != null
+        && (attempt == null
+            || publishAttemptService.executeFullVersionTransaction(
+                    () -> publishAttemptRepository.requirePublicationPending(attempt))
+                == null)) {
       throw new IllegalStateException(
           "PUBLISH_OWNER_CARRIER_UNAVAILABLE: current Account authorization and authenticated selected-source owner freeze are unavailable");
     }

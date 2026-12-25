@@ -188,6 +188,21 @@ def _delete_uncommitted_fence(run, kube, fence, fence_identities, encoded):
         raise first_failure
 
 
+def retained_termination_sql(root, dispatch, execute):
+    """Retain the exact dispatch before the first owner mutation.
+
+    From here a missing termination receipt means the outcome is unknown, never that
+    termination did not start.
+    """
+    from run_installed_smoke import WORLD_TERMINATION_DISPATCH, publish_cleanup_record
+
+    def write(*args):
+        publish_cleanup_record(root / WORLD_TERMINATION_DISPATCH, dispatch)
+        return execute(*args)
+
+    return write
+
+
 def _complete_with_held_client_check(serve, before_check_clients, after_terminal, retain_termination):
     """Retain the protected termination before propagating a held-client refusal."""
     client_failure = None
@@ -1032,6 +1047,7 @@ def hold_installed_world(
             print(f"Installed World first OPEN {terminal[2]}: {terminal[0]} ({terminal[1]})", file=sys.stderr)
 
         placement_cleanup_results = []
+        termination_request_id = uuid4()
 
         def serve(check_clients):
             return serve_installed_play_fixture(
@@ -1058,8 +1074,11 @@ def hold_installed_world(
                 read_coordination_owner=read_coordination_owner if coordinate is not None else None,
                 coordination_exchange_seconds=90,
                 post_open_seconds=480 if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true" else None,
-                termination_request_id=uuid4(),
-                execute_owner_sql=lambda *args: pg(*args, read_only=False),
+                termination_request_id=termination_request_id,
+                execute_owner_sql=retained_termination_sql(root, {
+                    "operation": str(termination_request_id), "firstOpen": str(operation),
+                    "fixture": scope["cluster"],
+                }, lambda *args: pg(*args, read_only=False)),
                 placement_cleanup_result=placement_cleanup_results.append if include_actor_placement else None,
             )
 

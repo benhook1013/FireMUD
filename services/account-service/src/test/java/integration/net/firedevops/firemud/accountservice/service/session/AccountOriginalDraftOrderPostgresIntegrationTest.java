@@ -637,7 +637,11 @@ class AccountOriginalDraftOrderPostgresIntegrationTest {
                   "test",
                   "game-design-service",
                   () -> owner.claim(issued.compact(), reserved, issued.environment())))
-          .isInstanceOf(io.grpc.StatusRuntimeException.class);
+          .isInstanceOf(
+              net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier
+                  .VerificationException.class);
+      // Only the current creator can order a reservation, so an expired one leaves it unordered.
+      assertThat(f.tx(() -> f.fences.read(reserved)).ordering().name()).isEqualTo("RESERVED");
       var change =
           new net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository
               .SourceChange(UUID.randomUUID(), sources, new byte[] {9});

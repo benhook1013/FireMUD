@@ -569,6 +569,11 @@ public final class AccountControlUiOriginalOrderFixture implements AutoCloseable
     return () -> accountClient.connect(ByteArrayCodec.INSTANCE);
   }
 
+  /** The fixture's actual Coordination owner, for composing Account's private listeners. */
+  AccountControlUiCoordination registry() {
+    return coordination;
+  }
+
   /**
    * Real Account-owned selected Game Logic source reads over this fixture's SQL and Coordination
    * Redis owners; callers choose the clock and target namespace for their composition.

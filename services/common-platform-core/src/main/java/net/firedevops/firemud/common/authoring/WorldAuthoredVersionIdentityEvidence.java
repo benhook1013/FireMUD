@@ -22,7 +22,32 @@ public final class WorldAuthoredVersionIdentityEvidence {
       String sourceEvidenceDigest,
       UUID expectedCanonicalVersionId,
       long gameDesignVersionId,
-      UUID readRequestId) {
+      UUID readRequestId,
+      boolean retainedOnly) {
+    /** The ordinary associate-or-return-original request. */
+    public Request(
+        int schemaVersion,
+        String targetNamespace,
+        UUID canonicalTenantId,
+        String worldSlug,
+        UUID sourceOperationId,
+        String sourceEvidenceDigest,
+        UUID expectedCanonicalVersionId,
+        long gameDesignVersionId,
+        UUID readRequestId) {
+      this(
+          schemaVersion,
+          targetNamespace,
+          canonicalTenantId,
+          worldSlug,
+          sourceOperationId,
+          sourceEvidenceDigest,
+          expectedCanonicalVersionId,
+          gameDesignVersionId,
+          readRequestId,
+          false);
+    }
+
     public Request {
       new AuthoredWorldVersionStateEvidence.Request(
           schemaVersion,
@@ -38,6 +63,21 @@ public final class WorldAuthoredVersionIdentityEvidence {
         throw new IllegalArgumentException(
             "Version read correlation must differ from Version identity");
       }
+    }
+
+    /** Asks World only for an association it has already committed. */
+    public Request asRetainedOnly() {
+      return new Request(
+          schemaVersion,
+          targetNamespace,
+          canonicalTenantId,
+          worldSlug,
+          sourceOperationId,
+          sourceEvidenceDigest,
+          expectedCanonicalVersionId,
+          gameDesignVersionId,
+          readRequestId,
+          true);
     }
 
     public AuthoredWorldVersionStateEvidence.Request versionReadRequest() {

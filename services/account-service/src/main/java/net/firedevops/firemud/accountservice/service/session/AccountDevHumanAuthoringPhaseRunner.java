@@ -6,10 +6,12 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Function;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
+import net.firedevops.firemud.accountservice.hostedterms.IndividualHostedTermsAcceptance;
 import net.firedevops.firemud.accountservice.service.session.AccountTenantCreationIntentRepository.Request;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 
@@ -24,6 +26,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
   private final AccountControlUiIssuanceService issuer;
   private final AccountRecentReauthenticationService reauthentication;
   private final AccountHostedTermsService terms;
+  private final AccountDevCreatorTermsInstallation creatorTerms;
   private final AccountDevAuthoringPhaseDriver phases;
 
   AccountDevHumanAuthoringPhaseRunner(
@@ -31,12 +34,13 @@ final class AccountDevHumanAuthoringPhaseRunner {
       String namespace,
       AccountControlUiIssuanceService issuer,
       AccountRecentReauthenticationService reauthentication,
-      AccountHostedTermsService terms,
+      AccountDevCreatorTermsInstallation creatorTerms,
       AccountDevAuthoringPhaseDriver phases) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) throw unavailable();
     this.issuer = Objects.requireNonNull(issuer);
     this.reauthentication = Objects.requireNonNull(reauthentication);
-    this.terms = Objects.requireNonNull(terms);
+    this.creatorTerms = Objects.requireNonNull(creatorTerms);
+    this.terms = Objects.requireNonNull(creatorTerms.hostedTerms());
     this.phases = Objects.requireNonNull(phases);
   }
 
@@ -72,6 +76,28 @@ final class AccountDevHumanAuthoringPhaseRunner {
       if (consentStatementVersion <= 0 || !affirmativeConsent) throw unavailable();
       GameTenantCreationDigest.validateCandidateInputs(sourceGameTenantKey, name, description);
       DevInitialDraftCreationRequest.requireSourceGameTenantKey(sourceGameTenantKey);
+    }
+  }
+
+  /** Signs the creator in and returns the exact terms and adult statement to show them. */
+  AccountDevCreatorTermsInstallation.Shown showCreatorTerms(
+      AccountControlUiIssuanceService.AccountSignInRequest signIn) {
+    return signedIn(signIn, creatorTerms::show);
+  }
+
+  /** Records only the signed-in creator's own explicit answer to what was shown. */
+  IndividualHostedTermsAcceptance acceptCreatorTerms(
+      AccountControlUiIssuanceService.AccountSignInRequest signIn,
+      AccountDevCreatorTermsInstallation.Answer answer) {
+    return signedIn(signIn, account -> creatorTerms.accept(account, signIn.requestId(), answer));
+  }
+
+  private <T> T signedIn(
+      AccountControlUiIssuanceService.AccountSignInRequest signIn, Function<UUID, T> ownAccount) {
+    AccountDevOperatorInvocation.requireCurrent();
+    Objects.requireNonNull(signIn);
+    try (var credential = issuer.issueDevOperatorAccount(signIn)) {
+      return ownAccount.apply(credential.accountId());
     }
   }
 
@@ -180,13 +206,54 @@ final class AccountDevHumanAuthoringPhaseRunner {
   WorldAuthoredVersionIdentityEvidence.Result deliverInitialDraftSource(
       AccountControlUiIssuanceService.Request selectedSignIn,
       DevInitialDraftCreationReceipt initial) {
+    return selectedInitial(
+        selectedSignIn, initial, token -> phases.deliverInitialDraftSource(token, initial));
+  }
+
+  DraftCommitBinding prepareReviewedDraft(
+      AccountControlUiIssuanceService.Request selectedSignIn,
+      DevInitialDraftCreationReceipt initial,
+      UUID commitOperationId) {
+    return selectedInitial(
+        selectedSignIn,
+        initial,
+        token -> phases.prepareReviewedDraft(token, initial, commitOperationId));
+  }
+
+  AccountDevReviewedDraftPhase.Result commitReviewedDraft(
+      AccountControlUiIssuanceService.Request selectedSignIn,
+      DevInitialDraftCreationReceipt initial,
+      UUID commitOperationId,
+      String reviewedDigest) {
+    return selectedInitial(
+        selectedSignIn,
+        initial,
+        token -> phases.commitReviewedDraft(token, initial, commitOperationId, reviewedDigest));
+  }
+
+  AccountDevReviewedDraftPhase.PublishResult publishCommittedDraft(
+      AccountControlUiIssuanceService.Request selectedSignIn,
+      DevInitialDraftCreationReceipt initial,
+      UUID commitOperationId,
+      UUID publishOperationId) {
+    return selectedInitial(
+        selectedSignIn,
+        initial,
+        token ->
+            phases.publishCommittedDraft(token, initial, commitOperationId, publishOperationId));
+  }
+
+  private <T> T selectedInitial(
+      AccountControlUiIssuanceService.Request selectedSignIn,
+      DevInitialDraftCreationReceipt initial,
+      Function<String, T> localPhase) {
     AccountDevOperatorInvocation.requireCurrent();
     Objects.requireNonNull(initial);
     return selected(
         selectedSignIn,
         initial.target().canonicalTenantId(),
         initial.request().action().actorAccountId(),
-        token -> phases.deliverInitialDraftSource(token, initial));
+        localPhase);
   }
 
   private <T> T selected(

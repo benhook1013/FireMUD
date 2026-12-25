@@ -17,7 +17,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 /**
  * Unregistered owner-local persistence prerequisite, not an authenticated association producer.
  *
- * <p>No provisioning method is provided. A future protected producer must authenticate the Account,
+ * <p>{@link #registerInitial} stores one party source for the explicit playable-dev installer only.
+ * Hosted provisioning is still absent: a protected producer must authenticate the Account,
  * independently obtain exact Game Design committed readback and approved individual verification,
  * and participate in current source ordering before invoking this storage primitive. Supplied DTOs
  * and a V64 receipt alone do not authenticate a caller. These immutable initial sources cannot yet
@@ -72,6 +73,44 @@ public final class IndividualCreatorPartyRepository {
           "Individual party source identity or exact evidence conflicts");
     }
     return source;
+  }
+
+  /**
+   * Stores one new individual party, or returns the original when this party is already stored. A
+   * different Account or verification policy for the same party is refused. The caller must be the
+   * protected owner that authenticated the Account and obtained the verification evidence.
+   */
+  public IndividualCreatorPartySource registerInitial(IndividualCreatorPartySource party) {
+    requireTransaction();
+    Objects.requireNonNull(party);
+    byte[] payload = CreatorPartyEncoding.party(party);
+    dsl.execute(
+        "INSERT INTO account_individual_creator_party_sources (creator_party_id, account_uuid,"
+            + " verification_status, identity_version, policy_reference, policy_version,"
+            + " verification_evidence_reference, verification_evidence_version, source_version,"
+            + " source_payload, source_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            + " ON CONFLICT (creator_party_id) DO NOTHING",
+        party.creatorPartyId(),
+        party.accountId(),
+        party.verificationStatus().name(),
+        party.identityVersion(),
+        party.policyReference(),
+        party.policyVersion(),
+        party.verificationEvidenceReference(),
+        party.verificationEvidenceVersion(),
+        party.sourceVersion(),
+        payload,
+        CreatorPartyEncoding.digest(payload));
+    IndividualCreatorPartySource stored =
+        readIndividualSource(party.creatorPartyId(), party.accountId());
+    // The first verification evidence is retained; a repeat only confirms the same party.
+    if (stored.verificationStatus() != party.verificationStatus()
+        || stored.identityVersion() != party.identityVersion()
+        || !Objects.equals(stored.policyReference(), party.policyReference())
+        || !Objects.equals(stored.policyVersion(), party.policyVersion())) {
+      throw new IllegalStateException("Individual party is already stored under other evidence");
+    }
+    return stored;
   }
 
   /**

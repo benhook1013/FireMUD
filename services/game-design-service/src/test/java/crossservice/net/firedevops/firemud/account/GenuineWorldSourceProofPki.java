@@ -35,6 +35,10 @@ final class GenuineWorldSourceProofPki {
   private final Map<String, Identity> clients = new HashMap<>();
 
   GenuineWorldSourceProofPki(Path root) throws Exception {
+    this(root, "firemud");
+  }
+
+  GenuineWorldSourceProofPki(Path root, String namespace) throws Exception {
     Files.createDirectories(root);
     var keys = keys();
     var now = Instant.now();
@@ -56,9 +60,15 @@ final class GenuineWorldSourceProofPki {
                     new JcaContentSignerBuilder("SHA256withRSA").build(keys.getPrivate())));
     ca = pem(root.resolve("ca.pem"), certificate);
     for (var service :
-        java.util.List.of("account-service", "game-design-service", "world-management-service")) {
-      servers.put(service, issue(root, service, true, keys, certificate));
-      clients.put(service, issue(root, service, false, keys, certificate));
+        java.util.List.of(
+            "account-service",
+            "game-design-service",
+            "world-management-service",
+            "game-logic-service",
+            "entity-management-service",
+            "automation-scripting-service")) {
+      servers.put(service, issue(root, namespace, service, true, keys, certificate));
+      clients.put(service, issue(root, namespace, service, false, keys, certificate));
     }
   }
 
@@ -81,7 +91,12 @@ final class GenuineWorldSourceProofPki {
   }
 
   private static Identity issue(
-      Path root, String service, boolean server, KeyPair caKeys, X509Certificate caCertificate)
+      Path root,
+      String namespace,
+      String service,
+      boolean server,
+      KeyPair caKeys,
+      X509Certificate caCertificate)
       throws Exception {
     var keys = keys();
     var now = Instant.now();
@@ -110,7 +125,7 @@ final class GenuineWorldSourceProofPki {
             new GeneralName[] {
               new GeneralName(
                   GeneralName.uniformResourceIdentifier,
-                  "spiffe://firemud/ns/firemud/sa/" + service),
+                  "spiffe://firemud/ns/" + namespace + "/sa/" + service),
               new GeneralName(GeneralName.dNSName, "localhost"),
               new GeneralName(GeneralName.iPAddress, "127.0.0.1")
             }));

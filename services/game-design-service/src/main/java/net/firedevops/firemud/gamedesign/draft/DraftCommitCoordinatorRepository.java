@@ -1176,6 +1176,11 @@ public class DraftCommitCoordinatorRepository {
     }
   }
 
+  /** Takes the Version lock first for a caller that then reads and claims one Draft commit. */
+  public void lockVersion(TargetProof expected) {
+    lockVersionTarget(expected);
+  }
+
   /**
    * Locks and proves one canonical Game Design Version before any Draft commit/application lock.
    */

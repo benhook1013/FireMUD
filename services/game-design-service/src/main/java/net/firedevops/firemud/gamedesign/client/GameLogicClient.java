@@ -23,6 +23,7 @@ import net.firedevops.firemud.common.publication.PublicationDigestRequestBinding
 import net.firedevops.firemud.gamedesign.dto.PublishParticipantDigestDto;
 import net.firedevops.firemud.gamedesign.publication.SelectedDraftGameLogicReceipt;
 import net.firedevops.firemud.gamelogic.v1.GameLogicServiceGrpc;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -37,6 +38,7 @@ public class GameLogicClient
   @Value("${firemud.grpc.workload-namespace:}")
   private String workloadNamespace;
 
+  @Autowired
   public GameLogicClient(
       ServiceEndpointsProperties endpoints,
       CommonGrpcClientProperties tlsProps,
@@ -46,8 +48,18 @@ public class GameLogicClient
     this.tlsProps = tlsProps.copy();
   }
 
+  /** For an explicit composition outside Spring, which has no property to inject. */
+  public GameLogicClient(
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tlsProps,
+      GrpcChannelFactory channelFactory,
+      String workloadNamespace) {
+    this(endpoints, tlsProps, channelFactory, BlockingGrpcStubCustomizer.noop());
+    this.workloadNamespace = workloadNamespace;
+  }
+
   @PostConstruct
-  void init() throws SSLException, IOException {
+  public void init() throws SSLException, IOException {
     initReloadingClient();
   }
 
