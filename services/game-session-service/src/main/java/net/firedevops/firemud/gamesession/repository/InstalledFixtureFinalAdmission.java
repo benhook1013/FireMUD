@@ -251,8 +251,7 @@ public final class InstalledFixtureFinalAdmission {
                 new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
                     issuerRedis,
                     scripts,
-                    new CanonicalGameplayIssuerAdmissionBarrierRepository(sql, tags, issuer),
-                    issuer);
+                    new CanonicalGameplayIssuerAdmissionBarrierRepository(sql, tags, issuer));
             var coordinator =
                 new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
                     inventory,

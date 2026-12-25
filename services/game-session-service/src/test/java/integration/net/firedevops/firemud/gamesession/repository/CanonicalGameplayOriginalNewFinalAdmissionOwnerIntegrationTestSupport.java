@@ -360,8 +360,7 @@ abstract class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSup
     var repository =
         new CanonicalGameplayIssuerAdmissionBarrierRepository(
             fixture.dsl(), tags, fixture.currentIssuerSource());
-    return new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
-            ownerClient, catalog, repository, fixture.currentIssuerSource())
+    return new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(ownerClient, catalog, repository)
         .initializeAndRead(fixture.originalOperationId());
   }
 

@@ -19,6 +19,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 
@@ -78,6 +79,9 @@ public record AuthoredWorldReleaseAttestationEvidence(
           "GAME_DESIGN_CONTROL_PLANE", 1);
   private static final Comparator<String> UNSIGNED_UTF8_ORDER =
       AuthoredWorldReleaseAttestationEvidence::compareUnsignedUtf8;
+
+  private static final RecentlyDecoded<AuthoredWorldReleaseAttestationEvidence, String>
+      RECENT_DIGESTS = new RecentlyDecoded<>();
 
   private record Field(String name, String value) {}
 
@@ -585,7 +589,7 @@ public record AuthoredWorldReleaseAttestationEvidence(
 
   /** Recomputes the closed evidence digest after construction or deserialization. */
   public void requireValid() {
-    if (!computeEvidenceDigest(this).equals(evidenceDigest)) {
+    if (!RECENT_DIGESTS.get(this, () -> computeEvidenceDigest(this)).equals(evidenceDigest)) {
       throw new IllegalArgumentException(
           "Evidence digest does not match the exact release attestation");
     }

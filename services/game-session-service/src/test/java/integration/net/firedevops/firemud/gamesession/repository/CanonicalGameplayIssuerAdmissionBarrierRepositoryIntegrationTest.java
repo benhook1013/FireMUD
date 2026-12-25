@@ -179,15 +179,9 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
     FixtureState state = fixtureState();
     UUID operationId = state.fixture().originalOperationId();
     var sqlSourceDeadlines = new ArrayList<Deadline>();
-    var redisSourceDeadlines = new ArrayList<Deadline>();
     CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource sqlSource =
         budget -> {
           sqlSourceDeadlines.add(budget.operationDeadline());
-          return state.currentState().get();
-        };
-    CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource redisSource =
-        budget -> {
-          redisSourceDeadlines.add(budget.operationDeadline());
           return state.currentState().get();
         };
     DSLContext dsl = state.fixture().dsl();
@@ -202,8 +196,7 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
             ownerClient,
             RedisScriptCatalog.fromContributions(
                 List.of(new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution())),
-            repository,
-            redisSource);
+            repository);
     Clock clock = Clock.systemUTC();
     OperationDeadline operation =
         OperationDeadline.start(clock, Long.MAX_VALUE)
@@ -215,10 +208,7 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
     assertThat(initializationState(state, operationId)).isEqualTo("OPEN_CONFIRMED");
     assertThat(countReceipt(state, operationId)).isEqualTo(1L);
     assertThat(sqlSourceDeadlines)
-        .hasSize(8)
-        .allSatisfy(deadline -> assertThat(deadline).isSameAs(operation.toGrpcDeadline()));
-    assertThat(redisSourceDeadlines)
-        .hasSize(2)
+        .hasSize(5)
         .allSatisfy(deadline -> assertThat(deadline).isSameAs(operation.toGrpcDeadline()));
   }
 
@@ -287,8 +277,7 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
             ownerClient,
             RedisScriptCatalog.fromContributions(
                 List.of(new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution())),
-            repository,
-            source);
+            repository);
 
     var openCommands = new java.util.concurrent.CopyOnWriteArrayList<String>();
     io.lettuce.core.event.command.CommandListener recorder =
@@ -353,8 +342,43 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
     }
   }
 
+  /** Read 3 is the claim's, after preparation. Reads 4 and 5 follow the physical readback. */
   @ParameterizedTest
-  @ValueSource(strings = {"DESCRIPTOR", "SOURCE", "CURRENTNESS"})
+  @ValueSource(ints = {1, 2, 3, 4, 5})
+  void issuerSourceLostAtAnyReadRecordsNoOpen(int lostRead) {
+    FixtureState state = fixtureState();
+    UUID operationId = state.fixture().originalOperationId();
+    var prepared = state.repository().readPreparedInitializer(operationId);
+    var reads = new java.util.concurrent.atomic.AtomicInteger();
+    var dsl = state.fixture().dsl();
+    var losingOwner =
+        state.owner(
+            new CanonicalGameplayIssuerAdmissionBarrierRepository(
+                dsl,
+                new CanonicalGameplayTenantGameplayTagRepository(
+                    dsl, state.fixture().target().targetNamespace(), 1),
+                () -> {
+                  if (reads.incrementAndGet() == lostRead) {
+                    throw new IllegalStateException("Controlled issuer source loss");
+                  }
+                  return state.currentState().get();
+                }));
+
+    assertThatThrownBy(() -> losingOwner.initializeAndRead(operationId))
+        .isInstanceOf(IllegalStateException.class);
+
+    assertThat(reads).hasValue(lostRead);
+    assertThat(countReceipt(state, operationId)).isZero();
+    boolean written = lostRead > 3;
+    assertThat(initializationState(state, operationId))
+        .isEqualTo(written ? "INITIALIZING" : "PREPARED");
+    assertThat(administratorCommands.exists(bytes(prepared.key()))).isEqualTo(written ? 1L : 0L);
+    assertThat(state.owner().initializeAndRead(operationId).scriptOutcome())
+        .isEqualTo(written ? 2L : 1L);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"DESCRIPTOR", "CURRENTNESS"})
   void localPreflightFailureRetainsPreparedInitializerAndAllowsOneValidCreate(String failure) {
     FixtureState state = fixtureState();
     UUID operationId = state.fixture().originalOperationId();
@@ -362,12 +386,12 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
     var repository =
         new ForwardingProjectionRepository(state.repository()) {
           @Override
-          public void requireStillCurrent(
+          public boolean claimFirstCreatePermit(
               CanonicalGameplayIssuerAdmissionBarrierRedisOwner.PreparedInitializer initializer) {
             if ("CURRENTNESS".equals(failure)) {
-              throw new IllegalStateException("Controlled preclaim SQL currentness failure");
+              throw new IllegalStateException("Controlled preclaim currentness failure");
             }
-            super.requireStillCurrent(initializer);
+            return super.claimFirstCreatePermit(initializer);
           }
         };
     RedisScriptCatalog catalog =
@@ -376,16 +400,7 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
                 ? List.of()
                 : List.of(new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution()));
     var failingOwner =
-        new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
-            ownerClient,
-            catalog,
-            repository,
-            () -> {
-              if ("SOURCE".equals(failure)) {
-                throw new IllegalStateException("Controlled preclaim current source failure");
-              }
-              return state.sourceReader().readFreshCurrentState();
-            });
+        new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(ownerClient, catalog, repository);
 
     assertThatThrownBy(() -> failingOwner.initializeAndRead(operationId))
         .isInstanceOf(IllegalStateException.class);
@@ -422,8 +437,7 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
                 failingClient,
                 RedisScriptCatalog.fromContributions(
                     List.of(new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution())),
-                state.repository(),
-                state.sourceReader());
+                state.repository());
         assertThatThrownBy(() -> owner.initializeAndRead(operationId))
             .isInstanceOf(IllegalStateException.class);
         assertThat(initializationState(state, operationId)).isEqualTo("PREPARED");
@@ -1870,8 +1884,7 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
             ownerClient,
             RedisScriptCatalog.fromContributions(
                 List.of(new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution())),
-            repository,
-            sourceReader);
+            repository);
     return new HistoricalAdmissionState(dsl, operation, repository, owner);
   }
 
@@ -1939,8 +1952,7 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
                 ownerClient,
                 RedisScriptCatalog.fromContributions(
                     List.of(new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution())),
-                repository,
-                sourceReader),
+                repository),
             ownerClient,
             currentState);
     CanonicalGameplayAdmissionAbortCompositionFixture.logElapsedPhase(
@@ -2304,8 +2316,7 @@ class CanonicalGameplayIssuerAdmissionBarrierRepositoryIntegrationTest {
           ownerClient,
           RedisScriptCatalog.fromContributions(
               List.of(new CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution())),
-          projectionRepository,
-          sourceReader());
+          projectionRepository);
     }
   }
 
