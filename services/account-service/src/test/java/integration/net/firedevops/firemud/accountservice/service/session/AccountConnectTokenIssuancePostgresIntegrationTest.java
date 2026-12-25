@@ -52,6 +52,7 @@ import net.firedevops.firemud.accountservice.repository.AccountTenantIdentityRes
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRoleSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.ApprovedLegacyTenantAssociationRepository;
+import net.firedevops.firemud.accountservice.repository.ConnectTokenRequestFingerprint;
 import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
 import net.firedevops.firemud.accountservice.repository.LegacyTenantSourceEvidence;
 import net.firedevops.firemud.accountservice.service.AccountCanonicalFirstJoinTerminalCoordinator;
@@ -223,6 +224,27 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
           .isInstanceOfSatisfying(
               AuthenticationException.class,
               failure -> assertThat(failure.getCode()).isEqualTo("RESPONSE_RECOVERY_EXPIRED"));
+    }
+  }
+
+  /** The first attempt ended before it signed anything; its LOGIN deadline still holds. */
+  @Test
+  void aLateRetryGetsATokenNoLongerThanItsLoginIsAccepted() throws Exception {
+    try (var stack = new Stack(Clock.systemUTC())) {
+      stack.readiness("OPEN", FENCE);
+      var request =
+          ConnectTokenRequestFingerprint.lookup(
+              stack.scope.accountId(),
+              stack.scope.tenantId(),
+              stack.scope.connectScopeId(),
+              "late");
+      Instant deadline = stack.sources.tx(() -> stack.tokens.claim(request)).recoveryExpiresAt();
+      var late = stack.issuer(Clock.fixed(deadline.minusSeconds(10), ZoneOffset.UTC));
+
+      var token = late.issue(stack.scope, "late");
+
+      assertThat(Instant.parse(token.expiresAt()))
+          .isEqualTo(deadline.truncatedTo(ChronoUnit.SECONDS));
     }
   }
 
