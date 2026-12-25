@@ -10,7 +10,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
-import net.firedevops.firemud.gamesession.logging.FailureCauses;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

@@ -13,7 +13,7 @@ import java.util.stream.Stream;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.common.EmailCanonicalization;
-import net.firedevops.firemud.gamesession.logging.FailureCauses;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
 import net.firedevops.firemud.gamesession.client.InstalledFixtureLookClient;
@@ -349,10 +349,18 @@ public final class AuthenticatedDirectTextCommandReceiver {
         if (serialize) connection.endCommand();
       }
     } catch (OrdinaryGameplayAdmissionOwner.DurableCapacityDeniedException denied) {
+      LOG.warn(
+          "Gameplay admission unresolved command={} causes={}",
+          command.type(),
+          FailureCauses.of(denied));
       return failure(
           "ADMISSION_UNAVAILABLE",
           "Account denied the original gameplay admission; its owner must resolve retained work");
     } catch (OrdinaryGameplayAdmissionOwner.RecoveryRequiredException pending) {
+      LOG.warn(
+          "Gameplay admission unresolved command={} causes={}",
+          command.type(),
+          FailureCauses.of(pending));
       return failure(
           "ADMISSION_RECOVERY_REQUIRED",
           "Original gameplay admission is unresolved; its owner must recover it");

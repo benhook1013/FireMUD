@@ -26,7 +26,7 @@ import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
-import net.firedevops.firemud.gamesession.logging.FailureCauses;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayAccountInitialBarrierRedisScriptContribution;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

@@ -351,11 +351,6 @@ final class AccountControlUiOwnerSourcesFixture {
       var creator = testCreation(account.getAccountUuid(), creationEvidence);
       var fresh =
           new FreshTenantIdentityAssociationRepository(dsl, creationEvidence.targetNamespace());
-      tx(() -> {
-        fresh.importVerified(creator.creationEvidence());
-        generations.initializeTenantIfAbsent(tenant);
-        return null;
-      });
       var pairs = new AccountMembershipPairAuthorityRepository(dsl);
       var memberships = new AccountTenantMembershipRepository(dsl, accounts, fresh, pairs);
       var roles = new AccountTenantMembershipRoleSnapshotRepository(dsl);
@@ -395,7 +390,12 @@ final class AccountControlUiOwnerSourcesFixture {
               new AccountAuditOutboxRepository(dsl),
               bootstrapOperations,
               beans.getBeanProvider(AccountTenantCreationBootstrapAuthorizationSource.class));
-      tx(() -> bootstrap.bootstrap(creator));
+      // One transaction, as Account's own creation completes: only that gives it capacity usage.
+      tx(() -> {
+        fresh.importVerified(creator.creationEvidence());
+        generations.initializeTenantIfAbsent(tenant);
+        return bootstrap.bootstrap(creator);
+      });
       var party =
           new IndividualCreatorPartySource(
               UUID.randomUUID(),

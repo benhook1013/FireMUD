@@ -16,7 +16,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import net.firedevops.firemud.gamesession.logging.FailureCauses;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
