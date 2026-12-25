@@ -4,7 +4,9 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatch;
@@ -17,6 +19,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldPlayerMovementReposito
 import net.firedevops.firemud.worldmanagement.v1.CanonicalPlayerMovementServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementReceipt;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementSettlement;
 import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalMovementRouteRequest;
 
 /** The World owner of same-region location changes and immutable movement receipts. */
@@ -119,19 +122,51 @@ final class CanonicalPlayerMovementGrpcService
   @Override
   public void readMovementReceipt(
       CanonicalMovementDispatch request, StreamObserver<CanonicalWorldMovementReceipt> observer) {
-    execute(request, observer, false);
+    execute(
+        request,
+        observer,
+        move -> movement.readReceipt(move).map(CanonicalPlayerMovementGrpcService::receipt));
   }
 
   @Override
   public void commitMovement(
       CanonicalMovementDispatch request, StreamObserver<CanonicalWorldMovementReceipt> observer) {
-    execute(request, observer, true);
+    execute(
+        request,
+        observer,
+        move -> {
+          dispatch.requirePendingDispatch(request);
+          return Optional.of(receipt(movement.commit(move)));
+        });
   }
 
-  private void execute(
+  /** Asks nothing of Game Session: its process that prepared this move may be gone. */
+  @Override
+  public void settleMovement(
       CanonicalMovementDispatch request,
-      StreamObserver<CanonicalWorldMovementReceipt> observer,
-      boolean commit) {
+      StreamObserver<CanonicalWorldMovementSettlement> observer) {
+    execute(
+        request,
+        observer,
+        move -> {
+          var settlement =
+              CanonicalWorldMovementSettlement.newBuilder()
+                  .setSchemaVersion(1)
+                  .setEffectUuid(move.effectId().toString())
+                  .setRequestDigest(move.requestDigest());
+          movement
+              .settle(move)
+              .ifPresentOrElse(
+                  found -> settlement.setApplied(receipt(found)),
+                  () -> settlement.setExcluded(true));
+          return Optional.of(settlement.build());
+        });
+  }
+
+  private <T> void execute(
+      CanonicalMovementDispatch request,
+      StreamObserver<T> observer,
+      Function<Move, Optional<T>> operation) {
     if (!hasGameSessionPeer()) {
       observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
       return;
@@ -146,14 +181,9 @@ final class CanonicalPlayerMovementGrpcService
       return;
     }
 
-    final Receipt receipt;
+    final Optional<T> answer;
     try {
-      if (commit) {
-        dispatch.requirePendingDispatch(request);
-        receipt = movement.commit(move);
-      } else {
-        receipt = movement.readReceipt(move).orElse(null);
-      }
+      answer = operation.apply(move);
     } catch (StatusRuntimeException unavailable) {
       var status =
           unavailable.getStatus().getCode() == Status.Code.FAILED_PRECONDITION
@@ -169,19 +199,22 @@ final class CanonicalPlayerMovementGrpcService
           Status.UNAVAILABLE.withDescription("World movement unavailable").asRuntimeException());
       return;
     }
-    if (receipt == null) {
+    if (answer.isEmpty()) {
       observer.onError(Status.NOT_FOUND.asRuntimeException());
       return;
     }
-    observer.onNext(
-        CanonicalWorldMovementReceipt.newBuilder()
-            .setSchemaVersion(1)
-            .setEffectUuid(receipt.effectId().toString())
-            .setRequestDigest(receipt.requestDigest())
-            .setToRoomInstanceId(receipt.destination().roomInstanceId())
-            .setToLocationVersion(receipt.destination().version())
-            .build());
+    observer.onNext(answer.orElseThrow());
     observer.onCompleted();
+  }
+
+  private static CanonicalWorldMovementReceipt receipt(Receipt receipt) {
+    return CanonicalWorldMovementReceipt.newBuilder()
+        .setSchemaVersion(1)
+        .setEffectUuid(receipt.effectId().toString())
+        .setRequestDigest(receipt.requestDigest())
+        .setToRoomInstanceId(receipt.destination().roomInstanceId())
+        .setToLocationVersion(receipt.destination().version())
+        .build();
   }
 
   private static Move parse(CanonicalMovementDispatch request) {

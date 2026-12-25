@@ -17,6 +17,10 @@ service CanonicalPlayerMovementService {
       returns (CanonicalWorldMovementReceipt);
   rpc CommitMovement(game_session.v1.CanonicalMovementDispatch)
       returns (CanonicalWorldMovementReceipt);
+  // Ends a move whose outcome Game Session cannot know. World answers with the receipt if the move
+  // was committed, and otherwise makes sure that this effect can never be committed.
+  rpc SettleMovement(game_session.v1.CanonicalMovementDispatch)
+      returns (CanonicalWorldMovementSettlement);
 }
 
 message CanonicalWorldMovementReceipt {
@@ -25,6 +29,17 @@ message CanonicalWorldMovementReceipt {
   string request_digest = 3;
   int64 to_room_instance_id = 4;
   int64 to_location_version = 5;
+}
+
+message CanonicalWorldMovementSettlement {
+  uint32 schema_version = 1;
+  string effect_uuid = 2;
+  string request_digest = 3;
+  oneof outcome {
+    CanonicalWorldMovementReceipt applied = 4;
+    // Always true when set.
+    bool excluded = 5;
+  }
 }
 
 // Looks up a direction from the actor's current World room within the same region.

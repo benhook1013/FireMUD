@@ -1141,7 +1141,10 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         "READ", grant, status, initializationOperationId, preparationDigest, snapshot);
   }
 
-  /** SQL PREPARED must already be durable. This operation never dispatches the spatial effect. */
+  /**
+   * SQL PREPARED must already be durable. This operation never dispatches the spatial effect. A
+   * later owner may use it for an earlier owner's batch, whose settlement needs the marker.
+   */
   PendingObservation stageMovementPending(
       LeaseGrant grant,
       CanonicalGameplayRegionRuntimeStatus status,
@@ -1238,8 +1241,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       if (comparison < 0
           || (comparison == 0) != active.originalTokenCorrelation().equals(grant.tokenCorrelation())
           || ("STAGE".equals(action)
-              && (active.state() != CanonicalMovementBatchRepository.State.PREPARED
-                  || comparison != 0))
+              && active.state() != CanonicalMovementBatchRepository.State.PREPARED)
           || ("CLEANUP".equals(action)
               && active.state() != CanonicalMovementBatchRepository.State.COMMITTED)) {
         throw unavailable();

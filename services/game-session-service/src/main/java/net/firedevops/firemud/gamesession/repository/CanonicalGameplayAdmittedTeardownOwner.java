@@ -32,6 +32,12 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
     void deliver(FinalizedCapacityTerminalReceipt receipt);
   }
 
+  /** Ends the selected move of one closing admission if no executor is going to. */
+  @FunctionalInterface
+  interface OpenMoves {
+    void settle(UUID transitionId);
+  }
+
   private final CanonicalGameplayAdmittedTeardownRepository teardowns;
   private final CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository intents;
   private final CanonicalGameplayAdmittedTeardownRedisOwner physical;
@@ -41,6 +47,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
   private final CanonicalGameplayIssuerBindingLocalRetirementOperationRepository retirements;
   private final CanonicalGameplayIssuerBindingLocalRetirementRedisOwner retirementRedis;
   private final ReceiptDelivery account;
+  private final OpenMoves moves;
   private final Clock clock;
 
   CanonicalGameplayAdmittedTeardownOwner(
@@ -50,6 +57,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       CanonicalGameplayTenantGameplayTagRepository tags,
       CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource issuerSource,
       ReceiptDelivery account,
+      OpenMoves moves,
       Clock clock) {
     this.teardowns = new CanonicalGameplayAdmittedTeardownRepository(dsl);
     this.intents = new CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository(dsl);
@@ -69,6 +77,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
         new CanonicalGameplayIssuerBindingLocalRetirementRedisOwner(
             redis, scripts, projections, retirements, issuerSource);
     this.account = Objects.requireNonNull(account);
+    this.moves = Objects.requireNonNull(moves);
     this.clock = Objects.requireNonNull(clock);
   }
 
@@ -92,7 +101,10 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       work = required(transitionId);
     }
     if (work.state() == State.OPEN) {
-      if (teardowns.effectsUnsettled(transitionId)) return Outcome.CLOSING;
+      if (teardowns.effectsUnsettled(transitionId)) {
+        moves.settle(transitionId);
+        if (teardowns.effectsUnsettled(transitionId)) return Outcome.CLOSING;
+      }
       sessions.installAdmittedLogoutFence(
           work.logoutId(), work.execution(), clock.millis() + FENCE_LIMIT.toMillis());
       if (!teardowns.settle(work)) return Outcome.CLOSING;

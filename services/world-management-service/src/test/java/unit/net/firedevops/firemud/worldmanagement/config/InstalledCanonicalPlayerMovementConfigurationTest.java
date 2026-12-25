@@ -109,6 +109,8 @@ class InstalledCanonicalPlayerMovementConfigurationTest {
                         CanonicalPlayerMovementServiceGrpc.getCommitMovementMethod()
                             .getFullMethodName(),
                         CanonicalPlayerMovementServiceGrpc.getReadMovementReceiptMethod()
+                            .getFullMethodName(),
+                        CanonicalPlayerMovementServiceGrpc.getSettleMovementMethod()
                             .getFullMethodName()));
                 return auth;
               })

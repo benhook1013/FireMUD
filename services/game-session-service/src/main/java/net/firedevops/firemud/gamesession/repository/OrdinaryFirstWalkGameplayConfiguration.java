@@ -168,17 +168,23 @@ class OrdinaryFirstWalkGameplayConfiguration {
             .bindService());
   }
 
+  @Bean
+  CanonicalMovementReceiptRecoveryOwner firstWalkMovementRecovery(
+      DSLContext dsl, CanonicalWorldMovementClient firstWalkWorldMovement) {
+    return new CanonicalMovementReceiptRecoveryOwner(
+        new CanonicalMovementBatchRepository(dsl), firstWalkWorldMovement);
+  }
+
   @Bean(destroyMethod = "close")
   OrdinaryFirstWalkRegionExecutors firstWalkRegionExecutors(
       DSLContext dsl,
       CanonicalMovementReceivingOwner firstWalkMovementOwner,
-      CanonicalWorldMovementClient firstWalkWorldMovement,
+      CanonicalMovementReceiptRecoveryOwner firstWalkMovementRecovery,
       GameplayCommandRepository commands,
       TextCommandParser parser,
       OrdinaryFirstWalkCurrentness currentness,
       OrdinaryFirstWalkIssuerBootstrap issuer) {
     var batches = new CanonicalMovementBatchRepository(dsl);
-    var recovery = new CanonicalMovementReceiptRecoveryOwner(batches, firstWalkWorldMovement);
     return new OrdinaryFirstWalkRegionExecutors(
         target -> currentness.requireServing(target).identity(),
         // An exact repeat only reads the installed issuer back and proves it again.
@@ -188,7 +194,7 @@ class OrdinaryFirstWalkGameplayConfiguration {
                 NS,
                 installation,
                 firstWalkMovementOwner,
-                recovery,
+                firstWalkMovementRecovery,
                 batches,
                 commands,
                 parser,

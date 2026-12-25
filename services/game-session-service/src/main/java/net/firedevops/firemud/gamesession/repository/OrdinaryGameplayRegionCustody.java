@@ -142,6 +142,35 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
   }
 
   /**
+   * Holds the region without a player, so that work an earlier process left in it can be ended. A
+   * region that this process does not hold is taken over through the explicit transfer, from the
+   * committed admission that started the work. That refuses while the earlier grant still lives.
+   */
+  Installation recover(
+      Region region,
+      UUID committedTransitionId,
+      CanonicalInitialPlayerLocationRequest worldRequest,
+      long absoluteDeadlineMillis) {
+    Objects.requireNonNull(committedTransitionId, "committedTransitionId");
+    Objects.requireNonNull(worldRequest, "worldRequest");
+    if (closed || transfers == null) throw unavailable("closed");
+    var slot = slots.computeIfAbsent(region, ignored -> new Slot());
+    lockWithin(slot, absoluteDeadlineMillis);
+    try {
+      if (closed || slot.released) throw unavailable("closed");
+      if (slot.interrupted != null) resumeInterrupted(slot, absoluteDeadlineMillis);
+      var held = slot.installation;
+      if (held != null) {
+        if (owner.isRegionGrantLive(held)) return held;
+        slot.lostGrant = held.grant;
+      }
+      return own(slot, committedTransitionId, worldRequest, absoluteDeadlineMillis);
+    } finally {
+      slot.lock.unlock();
+    }
+  }
+
+  /**
    * The current installation for region-scoped work such as movement, or empty when this process
    * does not hold the region. Its consumer still proves the live grant for every operation.
    */
@@ -178,17 +207,7 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
       UUID transitionId,
       CanonicalInitialPlayerLocationRequest worldRequest,
       long absoluteDeadlineMillis) {
-    final Installation established;
-    try {
-      established =
-          owner.installForTransition(
-              null, transitionId, worldRequest, transfers, absoluteDeadlineMillis);
-    } catch (TransferCompletionUnconfirmed interrupted) {
-      // The interrupted transfer privately holds the only grant that may finish it.
-      slot.interrupted = interrupted;
-      throw interrupted;
-    }
-    slot.installation = established;
+    var established = own(slot, transitionId, worldRequest, absoluteDeadlineMillis);
     if (established.evidence != null) return established;
     // A transfer pinned to a frozen original supplies region ownership without player evidence.
     // Bind this player under the resulting grant, which refuses unless it is still provisional.
@@ -197,6 +216,23 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
             established, transitionId, worldRequest, null, absoluteDeadlineMillis);
     slot.installation = installed;
     return installed;
+  }
+
+  private Installation own(
+      Slot slot,
+      UUID transitionId,
+      CanonicalInitialPlayerLocationRequest worldRequest,
+      long absoluteDeadlineMillis) {
+    try {
+      slot.installation =
+          owner.installForTransition(
+              null, transitionId, worldRequest, transfers, absoluteDeadlineMillis);
+      return slot.installation;
+    } catch (TransferCompletionUnconfirmed interrupted) {
+      // The interrupted transfer privately holds the only grant that may finish it.
+      slot.interrupted = interrupted;
+      throw interrupted;
+    }
   }
 
   private void resumeInterrupted(Slot slot, long absoluteDeadlineMillis) {

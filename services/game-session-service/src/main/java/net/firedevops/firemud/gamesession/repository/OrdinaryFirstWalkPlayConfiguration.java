@@ -152,6 +152,7 @@ class OrdinaryFirstWalkPlayConfiguration {
       OrdinaryFirstWalkInitialAccountBarrierObservationSource initialBarriers,
       OrdinaryDevRegionIncarnationSource incarnations,
       OrdinaryFirstWalkRegionExecutors executors,
+      CanonicalMovementReceiptRecoveryOwner firstWalkMovementRecovery,
       ExpiredGameplayAdmissionSettlementOwner firstWalkExpiredAdmissions,
       ReusingPinnedRedisClient firstWalkCoordinationRedis) {
     return new OrdinaryFirstWalkAdmission(
@@ -171,6 +172,7 @@ class OrdinaryFirstWalkPlayConfiguration {
         new OrdinaryFirstWalkAdmission.RegistrationSources(
             serving, issuers, initialBarriers, incarnations),
         executors,
+        firstWalkMovementRecovery,
         firstWalkExpiredAdmissions,
         Clock.systemUTC());
   }
@@ -233,7 +235,8 @@ class OrdinaryFirstWalkPlayConfiguration {
       PinnedRedisClient firstWalkCoordinationRedis,
       GrpcFirstWalkIssuerCohortSourceClient cohorts,
       OrdinaryFirstWalkIssuerBootstrap issuers,
-      AccountTenantCapacityClient capacity) {
+      AccountTenantCapacityClient capacity,
+      ObjectProvider<OrdinaryFirstWalkAdmission> admission) {
     // A finished admission has no public target any more, so its issuer is World's current one.
     BudgetedCurrentIssuerStateSource current =
         budget ->
@@ -253,6 +256,8 @@ class OrdinaryFirstWalkPlayConfiguration {
         tags(dsl),
         current,
         capacity,
+        // Admission itself needs the teardown owner, so it is looked up when a move is open.
+        transitionId -> admission.getObject().settleMove(transitionId),
         Clock.systemUTC());
   }
 

@@ -1,7 +1,7 @@
 {
   "scriptId": "game-session.region-movement-pending.v1",
   "resourcePath": "redis/lua/game-session-region-movement-pending.lua",
-  "sha256": "65f565213d9ea848b7ec9e8d8fe90db997ab69a3b22d99b8acae47d4643c89d9",
+  "sha256": "78cbcecdf44c2d98a8f2299562bc68292b6f997a69e295c20ad144ae5cd0d519",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",

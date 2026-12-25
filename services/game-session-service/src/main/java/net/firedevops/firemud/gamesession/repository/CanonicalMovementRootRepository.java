@@ -35,7 +35,7 @@ final class CanonicalMovementRootRepository {
   /** Checks the pending actor barrier without allocating or settling a command. */
   void requirePendingDispatch(RetainedMove move) {
     CanonicalMovementPlan plan = move.plan();
-    if (move.root().applied() || readRetained(plan).filter(move.root()::equals).isEmpty()) {
+    if (move.root().settled() || readRetained(plan).filter(move.root()::equals).isEmpty()) {
       throw new IllegalStateException("Exact pending movement root unavailable");
     }
   }
@@ -273,15 +273,34 @@ final class CanonicalMovementRootRepository {
     if (root == null || !root.effectId().equals(receipt.effectId())) {
       return false;
     }
-    if (root.applied()) return true;
+    if (root.settled()) return root.applied();
     return transaction.execute(
             """
             UPDATE game_session_movement_root
             SET applied_at = clock_timestamp()
-            WHERE effect_id = ? AND applied_at IS NULL
+            WHERE effect_id = ? AND applied_at IS NULL AND abandoned_at IS NULL
             """,
             receipt.effectId())
         == 1;
+  }
+
+  /** Caller holds the current region lock and World excluded this exact effect for good. */
+  void abandonUnderLockedRegion(DSLContext transaction, CanonicalMovementPlan plan) {
+    lockActor(transaction, plan);
+    if (transaction.execute(
+            """
+            UPDATE game_session_movement_root SET abandoned_at = clock_timestamp()
+            WHERE tenant_id = ? AND game_instance_id = ? AND command_id = ? AND plan_ordinal = ?
+              AND request_digest = ? AND applied_at IS NULL AND abandoned_at IS NULL
+            """,
+            plan.tenantId(),
+            plan.gameInstanceId(),
+            plan.commandId(),
+            CanonicalMovementPlan.PLAN_ORDINAL,
+            plan.digest())
+        != 1) {
+      throw new IllegalStateException("Exact pending movement root unavailable");
+    }
   }
 
   private static boolean validReceipt(CanonicalMovementPlan plan, WorldReceipt receipt) {
@@ -307,7 +326,7 @@ final class CanonicalMovementRootRepository {
             SELECT effect_id, request_digest, manifest_version, serializer, manifest_bytes,
                    namespace_id, playable_state_scope, character_id, region_id, region_epoch,
                    executor_fence,
-                   applied_at IS NOT NULL AS applied
+                   applied_at IS NOT NULL AS applied, abandoned_at IS NOT NULL AS abandoned
             FROM game_session_movement_root
             WHERE tenant_id = ? AND game_instance_id = ? AND command_id = ? AND plan_ordinal = ?
             """,
@@ -356,7 +375,11 @@ final class CanonicalMovementRootRepository {
     return Optional.of(
         new RetainedMove(
             plan,
-            new Root(row.get("effect_id", UUID.class), digest, row.get("applied", Boolean.class))));
+            new Root(
+                row.get("effect_id", UUID.class),
+                digest,
+                row.get("applied", Boolean.class),
+                row.get("abandoned", Boolean.class))));
   }
 
   private static IllegalStateException conflictingPlan() {
@@ -465,7 +488,7 @@ final class CanonicalMovementRootRepository {
             """
             SELECT 1 FROM game_session_movement_root
             WHERE tenant_id = ? AND game_instance_id = ? AND namespace_id = ?
-              AND character_id = ? AND applied_at IS NULL
+              AND character_id = ? AND applied_at IS NULL AND abandoned_at IS NULL
             UNION ALL
             SELECT 1 FROM game_session_pickup_barrier
             WHERE tenant_id = ? AND game_instance_id = ? AND namespace_id = ?
@@ -489,7 +512,16 @@ final class CanonicalMovementRootRepository {
     }
   }
 
-  record Root(UUID effectId, String requestDigest, boolean applied) {}
+  /** An abandoned root never changed the character, and World makes sure that it never will. */
+  record Root(UUID effectId, String requestDigest, boolean applied, boolean abandoned) {
+    Root(UUID effectId, String requestDigest, boolean applied) {
+      this(effectId, requestDigest, applied, false);
+    }
+
+    boolean settled() {
+      return applied || abandoned;
+    }
+  }
 
   record CommandActor(
       UUID tenantId,

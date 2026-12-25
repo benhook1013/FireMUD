@@ -55,6 +55,7 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
   private final OrdinaryGameplayRegionCustody custody;
   private final OrdinaryFirstWalkRegionServing serving;
   private final OrdinaryGameplayAdmissionOwner admission;
+  private final OrdinaryFirstWalkMovementSettlement moves;
 
   OrdinaryFirstWalkAdmission(
       String namespace,
@@ -66,6 +67,7 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
       WorldSources world,
       RegistrationSources registration,
       OrdinaryFirstWalkRegionExecutors executors,
+      CanonicalMovementReceiptRecoveryOwner recovery,
       ExpiredGameplayAdmissionSettlementOwner expired,
       Clock clock) {
     if (!NAMESPACE.equals(namespace)) {
@@ -107,6 +109,7 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
         new OrdinaryGameplayRegionCustody(
             regionLeases, restartTransfer(dsl, redis, tags, clock), clock);
     serving = new OrdinaryFirstWalkRegionServing(custody::serving, executors);
+    moves = new OrdinaryFirstWalkMovementSettlement(dsl, custody, serving, recovery, clock);
     admission =
         new OrdinaryGameplayAdmissionOwner(
             new OrdinaryDevAdmissionPreparationOwner(
@@ -158,6 +161,11 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
 
   OrdinaryGameplayAdmissionOwner admission() {
     return admission;
+  }
+
+  /** Ends the open move of an ended admission when no executor here can. */
+  void settleMove(UUID transitionId) {
+    moves.settle(transitionId);
   }
 
   /** Whether MOVE can run here: this process holds that region's grant and executes it. */

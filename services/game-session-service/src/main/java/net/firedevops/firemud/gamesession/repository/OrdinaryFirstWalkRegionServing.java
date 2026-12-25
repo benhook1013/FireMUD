@@ -63,6 +63,11 @@ final class OrdinaryFirstWalkRegionServing implements AutoCloseable {
     return !closed && region != null && region.regionId().equals(regionId) && serve();
   }
 
+  /** Whether an executor runs here for that region, so that every move in it is the executor's. */
+  synchronized boolean executing(Region asked) {
+    return asked.equals(region) && executing != null && executors.running();
+  }
+
   private boolean serve() {
     var held = custody.apply(region).orElse(null);
     if (held == null || held.grant != committed.grant) {

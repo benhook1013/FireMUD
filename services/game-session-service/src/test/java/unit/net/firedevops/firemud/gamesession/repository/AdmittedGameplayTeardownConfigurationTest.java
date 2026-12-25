@@ -59,6 +59,7 @@ class AdmittedGameplayTeardownConfigurationTest {
                         CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource
                             .class),
                     mock(AccountTenantCapacityClient.class),
+                    transitionId -> {},
                     Clock.systemUTC()))
         .run(context ->
             assertThat(context)

@@ -127,6 +127,30 @@ final class CanonicalWorldMovementClient
     return receipt(move, call(deadline, stub -> stub.commitMovement(request(move))));
   }
 
+  /**
+   * Ends a move whose outcome is unknown here. Empty is World's lasting answer that this effect did
+   * not happen and can never be committed; any failure to answer is thrown.
+   */
+  Optional<WorldReceipt> settle(RetainedMove move, OperationDeadline deadline) {
+    var response = call(deadline, stub -> stub.settleMovement(request(move)));
+    if (response.getSchemaVersion() != 1
+        || !response.getUnknownFields().asMap().isEmpty()
+        || !move.root().effectId().toString().equals(response.getEffectUuid())
+        || !move.root().requestDigest().equals(response.getRequestDigest())) {
+      throw new IllegalStateException("World movement returned a different result");
+    }
+    return switch (response.getOutcomeCase()) {
+      case APPLIED -> Optional.of(receipt(move, response.getApplied()));
+      case EXCLUDED -> {
+        if (!response.getExcluded()) {
+          throw new IllegalStateException("World movement returned no outcome");
+        }
+        yield Optional.empty();
+      }
+      case OUTCOME_NOT_SET -> throw new IllegalStateException("World movement returned no outcome");
+    };
+  }
+
   private <T> T call(
       OperationDeadline deadline, Function<CanonicalPlayerMovementServiceBlockingStub, T> rpc) {
     if (TransactionSynchronizationManager.isActualTransactionActive()
