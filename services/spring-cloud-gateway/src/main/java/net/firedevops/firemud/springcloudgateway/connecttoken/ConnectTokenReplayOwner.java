@@ -7,6 +7,7 @@ import io.lettuce.core.codec.StringCodec;
 import io.lettuce.core.output.ArrayOutput;
 import io.lettuce.core.protocol.CommandArgs;
 import io.lettuce.core.protocol.ProtocolKeyword;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
@@ -14,6 +15,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract.Readiness;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract.State;
@@ -35,8 +37,11 @@ public final class ConnectTokenReplayOwner {
 
   private final Connections connections;
   private final Settings settings;
+  private final MeterRegistry metrics;
 
-  public ConnectTokenReplayOwner(Connections connections, Settings settings) {
+  public ConnectTokenReplayOwner(
+      Connections connections, Settings settings, MeterRegistry metrics) {
+    this.metrics = Objects.requireNonNull(metrics, "Meter registry required");
     this.connections = Objects.requireNonNull(connections, "Coordination connections required");
     this.settings = Objects.requireNonNull(settings, "Replay settings required");
   }
@@ -184,6 +189,13 @@ public final class ConnectTokenReplayOwner {
       }
       redis.acknowledge();
       var opened = redis.requireReadiness();
+      metrics
+          .counter("gateway.connect_token.replay_quarantine_exits_total", "outcome", "reopened")
+          .increment();
+      metrics
+          .timer("gateway.connect_token.replay_quarantine_duration_seconds")
+          .record(
+              opened.openedAtMillis() - opened.quarantineStartedAtMillis(), TimeUnit.MILLISECONDS);
       LOG.info(
           "Connect-token replay quarantine ended fence={} startedAt={} until={} openedAt={}",
           opened.replayAdmissionFence(),
@@ -310,6 +322,9 @@ public final class ConnectTokenReplayOwner {
               Long.toString(settings.quarantineMillis()));
       if (changed == 1L) {
         // The quarantine only narrows admission, so it stands even if it is not yet durable.
+        metrics
+            .counter("gateway.connect_token.replay_quarantine_entries_total", "reason", reason)
+            .increment();
         LOG.warn("Connect-token replay quarantine started reason={}", reason);
       }
     }

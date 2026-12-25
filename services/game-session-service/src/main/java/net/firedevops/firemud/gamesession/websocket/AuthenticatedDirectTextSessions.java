@@ -14,7 +14,9 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
+import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.ContextClaims;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
@@ -169,10 +171,32 @@ public final class AuthenticatedDirectTextSessions {
         OrdinaryGameplayAdmissionOwner ordinary,
         String email,
         char[] ownedSecret) {
-      if (!lifetime.writeLock().tryLock()) {
+      try {
+        login(
+            owner,
+            ordinary,
+            () ->
+                InitialGameplayLoginCredentialPresentation.fromAuthenticatedIngress(
+                    ingress, email, ownedSecret));
+      } finally {
         java.util.Arrays.fill(ownedSecret, '\0');
-        throw unavailable();
       }
+    }
+
+    /** The bare LOGIN of a browser socket, with the connect token it was admitted with. */
+    void loginWithConnectToken(
+        InitialGameplayLoginOwner owner, OrdinaryGameplayAdmissionOwner ordinary) {
+      login(
+          owner,
+          ordinary,
+          () -> InitialGameplayLoginCredentialPresentation.fromConnectToken(ingress));
+    }
+
+    private void login(
+        InitialGameplayLoginOwner owner,
+        OrdinaryGameplayAdmissionOwner ordinary,
+        Supplier<InitialGameplayLoginCredentialPresentation> presentation) {
+      if (!lifetime.writeLock().tryLock()) throw unavailable();
       try {
         requireLive();
         // Reauthentication cannot discard an admitted binding without its termination owner.
@@ -201,9 +225,7 @@ public final class AuthenticatedDirectTextSessions {
         ordinaryAttempt = null;
         ordinaryPlaySelector = null;
         fixtureAttempt.set(null);
-        credentials =
-            InitialGameplayLoginCredentialPresentation.fromAuthenticatedIngress(
-                ingress, email, ownedSecret);
+        credentials = presentation.get();
         requireLive();
         InitialGameplayLoginOwner.Outcome received =
             Objects.requireNonNull(owner).receive(credentials);
@@ -216,7 +238,6 @@ public final class AuthenticatedDirectTextSessions {
         outcome = received;
         requireLive();
       } finally {
-        java.util.Arrays.fill(ownedSecret, '\0');
         if (credentials != null) {
           credentials.close();
           credentials = null;
@@ -314,7 +335,13 @@ public final class AuthenticatedDirectTextSessions {
 
     boolean isOrdinaryTransport() {
       return ingress.loginTransport()
-          == GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_TRUSTED_TCP_PROXY;
+              == GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_TRUSTED_TCP_PROXY
+          || connectContext().isPresent();
+    }
+
+    /** What a browser socket's connect token was issued for; empty on every other transport. */
+    Optional<ContextClaims> connectContext() {
+      return ingress.connectContext();
     }
 
     boolean beginCommand() {

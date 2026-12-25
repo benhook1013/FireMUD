@@ -119,6 +119,7 @@ import net.firedevops.firemud.accountservice.service.NotificationService;
 import net.firedevops.firemud.accountservice.service.exception.AccountAlreadyExistsException;
 import net.firedevops.firemud.accountservice.service.exception.AccountLifecycleException;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import net.firedevops.firemud.accountservice.service.session.AccountConnectTokenIssuanceOwner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCanonicalLoginOwner.CredentialVerification;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.common.LoggingUtil;
@@ -172,6 +173,7 @@ public class AccountServiceImpl implements AccountService {
   private volatile AccountCanonicalPublicRealmScopeOwner canonicalPublicRealmScopeOwner;
   private volatile CanonicalScopeConsumers canonicalScopeConsumers;
   private volatile AccountBootstrapRosterReadClient accountBootstrapRosterReadClient;
+  private volatile AccountConnectTokenIssuanceOwner connectTokenIssuanceOwner;
 
   private final AccountRepository accountRepository;
   private final AccountAuthorityGenerationRepository accountAuthorityGenerationRepository;
@@ -858,6 +860,11 @@ public class AccountServiceImpl implements AccountService {
     accountBootstrapRosterReadClient = Objects.requireNonNull(client);
   }
 
+  /** Installed only where browser connections are switched on; without it no token is issued. */
+  public void setConnectTokenIssuanceOwner(AccountConnectTokenIssuanceOwner owner) {
+    connectTokenIssuanceOwner = Objects.requireNonNull(owner);
+  }
+
   private BootstrapCharacterAuthority prepareBootstrapCharacterAuthority(
       CanonicalScopeConsumers consumers, CanonicalJoinScopeV2 scope) {
     return Objects.requireNonNull(
@@ -1334,9 +1341,32 @@ public class AccountServiceImpl implements AccountService {
   public ConnectTokenResult issueConnectToken(String bootstrapToken, ConnectTokenRequest request) {
     CanonicalScopeConsumers consumers = requireCanonicalScopeConsumers();
     BootstrapContext bootstrapContext = requireBootstrapContext(bootstrapToken);
-    consumers.reader().read(bootstrapContext.accountUuid(), request.connectScopeId());
-    throw new AuthenticationException(
-        "AUTH_UNAVAILABLE", "Canonical gameplay connect-token authority is unavailable");
+    CanonicalJoinScopeV2 scope =
+        consumers.reader().read(bootstrapContext.accountUuid(), request.connectScopeId());
+    AccountConnectTokenIssuanceOwner issuer = connectTokenIssuanceOwner;
+    if (issuer == null) {
+      throw new AuthenticationException(
+          "AUTH_UNAVAILABLE", "Canonical gameplay connect-token authority is unavailable");
+    }
+    PublishedRealmEvidence published = readCanonicalScopePublishedTarget(consumers, scope);
+    if (published.isRunOwnedFixture()) {
+      throw new AuthenticationException(
+          "REALM_UNAVAILABLE", "Browser connections do not support this realm");
+    }
+    BootstrapCharacterAuthority prepared = prepareBootstrapCharacterAuthority(consumers, scope);
+    requireBootstrapCharacterAuthority(
+        consumers, scope, prepared, observeBootstrapCharacterSource(consumers, prepared));
+    requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+    ConnectTokenResult issued = issuer.issue(scope, request.requestId());
+    // A token whose realm, scope or sign-in ended while it was made is never handed over.
+    if (!published
+        .currentTarget()
+        .equals(readCanonicalScopePublishedTarget(consumers, scope).currentTarget())) {
+      throw new AuthenticationException("CONNECT_SCOPE_MISMATCH", STALE_CONNECT_SCOPE_MESSAGE);
+    }
+    requireCanonicalScopeFresh(consumers, scope);
+    requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+    return issued;
   }
 
   @Override
@@ -1728,6 +1758,13 @@ public class AccountServiceImpl implements AccountService {
   @Transactional(
       propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
       noRollbackFor = AuthenticationException.class)
+  /** The same locked, verified and active checks as a password LOGIN, without a password. */
+  public void requireGameplayLoginEligible(Account lockedAccount) {
+    requireWritableGameplayCredentialTransaction();
+    requireAuthenticationPersistedIdentity(lockedAccount);
+    requireAuthenticationEligible(lockedAccount);
+  }
+
   public CredentialVerification verifyGameplayPrimaryCredential(
       Account lockedAccount, String secret) {
     requireWritableGameplayCredentialTransaction();

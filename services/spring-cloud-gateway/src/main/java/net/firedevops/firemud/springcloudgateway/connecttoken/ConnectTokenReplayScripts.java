@@ -89,8 +89,7 @@ public final class ConnectTokenReplayScripts implements RedisScriptContribution 
             .getResourceAsStream(script.resourcePath())) {
       if (input == null) throw new IllegalStateException("Missing " + script.scriptId());
       byte[] bytes = input.readAllBytes();
-      String actual =
-          HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+      String actual = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
       if (!script.sha256().equals(actual)) {
         throw new IllegalStateException(script.scriptId() + " is not its reviewed text: " + actual);
       }
