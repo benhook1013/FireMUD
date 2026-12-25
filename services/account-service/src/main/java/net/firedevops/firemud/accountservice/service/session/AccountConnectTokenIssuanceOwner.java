@@ -129,7 +129,12 @@ public final class AccountConnectTokenIssuanceOwner {
   private Candidate sign(
       CanonicalJoinScopeV2 scope, String requestId, long replayFence, Claimed claimed) {
     long issuedAt = Math.floorDiv(clock.millis(), 1_000L);
-    long expiresAt = issuedAt + GameplayConnectToken.MAX_LIFETIME_SECONDS;
+    // A late retry must not hand out a token that outlives the time its LOGIN is accepted.
+    long expiresAt =
+        Math.min(
+            issuedAt + GameplayConnectToken.MAX_LIFETIME_SECONDS,
+            claimed.operation().recoveryExpiresAt().getEpochSecond());
+    if (expiresAt <= issuedAt) throw expired();
     UUID jti = UUID.randomUUID();
     var source =
         new GameplayConnectSource(

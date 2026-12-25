@@ -124,9 +124,10 @@ public final class GameplayConnectToken {
   /**
    * Verifies the signature, issuer, audience, lifetime and exact claims.
    *
-   * @throws ExpiredException only for an otherwise valid token past {@code exp} plus the skew
+   * @throws ExpiredException only for an otherwise valid token at or past {@code exp} plus the skew
    * @throws RejectedException for anything else about the token
-   * @throws AccountPublicJwksCache.SourceUnavailableException when Account's keys cannot be read
+   * @throws AccountPublicJwksCache.SourceUnavailableException when Account's keys cannot be read;
+   *     the cache's other source failures pass through as they are too
    */
   public static Verified verify(
       String compact,
@@ -154,7 +155,10 @@ public final class GameplayConnectToken {
               GatewayFirstPartyConnectContextEnvelope.parseObject(
                   parts.payload(), MAX_CLAIMS_BYTES));
     } catch (AccountPublicJwksCache.SourceUnavailableException
-        | AccountPublicJwksCache.SourcePreparedDenyException unavailable) {
+        | AccountPublicJwksCache.SourcePreparedDenyException
+        | AccountPublicJwksCache.SourceCustodyRejectedException
+        | AccountPublicJwksCache.InvalidJwksException unavailable) {
+      // These say nothing about the token, so it must not be reported as a bad one.
       throw unavailable;
     } catch (RuntimeException invalid) {
       // No token, key or parser detail crosses this boundary.
@@ -163,7 +167,7 @@ public final class GameplayConnectToken {
     long issuedAt = Math.multiplyExact(verified.issuedAtSeconds(), 1_000L);
     long expiresAt = Math.multiplyExact(verified.source().sourceExpiresAtEpochSeconds(), 1_000L);
     if (issuedAt - clockSkewMillis > nowMillis) throw new RejectedException();
-    if (nowMillis > expiresAt + clockSkewMillis) throw new ExpiredException();
+    if (nowMillis >= expiresAt + clockSkewMillis) throw new ExpiredException();
     return verified;
   }
 
