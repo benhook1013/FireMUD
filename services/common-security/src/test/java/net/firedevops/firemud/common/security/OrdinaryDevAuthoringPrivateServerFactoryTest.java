@@ -307,7 +307,9 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               AccountInitialAdmissionSettlementReadServiceGrpc
                   .getGetAccountInitialAdmissionSettlementMethod(),
               net.firedevops.firemud.gamesession.v1.FirstWalkLaunchReceiptReadServiceGrpc
-                  .getReadFirstWalkLaunchReceiptMethod());
+                  .getReadFirstWalkLaunchReceiptMethod(),
+              net.firedevops.firemud.gamesession.v1.FirstWalkLaunchReceiptReadServiceGrpc
+                  .getResolveExpiredFirstWalkLaunchMethod());
       case ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION ->
           List.of(
               AccountStartSessionWorldParticipationAcquisitionServiceGrpc

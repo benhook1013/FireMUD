@@ -20,11 +20,67 @@ CREATE TABLE game_session_ordinary_first_walk_launch (
     CHECK (receipt_bytes IS NULL OR activation_input_bytes IS NOT NULL)
 );
 
-CREATE FUNCTION gs_guard_ordinary_first_walk_launch()
-RETURNS TRIGGER LANGUAGE plpgsql
-SET search_path = pg_catalog
-AS $$
+-- The permanent answer for a creator's launch permission that expired without a launch. Account
+-- releases its hold only on this row or on the launch's receipt, and either one excludes the other.
+CREATE TABLE game_session_refused_first_walk_launch (
+    operator_operation_id UUID PRIMARY KEY
+        CHECK (operator_operation_id <> '00000000-0000-0000-0000-000000000000'::UUID),
+    request_digest VARCHAR(71) NOT NULL CHECK (request_digest ~ '^sha256:[0-9a-f]{64}$'),
+    grant_digest VARCHAR(71) NOT NULL CHECK (grant_digest ~ '^sha256:[0-9a-f]{64}$'),
+    expired_grant_epoch_millis BIGINT NOT NULL CHECK (expired_grant_epoch_millis > 0),
+    refused_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE FUNCTION gs_guard_refused_first_walk_launch()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    request_id CONSTANT TEXT := 'first-walk-launch-' || NEW.operator_operation_id::TEXT;
+    attempt_ended BOOLEAN; launch game_session_ordinary_first_walk_launch%ROWTYPE;
 BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        RAISE EXCEPTION 'First-walk launch refusal is retained' USING ERRCODE = '55000';
+    END IF;
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'First-walk launch refusal requires READ COMMITTED' USING ERRCODE = '55000';
+    END IF;
+    IF NEW.expired_grant_epoch_millis > floor(extract(epoch FROM clock_timestamp()) * 1000) THEN
+        RAISE EXCEPTION 'An unexpired launch permission cannot be refused' USING ERRCODE = '55000';
+    END IF;
+    -- The same order as opening a launch: its original attempt, then the operation.
+    SELECT lease_expires_at <= clock_timestamp() INTO attempt_ended
+        FROM game_session_start_session_operator_attempt
+        WHERE target_namespace = 'playable-dev' AND control_plane_request_id = request_id
+        FOR UPDATE;
+    PERFORM pg_advisory_xact_lock(hashtextextended(request_id, 0));
+    SELECT * INTO launch FROM game_session_ordinary_first_walk_launch
+        WHERE operator_operation_id = NEW.operator_operation_id;
+    -- An opened launch can still create its instance only while its original attempt is live.
+    IF FOUND AND (launch.activation_input_bytes IS NOT NULL
+        OR attempt_ended IS NOT TRUE
+        OR EXISTS (SELECT 1 FROM game_session_canonical_instance_launch
+            WHERE target_namespace = 'playable-dev' AND control_plane_request_id = request_id)) THEN
+        RAISE EXCEPTION 'A started launch cannot be refused' USING ERRCODE = '55000';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER gs_guard_refused_first_walk_launch_row
+    BEFORE INSERT OR UPDATE OR DELETE ON game_session_refused_first_walk_launch
+    FOR EACH ROW EXECUTE FUNCTION gs_guard_refused_first_walk_launch();
+CREATE TRIGGER gs_guard_refused_first_walk_launch_truncate
+    BEFORE TRUNCATE ON game_session_refused_first_walk_launch
+    FOR EACH STATEMENT EXECUTE FUNCTION gs_guard_refused_first_walk_launch();
+
+CREATE FUNCTION gs_guard_ordinary_first_walk_launch()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP IN ('INSERT', 'UPDATE') THEN
+        PERFORM pg_advisory_xact_lock(hashtextextended(NEW.control_plane_request_id, 0));
+        IF EXISTS (SELECT 1 FROM game_session_refused_first_walk_launch
+            WHERE operator_operation_id = NEW.operator_operation_id) THEN
+            RAISE EXCEPTION 'A refused launch can never run' USING ERRCODE = '55000';
+        END IF;
+    END IF;
     IF TG_OP = 'INSERT' THEN
         IF NEW.activation_input_bytes IS NULL AND NEW.receipt_bytes IS NULL THEN
             RETURN NEW;
@@ -55,7 +111,10 @@ INSERT INTO game_session_runtime_family_classification
     (family_id,relation_name,family_role,state_class,fresh_disposition,retention_disposition,owner_consequence)
 VALUES ('game_session_ordinary_first_walk_launch','game_session_ordinary_first_walk_launch','CONTROL','NOT_PAYLOAD',
     'CONTROL_ONLY','OWNER_POLICY_RETAINED',
-    'Original ordinary launch selectors and tuple, exact World activation input and terminal receipt. Resume evidence for one operator operation; never a new launch, claim or admission authority.');
+    'Original ordinary launch selectors and tuple, exact World activation input and terminal receipt. Resume evidence for one operator operation; never a new launch, claim or admission authority.'),
+    ('game_session_refused_first_walk_launch','game_session_refused_first_walk_launch','CONTROL','NOT_PAYLOAD',
+    'CONTROL_ONLY','OWNER_POLICY_RETAINED',
+    'Permanent refusal of one expired launch permission. It lets Account release that hold and never permits a launch.');
 
 DO $migration$
 DECLARE definition TEXT; original TEXT; replacement TEXT;

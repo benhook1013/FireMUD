@@ -8,6 +8,8 @@ import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
@@ -20,6 +22,7 @@ import net.firedevops.firemud.common.account.startsession.StartSessionAccountRed
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRefusal;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.common.gamesession.OriginalStartSessionCurrentAttemptEvidence.Result;
@@ -193,6 +196,85 @@ class AccountFirstWalkLaunchAuthorizationPostgresIntegrationTest {
           .hasStackTraceContaining("exact current creator operation");
       assertThat(launch.rows("account_start_session_operator_authorizations")).isZero();
     }
+  }
+
+  @Test
+  void theSweepEndsAnUnusedLaunchOnlyByGameSessionsExactRefusalAndASettledOneByItsReceipt()
+      throws Exception {
+    try (var controlUi = controlUi()) {
+      var launch = new Launch(controlUi, NAMESPACE);
+      var unused = launch.request();
+      launch.claim(unused, 30_000L);
+      var grant = launch.grant;
+      var sweeper =
+          launch.proof.launchAuthority(
+              30_000L,
+              () -> launch.receipt,
+              Clock.offset(Clock.systemUTC(), Duration.ofSeconds(90)));
+      var start = new UUID(0L, 0L);
+
+      // No answer, another grant's refusal, or both results at once keeps the hold.
+      sweeper.settleExpired(start, 32);
+      var exact =
+          new OrdinaryFirstWalkLaunchRefusal(
+              unused.operatorOperationId(),
+              unused.digest(),
+              grant.digest(),
+              grant.validBeforeEpochMillis());
+      launch.receipt =
+          refusal(
+              new OrdinaryFirstWalkLaunchRefusal(
+                  unused.operatorOperationId(), unused.digest(), DIGEST, 1L));
+      sweeper.settleExpired(start, 32);
+      launch.receipt =
+          receipt(unused, unused.digest()).toBuilder()
+              .setCanonicalRefusal(ByteString.copyFrom(exact.canonicalBytes()))
+              .build();
+      sweeper.settleExpired(start, 32);
+      assertThat(launch.rows("account_dev_operator_settlements")).isZero();
+      assertThatThrownBy(() -> launch.sources.tx(launch.sources::changeRoleToAdmin))
+          .hasStackTraceContaining("source custody remains unsettled");
+
+      launch.receipt = refusal(exact);
+      sweeper.settleExpired(start, 32);
+      assertThat(
+              launch
+                  .sources
+                  .dsl
+                  .fetchSingle("SELECT outcome FROM account_dev_operator_settlements")
+                  .get(0, String.class))
+          .isEqualTo("NOT_APPLIED");
+      assertThat(launch.refusal(GAME_SESSION, unused.operatorOperationId()))
+          .isEqualTo(Status.Code.UNAVAILABLE);
+      assertThatThrownBy(() -> launch.issueUnchecked(unused))
+          .hasStackTraceContaining("exact current creator operation");
+
+      // A finished launch whose settlement was lost is settled as committed, never refused.
+      var finished = launch.request();
+      launch.claim(finished, 30_000L);
+      launch.receipt = receipt(finished, finished.digest());
+      sweeper.settleExpired(start, 32);
+      assertThat(
+              launch
+                  .sources
+                  .dsl
+                  .fetchSingle(
+                      "SELECT outcome FROM account_dev_operator_settlements"
+                          + " WHERE operator_operation_id = ?",
+                      finished.operatorOperationId())
+                  .get(0, String.class))
+          .isEqualTo("COMMITTED");
+      assertThat(launch.sources.tx(launch.sources::changeRoleToAdmin).getRole()).isEqualTo("admin");
+    }
+  }
+
+  private static ReadFirstWalkLaunchReceiptResponse refusal(
+      OrdinaryFirstWalkLaunchRefusal refusal) {
+    return ReadFirstWalkLaunchReceiptResponse.newBuilder()
+        .setSchemaVersion(1)
+        .setOperatorOperationId(refusal.operatorOperationId().toString())
+        .setCanonicalRefusal(ByteString.copyFrom(refusal.canonicalBytes()))
+        .build();
   }
 
   private final class Launch {
