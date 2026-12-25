@@ -23,6 +23,30 @@ public final class AccountRecentReauthenticationPolicyRepository {
     return resolveCurrentSourcesForGameCreation().effectivePolicy();
   }
 
+  /**
+   * Records the first policy of a new installation; an existing current policy is never changed.
+   */
+  void installInitialForGameCreation() {
+    requireTransaction();
+    if (dsl.fetchOne("SELECT 1 FROM account_recent_reauthentication_policy_current LIMIT 1")
+        != null) {
+      return;
+    }
+    long age = AccountRecentReauthenticationPolicy.PLATFORM_RECENT_AGE_MAX_SECONDS;
+    long skew = AccountRecentReauthenticationPolicy.PLATFORM_CLOCK_SKEW_MAX_SECONDS;
+    dsl.execute(
+        "INSERT INTO account_recent_reauthentication_policy_values "
+            + "(policy_scope, policy_version, recent_age_seconds, max_clock_skew_seconds) "
+            + "VALUES ('PLATFORM', 1, ?, ?), ('DEPLOYMENT', 1, ?, ?)",
+        age,
+        skew,
+        age,
+        skew);
+    dsl.execute(
+        "INSERT INTO account_recent_reauthentication_policy_current "
+            + "(policy_scope, policy_version) VALUES ('PLATFORM', 1), ('DEPLOYMENT', 1)");
+  }
+
   /** Resolves the exact current policy and its immutable source participation values. */
   public CurrentSourcesForGameCreation resolveCurrentSourcesForGameCreation() {
     requireTransaction();
