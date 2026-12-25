@@ -13,11 +13,15 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionInput;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionEvidence;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementEvidence;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementInput;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceActivation;
 import net.firedevops.firemud.common.world.WorldOriginalStartSessionActivationTerminalEvidence;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceActivationRepository;
@@ -60,6 +64,74 @@ class WorldOriginalStartSessionProtectedActivationServiceTest {
 
     assertThat(service.activate(input)).isSameAs(terminal);
 
+    verifyNoInteractions(account, activation);
+  }
+
+  @Test
+  void ordinaryHistoricalTerminalRetriesOnlyExactAccountSettlement() {
+    var input = mock(AccountStartSessionActivationProtectionAcquisitionInput.class);
+    var terminal = mock(WorldOriginalStartSessionActivationTerminalEvidence.class);
+    var proof = mock(AccountStartSessionActivationProtectionEvidence.class);
+    var settlement = mock(AccountStartSessionActivationProtectionSettlementClient.class);
+    var id = UUID.randomUUID();
+    when(terminal.accountProtectionEvidence()).thenReturn(proof);
+    when(proof.accountProtectionId()).thenReturn(id);
+    when(proof.accountProtectionFence()).thenReturn(7L);
+    when(terminal.canonicalBytes()).thenReturn(new byte[] {1, 2, 3});
+    when(terminal.outcome()).thenReturn(WorldCanonicalInstanceActivation.Outcome.COMMITTED);
+    when(repository.readProtectedActivationByAcquisitionInput(input))
+        .thenReturn(
+            Optional.of(
+                new WorldCanonicalInstanceActivationRepository.ProtectedActivationReadback(
+                    false, terminal)));
+    var ordinary =
+        new WorldOriginalStartSessionProtectedActivationService(
+            repository, activation, account, "world-runtime", settlement);
+    when(settlement.settle(any()))
+        .thenThrow(new IllegalStateException("response lost"))
+        .thenAnswer(call -> {
+          AccountStartSessionActivationProtectionSettlementInput exact = call.getArgument(0);
+          assertThat(exact.accountProtectionId()).isEqualTo(id);
+          assertThat(exact.accountProtectionFence()).isEqualTo(7L);
+          return new AccountStartSessionActivationProtectionSettlementEvidence(
+              exact.settlementRequestId(), terminal, Instant.EPOCH);
+        });
+    assertThatThrownBy(() -> ordinary.activate(input)).isInstanceOf(IllegalStateException.class);
+    assertThat(ordinary.activate(input)).isSameAs(terminal);
+    verifyNoInteractions(account, activation);
+    verify(settlement, org.mockito.Mockito.times(2)).settle(any());
+  }
+
+  @Test
+  void ordinaryMismatchedSettlementNeverReturnsActivationSuccess() {
+    var input = mock(AccountStartSessionActivationProtectionAcquisitionInput.class);
+    var terminal = mock(WorldOriginalStartSessionActivationTerminalEvidence.class);
+    var different = mock(WorldOriginalStartSessionActivationTerminalEvidence.class);
+    var proof = mock(AccountStartSessionActivationProtectionEvidence.class);
+    var settlement = mock(AccountStartSessionActivationProtectionSettlementClient.class);
+    when(terminal.accountProtectionEvidence()).thenReturn(proof);
+    when(proof.accountProtectionId()).thenReturn(UUID.randomUUID());
+    when(proof.accountProtectionFence()).thenReturn(7L);
+    when(terminal.canonicalBytes()).thenReturn(new byte[] {1, 2, 3});
+    when(different.canonicalBytes()).thenReturn(new byte[] {9});
+    when(different.outcome()).thenReturn(WorldCanonicalInstanceActivation.Outcome.COMMITTED);
+    when(repository.readProtectedActivationByAcquisitionInput(input))
+        .thenReturn(
+            Optional.of(
+                new WorldCanonicalInstanceActivationRepository.ProtectedActivationReadback(
+                    false, terminal)));
+    when(settlement.settle(any()))
+        .thenAnswer(call -> {
+          AccountStartSessionActivationProtectionSettlementInput exact = call.getArgument(0);
+          return new AccountStartSessionActivationProtectionSettlementEvidence(
+              exact.settlementRequestId(), different, Instant.EPOCH);
+        });
+    var ordinary =
+        new WorldOriginalStartSessionProtectedActivationService(
+            repository, activation, account, "world-runtime", settlement);
+    assertThatThrownBy(() -> ordinary.activate(input))
+        .isInstanceOf(
+            WorldOriginalStartSessionProtectedActivationService.PendingActivationException.class);
     verifyNoInteractions(account, activation);
   }
 

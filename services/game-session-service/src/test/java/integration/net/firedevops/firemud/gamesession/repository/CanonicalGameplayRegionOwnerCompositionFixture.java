@@ -2216,7 +2216,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
   private static void requireExactCurrentTarget(
       CanonicalInitialPlayerLocationRequest worldRequest, CanonicalPlayableTarget target) {
     var expected = worldRequest.getExpectedTarget();
-    if (!target.targetNamespace().equals("firemud")
+    if (!Set.of("firemud", "playable-dev").contains(target.targetNamespace())
         || !target.canonicalTenantId().toString().equals(expected.getCanonicalTenantUuid())
         || !target.realmId().toString().equals(expected.getRealmUuid())
         || !target.worldSlug().equals(expected.getWorldSlug())

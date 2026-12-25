@@ -3,6 +3,7 @@ package net.firedevops.firemud.worldmanagement.tenant;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
@@ -421,7 +422,8 @@ public final class WorldCanonicalInstanceActivationRepository {
 
   /**
    * Positively fences an activation as ABORTED under the same operation and lifecycle locks used by
-   * activation. It is not called for timeout, expiry, missing evidence, or a failed owner read.
+   * activation. A timeout, missing evidence or a failed owner read never calls it; an ended
+   * original lease may, because the activation can no longer commit then.
    */
   public WorldOriginalStartSessionActivationTerminalEvidence abortProtected(
       AccountStartSessionActivationProtectionEvidence protection, String terminalCode) {
@@ -493,6 +495,14 @@ public final class WorldCanonicalInstanceActivationRepository {
     requireNoActiveTransaction("World canonical activation");
     throw new WorldCanonicalInstanceActivationService.ActivationDeniedException(
         "Fresh canonical activation requires complete Account activation-purpose protection evidence");
+  }
+
+  /** Compares with this database's clock, which also decides whether an activation may commit. */
+  boolean databaseTimeReached(Instant instant) {
+    return Boolean.TRUE.equals(
+        dsl.fetchValue(
+            "SELECT CAST(? AS TIMESTAMPTZ) <= clock_timestamp()",
+            OffsetDateTime.ofInstant(instant, ZoneOffset.UTC)));
   }
 
   private Record activationFence(UUID activationRequestId) {

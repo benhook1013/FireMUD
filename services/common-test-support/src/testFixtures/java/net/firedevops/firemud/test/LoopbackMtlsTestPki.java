@@ -111,7 +111,7 @@ public final class LoopbackMtlsTestPki {
             validTo,
             caName,
             caKey.getPublic());
-    root.addExtension(Extension.basicConstraints, false, new BasicConstraints(true));
+    root.addExtension(Extension.basicConstraints, false, new BasicConstraints(0));
     root.addExtension(
         Extension.keyUsage, false, new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign));
     root.addExtension(

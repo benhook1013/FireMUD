@@ -35,6 +35,8 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     GDS_DRAFT_SOURCE_DELIVERY,
     GDS_SOURCE_READ,
     GDS_REVIEWED_DRAFT,
+    WORLD_FIRST_WALK_READ,
+    WORLD_FIRST_WALK_LAUNCH,
     ACCOUNT_DRAFT_ORDER,
     ACCOUNT_PUBLICATION,
     GDS_PUBLICATION,
@@ -95,6 +97,8 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     Objects.requireNonNull(tracing);
     var policy =
         switch (Objects.requireNonNull(purpose)) {
+          case WORLD_FIRST_WALK_READ -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldReads();
+          case WORLD_FIRST_WALK_LAUNCH -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldLaunch();
           case WORLD -> GrpcRequestBytePolicy.ordinaryDevWorldAuthoring();
           case GDS_TENANT_CREATION -> GrpcRequestBytePolicy.ordinaryDevGdsTenantCreation();
           case GDS_DRAFT_SOURCE_DELIVERY ->

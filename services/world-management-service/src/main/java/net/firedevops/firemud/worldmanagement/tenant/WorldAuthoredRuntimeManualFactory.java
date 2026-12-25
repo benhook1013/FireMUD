@@ -4,8 +4,10 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Duration;
 import java.util.Objects;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationHistoricalReadClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationSettlementClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationClient;
@@ -56,6 +58,7 @@ public final class WorldAuthoredRuntimeManualFactory {
       WorldAuthoredSourceIntakeGrpcService authoredSource,
       WorldAuthoredVersionIdentityGrpcService versionIdentity,
       WorldCanonicalInstancePreparationGrpcService preparation,
+      WorldStartSessionExecutionTerminalReadGrpcService preparationTerminal,
       WorldOriginalStartSessionProtectedActivationGrpcService protectedActivation,
       WorldOriginalStartSessionActivationTerminalReadGrpcService activationTerminal,
       WorldCanonicalInstanceLifecycleReadGrpcService lifecycle,
@@ -70,6 +73,62 @@ public final class WorldAuthoredRuntimeManualFactory {
       WorldCanonicalFrozenTopologyRepository frozenTopologies,
       WorldRuntimeInstallationRegistry installationRegistry,
       OwnerClients clients) {
+    return compose(
+        namespace,
+        dsl,
+        transactions,
+        preparationTimeout,
+        frozenTopologies,
+        Objects.requireNonNull(installationRegistry, "installationRegistry"),
+        null,
+        clients,
+        null,
+        null);
+  }
+
+  /**
+   * The same owners under the first-walk registration. Every fresh World effect checks that
+   * registration, and none of them accepts a complete installation instead. World settles Account's
+   * original participation after a committed preparation, and the activation protection after a
+   * committed activation, so the next launch step finds both closed.
+   */
+  public static Components createFirstWalk(
+      String namespace,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      Duration preparationTimeout,
+      WorldCanonicalFrozenTopologyRepository frozenTopologies,
+      WorldFirstWalkInstallationRegistry firstWalkRegistry,
+      OwnerClients clients,
+      AccountStartSessionWorldParticipationSettlementClient preparationSettlement,
+      AccountStartSessionActivationProtectionSettlementClient activationSettlement) {
+    if (!WorldFirstWalkInstallationArtifact.NAMESPACE.equals(namespace)) {
+      throw new IllegalArgumentException("First-walk World exists only in playable-dev");
+    }
+    return compose(
+        namespace,
+        dsl,
+        transactions,
+        preparationTimeout,
+        frozenTopologies,
+        null,
+        Objects.requireNonNull(firstWalkRegistry, "firstWalkRegistry"),
+        clients,
+        Objects.requireNonNull(preparationSettlement, "preparationSettlement"),
+        Objects.requireNonNull(activationSettlement, "activationSettlement"));
+  }
+
+  private static Components compose(
+      String namespace,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      Duration preparationTimeout,
+      WorldCanonicalFrozenTopologyRepository frozenTopologies,
+      WorldRuntimeInstallationRegistry installationRegistry,
+      WorldFirstWalkInstallationRegistry firstWalkRegistry,
+      OwnerClients clients,
+      AccountStartSessionWorldParticipationSettlementClient preparationSettlement,
+      AccountStartSessionActivationProtectionSettlementClient activationSettlement) {
     if (!GrpcPeerIdentity.isValidNamespace(namespace)) {
       throw new IllegalArgumentException("Canonical World namespace required");
     }
@@ -77,7 +136,6 @@ public final class WorldAuthoredRuntimeManualFactory {
     Objects.requireNonNull(transactions, "transactions");
     Objects.requireNonNull(preparationTimeout, "preparationTimeout");
     Objects.requireNonNull(frozenTopologies, "frozenTopologies");
-    Objects.requireNonNull(installationRegistry, "installationRegistry");
     Objects.requireNonNull(clients, "clients");
 
     var sourceIntakes = new WorldAuthoredSourceIntakeRepository(dsl);
@@ -115,23 +173,40 @@ public final class WorldAuthoredRuntimeManualFactory {
     var preparation =
         new WorldCanonicalInstancePreparationRepository(
             dsl, transactions, associations, frozenTopologies, preparationTimeout);
+    var participation =
+        new WorldStartSessionAccountParticipationVerifier(
+            namespace, clients.accountParticipation());
+    var recovery =
+        new WorldCanonicalInstanceOriginalOperationRecoveryVerifier(
+            clients.historicalParticipation(), clients.historicalGameSession());
     var preparationOwner =
-        new WorldCanonicalInstancePreparationService(
-            preparation,
-            new WorldStartSessionAccountParticipationVerifier(
-                namespace, clients.accountParticipation()),
-            new WorldCanonicalInstanceOriginalOperationRecoveryVerifier(
-                clients.historicalParticipation(), clients.historicalGameSession()),
-            installationRegistry);
+        firstWalkRegistry != null
+            ? new WorldCanonicalInstancePreparationService(
+                preparation, participation, recovery, firstWalkRegistry, preparationSettlement)
+            : new WorldCanonicalInstancePreparationService(
+                preparation, participation, recovery, installationRegistry);
     var activation = new WorldCanonicalInstanceActivationRepository(dsl, transactions, lifecycle);
     var activationOwner =
-        new WorldCanonicalInstanceActivationService(activation, installationRegistry);
+        firstWalkRegistry != null
+            ? new WorldCanonicalInstanceActivationService(activation, firstWalkRegistry)
+            : new WorldCanonicalInstanceActivationService(activation, installationRegistry);
     var protectedActivation =
         new WorldOriginalStartSessionProtectedActivationService(
-            activation, activationOwner, clients.activationProtection(), namespace);
+            activation,
+            activationOwner,
+            clients.activationProtection(),
+            namespace,
+            activationSettlement);
     var holds =
-        new WorldCanonicalInitialAdmissionHoldRepository(
-            dsl, transactions, associations, lifecycle);
+        firstWalkRegistry != null
+            ? WorldCanonicalInitialAdmissionHoldRepository.forFirstWalk(
+                dsl,
+                transactions,
+                associations,
+                lifecycle,
+                new WorldFirstWalkConsumerGuard(firstWalkRegistry))
+            : new WorldCanonicalInitialAdmissionHoldRepository(
+                dsl, transactions, associations, lifecycle);
     var holdOwner =
         new WorldCanonicalInitialAdmissionHoldOwner(holds, clients.initialAdmissionOwner());
     return new Components(
@@ -139,6 +214,7 @@ public final class WorldAuthoredRuntimeManualFactory {
         new WorldAuthoredVersionIdentityGrpcService(versions, namespace),
         new WorldCanonicalInstancePreparationGrpcService(
             completeLaunch, assembly, preparationOwner, preparation, lifecycle, namespace),
+        new WorldStartSessionExecutionTerminalReadGrpcService(preparationOwner, namespace),
         new WorldOriginalStartSessionProtectedActivationGrpcService(protectedActivation, namespace),
         new WorldOriginalStartSessionActivationTerminalReadGrpcService(activationOwner, namespace),
         WorldCanonicalInstanceLifecycleReadGrpcService.authoredOnly(lifecycle, namespace),

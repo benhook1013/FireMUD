@@ -1,9 +1,14 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import java.util.Arrays;
 import java.util.Objects;
+import java.util.UUID;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionGrpcCodec;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionInput;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementInput;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.world.WorldOriginalStartSessionActivationTerminalEvidence;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -14,12 +19,26 @@ public final class WorldOriginalStartSessionProtectedActivationService {
   private final WorldCanonicalInstanceActivationService activationService;
   private final AccountStartSessionActivationProtectionAcquisitionClient accountProtectionClient;
   private final String trustedNamespace;
+  private final AccountStartSessionActivationProtectionSettlementClient settlement;
 
   public WorldOriginalStartSessionProtectedActivationService(
       WorldCanonicalInstanceActivationRepository activationRepository,
       WorldCanonicalInstanceActivationService activationService,
       AccountStartSessionActivationProtectionAcquisitionClient accountProtectionClient,
       String trustedNamespace) {
+    this(activationRepository, activationService, accountProtectionClient, trustedNamespace, null);
+  }
+
+  /** Explicit ordinary owner composition; settlement remains Account-owned. */
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The injected settlement client is a shared collaborator, never exposed.")
+  public WorldOriginalStartSessionProtectedActivationService(
+      WorldCanonicalInstanceActivationRepository activationRepository,
+      WorldCanonicalInstanceActivationService activationService,
+      AccountStartSessionActivationProtectionAcquisitionClient accountProtectionClient,
+      String trustedNamespace,
+      AccountStartSessionActivationProtectionSettlementClient settlement) {
     this.activationRepository =
         Objects.requireNonNull(activationRepository, "activationRepository");
     this.activationService = Objects.requireNonNull(activationService, "activationService");
@@ -29,6 +48,7 @@ public final class WorldOriginalStartSessionProtectedActivationService {
       throw new IllegalArgumentException("World workload namespace is invalid");
     }
     this.trustedNamespace = trustedNamespace;
+    this.settlement = settlement;
   }
 
   /**
@@ -48,7 +68,7 @@ public final class WorldOriginalStartSessionProtectedActivationService {
         throw new PendingActivationException(
             "World activation is already PENDING; it cannot reacquire authority or restart its lifecycle CAS");
       }
-      return readback.terminalEvidence();
+      return settleIfConfigured(readback.terminalEvidence());
     }
 
     activationService.preflightInstallationRegistry(
@@ -79,7 +99,28 @@ public final class WorldOriginalStartSessionProtectedActivationService {
             closed = true;
           }
         };
-    return activationService.activateProtected(protection, held);
+    return settleIfConfigured(activationService.activateProtected(protection, held));
+  }
+
+  private WorldOriginalStartSessionActivationTerminalEvidence settleIfConfigured(
+      WorldOriginalStartSessionActivationTerminalEvidence terminal) {
+    if (settlement == null) return terminal;
+    requireNoAmbientTransaction();
+    var protection = terminal.accountProtectionEvidence();
+    var request =
+        new AccountStartSessionActivationProtectionSettlementInput(
+            trustedNamespace,
+            UUID.randomUUID(),
+            protection.accountProtectionId(),
+            protection.accountProtectionFence());
+    var settled = settlement.settle(request);
+    if (settled == null
+        || !request.settlementRequestId().equals(settled.settlementRequestId())
+        || !Arrays.equals(terminal.canonicalBytes(), settled.terminal().canonicalBytes())) {
+      throw new PendingActivationException(
+          "Account settlement differs from exact World activation");
+    }
+    return terminal;
   }
 
   private static void requireNoAmbientTransaction() {

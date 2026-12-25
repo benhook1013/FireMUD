@@ -38,12 +38,38 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
   private final TransactionTemplate readTransaction;
   private final WorldCanonicalInstanceAssociationRepository associationRepository;
   private final WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository;
+  private final WorldFirstWalkConsumerGuard firstWalk;
 
   public WorldCanonicalInitialAdmissionHoldRepository(
       DSLContext dsl,
       PlatformTransactionManager transactionManager,
       WorldCanonicalInstanceAssociationRepository associationRepository,
       WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository) {
+    this(dsl, transactionManager, associationRepository, lifecycleRepository, null);
+  }
+
+  /** First-walk composition: a new hold also requires the instance's current registration. */
+  static WorldCanonicalInitialAdmissionHoldRepository forFirstWalk(
+      DSLContext dsl,
+      PlatformTransactionManager transactionManager,
+      WorldCanonicalInstanceAssociationRepository associationRepository,
+      WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository,
+      WorldFirstWalkConsumerGuard firstWalk) {
+    return new WorldCanonicalInitialAdmissionHoldRepository(
+        dsl,
+        transactionManager,
+        associationRepository,
+        lifecycleRepository,
+        Objects.requireNonNull(firstWalk, "firstWalk"));
+  }
+
+  private WorldCanonicalInitialAdmissionHoldRepository(
+      DSLContext dsl,
+      PlatformTransactionManager transactionManager,
+      WorldCanonicalInstanceAssociationRepository associationRepository,
+      WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository,
+      WorldFirstWalkConsumerGuard firstWalk) {
+    this.firstWalk = firstWalk;
     this.dsl = Objects.requireNonNull(dsl, "dsl");
     Objects.requireNonNull(transactionManager, "transactionManager");
     this.associationRepository =
@@ -116,6 +142,7 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
         throw new InvalidHoldEvidenceException(
             "Exact retained World hold is unavailable for replay");
       }
+      if (firstWalk != null) firstWalk.requireCurrentForWrite(request.canonicalGameInstanceId());
       if (association.isRunOwnedFixture()
           && request.initialAdmissionOrigin()
               != WorldCanonicalInitialAdmissionHold.InitialAdmissionOrigin.NO_PRIOR_POINTER) {
