@@ -35,15 +35,14 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
+import net.firedevops.firemud.account.v1.DevHumanAssignPreseededRequest;
+import net.firedevops.firemud.account.v1.DevHumanAssignPreseededResponse;
+import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
+import net.firedevops.firemud.account.v1.DevHumanReadPreseededReceiptRequest;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseCacheFixture;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiOriginalOrderFixture;
 import net.firedevops.firemud.accountservice.service.session.AccountFirstWalkApplicationFixture;
-import net.firedevops.firemud.accountservice.service.session.AccountFirstWalkApplicationFixture.Player;
 import net.firedevops.firemud.accountservice.service.session.AccountFirstWalkTestInstall;
-import net.firedevops.firemud.common.authoring.DevOperatorAction;
-import net.firedevops.firemud.common.authoring.DevOperatorCustody;
-import net.firedevops.firemud.common.authoring.DevOperatorGrant;
-import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
@@ -51,22 +50,15 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
 import net.firedevops.firemud.entitymanagement.EntityManagementServiceApplication;
-import net.firedevops.firemud.entitymanagement.config.PreseededActorAssignmentConfiguration;
-import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
-import net.firedevops.firemud.entitymanagement.service.OrdinaryDevPreseededActorAssignmentOwner;
-import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentExpectedTarget;
-import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentRequest;
-import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentResult;
-import net.firedevops.firemud.entitymanagement.service.PreseededActorCorePayload;
-import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.gamelogic.GameLogicServiceApplication;
 import net.firedevops.firemud.gamesession.GameSessionServiceApplication;
-import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerBootstrap;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayAccountInitialBarrierRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.FirstWalkPublicJwksMount;
+import net.firedevops.firemud.gamesession.v1.AssignPreseededOperationRequest;
+import net.firedevops.firemud.gamesession.v1.OrdinaryDevAssignmentOperatorServiceGrpc;
 import net.firedevops.firemud.test.FirstWalkTestInstall;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.worldmanagement.WorldManagementServiceApplication;
@@ -78,8 +70,6 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.core.type.classreading.MetadataReader;
 import org.springframework.core.type.classreading.MetadataReaderFactory;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
@@ -132,8 +122,10 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
           UUID.randomUUID().toString());
   private final String cachePort;
   private ConfigurableApplicationContext account;
-  private ConfigurableApplicationContext entity;
+  private FirstWalkTestInstall accountInstall;
+  private FirstWalkTestInstall sessionInstall;
   private ConfigurableApplicationContext session;
+  private String creatorCode;
   private int registrations;
 
   OrdinaryFirstWalkCluster(
@@ -262,6 +254,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     var install =
         AccountFirstWalkTestInstall.complete(
             FirstWalkTestInstall.create(directory.resolve("account"), PKI, ACCOUNT));
+    accountInstall = install;
     install.write("account-coordination/password", passwords.get("account_coord_app"));
     install.write("account-abuse-cache/password", passwords.get("account_cache_app"));
     install.write(
@@ -283,14 +276,19 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     arguments.add("--firemud.services.game-session-service=" + ordinary(GAME_SESSION));
     account = open(accounts.start(new ProductionClassesOnly(), arguments));
     accounts.provisionDemo(account);
+    accounts.retainAuthoring(
+        account,
+        published.source(),
+        published.version().canonicalVersionId(),
+        published.version().gameDesignVersionId(),
+        published.intake().intakeRequestId());
     FirstWalkPublicJwksMount.project(publicJwks(), accounts.publicJwks());
-    entity =
-        start(
-            ENTITY,
-            EntityManagementServiceApplication.class,
-            FirstWalkTestInstall.create(directory.resolve("entity"), PKI, ENTITY),
-            worldPostgres,
-            "entity_management_service");
+    start(
+        ENTITY,
+        EntityManagementServiceApplication.class,
+        FirstWalkTestInstall.create(directory.resolve("entity"), PKI, ENTITY),
+        worldPostgres,
+        "entity_management_service");
     start(
         GAME_LOGIC,
         GameLogicServiceApplication.class,
@@ -302,6 +300,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
 
   private void startGameSession() throws Exception {
     var install = FirstWalkTestInstall.create(directory.resolve("session"), PKI, GAME_SESSION);
+    sessionInstall = install;
     var cohort = cohort();
     install.write("pod/uid", cohort.at("/gameSession/podUid").textValue());
     install.write("game-session-coordination/username", COORDINATION_USER);
@@ -542,109 +541,81 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     return accounts;
   }
 
-  /**
-   * Entity's real assignment owner, repository and transaction, with Account's and Game Session's
-   * real answers over their listeners. Only Account's order is held here: it needs a tenant that
-   * was authored through Account from its first request.
-   */
-  UUID assign(Player player, String name, CanonicalPlayableTarget target) throws Exception {
-    var tls = FirstWalkTestInstall.create(directory.resolve("assignment"), PKI, ENTITY).tls();
-    var policy =
-        published.publishedSet().policies().stream()
-            .filter(candidate -> candidate.source().policy().realmSlug().equals(target.realmSlug()))
-            .findFirst()
-            .orElseThrow();
-    var assignment = UUID.randomUUID();
-    var request =
-        new PreseededActorAssignmentRequest(
-            assignment,
-            player.accountId(),
-            new PreseededActorCorePayload(PreseededActorCorePayload.ActorKind.PLAYER, name),
-            new PreseededActorAssignmentExpectedTarget(
-                target.canonicalTenantId(),
-                target.realmId(),
-                target.worldSlug(),
-                target.realmSlug(),
-                target.canonicalGameInstanceId().toString(),
-                target.catalogRevision(),
-                target.canonicalVersionId(),
-                policy.policyDigest().substring("sha256:".length()),
-                target.playableStateNamespaceId(),
-                published.publishedSet().publishedReleaseBundleRef(),
-                PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED));
-    var accountEndpoint = new ServiceEndpointsProperties();
-    accountEndpoint.setAccountService(ordinary(ACCOUNT));
-    var sessionEndpoint = new ServiceEndpointsProperties();
-    sessionEndpoint.setGameSessionService(
-        FirstWalkWorkload.endpoint(GAME_SESSION, FirstWalkPorts.GAME_SESSION_ROSTER_READ));
-    var ports = new PreseededActorAssignmentConfiguration();
-    var channels = new GrpcChannelFactory();
-    try (var identity =
-            ports.preseededActorAccountIdentityClient(accountEndpoint, tls, channels, NAMESPACE);
-        var staging =
-            ports.preseededActorStagingEligibilityClient(
-                accountEndpoint, tls, channels, NAMESPACE);
-        var source =
-            ports.preseededActorAssignmentOwnerReadClient(
-                sessionEndpoint, tls, channels, NAMESPACE)) {
-      identity.init();
-      staging.init();
-      source.init();
-      var result =
-          new OrdinaryDevPreseededActorAssignmentOwner(
-                  true,
-                  NAMESPACE,
-                  new HeldOrder(player, target, request),
-                  ports.enabledPreseededActorAccountIdentityPort(identity),
-                  ports.enabledPreseededActorStagingEligibilityPort(staging),
-                  ports.preseededActorAssignmentOwnerEvidencePort(source, NAMESPACE),
-                  entity.getBean(CharacterRepository.class),
-                  new TransactionTemplate(entity.getBean(PlatformTransactionManager.class)))
-              .assign(request);
-      assertThat(result.outcome()).isEqualTo(PreseededActorAssignmentResult.Outcome.ASSIGNED);
-      return result.characterUuid();
-    }
+  /** What Account answered when the creator asked for a player's character. */
+  enum Ordered {
+    ASSIGNED,
+    PLAYER_NOT_ELIGIBLE
   }
 
-  /** Account's one order for one assignment. */
-  private static final class HeldOrder implements OrdinaryDevPreseededActorAssignmentOwner.Custody {
-    private final DevOperatorGrant grant;
-
-    private HeldOrder(
-        Player player, CanonicalPlayableTarget target, PreseededActorAssignmentRequest request) {
-      grant =
-          new DevOperatorGrant(
-              new DevOperatorAction(
-                  DevOperatorAction.Kind.ASSIGN_PRESEEDED,
-                  UUID.randomUUID(),
-                  request.assignmentUuid(),
-                  UUID.randomUUID(),
-                  target.canonicalTenantId(),
-                  player.accountId(),
-                  player.accountId(),
-                  target.canonicalVersionId(),
-                  "sha256:" + "a".repeat(64),
-                  "sha256:" + request.mutationIntentDigest()),
-              UUID.randomUUID(),
-              "sha256:" + "b".repeat(64),
-              System.currentTimeMillis() + 30_000L);
-    }
-
-    @Override
-    public DevOperatorCustody read(UUID assignmentUuid, String requestDigest) {
-      return new DevOperatorCustody(grant, DevOperatorCustody.Outcome.HELD, null);
-    }
-
-    @Override
-    public DevOperatorGrant requireCurrent(DevOperatorAction action) {
-      assertThat(action).isEqualTo(grant.action());
-      return grant;
-    }
-
-    @Override
-    public DevOperatorCustody settle(DevOperatorAction action) {
-      return new DevOperatorCustody(
-          grant, DevOperatorCustody.Outcome.COMMITTED, "sha256:" + "c".repeat(64));
+  /**
+   * The install tool's own calls: the creator signs in to Account and orders the character for a
+   * separate player, Game Session carries the order out through Entity, and Account's settled
+   * receipt is read back. Every owner and every hop between them is real.
+   */
+  Ordered assign(UUID operation, UUID player) throws Exception {
+    var channels = new GrpcChannelFactory();
+    var toAccount =
+        channels.buildChannel(
+            "localhost:" + FirstWalkPorts.ACCOUNT_OPERATOR,
+            FirstWalkPorts.ACCOUNT_OPERATOR,
+            accountInstall.operator(directory.resolve("operator")),
+            false);
+    var toGameSession =
+        channels.buildChannel(
+            "localhost:" + FirstWalkPorts.GAME_SESSION_ASSIGNMENT_OPERATOR,
+            FirstWalkPorts.GAME_SESSION_ASSIGNMENT_OPERATOR,
+            sessionInstall.operator(directory.resolve("operator")),
+            false);
+    try {
+      var authoring =
+          DevHumanAuthoringOperatorServiceGrpc.newBlockingStub(toAccount)
+              .withDeadlineAfter(60, TimeUnit.SECONDS);
+      if (creatorCode == null) {
+        creatorCode = UUID.randomUUID().toString();
+        accounts.oneTimeCode(creatorCode);
+      }
+      var ordered =
+          authoring.assignPreseeded(
+              DevHumanAssignPreseededRequest.newBuilder()
+                  .addSchemaVersion(1)
+                  .addOperatorOperationId(operation.toString())
+                  .addCharacterChoice("FIRST_WALK_ACTOR")
+                  .addPrimaryEmail(accounts.creator().email())
+                  .addPrimarySecret(creatorCode)
+                  .addPlayerAccountId(player.toString())
+                  .build());
+      assertThat(ordered.getOperatorOperationIdList()).containsExactly(operation.toString());
+      if (ordered.getRefusalCount() > 0) {
+        assertThat(ordered.getRefusalList())
+            .containsExactly(DevHumanAssignPreseededResponse.Refusal.PLAYER_NOT_ELIGIBLE);
+        assertThat(ordered.getOutcomeCount()).isZero();
+        // Nobody signed in, so the code stays usable.
+        return Ordered.PLAYER_NOT_ELIGIBLE;
+      }
+      assertThat(ordered.getOutcomeList()).containsExactly("HELD");
+      creatorCode = null;
+      var done =
+          OrdinaryDevAssignmentOperatorServiceGrpc.newBlockingStub(toGameSession)
+              .withDeadlineAfter(60, TimeUnit.SECONDS)
+              .assignPreseededOperation(
+                  AssignPreseededOperationRequest.newBuilder()
+                      .addSchemaVersion(1)
+                      .addOperatorOperationId(operation.toString())
+                      .build());
+      var settled =
+          authoring.readPreseededReceipt(
+              DevHumanReadPreseededReceiptRequest.newBuilder()
+                  .addSchemaVersion(1)
+                  .addOperatorOperationId(operation.toString())
+                  .build());
+      assertThat(settled.getOutcomeList()).containsExactly("COMMITTED");
+      assertThat(settled.getCommittedReceiptDigestList())
+          .containsExactly(done.getCommittedReceiptDigest());
+      assertThat(settled.getCommittedReceipt(0)).isEqualTo(done.getCommittedReceipt());
+      return Ordered.ASSIGNED;
+    } finally {
+      toAccount.shutdownNow();
+      toGameSession.shutdownNow();
     }
   }
 

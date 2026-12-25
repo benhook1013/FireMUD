@@ -50,14 +50,19 @@ import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityGrpcCodec;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Explicit private human phase listener using the dedicated operator-only CA. No startup,
  * credential provisioning, public registration or secret-bearing logging interceptors.
  */
 final class AccountDevHumanOperatorRpcRegistration {
+  private static final Logger LOGGER =
+      LoggerFactory.getLogger(AccountDevHumanOperatorRpcRegistration.class);
   static final int MAX_REQUEST_BYTES = 32 * 1024;
 
   private AccountDevHumanOperatorRpcRegistration() {}
@@ -160,7 +165,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                         + " installation already has its eight accounts")
                 .asRuntimeException());
       } catch (RuntimeException unresolved) {
-        unavailable(out);
+        unavailable(out, unresolved);
       }
     }
 
@@ -194,7 +199,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out);
+        unavailable(out, unresolved);
       }
     }
 
@@ -236,7 +241,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out);
+        unavailable(out, unresolved);
       }
     }
 
@@ -314,7 +319,7 @@ final class AccountDevHumanOperatorRpcRegistration {
         out.onNext(response.build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        if (!authenticationDenied(out, unresolved)) unavailable(out);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -348,7 +353,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        if (!authenticationDenied(out, unresolved)) unavailable(out);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -420,7 +425,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out);
+        unavailable(out, unresolved);
       }
     }
 
@@ -455,7 +460,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out);
+        unavailable(out, unresolved);
       }
     }
 
@@ -490,7 +495,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out);
+        unavailable(out, unresolved);
       }
     }
 
@@ -524,7 +529,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        unavailable(out);
+        unavailable(out, unresolved);
       }
     }
 
@@ -577,7 +582,7 @@ final class AccountDevHumanOperatorRpcRegistration {
       } catch (AccountDevOperatorAuthority.AssignmentNotApplied refused) {
         notApplied(out);
       } catch (RuntimeException unresolved) {
-        unavailable(out);
+        unavailable(out, unresolved);
       }
     }
 
@@ -608,7 +613,7 @@ final class AccountDevHumanOperatorRpcRegistration {
       } catch (AccountDevOperatorAuthority.AssignmentNotApplied refused) {
         notApplied(out);
       } catch (RuntimeException unresolved) {
-        unavailable(out);
+        unavailable(out, unresolved);
       }
     }
 
@@ -728,7 +733,9 @@ final class AccountDevHumanOperatorRpcRegistration {
       return true;
     }
 
-    private static void unavailable(StreamObserver<?> out) {
+    private static void unavailable(StreamObserver<?> out, RuntimeException unresolved) {
+      // Exception types, status codes and our own frames only.
+      LOGGER.warn("Developer authoring phase unresolved causes={}", FailureCauses.of(unresolved));
       // Never relay secrets, owner exception text or claim a terminal outcome on uncertainty.
       out.onError(
           Status.UNAVAILABLE

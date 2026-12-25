@@ -24,11 +24,14 @@ public final class FirstWalkTestInstall {
   public static final String NAMESPACE_UID = "22222222-2222-4222-8222-222222222222";
   private final Path root;
   private final LoopbackMtlsTestPki.Pki pki;
+  private final LoopbackMtlsTestPki.Pki operator;
   private final Map<String, String> properties = new TreeMap<>();
 
-  private FirstWalkTestInstall(Path root, LoopbackMtlsTestPki.Pki pki) {
+  private FirstWalkTestInstall(
+      Path root, LoopbackMtlsTestPki.Pki pki, LoopbackMtlsTestPki.Pki operator) {
     this.root = root;
     this.pki = pki;
+    this.operator = operator;
   }
 
   /** {@code callers} also get client certificates from the same workload CA. */
@@ -48,8 +51,6 @@ public final class FirstWalkTestInstall {
   /** One service of an installation whose workloads share one CA; the alias names its identity. */
   public static FirstWalkTestInstall create(
       Path directory, LoopbackMtlsTestPki.Pki pki, String alias) throws Exception {
-    var install =
-        new FirstWalkTestInstall(Files.createDirectories(directory.resolve("mount")), pki);
     var workload =
         pki.clientProperties(
             Files.createDirectories(directory.resolve("workload")), pki.identity(alias));
@@ -58,6 +59,9 @@ public final class FirstWalkTestInstall {
             "FireMUD playable-dev installation operator CA",
             new LoopbackMtlsTestPki.IdentitySpec(
                 "operator", uri("playable-dev-installation-operator"), false));
+    var install =
+        new FirstWalkTestInstall(
+            Files.createDirectories(directory.resolve("mount")), pki, operator);
     install.write("operator/ca.crt", pem(operator.caCertificate()));
     install.write("pod/uid", "33333333-3333-4333-8333-333333333333");
     install.set("firemud.first-walk.enabled", "true");
@@ -143,6 +147,15 @@ public final class FirstWalkTestInstall {
   /** Client TLS files for one of the callers named at creation. */
   public CommonGrpcClientProperties caller(Path directory, String caller) throws Exception {
     return pki.clientProperties(Files.createDirectories(directory), pki.identity(caller));
+  }
+
+  /** The installation operator's own client TLS files for this service's loopback listeners. */
+  public CommonGrpcClientProperties operator(Path directory) throws Exception {
+    var tls =
+        operator.clientProperties(
+            Files.createDirectories(directory), operator.identity("operator"));
+    tls.setCaCert(properties.get("firemud.grpc.ca-cert"));
+    return tls;
   }
 
   /** Changes that must each stop a service from starting, by name. */

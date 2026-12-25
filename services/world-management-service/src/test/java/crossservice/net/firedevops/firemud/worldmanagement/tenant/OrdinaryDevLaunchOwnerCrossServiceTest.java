@@ -1,5 +1,7 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import static net.firedevops.firemud.worldmanagement.tenant.OrdinaryFirstWalkCluster.Ordered.ASSIGNED;
+import static net.firedevops.firemud.worldmanagement.tenant.OrdinaryFirstWalkCluster.Ordered.PLAYER_NOT_ELIGIBLE;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.completeBinding;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.controlledSource;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.database;
@@ -397,10 +399,12 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    *   <li>the install tool: World's registration of each Game Session Pod, the Redis users, the
    *       fenced result for an empty legacy binding table, the call that opens the issuer, and the
    *       process that signs the INITIAL observations;
-   *   <li>Account's order for a character assignment; Game Session's source and roster and Entity's
-   *       assignment are the real owners;
-   *   <li>the creator, the legal inputs and the nonpaid entitlement, which are fixtures.
+   *   <li>the creator, the legal inputs, the nonpaid entitlement and the retained rows of the
+   *       completed tenant creation and initial Draft, which are fixtures.
    * </ul>
+   *
+   * <p>The character is ordered through Account's real operator listener: the creator signs in, and
+   * a separate account that has joined receives it.
    */
   @Test
   void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart() throws Exception {
@@ -409,17 +413,21 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       launch.assertCommitted(launched);
       launch.restartGameSession();
       launch.issuer.settleFirstWalkLaunch(launched);
-      var target = launch.currentTarget();
       try (var cluster = launch.cluster()) {
         cluster.answerForGameDesign(launch.gameDesignAnswers.services());
         cluster.start();
         cluster.openIssuer();
         var first = cluster.accounts().player(PASSWORD);
+        var order = UUID.randomUUID();
+        // The creator can never play, and nobody else can before JOIN. Neither uses the order up.
+        for (var refused : List.of(cluster.accounts().creator(), first)) {
+          assertThat(cluster.assign(order, refused.accountId())).isEqualTo(PLAYER_NOT_ELIGIBLE);
+        }
         String world;
         try (var player = cluster.connect()) {
           world = signIn(player, first);
           assertThat(player.type("JOIN " + world)).startsWith("OK");
-          cluster.assign(first, "First Walker", target);
+          assertThat(cluster.assign(order, first.accountId())).isEqualTo(ASSIGNED);
           assertThat(player.type("PLAY " + world)).startsWith("OK");
           assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
           assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
@@ -428,15 +436,15 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           cluster.restartGameSession();
         }
         var second = cluster.accounts().player(PASSWORD);
-        try (var returning = playing(cluster, first, world, null, target)) {
+        try (var returning = playing(cluster, first, world, false)) {
           assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
-          try (var other = playing(cluster, second, world, "Second Walker", target)) {
+          try (var other = playing(cluster, second, world, true)) {
             assertThat(other.type("LOOK")).contains(FIRST_ROOM);
             assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
           }
           assertThat(returning.type("LOGOUT")).startsWith("OK");
         }
-        try (var returning = playing(cluster, first, world, null, target)) {
+        try (var returning = playing(cluster, first, world, false)) {
           assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
         }
       }
@@ -447,11 +455,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    * Signs in and plays again until the region has passed from the stopped process to the new one.
    */
   private static OrdinaryFirstWalkCluster.Connection playing(
-      OrdinaryFirstWalkCluster cluster,
-      Player account,
-      String world,
-      String newCharacter,
-      CanonicalPlayableTarget target)
+      OrdinaryFirstWalkCluster cluster, Player account, String world, boolean needsCharacter)
       throws Exception {
     long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
     while (true) {
@@ -460,9 +464,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       try {
         signIn(player, account);
         assertThat(player.type("JOIN " + world)).startsWith("OK");
-        if (newCharacter != null) {
-          cluster.assign(account, newCharacter, target);
-          newCharacter = null;
+        if (needsCharacter) {
+          assertThat(cluster.assign(UUID.randomUUID(), account.accountId())).isEqualTo(ASSIGNED);
+          needsCharacter = false;
         }
         answer = player.type("PLAY " + world);
         if (answer.startsWith("OK")) return player;
