@@ -323,6 +323,8 @@ Every new connection of a private listener or its clients uses the workload cert
 
 Readiness for this mode is the separate `firstWalk` health indicator. It means that the private listeners are bound, on Account also that the signer is ACTIVE, and on Game Session also that Coordination Redis answers. It says nothing about whether a player can play: `gameplayPathReadiness` keeps its strict meaning. Entity's actor-condition expiry job does not run in this mode, because its writer takes no part in the first-walk installation. The service configuration pages list each service's extra settings.
 
+The [first-walk install tool](../../../dev-tools/hosted/account-bootstrap/first-walk/README.md) owns the order of the installation steps.
+
 ## PR Preview Environment
 
 FireMUD's preview environment is a hosted single-node k3s cluster intended for reviewer-accessible pull-request validation, not a CI-only Docker Compose smoke stack.

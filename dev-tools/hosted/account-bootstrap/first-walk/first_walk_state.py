@@ -1,0 +1,125 @@
+"""The install lock, the retained journal and the owner-only folder of one first-walk installation."""
+
+import fcntl
+import json
+import os
+import stat
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import first_walk_layout  # noqa: F401 - makes the shared Kind modules importable
+from kind_native_backing import require, write_private
+
+_JOURNAL_SCHEMA = "firemud-playable-dev-install-journal/v1"
+
+
+class OutcomeUnknown(RuntimeError):
+    """A sent change has no provable result. Never repeat it blindly."""
+
+
+def private_folder(path):
+    """Create or check one owner-only folder. It holds keys, so it must be outside every checkout."""
+    path = Path(path)
+    require(path.is_absolute(), "The install folder must be an absolute path")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(path.resolve() == path, "The install folder must not go through a link")
+    meta = path.lstat()
+    require(
+        stat.S_ISDIR(meta.st_mode) and meta.st_uid == os.geteuid() and not stat.S_IMODE(meta.st_mode) & 0o077,
+        "The install folder must belong to you with mode 0700",
+    )
+    require(
+        not any((parent / ".git").exists() for parent in (path, *path.parents)),
+        "The install folder must be outside every Git checkout",
+    )
+    return path
+
+
+@contextmanager
+def install_lock(folder):
+    """One changer at a time. The kernel drops the lock if this process dies."""
+    descriptor = os.open(folder / "install.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another first-walk install is running; it is the only allowed changer") from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
+class Journal:
+    """What was started, what finished and which operation IDs belong to it. Never holds a secret."""
+
+    def __init__(self, folder):
+        self._path = folder / "journal.json"
+        if self._path.exists():
+            self._body = json.loads(self._path.read_bytes())
+            require(self._body.get("schema") == _JOURNAL_SCHEMA, "This folder holds another journal format")
+        else:
+            self._body = {"schema": _JOURNAL_SCHEMA, "operations": {}, "steps": {}, "registration": None}
+            self._write()
+
+    def _write(self):
+        pending = self._path.with_suffix(".pending")
+        pending.unlink(missing_ok=True)
+        write_private(pending, json.dumps(self._body, indent=2, sort_keys=True) + "\n")
+        descriptor = os.open(pending, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.replace(pending, self._path)
+        directory = os.open(self._path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def operation(self, name):
+        """One retained UUID per operation, written down before anything can use it."""
+        if name not in self._body["operations"]:
+            self._body["operations"][name] = str(uuid4())
+            self._write()
+        value = self._body["operations"][name]
+        require(str(UUID(value)) == value and UUID(value).int != 0, "The retained operation ID is damaged")
+        return value
+
+    def set_operation(self, name, value):
+        """Remember which operation another record refers to."""
+        self._body["operations"][name] = value
+        self._write()
+
+    def replace_operation(self, name):
+        """Only for an operation whose owner proved that it lapsed unused."""
+        self._body["operations"].pop(name, None)
+        self._write()
+        return self.operation(name)
+
+    def state(self, step):
+        return self._body["steps"].get(step, {}).get("state")
+
+    def receipt(self, step):
+        require(self.state(step) == "DONE", f"Step {step} has not finished")
+        return self._body["steps"][step]["receipt"]
+
+    def attempt(self, step):
+        self._body["steps"][step] = {"state": "ATTEMPTED"}
+        self._write()
+
+    def finish(self, step, receipt):
+        self._body["steps"][step] = {"state": "DONE", "receipt": receipt}
+        self._write()
+        return receipt
+
+    @property
+    def registration(self):
+        """The newest registration this tool sent, as {digest, revision, state}."""
+        return self._body["registration"]
+
+    @registration.setter
+    def registration(self, value):
+        self._body["registration"] = value
+        self._write()

@@ -1,0 +1,443 @@
+# What the first walk adds to each production Deployment. Every Secret that holds a private key or
+# password is mounted only by the service it is named for.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: account-service
+  namespace: firemud
+spec:
+  template:
+    spec:
+      serviceAccountName: account-service
+      # Account accepts its trust files and its Kubernetes token only as root-owned files that it cannot
+      # write. Kubernetes projects them through links, so this container keeps plain copies current. It
+      # has no other mount: never the signer, a password or a network listener.
+      initContainers:
+        - name: protected-files
+          image: account-service
+          imagePullPolicy: Never
+          restartPolicy: Always
+          command: [/bin/bash, /protected-files/protected-files.sh]
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+            seccompProfile: {type: RuntimeDefault}
+          startupProbe:
+            exec: {command: [/bin/bash, /protected-files/protected-files.sh, check]}
+            periodSeconds: 1
+            failureThreshold: 300
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {cpu: 200m, memory: 64Mi}}
+          volumeMounts:
+            - {name: protected-files, mountPath: /protected-files, readOnly: true}
+            - {name: account-trust, mountPath: /source/trust, readOnly: true}
+            - {name: account-readiness, mountPath: /source/readiness, readOnly: true}
+            - {name: account-kubernetes-token, mountPath: /source/token, readOnly: true}
+            - {name: protected-etc, mountPath: /protected/etc}
+            - {name: protected-token, mountPath: /protected/token}
+      containers:
+        - name: account-service
+          envFrom: null
+          env:
+            - name: SERVICE_SCHEMA
+              value: account_service
+            - name: FIREMUD_FIRST_WALK_ENABLED
+              value: "true"
+            - {name: FIREMUD_FIRST_WALK_BROWSER_ENABLED, value: "true"}
+            - name: FIREMUD_FIRST_WALK_POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            # Written out, not taken with envFrom: Account refuses a validator whose settings it cannot read in full.
+            - {name: FIREMUD_AUTH_JWT_PROCESS_LOCAL, value: "true"}
+            - {name: MANAGEMENT_ENDPOINT_HEALTH_SHOWCOMPONENTS, value: always}
+            - {name: FIREMUD_POSTGRES_HOST, value: postgres}
+            - {name: FIREMUD_POSTGRES_PORT, value: "5432"}
+            - name: FIREMUD_POSTGRES_DATABASE
+              valueFrom: {secretKeyRef: {name: account-service-database, key: FIREMUD_POSTGRES_DATABASE}}
+            - name: FIREMUD_POSTGRES_USERNAME
+              valueFrom: {secretKeyRef: {name: account-service-database, key: FIREMUD_POSTGRES_USERNAME}}
+            - name: FIREMUD_POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: account-service-database, key: FIREMUD_POSTGRES_PASSWORD}}
+            - {name: FIREMUD_REDIS_HOST, value: redis-cache}
+            - {name: FIREMUD_REDIS_PORT, value: "6380"}
+            - {name: FIREMUD_REDIS_USE_SSL, value: "true"}
+            - {name: FIREMUD_REDIS_CACHE_HOST, value: redis-cache}
+            - {name: FIREMUD_REDIS_CACHE_PORT, value: "6380"}
+            - {name: FIREMUD_REDIS_COORD_HOST, value: redis-coord}
+            - {name: FIREMUD_REDIS_COORD_PORT, value: "6380"}
+            - name: FIREMUD_REDIS_USERNAME
+              valueFrom: {secretKeyRef: {name: account-service-redis-cache, key: FIREMUD_REDIS_USERNAME}}
+            - name: FIREMUD_REDIS_PASSWORD
+              valueFrom: {secretKeyRef: {name: account-service-redis-cache, key: FIREMUD_REDIS_PASSWORD}}
+            - name: FIREMUD_JWT_VERIFIER_CONFIG
+              value: '{"algorithm":"RS256","jwksUri":"https://account-service.playable-dev.svc.cluster.local/.well-known/jwks.json","maxCacheAgeSeconds":60,"profiles":[{"audience":"control-ui","tokenProfile":"control-ui"},{"audience":"account-service","tokenProfile":"game-session-account-delegation"},{"audience":"player-bootstrap","tokenProfile":"player-bootstrap"}]}'
+            - name: FIREMUD_FIRST_WALK_COORDINATION_BINDING_ID
+              valueFrom: {configMapKeyRef: {name: playable-dev-coordination, key: bindingId}}
+            - {name: FIREMUD_AUTH_JWKS_PATH, value: /var/run/secrets/firemud/jwks/jwks.json}
+            - {name: FIREMUD_ACCOUNT_JWT_SIGNER_LIFECYCLE_ENABLED, value: "true"}
+            - name: FIREMUD_ACCOUNT_JWT_SIGNER_LIFECYCLE_POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            - name: FIREMUD_ACCOUNT_JWT_SIGNER_LIFECYCLE_POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - {name: FIREMUD_ACCOUNT_JWT_SIGNER_MATERIALIZATION_ENABLED, value: "true"}
+            - name: FIREMUD_ACCOUNT_JWT_SIGNER_MATERIALIZATION_PROTECTED_BINDING_PATH
+              value: /etc/firemud/account-jwt-materializer/binding.properties
+            - {name: FIREMUD_ACCOUNT_JWT_READINESS_VALIDATION_ENABLED, value: "true"}
+            - name: FIREMUD_ACCOUNT_JWT_READINESS_VALIDATION_PROTECTED_BINDING_PATH
+              value: /etc/firemud/account-jwt-readiness/binding.properties
+            - name: FIREMUD_ACCOUNT_PUBLIC_JWKS_API_BINDING_PATH
+              value: /etc/firemud/account-jwt-api/binding.json
+            - {name: FIREMUD_ACCOUNT_PUBLIC_JWKS_READ_ENABLED, value: "true"}
+            - {name: FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_ENABLED, value: "true"}
+            - {name: FIREMUD_ACCOUNT_CANONICAL_REALM_ADMISSION_ENABLED, value: "true"}
+            - {name: FIREMUD_ACCOUNT_ACTOR_STAGING_ELIGIBILITY_ENABLED, value: "true"}
+            - name: FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_URI
+              valueFrom: {secretKeyRef: {name: account-login-coordination, key: uri}}
+            - {name: FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_COMMAND_TIMEOUT_MILLIS, value: "1000"}
+            - {name: FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_REQUIRED_LOCAL_AOF_COUNT, value: "1"}
+            - {name: FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_REQUIRED_REPLICA_AOF_COUNT, value: "1"}
+            - {name: FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_ACKNOWLEDGEMENT_TIMEOUT_MILLIS, value: "1000"}
+            - {name: FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_REGISTRY_CLEANUP_MARGIN_MILLIS, value: "60000"}
+            - {name: FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_REQUEST_DIGEST_KEYRING_PATH, value: /run/firemud/first-walk/request-digest}
+            - {name: FIREMUD_ACCOUNT_RESPONSE_ENVELOPE_KEYRING_PATH, value: /run/firemud/first-walk/response-envelope}
+            - {name: FIREMUD_ACCOUNT_START_SESSION_OPERATOR_AUTHORIZATION_ENABLED, value: "true"}
+            - name: FIREMUD_ACCOUNT_START_SESSION_OPERATOR_AUTHORIZATION_RESPONSE_ENVELOPE_KEYRING_PATH
+              value: /run/firemud/first-walk/start-session-keyring
+            - {name: FIREMUD_ACCOUNT_START_SESSION_OPERATOR_AUTHORIZATION_REFERENCE_LIFETIME, value: PT1M}
+            - {name: FIREMUD_ACCOUNT_START_SESSION_OPERATOR_AUTHORIZATION_RESPONSE_RECOVERY_WINDOW, value: PT30S}
+            - {name: FIREMUD_ACCOUNT_START_SESSION_OPERATOR_AUTHORIZATION_FINGERPRINT_POST_EXPIRY_RETENTION, value: PT24H}
+            - name: FIREMUD_SERVICES_GAME_SESSION_SERVICE
+              value: game-session-service.playable-dev.svc.cluster.local:6565
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: redis-trust, mountPath: /opt/java/openjdk/lib/security/jssecacerts, subPath: truststore.p12, readOnly: true}
+            - {name: operator-ca, mountPath: /run/firemud/first-walk/operator, readOnly: true}
+            - {name: account-coordination, mountPath: /run/firemud/first-walk/account-coordination, readOnly: true}
+            - {name: control-ui-keyring, mountPath: /run/firemud/first-walk/control-ui-keyring, readOnly: true}
+            - {name: account-abuse-hmac, mountPath: /run/firemud/first-walk/account-abuse-hmac, readOnly: true}
+            - {name: account-abuse-cache, mountPath: /run/firemud/first-walk/account-abuse-cache, readOnly: true}
+            - {name: account-enrollment-policy, mountPath: /run/firemud/first-walk/account-enrollment-policy, readOnly: true}
+            - {name: coordination-binding, mountPath: /run/firemud/first-walk/coordination-binding, readOnly: true}
+            - {name: creator-terms, mountPath: /run/firemud/first-walk/creator-terms, readOnly: true}
+            - {name: start-session-fingerprint, mountPath: /run/firemud/first-walk/start-session-fingerprint, readOnly: true}
+            - {name: start-session-keyring, mountPath: /run/firemud/first-walk/start-session-keyring, readOnly: true}
+            - {name: request-digest, mountPath: /run/firemud/first-walk/request-digest, readOnly: true}
+            - {name: response-envelope, mountPath: /run/firemud/first-walk/response-envelope, readOnly: true}
+            # Root-owned copies, made by the protected-files container; Account can only read them.
+            - {name: protected-etc, mountPath: /etc/firemud, readOnly: true}
+            - {name: protected-token, mountPath: /var/run/secrets/firemud/account-jwt-api-token, readOnly: true}
+      volumes:
+        # Written only by the materializer; Account's public keys only by Account. Whole directories, or updates never arrive.
+        - {name: jwt-signing-keys, secret: {secretName: jwt-signing-keys, defaultMode: 0440}}
+        - {name: jwt-jwks, secret: null, configMap: {name: jwt-jwks}}
+        - {name: tmp, emptyDir: {}}
+        - {name: redis-trust, configMap: {name: playable-dev-redis-trust}}
+        - {name: operator-ca, configMap: {name: playable-dev-operator-ca}}
+        - {name: account-coordination, secret: {secretName: account-coordination, defaultMode: 0440}}
+        - name: control-ui-keyring
+          secret:
+            secretName: control-ui-keyring
+            defaultMode: 0440
+            items:
+              - {key: encryption, path: encryption/keyring}
+              - {key: request-mac, path: request-mac/keyring}
+        - {name: account-abuse-hmac, secret: {secretName: account-abuse-hmac, defaultMode: 0440}}
+        - {name: account-abuse-cache, secret: {secretName: account-abuse-cache, defaultMode: 0440}}
+        - {name: account-enrollment-policy, configMap: {name: account-enrollment-policy}}
+        - name: coordination-binding
+          configMap: {name: playable-dev-coordination, items: [{key: binding.json, path: binding.json}]}
+        - {name: creator-terms, configMap: {name: account-creator-terms}}
+        - name: start-session-fingerprint
+          secret:
+            secretName: account-first-walk-keys
+            defaultMode: 0440
+            items: [{key: start-session-fingerprint, path: key}]
+        - name: start-session-keyring
+          secret:
+            secretName: account-first-walk-keys
+            defaultMode: 0440
+            items: [{key: start-session-keyring, path: keyring}]
+        - name: request-digest
+          secret:
+            secretName: account-first-walk-keys
+            defaultMode: 0440
+            items: [{key: request-digest, path: keyring}]
+        - name: response-envelope
+          secret:
+            secretName: account-first-walk-keys
+            defaultMode: 0440
+            items: [{key: response-envelope, path: keyring}]
+        - {name: protected-etc, emptyDir: {medium: Memory}}
+        - {name: protected-token, emptyDir: {medium: Memory}}
+        - {name: protected-files, configMap: {name: playable-dev-protected-files}}
+        - {name: account-trust, configMap: {name: playable-dev-account-trust, optional: true}}
+        - {name: account-readiness, configMap: {name: playable-dev-account-readiness, optional: true}}
+        - name: account-kubernetes-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: https://kubernetes.default.svc.cluster.local
+                  expirationSeconds: 3600
+                  path: token
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: automation-scripting-service
+  namespace: firemud
+spec:
+  template:
+    spec:
+      containers:
+        - name: automation-scripting-service
+          envFrom:
+            - configMapRef: {name: firemud-config}
+            - secretRef: {name: automation-scripting-service-database}
+            - secretRef: {name: automation-scripting-service-redis-cache}
+          env:
+            - name: SERVICE_SCHEMA
+              value: automation_scripting_service
+            - name: FIREMUD_FIRST_WALK_ENABLED
+              value: "true"
+            - name: FIREMUD_FIRST_WALK_POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          volumeMounts:
+            - {mountPath: /var/run/secrets/firemud/jwt, $patch: delete}
+            - {name: tmp, mountPath: /tmp}
+            - {name: redis-trust, mountPath: /opt/java/openjdk/lib/security/jssecacerts, subPath: truststore.p12, readOnly: true}
+      volumes:
+        - {name: jwt-signing-keys, $patch: delete}
+        - {name: tmp, emptyDir: {}}
+        - {name: redis-trust, configMap: {name: playable-dev-redis-trust}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: entity-management-service
+  namespace: firemud
+spec:
+  template:
+    spec:
+      containers:
+        - name: entity-management-service
+          envFrom:
+            - configMapRef: {name: firemud-config}
+            - secretRef: {name: entity-management-service-database}
+            - secretRef: {name: entity-management-service-redis-cache}
+          env:
+            - name: SERVICE_SCHEMA
+              value: entity_management_service
+            - name: FIREMUD_FIRST_WALK_ENABLED
+              value: "true"
+            - name: FIREMUD_FIRST_WALK_POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          volumeMounts:
+            - {mountPath: /var/run/secrets/firemud/jwt, $patch: delete}
+            - {name: tmp, mountPath: /tmp}
+            - {name: redis-trust, mountPath: /opt/java/openjdk/lib/security/jssecacerts, subPath: truststore.p12, readOnly: true}
+      volumes:
+        - {name: jwt-signing-keys, $patch: delete}
+        - {name: tmp, emptyDir: {}}
+        - {name: redis-trust, configMap: {name: playable-dev-redis-trust}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: game-design-service
+  namespace: firemud
+spec:
+  template:
+    spec:
+      containers:
+        - name: game-design-service
+          envFrom:
+            - configMapRef: {name: firemud-config}
+            - secretRef: {name: game-design-service-database}
+            - secretRef: {name: game-design-service-redis-cache}
+          env:
+            - name: SERVICE_SCHEMA
+              value: game_design_service
+            - name: FIREMUD_FIRST_WALK_ENABLED
+              value: "true"
+            - name: FIREMUD_FIRST_WALK_POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - name: FIREMUD_FIRST_WALK_PUBLIC_ASSET_ORIGIN
+              value: https://assets.playable-dev.invalid/assets
+            # There is no asset store here. Game Design needs these to start; using them can only fail.
+            - {name: ASSET_STORE_ENDPOINT, value: "https://assets.playable-dev.invalid"}
+            - {name: ASSET_STORE_REGION, value: none}
+            - {name: ASSET_STORE_BUCKET, value: none}
+            - {name: ASSET_STORE_ACCESSKEY, value: none}
+            - {name: ASSET_STORE_SECRETKEY, value: none}
+          volumeMounts:
+            - {mountPath: /var/run/secrets/firemud/jwt, $patch: delete}
+            - {name: tmp, mountPath: /tmp}
+            - {name: redis-trust, mountPath: /opt/java/openjdk/lib/security/jssecacerts, subPath: truststore.p12, readOnly: true}
+      volumes:
+        - {name: jwt-signing-keys, $patch: delete}
+        - {name: tmp, emptyDir: {}}
+        - {name: redis-trust, configMap: {name: playable-dev-redis-trust}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: game-logic-service
+  namespace: firemud
+spec:
+  template:
+    spec:
+      containers:
+        - name: game-logic-service
+          envFrom:
+            - configMapRef: {name: firemud-config}
+            - secretRef: {name: game-logic-service-database}
+            - secretRef: {name: game-logic-service-redis-cache}
+          env:
+            - name: SERVICE_SCHEMA
+              value: game_logic_service
+            - name: FIREMUD_FIRST_WALK_ENABLED
+              value: "true"
+            - name: FIREMUD_FIRST_WALK_POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          volumeMounts:
+            - {mountPath: /var/run/secrets/firemud/jwt, $patch: delete}
+            - {name: tmp, mountPath: /tmp}
+            - {name: redis-trust, mountPath: /opt/java/openjdk/lib/security/jssecacerts, subPath: truststore.p12, readOnly: true}
+      volumes:
+        - {name: jwt-signing-keys, $patch: delete}
+        - {name: tmp, emptyDir: {}}
+        - {name: redis-trust, configMap: {name: playable-dev-redis-trust}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: game-session-service
+  namespace: firemud
+spec:
+  template:
+    spec:
+      containers:
+        - name: game-session-service
+          envFrom: null
+          env:
+            - name: SERVICE_SCHEMA
+              value: game_session_service
+            - name: FIREMUD_FIRST_WALK_ENABLED
+              value: "true"
+            - {name: FIREMUD_FIRST_WALK_BROWSER_ENABLED, value: "true"}
+            - name: FIREMUD_FIRST_WALK_POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - name: FIREMUD_GAMEPLAY_AUTHENTICATED_LISTENER_ENABLED
+              value: "true"
+            - name: FIREMUD_GAMEPLAY_AUTHENTICATED_LISTENER_PORT
+              value: "8444"
+            # Written out, not taken with envFrom: Account refuses a validator whose settings it cannot read in full.
+            - {name: FIREMUD_AUTH_JWT_PROCESS_LOCAL, value: "true"}
+            - {name: MANAGEMENT_ENDPOINT_HEALTH_SHOWCOMPONENTS, value: always}
+            - {name: FIREMUD_POSTGRES_HOST, value: postgres}
+            - {name: FIREMUD_POSTGRES_PORT, value: "5432"}
+            - name: FIREMUD_POSTGRES_DATABASE
+              valueFrom: {secretKeyRef: {name: game-session-service-database, key: FIREMUD_POSTGRES_DATABASE}}
+            - name: FIREMUD_POSTGRES_USERNAME
+              valueFrom: {secretKeyRef: {name: game-session-service-database, key: FIREMUD_POSTGRES_USERNAME}}
+            - name: FIREMUD_POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: game-session-service-database, key: FIREMUD_POSTGRES_PASSWORD}}
+            - {name: FIREMUD_REDIS_HOST, value: redis-cache}
+            - {name: FIREMUD_REDIS_PORT, value: "6380"}
+            - {name: FIREMUD_REDIS_USE_SSL, value: "true"}
+            - {name: FIREMUD_REDIS_CACHE_HOST, value: redis-cache}
+            - {name: FIREMUD_REDIS_CACHE_PORT, value: "6380"}
+            - {name: FIREMUD_REDIS_COORD_HOST, value: redis-coord}
+            - {name: FIREMUD_REDIS_COORD_PORT, value: "6380"}
+            - name: FIREMUD_REDIS_USERNAME
+              valueFrom: {secretKeyRef: {name: game-session-service-redis-cache, key: FIREMUD_REDIS_USERNAME}}
+            - name: FIREMUD_REDIS_PASSWORD
+              valueFrom: {secretKeyRef: {name: game-session-service-redis-cache, key: FIREMUD_REDIS_PASSWORD}}
+            - name: FIREMUD_JWT_VERIFIER_CONFIG
+              value: '{"algorithm":"RS256","jwksUri":"https://account-service.playable-dev.svc.cluster.local/.well-known/jwks.json","maxCacheAgeSeconds":60,"profiles":[{"audience":"account-service","tokenProfile":"game-session-account-delegation"}]}'
+            - name: FIREMUD_FIRST_WALK_COORDINATION_BINDING_ID
+              valueFrom: {configMapKeyRef: {name: playable-dev-coordination, key: bindingId}}
+            - {name: FIREMUD_GAME_SESSION_ORDINARY_FIRST_WALK_ADMISSION_ENABLED, value: "true"}
+            - {name: FIREMUD_GAME_SESSION_AUTHENTICATED_GAMEPLAY_ENABLED, value: "true"}
+            - {name: FIREMUD_GAME_SESSION_ADMITTED_TEARDOWN_ENABLED, value: "true"}
+            - {name: FIREMUD_GAME_SESSION_ACCOUNT_PUBLIC_JWKS_ENABLED, value: "true"}
+            - {name: FIREMUD_GAME_SESSION_ACCOUNT_PUBLIC_JWKS_MAXIMUM_CACHE_AGE_MILLIS, value: "60000"}
+            - {name: FIREMUD_CANONICAL_GAMEPLAY_ROSTER_OWNER_READ_ENABLED, value: "true"}
+            - {name: FIREMUD_CANONICAL_GAME_INSTANCE_LAUNCH_ASSOCIATION_OWNER_READ_ENABLED, value: "true"}
+            - {name: FIREMUD_SERVICES_ACCOUNT_SERVICE, value: "account-service.playable-dev.svc.cluster.local:6565"}
+            - {name: FIREMUD_SERVICES_GAME_LOGIC_SERVICE, value: "game-logic-service.playable-dev.svc.cluster.local:6565"}
+            - {name: FIREMUD_SERVICES_AUTOMATION_SCRIPTING_SERVICE, value: "automation-scripting-service.playable-dev.svc.cluster.local:6565"}
+          volumeMounts:
+            - {mountPath: /var/run/secrets/firemud/jwt, $patch: delete}
+            - {name: tmp, mountPath: /tmp}
+            - {name: redis-trust, mountPath: /opt/java/openjdk/lib/security/jssecacerts, subPath: truststore.p12, readOnly: true}
+            - {name: operator-ca, mountPath: /run/firemud/first-walk/operator, readOnly: true}
+            - {name: pod-uid, mountPath: /run/firemud/first-walk/pod, readOnly: true}
+            # Account's signer proof and the player token check read these two fixed places.
+            - {name: pod-uid, mountPath: /var/run/secrets/firemud/pod-identity, readOnly: true}
+            - {name: jwt-jwks, mountPath: /var/run/secrets/firemud/jwks, readOnly: true}
+            - {name: game-session-coordination, mountPath: /run/firemud/first-walk/game-session-coordination, readOnly: true}
+            - {name: issuer-observer, mountPath: /run/firemud/first-walk/issuer-observer, readOnly: true}
+            - {name: connect-context-verification, mountPath: /run/firemud/first-walk/connect-context-verification, readOnly: true}
+      volumes:
+        - {name: jwt-signing-keys, $patch: delete}
+        - {name: tmp, emptyDir: {}}
+        - {name: redis-trust, configMap: {name: playable-dev-redis-trust}}
+        - {name: operator-ca, configMap: {name: playable-dev-operator-ca}}
+        - {name: pod-uid, downwardAPI: {defaultMode: 0444, items: [{path: uid, fieldRef: {fieldPath: metadata.uid}}]}}
+        - {name: jwt-jwks, configMap: {name: jwt-jwks, defaultMode: 0444}}
+        - {name: game-session-coordination, secret: {secretName: game-session-coordination, defaultMode: 0440}}
+        - {name: connect-context-verification, configMap: {name: connect-context-verification}}
+        # The install tool's private signer socket. The signing key never enters the cluster.
+        - {name: issuer-observer, hostPath: {path: /firemud-playable-dev/initial-account, type: Directory}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: world-management-service
+  namespace: firemud
+spec:
+  template:
+    spec:
+      containers:
+        - name: world-management-service
+          envFrom:
+            - configMapRef: {name: firemud-config}
+            - secretRef: {name: world-management-service-database}
+            - secretRef: {name: world-management-service-redis-cache}
+          env:
+            - name: SERVICE_SCHEMA
+              value: world_management_service
+            - name: FIREMUD_FIRST_WALK_ENABLED
+              value: "true"
+            - name: FIREMUD_FIRST_WALK_POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - name: FIREMUD_FIRST_WALK_CLUSTER_UID
+              valueFrom: {configMapKeyRef: {name: playable-dev-scope, key: clusterUid}}
+            - name: FIREMUD_FIRST_WALK_NAMESPACE_UID
+              valueFrom: {configMapKeyRef: {name: playable-dev-scope, key: namespaceUid}}
+            - name: FIREMUD_FIRST_WALK_GENERATION
+              valueFrom: {configMapKeyRef: {name: playable-dev-scope, key: generation}}
+            - name: FIREMUD_FIRST_WALK_TARGET_SHA256
+              valueFrom: {configMapKeyRef: {name: playable-dev-target, key: sha256}}
+            - name: FIREMUD_FIRST_WALK_WORLD_DEPLOYMENT_UID
+              value: set-by-install-tool
+            - name: FIREMUD_FIRST_WALK_WORLD_IMAGE
+              value: set-by-install-tool
+          volumeMounts:
+            - {mountPath: /var/run/secrets/firemud/jwt, $patch: delete}
+            - {name: tmp, mountPath: /tmp}
+            - {name: redis-trust, mountPath: /opt/java/openjdk/lib/security/jssecacerts, subPath: truststore.p12, readOnly: true}
+            - {name: first-walk-target, mountPath: /run/firemud/first-walk/target, readOnly: true}
+            - {name: operator-ca, mountPath: /run/firemud/first-walk/operator, readOnly: true}
+            - {name: pod-uid, mountPath: /run/firemud/first-walk/pod, readOnly: true}
+      volumes:
+        - {name: jwt-signing-keys, $patch: delete}
+        - {name: tmp, emptyDir: {}}
+        - {name: redis-trust, configMap: {name: playable-dev-redis-trust}}
+        - {name: first-walk-target, configMap: {name: playable-dev-target, items: [{key: target.json, path: target.json}]}}
+        - {name: operator-ca, configMap: {name: playable-dev-operator-ca}}
+        - {name: pod-uid, downwardAPI: {items: [{path: uid, fieldRef: {fieldPath: metadata.uid}}]}}

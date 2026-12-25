@@ -1,0 +1,119 @@
+# The ordinary first walk in one dedicated Kind cluster. Every Deployment starts at zero replicas and
+# only the install tool scales it; see dev-tools/hosted/account-bootstrap/first-walk/README.md.
+# Applying this overlay by hand starts nothing.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: playable-dev
+
+resources:
+  - ../../base
+  - storage.yaml
+  - backing.yaml
+  - network-policy.yaml
+  - account-access.yaml
+
+configMapGenerator:
+  - name: playable-dev-protected-files
+    files: [protected-files.sh]
+    options: {disableNameSuffixHash: true}
+
+patches:
+  - path: service-inputs.yaml
+  - path: ingress-inputs.yaml
+  - path: private-listeners.yaml
+  - target: {group: apps, version: v1, kind: Deployment, name: "(account|automation-scripting|entity-management|game-design|game-logic|game-session|world-management|tcp-proxy)-service|spring-cloud-gateway"}
+    patch: |-
+      - {op: add, path: /spec/replicas, value: 0}
+      - {op: add, path: /spec/strategy, value: {type: Recreate}}
+      - {op: add, path: /spec/template/spec/automountServiceAccountToken, value: false}
+      - {op: add, path: /spec/template/spec/enableServiceLinks, value: false}
+      - {op: replace, path: /spec/template/spec/containers/0/imagePullPolicy, value: Never}
+      - {op: replace, path: /spec/template/spec/containers/0/resources/limits, value: {cpu: "2", memory: 1Gi}}
+      - {op: replace, path: /spec/template/spec/containers/0/readinessProbe/httpGet/path, value: /actuator/health/firstWalk}
+      - {op: test, path: /spec/template/spec/containers/1/name, value: fluent-bit}
+      - {op: remove, path: /spec/template/spec/containers/1}
+  - target: {group: apps, version: v1, kind: Deployment, name: "(account|automation-scripting|entity-management|game-design|game-logic|game-session|world-management|tcp-proxy)-service|spring-cloud-gateway"}
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: any
+      spec:
+        template:
+          spec:
+            volumes:
+              - {name: varlog, $patch: delete}
+              - {name: containers, $patch: delete}
+  # Account must be reachable before its first signer exists; the tool waits for firstWalk by itself.
+  - target: {group: apps, version: v1, kind: Deployment, name: account-service}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/containers/0/readinessProbe/httpGet/path, value: /actuator/health/readiness}
+  - patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: firemud-config
+        namespace: firemud
+      data:
+        FIREMUD_POSTGRES_HOST: postgres
+        FIREMUD_REDIS_HOST: redis-cache
+        FIREMUD_REDIS_PORT: "6380"
+        FIREMUD_REDIS_USE_SSL: "true"
+        FIREMUD_REDIS_COORD_PORT: "6380"
+        FIREMUD_REDIS_CACHE_PORT: "6380"
+        # No service shares an HMAC key here: each process makes its own.
+        FIREMUD_AUTH_JWT_PROCESS_LOCAL: "true"
+        FIREMUD_AUTH_JWT_SECRET_PATH: null
+        # The probe path /actuator/health/firstWalk answers 404 without this.
+        MANAGEMENT_ENDPOINT_HEALTH_SHOWCOMPONENTS: always
+        FIREMUD_POSTGRES_DB: null
+        OTEL_ENDPOINT: null
+        FLUENT_ELASTICSEARCH_HOST: null
+        FLUENT_ELASTICSEARCH_PORT: null
+  # Not part of the first walk: the registration records their writers as absent.
+  - patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: logging-admin-service, namespace: firemud}
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata: {name: logging-admin-service, namespace: firemud}
+  - patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: social-groups-service, namespace: firemud}
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata: {name: social-groups-service, namespace: firemud}
+  # Production's port list does not cover the private listeners; network-policy.yaml replaces it.
+  - patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: {name: internal-services, namespace: firemud}
+  - patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: {name: internal-services-egress, namespace: firemud}
+  - patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: {name: spring-cloud-gateway-ingress, namespace: firemud}
+  - patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: {name: tcp-proxy-service-egress, namespace: firemud}
+  # Players reach these two only through a loopback port-forward.
+  - target: {version: v1, kind: Service, name: "tcp-proxy-service|spring-cloud-gateway"}
+    patch: |-
+      - {op: replace, path: /spec/type, value: ClusterIP}
