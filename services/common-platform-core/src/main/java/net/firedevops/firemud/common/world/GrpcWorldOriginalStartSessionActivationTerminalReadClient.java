@@ -74,10 +74,10 @@ public final class GrpcWorldOriginalStartSessionActivationTerminalReadClient
     }
     Objects.requireNonNull(input, "World terminal read input required");
     input.requireTargetNamespace(workloadNamespace);
+    var world = requireStub().withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
     var request =
         WorldOriginalStartSessionActivationTerminalReadGrpcCodec.toRequest(
             input, workloadNamespace);
-    var world = requireStub().withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
     var response =
         resolveExpired
             ? world.resolveExpiredOriginalStartSessionActivation(request)

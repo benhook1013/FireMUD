@@ -20,7 +20,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * WorldRuntimeInstallationRegistry}: neither reads the other's rows.
  *
  * <p>The install tool must revoke before it changes anything, and only a newer registration makes
- * the installation current again. A registration serves only the World process it was observed for.
+ * the installation current again. A registration serves only the World Pod it was observed for.
  */
 public final class WorldFirstWalkInstallationRegistry {
   private static final String TABLE = "world_first_walk_installation_registration";
@@ -173,7 +173,13 @@ public final class WorldFirstWalkInstallationRegistry {
     requireInstance(gameInstanceId);
     WorldRuntimeInstallationRegistry.registryStorage(() ->
         read.execute(status -> {
-          requireThisProcess(unrevoked());
+          // An instance that another installation started could never use the protection.
+          boolean started =
+              dsl.fetchExists(
+                  dsl.selectOne()
+                      .from("world_first_walk_instance_snapshot")
+                      .where("canonical_game_instance_id = ?", gameInstanceId));
+          requireThisProcess(started ? currentForInstance(gameInstanceId) : unrevoked());
           var mode =
               dsl.fetchOne(
                   "SELECT launch_mode FROM world_runtime_instance_launch_mode"
@@ -227,20 +233,24 @@ public final class WorldFirstWalkInstallationRegistry {
         || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
       throw new IllegalStateException("First-walk read requires the owner snapshot");
     }
-    return requireThisProcess(
-        dsl.fetchOptional(
-                "SELECT r.* FROM world_first_walk_instance_snapshot s JOIN "
-                    + TABLE
-                    + " origin ON origin.revision=s.registration_revision JOIN "
-                    + TABLE
-                    + " r ON r.target_namespace=origin.target_namespace"
-                    + " AND r.installation_id=origin.installation_id"
-                    + " AND r.cluster_uid=origin.cluster_uid"
-                    + " AND r.namespace_uid=origin.namespace_uid"
-                    + " AND r.revision>=origin.revision"
-                    + " WHERE s.canonical_game_instance_id=? AND r.revoked_at IS NULL",
-                gameInstanceId)
-            .map(WorldFirstWalkInstallationRegistry::registration));
+    return requireThisProcess(currentForInstance(gameInstanceId));
+  }
+
+  /** The unrevoked registration of the installation that started this instance. */
+  private Optional<Registration> currentForInstance(UUID gameInstanceId) {
+    return dsl.fetchOptional(
+            "SELECT r.* FROM world_first_walk_instance_snapshot s JOIN "
+                + TABLE
+                + " origin ON origin.revision=s.registration_revision JOIN "
+                + TABLE
+                + " r ON r.target_namespace=origin.target_namespace"
+                + " AND r.installation_id=origin.installation_id"
+                + " AND r.cluster_uid=origin.cluster_uid"
+                + " AND r.namespace_uid=origin.namespace_uid"
+                + " AND r.revision>=origin.revision"
+                + " WHERE s.canonical_game_instance_id=? AND r.revoked_at IS NULL",
+            gameInstanceId)
+        .map(WorldFirstWalkInstallationRegistry::registration);
   }
 
   private Optional<Registration> unrevoked() {

@@ -200,16 +200,8 @@ public final class WorldCanonicalInstancePreparationService {
           "Canonical World preparation has no authenticated Account participation verifier");
     }
     operationInput.requireMatches(input, input.gameSessionReadEvidence().targetNamespace());
-    if (settlement != null) {
-      // Account closes the participation as soon as this preparation commits, so a lost reply can
-      // never acquire it again. The retained operation is settled and read back instead, after the
-      // same authenticated Account and Game Session recovery reads as any other terminal read.
-      var retained = repository.readRetainedCommittedIdentity(input, operationInput);
-      if (retained.isPresent()) {
-        settlePrepared(retained.orElseThrow());
-        return repository.readCommittedResult(input, retained.orElseThrow());
-      }
-    }
+    var earlier = settleRetained(input, operationInput);
+    if (earlier.isPresent()) return earlier.orElseThrow();
     // This candidate only skips preflight, never Account authentication or the exact retained read.
     if (!repository.hasRetainedCommittedCandidate(input, operationInput)) {
       if (firstWalkRegistry != null) {
@@ -219,10 +211,16 @@ public final class WorldCanonicalInstancePreparationService {
         installationRegistry.preflightLaunchOwners(input.canonicalGameInstanceId());
       }
     }
-    HeldCommitAuthority held =
-        Objects.requireNonNull(
-            originalOperationVerifier.verifyAndHold(input, operationInput),
-            "Canonical preparation verifier returned no held commit authority");
+    final HeldCommitAuthority held;
+    try {
+      held =
+          Objects.requireNonNull(
+              originalOperationVerifier.verifyAndHold(input, operationInput),
+              "Canonical preparation verifier returned no held commit authority");
+    } catch (RuntimeException refused) {
+      // The same preparation may have committed and settled since the first look.
+      return settleRetained(input, operationInput).orElseThrow(() -> refused);
+    }
     final WorldCanonicalInstanceExecutionIdentity identity;
     final Result prepared;
     try (held) {
@@ -250,6 +248,23 @@ public final class WorldCanonicalInstancePreparationService {
       settlePrepared(identity);
     }
     return prepared;
+  }
+
+  /**
+   * Account closes the participation as soon as this preparation commits, so a repeat can never
+   * acquire it again. The retained operation is settled and read back instead, after the same
+   * authenticated Account and Game Session recovery reads as any other terminal read.
+   */
+  private Optional<Result> settleRetained(
+      Input input,
+      WorldCanonicalInstancePreparation.OriginalStartSessionOperationInput operationInput) {
+    if (settlement == null) return Optional.empty();
+    return repository
+        .readRetainedCommittedIdentity(input, operationInput)
+        .map(identity -> {
+          settlePrepared(identity);
+          return repository.readCommittedResult(input, identity);
+        });
   }
 
   private void settlePrepared(WorldCanonicalInstanceExecutionIdentity identity) {
