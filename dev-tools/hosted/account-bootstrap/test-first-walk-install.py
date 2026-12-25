@@ -1707,7 +1707,8 @@ class ScriptedWorld:
 class WalkingProofTest(unittest.TestCase):
     def walk(self, world, restart=lambda: None, first_walk=True):
         return proof.walking_proof(None, SimpleNamespace(password=lambda _n: "secret"), restart, first_walk=first_walk,
-                                   telnet=world.telnet, websocket=world.websocket)
+                                   telnet=world.telnet, websocket=world.websocket,
+                                   sleep=lambda seconds: world.lines.append(f"WAIT {seconds}"))
 
     def test_telnet_then_websocket_then_restart(self):
         world, restarts = ScriptedWorld(), []
@@ -1716,6 +1717,7 @@ class WalkingProofTest(unittest.TestCase):
         self.assertEqual(sessions[0]["rooms"], [layout.START_ROOM, layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
         self.assertEqual(world.lines.count("LOGIN"), 2)
         self.assertEqual(world.lines[-1], "LOGOUT")
+        self.assertEqual(world.lines[restarts[0]:][:2], ["WAIT 60", "LOGIN"])
         self.assertEqual(world.lines[:8], [
             "LOGIN", "WORLDS", "REALMS school-and-forest", "JOIN school-and-forest", "PLAY school-and-forest", "LOOK",
             "MOVE EAST", "LOOK"])
