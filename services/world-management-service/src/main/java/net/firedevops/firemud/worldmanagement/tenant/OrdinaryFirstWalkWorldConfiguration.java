@@ -316,7 +316,7 @@ class OrdinaryFirstWalkWorldConfiguration {
                 registry,
                 owners,
                 workload.tls(),
-                new GrpcChannelFactory()));
+                workload.channels()));
     listeners.add(
         OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
             true,
