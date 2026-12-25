@@ -8,7 +8,6 @@ import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
-import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
@@ -88,7 +87,7 @@ class OrdinaryFirstWalkEntityConfiguration {
       MeterRegistry meters)
       throws IOException {
     var tls = workload.tls();
-    var channels = new GrpcChannelFactory();
+    var channels = workload.channels();
     var account = new ServiceEndpointsProperties();
     account.setAccountService(FirstWalkWorkload.endpoint(ACCOUNT, 6565));
     var gameSession = new ServiceEndpointsProperties();

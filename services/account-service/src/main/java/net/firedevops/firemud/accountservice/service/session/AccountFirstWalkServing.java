@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.service.session;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.Executors;
@@ -18,10 +19,11 @@ import org.slf4j.LoggerFactory;
  */
 final class AccountFirstWalkServing implements AutoCloseable {
   private static final Logger LOGGER = LoggerFactory.getLogger(AccountFirstWalkServing.class);
-  private static final long SWEEP_SECONDS = 15L;
+  private static final Duration SWEEP_INTERVAL = Duration.ofSeconds(15);
   private final BooleanSupplier signerActive;
   private final FirstWalkListeners listeners;
   private final UnaryOperator<UUID> expired;
+  private final Duration sweepInterval;
   private UUID after = new UUID(0L, 0L);
   private final ScheduledExecutorService watch =
       Executors.newSingleThreadScheduledExecutor(
@@ -34,6 +36,15 @@ final class AccountFirstWalkServing implements AutoCloseable {
    */
   AccountFirstWalkServing(
       BooleanSupplier signerActive, FirstWalkListeners listeners, UnaryOperator<UUID> expired) {
+    this(signerActive, listeners, expired, SWEEP_INTERVAL);
+  }
+
+  AccountFirstWalkServing(
+      BooleanSupplier signerActive,
+      FirstWalkListeners listeners,
+      UnaryOperator<UUID> expired,
+      Duration sweepInterval) {
+    this.sweepInterval = Objects.requireNonNull(sweepInterval);
     this.signerActive = Objects.requireNonNull(signerActive);
     this.listeners = Objects.requireNonNull(listeners);
     this.expired = Objects.requireNonNull(expired);
@@ -54,7 +65,8 @@ final class AccountFirstWalkServing implements AutoCloseable {
       return;
     }
     // A target settles through these listeners, so expired holds are swept only once they serve.
-    watch.scheduleWithFixedDelay(this::settleExpired, 0, SWEEP_SECONDS, TimeUnit.SECONDS);
+    watch.scheduleWithFixedDelay(
+        this::settleExpired, 0, sweepInterval.toMillis(), TimeUnit.MILLISECONDS);
   }
 
   private void settleExpired() {

@@ -9,7 +9,6 @@ import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.BlockingGrpcStubCustomizer;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
-import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
@@ -89,7 +88,7 @@ class OrdinaryFirstWalkGameSessionConfiguration {
             account(FirstWalkPorts.ACCOUNT_LAUNCH_PROTECTION),
             account(6565)),
         workload.tls(),
-        new GrpcChannelFactory());
+        workload.channels());
   }
 
   @Bean(destroyMethod = "close")
@@ -121,7 +120,7 @@ class OrdinaryFirstWalkGameSessionConfiguration {
               transactions,
               launches.attempts()));
       var tls = workload.tls();
-      var channels = new GrpcChannelFactory();
+      var channels = workload.channels();
       listeners.add(
           OrdinaryFirstWalkLaunchOperatorRpcRegistration.createUnstarted(
               true,
@@ -186,7 +185,8 @@ class OrdinaryFirstWalkGameSessionConfiguration {
             workload.metrics(),
             workload.tracing()));
     var custody =
-        new GrpcChannelFactory()
+        workload
+            .channels()
             .buildChannelWithoutRetries(
                 FirstWalkWorkload.endpoint(ACCOUNT, FirstWalkPorts.ACCOUNT_OPERATOR_CUSTODY),
                 FirstWalkPorts.ACCOUNT_OPERATOR_CUSTODY,

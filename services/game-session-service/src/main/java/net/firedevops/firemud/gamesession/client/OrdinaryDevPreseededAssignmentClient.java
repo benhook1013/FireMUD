@@ -62,6 +62,11 @@ public final class OrdinaryDevPreseededAssignmentClient
     return endpoints.getEntityManagementService();
   }
 
+  @Override
+  protected boolean channelRetriesEnabled() {
+    return false;
+  }
+
   /** There is no public fallback: the private Entity listener must be configured. */
   @Override
   protected String defaultTarget() {

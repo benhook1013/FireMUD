@@ -3,6 +3,8 @@ package net.firedevops.firemud.common.firstwalk;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import io.grpc.Server;
 import java.io.IOException;
@@ -134,6 +136,26 @@ class FirstWalkWorkloadTest {
               throw new IOException("bind");
             }))
         .hasMessage("bind");
+    assertThat(closed).containsExactly("second", "first");
+  }
+
+  @Test
+  void aPortThatCannotBeBoundStopsTheListenersAlreadyServing() throws Exception {
+    var closed = new ArrayList<String>();
+    var serving = mock(Server.class);
+    var occupied = mock(Server.class);
+    when(occupied.start()).thenThrow(new IOException("port in use"));
+    assertThatThrownBy(() ->
+            FirstWalkListeners.start(listeners -> {
+              listeners.own(() -> closed.add("first"));
+              listeners.own(() -> closed.add("second"));
+              listeners.add(serving);
+              listeners.add(occupied);
+            }))
+        .hasMessage("port in use");
+    verify(serving).start();
+    verify(serving).shutdownNow();
+    verify(occupied).shutdownNow();
     assertThat(closed).containsExactly("second", "first");
   }
 

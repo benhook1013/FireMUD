@@ -137,8 +137,9 @@ class OrdinaryDevAssignmentOperatorOwnerTest {
   }
 
   @Test
-  void settledOrderReplaysWithoutAnotherDispatch() {
+  void settledOrderReplaysWithoutAnotherDispatchEvenAfterItsTargetMoved() {
     var settled = result(Outcome.COMMITTED, character);
+    when(target.canonicalGameInstanceId()).thenReturn(UUID.randomUUID());
     when(custody.read(operation)).thenReturn(settled);
     assertThat(owner.assign(operation)).isEqualTo(settled);
     verify(entity, never()).assign(any());
