@@ -1,5 +1,6 @@
 package net.firedevops.firemud.springcloudgateway.connecttoken;
 
+import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
@@ -16,6 +17,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract.Readiness;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract.State;
@@ -87,22 +89,24 @@ public final class ConnectTokenReplayOwner {
   public Consumption consume(GameplayConnectToken.Verified token) {
     var jti = UUID.fromString(token.source().connectTokenJti());
     try (var redis = pinned()) {
-      long result =
-          redis.run(
-              ConnectTokenReplayScripts.CONSUME,
-              List.of(
-                  GatewayConnectTokenReplayContract.READINESS_KEY,
-                  GatewayConnectTokenReplayContract.replayKey(jti),
-                  GatewayConnectTokenReplayContract.denyKey(jti)),
-              token.source().replayAdmissionFence(),
-              Long.toString(token.issuedAtSeconds()),
-              Long.toString(token.markerExpiresAtMillis(settings.clockSkewMillis())),
-              redis.runId);
-      if (result == 0L) return Consumption.REPLAYED;
-      if (result == -1L) return Consumption.REVOKED;
-      if (result != 1L) throw new ReplayUnavailableException("consume_reply");
-      acknowledgeOrQuarantine(redis);
-      return Consumption.CONSUMED;
+      return certainOrQuarantined(() -> {
+        long result =
+            redis.run(
+                ConnectTokenReplayScripts.CONSUME,
+                List.of(
+                    GatewayConnectTokenReplayContract.READINESS_KEY,
+                    GatewayConnectTokenReplayContract.replayKey(jti),
+                    GatewayConnectTokenReplayContract.denyKey(jti)),
+                token.source().replayAdmissionFence(),
+                Long.toString(token.issuedAtSeconds()),
+                Long.toString(token.markerExpiresAtMillis(settings.clockSkewMillis())),
+                redis.runId);
+        if (result == 0L) return Consumption.REPLAYED;
+        if (result == -1L) return Consumption.REVOKED;
+        if (result != 1L) throw new UncertainWriteException("consume_reply");
+        redis.acknowledge();
+        return Consumption.CONSUMED;
+      });
     }
   }
 
@@ -110,13 +114,16 @@ public final class ConnectTokenReplayOwner {
   public void revoke(GameplayConnectToken.Verified token) {
     var jti = UUID.fromString(token.source().connectTokenJti());
     try (var redis = pinned()) {
-      long result =
-          redis.run(
-              ConnectTokenReplayScripts.REVOKE,
-              List.of(GatewayConnectTokenReplayContract.denyKey(jti)),
-              Long.toString(token.markerExpiresAtMillis(settings.clockSkewMillis())));
-      if (result != 1L && result != 0L) throw new ReplayUnavailableException("revoke_reply");
-      acknowledgeOrQuarantine(redis);
+      certainOrQuarantined(() -> {
+        long result =
+            redis.run(
+                ConnectTokenReplayScripts.REVOKE,
+                List.of(GatewayConnectTokenReplayContract.denyKey(jti)),
+                Long.toString(token.markerExpiresAtMillis(settings.clockSkewMillis())));
+        if (result != 1L && result != 0L) throw new UncertainWriteException("revoke_reply");
+        redis.acknowledge();
+        return result;
+      });
     }
   }
 
@@ -179,16 +186,19 @@ public final class ConnectTokenReplayOwner {
           || redis.commands.exists(keys.get(1)) != 0L) {
         throw new ReplayUnavailableException("probe_evidence");
       }
-      if (redis.run(
-              ConnectTokenReplayScripts.REOPEN,
-              List.of(GatewayConnectTokenReplayContract.READINESS_KEY),
-              fence,
-              redis.runId)
-          != 1L) {
-        throw new ReopenRefusedException("the quarantine changed");
-      }
-      redis.acknowledge();
-      var opened = redis.requireReadiness();
+      var opened =
+          certainOrQuarantined(() -> {
+            if (redis.run(
+                    ConnectTokenReplayScripts.REOPEN,
+                    List.of(GatewayConnectTokenReplayContract.READINESS_KEY),
+                    fence,
+                    redis.runId)
+                != 1L) {
+              throw new ReopenRefusedException("the quarantine changed");
+            }
+            redis.acknowledge();
+            return redis.requireReadiness();
+          });
       metrics
           .counter("gateway.connect_token.replay_quarantine_exits_total", "outcome", "reopened")
           .increment();
@@ -206,14 +216,15 @@ public final class ConnectTokenReplayOwner {
     }
   }
 
-  private void acknowledgeOrQuarantine(Pinned redis) {
+  /** Runs one write and its acknowledgement; losing either answer starts a new quarantine. */
+  private <T> T certainOrQuarantined(Supplier<T> write) {
     try {
-      redis.acknowledge();
-    } catch (RuntimeException uncertain) {
+      return write.get();
+    } catch (UncertainWriteException uncertain) {
       // A write that may not survive ends continuity for every token under this fence.
       try (var fresh = pinned()) {
         fresh.quarantine(
-            fresh.readiness().map(Readiness::replayAdmissionFence), "acknowledgement_failed");
+            fresh.readiness().map(Readiness::replayAdmissionFence), "write_uncertain");
       } catch (RuntimeException unreachable) {
         uncertain.addSuppressed(unreachable);
       }
@@ -262,13 +273,17 @@ public final class ConnectTokenReplayOwner {
                 keys.toArray(String[]::new),
                 arguments);
         if (result != null) return result;
+      } catch (RedisCommandExecutionException refused) {
+        // Redis answered: every script writes last, so nothing was written.
+        LOG.warn("Connect-token replay script={} was refused", script.scriptId());
+        throw new ReplayUnavailableException("script_refused");
       } catch (RuntimeException failure) {
         LOG.warn(
             "Connect-token replay script={} failed type={}",
             script.scriptId(),
             failure.getClass().getSimpleName());
       }
-      throw new ReplayUnavailableException("script_failed");
+      throw new UncertainWriteException("script_failed");
     }
 
     /** {@code WAITAOF} on this connection, accepted only as exactly two sufficient counts. */
@@ -284,7 +299,7 @@ public final class ConnectTokenReplayOwner {
                     .add(settings.requiredReplicaAofCount())
                     .add(settings.acknowledgementTimeoutMillis()));
       } catch (RuntimeException failure) {
-        throw new ReplayUnavailableException("acknowledgement_failed");
+        throw new UncertainWriteException("acknowledgement_failed");
       }
       if (counts == null
           || counts.size() != 2
@@ -292,7 +307,7 @@ public final class ConnectTokenReplayOwner {
           || !(counts.get(1) instanceof Long replicas)
           || local < 1L
           || replicas < settings.requiredReplicaAofCount()) {
-        throw new ReplayUnavailableException("acknowledgement_below_threshold");
+        throw new UncertainWriteException("acknowledgement_below_threshold");
       }
     }
 
@@ -380,9 +395,16 @@ public final class ConnectTokenReplayOwner {
   }
 
   /** The replay state cannot be proved, so no token is admitted. */
-  public static final class ReplayUnavailableException extends RuntimeException {
+  public static class ReplayUnavailableException extends RuntimeException {
     ReplayUnavailableException(String reason) {
       super("Connect-token replay protection unavailable: " + reason);
+    }
+  }
+
+  /** A write whose result or durability is unknown. */
+  private static final class UncertainWriteException extends ReplayUnavailableException {
+    UncertainWriteException(String reason) {
+      super(reason);
     }
   }
 

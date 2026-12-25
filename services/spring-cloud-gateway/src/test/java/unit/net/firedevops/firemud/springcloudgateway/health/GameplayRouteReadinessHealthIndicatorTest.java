@@ -2,6 +2,8 @@ package net.firedevops.firemud.springcloudgateway.health;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertIterableEquals;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.List;
@@ -39,6 +41,16 @@ class GameplayRouteReadinessHealthIndicatorTest {
         "Canonical Account connect-context production, shared replay fencing, and dedicated "
             + "Gateway signing keys are not qualified, or the replay quarantine is still in force",
         gameplayRoute.get("reason"));
+  }
+
+  @Test
+  void readinessFollowsTheConnectTokenMonitor() {
+    var monitor = mock(ConnectTokenAdmissionMonitor.class);
+    var indicator = new GameplayRouteReadinessHealthIndicator(tracker(), monitor);
+
+    assertEquals(Status.OUT_OF_SERVICE, indicator.health().getStatus());
+    when(monitor.open()).thenReturn(true);
+    assertEquals(Status.UP, indicator.health().getStatus());
   }
 
   private static ReadinessTransitionTracker tracker() {

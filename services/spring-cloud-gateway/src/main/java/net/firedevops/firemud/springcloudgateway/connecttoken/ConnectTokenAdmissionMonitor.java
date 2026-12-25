@@ -73,7 +73,8 @@ public final class ConnectTokenAdmissionMonitor implements AutoCloseable {
 
   /** Whether a browser with a good token would be admitted now. */
   public boolean open() {
-    return keys != null && state == State.OPEN;
+    var current = keys;
+    return current != null && current.isUsable() && state == State.OPEN;
   }
 
   void refresh() {

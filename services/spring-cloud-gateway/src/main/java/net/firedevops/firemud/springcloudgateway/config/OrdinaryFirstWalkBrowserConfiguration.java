@@ -49,7 +49,8 @@ class OrdinaryFirstWalkBrowserConfiguration {
   private static final int REQUIRED_REPLICAS = 1;
 
   @Bean(destroyMethod = "close")
-  GatewayCoordinationConnections gatewayCoordinationConnections(FirstWalkWorkload workload) {
+  GatewayCoordinationConnections gatewayCoordinationConnections(
+      FirstWalkWorkload workload, Environment environment) {
     var user = GatewayConnectTokenReplayContract.PRINCIPAL;
     var password = workload.password(COORDINATION_MOUNT, user);
     try {
@@ -59,7 +60,9 @@ class OrdinaryFirstWalkBrowserConfiguration {
               .withSsl(true)
               .withVerifyPeer(true)
               .withDatabase(0)
-              .withTimeout(Duration.ofSeconds(2))
+              // Longer than WAITAOF itself may wait, so its own answer always arrives first.
+              .withTimeout(
+                  Duration.ofSeconds(2).plusMillis(acknowledgementTimeoutMillis(environment)))
               .withAuthentication(RedisCredentialsProvider.from(() -> credentials))
               .build();
       return new GatewayCoordinationConnections(
@@ -81,8 +84,7 @@ class OrdinaryFirstWalkBrowserConfiguration {
             environment.getProperty(GATEWAY + "replay-domain"),
             clockSkewMillis(environment),
             REQUIRED_REPLICAS,
-            environment.getProperty(
-                GATEWAY + "replay-consume-ack-timeout-ms", Integer.class, 1_000)),
+            acknowledgementTimeoutMillis(environment)),
         metrics);
   }
 
@@ -130,6 +132,11 @@ class OrdinaryFirstWalkBrowserConfiguration {
                 workload.keys(),
                 workload.operatorTrust(),
                 replay)));
+  }
+
+  private static int acknowledgementTimeoutMillis(Environment environment) {
+    return environment.getProperty(
+        GATEWAY + "replay-consume-ack-timeout-ms", Integer.class, 1_000);
   }
 
   private static int clockSkewMillis(Environment environment) {
