@@ -113,7 +113,8 @@ public final class AuthenticatedDirectTextSessions {
     private final AtomicReference<InstalledFixtureOriginalNewCandidate.Attempt> fixtureAttempt =
         new AtomicReference<>();
     // Guarded by the command monitor during borrowed LOGIN; lifecycle resets under write lock.
-    private boolean fixtureAttemptMayHaveEffects;
+    // Volatile also makes publication across those distinct locking paths explicit.
+    private volatile boolean fixtureAttemptMayHaveEffects;
     private volatile InitialGameplayLoginCredentialPresentation credentials;
     private volatile InitialGameplayLoginOwner.Outcome outcome;
     DirectTextWorldSelectionService.SelectionSnapshot menu;
