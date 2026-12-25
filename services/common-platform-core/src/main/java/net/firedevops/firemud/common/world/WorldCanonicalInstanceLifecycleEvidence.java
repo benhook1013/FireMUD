@@ -94,8 +94,11 @@ public record WorldCanonicalInstanceLifecycleEvidence(
           .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
           .build();
 
-  private static final RecentlyDecoded<ByteBuffer, WorldCanonicalInstanceLifecycleEvidence> RECENT =
-      new RecentlyDecoded<>();
+  private static final RecentlyDecoded<
+          RecentlyDecoded.Bytes, WorldCanonicalInstanceLifecycleEvidence>
+      RECENT = new RecentlyDecoded<>();
+  private static final RecentlyDecoded<WorldCanonicalInstanceLifecycleEvidence, byte[]>
+      RECENT_CANONICAL = new RecentlyDecoded<>();
 
   public WorldCanonicalInstanceLifecycleEvidence {
     Objects.requireNonNull(request, "request");
@@ -138,6 +141,10 @@ public record WorldCanonicalInstanceLifecycleEvidence(
 
   /** Closed canonical representation with the complete descriptor and separate attestation. */
   public byte[] canonicalBytes() {
+    return RECENT_CANONICAL.get(this, this::encode).clone();
+  }
+
+  private byte[] encode() {
     Map<String, Object> value = new LinkedHashMap<>();
     value.put("schema", SCHEMA);
     value.put("request", requestJson(request));
@@ -192,7 +199,7 @@ public record WorldCanonicalInstanceLifecycleEvidence(
               text(root, "graphSha256"),
               text(root, "preparationInputDigest"),
               parseOperationalRegionAssignments(root.get("operationalRegionAssignments")));
-      if (!Arrays.equals(stored, evidence.canonicalBytes())) {
+      if (!Arrays.equals(stored, evidence.encode())) {
         throw new IllegalArgumentException("World canonical lifecycle evidence is not canonical");
       }
       return evidence;

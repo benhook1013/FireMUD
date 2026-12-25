@@ -18,6 +18,7 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.entity.CanonicalPlayerCreatedRuntimeReferenceEvidence;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import net.firedevops.firemud.common.world.RoomTemplateRef;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
@@ -50,6 +51,9 @@ import tools.jackson.databind.node.ObjectNode;
 public final class WorldCanonicalInitialPlayerLocationRepository {
   private static final String REQUEST_SCHEMA = "world-canonical-initial-player-location-request/v1";
   private static final String RESULT_SCHEMA = "world-canonical-initial-player-location-result/v1";
+  private static final int MAX_REMEMBERED_REQUEST_BYTES = 1024 * 1024;
+  private static final RecentlyDecoded<Request, ParsedRequest> RECENT_REQUESTS =
+      new RecentlyDecoded<>();
   private static final Pattern SHA256 = Pattern.compile("[0-9a-f]{64}");
   private static final Pattern MACHINE_CODE = Pattern.compile("[A-Z][A-Z0-9_]{0,63}");
   private static final Set<String> REQUEST_FIELDS =
@@ -624,6 +628,10 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
       Result placement,
       ParsedRequest parsed,
       WorldCanonicalInstanceLifecycleEvidence currentLifecycle) {
+    // The query names its unique keys in join order. Searching every order of its twelve tables
+    // took
+    // up to 200 ms for each of the first ten reads of every pooled connection.
+    dsl.fetch("SELECT set_config('join_collapse_limit', '1', true)");
     var rows =
         dsl.fetch(
             INITIAL_REGION_MAPPING_SQL,
@@ -1220,7 +1228,16 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
         operationId);
   }
 
-  private ParsedRequest parseRequest(Request request) {
+  /** Every step of one PLAY sends the same retained request; its strict decode is kept. */
+  private static ParsedRequest parseRequest(Request request) {
+    if (request.requestBytes.length + request.originalLifecycleEvidenceBytes.length
+        > MAX_REMEMBERED_REQUEST_BYTES) {
+      return decodeRequest(request);
+    }
+    return RECENT_REQUESTS.get(request, () -> decodeRequest(request));
+  }
+
+  private static ParsedRequest decodeRequest(Request request) {
     if (!request.requestDigest().equals(prefixedDigest(request.requestBytes()))) {
       throw invalidEvidence("World initial-location request digest differs from its exact bytes");
     }
