@@ -37,7 +37,7 @@ class GameplayRouteReadinessHealthIndicatorTest {
     assertEquals("first-party admission", gameplayRoute.get("target"));
     assertEquals(
         "Canonical Account connect-context production, shared replay fencing, and dedicated "
-            + "Gateway signing keys are not qualified",
+            + "Gateway signing keys are not qualified, or the replay quarantine is still in force",
         gameplayRoute.get("reason"));
   }
 

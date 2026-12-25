@@ -30,6 +30,7 @@ dependencies {
     testImplementation(libs.spring.boot.starter.websocket)
     testImplementation(libs.spring.boot.starter.webflux)
     testImplementation(libs.h2)
+    testImplementation(libs.testcontainers.junit.jupiter)
     testRuntimeOnly("io.grpc:grpc-netty:${libs.versions.grpc.get()}")
 }
 
