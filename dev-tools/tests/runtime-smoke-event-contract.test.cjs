@@ -100,20 +100,24 @@ test('a develop PR holds Smoke until its event carries run-smoke', async () => {
   assert.equal(evaluate(gateName, event('synchronize', 'develop'), heldNeeds), 'Smoke waiting for review close');
 });
 
-test('a held run never replaces a newer Smoke result', async () => {
-  const script = gate.split('- name: Report Smoke waiting for review close\n')[1].split('          script: |\n')[1]
-    .split('\n      - ')[0];
-  const fn = new (Object.getPrototypeOf(async function () {}).constructor)('context', 'github', script);
-  const run = async (statuses) => {
+test('only the newest run keeps the PR Smoke status', async () => {
+  const run = async (step, statuses) => {
+    const script = gate.split(`- name: ${step}\n`)[1].split('          script: |\n')[1].split(/\n\n? {2,6}\S/)[0];
+    const fn = new (Object.getPrototypeOf(async function () {}).constructor)('context', 'github', 'process', script);
     const posted = [];
-    await fn({ repo: {}, payload: { pull_request: { head: { sha: 'head' }, updated_at: '2026-01-01T10:00:00Z' } } },
+    await fn({ runId: 20, serverUrl: 'https://host', repo: { owner: 'o', repo: 'r' },
+      payload: { pull_request: { head: { sha: 'head' } } } },
       { rest: { repos: { listCommitStatusesForRef: async () => ({ data: statuses }),
-        createCommitStatus: async (status) => posted.push(status.state) } } });
+        createCommitStatus: async (status) => posted.push(status.state) } } }, { env: { SMOKE_STATE: 'success' } });
     return posted;
   };
-  const status = (created_at, context = 'PR Smoke') => ({ context, created_at });
-  assert.deepEqual(await run([status('2026-01-01T10:40:00Z')]), []);
-  assert.deepEqual(await run([status('2026-01-01T09:00:00Z'), status('2026-01-01T10:40:00Z', 'Other')]), ['pending']);
+  const status = (runId, context = 'PR Smoke') => ({ context, target_url: `https://host/o/r/actions/runs/${runId}` });
+  for (const [step, state] of [['Report Smoke waiting for review close', 'pending'], ['Report develop PR Smoke result', 'success']]) {
+    // The label's own run finished first, or a retarget started a newer held run.
+    assert.deepEqual(await run(step, [status(30)]), []);
+    // An older run may have tested another base of the same head.
+    assert.deepEqual(await run(step, [status(10), status(30, 'Other')]), [state]);
+  }
 });
 
 test('a develop refresh is held without preview:priority', () => {

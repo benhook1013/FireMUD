@@ -702,8 +702,8 @@ jobs:
                   const failed = step("Record failed installed PR Smoke")?.conclusion === "success";
                   const completed = Date.parse(step("Run credential-free full-stack smoke")?.completed_at);
                   if (!Number.isFinite(completed) || failed !== (job.conclusion === "failure")) return giveUp(`run ${run.id} Smoke outcome is unclear`);
-                  // One failed transport fails the merge.
-                  if (!verdict || (failed && !verdict.failed)) verdict = {run, completed, failed};
+                  // One failed transport fails the merge; the last one to finish dates the verdict.
+                  verdict = {run, completed: Math.max(completed, verdict?.completed ?? 0), failed: failed || Boolean(verdict?.failed)};
                 }
                 if (!verdict) continue;
                 if (!verdict.failed && jobs.some(job => job.conclusion !== "success")) return giveUp(`run ${run.id} has an unfinished transport`);
@@ -2493,12 +2493,14 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
-            const {head, updated_at: heldAt} = context.payload.pull_request;
-            // The label's own run can finish first; keep a result newer than this event.
+            const {head} = context.payload.pull_request;
+            // The newest run owns this status: the label's own run can finish before this one,
+            // while an older run may have tested another base.
             const {data: statuses} = await github.rest.repos.listCommitStatusesForRef({
               ...context.repo, ref: head.sha, per_page: 100,
             });
-            if (statuses.some((status) => status.context === "PR Smoke" && status.created_at > heldAt)) return;
+            const runOf = (status) => Number(status.target_url?.match(/\/actions\/runs\/([0-9]+)$/)?.[1] ?? 0);
+            if (statuses.some((status) => status.context === "PR Smoke" && runOf(status) > context.runId)) return;
             await github.rest.repos.createCommitStatus({
               ...context.repo, sha: head.sha, context: "PR Smoke", state: "pending",
               target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
@@ -2529,8 +2531,15 @@ jobs:
           SMOKE_STATE: ${{ job.status == 'success' && 'success' || 'failure' }}
         with:
           script: |
+            const {head} = context.payload.pull_request;
+            // The newest run owns this status: a later event may have retargeted the PR.
+            const {data: statuses} = await github.rest.repos.listCommitStatusesForRef({
+              ...context.repo, ref: head.sha, per_page: 100,
+            });
+            const runOf = (status) => Number(status.target_url?.match(/\/actions\/runs\/([0-9]+)$/)?.[1] ?? 0);
+            if (statuses.some((status) => status.context === "PR Smoke" && runOf(status) > context.runId)) return;
             await github.rest.repos.createCommitStatus({
-              ...context.repo, sha: context.payload.pull_request.head.sha, context: "PR Smoke", state: process.env.SMOKE_STATE,
+              ...context.repo, sha: head.sha, context: "PR Smoke", state: process.env.SMOKE_STATE,
               target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
               description: "LOGIN, PLAY and LOOK on Telnet and WebSocket",
             });
