@@ -8,9 +8,11 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
 import java.security.interfaces.RSAPublicKey;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.AuthorityTuple;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.GameplayConnectSource;
@@ -21,6 +23,9 @@ class GameplayConnectTokenTest {
   private static final long ISSUED_AT = 1_800_000_000L;
   private static final long EXPIRES_AT = ISSUED_AT + GameplayConnectToken.MAX_LIFETIME_SECONDS;
   private static KeyPair keys;
+  private static final Function<String, RSAPublicKey> KEY =
+      ignored -> (RSAPublicKey) keys.getPublic();
+  private static Map<String, Object> claims;
   private static String token;
 
   @BeforeAll
@@ -51,22 +56,16 @@ class GameplayConnectTokenTest {
             null,
             null,
             EXPIRES_AT);
-    String input =
-        GameplayConnectToken.signingInput(
-            "account-key", GameplayConnectToken.claims(source, ISSUED_AT));
-    var signer = Signature.getInstance("SHA256withRSA");
-    signer.initSign(keys.getPrivate());
-    signer.update(input.getBytes(StandardCharsets.US_ASCII));
-    token = GameplayConnectToken.compact(input, signer.sign());
+    claims = GameplayConnectToken.claims(source, ISSUED_AT);
+    token = signed(claims);
   }
 
   @Test
   void aTokenEndsExactlyAtItsExpiryPlusTheSkew() {
     long end = EXPIRES_AT * 1_000L + 5_000L;
 
-    assertThat(verify(ignored -> (RSAPublicKey) keys.getPublic(), end - 1L).issuedAtSeconds())
-        .isEqualTo(ISSUED_AT);
-    assertThatThrownBy(() -> verify(ignored -> (RSAPublicKey) keys.getPublic(), end))
+    assertThat(verify(KEY, end - 1L).issuedAtSeconds()).isEqualTo(ISSUED_AT);
+    assertThatThrownBy(() -> verify(KEY, end))
         .isInstanceOf(GameplayConnectToken.ExpiredException.class);
   }
 
@@ -88,6 +87,40 @@ class GameplayConnectTokenTest {
     }
     assertThatThrownBy(() -> verify(ignored -> null, ISSUED_AT * 1_000L))
         .isInstanceOf(GameplayConnectToken.RejectedException.class);
+  }
+
+  @Test
+  void anotherSignatureOrAnyOtherClaimSetIsRejected() throws Exception {
+    int signature = token.lastIndexOf('.') + 1;
+    char first = token.charAt(signature);
+    assertRejected(
+        token.substring(0, signature)
+            + (first == 'A' ? 'B' : 'A')
+            + token.substring(signature + 1));
+    for (var changed :
+        List.<Consumer<Map<String, Object>>>of(
+            value -> value.remove("requestId"),
+            value -> value.put("scope", "admin"),
+            value -> value.put("iss", "someone-else"),
+            value -> value.put("aud", "firemud"))) {
+      var other = new HashMap<>(claims);
+      changed.accept(other);
+      assertRejected(signed(other));
+    }
+    assertThat(GameplayConnectToken.verify(signed(claims), KEY, ISSUED_AT * 1_000L, 0)).isNotNull();
+  }
+
+  private static void assertRejected(String compact) {
+    assertThatThrownBy(() -> GameplayConnectToken.verify(compact, KEY, ISSUED_AT * 1_000L, 0))
+        .isInstanceOf(GameplayConnectToken.RejectedException.class);
+  }
+
+  private static String signed(Map<String, Object> payload) throws Exception {
+    String input = GameplayConnectToken.signingInput("account-key", payload);
+    var signer = Signature.getInstance("SHA256withRSA");
+    signer.initSign(keys.getPrivate());
+    signer.update(input.getBytes(StandardCharsets.US_ASCII));
+    return GameplayConnectToken.compact(input, signer.sign());
   }
 
   private static GameplayConnectToken.Verified verify(
