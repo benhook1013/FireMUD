@@ -1900,13 +1900,14 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       throw new IllegalStateException("Custody does not serve the latest region installation");
     }
     requireOrdinaryMovementLedger(dsl, current);
-    // Nearly lapsed, then kept by custody renewal alone, as between two players.
+    // Nearly lapsed, then renewed as custody does between two players. Its own timer is covered by
+    // OrdinaryGameplayRegionCustodyTest.
     if (!redis.admin().pexpire(redisKey, 5_000L)) {
       throw new IllegalStateException("Fixture requires a live region grant to shorten");
     }
     leaseOwner.renewRegionGrant(current);
     if (redis.admin().pttl(redisKey) <= 20_000L) {
-      throw new IllegalStateException("Custody renewal did not extend the exact live grant");
+      throw new IllegalStateException("Region grant renewal did not extend the exact live grant");
     }
     var returned =
         custody.install(identity, current.transitionId, current.worldRequest, Long.MAX_VALUE);
