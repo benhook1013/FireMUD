@@ -115,10 +115,9 @@ public final class InstalledFixtureInitialAccountBarrier {
                 target.playableStateNamespaceId(),
                 clock,
                 operation);
+    // OPEN is retained target-scoped storage evidence. Its creation coordinates may belong
+    // to an earlier LOGIN; the current LOGIN was bound above, not by those historical fields.
     if (!(proof instanceof CanonicalGameplayAccountInitialOpenProof.CurrentOpen current)
-        || !original.requestId().equals(current.originalRequestId())
-        || !original.callerContextId().equals(current.originalCallerContextId())
-        || original.expectedAttemptFence() != current.originalAttemptFence()
         || !evidence.accountId().equals(current.accountId())
         || !target.canonicalTenantId().equals(current.tenantId())
         || !target.playableStateNamespaceId().equals(current.playableStateNamespaceId())

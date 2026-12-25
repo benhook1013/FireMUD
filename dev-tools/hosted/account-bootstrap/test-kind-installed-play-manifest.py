@@ -2682,30 +2682,42 @@ class NativeCurrentReadDeadlineTest(unittest.TestCase):
         import kind_serial_hold
 
         failure = RuntimeError("owner read failed")
-        finished = Event()
-        observed = []
+        started, release, finished, failing = Event(), Event(), Event(), Event()
 
         def successful_read():
             self.assertEqual(kind_serial_hold.current_read_seconds(9), 5)
-            finished.set()
-            return "partial-value"
+            started.set()
+            try:
+                self.assertTrue(release.wait(timeout=5))
+                return "partial-value"
+            finally:
+                finished.set()
 
         def failed_read():
             self.assertEqual(kind_serial_hold.current_read_seconds(9), 5)
-            observed.append(finished.wait(timeout=5))
+            self.assertTrue(started.wait(timeout=5))
+            failing.set()
             raise failure
 
         def serve(_connection, *, idle_seconds):
             self.assertEqual(idle_seconds, 4)
-            with self.assertRaises(RuntimeError) as caught:
-                kind_serial_hold.parallel_current_reads(
-                    account=successful_read, world=failed_read,
-                )
-            self.assertIs(caught.exception, failure)
+            # Observe the failing future first, so waiting for the still
+            # running sibling depends on the executor's cleanup contract.
+            kind_serial_hold.parallel_current_reads(world=failed_read, account=successful_read)
 
-        with patch.object(kind_serial_hold.time, "monotonic", return_value=5):
-            kind_serial_hold._serve_current(Mock(serve=serve), None, 4, 10)
-        self.assertEqual(observed, [True])
+        with patch.object(kind_serial_hold.time, "monotonic", return_value=5), ThreadPoolExecutor(max_workers=1) as caller:
+            result = caller.submit(kind_serial_hold._serve_current, Mock(serve=serve), None, 4, 10)
+            try:
+                self.assertTrue(failing.wait(timeout=5))
+                self.assertFalse(finished.is_set())
+                with self.assertRaises(TimeoutError):
+                    result.result(timeout=0.1)
+            finally:
+                release.set()
+            with self.assertRaises(RuntimeError) as caught:
+                result.result(timeout=5)
+            self.assertIs(caught.exception, failure)
+            self.assertTrue(finished.is_set())
 
     def test_scoped_kubectl_read_caps_and_refuses_prelaunch_at_expiry(self):
         import kind_serial_hold
