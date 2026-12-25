@@ -16,6 +16,7 @@ try {
         )
       ),
       `http://${host}:${port}/index.html`,
+      `http://${host}:${port}/play.html`,
       ...(process.env.CHROMEDRIVER_PATH
         ? ['--chromedriver-path', process.env.CHROMEDRIVER_PATH]
         : []),

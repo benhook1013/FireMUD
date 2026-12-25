@@ -138,8 +138,13 @@ class TlsCertificateWatcherTest {
       long nativeWatches = nativeWatches();
       watchers.add(TlsCertificateWatcher.createAndStart(List.of(other), otherReloaded::countDown));
       for (int i = 0; i < 19; i++) {
+        AtomicBoolean counted = new AtomicBoolean();
         watchers.add(
-            TlsCertificateWatcher.createAndStart(List.of(certificate), reloaded::countDown));
+            TlsCertificateWatcher.createAndStart(
+                List.of(certificate),
+                () -> {
+                  if (counted.compareAndSet(false, true)) reloaded.countDown();
+                }));
       }
       assertEquals(nativeWatches, nativeWatches());
       closed.close();

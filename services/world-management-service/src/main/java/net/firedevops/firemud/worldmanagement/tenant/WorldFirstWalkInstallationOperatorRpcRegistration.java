@@ -149,11 +149,15 @@ public final class WorldFirstWalkInstallationOperatorRpcRegistration {
         observer.onError(
             Status.INVALID_ARGUMENT.withDescription(malformed.getMessage()).asRuntimeException());
         return;
-      } catch (WorldRuntimeInstallationRegistry.RegistryUnavailableException refused) {
-        observer.onError(
-            Status.FAILED_PRECONDITION.withDescription(refused.getMessage()).asRuntimeException());
-        return;
       } catch (RuntimeException unknown) {
+        if (unknown instanceof WorldRuntimeInstallationRegistry.RegistryUnavailableException refused
+            && !refused.storageUnavailable()) {
+          observer.onError(
+              Status.FAILED_PRECONDITION
+                  .withDescription(refused.getMessage())
+                  .asRuntimeException());
+          return;
+        }
         observer.onError(
             Status.UNAVAILABLE
                 .withDescription("First-walk outcome unknown; read back before another change")

@@ -64,9 +64,11 @@ public final class GrpcFirstWalkIssuerCohortSourceClient
     requireNoAmbientSql("First-walk issuer cohort source requires no ambient transaction");
     return FirstWalkIssuerCohortSourceCodec.fromResponse(
         wire,
-        requireInitializedStub(UNAVAILABLE)
-            .withDeadline(Deadline.after(5, TimeUnit.SECONDS).minimum(deadline))
-            .readCurrentFirstWalkIssuerCohort(wire));
+        withPublishedInitializedStub(
+            UNAVAILABLE,
+            stub ->
+                stub.withDeadline(Deadline.after(5, TimeUnit.SECONDS).minimum(deadline))
+                    .readCurrentFirstWalkIssuerCohort(wire)));
   }
 
   @Override

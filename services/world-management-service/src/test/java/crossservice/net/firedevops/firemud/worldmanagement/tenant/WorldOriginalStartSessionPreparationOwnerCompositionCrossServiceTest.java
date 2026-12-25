@@ -357,7 +357,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               "6379");
 
   @TempDir Path temporary;
-  private boolean firstWalk;
+  private volatile boolean firstWalk;
 
   @Test
   void expiredLeaseAfterAccountAcquisitionRetainsProtectionWithoutWorldFence() throws Exception {

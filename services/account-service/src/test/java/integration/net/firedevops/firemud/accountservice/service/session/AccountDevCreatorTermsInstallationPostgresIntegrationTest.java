@@ -270,7 +270,7 @@ class AccountDevCreatorTermsInstallationPostgresIntegrationTest {
   private int count(String table, UUID account) {
     return fixture
         .dsl
-        .fetchOne("SELECT count(*) FROM " + table + " WHERE account_uuid = ?", account)
+        .fetchSingle("SELECT count(*) FROM " + table + " WHERE account_uuid = ?", account)
         .get(0, Integer.class);
   }
 }
