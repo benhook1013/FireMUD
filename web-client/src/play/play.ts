@@ -102,7 +102,7 @@ export function startPlayPage(): void {
       if (signedIn && SIGN_IN_ENDED[code]) {
         leave(SIGN_IN_ENDED[code]);
       } else if (code === 'JOIN_REQUIRED') {
-        status.textContent = '';
+        status.textContent = 'You have not joined this world yet. Join it?';
         show(join);
       } else {
         status.textContent = MESSAGES[code] ?? `Refused: ${code}`;
