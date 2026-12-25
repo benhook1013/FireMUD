@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import io.grpc.ServerInterceptors;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
@@ -27,6 +28,7 @@ import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.publication.AccountPublicationAuthorizationReadClient;
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionReadClient;
+import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
 import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionCanonicalInitialAdmissionOwnerClient;
 import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
@@ -327,7 +329,7 @@ class OrdinaryFirstWalkWorldConfiguration {
             workload.metrics(),
             workload.tracing(),
             List.of(
-                io.grpc.ServerInterceptors.interceptForward(
+                ServerInterceptors.interceptForward(
                     location.service(), location.peerInterceptor()))));
   }
 

@@ -288,10 +288,7 @@ public final class GrpcRequestBytePolicy {
   /** World's player placement for Game Session in the first walk. */
   public static GrpcRequestBytePolicy ordinaryFirstWalkWorldPlayer() {
     return new GrpcRequestBytePolicy(
-        CanonicalInitialPlayerLocationServiceGrpc
-            .getServiceDescriptor()
-            .getMethods()
-            .stream()
+        CanonicalInitialPlayerLocationServiceGrpc.getServiceDescriptor().getMethods().stream()
             .map(method -> new MethodBound(method, ORDINARY_MAXIMUM_BYTES))
             .toList());
   }

@@ -96,6 +96,7 @@ import net.firedevops.firemud.gamesession.v1.CanonicalInitialAdmissionOwnerProof
 import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.HistoricalOriginalStartSessionOwnerEvidenceReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.OriginalStartSessionCurrentAttemptReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredSourceIntakeServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredVersionIdentityServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
@@ -143,7 +144,7 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                       case GDS_TENANT_CREATION -> 4096;
                       case GDS_DRAFT_SOURCE_DELIVERY ->
                           DevInitialDraftSourceDeliveryGrpcCodec.MAX_REQUEST_WIRE_BYTES;
-                      case WORLD_FIRST_WALK_READ, GDS_FIRST_WALK_LAUNCH_READ ->
+                      case WORLD_FIRST_WALK_READ, WORLD_FIRST_WALK_PLAYER, GDS_FIRST_WALK_LAUNCH_READ ->
                           GrpcRequestBytePolicy.ORDINARY_MAXIMUM_BYTES;
                       case GAME_SESSION_FIRST_WALK_LAUNCH_READ ->
                           AccountInitialAdmissionSettlementReadGrpcCodec.MAX_REQUEST_WIRE_BYTES;
@@ -245,6 +246,12 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               WorldFirstWalkInstanceReadServiceGrpc.getReadCurrentFirstWalkInstanceMethod(),
               WorldFirstWalkIssuerCohortReadServiceGrpc
                   .getReadCurrentFirstWalkIssuerCohortMethod());
+      case WORLD_FIRST_WALK_PLAYER ->
+          List.of(
+              CanonicalInitialPlayerLocationServiceGrpc.getPlaceInitialPlayerMethod(),
+              CanonicalInitialPlayerLocationServiceGrpc.getReadInitialPlayerLocationMethod(),
+              CanonicalInitialPlayerLocationServiceGrpc.getReadInitialPlayerLocationRegionMethod(),
+              CanonicalInitialPlayerLocationServiceGrpc.getReadCurrentPlacedPlayerLocationMethod());
       case WORLD_FIRST_WALK_LAUNCH ->
           List.of(
               WorldCanonicalInstancePreparationServiceGrpc.getPrepareCanonicalWorldInstanceMethod(),
