@@ -403,46 +403,20 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     AccountGameplayAdmissionOriginalAckReceipt receipt =
         receiptExecutor.read(requestedLease, beforeRead.operation().bindingDecisionId());
     requireExactReceipt(receipt, beforeRead.operation(), requestedLease);
-    AccountGameplayAdmissionCurrentSources.Observed beforeGenesisObservation =
-        prepareCurrentOriginalSource(caller, requestedLease, observationBudget);
-    Genesis beforeGenesis =
-        inWritableSerializableTransaction(dsl -> {
-          SourceRead current =
-              readCurrentOriginalSource(dsl, caller, requestedLease, beforeGenesisObservation);
-          requireSameOriginalOperation(beforeRead.operation(), current.operation());
-          Genesis stored =
-              new AccountOriginalNewBoundGameplayIssuanceRepository(dsl)
-                  .readByLease(leaseId(requestedLease));
-          if (stored == null
-              || stored.status()
-                  != AccountOriginalNewBoundGameplayIssuanceRepository.Status.COMMITTED) {
-            throw unavailable();
-          }
-          requireCurrentPaidSource(current);
-          return stored;
-        });
-    OriginalNewCredential storedCredential =
-        beforeGenesis.confirmedAdmissionAtMillis() == null
-            ? openFrozenCredentialForFinalAdmissionVerification(
-                caller, requestedLease, receipt, beforeGenesis, observationBudget)
-            : openCommittedResult(
-                caller, requestedLease, receipt, beforeGenesis, observationBudget);
-    String storedCompactJwt = storedCredential.signedBoundGsACompactJwt();
-    String boundTenantId = tenantId(requestedLease).toString();
-    try {
-      Map<String, Object> boundTuple =
-          stringObjectMap(beforeGenesis.authorityTupleCanonicalBytes());
-      Map<String, String> boundMembership =
-          stringStringMap(beforeGenesis.membershipVersionCanonicalBytes());
-      signer.verifyOriginalNewBoundCredential(
-          storedCompactJwt,
-          beforeGenesis,
-          beforeRead.accountAuthority(),
-          boundTenantId,
-          boundTuple,
-          boundMembership);
-    } finally {
-      storedCredential.close();
+    CredentialOpen stored =
+        readCredentialForOpen(caller, requestedLease, receipt, null, observationBudget);
+    requireSameOriginalOperation(beforeRead.operation(), stored.source().operation());
+    Genesis beforeGenesis = stored.genesis();
+    if (beforeGenesis.confirmedAdmissionAtMillis() != null) {
+      requireCommittedRegistryProjection(beforeGenesis);
+    }
+    // An unconfirmed credential is opened without requiring or changing its Redis registry state:
+    // the later positive result still requires the authenticated Game Session read and the exact
+    // Account-owned pending-to-active CAS. Opening verifies the signed credential.
+    final String storedCompactJwt;
+    try (OriginalNewCredential storedCredential =
+        openFrozenCredentialResult(requestedLease, receipt, stored.source(), beforeGenesis)) {
+      storedCompactJwt = storedCredential.signedBoundGsACompactJwt();
     }
     ExpectedOriginalAdmission expected = expectedAdmission(requestedLease, beforeGenesis);
 
@@ -551,7 +525,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
         storedCompactJwt,
         beforeGenesis,
         beforeRead.accountAuthority(),
-        boundTenantId,
+        tenantId(requestedLease).toString(),
         stringObjectMap(beforeGenesis.authorityTupleCanonicalBytes()),
         stringStringMap(beforeGenesis.membershipVersionCanonicalBytes()));
     String confirmationDigest = confirmationDigest(finalReadback, activation);
@@ -901,23 +875,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     return openFrozenCredentialResult(lease, receipt, opened.source(), opened.genesis());
   }
 
-  /**
-   * Opens only the already-frozen signed credential needed to verify Account's actual Game Session
-   * final-admission read. This path deliberately does not require or mutate a Redis registry state;
-   * the later positive result still requires the authenticated Game Session read and the exact
-   * Account-owned pending-to-active CAS.
-   */
-  private OriginalNewCredential openFrozenCredentialForFinalAdmissionVerification(
-      VerifiedCaller caller,
-      AccountGameplayAdmissionLeaseEvidence lease,
-      AccountGameplayAdmissionOriginalAckReceipt receipt,
-      Genesis expectedGenesis,
-      ObservationBudget observationBudget) {
-    CredentialOpen opened =
-        readCredentialForOpen(caller, lease, receipt, expectedGenesis, observationBudget);
-    return openFrozenCredentialResult(lease, receipt, opened.source(), opened.genesis());
-  }
-
+  /** Reads the committed issuance; a null expectation means that this is its first read. */
   private CredentialOpen readCredentialForOpen(
       VerifiedCaller caller,
       AccountGameplayAdmissionLeaseEvidence lease,
@@ -934,8 +892,9 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       requireSameOriginalOperation(receipt.operation(), current.operation());
       var issuance = new AccountOriginalNewBoundGameplayIssuanceRepository(dsl);
       Genesis exact = issuance.readByLease(leaseId(lease));
-      requireSameGenesisIdentity(expectedGenesis, exact);
-      if (exact.status() != AccountOriginalNewBoundGameplayIssuanceRepository.Status.COMMITTED) {
+      if (expectedGenesis != null) requireSameGenesisIdentity(expectedGenesis, exact);
+      if (exact == null
+          || exact.status() != AccountOriginalNewBoundGameplayIssuanceRepository.Status.COMMITTED) {
         throw unavailable();
       }
       new AccountGameplayTokenIdentityFenceRepository(dsl)
@@ -1031,17 +990,25 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       requireNoAmbientSql();
       return null;
     }
-    AccountGameplayAdmissionCurrentSources.Prepared prepared =
+    // Only a paid source has something to observe outside SQL. Every caller reads the complete
+    // current source next: without an observation that read refuses a paid source, and it must
+    // still match the original lease.
+    Optional<AccountGameplayAdmissionCurrentSources.Prepared> prepared =
         inWritableSerializableTransaction(dsl ->
-            AccountGameplayAdmissionCurrentSources.bind(dsl, workloadNamespace)
-                .prepareCurrentPublicProductionNew(
-                    targetTenantId,
-                    caller.identity().tokenJti(),
-                    caller.currentCandidate(),
-                    paidSource,
-                    () -> observationBudget));
+            paidSource.hasCurrentPaidSourceCandidate(dsl, workloadNamespace, targetTenantId)
+                ? Optional.of(
+                    AccountGameplayAdmissionCurrentSources.bind(dsl, workloadNamespace)
+                        .prepareCurrentPublicProductionNew(
+                            targetTenantId,
+                            caller.identity().tokenJti(),
+                            caller.currentCandidate(),
+                            paidSource,
+                            () -> observationBudget))
+                : Optional.empty());
     requireNoAmbientSql();
-    return prepared.observeOutsideSql();
+    return prepared
+        .map(AccountGameplayAdmissionCurrentSources.Prepared::observeOutsideSql)
+        .orElse(null);
   }
 
   private SourceRead readCurrentOriginalSource(
