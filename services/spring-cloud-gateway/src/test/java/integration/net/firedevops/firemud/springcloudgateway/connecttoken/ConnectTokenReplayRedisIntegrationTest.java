@@ -7,24 +7,32 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisCommandExecutionException;
+import io.lettuce.core.RedisCommandTimeoutException;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.SslOptions;
 import io.lettuce.core.api.StatefulRedisConnection;
+import io.lettuce.core.api.sync.RedisCommands;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract.Readiness;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract.State;
+import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.common.security.GameplayConnectToken;
 import net.firedevops.firemud.common.security.GatewayConnectContextKeys;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope;
@@ -219,16 +227,38 @@ class ConnectTokenReplayRedisIntegrationTest {
 
   @Test
   @Order(4)
+  void aRefusalThatIsNotTheTokensFaultLeavesItUsable() throws Exception {
+    String token = token(open.replayAdmissionFence(), 0);
+    assertThatThrownBy(() -> admission.admit(token, "another-page", "203.0.113.7"))
+        .isInstanceOfSatisfying(
+            RefusedException.class,
+            refused -> assertThat(refused.refusal()).isEqualTo(Refusal.OTHER_PAGE));
+
+    var withoutKeys =
+        new FirstPartyConnectAdmission(
+            Set.of(ORIGIN),
+            keyId -> {
+              throw new AccountPublicJwksCache.InvalidJwksException();
+            },
+            owner,
+            gatewayKey,
+            0,
+            Clock.systemUTC());
+    // Logging out must not look finished while nobody could check the token.
+    assertThatThrownBy(() -> withoutKeys.revoke(token, "request-1"))
+        .isInstanceOfSatisfying(
+            RefusedException.class,
+            refused -> assertThat(refused.refusal()).isEqualTo(Refusal.RETRY_LATER));
+
+    assertThat(admission.admit(token, "request-1", "203.0.113.7")).isNotBlank();
+  }
+
+  @Test
+  @Order(5)
   void aWriteThatIsNotDurableEnoughClosesAdmissionUnderAHigherFence() throws Exception {
     String token = token(open.replayAdmissionFence(), 0);
-    var verified =
-        GameplayConnectToken.verify(
-            token,
-            ignored -> (RSAPublicKey) accountKeys.getPublic(),
-            System.currentTimeMillis(),
-            0);
 
-    assertThatThrownBy(() -> owner(2).consume(verified))
+    assertThatThrownBy(() -> owner(2).consume(verified(token)))
         .isInstanceOf(ReplayUnavailableException.class);
 
     Readiness closed = owner.observe();
@@ -238,7 +268,46 @@ class ConnectTokenReplayRedisIntegrationTest {
   }
 
   @Test
-  @Order(5)
+  @Order(6)
+  void aLostReplyClosesAdmissionButARefusalChangesNothing() throws Exception {
+    Readiness before = owner.observe();
+    var token = verified(token(before.replayAdmissionFence(), 0));
+    assertThatThrownBy(() -> owner.consume(token)).isInstanceOf(ReplayUnavailableException.class);
+    assertThat(owner.observe()).isEqualTo(before);
+
+    assertThatThrownBy(() -> losing("eval", 1).consume(token))
+        .isInstanceOf(ReplayUnavailableException.class);
+    Readiness afterConsume = owner.observe();
+    assertThat(afterConsume.replayAdmissionFence()).isGreaterThan(before.replayAdmissionFence());
+
+    assertThatThrownBy(() -> losing("eval", 1).revoke(token))
+        .isInstanceOf(ReplayUnavailableException.class);
+    Readiness afterRevoke = owner.observe();
+    assertThat(afterRevoke.replayAdmissionFence())
+        .isGreaterThan(afterConsume.replayAdmissionFence());
+
+    // As if this quarantine had already ended, so only the last acknowledgement is lost.
+    long now = System.currentTimeMillis();
+    admin
+        .sync()
+        .hset(
+            GatewayConnectTokenReplayContract.READINESS_KEY,
+            Map.of(
+                GatewayConnectTokenReplayContract.QUARANTINE_STARTED_AT,
+                Long.toString(now - 60_000L),
+                GatewayConnectTokenReplayContract.QUARANTINE_UNTIL,
+                Long.toString(now - 1_000L)));
+    assertThatThrownBy(() ->
+            losing("dispatch", 2).reopen(afterRevoke.replayAdmissionFence(), UUID.randomUUID()))
+        .isInstanceOf(ReplayUnavailableException.class);
+    Readiness afterReopen = owner.observe();
+    assertThat(afterReopen.state()).isEqualTo(State.QUARANTINED);
+    assertThat(afterReopen.replayAdmissionFence())
+        .isGreaterThan(afterRevoke.replayAdmissionFence());
+  }
+
+  @Test
+  @Order(7)
   void losingTheRecordStartsAHigherFenceAndAMalformedOneChangesNothing() {
     long earlier = owner.observe().replayAdmissionFence();
     admin.sync().del(GatewayConnectTokenReplayContract.READINESS_KEY);
@@ -250,10 +319,68 @@ class ConnectTokenReplayRedisIntegrationTest {
         .isEqualTo("HALF_OPEN");
   }
 
+  /** An owner that never sees the reply to its nth call of one Redis method. */
+  private static ConnectTokenReplayOwner losing(String method, int nth) {
+    var calls = new AtomicInteger();
+    return new ConnectTokenReplayOwner(
+        () -> {
+          var connection = connections.open();
+          var commands = connection.sync();
+          var lossy =
+              intercepted(
+                  RedisCommands.class,
+                  commands,
+                  (name, call) -> {
+                    if (!name.equals(method) || calls.incrementAndGet() != nth) return call.call();
+                    try {
+                      call.call();
+                    } catch (RedisCommandExecutionException refused) {
+                      // The caller cannot tell this from a write either.
+                    }
+                    throw new RedisCommandTimeoutException("The reply was lost");
+                  });
+          return intercepted(
+              StatefulRedisConnection.class,
+              connection,
+              (name, call) -> name.equals("sync") ? lossy : call.call());
+        },
+        new ConnectTokenReplayOwner.Settings(
+            GatewayConnectTokenReplayContract.REPLAY_DOMAIN, 0, 1, 2_000),
+        new SimpleMeterRegistry());
+  }
+
+  @FunctionalInterface
+  private interface Interception {
+    Object answer(String method, Callable<Object> call) throws Exception;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <T> T intercepted(Class<? super T> type, T target, Interception interception) {
+    return (T)
+        Proxy.newProxyInstance(
+            type.getClassLoader(),
+            new Class<?>[] {type},
+            (proxy, method, arguments) ->
+                interception.answer(
+                    method.getName(),
+                    () -> {
+                      try {
+                        return method.invoke(target, arguments);
+                      } catch (InvocationTargetException failure) {
+                        throw (RuntimeException) failure.getCause();
+                      }
+                    }));
+  }
+
   private static void assertRefused(String token, Refusal refusal) {
     assertThatThrownBy(() -> admission.admit(token, "request-1", "203.0.113.7"))
         .isInstanceOfSatisfying(
             RefusedException.class, refused -> assertThat(refused.refusal()).isEqualTo(refusal));
+  }
+
+  private static GameplayConnectToken.Verified verified(String token) {
+    return GameplayConnectToken.verify(
+        token, ignored -> (RSAPublicKey) accountKeys.getPublic(), System.currentTimeMillis(), 0);
   }
 
   private static String token(long fence, long ageSeconds) throws Exception {

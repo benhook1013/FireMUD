@@ -87,7 +87,7 @@ class BrowserGameplaySocketTest {
     refused(request("spiffe://firemud/ns/other/sa/spring-cloud-gateway", valid));
     refused(request(GATEWAY, null));
     refused(request(GATEWAY, valid + "A"));
-    refused(request(GATEWAY, context(ACCOUNT, 1L)));
+    refused(request(GATEWAY, context(ACCOUNT, System.currentTimeMillis() - 2_000L, 1_000L)));
 
     var twoContexts = request(GATEWAY, valid);
     twoContexts.addHeader("X-Firemud-Connect-Context", valid);
@@ -305,7 +305,10 @@ class BrowserGameplaySocketTest {
   }
 
   private static String context(UUID account, long lifetimeMillis) {
-    long now = System.currentTimeMillis();
+    return context(account, System.currentTimeMillis(), lifetimeMillis);
+  }
+
+  private static String context(UUID account, long now, long lifetimeMillis) {
     // The context may end before its token, never after it.
     long expiresAt = now + lifetimeMillis;
     String tenant = TENANT.toString();

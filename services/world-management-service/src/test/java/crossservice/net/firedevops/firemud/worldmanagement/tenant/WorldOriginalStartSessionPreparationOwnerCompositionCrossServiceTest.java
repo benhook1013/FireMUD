@@ -3966,7 +3966,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       long regionEpoch,
       long executorFence,
       CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld mover,
-      CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld otherCaller) {
+      CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld otherCaller)
+      throws Exception {
     var target = placement.getExpectedTarget();
     var scope =
         new WorldPlayerMovementRepository.Scope(
@@ -4095,7 +4096,12 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                         assertThat(failure.getStatus().getCode())
                             .isEqualTo(Status.Code.PERMISSION_DENIED));
             assertThat(movement.read(actor)).contains(from);
-            committed.set(commitMovementBehindLifecycleGate(world, move, () -> mover.commit(root)));
+            var overlap =
+                commitMovementBehindLifecycleGate(
+                    world, move, () -> mover.commit(root), () -> movement.settle(move));
+            committed.set(overlap.receipt());
+            // The settlement waited for this move, so it finds the receipt and excludes nothing.
+            assertThat(overlap.settled()).contains(movement.commit(move));
             throw new IllegalStateException("Controlled lost World reply");
           }
 
@@ -4221,17 +4227,88 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                     from.roomInstanceId())))
         .isInstanceOf(DataAccessException.class);
     assertThat(movement.read(actor)).contains(current);
+
+    // The first move above was sent just before its settlement. Here the settlement comes first.
+    var settledFirst =
+        returnMove(neverSent, "01938c5e-7a3b-7c21-9d4f-6b1e2f3a4c5e", "sha256:" + "e".repeat(64));
+    var settledThenSent =
+        overlapOnCharacter(
+            world, actor, () -> movement.settle(settledFirst), () -> movement.commit(settledFirst));
+    assertThat(settledThenSent.first().get()).isEmpty();
+    assertThatThrownBy(() -> settledThenSent.second().get())
+        .hasCauseInstanceOf(DataAccessException.class)
+        .hasMessageContaining("World movement effect was settled as not applied");
+    assertThat(movement.read(actor)).contains(current);
   }
 
-  private static <T> T commitMovementBehindLifecycleGate(
+  private static WorldPlayerMovementRepository.Move returnMove(
+      WorldPlayerMovementRepository.Move like, String effectId, String requestDigest) {
+    return new WorldPlayerMovementRepository.Move(
+        like.actor(),
+        UUID.fromString(effectId),
+        requestDigest,
+        like.operationalRegionId(),
+        like.regionEpoch(),
+        like.executorFence(),
+        like.from(),
+        like.destinationRoomInstanceId());
+  }
+
+  private record Overlap<A, B>(Future<A> first, Future<B> second) {}
+
+  /** Queues both calls, in this order, behind one held character lock and then releases it. */
+  private static <A, B> Overlap<A, B> overlapOnCharacter(
       Database world,
-      WorldPlayerMovementRepository.Move move,
-      java.util.concurrent.Callable<T> commit) {
-    var actor = move.actor();
-    var scope = actor.scope();
-    var workers = Executors.newSingleThreadExecutor();
+      WorldPlayerMovementRepository.Actor actor,
+      java.util.concurrent.Callable<A> first,
+      java.util.concurrent.Callable<B> second)
+      throws Exception {
+    var workers = Executors.newFixedThreadPool(2);
     try (Connection gate = dataSource(world.dsl()).getConnection()) {
       gate.setAutoCommit(false);
+      try {
+        DSLContext gateSql = DSL.using(gate, SQLDialect.POSTGRES);
+        int gatePid = gateSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+        gateSql.fetchSingle(
+            "SELECT 1 FROM character_location WHERE canonical_tenant_id=?"
+                + " AND canonical_game_instance_id=? AND playable_state_namespace_id=?"
+                + " AND character_id=? FOR UPDATE",
+            actor.scope().tenantId(),
+            actor.scope().gameInstanceId(),
+            actor.scope().namespaceId(),
+            actor.characterId());
+        Future<A> firstCall = workers.submit(first);
+        int firstPid = awaitAcquisitionBlockedBy(world.dsl(), gatePid, firstCall);
+        Future<B> secondCall = workers.submit(second);
+        awaitAcquisitionBlockedBy(world.dsl(), firstPid, secondCall);
+        gate.commit();
+        workers.shutdown();
+        assertThat(workers.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        return new Overlap<>(firstCall, secondCall);
+      } finally {
+        gate.rollback();
+      }
+    } finally {
+      workers.shutdownNow();
+    }
+  }
+
+  private record SettledCommit<T>(
+      T receipt, Optional<WorldPlayerMovementRepository.Receipt> settled) {}
+
+  /** Holds the lifecycle, then the character, so the settlement queues behind the waiting move. */
+  private static <T> SettledCommit<T> commitMovementBehindLifecycleGate(
+      Database world,
+      WorldPlayerMovementRepository.Move move,
+      java.util.concurrent.Callable<T> commit,
+      java.util.concurrent.Callable<Optional<WorldPlayerMovementRepository.Receipt>> settle) {
+    var actor = move.actor();
+    var scope = actor.scope();
+    var workers = Executors.newFixedThreadPool(2);
+    try (Connection gate = dataSource(world.dsl()).getConnection();
+        Connection character = dataSource(world.dsl()).getConnection()) {
+      gate.setAutoCommit(false);
+      character.setAutoCommit(false);
       try {
         DSLContext gateSql = DSL.using(gate, SQLDialect.POSTGRES);
         int gatePid = gateSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
@@ -4253,7 +4330,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             .contains("world_commit_player_movement");
         // Placement owns lifecycle first and can still lock the character to record
         // its conflict. The old reversed MOVE order fails immediately with 55P03 here.
-        gateSql.fetchSingle(
+        DSLContext characterSql = DSL.using(character, SQLDialect.POSTGRES);
+        int characterPid =
+            characterSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+        characterSql.fetchSingle(
             "SELECT 1 FROM character_location WHERE canonical_tenant_id=?"
                 + " AND canonical_game_instance_id=? AND playable_state_namespace_id=?"
                 + " AND character_id=? FOR UPDATE NOWAIT",
@@ -4262,8 +4342,15 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             scope.namespaceId(),
             actor.characterId());
         gate.commit();
-        return pending.get(20, TimeUnit.SECONDS);
+        assertThat(awaitAcquisitionBlockedBy(world.dsl(), characterPid, pending))
+            .isEqualTo(movePid);
+        var settlement = workers.submit(settle);
+        awaitAcquisitionBlockedBy(world.dsl(), movePid, settlement);
+        character.commit();
+        return new SettledCommit<>(
+            pending.get(20, TimeUnit.SECONDS), settlement.get(20, TimeUnit.SECONDS));
       } finally {
+        character.rollback();
         gate.rollback();
       }
     } catch (Exception failure) {

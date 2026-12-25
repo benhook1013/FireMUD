@@ -47,13 +47,16 @@ class AccountPublicJwksCacheTest {
               if (failure.get() != null) throw failure.get();
               return next.get();
             });
+    assertThat(cache.isUsable()).isFalse();
     cache.refresh();
     assertThat(cache.keyFor("known")).isEqualTo(key.getPublic());
+    assertThat(cache.isUsable()).isTrue();
     failure.set(new AccountPublicJwksCache.SourcePreparedDenyException());
     assertThatThrownBy(cache::refresh)
         .isInstanceOf(AccountPublicJwksCache.SourcePreparedDenyException.class);
     assertThatThrownBy(() -> cache.keyFor("known"))
         .isInstanceOf(AccountPublicJwksCache.SourcePreparedDenyException.class);
+    assertThat(cache.isUsable()).isFalse();
     failure.set(new AccountPublicJwksCache.SourceUnavailableException());
     assertThatThrownBy(cache::refresh)
         .isInstanceOf(AccountPublicJwksCache.SourcePreparedDenyException.class);
@@ -68,8 +71,10 @@ class AccountPublicJwksCacheTest {
             PIN, json.getBytes(java.nio.charset.StandardCharsets.UTF_8), true));
     cache.refresh();
     assertThat(cache.keyFor("known")).isEqualTo(key.getPublic());
+    assertThat(cache.isUsable()).isTrue();
     failure.set(new AccountPublicJwksCache.SourceUnavailableException());
     clock.advance(Duration.ofSeconds(11));
+    assertThat(cache.isUsable()).isFalse();
     assertThatThrownBy(() -> cache.keyFor("known"))
         .isInstanceOf(AccountPublicJwksCache.SourceUnavailableException.class);
   }

@@ -188,6 +188,27 @@ it('asks before joining and joins only on yes', async () => {
   expect(find('join').hidden).toBe(true);
 });
 
+it('connects only after JOIN has succeeded', async () => {
+  answers['/connect-token'] = { refuse: 'JOIN_REQUIRED' };
+  signIn();
+  await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+  answers['/connect-token'] = { requestId: 'r' };
+  const joinCalls = () =>
+    calls.filter((call) => call.path === '/bootstrap/join');
+  answers['/bootstrap/join'] = { refuse: 'PUBLIC_PRODUCTION_ADMISSION_DENIED' };
+  const release = hold('/bootstrap/join');
+  find('join-yes').click();
+  await vi.waitFor(() => expect(joinCalls()).toHaveLength(1));
+  expect(connectCalls()).toHaveLength(1);
+
+  release();
+  await vi.waitFor(() =>
+    expect(status()).toBe('You cannot play in that world.')
+  );
+  expect(connectCalls()).toHaveLength(1);
+  expect(FakeSocket.all).toHaveLength(0);
+});
+
 it('offers several worlds and leaves out one that is closed', async () => {
   answers['/bootstrap/worlds'] = [
     WORLD,
