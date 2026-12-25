@@ -178,10 +178,7 @@ public final class LoopbackMtlsTestPki {
           Extension.keyUsage,
           false,
           new KeyUsage(KeyUsage.digitalSignature | KeyUsage.keyEncipherment));
-      leaf.addExtension(
-          Extension.extendedKeyUsage,
-          false,
-          new ExtendedKeyUsage(spec.purposes()));
+      leaf.addExtension(Extension.extendedKeyUsage, false, new ExtendedKeyUsage(spec.purposes()));
       var subjectAltNames = new ArrayList<GeneralName>();
       if (spec.workloadUri() != null) {
         subjectAltNames.add(

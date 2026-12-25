@@ -20,7 +20,6 @@ import net.firedevops.firemud.accountservice.repository.AccountTenantCapacityRep
 import net.firedevops.firemud.accountservice.security.AccountTenantCapacityWorkloadGuard;
 import net.firedevops.firemud.accountservice.service.AccountFinalizedCapacityRetirementOwner;
 import net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner;
-import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.common.account.capacity.FinalizedCapacityRetirementGrpcCodec;
 import net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
@@ -28,6 +27,7 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrp
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -36,8 +36,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 /** Explicit private composition only. Other Account RPCs remain UNIMPLEMENTED on this server. */
 public final class AccountTenantCapacityGrpcService
     extends AccountServiceGrpc.AccountServiceImplBase {
-  private static final Logger LOG =
-      LoggerFactory.getLogger(AccountTenantCapacityGrpcService.class);
+  private static final Logger LOG = LoggerFactory.getLogger(AccountTenantCapacityGrpcService.class);
 
   private final AccountTenantCapacityOwner owner;
   private final AccountTenantCapacityWorkloadGuard guard;

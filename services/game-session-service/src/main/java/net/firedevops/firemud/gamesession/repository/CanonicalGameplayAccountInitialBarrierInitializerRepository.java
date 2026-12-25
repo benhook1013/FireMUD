@@ -270,7 +270,8 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
   /** Fixture-only lookup of the unique actual target, including a current original pending row. */
   Optional<InitializerSnapshot> readInstalledFixtureTarget(
       UUID accountId, UUID tenantId, UUID playableStateNamespaceId) {
-    if (birth != AccountControlBirth.PRISTINE_FIXTURE) throw conflict("Installed fixture target read is unavailable");
+    if (birth != AccountControlBirth.PRISTINE_FIXTURE)
+      throw conflict("Installed fixture target read is unavailable");
     return readTarget(accountId, tenantId, playableStateNamespaceId, true);
   }
 

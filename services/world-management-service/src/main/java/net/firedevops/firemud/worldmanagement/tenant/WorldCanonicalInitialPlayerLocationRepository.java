@@ -642,8 +642,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
             placement.runtimeRoomInstanceId(),
             currentLifecycle.lifecycleEpoch());
     if (rows.size() != 1) {
-      throw invalidReadback(
-          "Current room has no unique exact ROOM-to-ZONE-to-REGION mapping");
+      throw invalidReadback("Current room has no unique exact ROOM-to-ZONE-to-REGION mapping");
     }
     Record row = rows.getFirst();
     long worldInstanceId = required(row, "current_world_instance_id", Long.class);

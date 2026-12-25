@@ -308,8 +308,7 @@ class OrdinaryFirstWalkWorldConfiguration {
       throws IOException {
     var placement = new ServiceEndpointsProperties();
     placement.setEntityManagementService(
-        FirstWalkWorkload.endpoint(
-            "entity-management-service", FirstWalkPorts.ENTITY_ASSIGNMENT));
+        FirstWalkWorkload.endpoint("entity-management-service", FirstWalkPorts.ENTITY_ASSIGNMENT));
     placement.setGameSessionService(
         FirstWalkWorkload.endpoint(GAME_SESSION, FirstWalkPorts.GAME_SESSION_LAUNCH_READ));
     var dispatch = new ServiceEndpointsProperties();

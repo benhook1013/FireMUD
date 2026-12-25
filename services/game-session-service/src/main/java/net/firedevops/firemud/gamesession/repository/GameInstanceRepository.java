@@ -151,8 +151,9 @@ public class GameInstanceRepository {
   }
 
   /**
-   * Running instances of numeric-only tenants. The per-instance tick keeps numeric-only state, which
-   * the schema refuses for a source-bound tenant; canonical region executors run those instances.
+   * Running instances of numeric-only tenants. The per-instance tick keeps numeric-only state,
+   * which the schema refuses for a source-bound tenant; canonical region executors run those
+   * instances.
    */
   public List<GameInstance> findRunningForNumericTick() {
     return selectGameInstances()

@@ -9,8 +9,8 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
- * Names a failure's causes, their gRPC or SQL codes, and where our own code raised them. Messages are left out, because they
- * can carry a player's input or an owner's row.
+ * Names a failure's causes, their gRPC or SQL codes, and where our own code raised them. Messages
+ * are left out, because they can carry a player's input or an owner's row.
  */
 public final class FailureCauses {
   private static final int MAX_CAUSES = 8;
