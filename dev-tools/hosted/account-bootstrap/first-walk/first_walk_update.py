@@ -64,7 +64,7 @@ def update(tool, release):
         tool.cluster.copy_data()
         tool.out("update: starting the new version")
         _delete(tool.cluster, replaced)
-        tool.apply_objects(objects)
+        tool.apply_objects(objects, force=True)  # Also over a setting that somebody changed by hand.
         tool.cluster.start(*layout.BACKING)
         tool.start_services()
         tool.open_browser()

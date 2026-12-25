@@ -1107,7 +1107,7 @@ class FakeInstallCluster:
         self.ended, self.world_active = set(), False
         self.scope = None
 
-    def apply(self, objects):
+    def apply(self, objects, *, force=False):
         self._before()
         self.events.append("apply " + ",".join(sorted({row["kind"] for row in objects})))
         for row in objects:
@@ -1811,7 +1811,7 @@ class SignerCluster:
             {"metadata": {"uid": self.pod_uids.get(name, B if other else E), "ownerReferences": [{"name": f"{name}-abc"}]},
              "status": {"podIP": "10.244.0.9" if other else "10.244.0.8"}})
 
-    def apply(self, objects):
+    def apply(self, objects, *, force=False):
         for row in objects:
             self.objects[row["kind"], row["metadata"]["name"]] = row
             if row["kind"] in ("Job", "Deployment"):

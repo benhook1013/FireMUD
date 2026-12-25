@@ -223,7 +223,8 @@ class FakeTool:
             self.fails = None
             raise RuntimeError(f"no {name}")
 
-    def apply_objects(self, _objects):
+    def apply_objects(self, _objects, *, force):
+        assert force
         assert not self.cluster.running and self.cluster.copy == "old data"
         assert [line for line in self.events if "delete" in line] == ["delete secret changed"]
         self.cluster.version = NEW

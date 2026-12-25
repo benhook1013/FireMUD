@@ -238,9 +238,9 @@ class FirstWalkInstall:
             self.cluster.apply(missing)
         return self.apply_objects(self._overlay())
 
-    def apply_objects(self, objects):
+    def apply_objects(self, objects, *, force=False):
         """World's patch follows at once, because World refuses to run as another image than it was told."""
-        self.cluster.apply(objects)
+        self.cluster.apply(objects, force=force)
         world = self.cluster.get("deployment", layout.WORLD)
         self.cluster.change("patch", "deployment", layout.WORLD, "--type=strategic", "--patch-file=/dev/stdin",
                             body=manifests.world_identity_patch(world))
