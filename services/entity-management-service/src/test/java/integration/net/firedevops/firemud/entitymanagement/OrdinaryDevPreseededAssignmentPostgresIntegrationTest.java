@@ -8,6 +8,7 @@ import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -160,7 +161,7 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
     var first = assign(ingress);
     var replay = assign(ingress);
 
-    assertThat(first.error).isNull();
+    assertThat(first.refusal).isNull();
     assertThat(first.value.getOutcome())
         .isEqualTo(PreseededActorAssignmentOutcome.PRESEEDED_ACTOR_ASSIGNMENT_OUTCOME_ASSIGNED);
     assertThat(replay.value).isEqualTo(first.value);
@@ -187,15 +188,14 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
   void lostSettlementFinishesAfterTheOrderIsNoLongerCurrentWithoutAnotherWrite() {
     custody.failSettlement = true;
     var interrupted = assign(ingress);
-    assertThat(Status.fromThrowable(interrupted.error).getCode())
-        .isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(interrupted.refusal).isEqualTo(Status.Code.UNAVAILABLE);
     String character = receipt("account-service").value.getCharacterUuid();
     assertOneCharacter(character);
 
     custody.failSettlement = false;
     custody.current = false;
     var finished = assign(ingress);
-    assertThat(finished.error).isNull();
+    assertThat(finished.refusal).isNull();
     assertThat(finished.value.getCharacterUuid()).isEqualTo(character);
     assertThat(custody.settlements).isEqualTo(1);
     assertOneCharacter(character);
@@ -215,8 +215,7 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
     var first = assign(ingress);
     var other = new AccountStandIn(grant(System.currentTimeMillis() + 30_000L));
     var refused = assign(ingress(other));
-    assertThat(Status.fromThrowable(refused.error).getCode())
-        .isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(refused.refusal).isEqualTo(Status.Code.PERMISSION_DENIED);
     assertThat(other.settlements).isZero();
     assertThat(
             characters
@@ -258,14 +257,14 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
   void anExpiredOrderIsRefusedForGoodAndAccountSettlesOnlyFromThatRefusal() {
     custody = new AccountStandIn(grant(System.currentTimeMillis() + 400L));
     ingress = ingress(custody);
-    assertThat(Status.fromThrowable(outcome().error).getCode()).isEqualTo(Status.Code.NOT_FOUND);
+    assertThat(outcome().refusal).isEqualTo(Status.Code.NOT_FOUND);
     assertThat(resolve().value).isNull();
     assertThat(refusalRows()).isZero();
 
     awaitExpiry();
-    assertThat(Status.fromThrowable(outcome().error).getCode()).isEqualTo(Status.Code.NOT_FOUND);
+    assertThat(outcome().refusal).isEqualTo(Status.Code.NOT_FOUND);
     var refused = resolve();
-    assertThat(refused.error).isNull();
+    assertThat(refused.refusal).isNull();
     assertThat(refused.value.getRefused().getOriginalGrantDigest())
         .isEqualTo(custody.grant.digest());
     assertThat(resolve().value).isEqualTo(refused.value);
@@ -298,8 +297,7 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
     custody = new AccountStandIn(grant(System.currentTimeMillis() + 1_500L));
     ingress = ingress(custody);
     custody.failSettlement = true;
-    assertThat(Status.fromThrowable(assign(ingress).error).getCode())
-        .isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(assign(ingress).refusal).isEqualTo(Status.Code.UNAVAILABLE);
     awaitExpiry();
 
     var resolved = resolve();
@@ -392,7 +390,7 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
                     AssignPreseededActorRequest,
                     StreamObserver<OrdinaryDevPreseededActorAssignmentOutcome>>>
                 of(ingress::resolveExpiredAssignment, ingress::readAssignmentOutcome)) {
-      assertThat(Status.fromThrowable(call("game-session-service", method).error).getCode())
+      assertThat(call("game-session-service", method).refusal)
           .isEqualTo(Status.Code.PERMISSION_DENIED);
     }
     assertThat(refusalRows()).isZero();
@@ -417,10 +415,13 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
         custody.grant, OrdinaryDevPreseededAssignmentWire.canonicalIntent(wire), wire, outcome);
   }
 
+  private int count(String sql, Object... arguments) {
+    return Objects.requireNonNull(jdbc.queryForObject(sql, Integer.class, arguments));
+  }
+
   private int refusalRows() {
-    return jdbc.queryForObject(
+    return count(
         "SELECT count(*) FROM entity_ordinary_dev_assignment_refusals WHERE assignment_uuid = ?",
-        Integer.class,
         assignment);
   }
 
@@ -434,9 +435,7 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
 
   private void awaitAdvisoryWaiter() throws InterruptedException {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-    while (jdbc.queryForObject(
-            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
-            Integer.class)
+    while (count("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
         == 0) {
       assertThat(System.nanoTime()).isLessThan(deadline);
       Thread.sleep(20);
@@ -454,14 +453,10 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
 
   @Test
   void onlyGameSessionAssignsAndOnlyAccountReadsTheReceipt() {
-    assertThat(
-            Status.fromThrowable(call("account-service", ingress::assignPreseededActor).error)
-                .getCode())
+    assertThat(call("account-service", ingress::assignPreseededActor).refusal)
         .isEqualTo(Status.Code.PERMISSION_DENIED);
-    assertThat(Status.fromThrowable(receipt("game-session-service").error).getCode())
-        .isEqualTo(Status.Code.PERMISSION_DENIED);
-    assertThat(Status.fromThrowable(receipt("account-service").error).getCode())
-        .isEqualTo(Status.Code.NOT_FOUND);
+    assertThat(receipt("game-session-service").refusal).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(receipt("account-service").refusal).isEqualTo(Status.Code.NOT_FOUND);
     assertThat(assignmentRows()).isZero();
   }
 
@@ -509,10 +504,9 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
   }
 
   private int assignmentRows() {
-    return jdbc.queryForObject(
+    return count(
         "SELECT count(*) FROM entity_preseeded_actor_assignment_operations "
             + "WHERE assignment_uuid = ?",
-        Integer.class,
         assignment);
   }
 
@@ -630,7 +624,7 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
 
   private static final class Recorded<T> implements StreamObserver<T> {
     private T value;
-    private Throwable error;
+    private Status.Code refusal;
 
     @Override
     public void onNext(T next) {
@@ -639,7 +633,7 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
 
     @Override
     public void onError(Throwable failure) {
-      error = failure;
+      refusal = Status.fromThrowable(failure).getCode();
     }
 
     @Override

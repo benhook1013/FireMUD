@@ -109,9 +109,8 @@ def save_evidence(scope, directory, *, installed):
         _save_tree(container_id, "/var/log/pods", directory / "pod-logs.tar")
         for name in ("redis-coord-data", "redis-coord-replica-data"):
             _save_tree(container_id, _FIXTURE + name, directory / f"{name}.tar", may_be_absent=not installed)
-        if postgres is None:
-            _save_tree(container_id, _FIXTURE + "postgres", directory / "postgres-data.tar",
-                       may_be_absent=not installed)
+        # The dump was read while owners could still commit, so also keep the files behind it.
+        _save_tree(container_id, _FIXTURE + "postgres", directory / "postgres-data.tar", may_be_absent=not installed)
     finally:
         if running:
             # A pause that timed out may still have taken effect, so try to undo it and keep the first error.

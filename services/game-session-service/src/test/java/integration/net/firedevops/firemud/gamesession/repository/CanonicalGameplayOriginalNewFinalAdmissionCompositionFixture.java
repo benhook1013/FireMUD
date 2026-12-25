@@ -1060,8 +1060,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             coordination,
             scripts,
             new CanonicalGameplayIssuerAdmissionBarrierRepository(
-                binding.dsl(), tags, issuerSource),
-            issuerSource);
+                binding.dsl(), tags, issuerSource));
     return new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
         new CanonicalGameplayBindingInventoryRepository(inventoryDsl),
         account,
