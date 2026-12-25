@@ -1225,6 +1225,23 @@ class InstallOrderTest(unittest.TestCase):
             self.tool.discard()
         delete.assert_not_called()
 
+    def test_an_unconfirmed_tenant_can_be_discarded(self):
+        """Without a finished tenant there is no Draft, so no world can be lost."""
+        original = self.bind
+
+        def failing(tool=None):
+            result = original(tool)
+            self.operators.fail_after = "tenant"
+            return result
+
+        self.bind = failing
+        with self.assertRaises(state.OutcomeUnknown):
+            self.run_tool()
+        self.tool.options.kind = Path("/kind")
+        with patch.object(installer, "delete_own_cluster", return_value=True) as delete:
+            self.tool.discard()
+        delete.assert_called_once()
+
     def test_unused_claim_lapses_before_a_new_operation(self):
         original = self.bind
 

@@ -172,6 +172,9 @@ class Operators:
         require(answer["operation"] == creation, "Account answered another tenant operation")
         if answer["state"] == "PENDING":
             raise OutcomeUnknown("The tenant is still being created; run the same command again")
+        require(answer["state"] != "CREATED_WITHOUT_ACCOUNT_COMPLETION",
+                "The tenant took too long to confirm, and its permission has ended. No world exists yet. "
+                "Start over with the discard command; see README, When a step was cut off")
         require(answer["state"] == "COMPLETED" and answer.get("draftRequest"),
                 f"The tenant was not created: {answer['state']}")
         return answer["draftRequest"]

@@ -453,7 +453,8 @@ SELECT json_build_object(
 
     def discard(self):
         """Give up an installation that has no world yet. Only this folder's own cluster is ever deleted."""
-        require(self.journal.state("tenant") is None,
+        # A tenant that Account never confirmed has no Draft, so it cannot hold a world.
+        require(self.journal.state("tenant") != "DONE",
                 "This installation has a tenant, so its cluster may hold a world; nothing was deleted")
         require(self.options.kind, "Give the kind program with --kind")
         created = self.journal.receipt("cluster")["containerId"] if self.journal.state("cluster") == "DONE" else None
