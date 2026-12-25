@@ -99,7 +99,11 @@ class FirstWalkWorkloadKeysTest {
     } finally {
       channel.shutdownNow();
     }
-    assertThat(callers).containsExactly(certificate(WORLD), certificate(RENEWED));
+    // The channel may also have reconnected by itself before it was made idle.
+    assertThat(callers)
+        .startsWith(certificate(WORLD))
+        .containsOnlyOnce(certificate(WORLD))
+        .containsOnly(certificate(WORLD), certificate(RENEWED));
   }
 
   @Test
