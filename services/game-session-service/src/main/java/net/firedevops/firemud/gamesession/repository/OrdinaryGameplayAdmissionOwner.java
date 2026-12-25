@@ -377,7 +377,7 @@ public final class OrdinaryGameplayAdmissionOwner {
     private PreparedOriginal prepared;
     private TenantCapacityAdmission.Request capacity;
     private boolean preparationDispatchStarted;
-    private boolean cancelled;
+    private volatile boolean cancelled;
     // These avoid reissuing an already observed step, never authorize final admission. The
     // coordinator independently rechecks the actual Account/issuer/region owners.
     private boolean bridgeObserved;
@@ -423,15 +423,16 @@ public final class OrdinaryGameplayAdmissionOwner {
     // A SQL/Redis FINAL receipt may precede Account confirmation. Until the actual
     // coordinator returns, this connection cannot independently prove the latter.
     // Do not start another final operation or infer success from that partial receipt.
-    void requireNoUnknownFinalDispatch() {
+    synchronized void requireNoUnknownFinalDispatch() {
       if (cancelled) throw unavailable();
       if (terminalDenial != null) throw terminalDenial;
       if (finalDispatchStarted && result == null) throw new RecoveryRequiredException();
     }
 
-    CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult completeOnce(
-        Supplier<CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult>
-            operation) {
+    synchronized CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult
+        completeOnce(
+            Supplier<CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult>
+                operation) {
       requireNoUnknownFinalDispatch();
       if (result != null) return result;
       finalDispatchStarted = true;
