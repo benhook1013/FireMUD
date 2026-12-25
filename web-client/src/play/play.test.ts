@@ -9,10 +9,12 @@ class FakeSocket extends EventTarget {
   readyState = 0;
   readonly sent: string[] = [];
   readonly url: string;
+  readonly protocols: string[];
 
-  constructor(url: string) {
+  constructor(url: string, protocols: string[]) {
     super();
     this.url = url;
+    this.protocols = protocols;
     FakeSocket.all.push(this);
   }
 
@@ -121,6 +123,11 @@ it('signs in, connects, logs in at once and shows replies as plain text', async 
   expect(JSON.parse(connect.init.body as string).connectScopeId).toBe(
     'scope-1'
   );
+  // Gateway checks that this page, not another tab, asked for the cookie's token.
+  expect(socket.protocols).toEqual([
+    'firemud.play',
+    JSON.parse(connect.init.body as string).requestId,
+  ]);
   expect(localStorage).toHaveLength(0);
   expect(sessionStorage).toHaveLength(0);
 

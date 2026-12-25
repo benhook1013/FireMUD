@@ -60,6 +60,7 @@ public final class FirstPartyConnectAdmission {
   /** Why a handshake was refused; {@code RETRY_LATER} says nothing about the token itself. */
   public enum Refusal {
     INVALID_TOKEN,
+    OTHER_PAGE,
     EXPIRED,
     REPLAYED,
     RETRY_LATER
@@ -72,10 +73,16 @@ public final class FirstPartyConnectAdmission {
   /**
    * Spends the token and returns the compact signed connect context.
    *
+   * @param pageRequestId the request id the connecting page used to ask for its token. All tabs of
+   *     one browser share the cookie, so without it a page could play as whoever signed in last in
+   *     another tab.
    * @throws RefusedException when this handshake must not continue
    */
-  public String admit(String compactToken, String canonicalClientAddress) {
+  public String admit(String compactToken, String pageRequestId, String canonicalClientAddress) {
     var token = verified(compactToken);
+    if (!token.source().requestId().equals(pageRequestId)) {
+      throw new RefusedException(Refusal.OTHER_PAGE);
+    }
     final Consumption consumption;
     try {
       consumption = replay.consume(token);

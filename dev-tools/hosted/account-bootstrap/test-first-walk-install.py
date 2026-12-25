@@ -2079,7 +2079,8 @@ class WalkingProofTest(unittest.TestCase):
         self.assertEqual([row[3] for row in seen], [None, *["Bearer t0ken"] * 3])
         self.assertEqual(seen[3][4]["connectScopeId"], A)
         self.assertEqual(opened, [(f"ws://127.0.0.1:{server.server_port}/ws/game", {
-            "timeout": 30, "origin": proof._ORIGIN, "cookie": "Firemud-Connect-Token=once"})])
+            "timeout": 30, "origin": proof._ORIGIN, "cookie": "Firemud-Connect-Token=once",
+            "subprotocols": ["firemud.play", seen[3][4]["requestId"]]})])
         self.assertEqual(typed, ["LOGIN", f"PLAY first-walk/{layout.WORLD_SLUG}"])
         self.assertNotRegex(json.dumps(player.log), "t0ken|once|secret")
 

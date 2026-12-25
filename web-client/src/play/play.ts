@@ -102,16 +102,19 @@ export function startPlayPage(): void {
       'Connecting…',
       async () => {
         if (joinFirst) await current.join(chosen);
-        await current.requestConnectCookie(chosen);
-        if (session === current) open();
+        const requestId = await current.requestConnectCookie(chosen);
+        if (session === current) open(requestId);
       },
       () => show(game, reconnect)
     );
   }
 
-  function open(): void {
+  function open(requestId: string): void {
     const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const next = new WebSocket(`${scheme}://${window.location.host}/ws/game`);
+    const next = new WebSocket(`${scheme}://${window.location.host}/ws/game`, [
+      'firemud.play',
+      requestId,
+    ]);
     socket = next;
     let opened = false;
     next.addEventListener('open', () => {

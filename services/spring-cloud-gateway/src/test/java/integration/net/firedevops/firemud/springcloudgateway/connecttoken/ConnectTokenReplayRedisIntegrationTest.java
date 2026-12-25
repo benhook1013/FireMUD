@@ -155,7 +155,7 @@ class ConnectTokenReplayRedisIntegrationTest {
     Callable<String> attempt =
         () -> {
           try {
-            return admission.admit(token, "203.0.113.7");
+            return admission.admit(token, "request-1", "203.0.113.7");
           } catch (RefusedException refused) {
             return refused.refusal().name();
           }
@@ -246,7 +246,7 @@ class ConnectTokenReplayRedisIntegrationTest {
   }
 
   private static void assertRefused(String token, Refusal refusal) {
-    assertThatThrownBy(() -> admission.admit(token, "203.0.113.7"))
+    assertThatThrownBy(() -> admission.admit(token, "request-1", "203.0.113.7"))
         .isInstanceOfSatisfying(
             RefusedException.class, refused -> assertThat(refused.refusal()).isEqualTo(refusal));
   }
