@@ -32,6 +32,7 @@ from kind_installed_issuer_hold import (
 )
 from kind_installed_issuer_layout import installed_issuer_layout
 from kind_login_coordination_hold import private_coordination_socket
+from kind_play_check_window import PlayCheckWindow
 
 
 def _uid(number):
@@ -161,6 +162,47 @@ class InstalledIssuerHoldTest(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             self.assertEqual(len(failures), 1)
             self.assertEqual(calls, [10, 10, 10, 3])
+
+    def test_windowed_current_keeps_original_post_open_receiver_lifetime(self):
+        capability = b"exact installed capability"
+        layout = installed_issuer_layout("proof", "dev", capability)
+        for stopped in ("deadline", "receiver"):
+            with self.subTest(stopped=stopped), tempfile.TemporaryDirectory() as directory:
+                window = PlayCheckWindow(Path(directory))
+                endpoint = Mock()
+                read = Mock(return_value=_observation())
+                receiver = Mock(done=Mock(return_value=False))
+                clock = [0]
+                holds = []
+
+                def seal(_terminal, endpoint=endpoint, read=read, window=window, holds=holds):
+                    holds.append(seal_issuer_hold(
+                        endpoint, read_current=read, run="proof", namespace="dev",
+                        capability=capability, layout=layout, window=window,
+                    ))
+
+                with patch.object(kind_serial_hold.time, "monotonic", side_effect=lambda clock=clock: clock[0]):
+                    kind_serial_hold._check_post_open_clients(seal, None, 10, receiver, Mock())
+                    self.assertIsNone(kind_serial_hold.post_open_read_deadline())
+                    hold = holds[0]
+                    # A new receiver thread has no ambient context. Use the real
+                    # acquisition verifier and the held CURRENT command path.
+                    clock[0] = 7
+                    hold._require_sealed_current()
+                    window.open()
+                    reads, local = read.call_count, endpoint.require_current.call_count
+                    hold._verify_held_command(b"CURRENT")
+                    self.assertEqual(read.call_count, reads)
+                    self.assertEqual(endpoint.require_current.call_count, local + 1)
+
+                    if stopped == "deadline":
+                        clock[0] = 10
+                    else:
+                        receiver.done.return_value = True
+                    with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
+                        hold._verify_held_command(b"CURRENT")
+                    self.assertEqual(read.call_count, reads)
+                    self.assertEqual(endpoint.require_current.call_count, local + 1)
 
     def test_external_owner_reads_use_remaining_time_and_stop_when_expired(self):
         receiver = Mock()
