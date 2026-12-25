@@ -36,8 +36,39 @@ dependencies {
       "crossServiceTestImplementation",
       project(mapOf("path" to ":entity-management-service", "configuration" to "entityClassesProof"))
   )
+  add(
+      "crossServiceTestImplementation",
+      project(mapOf("path" to ":game-logic-service", "configuration" to "gameLogicClassesProof"))
+  )
   add("crossServiceTestImplementation", testFixtures(project(":common-test-support")))
+  add("crossServiceTestImplementation", libs.spring.boot.starter.test)
+  add("crossServiceTestImplementation", "io.netty:netty-resolver-dns")
   add("crossServiceTestImplementation", "io.grpc:grpc-util:${libs.versions.grpc.get()}")
+}
+
+sourceSets["crossServiceTest"].resources.srcDir("src/test/crossservice-resources")
+
+// The first-walk proof starts the other owners' real applications in this JVM. Their settings and
+// migrations are read from the checkout, so only what they load by classpath name is added here.
+val firstWalkRuntimeResources =
+    listOf("account-service", "game-session-service", "game-logic-service").map { owner ->
+        tasks.register<Sync>("firstWalkRuntimeResources-$owner") {
+            from(project(":$owner").file("src/main/resources")) {
+                include("META-INF/services/**", "redis/**", "templates/**", "presentation-messages*.properties")
+            }
+            into(layout.buildDirectory.dir("first-walk-runtime-resources/$owner"))
+        }
+    }
+
+tasks.named<Test>("crossServiceTest") {
+    classpath += files(firstWalkRuntimeResources)
+    inputs.files(
+            rootProject.fileTree(rootProject.projectDir) {
+                include("services/*/src/main/resources/application*.yml")
+            }
+        )
+        .withPropertyName("firstWalkOwnerSettings")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 tasks.named<Test>("test") {

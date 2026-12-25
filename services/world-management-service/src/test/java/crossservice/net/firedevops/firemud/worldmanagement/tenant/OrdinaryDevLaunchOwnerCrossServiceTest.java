@@ -53,6 +53,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiOriginalOrderFixture;
+import net.firedevops.firemud.accountservice.service.session.AccountFirstWalkApplicationFixture.Player;
 import net.firedevops.firemud.accountservice.service.session.AccountOrdinaryDevLaunchProtectionRegistration;
 import net.firedevops.firemud.accountservice.service.session.AccountOriginalStartSessionAuthorizationProofFixture;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationAcquisitionClient;
@@ -160,20 +161,15 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
   @Container
   static final GenericContainer<?> REDIS =
-      new GenericContainer<>(TestContainerImages.redis())
-          .withNetwork(NETWORK)
-          .withNetworkAliases("ordinary-launch-primary")
-          .withExposedPorts(6379)
-          .withCommand(
-              "redis-server",
-              "--bind",
-              "0.0.0.0",
-              "--protected-mode",
-              "no",
-              "--appendonly",
-              "yes",
-              "--appendfsync",
-              "always");
+      OrdinaryFirstWalkCluster.tls(
+          new GenericContainer<>(TestContainerImages.redis())
+              .withNetwork(NETWORK)
+              .withNetworkAliases("ordinary-launch-primary")
+              .withExposedPorts(6379)
+              .withCommand(
+                  OrdinaryFirstWalkCluster.redisCommand(
+                      "--appendonly", "yes", "--appendfsync", "always")),
+          "redis-coord");
 
   @Container
   static final GenericContainer<?> REPLICA =
@@ -356,6 +352,59 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           "SettleOriginalStartSessionActivationProtection");
 
   /** The owners, their listeners and one published world with its redeemed StartSession. */
+  /**
+   * The ordinary walk through the five services' real applications, after the launch above. Each
+   * application is composed by its own production settings and listens under its cluster name.
+   *
+   * <p>Stand-ins: Game Design's answers; the Gateway and TCP proxy, whose certificate and headers
+   * the typing client uses; Kubernetes, which would give Account its signer files and validator
+   * Pods; the install tool's INITIAL signer and World registration; and Account's order for the
+   * character assignment. The creator, legal inputs and nonpaid entitlement are fixtures.
+   */
+  @Test
+  void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart() throws Exception {
+    try (var launch = new Composition(temporary, new LossyChannels())) {
+      var launched = launch.owner().launch(launch.claim, launch.request);
+      launch.assertCommitted(launched);
+      launch.restartGameSession();
+      launch.issuer.settleFirstWalkLaunch(launched);
+      var target = launch.currentTarget();
+      try (var cluster = launch.cluster()) {
+        cluster.answerForGameDesign(launch.gameDesignAnswers.services());
+        cluster.start();
+        cluster.openIssuer();
+        var first = cluster.accounts().player(PASSWORD);
+        try (var player = cluster.connect()) {
+          var world = signIn(player, first);
+          say(player.type("JOIN " + world));
+          cluster.assign(first, "First Walker", target);
+          say(player.type("PLAY " + world));
+          say(player.type("LOOK"));
+          say(player.type("MOVE EAST"));
+          say(player.type("LOOK"));
+          throw new AssertionError("end");
+        }
+      }
+    }
+  }
+
+  private static final String PASSWORD = "Correct-horse-7-battery";
+
+  private static String signIn(OrdinaryFirstWalkCluster.Connection player, Player account)
+      throws Exception {
+    say(player.type("LOGIN " + account.email() + " " + PASSWORD));
+    var worlds = player.type("WORLDS");
+    say(worlds);
+    var world = worlds.lines().skip(1).findFirst().orElseThrow().strip();
+    say(player.type("REALMS " + world));
+    return world;
+  }
+
+  static String say(String x) { // TEMP
+    System.out.println("WALK " + x);
+    return x;
+  }
+
   private static final class Composition implements AutoCloseable {
     private final Deque<AutoCloseable> opened = new ArrayDeque<>();
     private final Path directory;
@@ -367,6 +416,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     private final AccountOriginalStartSessionAuthorizationProofFixture issuer;
     private final OrdinaryFirstWalkLaunchRequest request;
     private final AttemptClaim claim;
+    private final PublishedWorld published;
+    private final ControlledGameDesign gameDesignAnswers;
     private final OrdinaryDevLaunchOwnerManualFactory.Endpoints endpoints;
     private OrdinaryDevLaunchOwnerManualFactory.Components launch;
 
@@ -403,7 +454,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         issuer =
             new AccountOriginalStartSessionAuthorizationProofFixture(
                 account, directory.resolve("issuer"), NAMESPACE);
-        var published = publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY");
+        published = publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY");
         var set = published.publishedSet();
         request =
             new OrdinaryFirstWalkLaunchRequest(
@@ -435,14 +486,10 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         int worldPort = freePort();
         worldRuntime.setWorldManagementService("localhost:" + worldPort);
 
+        gameDesignAnswers = new ControlledGameDesign(published, creation);
         gameDesign.setGameDesignService(
             "localhost:"
-                + start(
-                        server(
-                            GAME_DESIGN,
-                            0,
-                            new ControlledGameDesign(published, creation).services()))
-                    .getPort());
+                + start(server(GAME_DESIGN, 0, gameDesignAnswers.services())).getPort());
         accountAuthority.setAccountService(
             "localhost:"
                 + start(server(ACCOUNT_SERVICE, 0, List.of(issuer.grpcService().bindService())))
@@ -507,6 +554,20 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         close();
         throw failure;
       }
+    }
+
+    /** The five applications on this launch's databases and Redis, not yet started. */
+    private OrdinaryFirstWalkCluster cluster() throws Exception {
+      return new OrdinaryFirstWalkCluster(
+          directory.resolve("c"),
+          world,
+          gameSession,
+          WORLD,
+          GS,
+          ACCOUNT,
+          REDIS,
+          published,
+          account);
     }
 
     private OrdinaryDevLaunchOwner owner() {
