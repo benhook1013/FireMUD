@@ -73,6 +73,7 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
 | `status` | Shows each step and World's registration. |
 | `walk` | Repeats the walking proof. |
 | `play` | Keeps the game open so that you can log in and walk by hand; see below. |
+| `update` | Moves the installation to another version and keeps the world; see [Update](#update). |
 | `restart-services` | Stops and starts all services on the same data. |
 | `reregister` | Run it after a machine, WSL or Docker restart. Every process is new then, so World and Account refuse until they are observed again. If Docker didn't start the node, first run `docker start firemud-playable-dev-control-plane`. |
 | `discard --kind ...` | Gives up an installation that has no tenant yet. |
@@ -87,6 +88,41 @@ kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind
 ```
 
 Use `get pods` in place of `logs ...` for an overview. Only read this way; don't change anything by hand.
+
+## Update
+
+`update` moves an installation to the version of the current checkout. It keeps the world, the accounts, the characters and where they stand.
+
+1. Stop `play`. One command at a time holds the folder.
+2. Keep the installed version's checkout, and put another checkout on the new commit, with no uncommitted changes.
+3. Build the new version's images as in [Run it](#run-it), or pull them and describe them in a release file:
+
+   ```json
+   {"schema": "firemud-playable-release/v1", "commit": "<40 hex digits>",
+    "images": {"account-service": "registry/name@sha256:...", "...": "..."}}
+   ```
+
+   The file names the nine services, `account-jwt-materializer` and `firemud-game-session-migration-driver`, each by digest. Every image must carry the label `net.firedevops.firemud.play.source` with that commit. `install` takes the same `--release FILE`.
+4. From the new checkout:
+
+   ```bash
+   python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py update \
+       --folder ~/.local/state/firemud-first-walk --release ~/release.json
+   ```
+
+First it checks everything that can be known beforehand and changes nothing. Then it stops all services, PostgreSQL and Redis, copies their data inside the node, starts the new version and logs both players in without moving them. If that fails, or a character is in another room, it puts the old version and the old data back. Whoever plays during an update is disconnected.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The new version runs, or it was already installed. |
+| 1 | It stopped before it changed anything, for a reason that can be fixed: a missing image, a wrong checkout, too little disk space. |
+| 10 | This version can't keep the installed world. Nothing was changed and the old version still runs. |
+| 20 | The new version failed. The old version is back on its old data. |
+| 30 | Putting the old version back failed too. Run `update` again; if that doesn't help, look at the logs. The copy of the old data stays in the node until the old version is back. |
+
+**Exit 10** has one of these causes: a migration that was already applied has changed or disappeared, a new migration would run before one that was applied, Game Session's Redis scripts changed, Coordination Redis or PostgreSQL has another version, or Kubernetes refuses to change an installed object that way. Before v1 those changes are allowed and need a new world ([ADR 0185](../../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)).
+
+**Which checkout.** `play`, `walk`, `restart-services`, `reregister` and `install` run only from the installed version's checkout, because they describe that version to Account and World. `status` shows which one that is. After exit 0 it is the new checkout, otherwise still the old one. After exit 20, the old checkout's next `play`, `walk` or `reregister` registers the old version again; until then nobody can log in.
 
 ## Steps
 
@@ -124,7 +160,7 @@ Use `get pods` in place of `logs ...` for an overview. Only read this way; don't
 
 ## Proof
 
-Run the tests with `python3 dev-tools/hosted/account-bootstrap/test-first-walk-install.py`. They cover the exact order, resume, refusals, key custody, the signer's order and its lost or expired plan, terms, assignment, the rendered overlay and its settings, mounts and ports against the Java sources (needs `kubectl`), real mutual TLS on loopback (needs `grpcio`) and the INITIAL signer's socket. The trust files that the tool writes are also read by the real Java parsers in `AccountFirstWalkSignerTrustFilesTest` and `FirstWalkBindingTest`.
+Run the tests with `python3 dev-tools/hosted/account-bootstrap/test-first-walk-install.py` and `test-first-walk-update.py` beside it. They cover the exact order, resume, refusals, key custody, the signer's order and its lost or expired plan, terms, assignment, the rendered overlay and its settings, mounts and ports against the Java sources (needs `kubectl`), real mutual TLS on loopback (needs `grpcio`) and the INITIAL signer's socket. The trust files that the tool writes are also read by the real Java parsers in `AccountFirstWalkSignerTrustFilesTest` and `FirstWalkBindingTest`.
 
 On a cloud machine, an installation went through every step without help in about 20 minutes, with the images already built. The whole walk passed on Telnet and from a browser connection, with all services restarted in the middle. After a restart of the machine `reregister` brought it back in about three minutes. When Game Session was killed in the middle of a MOVE, the move was finished once and the player could go on after about 90 seconds. The same held for two players, both when both were moving and when one was moving while the other was in PLAY. `play` was used by hand over Telnet and on the `/play` page in Chromium.
 
