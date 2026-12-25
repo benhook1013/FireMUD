@@ -645,6 +645,19 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
       registered.set(false);
       awaitStopped(executor);
     }
+    var launchRunning = new AtomicBoolean(true);
+    try (var executor =
+        executor(
+            installation,
+            () -> {
+              if (!launchRunning.get()) {
+                throw new OrdinaryFirstWalkCurrentness.NotServingException();
+              }
+            })) {
+      executor.start();
+      launchRunning.set(false);
+      awaitStopped(executor);
+    }
     var worldUp = new AtomicBoolean(false);
     var unanswered = new java.util.concurrent.atomic.AtomicInteger();
     try (var executor =
