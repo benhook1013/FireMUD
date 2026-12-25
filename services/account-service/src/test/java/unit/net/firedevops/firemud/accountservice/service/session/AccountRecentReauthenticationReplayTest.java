@@ -199,6 +199,8 @@ class AccountRecentReauthenticationReplayTest {
         when(f.generations.read(any())).thenThrow(new IllegalStateException("authority busy"));
       }
       assertThatThrownBy(f::reauthenticateOperator).isNotInstanceOf(AuthenticationException.class);
+      // An expired permit must stop the check before the account's authority is read.
+      verify(f.generations, times(stage == 2 ? 1 : 0)).read(any());
       var order = inOrder(f.transactions, f.custody);
       order.verify(f.custody).lockVerification(admission);
       order.verify(f.transactions).rollback(any());
