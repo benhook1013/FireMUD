@@ -1,5 +1,7 @@
 package net.firedevops.firemud.gamesession.service;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
@@ -30,10 +32,10 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
   private final ReentrantLock running = new ReentrantLock();
 
   /**
-   * Kept so a retry in this process can still make the original template selection. Guarded by
-   * running.
+   * The redeemed claims of launches that have not finished in this process, by operation. Kept so a
+   * retry can still make its original template selection. Guarded by running.
    */
-  private Live live;
+  private final Map<UUID, Live> live = new HashMap<>();
 
   /** The existing owners in the order they run; a closed seam for sequence tests. */
   interface Steps {
@@ -156,7 +158,7 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
   }
 
   private Launched run(UUID operation) {
-    var original = live != null && live.operation().equals(operation) ? live : null;
+    var original = live.get(operation);
     var request = original != null ? original.request() : steps.retained(operation);
     OrdinaryFirstWalkLaunchResult receipt;
     if (original != null) {
@@ -173,10 +175,11 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
         // The original claim is gone or Account's answer is unknown; nobody may redeem again.
         throw unavailable("original attempt is " + redeemed.progress());
       }
-      live = new Live(operation, redeemed.claim().orElseThrow(), request);
-      receipt = steps.launch(live.claim(), request);
+      var claim = redeemed.claim().orElseThrow();
+      live.put(operation, new Live(claim, request));
+      receipt = steps.launch(claim, request);
     }
-    live = null;
+    live.remove(operation);
     if (!operation.equals(request.operatorOperationId())
         || !operation.equals(receipt.operatorOperationId())
         || !request.digest().equals(receipt.requestDigest())) {
@@ -188,9 +191,7 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
     return new Launched(receipt, steps.openIssuer(request, receipt));
   }
 
-  /** The one redeemed claim of a launch that has not finished in this process. */
   private record Live(
-      UUID operation,
       GameSessionStartSessionOperatorAttemptRepository.AttemptClaim claim,
       OrdinaryFirstWalkLaunchRequest request) {}
 
