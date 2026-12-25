@@ -353,7 +353,14 @@ runtime_steps_by_name = {
 }
 export_step = runtime_steps_by_name["Export fixed-tag preview image artifact"]
 upload_step = runtime_steps_by_name["Upload preview image artifact"]
-build_runtime_step = runtime_steps_by_name["Build local PR runtime images"]
+image_steps = {step.get("name"): step for step in workflow["jobs"]["pr-smoke-images"]["steps"]}
+build_runtime_step = image_steps["Build local PR runtime images"]
+# Both transports load the one saved set, under the name it was uploaded with.
+assert runtime_job["needs"] == ["image-meta", "pr-smoke-images"]
+assert workflow["jobs"]["pr-smoke-images"]["if"] == runtime_job["if"]
+load_step = runtime_steps_by_name["Download the images under test"]
+assert "if" not in load_step and "if" not in runtime_steps_by_name["Load the images under test"]
+assert load_step["with"]["name"] == image_steps["Upload the images under test"]["with"]["name"]
 setup_smoke_python_step = runtime_steps_by_name["Set up canonical Python"]
 run_smoke_step = runtime_steps_by_name["Run credential-free full-stack smoke"]
 stop_smoke_step = runtime_steps_by_name["Stop smoke stack"]
