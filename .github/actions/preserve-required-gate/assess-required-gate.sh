@@ -386,6 +386,17 @@ while IFS=$'\t' read -r app_slug check_name details_url check_run_id check_statu
             ((.base.sha // "") != $expected_base or (.head.sha // "") != $expected_head))
         then
           "stale"
+        # A retargeted pull request keeps its earlier-base run for the same
+        # head, but GitHub reports the pull request current base and head on
+        # that run. Only this pull request and this head, with an older base,
+        # count as stale; any other run identity stays invalid.
+        elif (($run.pull_requests | length) > 0) and
+          $title.name == $expected_name and $title.pr == $expected_pr and
+          ($title.head | ascii_downcase) == ($expected_head | ascii_downcase) and
+          ($title.base | ascii_downcase) != ($expected_base | ascii_downcase) and
+          any($run.pull_requests[]; ((.number // null) | tostring) == $expected_pr)
+        then
+          "stale"
         else
           "invalid"
         end

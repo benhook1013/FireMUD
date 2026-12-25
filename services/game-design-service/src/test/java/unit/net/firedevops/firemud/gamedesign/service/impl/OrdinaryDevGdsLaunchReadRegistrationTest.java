@@ -146,6 +146,21 @@ class OrdinaryDevGdsLaunchReadRegistrationTest {
   }
 
   @Test
+  void otherWorkloadsNeverReachTheLaunchDescriptors() throws Exception {
+    var stub = GameDesignServiceGrpc.newBlockingStub(channel());
+    for (var refused :
+        new String[][] {
+          {"account-service", "playable-dev"},
+          {"world-management-service", "firemud"},
+          {"game-session-service", "firemud"}
+        }) {
+      peer(refused[0], refused[1]);
+      refuses(Status.Code.PERMISSION_DENIED, () -> stub.getCompleteLaunchBinding(BINDING));
+    }
+    verifyNoInteractions(gameDesign, bindings);
+  }
+
+  @Test
   void theOrdinaryLaunchSourceReadServesOnlyGameSessionInPlayableDev() throws Exception {
     var stub = AuthoredWorldSourceReadServiceGrpc.newBlockingStub(channel());
     var request =
@@ -178,7 +193,8 @@ class OrdinaryDevGdsLaunchReadRegistrationTest {
         NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
             .addService(
                 ServerInterceptors.intercept(
-                    OrdinaryDevGdsLaunchReadRegistration.launchDescriptors(gameDesign, bindings),
+                    OrdinaryDevGdsLaunchReadRegistration.guardedLaunchDescriptors(
+                        gameDesign, bindings),
                     new Peer()))
             .addService(
                 ServerInterceptors.intercept(
