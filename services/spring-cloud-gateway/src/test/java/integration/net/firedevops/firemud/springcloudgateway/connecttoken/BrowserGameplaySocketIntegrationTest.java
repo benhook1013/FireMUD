@@ -256,11 +256,13 @@ class BrowserGameplaySocketIntegrationTest {
       var refused =
           catchThrowable(() ->
               open(
-                  client,
-                  origin,
-                  "Firemud-Connect-Token=" + token,
-                  new LinkedBlockingQueue<>(),
-                  offered));
+                      client,
+                      origin,
+                      "Firemud-Connect-Token=" + token,
+                      new LinkedBlockingQueue<>(),
+                      offered)
+                  // Closing the client waits for open sockets, which would hide the failure.
+                  .abort());
       assertThat(refused).hasCauseInstanceOf(WebSocketHandshakeException.class);
       var response = ((WebSocketHandshakeException) refused.getCause()).getResponse();
       return response.statusCode()
