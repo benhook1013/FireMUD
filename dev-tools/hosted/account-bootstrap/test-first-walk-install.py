@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -1011,6 +1012,13 @@ class OpenForPlayersTest(unittest.TestCase):
         self.assertFalse((self.folder / "sign-ins.txt").exists())
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
+    def test_the_shown_commands_work_in_a_folder_with_a_space(self):
+        text = opened.instructions(SimpleNamespace(root=Path("/tmp/first walk/keys")), Path("/tmp/first walk/s.txt"), None)
+        shown = text.replace("\\\n", " ").splitlines()
+        self.assertIn(["cat", "/tmp/first walk/s.txt"], [shlex.split(line) for line in shown if "cat " in line])
+        (telnet,) = (shlex.split(line) for line in shown if "openssl" in line)
+        self.assertEqual(telnet[telnet.index("-CAfile") + 1:], ["/tmp/first walk/keys/workload-ca/ca.crt"])
+
     def test_a_failed_check_closes_everything_too(self):
         def answering(_stopped):
             raise RuntimeError("Coordination Redis restarted")
@@ -1282,10 +1290,14 @@ class InstallOrderTest(unittest.TestCase):
         self.events.append("join " + person)
         self.maybe_fail("join " + person)
 
-    def fake_walk(self, _cluster, _keys, _restart, *, first_walk, playing):
+    def fake_walk(self, _cluster, _keys, _restart, *, unchecked, checked, playing):
         self.events.append("walk")
+        self.maybe_fail("walk before the first look")
+        for person in unchecked:
+            checked(person)
+            self.maybe_fail(f"walk of {person}")
         self.maybe_fail("walk")
-        return [first_walk]
+        return list(unchecked)
 
     def bind(self, tool=None):
         tool = tool or self.tool
@@ -1389,7 +1401,7 @@ class InstallOrderTest(unittest.TestCase):
         self.events.clear()
         tool = self.run_tool()
         self.assertEqual(self.events, ["coordination", "walk"])
-        self.assertEqual(tool.journal.receipt("walk"), {"sessions": [False]})
+        self.assertEqual(tool.journal.receipt("walk"), {"sessions": []})  # Both players' first room was checked before.
 
     def test_resume_after_a_lost_reply_at_each_phase(self):
         """The same operation IDs are repeated; nothing that finished earlier runs again."""
@@ -1569,6 +1581,27 @@ class InstallOrderTest(unittest.TestCase):
         self.assertNotEqual(self.operators.claimed, first)
         self.assertEqual(self.operators.claimed, self.operators.launched)
 
+    def test_the_first_room_counts_only_once_it_was_seen(self):
+        """A walk that stops before its first look, or between the players, leaves the rest to be checked."""
+        for stops, left in (("walk before the first look", list(layout.PLAYERS)),
+                            (f"walk of {layout.PLAYERS[0]}", [layout.PLAYERS[1]])):
+            self.failing = stops
+            self.assertRaises(state.OutcomeUnknown, self.run_tool)
+            self.assertEqual([person for person in layout.PLAYERS
+                              if self.tool.journal.state(f"start-room-{person}") is None],
+                             left)
+        self.run_tool()
+        self.assertEqual(self.tool.journal.receipt("walk"), {"sessions": [layout.PLAYERS[1]]})
+
+    def test_after_playing_by_hand_the_first_room_is_no_longer_expected(self):
+        self.failing = "walk before the first look"
+        self.assertRaises(state.OutcomeUnknown, self.run_tool)
+        with patch.object(installer, "keep_open", lambda *_a, **_k: None):
+            self.tool.play()
+        self.run_tool()
+        self.assertEqual(self.tool.journal.receipt("walk"), {"sessions": []})
+        self.assertRaises(RuntimeError, self.tool.journal.receipt, "start-room-player")
+
     def test_another_target_descriptor_is_refused(self):
         original = self.bind
 
@@ -1658,7 +1691,7 @@ class InstallRefusalTest(unittest.TestCase):
             clusters.create_kind_cluster(folder, "/kind", pinned, A, runner=runner)
         with self.assertRaisesRegex(RuntimeError, "pinned"):
             clusters.create_kind_cluster(folder, "/kind", "kindest/node:latest", A, runner=runner)
-        self.assertEqual(calls, [["/kind", "get", "clusters"]])
+        self.assertEqual(calls, [[*clusters._KIND_ENVIRONMENT, "/kind", "get", "clusters"]])
 
     def test_only_this_folders_own_cluster_is_deleted(self):
         folder, calls = private_temporary(self), []
@@ -1689,7 +1722,7 @@ class InstallRefusalTest(unittest.TestCase):
         self.assertFalse([call for call in calls if "delete" in call])
         nodes[0] = "1" * 64 + "\n"
         self.assertTrue(delete(created="1" * 64))
-        self.assertEqual(calls[-1], ["/kind", "delete", "cluster", "--name", layout.CLUSTER, "--kubeconfig",
+        self.assertEqual(calls[-1], [*clusters._KIND_ENVIRONMENT, "/kind", "delete", "cluster", "--name", layout.CLUSTER, "--kubeconfig",
                                      str(folder / "kubeconfig")])
 
     def test_images_must_come_from_this_clean_checkout(self):
@@ -1910,9 +1943,9 @@ class SignerTest(unittest.TestCase):
 class CoordinationTest(unittest.TestCase):
     def setUp(self):
         self.cluster = ObservedCluster(shared_keys())
-        self.written, self.locks, self.account = {}, [], True
+        self.written, self.locks, self.held, self.account = {}, [], False, True
         self.cluster.find = lambda _kind, _name: self.written.get("row")
-        self.cluster.apply = lambda rows: self.written.update(row=rows[0], locked=bool(self.locks))
+        self.cluster.apply = lambda rows: self.written.update(row=rows[0], locked=self.held)
         self.cluster.running = lambda _name: self.account
         original = self.cluster.exec
         self.cluster.exec = lambda name, *command, **kwargs: (
@@ -1921,8 +1954,11 @@ class CoordinationTest(unittest.TestCase):
         @contextmanager
         def locked(database, lock):
             self.locks.append((database, lock))
-            yield
-            self.locks.append("released")
+            self.held = True
+            try:
+                yield
+            finally:
+                self.held = False
 
         self.cluster.locked_session = locked
 
@@ -1985,7 +2021,8 @@ class CreatorTermsTest(unittest.TestCase):
             creator_terms.retain(Path("/x"), argparse.Namespace(creator_terms=None, creator_terms_document=None), None)
         for changes, message in (
             ({"adultStatement": ""}, "adultStatement"), ({"operatorIdentityVersion": "1"}, "operatorIdentityVersion"),
-            ({"effectiveAt": "2999-01-01T00:00:00Z"}, "past UTC"), ({"extra": 1}, "exactly these fields"),
+            ({"effectiveAt": "2999-01-01T00:00:00Z"}, "past UTC"),
+            ({"effectiveAt": "2026-01-31 00:00:00Z"}, "past UTC"), ({"effectiveAt": "2026-13-31T00:00:00Z"}, "past UTC"), ({"extra": 1}, "exactly these fields"),
         ):
             with self.subTest(message=message), self.assertRaisesRegex(RuntimeError, message):
                 creator_terms.validate(json.dumps({**TERMS, **changes}).encode(), b"x")
@@ -2341,7 +2378,7 @@ class ScriptedWorld:
 class WalkingProofTest(unittest.TestCase):
     keys = SimpleNamespace(password=lambda name: f"secret of {name}")
 
-    def walk(self, world, restart=lambda: None, first_walk=True):
+    def walk(self, world, restart=lambda: None, unchecked=layout.PLAYERS):
         @contextmanager
         def playing():
             before = len(world.playing)
@@ -2349,7 +2386,8 @@ class WalkingProofTest(unittest.TestCase):
             self.assertEqual(len(world.playing), before + 1)
             world.brackets += 1
 
-        return proof.walking_proof(None, self.keys, restart, first_walk=first_walk,
+        return proof.walking_proof(None, self.keys, restart, unchecked=unchecked,
+                                   checked=lambda person: world.lines.append(f"{person}: CHECKED"),
                                    telnet=world.telnet, browser=world.browser, websocket=world.websocket, playing=playing,
                                    sleep=lambda seconds: world.lines.append(f"WAIT {seconds}"))
 
@@ -2372,9 +2410,11 @@ class WalkingProofTest(unittest.TestCase):
         self.assertEqual((world.together, world.playing, world.brackets), (2, set(), 5))
         self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 5)
         self.assertEqual(world.lines[restarts[0]:][:2], ["WAIT 60", "player: LOGIN"])
-        self.assertEqual(world.lines[:8], [f"player: {line}" for line in (
+        self.assertEqual(world.lines[:9], [f"player: {line}" for line in (
             "LOGIN", "WORLDS", "REALMS first-walk/school-and-forest", "JOIN first-walk/school-and-forest", "PLAY first-walk/school-and-forest", "LOOK",
-            "MOVE EAST", "LOOK")])
+            "CHECKED", "MOVE EAST", "LOOK")])
+        self.assertEqual([line for line in world.lines if "CHECKED" in line], [
+            f"{person}: CHECKED" for person in layout.PLAYERS])
         self.assertFalse(any(line.startswith("creator") for line in world.lines))
         self.assertEqual(len(restarts), 1)
         self.assertNotIn("secret", json.dumps(sessions))

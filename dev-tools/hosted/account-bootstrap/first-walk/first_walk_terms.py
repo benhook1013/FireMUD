@@ -6,6 +6,7 @@ the install folder once and never change afterwards.
 
 import datetime
 import json
+import re
 from base64 import b64encode
 from pathlib import Path
 
@@ -18,6 +19,7 @@ NAME = "account-creator-terms"
 _TEXT = {"operatorLegalIdentity": 512, "publicationEvidenceReference": 512, "noticeEvidenceReference": 512,
          "effectiveAt": 64, "adultStatement": 4096, "adultStatementPolicyReference": 512}
 _NUMBERS = ("operatorIdentityVersion", "adultStatementPolicyVersion")
+_INSTANT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z")
 _DOCUMENT_BYTES = 256 * 1024
 
 
@@ -42,10 +44,11 @@ def validate(raw, document):
     for name in _NUMBERS:
         require(type(terms[name]) is int and 0 < terms[name] < 2**63, f"The creator terms file has an invalid {name}")
     try:
-        effective = datetime.datetime.fromisoformat(terms["effectiveAt"])
+        # Account reads it with Java's Instant.parse, which accepts fewer forms than Python does.
+        effective = _INSTANT.fullmatch(terms["effectiveAt"]) and datetime.datetime.fromisoformat(terms["effectiveAt"])
     except ValueError:
         effective = None
-    require(effective is not None and terms["effectiveAt"].endswith("Z")
+    require(effective is not None
             and effective <= datetime.datetime.now(datetime.UTC),
             "effectiveAt must be a past UTC time such as 2026-01-31T00:00:00Z")
     try:

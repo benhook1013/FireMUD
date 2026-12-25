@@ -727,11 +727,13 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
                       .addOperatorOperationId(operation.toString())
                       .build());
       var settled =
-          authoring.readPreseededReceipt(
-              DevHumanReadPreseededReceiptRequest.newBuilder()
-                  .addSchemaVersion(1)
-                  .addOperatorOperationId(operation.toString())
-                  .build());
+          authoring
+              .withDeadlineAfter(60, TimeUnit.SECONDS)
+              .readPreseededReceipt(
+                  DevHumanReadPreseededReceiptRequest.newBuilder()
+                      .addSchemaVersion(1)
+                      .addOperatorOperationId(operation.toString())
+                      .build());
       assertThat(settled.getOutcomeList()).containsExactly("COMMITTED");
       assertThat(settled.getCommittedReceiptDigestList())
           .containsExactly(done.getCommittedReceiptDigest());

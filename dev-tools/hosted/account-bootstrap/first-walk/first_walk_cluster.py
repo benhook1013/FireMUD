@@ -14,6 +14,9 @@ from kind_native_backing import require, run, uid, write_private
 from kind_smoke_scope import DOCKER_ARGV_PREFIX, InstalledSmokeScope, RetainedPod, _container, port_forward
 
 _PINNED_NODE_IMAGE = re.compile(r"kindest/node:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}")
+# Kind chooses its Docker by itself, so it is told the one that every check here asks.
+_KIND_ENVIRONMENT = ("env", "-u", "DOCKER_CONTEXT", "-u", "DOCKER_TLS_VERIFY", "-u", "DOCKER_CERT_PATH",
+                     f"DOCKER_HOST={DOCKER_ARGV_PREFIX[2]}", "KIND_EXPERIMENTAL_PROVIDER=docker")
 _PSQL = 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"'
 _MARKER = "cluster-marker"  # Written before the cluster exists, in the folder only its node mounts.
 
@@ -21,7 +24,7 @@ _MARKER = "cluster-marker"  # Written before the cluster exists, in the folder o
 def create_kind_cluster(folder, kind, node_image, marker, *, runner=run):
     """Create the one dedicated cluster. An existing cluster of this name is never adopted here."""
     require(_PINNED_NODE_IMAGE.fullmatch(node_image) is not None, "A pinned kindest/node image is required")
-    require(layout.CLUSTER not in runner([str(kind), "get", "clusters"]).split(),
+    require(layout.CLUSTER not in runner([*_KIND_ENVIRONMENT, str(kind), "get", "clusters"]).split(),
             "The cluster already exists but this folder did not finish creating it; see the README")
     owner = folder / "owner"
     for path in (owner, owner / "initial-account"):
@@ -38,8 +41,8 @@ def create_kind_cluster(folder, kind, node_image, marker, *, runner=run):
         }],
     }
     runner(
-        [str(kind), "create", "cluster", "--name", layout.CLUSTER, "--config", "-", "--image", node_image,
-         "--kubeconfig", str(folder / "kubeconfig"), "--wait", "120s"],
+        [*_KIND_ENVIRONMENT, str(kind), "create", "cluster", "--name", layout.CLUSTER, "--config", "-",
+         "--image", node_image, "--kubeconfig", str(folder / "kubeconfig"), "--wait", "120s"],
         json.dumps(config), timeout=300,
     )
     (folder / "kubeconfig").chmod(0o600)
@@ -60,8 +63,8 @@ def delete_own_cluster(folder, kind, marker, *, created=None, runner=run, contai
         and mounts == [("bind", str(folder / "owner"), False)] and created in (None, node["Id"])
         and path.is_file() and path.read_text(encoding="ascii") == marker + "\n",
         "This folder cannot prove that it created the cluster firemud-playable-dev; nothing was deleted")
-    runner([str(kind), "delete", "cluster", "--name", layout.CLUSTER, "--kubeconfig", str(folder / "kubeconfig")],
-           None, timeout=180)
+    runner([*_KIND_ENVIRONMENT, str(kind), "delete", "cluster", "--name", layout.CLUSTER,
+            "--kubeconfig", str(folder / "kubeconfig")], None, timeout=180)
     return True
 
 

@@ -408,11 +408,11 @@ SELECT json_build_object(
 
     def step_walk(self):
         self.ensure_registered()
-        done = (self.folder / "walked").exists()
-        (self.folder / "walked").touch(mode=0o600)
+        unchecked = [person for person in layout.PLAYERS if self.journal.state(f"start-room-{person}") is None]
         with self._answering() as attestor:
             return {"sessions": walking_proof(
-                self.cluster, self.keys, self.restart_services, first_walk=not done, playing=attestor.play)}
+                self.cluster, self.keys, self.restart_services, unchecked=unchecked, playing=attestor.play,
+                checked=lambda person: self.journal.finish(f"start-room-{person}", {"room": layout.START_ROOM}))}
 
     def _answering(self):
         tenant = decode_initial_draft_receipt(self._receipt())["tenantId"]
@@ -428,6 +428,11 @@ SELECT json_build_object(
         self.bind()
         if not self._finish_restart():
             self.ensure_registered()
+        for person in layout.PLAYERS:
+            if self.journal.state(f"start-room-{person}") is None:
+                # Whoever plays now may walk away, so a later proof can't expect the school any more.
+                self._out(f"play: nobody has checked yet that the {person} starts in the school; now it can't be checked")
+                self.journal.attempt(f"start-room-{person}")
         with self._answering() as attestor:
             keep_open(self.cluster, self.keys, attestor, out=self._out)
 
@@ -505,7 +510,7 @@ SELECT json_build_object(
         for name in STEPS:
             self._out(f"{name}: {self.journal.state(name) or 'NOT STARTED'}")
         known = self.journal.registration
-        self._out("registration: " + ("none" if known is None else f"{known['state']} revision {known['revision']}"))
+        self._out("registration, as last recorded here: " + ("none" if known is None else f"{known['state']} revision {known['revision']}"))
 
 
 def reviewed_content():

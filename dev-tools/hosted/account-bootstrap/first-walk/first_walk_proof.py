@@ -170,11 +170,16 @@ def join_world(cluster, keys, person, *, telnet=telnet_player):
         player.leave()
 
 
-def round_trip(player, person, password, *, expected=None, playing=nullcontext):
-    """Enter, check where the character is, walk there and back, and stop in the forest."""
+def round_trip(player, person, password, *, expected=None, playing=nullcontext, checked=lambda _person: None):
+    """Enter, check where the character is, walk there and back, and stop in the forest.
+
+    ``checked`` is told before the first MOVE, because after that the start can never be checked again.
+    """
     player.enter(person, password, playing)
     room = player.look()
     require(expected in (None, room), f"The {person} started in {room}, expected {expected}")
+    if expected is not None:
+        checked(person)
     visited = [room]
     for _ in range(2):
         visited.append(player.walk(visited[-1]))
@@ -184,14 +189,22 @@ def round_trip(player, person, password, *, expected=None, playing=nullcontext):
     return {"transport": player.transport, "player": person, "rooms": visited}
 
 
-def walking_proof(cluster, keys, restart, *, first_walk, telnet=telnet_player, browser=browser_player,
+def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_player, browser=browser_player,
                   websocket=require_public_websocket_closed, sleep=time.sleep, playing=nullcontext):
-    """Two players walk while both are connected, the second also from a browser. A restart moves neither."""
-    expected, (first, second) = layout.START_ROOM if first_walk else None, layout.PLAYERS
+    """Two players walk while both are connected, the second also from a browser. A restart moves neither.
+
+    ``unchecked`` are the players whose first room nobody has seen yet: each must start in the school.
+    """
+    first, second = layout.PLAYERS
+
+    def start(connected, person):
+        return round_trip(connected, person, keys.password(person), playing=playing, checked=checked,
+                          expected=layout.START_ROOM if person in unchecked else None)
+
     with telnet(cluster, keys) as player:
-        sessions = [round_trip(player, first, keys.password(first), expected=expected, playing=playing)]
+        sessions = [start(player, first)]
         with telnet(cluster, keys) as other:
-            sessions.append(round_trip(other, second, keys.password(second), expected=expected, playing=playing))
+            sessions.append(start(other, second))
             other.leave()
         with browser(cluster, keys) as other:
             sessions.append(round_trip(other, second, keys.password(second), expected=layout.FAR_ROOM,

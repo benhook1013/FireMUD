@@ -1,6 +1,7 @@
 """Keep an installed first walk reachable from this machine, so that a person can log in and walk by hand."""
 
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -115,12 +116,12 @@ def instructions(keys, sign_ins, page):
 The game is open on this machine only, until you press Ctrl+C here.
 
 The two players' LOGIN lines, with their passwords:
-  cat {sign_ins}
+  cat {shlex.quote(str(sign_ins))}
 
 Telnet, in a second terminal on this machine:
   openssl s_client -quiet -crlf -connect localhost:{TELNET_PORT} -servername {host} \\
       -verify_hostname {host} -verify_return_error \\
-      -CAfile {keys.root / "workload-ca/ca.crt"}
+      -CAfile {shlex.quote(str(keys.root / "workload-ca/ca.crt"))}
 Then type, one line at a time:
   one LOGIN line from that file
   WORLDS
