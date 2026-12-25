@@ -5,6 +5,7 @@ import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRefusal;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -36,6 +37,7 @@ final class FirstWalkLaunchReceiptReadGrpcService
     final UUID operation;
     try {
       operation = UUID.fromString(wire.getOperatorOperationId());
+      DraftAuthorizationFenceBinding.requireUuid(operation);
       if (wire.getSchemaVersion() != 1
           || !wire.getUnknownFields().asMap().isEmpty()
           || !operation.toString().equals(wire.getOperatorOperationId())

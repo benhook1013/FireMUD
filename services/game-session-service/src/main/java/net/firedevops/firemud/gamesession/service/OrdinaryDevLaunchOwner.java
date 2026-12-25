@@ -63,9 +63,9 @@ import org.springframework.transaction.support.TransactionTemplate;
  *
  * <p>Each step belongs to its existing owner and is found again by identifiers derived from the
  * operator operation, so running the sequence again repeats a step exactly or reads its committed
- * outcome. Until the World activation is dispatched the original attempt must still be live; from
- * then on the retained owner evidence is enough to finish. Nothing here renews or replaces the
- * original attempt, and an expired attempt is left for its owners to reconcile.
+ * outcome. The original attempt must still be live until the first public OPEN commits. Nothing
+ * here renews or replaces it. One that expires after World committed the activation but before that
+ * OPEN can neither finish nor be refused, so that disposable installation has to be replaced.
  */
 public final class OrdinaryDevLaunchOwner {
   private static final String NAMESPACE = OrdinaryFirstWalkLaunchRequest.NAMESPACE;
