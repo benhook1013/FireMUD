@@ -482,8 +482,8 @@ class AccountDevOperatorInvocationTest {
         .thenThrow(new IllegalStateException("test-secret"));
     StreamObserver<DevHumanRegisterHumanResponse> out = observer();
     asOperator(
-          DevHumanAuthoringOperatorServiceGrpc.getRegisterHumanMethod(),
-          () -> service.registerHuman(valid, out));
+        DevHumanAuthoringOperatorServiceGrpc.getRegisterHumanMethod(),
+        () -> service.registerHuman(valid, out));
     verify(out)
         .onNext(
             DevHumanRegisterHumanResponse.newBuilder()
@@ -544,8 +544,8 @@ class AccountDevOperatorInvocationTest {
         .thenThrow(new IllegalStateException("test-secret"));
     StreamObserver<DevHumanAssignPreseededResponse> refused = observer();
     asOperator(
-          DevHumanAuthoringOperatorServiceGrpc.getAssignPreseededMethod(),
-          () -> service.assignPreseeded(valid, refused));
+        DevHumanAuthoringOperatorServiceGrpc.getAssignPreseededMethod(),
+        () -> service.assignPreseeded(valid, refused));
     verify(refused)
         .onNext(
             DevHumanAssignPreseededResponse.newBuilder()
