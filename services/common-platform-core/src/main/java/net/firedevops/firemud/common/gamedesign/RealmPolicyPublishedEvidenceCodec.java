@@ -44,7 +44,8 @@ public final class RealmPolicyPublishedEvidenceCodec {
   private static final Base64.Encoder BASE64_ENCODER = Base64.getEncoder();
   private static final Base64.Decoder BASE64_DECODER = Base64.getDecoder();
 
-  private static final RecentlyDecoded<ByteBuffer, RealmPolicyPublishedEvidence.PublishedSet>
+  private static final RecentlyDecoded<
+          RecentlyDecoded.Bytes, RealmPolicyPublishedEvidence.PublishedSet>
       RECENT = new RecentlyDecoded<>();
 
   private RealmPolicyPublishedEvidenceCodec() {}

@@ -1067,8 +1067,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             coordination,
             scripts,
             new CanonicalGameplayIssuerAdmissionBarrierRepository(
-                binding.dsl(), tags, issuerSource),
-            issuerSource);
+                binding.dsl(), tags, issuerSource));
     return new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
         new CanonicalGameplayBindingInventoryRepository(inventoryDsl),
         account,
@@ -1181,8 +1180,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     private final UUID cutoffOperationId = UUID.randomUUID();
 
     private CanonicalGameplayIssuerAdmissionBarrierRedisOwner owner(RedisClient client) {
-      return new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
-          client, scripts, repository, binding.currentIssuerSource());
+      return new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(client, scripts, repository);
     }
 
     /** The exact read that every ordinary command repeats. */

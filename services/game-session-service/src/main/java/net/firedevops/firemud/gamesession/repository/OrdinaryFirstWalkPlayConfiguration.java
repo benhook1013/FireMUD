@@ -139,7 +139,6 @@ class OrdinaryFirstWalkPlayConfiguration {
   @Bean(destroyMethod = "close")
   @DependsOnDatabaseInitialization
   OrdinaryFirstWalkAdmission firstWalkAdmission(
-      FirstWalkWorkload workload,
       DSLContext dsl,
       RuntimeIdentity runtime,
       OrdinaryFirstWalkPlayerSources players,
@@ -154,11 +153,12 @@ class OrdinaryFirstWalkPlayConfiguration {
       OrdinaryFirstWalkInitialAccountBarrierObservationSource initialBarriers,
       OrdinaryDevRegionIncarnationSource incarnations,
       OrdinaryFirstWalkRegionExecutors executors,
-      ExpiredGameplayAdmissionSettlementOwner firstWalkExpiredAdmissions) {
+      ExpiredGameplayAdmissionSettlementOwner firstWalkExpiredAdmissions,
+      ReusingPinnedRedisClient firstWalkCoordinationRedis) {
     return new OrdinaryFirstWalkAdmission(
         NS,
         dsl,
-        OrdinaryFirstWalkGameplayConfiguration.coordinationUri(workload),
+        firstWalkCoordinationRedis.uri(),
         runtime,
         REGION_LEASE,
         new OrdinaryFirstWalkAdmission.AccountSources(entitlements, leases, capacity, jwks),
