@@ -75,7 +75,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  * Real Account rows, signing key, response encryption, LOGIN owner and Redis. The selected realm
  * and Gateway's readiness record are written directly, because Game Session and Gateway own them.
  */
-@Testcontainers
+@Testcontainers(disabledWithoutDocker = true)
 class AccountConnectTokenIssuancePostgresIntegrationTest {
   private static final long FENCE = 7L;
   private static final Network NETWORK = Network.newNetwork();
