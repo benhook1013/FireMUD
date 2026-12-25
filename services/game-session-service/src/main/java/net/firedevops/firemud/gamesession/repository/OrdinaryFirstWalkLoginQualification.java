@@ -12,8 +12,10 @@ import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCoordinati
  * Lets LOGIN use Coordination while World's current registration still describes it. The fence is
  * World's registration revision and every check reads World, this Pod and the live Redis again.
  *
- * <p>It detects a reset, restore or promotion; it cannot hold one off. The install tool must revoke
- * World's registration before it touches Coordination, which ends every lease here.
+ * <p>These checks detect a reset, restore or promotion but cannot hold one off. The exclusion that
+ * a {@link Lease} promises comes from the maintenance order in Game Session's runtime-and-data.md:
+ * revoke World's registration, which grants no new lease, then stop Game Session and let its last
+ * Account call end, and only then change Coordination.
  */
 final class OrdinaryFirstWalkLoginQualification
     implements InitialGameplayLoginCoordinationQualification {
