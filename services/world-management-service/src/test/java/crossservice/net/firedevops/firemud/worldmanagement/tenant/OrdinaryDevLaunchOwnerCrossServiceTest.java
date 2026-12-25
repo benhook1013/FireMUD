@@ -562,12 +562,13 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           assertThat(cluster.assign(UUID.randomUUID(), account.accountId())).isEqualTo(ASSIGNED);
           var cookie = browser.connectCookie();
           try (var player = browser.open(cookie)) {
+            // At once, because a token that has also expired is refused as expired.
+            assertThat(browser.refusal(cookie)).isEqualTo("CONNECT_TOKEN_REPLAYED");
             assertThat(player.type("LOGIN")).startsWith("OK");
             assertThat(player.type("PLAY " + world)).startsWith("OK");
             assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
             assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
             assertThat(player.type("LOOK")).contains(SECOND_ROOM);
-            assertThat(browser.refusal(cookie)).isEqualTo("CONNECT_TOKEN_REPLAYED");
             assertThat(player.type("LOGOUT")).startsWith("OK");
           }
         }

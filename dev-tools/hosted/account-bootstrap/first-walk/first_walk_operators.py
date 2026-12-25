@@ -26,7 +26,9 @@ _STATE = {1: ("present", int), 2: ("registration", _REGISTRATION), 3: ("revoked"
 _TERMS = {2: ("accountId", str), 3: ("creatorPartyId", str), 4: ("termsVersionId", str), 5: ("documentDigest", str),
           6: ("document", bytes), 7: ("operatorLegalIdentity", str), 8: ("operatorIdentityVersion", int),
           9: ("adultStatement", str), 10: ("adultStatementDigest", str)}
-_SAME_SIGN_IN_SECONDS = 60  # Account lets one sign-in be repeated for this long after it was issued.
+# Account lets one sign-in be repeated for 60 seconds after it was issued, which is up to half a minute after it was
+# written down here. A repeat that comes too late is only refused.
+_SAME_SIGN_IN_SECONDS = 90
 _DRAFT_NOT_APPLIED = 1
 _PLAYER_NOT_ELIGIBLE = 1
 
@@ -218,7 +220,7 @@ class Operators:
 
     def publish(self, receipt):
         """Account binds each part it authorizes to the sign-in, so only a repeat of the same one continues a
-        publication that stopped halfway. That is possible for a minute. A later sign-in can still finish the last part.
+        publication that stopped halfway. That is possible for about a minute. A later sign-in can still finish the last part.
         """
         while True:
             sign_in = self.journal.sign_in("draft-publish", self._clock(), _SAME_SIGN_IN_SECONDS)
