@@ -138,7 +138,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         || canonicalSessionDurationMillis > MAX_SESSION_DURATION_MILLIS) {
       throw new IllegalArgumentException("Canonical session duration is outside its bound");
     }
-    OperationDeadline operation = OperationDeadline.start(clock, absoluteDeadlineMillis);
+    OperationDeadline operation =
+        OperationDeadline.startFinalAdmission(clock, absoluteDeadlineMillis);
     requireDeadline(operation);
 
     byte[] originalLeaseBytes = null;
