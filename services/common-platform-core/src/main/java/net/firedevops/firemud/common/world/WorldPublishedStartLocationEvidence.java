@@ -1,6 +1,7 @@
 package net.firedevops.firemud.common.world;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -22,6 +23,7 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.WorldDraftTerminalReadEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
@@ -70,6 +72,9 @@ public record WorldPublishedStartLocationEvidence(
           .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
           .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
           .build();
+
+  private static final RecentlyDecoded<ByteBuffer, WorldPublishedStartLocationEvidence> RECENT =
+      new RecentlyDecoded<>();
 
   public WorldPublishedStartLocationEvidence {
     Objects.requireNonNull(request, "request");
@@ -137,6 +142,10 @@ public record WorldPublishedStartLocationEvidence(
    */
   public static WorldPublishedStartLocationEvidence fromStored(byte[] stored) {
     Objects.requireNonNull(stored, "stored");
+    return RecentlyDecoded.bytes(RECENT, stored, () -> decodeStored(stored));
+  }
+
+  private static WorldPublishedStartLocationEvidence decodeStored(byte[] stored) {
     try {
       JsonNode root = JSON.readTree(stored);
       requireFields(root, EVIDENCE_FIELDS, "published World selector evidence");
