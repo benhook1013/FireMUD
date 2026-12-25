@@ -120,7 +120,7 @@ class OrdinaryFirstWalkLaunchCoordinatorTest {
     when(steps.retained(operation))
         .thenAnswer(ignored -> {
           entered.countDown();
-          release.await(10, TimeUnit.SECONDS);
+          assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
           throw new IllegalStateException("first call stopped");
         });
     try (var executor = Executors.newSingleThreadExecutor()) {
