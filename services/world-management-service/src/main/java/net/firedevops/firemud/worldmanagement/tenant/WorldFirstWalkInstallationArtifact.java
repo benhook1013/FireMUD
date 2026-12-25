@@ -12,6 +12,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec.Identity;
 import net.firedevops.firemud.common.world.FirstWalkIssuerCohortSourceCodec;
@@ -107,6 +108,11 @@ public final class WorldFirstWalkInstallationArtifact {
   private static final Pattern DIGEST = Pattern.compile("sha256:[0-9a-f]{64}");
   private static final Pattern GENERATION = Pattern.compile("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?");
   private static final Pattern CONTAINER_ID = Pattern.compile("containerd://[0-9a-f]{64}");
+
+  /** Every owner read selects the same registered artifact. */
+  private static final RecentlyDecoded<RecentlyDecoded.Bytes, WorldFirstWalkInstallationArtifact>
+      RECENT = new RecentlyDecoded<>();
+
   private static final JsonMapper JSON =
       JsonMapper.builder()
           .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
@@ -170,6 +176,10 @@ public final class WorldFirstWalkInstallationArtifact {
     if (canonicalBytes == null || canonicalBytes.length == 0 || canonicalBytes.length > MAX_BYTES) {
       throw invalid("artifact size");
     }
+    return RecentlyDecoded.bytes(RECENT, canonicalBytes, () -> decode(canonicalBytes));
+  }
+
+  private static WorldFirstWalkInstallationArtifact decode(byte[] canonicalBytes) {
     byte[] bytes = canonicalBytes.clone();
     final JsonNode root;
     try {
