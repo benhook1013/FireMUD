@@ -2013,7 +2013,8 @@ async function smokeFull(parents, baseRef = "develop", labels = []) {
 }
 (async () => {
   assert.equal(await smokeFull([base, head]), "false", "an exact docs-only merge skips smoke");
-  assert.equal(await smokeFull(["e".repeat(40), head]), "true", "a stale event merge runs smoke");
+  assert.equal(await smokeFull(["e".repeat(40), head]), "held", "a stale event merge still needs smoke at review close");
+  assert.equal(await smokeFull(["e".repeat(40), head], "main"), "true", "a stale event merge into main runs smoke");
   assert.equal(await smokeFull(["e".repeat(40), head], "feature/parent"), "false", "a stacked PR needs no smoke");
   assert.equal(await smokeFull(["e".repeat(40), head], "feature/parent", [{name: "preview:priority"}]), "true",
     "a preview:priority stacked PR keeps smoke for its preview");

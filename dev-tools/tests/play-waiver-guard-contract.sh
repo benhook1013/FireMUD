@@ -56,12 +56,13 @@ assert election["if"] == "${{ github.event_name == 'pull_request' && steps.meta.
 assert metadata["steps"][-1]["name"] == "Admit native Smoke ${{ steps.smoke_admission.outputs.identity }}"
 assert metadata["steps"][-1]["if"] == "${{ steps.smoke_admission.outputs.identity != '' && steps.smoke_admission.outputs.owner == '' }}"
 follower, = (step for step in workflow["jobs"]["smoke-gate"]["steps"] if step.get("id") == "smoke_follower")
+held = "needs.changes.outputs.run_smoke_full == 'held' && 'Smoke waiting for review close'"
 protected_primary = (
-    "(github.event.action != 'labeled' && (github.event.pull_request.base.ref == 'main' "
-    "|| github.event.pull_request.base.ref == 'develop'))"
+    "((github.event.action != 'labeled' && github.event.pull_request.base.ref == 'main') "
+    "|| (github.event.pull_request.base.ref == 'develop' && needs.changes.result != 'skipped'))"
 )
 assert workflow["jobs"]["smoke-gate"]["name"] == (
-    follower["if"][:-3] + " && 'Smoke duplicate follower' || " + protected_primary
+    follower["if"][:-3] + " && 'Smoke duplicate follower' || " + held + " || " + protected_primary
     + " && 'Smoke Gate' || 'Optional stacked Smoke' }}"
 )
 assert follower["env"]["SMOKE_OWNER"] == "${{ needs.image-meta.outputs.smoke_owner }}"

@@ -50,6 +50,16 @@ SIGKILL, WSL shutdown, unresponsive Docker, and cleanup exceeding the cancellati
 
 PR Smoke runs the real `LOGIN`, `PLAY` and `LOOK` through the installed services, once over Telnet and once over WebSocket. Each transport is its own job: it builds the PR's images, installs them in a temporary Kind cluster, plays through the public edge and then proves its cleanup. Both must pass. Preview images are published only after that. The jobs run `run_installed_smoke.py --transport <telnet|websocket>`; [`play-proof.sh`](../../dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh) runs the same proof locally.
 
+When it runs, for a change that affects the running services:
+
+| PR | When |
+| --- | --- |
+| Into `main`, or labelled `preview:priority` | Every push |
+| Into `develop` | Once, when its reviews close |
+| Stacked on another PR | Not until it targets `develop` or `main` |
+
+A `develop` PR shows a pending `PR Smoke` status and no `Smoke Gate` until then, so it counts as waiting, not passed. FireController adds the `full-ci` label once the reviews close, and that label starts the run. Add the label yourself to run it sooner. While the label is on, every push runs Smoke; FireController takes off a label it added when the run reports. Any later push waits again and needs its own run.
+
 ## Develop Push Reuse
 
 Develop pushes currently run their own validation checks. The merge-push reuse helper ([develop-push-reuse.cjs](../../.github/scripts/develop-push-reuse.cjs)) declines reuse until an immutable source-run proof binds both the actual tested tree and all validation required for that push. A successful PR Validation Gate can cover only selected modules; matching merge parents, PR association, and a run creation time after a retarget do not establish the missing evidence.
