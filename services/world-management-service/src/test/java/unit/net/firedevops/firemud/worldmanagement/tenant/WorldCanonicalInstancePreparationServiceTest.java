@@ -2,6 +2,7 @@ package unit.net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -11,6 +12,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.Optional;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationSettlementClient;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssociation;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceExecutionIdentity;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstancePreparation;
@@ -20,6 +22,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstancePrepa
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstancePreparationRepository.ExecutionState;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstancePreparationService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceTopologyPlan;
+import net.firedevops.firemud.worldmanagement.tenant.WorldFirstWalkInstallationRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -183,6 +186,55 @@ class WorldCanonicalInstancePreparationServiceTest {
     verify(repository).hasRetainedCommittedCandidate(input, operationInput);
     verifyNoMoreInteractions(repository);
     verifyNoInteractions(verifier);
+  }
+
+  @Test
+  void aRefusedAcquisitionLooksOnceMoreForTheCommittedPreparation() {
+    var repository = mock(WorldCanonicalInstancePreparationRepository.class);
+    var input = mock(WorldCanonicalInstancePreparation.Input.class);
+    var evidence = mock(WorldCanonicalInstanceAssociation.GameSessionReadEvidence.class);
+    var topology = mock(WorldCanonicalInstanceTopologyPlan.class);
+    when(input.gameSessionReadEvidence()).thenReturn(evidence);
+    when(evidence.targetNamespace()).thenReturn("playable-dev");
+    when(input.topologyPlan()).thenReturn(topology);
+    when(topology.generationRules()).thenReturn(java.util.List.of());
+    when(topology.spawnBindings()).thenReturn(java.util.List.of());
+    var operation =
+        mock(WorldCanonicalInstancePreparation.OriginalStartSessionOperationInput.class);
+    var identity = mock(WorldCanonicalInstanceExecutionIdentity.class);
+    var verifier =
+        mock(
+            WorldCanonicalInstancePreparationService.OriginalOperationCommitAuthorityVerifier
+                .class);
+    var recovery =
+        mock(WorldCanonicalInstancePreparationService.OriginalOperationRecoveryVerifier.class);
+    var service =
+        new WorldCanonicalInstancePreparationService(
+            repository,
+            verifier,
+            recovery,
+            mock(WorldFirstWalkInstallationRegistry.class),
+            mock(AccountStartSessionWorldParticipationSettlementClient.class));
+    var settled = new IllegalStateException("participation already settled");
+    when(verifier.verifyAndHold(input, operation)).thenThrow(settled);
+
+    when(repository.readRetainedCommittedIdentity(input, operation)).thenReturn(Optional.empty());
+    assertThatThrownBy(() -> service.prepare(input, operation)).isSameAs(settled);
+    verifyNoInteractions(recovery);
+
+    clearInvocations(repository, verifier);
+
+    // The first call committed between the second call's look and its acquisition.
+    when(repository.readRetainedCommittedIdentity(input, operation))
+        .thenReturn(Optional.empty(), Optional.of(identity));
+    var reached = new IllegalStateException("authenticated recovery reached");
+    doThrow(reached).when(recovery).verifyOriginalOperation(identity);
+    assertThatThrownBy(() -> service.prepare(input, operation)).isSameAs(reached);
+    var order = inOrder(repository, verifier, recovery);
+    order.verify(repository).readRetainedCommittedIdentity(input, operation);
+    order.verify(verifier).verifyAndHold(input, operation);
+    order.verify(repository).readRetainedCommittedIdentity(input, operation);
+    order.verify(recovery).verifyOriginalOperation(identity);
   }
 
   @Test

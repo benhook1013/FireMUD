@@ -13,9 +13,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationSettlementClient;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstancePreparationService.HeldCommitAuthority;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstancePreparationService.OriginalOperationCommitAuthorityVerifier;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstancePreparationService.OriginalOperationRecoveryVerifier;
@@ -50,6 +52,33 @@ class WorldCanonicalInstancePreparationPreflightTest {
     order.verify(repository).hasRetainedCommittedCandidate(input, operation);
     order.verify(registry).preflightLaunchOwners(instanceId);
     verifyNoInteractions(verifier);
+  }
+
+  @Test
+  void expiryResolutionChangesNothingWhileTheOriginalLeaseIsLive() {
+    var identity = mock(WorldCanonicalInstanceExecutionIdentity.class);
+    var expiry = Instant.parse("2026-12-25T00:00:00Z");
+    when(identity.hasOriginalAttemptEvidence()).thenReturn(true);
+    when(identity.originalGameSessionLeaseExpiresAt()).thenReturn(expiry);
+    when(repository.readExactExecution(identity))
+        .thenReturn(
+            new WorldCanonicalInstancePreparationRepository.ExecutionLookup(
+                Optional.empty(), true));
+    var service =
+        new WorldCanonicalInstancePreparationService(
+            repository,
+            mock(WorldCanonicalInstancePreparationService.CommitAuthorityVerifier.class),
+            ignored -> {});
+
+    assertThatThrownBy(() -> service.resolveExpired(identity))
+        .isInstanceOf(WorldCanonicalInstancePreparationService.PreparationDeniedException.class)
+        .hasMessageContaining("lease has not ended");
+    verify(repository, never()).recordDurableAbort(any());
+
+    when(repository.databaseTimeReached(expiry)).thenReturn(true);
+    assertThatThrownBy(() -> service.resolveExpired(identity))
+        .hasMessageContaining("no exact terminal");
+    verify(repository).recordDurableAbort(identity);
   }
 
   @Test
@@ -183,6 +212,28 @@ class WorldCanonicalInstancePreparationPreflightTest {
     verify(registry).withLaunchOwners(eq(instanceId), any());
     verify(held).close();
     verify(repository, never()).materialize(input, held);
+  }
+
+  @Test
+  void firstWalkCommittedReplayNeverReacquiresButRequiresAuthenticatedRecovery() {
+    service();
+    var recovery = mock(OriginalOperationRecoveryVerifier.class);
+    var settlement = mock(AccountStartSessionWorldParticipationSettlementClient.class);
+    var firstWalk = mock(WorldFirstWalkInstallationRegistry.class);
+    var identity = mock(WorldCanonicalInstanceExecutionIdentity.class);
+    when(repository.readRetainedCommittedIdentity(input, operation))
+        .thenReturn(Optional.of(identity));
+    doThrow(new SecurityException("denied")).when(recovery).verifyOriginalOperation(identity);
+    var service =
+        new WorldCanonicalInstancePreparationService(
+            repository, verifier, recovery, firstWalk, settlement);
+
+    assertThatThrownBy(() -> service.prepare(input, operation))
+        .isInstanceOf(SecurityException.class)
+        .hasMessage("denied");
+
+    verifyNoInteractions(verifier, firstWalk, settlement);
+    verify(repository, never()).readCommittedResult(input, identity);
   }
 
   private WorldCanonicalInstancePreparationService service() {

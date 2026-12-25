@@ -110,7 +110,7 @@ final class WorldOriginalStartSessionPreparationProofPki {
             new GeneralName[] {
               new GeneralName(
                   GeneralName.uniformResourceIdentifier,
-                  "spiffe://firemud/ns/firemud/sa/" + service),
+                  "spiffe://firemud/ns/playable-dev/sa/" + service),
               new GeneralName(GeneralName.dNSName, "localhost"),
               new GeneralName(GeneralName.iPAddress, "127.0.0.1")
             }));

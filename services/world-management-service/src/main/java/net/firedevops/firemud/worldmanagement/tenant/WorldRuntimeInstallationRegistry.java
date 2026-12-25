@@ -371,5 +371,10 @@ public final class WorldRuntimeInstallationRegistry {
     public RegistryUnavailableException(String message, Throwable cause) {
       super(message, cause);
     }
+
+    /** Storage could not be reached, so nothing is known about the registration. */
+    boolean storageUnavailable() {
+      return getCause() != null && isStorageConnectionUnavailable(getCause());
+    }
   }
 }

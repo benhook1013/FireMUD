@@ -84,6 +84,38 @@ class WorldCanonicalInstanceExecutionIdentityTest {
     assertThat(legacy.hasOriginalAttemptEvidence()).isFalse();
   }
 
+  @Test
+  void evidenceOfAnotherAttemptNeverCompletesThisIdentity() {
+    var tupleBytes = originalTuple().canonicalBytes();
+    var observation = observation(tupleBytes);
+
+    refusesEvidence(
+        originalTuple("another-request").canonicalBytes(), ATTEMPT_ID, OWNER_FENCE, observation);
+    refusesEvidence(
+        tupleBytes, uuid("16161616-1616-4616-8616-161616161616"), OWNER_FENCE, observation);
+    refusesEvidence(tupleBytes, ATTEMPT_ID, OWNER_FENCE + 1, observation);
+  }
+
+  private static void refusesEvidence(
+      byte[] tuple,
+      UUID attempt,
+      long fence,
+      OriginalStartSessionCurrentAttemptEvidence.Result observation) {
+    assertThatThrownBy(() ->
+            new WorldCanonicalInstanceExecutionIdentity(
+                tuple,
+                PARTICIPATION_ID,
+                ACCOUNT_FENCE,
+                observation.request().expectedOwnerMutationId(),
+                attempt,
+                fence,
+                observation,
+                GAME_INSTANCE_ID,
+                "{}"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Account original-attempt observation differs from the exact owner operation");
+  }
+
   private static OriginalStartSessionCurrentAttemptEvidence.Result observation(byte[] tupleBytes) {
     var request =
         new OriginalStartSessionCurrentAttemptEvidence.Request(
@@ -98,9 +130,13 @@ class WorldCanonicalInstanceExecutionIdentityTest {
   }
 
   private static StartSessionPostAuthorizationExecutionTuple originalTuple() {
+    return originalTuple("execution-identity-test");
+  }
+
+  private static StartSessionPostAuthorizationExecutionTuple originalTuple(String requestId) {
     var preTuple =
         StartSessionPreAuthorizationReservationTuple.createHuman(
-            "execution-identity-test",
+            requestId,
             uuid("a4f5f4eb-8243-4d42-903a-33495456a622"),
             new StartSessionOperatorAction(
                 StartSessionOperatorAction.ACTION_FAMILY_SCHEMA_ID,

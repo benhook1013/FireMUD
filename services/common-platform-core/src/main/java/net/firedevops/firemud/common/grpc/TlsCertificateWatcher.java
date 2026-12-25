@@ -3,12 +3,10 @@ package net.firedevops.firemud.common.grpc;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.nio.file.ClosedWatchServiceException;
-import java.nio.file.FileSystems;
 import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
 import java.nio.file.WatchEvent;
 import java.nio.file.WatchKey;
-import java.nio.file.WatchService;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -45,7 +43,7 @@ public class TlsCertificateWatcher implements AutoCloseable {
   private static final Path PROJECTED_DATA_LINK = Path.of("..data");
   private static final Set<TlsCertificateWatcher> ACTIVE_WATCHERS = ConcurrentHashMap.newKeySet();
 
-  private final WatchService watchService;
+  private final SharedWatchService watchService;
   private final Map<WatchKey, Path> keys = new HashMap<>();
   private final Set<Path> requiredDirectories;
   private final Set<Path> files;
@@ -86,7 +84,7 @@ public class TlsCertificateWatcher implements AutoCloseable {
     this.files = Set.copyOf(files.stream().map(path -> path.toAbsolutePath().normalize()).toList());
     this.requiredDirectories = requiredDirectories(this.files);
     this.onChange = onChange;
-    this.watchService = FileSystems.getDefault().newWatchService();
+    this.watchService = SharedWatchService.open();
     try {
       for (Path directory : requiredDirectories) {
         keys.put(registerDirectory(directory), directory);
@@ -124,11 +122,7 @@ public class TlsCertificateWatcher implements AutoCloseable {
   }
 
   private WatchKey registerDirectory(Path directory) throws IOException {
-    return directory.register(
-        watchService,
-        StandardWatchEventKinds.ENTRY_MODIFY,
-        StandardWatchEventKinds.ENTRY_CREATE,
-        StandardWatchEventKinds.ENTRY_DELETE);
+    return watchService.register(directory);
   }
 
   private boolean allRequiredDirectoriesRegistered() {

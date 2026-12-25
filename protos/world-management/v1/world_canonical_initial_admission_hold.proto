@@ -14,6 +14,10 @@ service WorldCanonicalInitialAdmissionHoldService {
       returns (ReadCanonicalInitialAdmissionHoldIdentityResponse);
   rpc ReadCanonicalInitialAdmissionHoldState(ReadCanonicalInitialAdmissionHoldStateRequest)
       returns (ReadCanonicalInitialAdmissionHoldStateResponse);
+  // Settles one exact retained hold. World reads the Game Session terminal itself; the caller
+  // supplies no outcome, and a pending or missing terminal leaves the hold pending.
+  rpc SettleCanonicalInitialAdmissionHold(SettleCanonicalInitialAdmissionHoldRequest)
+      returns (SettleCanonicalInitialAdmissionHoldResponse);
 }
 
 message AcquireCanonicalInitialAdmissionHoldRequest {
@@ -63,4 +67,20 @@ message ReadCanonicalInitialAdmissionHoldStateResponse {
 
   // Closed canonical same-snapshot hold status and complete lifecycle evidence.
   bytes hold_state_bytes = 2;
+}
+
+message SettleCanonicalInitialAdmissionHoldRequest {
+  // Fresh non-nil UUID correlation for this call, in canonical lowercase form.
+  string settlement_request_id = 1;
+
+  // Complete immutable World-issued hold identity bytes.
+  bytes hold_identity_bytes = 2;
+}
+
+message SettleCanonicalInitialAdmissionHoldResponse {
+  // Exact correlation echoed from this settlement request.
+  string settlement_request_id = 1;
+
+  // Complete canonical Game Session terminal that World read and settled against.
+  bytes owner_proof_bytes = 2;
 }

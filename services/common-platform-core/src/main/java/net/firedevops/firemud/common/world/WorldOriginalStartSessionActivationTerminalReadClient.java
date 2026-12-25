@@ -7,4 +7,13 @@ public interface WorldOriginalStartSessionActivationTerminalReadClient {
    */
   WorldOriginalStartSessionActivationTerminalEvidence read(
       WorldOriginalStartSessionActivationTerminalReadInput input);
+
+  /**
+   * After the original Game Session lease ended, asks World to abort an activation that never
+   * finished, or returns its terminal. The answer is World's own durable receipt.
+   */
+  default WorldOriginalStartSessionActivationTerminalEvidence resolveExpired(
+      WorldOriginalStartSessionActivationTerminalReadInput input) {
+    throw new UnsupportedOperationException("This reader cannot resolve an expired activation");
+  }
 }

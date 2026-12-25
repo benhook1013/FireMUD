@@ -1,0 +1,400 @@
+package net.firedevops.firemud.worldmanagement.tenant;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+import com.google.protobuf.ByteString;
+import io.grpc.ManagedChannel;
+import io.grpc.Metadata;
+import io.grpc.Server;
+import io.grpc.Status;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.stub.MetadataUtils;
+import java.net.ServerSocket;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import javax.net.ssl.KeyManagerFactory;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationSettlementClient;
+import net.firedevops.firemud.common.grpc.LoggingInterceptor;
+import net.firedevops.firemud.common.grpc.MetricsInterceptor;
+import net.firedevops.firemud.common.grpc.TracingInterceptor;
+import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki.Pki;
+import net.firedevops.firemud.worldmanagement.tenant.WorldFirstWalkInstallationRegistry.Registration;
+import net.firedevops.firemud.worldmanagement.v1.AcquireCanonicalInitialAdmissionHoldRequest;
+import net.firedevops.firemud.worldmanagement.v1.FirstWalkInstallationState;
+import net.firedevops.firemud.worldmanagement.v1.ReadCurrentFirstWalkIssuerCohortRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadFirstWalkInstallationRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadWorldStartSessionExecutionTerminalRequest;
+import net.firedevops.firemud.worldmanagement.v1.RegisterFirstWalkInstallationRequest;
+import net.firedevops.firemud.worldmanagement.v1.RevokeFirstWalkInstallationRequest;
+import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkInstallationOperatorServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkIssuerCohortReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldStartSessionExecutionTerminalReadServiceGrpc;
+import org.junit.jupiter.api.Test;
+import org.springframework.transaction.CannotCreateTransactionException;
+
+/** Real loopback mTLS for the two first-walk listeners; World storage is mocked. */
+class WorldFirstWalkListenersMtlsTest {
+  private static final String WORKLOAD = "spiffe://firemud/ns/playable-dev/sa/";
+  private final WorldFirstWalkInstallationRegistry registry =
+      mock(WorldFirstWalkInstallationRegistry.class);
+  private final byte[] bytes = WorldFirstWalkInstallationFixture.bytes(root -> {});
+  private final Registration registration =
+      new Registration(5, WorldFirstWalkInstallationArtifact.parse(bytes), false);
+
+  @Test
+  void onlyTheDedicatedOperatorCertificateRegistersRevokesAndReads() throws Exception {
+    var pki = pki();
+    when(registry.register(any())).thenReturn(registration);
+    when(registry.readLatest()).thenReturn(Optional.empty());
+    when(registry.revoke(5, registration.identity().digest()))
+        .thenReturn(new Registration(5, registration.artifact(), true));
+    String address = address();
+    Server server =
+        WorldFirstWalkInstallationOperatorRpcRegistration.createUnstarted(
+                true, "playable-dev", address, keys(pki), pki.trustManagerFactory(), registry)
+            .start();
+    try {
+      var register =
+          RegisterFirstWalkInstallationRequest.newBuilder()
+              .setCanonicalArtifactBytes(ByteString.copyFrom(bytes))
+              .build();
+      for (String denied : new String[] {"game-session", "unnamed"}) {
+        assertThat(
+                refusal(
+                    pki,
+                    denied,
+                    server,
+                    channel -> operator(channel).registerFirstWalkInstallation(register)))
+            .isEqualTo(Status.Code.PERMISSION_DENIED);
+      }
+      var token = new Metadata();
+      token.put(Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER), "Bearer x");
+      assertThat(
+              refusal(
+                  pki,
+                  "operator",
+                  server,
+                  channel ->
+                      operator(channel)
+                          .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(token))
+                          .registerFirstWalkInstallation(register)))
+          .isEqualTo(Status.Code.PERMISSION_DENIED);
+      verifyNoInteractions(registry);
+
+      var state =
+          call(
+              pki,
+              "operator",
+              server,
+              channel -> operator(channel).registerFirstWalkInstallation(register));
+      assertThat(state.getPresent()).isTrue();
+      assertThat(state.getRevoked()).isFalse();
+      assertThat(state.getCanonicalArtifactBytes().toByteArray()).isEqualTo(bytes);
+      assertThat(FirstWalkInstanceSourceCodec.fromWire(state.getRegistration()))
+          .isEqualTo(registration.identity());
+      assertThat(
+              call(
+                      pki,
+                      "operator",
+                      server,
+                      channel ->
+                          operator(channel)
+                              .revokeFirstWalkInstallation(
+                                  RevokeFirstWalkInstallationRequest.newBuilder()
+                                      .setRevision(5)
+                                      .setArtifactDigest(registration.identity().digest())
+                                      .build()))
+                  .getRevoked())
+          .isTrue();
+      FirstWalkInstallationState empty =
+          call(
+              pki,
+              "operator",
+              server,
+              channel ->
+                  operator(channel)
+                      .readFirstWalkInstallation(
+                          ReadFirstWalkInstallationRequest.getDefaultInstance()));
+      assertThat(empty).isEqualTo(FirstWalkInstallationState.getDefaultInstance());
+
+      when(registry.register(any()))
+          .thenThrow(new WorldRuntimeInstallationRegistry.RegistryUnavailableException("current"));
+      assertThat(
+              refusal(
+                  pki,
+                  "operator",
+                  server,
+                  channel -> operator(channel).registerFirstWalkInstallation(register)))
+          .isEqualTo(Status.Code.FAILED_PRECONDITION);
+      doThrow(storageLost()).when(registry).register(any());
+      assertThat(
+              refusal(
+                  pki,
+                  "operator",
+                  server,
+                  channel -> operator(channel).registerFirstWalkInstallation(register)))
+          .isEqualTo(Status.Code.UNAVAILABLE);
+    } finally {
+      stop(server);
+    }
+  }
+
+  private static RuntimeException storageLost() {
+    return new WorldRuntimeInstallationRegistry.RegistryUnavailableException(
+        "storage", new CannotCreateTransactionException("connection lost"));
+  }
+
+  @Test
+  void onlyGameSessionReadsTheCurrentCohort() throws Exception {
+    var pki = pki();
+    when(registry.current()).thenReturn(registration);
+    var lifecycle = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
+    String address = address();
+    Server server = readServer(pki, "playable-dev", address, lifecycle).start();
+    try {
+      var request =
+          ReadCurrentFirstWalkIssuerCohortRequest.newBuilder()
+              .setCorrelationId(UUID.randomUUID().toString())
+              .build();
+      for (String denied : new String[] {"account", "other-namespace", "operator"}) {
+        assertThat(
+                refusal(
+                    pki,
+                    denied,
+                    server,
+                    channel -> cohort(channel).readCurrentFirstWalkIssuerCohort(request)))
+            .as(denied)
+            .isIn(Status.Code.PERMISSION_DENIED, Status.Code.UNAUTHENTICATED);
+      }
+      verifyNoInteractions(registry);
+      var response =
+          call(
+              pki,
+              "game-session",
+              server,
+              channel -> cohort(channel).readCurrentFirstWalkIssuerCohort(request));
+      assertThat(response.getCanonicalCohortBytes().toByteArray())
+          .isEqualTo(registration.artifact().cohortBytes());
+      var stale =
+          request.toBuilder()
+              .setExpectedRegistration(
+                  FirstWalkInstanceSourceCodec.toWire(registration.artifact().identity(4)))
+              .build();
+      assertThat(
+              refusal(
+                  pki,
+                  "game-session",
+                  server,
+                  channel -> cohort(channel).readCurrentFirstWalkIssuerCohort(stale)))
+          .isEqualTo(Status.Code.FAILED_PRECONDITION);
+      doThrow(storageLost()).when(registry).current();
+      assertThat(
+              refusal(
+                  pki,
+                  "game-session",
+                  server,
+                  channel -> cohort(channel).readCurrentFirstWalkIssuerCohort(request)))
+          .isEqualTo(Status.Code.UNAVAILABLE);
+      verifyNoInteractions(lifecycle);
+    } finally {
+      stop(server);
+    }
+  }
+
+  private Server readServer(
+      Pki pki,
+      String namespace,
+      String address,
+      WorldCanonicalInstanceLifecycleReadRepository lifecycle)
+      throws Exception {
+    return WorldFirstWalkReadRpcRegistration.createUnstarted(
+        true,
+        namespace,
+        address,
+        keys(pki),
+        pki.trustManagerFactory(),
+        new LoggingInterceptor(mock(net.firedevops.firemud.common.runtime.RuntimeIdentity.class)),
+        new MetricsInterceptor(new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
+        new TracingInterceptor(
+            io.opentelemetry.api.OpenTelemetry.noop().getTracer("first-walk-test")),
+        lifecycle,
+        registry);
+  }
+
+  @Test
+  void bothListenersRefusePublicAddressesAndOtherNamespaces() throws Exception {
+    var pki = pki();
+    var lifecycle = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
+    for (var binding :
+        new String[][] {{"playable-dev", "0.0.0.0:6570"}, {"dev", "127.0.0.1:6570"}}) {
+      assertThatThrownBy(() ->
+              WorldFirstWalkInstallationOperatorRpcRegistration.createUnstarted(
+                  true, binding[0], binding[1], keys(pki), pki.trustManagerFactory(), registry))
+          .isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(() -> readServer(pki, binding[0], binding[1], lifecycle))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+    verifyNoInteractions(lifecycle);
+    verifyNoInteractions(registry);
+  }
+
+  @Test
+  void launchListenerServesOnlyItsOwnersAndRefusesOtherBindings() throws Exception {
+    var pki = pki();
+    var dsl = mock(org.jooq.DSLContext.class);
+    Server server = launchServer(pki, true, "playable-dev", address(), dsl).start();
+    try {
+      // Preparation, activation and holds belong to Game Session; the terminals to Account.
+      assertThat(
+              refusal(
+                  pki,
+                  "account",
+                  server,
+                  channel ->
+                      WorldCanonicalInitialAdmissionHoldServiceGrpc.newBlockingStub(channel)
+                          .acquireCanonicalInitialAdmissionHold(
+                              AcquireCanonicalInitialAdmissionHoldRequest.getDefaultInstance())))
+          .isEqualTo(Status.Code.PERMISSION_DENIED);
+      assertThat(
+              refusal(
+                  pki,
+                  "game-session",
+                  server,
+                  channel ->
+                      WorldStartSessionExecutionTerminalReadServiceGrpc.newBlockingStub(channel)
+                          .readWorldStartSessionExecutionTerminal(
+                              ReadWorldStartSessionExecutionTerminalRequest.getDefaultInstance())))
+          .isEqualTo(Status.Code.PERMISSION_DENIED);
+      assertThat(
+              refusal(
+                  pki,
+                  "game-session",
+                  server,
+                  channel ->
+                      WorldCanonicalInstanceLifecycleReadServiceGrpc.newBlockingStub(channel)
+                          .readRunOwnedFixtureStartRoom(
+                              ReadRunOwnedFixtureStartRoomRequest.getDefaultInstance())))
+          .isEqualTo(Status.Code.UNIMPLEMENTED);
+    } finally {
+      stop(server);
+    }
+    assertThatThrownBy(() -> launchServer(pki, false, "playable-dev", address(), dsl))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> launchServer(pki, true, "dev", address(), dsl))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> launchServer(pki, true, "playable-dev", "0.0.0.0:6570", dsl))
+        .isInstanceOf(IllegalArgumentException.class);
+    verifyNoInteractions(dsl);
+  }
+
+  private Server launchServer(
+      Pki pki, boolean enabled, String namespace, String address, org.jooq.DSLContext dsl)
+      throws Exception {
+    return OrdinaryDevWorldLaunchRegistration.createUnstarted(
+        enabled,
+        namespace,
+        address,
+        keys(pki),
+        pki.trustManagerFactory(),
+        new LoggingInterceptor(mock(net.firedevops.firemud.common.runtime.RuntimeIdentity.class)),
+        new MetricsInterceptor(new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
+        new TracingInterceptor(
+            io.opentelemetry.api.OpenTelemetry.noop().getTracer("first-walk-test")),
+        dsl,
+        mock(org.springframework.transaction.PlatformTransactionManager.class),
+        java.time.Duration.ofSeconds(2),
+        mock(WorldCanonicalFrozenTopologyRepository.class),
+        registry,
+        WorldAuthoredRuntimeManualFactoryTest.clients(),
+        mock(AccountStartSessionWorldParticipationSettlementClient.class),
+        mock(AccountStartSessionActivationProtectionSettlementClient.class));
+  }
+
+  private static Pki pki() throws Exception {
+    return LoopbackMtlsTestPki.createInProcess(
+        "first-walk-test-ca",
+        new IdentitySpec("world", WORKLOAD + "world-management-service", true),
+        new IdentitySpec("operator", WORKLOAD + "playable-dev-installation-operator", false),
+        new IdentitySpec("game-session", WORKLOAD + "game-session-service", false),
+        new IdentitySpec("account", WORKLOAD + "account-service", false),
+        new IdentitySpec(
+            "other-namespace", "spiffe://firemud/ns/dev/sa/game-session-service", false),
+        new IdentitySpec("unnamed", null, false));
+  }
+
+  private static KeyManagerFactory keys(Pki pki) throws Exception {
+    return pki.keyManagerFactory(pki.identity("world"));
+  }
+
+  private static String address() throws Exception {
+    try (var socket = new ServerSocket(0)) {
+      return "127.0.0.1:" + socket.getLocalPort();
+    }
+  }
+
+  private static WorldFirstWalkInstallationOperatorServiceGrpc
+          .WorldFirstWalkInstallationOperatorServiceBlockingStub
+      operator(ManagedChannel channel) {
+    return WorldFirstWalkInstallationOperatorServiceGrpc.newBlockingStub(channel)
+        .withDeadlineAfter(10, TimeUnit.SECONDS);
+  }
+
+  private static WorldFirstWalkIssuerCohortReadServiceGrpc
+          .WorldFirstWalkIssuerCohortReadServiceBlockingStub
+      cohort(ManagedChannel channel) {
+    return WorldFirstWalkIssuerCohortReadServiceGrpc.newBlockingStub(channel)
+        .withDeadlineAfter(10, TimeUnit.SECONDS);
+  }
+
+  private static Status.Code refusal(
+      Pki pki, String alias, Server server, Function<ManagedChannel, ?> operation)
+      throws Exception {
+    try {
+      call(pki, alias, server, operation);
+    } catch (io.grpc.StatusRuntimeException refused) {
+      return refused.getStatus().getCode();
+    }
+    throw new AssertionError(alias + " was accepted");
+  }
+
+  private static <T> T call(
+      Pki pki, String alias, Server server, Function<ManagedChannel, T> operation)
+      throws Exception {
+    var identity = pki.identity(alias);
+    var channel =
+        NettyChannelBuilder.forAddress("localhost", server.getPort())
+            .sslContext(
+                GrpcSslContexts.forClient()
+                    .trustManager(pki.caCertificate())
+                    .keyManager(identity.privateKey(), identity.certificate())
+                    .build())
+            .build();
+    try {
+      return operation.apply(channel);
+    } finally {
+      channel.shutdownNow();
+      channel.awaitTermination(5, TimeUnit.SECONDS);
+    }
+  }
+
+  private static void stop(Server server) throws InterruptedException {
+    server.shutdownNow();
+    assertThat(server.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+  }
+}

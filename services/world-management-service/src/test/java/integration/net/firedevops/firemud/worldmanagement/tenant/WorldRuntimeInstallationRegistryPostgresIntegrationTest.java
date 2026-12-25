@@ -2,8 +2,11 @@ package net.firedevops.firemud.worldmanagement.tenant;
 
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.migration;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.util.Arrays;
@@ -13,7 +16,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
+import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec.Identity;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.FreshDisposition;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.Request;
@@ -48,6 +54,19 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
   private static final JsonMapper JSON = JsonMapper.builder().build();
   private static final String DIGEST = "sha256:" + "a".repeat(64);
   private static final String NAMESPACE = "test";
+  private static final String FIRST_WALK = "world_first_walk_installation_registration";
+  // The World process named by the controlled synthetic first-walk observation.
+  private static final WorldFirstWalkInstallationArtifact.Installation FIRST_WALK_WORLD =
+      new WorldFirstWalkInstallationArtifact.Installation(
+          new WorldFirstWalkInstallationArtifact.Scope(
+              UUID.fromString("00000000-0000-0000-0000-00000000000c"),
+              UUID.fromString("00000000-0000-0000-0000-00000000000d"),
+              "controlled-generation"),
+          UUID.fromString("00000000-0000-0000-0000-000000000071"),
+          "registry/world-management-service@" + DIGEST,
+          UUID.fromString("00000000-0000-0000-0000-0000000001f4"));
+  private static final Class<? extends Throwable> REFUSED =
+      WorldRuntimeInstallationRegistry.RegistryUnavailableException.class;
   private static final String HISTORY = "flyway_schema_history_world_management_service";
 
   @Container
@@ -901,6 +920,328 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
     }
   }
 
+  @Test
+  void firstWalkRegistrationIsRevokedBeforeAChangeAndOnlyANewerOneRestoresIt() {
+    try (Fixture f = fixture(null)) {
+      var registry = f.firstWalk(FIRST_WALK_WORLD);
+      byte[] original = firstWalkArtifact(root -> {});
+      byte[] newer =
+          firstWalkArtifact(root -> root.put("artifactId", UUID.randomUUID().toString()));
+      assertThat(registry.readLatest()).isEmpty();
+      assertThatThrownBy(registry::current).isInstanceOf(REFUSED);
+
+      var first = registry.register(original);
+      var rows = f.retainedRows(FIRST_WALK);
+      assertThat(registry.register(original).revision()).isEqualTo(first.revision());
+      assertThat(f.retainedRows(FIRST_WALK)).isEqualTo(rows);
+      assertThat(registry.current().artifact().exactBytes()).isEqualTo(original);
+      assertThatThrownBy(() -> registry.register(newer))
+          .isInstanceOf(REFUSED)
+          .hasMessageContaining("revoked before a change");
+
+      UUID instance = UUID.randomUUID();
+      String receiver = f.createLaunchReceiver();
+      String insert = "INSERT INTO " + receiver + " VALUES (?,?,'PREPARING')";
+      String activate =
+          "UPDATE " + receiver + " SET status='ACTIVE' WHERE canonical_game_instance_id=?";
+      assertThatThrownBy(() -> f.dsl.execute(insert, instance, "playable-dev"))
+          .hasMessageContaining("complete current frozen runtime owners");
+      assertThatThrownBy(() ->
+              registry.withFirstWalkLaunch(
+                  instance, () -> f.dsl.execute(insert, instance, NAMESPACE)))
+          .hasMessageContaining("requires its current registration");
+      registry.withFirstWalkLaunch(instance, () -> f.dsl.execute(insert, instance, "playable-dev"));
+
+      assertThatThrownBy(() -> registry.revoke(first.revision() + 1, first.identity().digest()))
+          .isInstanceOf(REFUSED);
+      var revoked = registry.revoke(first.revision(), first.identity().digest());
+      assertThat(revoked.revoked()).isTrue();
+      rows = f.retainedRows(FIRST_WALK);
+      registry.revoke(first.revision(), first.identity().digest());
+      assertThat(f.retainedRows(FIRST_WALK)).isEqualTo(rows);
+
+      var calls = new AtomicInteger();
+      assertThatThrownBy(() -> registry.withFirstWalkLaunch(instance, calls::incrementAndGet))
+          .isInstanceOf(REFUSED);
+      assertThatThrownBy(() -> registry.preflightFirstWalkLaunch(instance)).isInstanceOf(REFUSED);
+      assertThatThrownBy(() -> f.dsl.execute(activate, instance))
+          .hasMessageContaining("requires its current registration");
+      assertThatThrownBy(() -> f.lockFirstWalk(registry, instance)).isInstanceOf(REFUSED);
+      assertThatThrownBy(() -> registry.register(original)).isInstanceOf(REFUSED);
+      assertThat(calls.get()).isZero();
+      // History stays readable after revocation.
+      assertThat(registry.read(first.identity().digest()).orElseThrow().artifact().exactBytes())
+          .isEqualTo(original);
+
+      var second = registry.register(newer);
+      assertThat(second.revision()).isGreaterThan(first.revision());
+      assertThat(f.lockFirstWalk(registry, instance)).isEqualTo(second.identity());
+      assertThat(registry.withFirstWalkLaunch(instance, () -> f.dsl.execute(activate, instance)))
+          .isEqualTo(1);
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT registration_revision FROM world_first_walk_instance_snapshot")
+                  .get(0, Long.class))
+          .isEqualTo(first.revision());
+
+      registry.revoke(second.revision(), second.identity().digest());
+      registry.register(
+          firstWalkArtifact(root -> {
+            root.put("artifactId", UUID.randomUUID().toString());
+            root.put("installationId", UUID.randomUUID().toString());
+          }));
+      assertThatThrownBy(() -> f.lockFirstWalk(registry, instance))
+          .as("another installation never adopts an earlier instance")
+          .isInstanceOf(REFUSED);
+      assertThatThrownBy(() -> registry.preflightFirstWalkLaunch(instance))
+          .as("refused before the launch takes any Account protection")
+          .isInstanceOf(REFUSED);
+      registry.preflightFirstWalkLaunch(UUID.randomUUID());
+    }
+  }
+
+  @Test
+  void firstWalkRegistrationServesOnlyItsOwnWorldProcessAndNamespace() {
+    try (Fixture f = fixture(null)) {
+      var own = FIRST_WALK_WORLD;
+      var restarted =
+          f.firstWalk(
+              new WorldFirstWalkInstallationArtifact.Installation(
+                  own.scope(), own.worldDeploymentUid(), own.worldImage(), UUID.randomUUID()));
+      byte[] bytes = firstWalkArtifact(root -> {});
+      assertThatThrownBy(() -> restarted.register(bytes)).isInstanceOf(REFUSED);
+      assertThat(f.count(FIRST_WALK)).isZero();
+      var first = f.firstWalk(own).register(bytes);
+      assertThatThrownBy(restarted::current).isInstanceOf(REFUSED);
+      // The restarted World can still revoke what the previous process registered.
+      assertThat(restarted.revoke(first.revision(), first.identity().digest()).revoked()).isTrue();
+      assertThatThrownBy(
+              () -> new WorldFirstWalkInstallationRegistry(f.dsl, f.manager, NAMESPACE, own))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+  }
+
+  @Test
+  void firstWalkHistoryAndLaunchModeAreRetained() {
+    try (Fixture f = fixture(null)) {
+      var registry = f.firstWalk(FIRST_WALK_WORLD);
+      var first = registry.register(firstWalkArtifact(root -> {}));
+      registry.withFirstWalkLaunch(UUID.randomUUID(), () -> true);
+      registry.revoke(first.revision(), first.identity().digest());
+      for (String change :
+          List.of(
+              "UPDATE " + FIRST_WALK + " SET revoked_at=NULL",
+              "UPDATE " + FIRST_WALK + " SET registered_at=clock_timestamp()",
+              "DELETE FROM " + FIRST_WALK,
+              "TRUNCATE " + FIRST_WALK + " CASCADE",
+              "UPDATE world_first_walk_instance_snapshot SET frozen_at=clock_timestamp()",
+              "DELETE FROM world_first_walk_instance_snapshot",
+              "UPDATE world_runtime_instance_launch_mode SET launch_mode='FULL'",
+              "DELETE FROM world_runtime_instance_launch_mode")) {
+        assertThatThrownBy(() -> f.dsl.execute(change)).as(change).isNotNull();
+      }
+      assertThat(registry.readLatest().orElseThrow().revoked()).isTrue();
+    }
+  }
+
+  @Test
+  void eachInstanceKeepsItsFirstLaunchModeInBothOrders() {
+    try (Fixture f = fixture(null)) {
+      var firstWalk = f.firstWalk(FIRST_WALK_WORLD);
+      firstWalk.register(firstWalkArtifact(root -> {}));
+      var full = f.registry(new ControlledInstallationSource(artifact()));
+      assertThatThrownBy(() -> full.withLaunchOwners(UUID.randomUUID(), () -> true))
+          .as("a first-walk registration is never a complete installation")
+          .isInstanceOf(REFUSED);
+      full.register();
+      UUID fullInstance = UUID.randomUUID();
+      UUID firstWalkInstance = UUID.randomUUID();
+      var calls = new AtomicInteger();
+      full.withLaunchOwners(fullInstance, () -> true);
+      firstWalk.withFirstWalkLaunch(firstWalkInstance, () -> true);
+
+      assertThatThrownBy(() -> firstWalk.preflightFirstWalkLaunch(fullInstance))
+          .isInstanceOf(REFUSED);
+      assertThatThrownBy(() -> firstWalk.withFirstWalkLaunch(fullInstance, calls::incrementAndGet))
+          .satisfies(refused -> assertThat(sqlState(refused)).isEqualTo("23505"));
+      assertThatThrownBy(() -> full.withLaunchOwners(firstWalkInstance, calls::incrementAndGet))
+          .satisfies(refused -> assertThat(sqlState(refused)).isEqualTo("23505"));
+      assertThat(calls.get()).isZero();
+      // Exact same-mode retries keep working.
+      assertThat(full.withLaunchOwners(fullInstance, () -> true)).isTrue();
+      assertThat(firstWalk.withFirstWalkLaunch(firstWalkInstance, () -> true)).isTrue();
+      assertThat(f.count("world_first_walk_instance_snapshot")).isEqualTo(1);
+      assertThat(f.count("world_runtime_required_owner_snapshot")).isEqualTo(1);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"FULL", "FIRST_WALK"})
+  void concurrentOppositeLaunchModeWaitsAndRefuses(String committedFirst) throws Exception {
+    try (Fixture f = fixture(null);
+        var worker = Executors.newSingleThreadExecutor()) {
+      var firstWalk = f.firstWalk(FIRST_WALK_WORLD);
+      firstWalk.register(firstWalkArtifact(root -> {}));
+      var full = f.registry(new ControlledInstallationSource(artifact()));
+      full.register();
+      UUID instance = UUID.randomUUID();
+      var calls = new AtomicInteger();
+      var second =
+          new TransactionTemplate(f.manager)
+              .execute(status -> {
+                f.dsl.execute(
+                    "INSERT INTO world_runtime_instance_launch_mode VALUES (?,?)",
+                    instance,
+                    committedFirst);
+                var pending =
+                    worker.submit(() ->
+                        committedFirst.equals("FULL")
+                            ? firstWalk.withFirstWalkLaunch(instance, calls::incrementAndGet)
+                            : full.withLaunchOwners(instance, calls::incrementAndGet));
+                f.awaitSessionBlockedByThisTransaction();
+                assertThat(pending.isDone()).isFalse();
+                return pending;
+              });
+      assertThatThrownBy(() -> second.get(30, TimeUnit.SECONDS))
+          .satisfies(refused -> assertThat(sqlState(refused)).isEqualTo("23505"));
+      assertThat(calls.get()).isZero();
+      assertThat(f.count("world_first_walk_instance_snapshot")).isZero();
+      assertThat(f.count("world_runtime_required_owner_snapshot")).isZero();
+    }
+  }
+
+  @Test
+  void revocationWaitsForAnAdmittedFirstWalkWriteAndRefusesTheNext() throws Exception {
+    try (Fixture f = fixture(null);
+        var worker = Executors.newSingleThreadExecutor()) {
+      var registry = f.firstWalk(FIRST_WALK_WORLD);
+      var first = registry.register(firstWalkArtifact(root -> {}));
+      UUID instance = UUID.randomUUID();
+      registry.withFirstWalkLaunch(instance, () -> true);
+      var guard = new WorldFirstWalkConsumerGuard(registry);
+      assertThatThrownBy(() -> guard.requireCurrentForWrite(instance))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("own write");
+      var revoking =
+          new TransactionTemplate(f.manager)
+              .execute(status -> {
+                assertThat(guard.requireCurrentForWrite(instance)).isEqualTo(first.identity());
+                var pending =
+                    worker.submit(
+                        () -> registry.revoke(first.revision(), first.identity().digest()));
+                f.awaitSessionBlockedByThisTransaction();
+                assertThat(pending.isDone()).isFalse();
+                return pending;
+              });
+      assertThat(revoking.get(30, TimeUnit.SECONDS).revoked()).isTrue();
+      assertThatThrownBy(() -> f.lockFirstWalk(registry, instance)).isInstanceOf(REFUSED);
+    }
+  }
+
+  @Test
+  void aRevocationBetweenLaunchEntryAndTheOwnerWriteRefusesThatWrite() {
+    try (Fixture f = fixture(null)) {
+      var registry = f.firstWalk(FIRST_WALK_WORLD);
+      var first = registry.register(firstWalkArtifact(root -> {}));
+      UUID instance = UUID.randomUUID();
+      String receiver = f.createLaunchReceiver();
+      assertThatThrownBy(() ->
+              registry.withFirstWalkLaunch(
+                  instance,
+                  () -> {
+                    registry.revoke(first.revision(), first.identity().digest());
+                    return f.dsl.execute(
+                        "INSERT INTO " + receiver + " VALUES (?,?,'PREPARING')",
+                        instance,
+                        "playable-dev");
+                  }))
+          .hasMessageContaining("requires its current registration");
+      assertThat(f.dsl.fetchCount(DSL.table(receiver))).isZero();
+    }
+  }
+
+  /**
+   * A hold locks the instance row and then the registration. Activation enters with the
+   * registration but releases it before it asks for the instance row, so the two cannot wait on
+   * each other, even with a revocation between them.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void activationNeverKeepsTheRegistrationWhileItWaitsForTheInstanceRow(boolean revokeFirst)
+      throws Exception {
+    try (Fixture f = fixture(null);
+        var workers = Executors.newFixedThreadPool(2)) {
+      var registry = f.firstWalk(FIRST_WALK_WORLD);
+      var first = registry.register(firstWalkArtifact(root -> {}));
+      var guard = new WorldFirstWalkConsumerGuard(registry);
+      UUID instance = UUID.randomUUID();
+      String receiver = f.createLaunchReceiver();
+      String lockRow =
+          "SELECT status FROM " + receiver + " WHERE canonical_game_instance_id=? FOR UPDATE";
+      registry.withFirstWalkLaunch(
+          instance,
+          () ->
+              f.dsl.execute(
+                  "INSERT INTO " + receiver + " VALUES (?,?,'PREPARING')",
+                  instance,
+                  "playable-dev"));
+      var activating =
+          new TransactionTemplate(f.manager)
+              .execute(hold -> {
+                f.dsl.fetchSingle(lockRow, instance);
+                var pending =
+                    workers.submit(() ->
+                        registry.withFirstWalkLaunch(
+                            instance,
+                            () ->
+                                new TransactionTemplate(f.manager)
+                                    .execute(activation -> {
+                                      f.dsl.fetchSingle(lockRow, instance);
+                                      return f.dsl.execute(
+                                          "UPDATE "
+                                              + receiver
+                                              + " SET status='ACTIVE'"
+                                              + " WHERE canonical_game_instance_id=?",
+                                          instance);
+                                    })));
+                f.awaitSessionBlockedByThisTransaction();
+                if (revokeFirst) {
+                  // Only possible while the waiting activation holds no registration lock.
+                  var revoking =
+                      workers.submit(
+                          () -> registry.revoke(first.revision(), first.identity().digest()));
+                  assertThatCode(() -> revoking.get(20, TimeUnit.SECONDS))
+                      .doesNotThrowAnyException();
+                  assertThatThrownBy(() -> guard.requireCurrentForWrite(instance))
+                      .isInstanceOf(REFUSED);
+                } else {
+                  assertThat(guard.requireCurrentForWrite(instance)).isEqualTo(first.identity());
+                }
+                assertThat(pending.isDone()).isFalse();
+                return pending;
+              });
+      if (revokeFirst) {
+        assertThatThrownBy(() -> activating.get(30, TimeUnit.SECONDS))
+            .hasMessageContaining("requires its current registration");
+      } else {
+        assertThat(activating.get(30, TimeUnit.SECONDS)).isEqualTo(1);
+      }
+    }
+  }
+
+  private static byte[] firstWalkArtifact(Consumer<ObjectNode> change) {
+    try (var input =
+        WorldRuntimeInstallationRegistryPostgresIntegrationTest.class.getResourceAsStream(
+            "/controlled-first-walk-installation.json")) {
+      var root = (ObjectNode) JSON.readTree(input);
+      change.accept(root);
+      return Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(root));
+    } catch (IOException unreadable) {
+      throw new UncheckedIOException(unreadable);
+    }
+  }
+
   private static byte[] artifact() {
     ObjectNode root = JSON.createObjectNode();
     root.put("schema", "firemud-runtime-installation-inventory/v1");
@@ -1101,6 +1442,33 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       implements AutoCloseable {
     WorldRuntimeInstallationRegistry registry(ControlledInstallationSource source) {
       return new WorldRuntimeInstallationRegistry(dsl, manager, schema, NAMESPACE, source);
+    }
+
+    WorldFirstWalkInstallationRegistry firstWalk(
+        WorldFirstWalkInstallationArtifact.Installation expected) {
+      return new WorldFirstWalkInstallationRegistry(dsl, manager, "playable-dev", expected);
+    }
+
+    Identity lockFirstWalk(WorldFirstWalkInstallationRegistry registry, UUID instance) {
+      return new TransactionTemplate(manager)
+          .execute(
+              status -> new WorldFirstWalkConsumerGuard(registry).requireCurrentForWrite(instance));
+    }
+
+    /** Call inside the transaction that holds the lock; only the tested worker can wait for it. */
+    void awaitSessionBlockedByThisTransaction() {
+      int holder = dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+      var observer = DSL.using(source, SQLDialect.POSTGRES);
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+      while (observer
+              .fetchSingle(
+                  "SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",
+                  holder)
+              .get(0, Long.class)
+          == 0) {
+        assertThat(System.nanoTime()).as("a session waits for the lock").isLessThan(deadline);
+        Thread.onSpinWait();
+      }
     }
 
     String createLaunchReceiver() {

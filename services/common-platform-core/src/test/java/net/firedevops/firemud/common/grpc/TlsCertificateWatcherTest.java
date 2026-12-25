@@ -120,6 +120,78 @@ class TlsCertificateWatcherTest {
   }
 
   @Test
+  @Timeout(30)
+  void manyWatchersOfOneDirectoryShareOneNativeWatchAndEachReload(@TempDir Path directory)
+      throws Exception {
+    Path certificate = Files.writeString(directory.resolve("tls.crt"), "certificate-1");
+    Files.createDirectory(directory.resolve("other"));
+    Path other = Files.writeString(directory.resolve("other/tls.crt"), "certificate-1");
+    List<TlsCertificateWatcher> watchers = new CopyOnWriteArrayList<>();
+    try {
+      CountDownLatch reloaded = new CountDownLatch(19);
+      CountDownLatch otherReloaded = new CountDownLatch(1);
+      AtomicInteger earlyOtherReloads = new AtomicInteger();
+      AtomicBoolean otherChanged = new AtomicBoolean();
+      AtomicBoolean closedReloaded = new AtomicBoolean();
+      TlsCertificateWatcher closed =
+          TlsCertificateWatcher.createAndStart(
+              List.of(certificate), () -> closedReloaded.set(true));
+      watchers.add(closed);
+      long nativeWatches = nativeWatches();
+      watchers.add(
+          TlsCertificateWatcher.createAndStart(
+              List.of(other),
+              () -> {
+                if (otherChanged.get()) otherReloaded.countDown();
+                else earlyOtherReloads.incrementAndGet();
+              }));
+      for (int i = 0; i < 19; i++) {
+        AtomicBoolean counted = new AtomicBoolean();
+        watchers.add(
+            TlsCertificateWatcher.createAndStart(
+                List.of(certificate),
+                () -> {
+                  if (counted.compareAndSet(false, true)) reloaded.countDown();
+                }));
+      }
+      assertEquals(nativeWatches, nativeWatches());
+      closed.close();
+
+      Files.writeString(certificate, "certificate-2");
+
+      assertTrue(reloaded.await(10, TimeUnit.SECONDS));
+      // A reload that should not happen has no signal to wait for, so leave it time to arrive.
+      Thread.sleep(500L);
+      assertEquals(0, earlyOtherReloads.get());
+      assertFalse(closedReloaded.get());
+      otherChanged.set(true);
+      Files.writeString(other, "certificate-2");
+      assertTrue(otherReloaded.await(10, TimeUnit.SECONDS));
+      for (TlsCertificateWatcher watcher : watchers) watcher.close();
+      assertFalse(closedReloaded.get());
+    } finally {
+      for (TlsCertificateWatcher watcher : watchers) watcher.close();
+    }
+  }
+
+  /** The inotify instances of this process; zero where the platform has none. */
+  private static long nativeWatches() throws Exception {
+    Path descriptors = Path.of("/proc/self/fd");
+    if (!Files.isDirectory(descriptors)) return 0;
+    long count = 0;
+    try (var entries = Files.newDirectoryStream(descriptors)) {
+      for (Path entry : entries) {
+        try {
+          if (Files.readSymbolicLink(entry).toString().contains("inotify")) count++;
+        } catch (java.nio.file.NoSuchFileException closedMeanwhile) {
+          // Another thread closed this descriptor.
+        }
+      }
+    }
+    return count;
+  }
+
+  @Test
   void rapidDirectFileChangesTriggerReload(@TempDir Path directory) throws Exception {
     Path certificate = Files.writeString(directory.resolve("tls.crt"), "certificate-1");
     Path privateKey = Files.writeString(directory.resolve("tls.key"), "key-1");

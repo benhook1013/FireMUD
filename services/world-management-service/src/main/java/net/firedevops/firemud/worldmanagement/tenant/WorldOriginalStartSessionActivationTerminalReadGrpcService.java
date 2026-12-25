@@ -3,6 +3,8 @@ package net.firedevops.firemud.worldmanagement.tenant;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
+import java.util.function.Function;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.world.WorldOriginalStartSessionActivationTerminalEvidence;
@@ -35,6 +37,26 @@ public final class WorldOriginalStartSessionActivationTerminalReadGrpcService
   public void readOriginalStartSessionActivationTerminalEvidence(
       ReadOriginalStartSessionActivationTerminalEvidenceRequest request,
       StreamObserver<ReadOriginalStartSessionActivationTerminalEvidenceResponse> observer) {
+    answer(
+        request,
+        protection -> activationService.readTerminalEvidence(protection).orElse(null),
+        observer);
+  }
+
+  @Override
+  public void resolveExpiredOriginalStartSessionActivation(
+      ReadOriginalStartSessionActivationTerminalEvidenceRequest request,
+      StreamObserver<ReadOriginalStartSessionActivationTerminalEvidenceResponse> observer) {
+    answer(request, activationService::resolveExpired, observer);
+  }
+
+  private void answer(
+      ReadOriginalStartSessionActivationTerminalEvidenceRequest request,
+      Function<
+              AccountStartSessionActivationProtectionEvidence,
+              WorldOriginalStartSessionActivationTerminalEvidence>
+          operation,
+      StreamObserver<ReadOriginalStartSessionActivationTerminalEvidenceResponse> observer) {
     if (!requireAuthenticatedAccountPeer(observer)) return;
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
@@ -60,12 +82,15 @@ public final class WorldOriginalStartSessionActivationTerminalReadGrpcService
 
     WorldOriginalStartSessionActivationTerminalEvidence terminal;
     try {
-      terminal = activationService.readTerminalEvidence(input.protectionEvidence()).orElse(null);
+      terminal = operation.apply(input.protectionEvidence());
     } catch (TransientDataAccessException unavailable) {
       fail(observer, Status.UNAVAILABLE, "World activation terminal storage is unavailable");
       return;
     } catch (DataAccessException failure) {
       fail(observer, Status.INTERNAL, "World activation terminal storage failed");
+      return;
+    } catch (WorldCanonicalInstanceActivationService.ActivationDeniedException current) {
+      fail(observer, Status.FAILED_PRECONDITION, "World activation may still finish");
       return;
     } catch (WorldCanonicalInstanceActivationRepository.ActivationConflictException conflict) {
       fail(

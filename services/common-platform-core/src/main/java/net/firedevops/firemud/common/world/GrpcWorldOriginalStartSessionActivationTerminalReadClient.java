@@ -56,6 +56,17 @@ public final class GrpcWorldOriginalStartSessionActivationTerminalReadClient
   @Override
   public WorldOriginalStartSessionActivationTerminalEvidence read(
       WorldOriginalStartSessionActivationTerminalReadInput input) {
+    return call(input, false);
+  }
+
+  @Override
+  public WorldOriginalStartSessionActivationTerminalEvidence resolveExpired(
+      WorldOriginalStartSessionActivationTerminalReadInput input) {
+    return call(input, true);
+  }
+
+  private WorldOriginalStartSessionActivationTerminalEvidence call(
+      WorldOriginalStartSessionActivationTerminalReadInput input, boolean resolveExpired) {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw new IllegalStateException(
@@ -63,12 +74,14 @@ public final class GrpcWorldOriginalStartSessionActivationTerminalReadClient
     }
     Objects.requireNonNull(input, "World terminal read input required");
     input.requireTargetNamespace(workloadNamespace);
+    var world = requireStub().withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
+    var request =
+        WorldOriginalStartSessionActivationTerminalReadGrpcCodec.toRequest(
+            input, workloadNamespace);
     var response =
-        requireStub()
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            .readOriginalStartSessionActivationTerminalEvidence(
-                WorldOriginalStartSessionActivationTerminalReadGrpcCodec.toRequest(
-                    input, workloadNamespace));
+        resolveExpired
+            ? world.resolveExpiredOriginalStartSessionActivation(request)
+            : world.readOriginalStartSessionActivationTerminalEvidence(request);
     try {
       return WorldOriginalStartSessionActivationTerminalReadGrpcCodec.fromResponse(input, response);
     } catch (IllegalArgumentException invalid) {
