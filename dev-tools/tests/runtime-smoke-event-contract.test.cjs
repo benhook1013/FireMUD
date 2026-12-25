@@ -112,7 +112,7 @@ test('only the newest run keeps the PR Smoke status', async () => {
     return posted;
   };
   const status = (runId, context = 'PR Smoke') => ({ context, target_url: `https://host/o/r/actions/runs/${runId}` });
-  for (const [step, state] of [['Report Smoke waiting for review close', 'pending'], ['Report develop PR Smoke result', 'success']]) {
+  for (const [step, state] of [['Report Smoke waiting for review close', 'pending'], ['Report PR Smoke result', 'success']]) {
     // The label's own run finished first, or a retarget started a newer held run.
     assert.deepEqual(await run(step, [status(30)]), []);
     // An older run may have tested another base of the same head.

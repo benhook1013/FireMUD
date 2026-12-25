@@ -67,7 +67,7 @@ assert workflow["jobs"]["smoke-gate"]["name"] == (
 )
 assert follower["env"]["SMOKE_OWNER"] == "${{ needs.image-meta.outputs.smoke_owner }}"
 assert "$SMOKE_OWNER" in follower["run"]
-for job_id in ("pr-local-smoke", "pr-controller-smoke"):
+for job_id in ("pr-smoke-images", "pr-local-smoke", "pr-controller-smoke"):
     condition = workflow["jobs"][job_id]["if"]
     assert "&& (github.run_attempt != '1' || needs.image-meta.outputs.smoke_owner == '')" in condition
     assert "(github.event_name == 'repository_dispatch' && needs.image-meta.outputs.skip_build == 'false')" in condition
@@ -171,7 +171,7 @@ async function decide(options = {}) {
     assert.equal((await decide({...second, runs: [current, completed]})).owner, undefined, `terminal owner ${conclusion}`);
     assert.equal((await decide({...second, fresh: {[earlier.id]: completed}})).owner, undefined, `owner completed during lookup ${conclusion}`);
   }
-  for (const name of ["Smoke Gate", "PR Hosted Identity Controller Smoke", "PR Full-Stack Smoke (runtime-required=true, telnet)"]) {
+  for (const name of ["Smoke Gate", "PR Smoke Images", "PR Hosted Identity Controller Smoke", "PR Full-Stack Smoke (runtime-required=true, telnet)"]) {
     assert.equal((await decide({...second, jobs: {[earlier.id]: [
       ...second.jobs[earlier.id], {name, status: "completed", conclusion: "failure"},
     ]}})).owner, undefined, name);
