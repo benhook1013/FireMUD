@@ -10,6 +10,7 @@ from pathlib import Path
 DEV_TOOLS = Path(__file__).resolve().parents[1]
 CASES = (
     ("build-local-smoke-images.sh", ("a" * 40,)),
+    ("hosted/account-bootstrap/installed-smoke/build-migration-driver-image.sh", ("a" * 40,)),
     ("minio/build-and-smoke-images.sh", ("server image", "client image")),
     ("backups/smoke-backup-verifier-image.sh", ("backup image", "1.2.3")),
     ("hosted/controller/smoke-paused-controller-image.sh", ("controller image",)),
@@ -46,7 +47,8 @@ printf '%s:%s\\n' "${0##*/}" "${HEAVY_JOB_RUNNER+x}" >> "$WORK_LOG"
 exit 42
 """
         for path in (self.bin / "docker", self.bin / "git", self.bin / "jq",
-                     self.dev_tools / "build-compose-service-jars.sh"):
+                     self.dev_tools / "build-compose-service-jars.sh",
+                     self.dev_tools / "validation/run-gradle-with-dependency-recovery.sh"):
             self.write_command(path, stub)
         self.env = os.environ.copy()
         for name in ("HEAVY_JOB_RUNNER", "CI", "FIREMUD_LOCAL_RESOURCE_SESSION_FD",

@@ -154,8 +154,12 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     Object value = socket.getAttributes().get(ATTRIBUTE);
     if (value instanceof Connection connection && connection.socket == socket) {
       connection.requireExternalLifecycle();
-      current.remove(connection.ingress.transport().transportSessionId(), connection);
-      connection.close(status);
+      // It stays listed until its admission is ending, so that a concurrent stop waits for it.
+      try {
+        connection.close(status);
+      } finally {
+        current.remove(connection.ingress.transport().transportSessionId(), connection);
+      }
     }
   }
 
@@ -534,8 +538,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           // Custody was already revoked and drained before the best-effort transport close.
         }
       } finally {
-        drained.countDown();
-        admitted.ifPresent(AuthenticatedDirectTextSessions.this::endClosedAdmission);
+        try {
+          admitted.ifPresent(AuthenticatedDirectTextSessions.this::endClosedAdmission);
+        } finally {
+          drained.countDown();
+        }
       }
     }
 

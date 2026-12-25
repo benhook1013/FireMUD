@@ -37,11 +37,13 @@ class StuckTestGuardTest {
   void progressOrTheEndOfTheRunWinsOverAnExpiredWait() throws Exception {
     for (boolean finishes : new boolean[] {true, false}) {
       var stuck = new CompletableFuture<String>();
-      var guard = new StuckTestGuard(Duration.ofMillis(300), stuck::complete);
+      var guard = new StuckTestGuard(Duration.ofSeconds(1), stuck::complete);
+      guard.testPlanExecutionStarted(plan);
+      // Long enough for the watcher to start its wait, which then ends while this thread holds the
+      // guard.
+      TimeUnit.MILLISECONDS.sleep(200);
       synchronized (guard) {
-        guard.testPlanExecutionStarted(plan);
-        // The watcher's wait ends while this thread still holds the guard.
-        TimeUnit.MILLISECONDS.sleep(600);
+        TimeUnit.MILLISECONDS.sleep(1200);
         if (finishes) {
           guard.testPlanExecutionFinished(plan);
         } else {

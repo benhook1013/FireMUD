@@ -50,9 +50,11 @@ public final class OrdinaryDevPreseededAssignmentClient
     requireNoAmbientSql("Ordinary Entity assignment requires no ambient SQL");
     OrdinaryDevPreseededAssignmentWire.canonicalIntent(request);
     var response =
-        requireInitializedStub(UNAVAILABLE)
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            .assignPreseededActor(request);
+        withPublishedInitializedStub(
+            UNAVAILABLE,
+            stub ->
+                stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .assignPreseededActor(request));
     CanonicalPreseededActorAssignmentClient.requireResponse(request, response);
     return response;
   }
@@ -60,6 +62,11 @@ public final class OrdinaryDevPreseededAssignmentClient
   @Override
   protected String configuredTarget(ServiceEndpointsProperties endpoints) {
     return endpoints.getEntityManagementService();
+  }
+
+  @Override
+  protected boolean channelRetriesEnabled() {
+    return false;
   }
 
   /** There is no public fallback: the private Entity listener must be configured. */

@@ -107,7 +107,7 @@ class OrdinaryFirstWalkWorldConfigurationTest {
           // The same certificate completes the handshake on a workload listener, where an
           // unregistered method is refused by the server itself.
           assertThat(pingAsGameSession(FirstWalkPorts.WORLD_LAUNCH))
-              .isNotIn(Status.Code.OK, Status.Code.UNAVAILABLE);
+              .isEqualTo(Status.Code.UNIMPLEMENTED);
         });
   }
 

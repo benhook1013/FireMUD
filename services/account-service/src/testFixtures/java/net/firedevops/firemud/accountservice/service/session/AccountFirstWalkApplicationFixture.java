@@ -52,7 +52,9 @@ public final class AccountFirstWalkApplicationFixture {
 
   /** The database schema that both the fixture and the application use. */
   public String schema() {
-    return original.receivingSources().dsl.fetchValue("SELECT current_schema()").toString();
+    return Objects.requireNonNull(
+            original.receivingSources().dsl.fetchValue("SELECT current_schema()"))
+        .toString();
   }
 
   public ConfigurableApplicationContext start(

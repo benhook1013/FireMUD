@@ -18,14 +18,12 @@ import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.FileBackedMtls;
+import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
-import org.springframework.boot.ssl.SslBundle;
-import org.springframework.boot.ssl.pem.PemSslStoreBundle;
-import org.springframework.boot.ssl.pem.PemSslStoreDetails;
 import org.springframework.core.env.Environment;
 
 /**
@@ -69,16 +67,12 @@ public final class FirstWalkWorkload {
     tls = FileBackedMtls.require(clientTls, "First-walk " + service).copy();
     try {
       workloadCa = single(Files.readAllBytes(Path.of(tls.getCaCert())));
-      requireOwnLeaf();
-      var managers =
-          SslBundle.of(
-                  new PemSslStoreBundle(
-                      PemSslStoreDetails.forCertificate(uri(tls.getCertChain()))
-                          .withPrivateKey(uri(tls.getPrivateKey())),
-                      PemSslStoreDetails.forCertificate(uri(tls.getCaCert()))))
-              .getManagers();
-      keys = managers.getKeyManagerFactory();
-      trust = managers.getTrustManagerFactory();
+      requireCa(workloadCa);
+      keys =
+          new FirstWalkWorkloadKeys(
+                  Path.of(tls.getCertChain()), Path.of(tls.getPrivateKey()), this::requireOwnLeaf)
+              .factory();
+      trust = trustOnly("first-walk-workload", workloadCa);
     } catch (IOException | GeneralSecurityException | RuntimeException invalid) {
       // The cause can quote key material, so only the reason is kept.
       throw refused("the mounted workload certificate, key and CA do not match this service");
@@ -130,6 +124,12 @@ public final class FirstWalkWorkload {
     return tls.copy();
   }
 
+  /** Channels that outlive a certificate; each new connection uses the pair mounted then. */
+  public GrpcChannelFactory channels() {
+    return GrpcChannelFactory.presenting(keys);
+  }
+
+  /** The mounted pair, which follows renewals. */
   public KeyManagerFactory keys() {
     return keys;
   }
@@ -173,15 +173,20 @@ public final class FirstWalkWorkload {
   public TrustManagerFactory operatorTrust() {
     var ca = operatorCa();
     try {
-      var store = KeyStore.getInstance(KeyStore.getDefaultType());
-      store.load(null, null);
-      store.setCertificateEntry("first-walk-operator", ca);
-      var operator = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-      operator.init(store);
-      return operator;
+      return trustOnly("first-walk-operator", ca);
     } catch (IOException | GeneralSecurityException invalid) {
       throw refused("operator/ca.crt cannot be trusted");
     }
+  }
+
+  private static TrustManagerFactory trustOnly(String alias, X509Certificate ca)
+      throws IOException, GeneralSecurityException {
+    var store = KeyStore.getInstance(KeyStore.getDefaultType());
+    store.load(null, null);
+    store.setCertificateEntry(alias, ca);
+    var factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    factory.init(store);
+    return factory;
   }
 
   /** The mounted authored target, checked against this installation's own scope. */
@@ -268,9 +273,7 @@ public final class FirstWalkWorkload {
     throw refused(what + " is not a canonical UUID");
   }
 
-  private void requireOwnLeaf() throws GeneralSecurityException, IOException {
-    requireCa(workloadCa);
-    var leaf = single(Files.readAllBytes(Path.of(tls.getCertChain())));
+  private void requireOwnLeaf(X509Certificate leaf) throws GeneralSecurityException {
     leaf.checkValidity();
     leaf.verify(workloadCa.getPublicKey());
     if (GrpcPeerIdentity.fromCertificate(leaf)
@@ -294,10 +297,6 @@ public final class FirstWalkWorkload {
       throw new GeneralSecurityException("Exactly one certificate required");
     }
     return certificate;
-  }
-
-  private static String uri(String path) {
-    return Path.of(path.trim()).toUri().toString();
   }
 
   public static IllegalStateException refused(String reason) {

@@ -84,7 +84,8 @@ public final class LoopbackMtlsTestPki {
 
   /**
    * Issues one leaf per service as an installation does: valid as client and as server, with the
-   * service's workload URI and its name inside the cluster. Each alias is the service's name.
+   * service's workload URI and its name inside the cluster. Each alias is the service's name;
+   * {@code service#label} names another leaf of that service, such as its renewal.
    */
   public static Pki createWorkloadsInProcess(
       String caCommonName, String namespace, String... services) throws Exception {
@@ -93,13 +94,15 @@ public final class LoopbackMtlsTestPki {
         Duration.ofMinutes(-1),
         Duration.ofDays(30),
         Arrays.stream(services)
-            .map(service ->
-                new Leaf(
-                    service,
-                    "spiffe://firemud/ns/" + namespace + "/sa/" + service,
-                    List.of(service + "." + namespace + ".svc.cluster.local", "localhost"),
-                    KeyPurposeId.id_kp_serverAuth,
-                    KeyPurposeId.id_kp_clientAuth))
+            .map(alias -> {
+              String service = alias.split("#", 2)[0];
+              return new Leaf(
+                  alias,
+                  "spiffe://firemud/ns/" + namespace + "/sa/" + service,
+                  List.of(service + "." + namespace + ".svc.cluster.local", "localhost"),
+                  KeyPurposeId.id_kp_serverAuth,
+                  KeyPurposeId.id_kp_clientAuth);
+            })
             .toList());
   }
 
