@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -77,6 +78,26 @@ class OrdinaryFirstWalkLaunchCoordinatorTest {
     verify(steps, never()).authorize(any());
     verify(steps, never()).redeem(any());
     verify(steps, never()).launch(any(), any());
+  }
+
+  @Test
+  void aRetryInTheSameProcessKeepsTheOriginalClaimUntilTheLaunchFinishes() {
+    redeemed(Progress.ACCOUNT_PROJECTION_ATTACHED);
+    when(steps.launch(claim, request))
+        .thenThrow(new IllegalStateException("template read failed"))
+        .thenReturn(receipt);
+    when(steps.settle(operation)).thenReturn(receipt.digest());
+    assertThatThrownBy(() -> coordinator.launch(operation)).hasMessage("template read failed");
+
+    when(steps.retained(operation)).thenReturn(request);
+    assertThat(coordinator.launch(operation)).isEqualTo(receipt);
+    verify(steps, times(2)).launch(claim, request);
+    verify(steps, times(1)).redeem(any());
+    verify(steps, never()).continueRetained(any());
+
+    when(steps.continueRetained(request)).thenReturn(receipt);
+    assertThat(coordinator.launch(operation)).isEqualTo(receipt);
+    verify(steps).continueRetained(request);
   }
 
   @Test
