@@ -22,6 +22,8 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -32,7 +34,12 @@ import org.springframework.transaction.support.TransactionTemplate;
  * tenant. No public receiver, credentials, default enablement, or target-side authority supplied.
  */
 final class AccountDevOperatorAuthority {
+  private static final Logger LOGGER = LoggerFactory.getLogger(AccountDevOperatorAuthority.class);
   private static final String TABLE = "account_dev_operator_operations";
+
+  /** Lets a call that began under a live grant finish before the sweep asks for its refusal. */
+  private static final long EXPIRED_GRACE_MILLIS = 30_000L;
+
   private final DSLContext dsl;
   private final AccountControlUiActorService actors;
   private final DraftAuthorizationFenceRepository fences;
@@ -50,8 +57,8 @@ final class AccountDevOperatorAuthority {
     DevOperatorTerminal readOriginal(
         DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest);
 
-    /** Asks Entity to decide an expired assignment. The answer is not itself a settlement. */
-    default void resolveExpiredAssignment(
+    /** Asks the target to decide an expired request. The answer is not itself a settlement. */
+    default void resolveExpired(
         DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest) {
       throw unavailable();
     }
@@ -485,9 +492,50 @@ final class AccountDevOperatorAuthority {
                 status -> requireStored(readByOperation(action.operatorOperationId()))));
     requireExact(held, action);
     if (held.terminal() != null || clock.millis() < held.grant().validBeforeEpochMillis()) return;
-    readback.resolveExpiredAssignment(
+    settleExpired(held);
+  }
+
+  /**
+   * Settles at most one page of this install's expired holds after {@code after} and returns the
+   * next start. It needs no creator, token or caller: each target gets only the exact request it
+   * was first asked for, and decides under its own lock. A hold without a definite answer stays.
+   */
+  UUID settleExpired(UUID after, int limit) {
+    outsideSql();
+    var due =
+        Objects.requireNonNull(
+            transactions.execute(status ->
+                dsl.fetch(
+                        """
+                        SELECT operator_operation_id FROM account_dev_operator_operations held
+                        WHERE operator_operation_id > ? AND valid_before_epoch_millis <= ?
+                          AND NOT EXISTS (SELECT 1 FROM account_dev_operator_settlements settled
+                            WHERE settled.operator_operation_id = held.operator_operation_id)
+                        ORDER BY operator_operation_id LIMIT ?
+                        """,
+                        after,
+                        clock.millis() - EXPIRED_GRACE_MILLIS,
+                        limit)
+                    .map(row -> row.get("operator_operation_id", UUID.class))));
+    for (UUID operation : due) {
+      try {
+        Stored held = requireStored(transactions.execute(status -> readByOperation(operation)));
+        if (held.terminal() == null) settleExpired(held);
+      } catch (RuntimeException unresolved) {
+        // Repeated every sweep, so without a stack trace.
+        LOGGER.warn(
+            "Expired developer operation {} stays held and will be retried: {}",
+            operation,
+            unresolved.toString());
+      }
+    }
+    return due.size() < limit ? new UUID(0L, 0L) : due.getLast();
+  }
+
+  private void settleExpired(Stored held) {
+    readback.resolveExpired(
         held.grant(), held.canonicalRequest().clone(), held.ownerRequest().clone());
-    settleFromTarget(action);
+    settleFromTarget(held.grant().action());
   }
 
   private DevOperatorCustody settleFromTarget(DevOperatorAction action) {

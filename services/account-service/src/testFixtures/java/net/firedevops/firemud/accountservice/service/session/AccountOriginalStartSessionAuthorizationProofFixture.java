@@ -422,19 +422,40 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
     assertThat(settled.get().getReceiptDigest()).isEqualTo(launched.digest());
   }
 
+  /**
+   * One sweep of the real creator custody, without the creator, against Game Session's real private
+   * listener. Its clock is past the grace period. Returns the settled outcome, or null while held.
+   */
+  @org.springframework.lang.Nullable
+  public synchronized String sweepExpiredLaunch(UUID operation, ManagedChannel gameSession) {
+    launchAuthority(
+            30_000L,
+            new AccountDevOperatorTargetReadback(gameSession, gameSession, gameSession),
+            Clock.offset(Clock.systemUTC(), Duration.ofSeconds(90)))
+        .settleExpired(new UUID(0L, 0L), 32);
+    var settled =
+        accountSources.dsl.fetchOne(
+            "SELECT outcome FROM account_dev_operator_settlements WHERE operator_operation_id = ?",
+            operation);
+    return settled == null ? null : settled.get(0, String.class);
+  }
+
   /** The real creator custody; only Game Session's launch receipt is supplied by the test. */
   AccountDevOperatorAuthority launchAuthority(
       long lifetimeMillis, Supplier<ReadFirstWalkLaunchReceiptResponse> launchReceipt) {
+    return launchAuthority(lifetimeMillis, launchReceipt, Clock.systemUTC());
+  }
+
+  AccountDevOperatorAuthority launchAuthority(
+      long lifetimeMillis,
+      Supplier<ReadFirstWalkLaunchReceiptResponse> launchReceipt,
+      Clock clock) {
     // Only the static exact-request codec of the real readback runs; no channel is ever used.
     ManagedChannel unused = NettyChannelBuilder.forAddress("127.0.0.1", 1).usePlaintext().build();
     unused.shutdownNow();
     var codec = new AccountDevOperatorTargetReadback(unused, unused, unused);
-    return new AccountDevOperatorAuthority(
-        true,
-        namespace,
-        accountSources.dsl,
-        creator.actors(),
-        accountSources.fences,
+    return launchAuthority(
+        lifetimeMillis,
         new AccountDevOperatorAuthority.TargetReadback() {
           @Override
           public void requireExactRequest(
@@ -443,19 +464,34 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
           }
 
           @Override
+          public void resolveExpired(
+              DevOperatorGrant held, byte[] canonicalRequest, byte[] ownerRequest) {
+            // Game Session's decision is whatever the test supplies for the readback.
+          }
+
+          @Override
           public DevOperatorTerminal readOriginal(
               DevOperatorGrant held, byte[] canonicalRequest, byte[] ownerRequest) {
             var receipt = launchReceipt.get();
             if (receipt == null) throw new IllegalStateException("receipt unavailable");
-            return new DevOperatorTerminal(
-                held.action(),
-                DevOperatorCustody.Outcome.COMMITTED,
-                AccountDevOperatorTargetReadback.launchReceipt(
-                    OrdinaryFirstWalkLaunchRequest.decode(ownerRequest), receipt));
+            return AccountDevOperatorTargetReadback.launchTerminal(
+                held, OrdinaryFirstWalkLaunchRequest.decode(ownerRequest), receipt);
           }
         },
+        clock);
+  }
+
+  private AccountDevOperatorAuthority launchAuthority(
+      long lifetimeMillis, AccountDevOperatorAuthority.TargetReadback readback, Clock clock) {
+    return new AccountDevOperatorAuthority(
+        true,
+        namespace,
+        accountSources.dsl,
+        creator.actors(),
+        accountSources.fences,
+        readback,
         accountSources.manager,
-        Clock.systemUTC(),
+        clock,
         lifetimeMillis);
   }
 

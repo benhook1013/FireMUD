@@ -217,6 +217,38 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     }
   }
 
+  /**
+   * Account's own sweep asks Game Session over its private listener. The refusal frees the
+   * creator's hold and stops the authorization that was already redeemed.
+   */
+  @Test
+  void anExpiredUnusedLaunchIsRefusedForGoodAndAFinishedOneIsSettledByItsReceipt()
+      throws Exception {
+    try (var unused = new Composition(temporary, new LossyChannels())) {
+      UUID operation = unused.request.operatorOperationId();
+      // Game Session's clock still finds the grant current, so Account keeps the hold.
+      assertThat(unused.sweepAccount()).isNull();
+      assertThat(count(unused.gameSession, "game_session_refused_first_walk_launch")).isZero();
+
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+      String outcome = null;
+      while (outcome == null && System.nanoTime() < deadline) {
+        Thread.sleep(1_000L);
+        outcome = unused.sweepAccount();
+      }
+      assertThat(outcome).isEqualTo("NOT_APPLIED");
+      assertThatThrownBy(() -> unused.owner().launch(unused.claim, unused.request))
+          .hasStackTraceContaining("A refused launch can never run");
+      assertThat(unused.owner().read(operation)).isEmpty();
+      assertThat(count(unused.gameSession, "game_instances")).isZero();
+      assertThat(count(unused.world, "world_instance")).isZero();
+    }
+    try (var finished = new Composition(temporary.resolve("finished"), new LossyChannels())) {
+      finished.assertCommitted(finished.owner().launch(finished.claim, finished.request));
+      assertThat(finished.sweepAccount()).isEqualTo("COMMITTED");
+    }
+  }
+
   /** Every call of the launch loses its first reply after the other owner finished it. */
   @Test
   void launchResumesAfterALostReplyAtEveryRemoteStepAndAcrossRestarts() throws Exception {
@@ -473,6 +505,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     private final PublishedWorld published;
     private final ControlledGameDesign gameDesignAnswers;
     private final OrdinaryDevLaunchOwnerManualFactory.Endpoints endpoints;
+    private final ServiceEndpointsProperties gameSessionReads = new ServiceEndpointsProperties();
     private OrdinaryDevLaunchOwnerManualFactory.Components launch;
 
     private Composition(Path directory, LossyChannels channels) throws Exception {
@@ -529,7 +562,6 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         claim = redeem(attempts);
 
         var gameDesign = new ServiceEndpointsProperties();
-        var gameSessionReads = new ServiceEndpointsProperties();
         var accountProtections = new ServiceEndpointsProperties();
         var accountAuthority = new ServiceEndpointsProperties();
         var worldRuntime = new ServiceEndpointsProperties();
@@ -621,6 +653,18 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           REDIS,
           published,
           account);
+    }
+
+    private String sweepAccount() throws Exception {
+      var channel =
+          new GrpcChannelFactory()
+              .buildChannelWithoutRetries(
+                  gameSessionReads.getGameSessionService(), 6565, client(ACCOUNT_SERVICE), true);
+      try {
+        return issuer.sweepExpiredLaunch(request.operatorOperationId(), channel);
+      } finally {
+        channel.shutdownNow();
+      }
     }
 
     private OrdinaryDevLaunchOwner owner() {

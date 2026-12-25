@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.time.Clock;
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.AccountDraftSourceCompositionService;
 import net.firedevops.firemud.accountservice.authordraft.AccountDraftTerminalReconciliationService;
@@ -80,6 +81,7 @@ class OrdinaryFirstWalkAccountConfiguration {
   private static final String WORLD = "world-management-service";
   private static final String ENTITY = "entity-management-service";
   private static final long OPERATOR_GRANT_MILLIS = 30_000L;
+  private static final int EXPIRED_OPERATIONS_PER_SWEEP = 32;
 
   /** One local AOF sync and at least one replica, as agreed for playable-dev. */
   private static final AccountCoordinationPinnedConnectionProvider.AcknowledgementRequirements
@@ -339,6 +341,7 @@ class OrdinaryFirstWalkAccountConfiguration {
             MAXIMUM_CAPACITY_REFUSALS,
             demos,
             new AccountCapacityRefusalBudgetRepository(dsl));
+    var operatorOwner = new AtomicReference<AccountDevOperatorAuthority>();
     var listeners =
         FirstWalkListeners.compose(composed -> {
           composed.add(
@@ -420,6 +423,7 @@ class OrdinaryFirstWalkAccountConfiguration {
                   channel(
                       composed, workload, GAME_SESSION, FirstWalkPorts.GAME_SESSION_LAUNCH_READ),
                   startSession);
+          operatorOwner.set(operator.owner());
           composed.add(operator.unstartedServer());
 
           var tenantEndpoint = new ServiceEndpointsProperties();
@@ -495,7 +499,10 @@ class OrdinaryFirstWalkAccountConfiguration {
                           CanonicalGameplayAdmissionDecisionReadClient::init)));
           composed.add(human.unstartedServer());
         });
-    return new AccountFirstWalkServing(signer::active, listeners);
+    return new AccountFirstWalkServing(
+        signer::active,
+        listeners,
+        after -> operatorOwner.get().settleExpired(after, EXPIRED_OPERATIONS_PER_SWEEP));
   }
 
   private static void launchProtection(

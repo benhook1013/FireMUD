@@ -364,7 +364,13 @@ public final class GrpcRequestBytePolicy {
             new MethodBound(
                 net.firedevops.firemud.gamesession.v1.FirstWalkLaunchReceiptReadServiceGrpc
                     .getReadFirstWalkLaunchReceiptMethod(),
-                FIRST_WALK_LAUNCH_SELECTOR_BYTES)));
+                FIRST_WALK_LAUNCH_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamesession.v1.FirstWalkLaunchReceiptReadServiceGrpc
+                    .getResolveExpiredFirstWalkLaunchMethod(),
+                net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRefusal
+                        .MAX_CANONICAL_BYTES
+                    + 16)));
   }
 
   /** Account's three protections of one original launch, each acquired and settled exactly. */

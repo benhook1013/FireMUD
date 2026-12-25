@@ -7,6 +7,7 @@ import java.util.UUID;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionGrpcCodec;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionInput;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRefusal;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository.AttemptClaim;
@@ -24,6 +25,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  */
 public final class OrdinaryFirstWalkLaunchRepository {
   private static final String TABLE = "game_session_ordinary_first_walk_launch";
+  private static final String REFUSALS = "game_session_refused_first_walk_launch";
   private static final String NAMESPACE = OrdinaryFirstWalkLaunchRequest.NAMESPACE;
 
   private final DSLContext dsl;
@@ -92,6 +94,50 @@ public final class OrdinaryFirstWalkLaunchRepository {
             dsl.fetchOne(
                 "SELECT * FROM " + TABLE + " WHERE operator_operation_id = ?", operatorOperationId))
         .map(OrdinaryFirstWalkLaunchRepository::decode);
+  }
+
+  /** The permanent refusal of an operation whose permission expired without a launch, if any. */
+  public Optional<OrdinaryFirstWalkLaunchRefusal> readRefusal(UUID operatorOperationId) {
+    DraftAuthorizationFenceBinding.requireUuid(operatorOperationId);
+    requireIndependent();
+    return Optional.ofNullable(
+            dsl.fetchOne(
+                "SELECT * FROM " + REFUSALS + " WHERE operator_operation_id = ?",
+                operatorOperationId))
+        .map(row ->
+            new OrdinaryFirstWalkLaunchRefusal(
+                row.get("operator_operation_id", UUID.class),
+                row.get("request_digest", String.class),
+                row.get("grant_digest", String.class),
+                row.get("expired_grant_epoch_millis", Long.class)));
+  }
+
+  /**
+   * Refuses an expired operation for good, unless its launch has finished. The database excludes a
+   * later launch, and refuses this while the grant is current or a launch may still go on.
+   */
+  public void refuseExpired(OrdinaryFirstWalkLaunchRefusal refusal) {
+    Objects.requireNonNull(refusal, "refusal");
+    var launch = read(refusal.operatorOperationId()).orElse(null);
+    if (launch != null) {
+      if (!launch.request().digest().equals(refusal.requestDigest())) throw unavailable();
+      if (launch.receipt() != null) return;
+    }
+    if (readRefusal(refusal.operatorOperationId()).isEmpty()) {
+      write.executeWithoutResult(status ->
+          dsl.execute(
+              "INSERT INTO "
+                  + REFUSALS
+                  + " (operator_operation_id, request_digest, grant_digest,"
+                  + " expired_grant_epoch_millis) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+              refusal.operatorOperationId(),
+              refusal.requestDigest(),
+              refusal.originalGrantDigest(),
+              refusal.expiredGrantEpochMillis()));
+    }
+    if (!readRefusal(refusal.operatorOperationId()).filter(refusal::equals).isPresent()) {
+      throw unavailable();
+    }
   }
 
   /** Retains the exact activation input before its first dispatch; a different one refuses. */
