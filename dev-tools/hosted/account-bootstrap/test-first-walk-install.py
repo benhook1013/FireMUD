@@ -38,6 +38,7 @@ import first_walk_open as opened
 import first_walk_operators as owners
 import first_walk_proof as proof
 import first_walk_registration as registrations
+import first_walk_release as releases
 import first_walk_signer as signers
 import first_walk_state as state
 import first_walk_terms as creator_terms
@@ -1760,7 +1761,7 @@ class InstallRefusalTest(unittest.TestCase):
     def test_images_must_come_from_this_clean_checkout(self):
         head, answers = "f" * 40, {}
         tool = installer.FirstWalkInstall(
-            private_temporary(self), None, runner=lambda argv, *_a, **_k: answers.get(argv[3 if argv[0] == "git" else 4], ""))
+            private_temporary(self), argparse.Namespace(release=None), runner=lambda argv, *_a, **_k: answers.get(argv[3 if argv[0] == "git" else 4], ""))
         answers["rev-parse"] = head
         with (
             patch.object(installer, "local_backing_image") as tagged,
@@ -1777,6 +1778,15 @@ class InstallRefusalTest(unittest.TestCase):
             # Account's sign-in limits need another exact Redis version than Coordination.
             self.assertEqual(len({receipt["workloads"][name] for name in layout.REDIS}), 2)
             self.assertEqual(receipt["workloads"]["redis-coord"], receipt["workloads"]["redis-coord-replica"])
+            # Published images are found by digest and imported under a local name.
+            named = {name: f"ghcr.io/x/{name}@{SHA}" for name in releases.IMAGES}
+            for commit, stops in ((head, nullcontext()), ("e" * 40, self.assertRaisesRegex(RuntimeError, "not on the commit"))):
+                tool.options.release = tool.folder / "release.json"
+                tool.options.release.write_text(json.dumps(
+                    {"schema": releases.SCHEMA, "commit": commit, "images": named}), encoding="utf-8")
+                with stops:
+                    self.assertEqual(tool.import_images()["local"][layout.WORLD], f"firemud-playable-dev-{layout.WORLD}:{head}")
+            tool.options.release = None
             answers["status"] = " M file"
             with self.assertRaisesRegex(RuntimeError, "uncommitted"):
                 tool.step_images()

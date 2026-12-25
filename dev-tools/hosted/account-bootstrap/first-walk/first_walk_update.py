@@ -1,0 +1,169 @@
+"""Move an installation to another version and keep its world.
+
+Everything that can be known beforehand is checked before anything changes. Then every service, the database and
+Redis stop, their data is copied inside the node, and the new version starts on the original. If it can't show the
+same characters in the same rooms, the copy and the old version are put back.
+"""
+
+import copy
+import json
+
+import first_walk_layout as layout
+from first_walk_proof import still_there
+from first_walk_registration import installed_scripts
+from first_walk_release import applied_migrations, conflicts, image_migrations, pending
+from kind_native_backing import require, write_private
+
+STEP = "update"
+_BEFORE = "update-before.json"
+# Kubernetes never lets these change, and the update never needs them to.
+_FIXED = {"Namespace", "PersistentVolume", "PersistentVolumeClaim", "StorageClass"}
+_SERVER_FIELDS = ("creationTimestamp", "generation", "managedFields", "resourceVersion", "selfLink", "uid")
+_POSITIONS = ("SELECT coalesce(json_object_agg(character_id, runtime_room_instance_id), '{}'::json)"
+              " FROM character_location;")
+
+
+class NeedsNewWorld(RuntimeError):
+    """This version can't run on the installed data. Nothing was changed."""
+
+
+class PutBack(RuntimeError):
+    """The update failed. The old version runs again on its old data."""
+
+
+def positions(cluster):
+    return json.loads(cluster.sql(layout.DATABASES[layout.WORLD], _POSITIONS))
+
+
+def update(tool, release):
+    """Returns whether anything was changed."""
+    before = tool.journal.receipt("images")
+    if tool.journal.state(STEP) == "ATTEMPTED":
+        put_back(tool)
+        raise PutBack("An earlier update was cut off. The version before it runs again; start this update once more")
+    if release["commit"] == before["head"]:
+        tool.out(f"update: {before['head']} is already installed")
+        return False
+    tool.out(f"update: checking {release['commit']}")
+    images = tool.import_images()
+    objects = tool.objects(images)
+    _require_same_world(tool, before, images, objects)
+    require(tool.cluster.data_can_be_copied(), "The node has too little free disk space for a copy of the data")
+    where = positions(tool.cluster)
+    _write_before(tool, objects)
+    tool.journal.attempt(STEP)
+    try:
+        tool.out("update: stopping every service")
+        tool.stop_services()
+        tool.cluster.stop(*layout.BACKING)
+        tool.cluster.copy_data()
+        tool.out("update: starting the new version")
+        tool.apply_objects(objects)
+        tool.cluster.start(*layout.BACKING)
+        tool.start_services()
+        tool.open_browser()
+        tool.ensure_registered()
+        tool.out("update: logging both players in, without moving them")
+        with tool.answering() as attestor:
+            still_there(tool.cluster, tool.keys, playing=attestor.play)
+        require(positions(tool.cluster) == where, "A character is not where it was before the update")
+    except Exception as failure:  # noqa: BLE001 -- every failure puts the old version back
+        # The command inside a failed call may hold private input, so only this tool's own words are shown.
+        text = str(failure) if isinstance(failure, (RuntimeError, ValueError)) else type(failure).__name__
+        tool.out(f"update: failed ({text}); putting the old version back")
+        put_back(tool)
+        raise PutBack(f"The new version did not work: {text}. The old version runs again on its old data") from None
+    tool.journal.finish_together({"images": images, STEP: {"from": before["head"], "to": images["head"]}})
+    tool.cluster.forget_copy()
+    tool.cluster.forget_images({*_references(before), *_references(images)})
+    (tool.folder / _BEFORE).unlink(missing_ok=True)
+    tool.out(f"update: {images['head']} is installed; both players and their positions are kept")
+    return True
+
+
+def _references(images):
+    return {images["driver"], images["materializer"], *images["workloads"].values()}
+
+
+def _require_same_world(tool, before, images, objects):
+    """Everything that would make the new version refuse, or lose, what is installed here."""
+    reasons = []
+    for service, database in layout.DATABASES.items():
+        applied = applied_migrations(tool.cluster, database)
+        packaged = image_migrations(images["local"][service], tool.runner)
+        reasons += [f"{service}: migration {reason}" for reason in conflicts(applied, packaged)]
+        added = pending(applied, packaged)
+        if added:
+            tool.out(f"update: {service} brings {', '.join(added)}")
+    if images["workloads"]["redis-coord"] != before["workloads"]["redis-coord"]:
+        reasons.append("Coordination Redis has another version, and Account's evidence covers only the installed one")
+    major = tool.postgres_major()
+    installed = tool.cluster.exec("postgres", "sh", "-c", 'cat "$PGDATA/PG_VERSION"').strip()
+    if major != installed:
+        reasons.append(f"PostgreSQL {major} can't open the data of PostgreSQL {installed}")
+    registered = tool.operators.read_registration()
+    cohort = {} if registered is None else json.loads(registered["artifact"])["issuerCohort"]
+    scripts = installed_scripts()
+    if {name: cohort.get(name) for name in scripts} != scripts:
+        reasons.append("Game Session's Redis scripts changed, and the world was launched with the old ones")
+    if not reasons:
+        try:
+            tool.cluster.apply(objects, only_try=True)
+        except RuntimeError:
+            reasons.append("Kubernetes refuses the new manifests on the installed objects")
+    if reasons:
+        raise NeedsNewWorld("This version can't keep the installed world. Nothing was changed.\n- "
+                            + "\n- ".join(reasons))
+
+
+def _write_before(tool, objects):
+    """The live objects that the update will overwrite, exactly as they can be applied again."""
+    kept, added = [], []
+    for row in objects:
+        if row["kind"] in _FIXED:
+            continue
+        live = tool.cluster.find(row["kind"].lower(), row["metadata"]["name"])
+        if live is None:
+            added.append([row["kind"].lower(), row["metadata"]["name"]])
+        else:
+            kept.append(_appliable(live))
+    path = tool.folder / _BEFORE
+    path.unlink(missing_ok=True)
+    write_private(path, json.dumps({"objects": kept, "added": added}))
+
+
+def _appliable(live):
+    row = copy.deepcopy(live)
+    row.pop("status", None)
+    for name in _SERVER_FIELDS:
+        row["metadata"].pop(name, None)
+    row["metadata"].get("annotations", {}).pop("deployment.kubernetes.io/revision", None)
+    if row["kind"] == "Deployment":
+        row["spec"]["replicas"] = 0  # Services start one by one, in order.
+    return row
+
+
+def put_back(tool):
+    """Runs after a failure and after a cut-off update. It may itself be cut off and run again.
+
+    It doesn't register the installation: only the old version's own tool can describe the old version. Its next
+    ``play``, ``walk`` or ``reregister`` does.
+    """
+    with tool.registration.everything_stops():
+        # World first: once it is gone nothing serves the registration. Redis last, after its two users are gone.
+        tool.cluster.stop(layout.WORLD)
+        tool.stop_services()
+        tool.cluster.stop(*layout.BACKING)
+        if tool.cluster.has_copy():
+            before = json.loads((tool.folder / _BEFORE).read_bytes())
+            tool.cluster.copy_back()
+            for kind, name in before["added"]:
+                tool.cluster.change("delete", kind, name, "--ignore-not-found")
+            tool.cluster.apply(before["objects"], force=True)
+            # The copy was made after the revocation, so the old database says revoked too.
+            tool.journal.registration = None
+        tool.cluster.start(*layout.BACKING)
+        tool.start_services()
+    tool.journal.finish(STEP, {"putBack": True})
+    tool.cluster.forget_copy()
+    (tool.folder / _BEFORE).unlink(missing_ok=True)
