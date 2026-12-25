@@ -136,7 +136,7 @@ class InstalledInitialAccountAttestor:
         self.require_current = require_current
         self.require_initial_account_access = require_initial_account_access
         self.window = window
-        self.require_local_current = require_local_current
+        self.require_local_current = require_local_current or require_current
         self.query = query
         self.answered_context = None
         self.answered_generation = None
@@ -251,10 +251,10 @@ class InstalledInitialAccountAttestor:
             generation is not None and self.answered_context is not None
             and self.answered_generation == generation
         )
-        if bracketed:
-            self.require_local_current()
-        else:
-            self.require_current()
+        # Outside a PLAY window the complete custody check runs once, beside the other owner reads
+        # below. A second one here cost up to 2.5 seconds on a busy runner, and Game Session needs
+        # two answers within one 10-second observation window.
+        self.require_local_current()
         mark("REQUEST_BINDING")
         require({key: challenge[key] for key in _BINDING_FIELDS} == self.binding,
                 "INITIAL challenge deployment differs from installer binding")
