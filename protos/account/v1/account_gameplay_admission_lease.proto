@@ -233,7 +233,8 @@ message SettleExpiredGameplayAdmissionLeaseRequest {
   repeated string settlement_uuid = 4;
 }
 
-// Durable: this exact attempt holds nothing at Account and can never be confirmed or charged.
+// Durable: this exact attempt can never be confirmed or charged, and any units it still reserved are
+// released. Units already quarantined stay held for their own remediation.
 message SettleExpiredGameplayAdmissionLeaseResponse {
   repeated uint32 schema_version = 1;
   repeated string original_lease_sha256 = 2;

@@ -150,6 +150,25 @@ public final class AccountTenantCapacityRecoveryWorker {
         () -> reconcileClaim(request, noCommitAction, this::readCurrentEvidence));
   }
 
+  /**
+   * Settles a held reservation from an exact COMMITTED answer that this process just read. A second
+   * read could fail and spend one of the reservation's bounded recovery observations.
+   */
+  Result reconcileCommitted(Request request, Observation committed) {
+    request.requireCommittable();
+    if (committed.disposition() != Disposition.COMMITTED) throw unavailable();
+    return withExclusiveOperation(
+        request.identity(),
+        () ->
+            reconcileClaim(
+                request,
+                NoCommitAction.RETAIN_FOR_REARM,
+                (original, reservation, deadline) -> {
+                  requireExactSource(original, reservation, committed);
+                  return new RecoveryEvidence(committed.disposition(), proof(original, committed));
+                }));
+  }
+
   /** Settles only an exact positive historical receipt for an existing held reservation. */
   public Result reconcileHistoricalFinal(Request request) {
     request.requireCommittable();
