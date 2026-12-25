@@ -5,7 +5,6 @@ import io.lettuce.core.RedisURI;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
-import java.util.UUID;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
@@ -45,7 +44,7 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
       CanonicalInitialPlayerLocationClient placements,
       CanonicalInitialPlayerLocationRegionResolver regions) {}
 
-  /** The launch thread's owners of the current first-walk registration. */
+  /** The owners behind World's current first-walk registration. */
   record RegistrationSources(
       OrdinaryFirstWalkCurrentness serving,
       OrdinaryFirstWalkIssuerBootstrap issuers,
@@ -129,6 +128,7 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
                 dsl, redis, tags, namespace, clock),
             clock,
             SESSION_MILLIS,
+            // No region runs commands yet, so an admitted player needs nothing more from its region.
             (installation, target) -> {});
   }
 
@@ -155,11 +155,6 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
 
   OrdinaryGameplayAdmissionOwner admission() {
     return admission;
-  }
-
-  /** The region executor borrows its installation here and renews nothing itself. */
-  OrdinaryGameplayRegionCustody regions() {
-    return custody;
   }
 
   @Override
