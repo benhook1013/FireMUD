@@ -176,8 +176,8 @@ public final class GameplayHandshakeFilter implements WebFilter, Ordered {
     if (offered.size() != 2 || !PLAY_SUB_PROTOCOL.equals(offered.get(0))) {
       return rejectCarrier(exchange);
     }
-    return Mono.fromCallable(() ->
-            firstPartyAdmission.admit(connectToken, offered.get(1), clientAddress))
+    return Mono.fromCallable(
+            () -> firstPartyAdmission.admit(connectToken, offered.get(1), clientAddress))
         .subscribeOn(Schedulers.boundedElastic())
         .map(context -> Optional.of(firstPartyExchange(exchange, context)))
         .onErrorResume(
