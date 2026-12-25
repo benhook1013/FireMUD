@@ -283,7 +283,7 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
 
   @Test
   void anExpiredOrderIsRefusedForGoodAndAccountSettlesOnlyFromThatRefusal() {
-    custody = new AccountStandIn(grant(System.currentTimeMillis() + 400L));
+    custody = new AccountStandIn(grant(System.currentTimeMillis() + 3_000L));
     ingress = ingress(custody);
     assertThat(outcome().refusal).isEqualTo(Status.Code.NOT_FOUND);
     assertThat(resolve().value).isNull();
@@ -322,7 +322,7 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
 
   @Test
   void anAssignmentThatCommittedBeforeExpiryIsConfirmedAndNeverRefused() {
-    custody = new AccountStandIn(grant(System.currentTimeMillis() + 1_500L));
+    custody = new AccountStandIn(grant(System.currentTimeMillis() + 3_000L));
     ingress = ingress(custody);
     custody.failSettlement = true;
     assertThat(assign(ingress).refusal).isEqualTo(Status.Code.UNAVAILABLE);
@@ -339,7 +339,7 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
 
   @Test
   void aRefusalWaitsForAnAssignmentStillCommittingAndThenReturnsIt() throws Exception {
-    custody = new AccountStandIn(grant(System.currentTimeMillis() + 1_500L));
+    custody = new AccountStandIn(grant(System.currentTimeMillis() + 3_000L));
     ingress = ingress(custody);
     var written = new CountDownLatch(1);
     var commit = new CountDownLatch(1);

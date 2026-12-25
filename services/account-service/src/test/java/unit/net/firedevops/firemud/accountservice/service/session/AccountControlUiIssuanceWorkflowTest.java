@@ -1487,7 +1487,13 @@ class AccountControlUiIssuanceWorkflowTest {
 
     assertThatThrownBy(f::issueOperatorTenant)
         .satisfies(failure -> {
-          if (!otherCreator) assertThat(failure).isSameAs(busy);
+          if (otherCreator) {
+            assertThat(failure)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Control-ui original issuance/current recovery unavailable");
+          } else {
+            assertThat(failure).isSameAs(busy);
+          }
         });
 
     var order = inOrder(f.transactions, f.subjectCustody);
