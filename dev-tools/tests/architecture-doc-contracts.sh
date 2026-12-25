@@ -1026,7 +1026,7 @@ require_contains(
     [
         "builds pull-request images locally and runs [PR Smoke](../developer-workflows/validation-and-runtime-proof.md#pr-smoke) when required by runtime scope, without a registry-write token",
         "A build-only archive carries no smoke proof.",
-        "Successful smoke proves `LOGIN` -> `PLAY` -> `LOOK` through the installed public edge on Telnet and WebSocket, for the run's own fixture player.",
+        "Successful smoke proves `LOGIN` -> `PLAY` -> `LOOK` for the run's own fixture player, through the public Telnet edge and through Game Session's fixture WebSocket.",
         "The full-stack smoke job's terminal guard requires both the smoke step and authenticated cleanup to succeed whenever runtime smoke is required.",
         "A run that ends without the transport's player receipt does not qualify;",
         "a failed `PLAY` or any other runtime failure fails the Smoke run, including an optional base refresh.",
