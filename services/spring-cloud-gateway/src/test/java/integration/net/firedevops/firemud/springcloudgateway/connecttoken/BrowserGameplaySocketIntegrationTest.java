@@ -283,9 +283,15 @@ class BrowserGameplaySocketIntegrationTest {
         .buildAsync(
             URI.create("ws://localhost:" + port + "/ws/game"),
             new WebSocket.Listener() {
+              private final StringBuilder message = new StringBuilder();
+
               @Override
               public CompletionStage<?> onText(WebSocket socket, CharSequence text, boolean last) {
-                answers.add(text.toString());
+                message.append(text);
+                if (last) {
+                  answers.add(message.toString());
+                  message.setLength(0);
+                }
                 socket.request(1);
                 return null;
               }

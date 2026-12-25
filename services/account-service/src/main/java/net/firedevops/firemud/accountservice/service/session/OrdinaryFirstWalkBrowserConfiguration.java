@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.service.session;
 
 import java.time.Clock;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
+import net.firedevops.firemud.accountservice.config.AccountTokenProperties;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
 import net.firedevops.firemud.accountservice.repository.AccountCanonicalRuntimeMembershipSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.AccountConnectIssuanceFenceCaptureRepository;
@@ -60,6 +61,7 @@ class OrdinaryFirstWalkBrowserConfiguration {
       @Qualifier("accountResponseEnvelopeCryptography")
           AccountResponseEnvelopeCryptography cryptography,
       LettuceAccountCoordinationPinnedConnectionProvider firstWalkCoordinationConnections,
+      AccountTokenProperties tokens,
       DSLContext dsl,
       @Qualifier("transactionManager") PlatformTransactionManager transactions) {
     var issuer =
@@ -73,6 +75,7 @@ class OrdinaryFirstWalkBrowserConfiguration {
             cryptography,
             new AccountConnectTokenReplayReadiness(firstWalkCoordinationConnections),
             transactions,
+            tokens.getConnectTokenExpirationMs(),
             Clock.systemUTC());
     primary.setConnectTokenIssuanceOwner(issuer);
     return issuer;

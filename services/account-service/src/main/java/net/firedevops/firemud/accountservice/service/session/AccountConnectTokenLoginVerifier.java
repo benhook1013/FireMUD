@@ -37,13 +37,13 @@ public final class AccountConnectTokenLoginVerifier {
   }
 
   /** The login name the canonical owner needs; it is never sent to the calling service. */
-  Optional<String> email(UUID accountId) {
+  public Optional<String> email(UUID accountId) {
     return Objects.requireNonNull(
         reads.execute(status -> accounts.findByAccountUuid(accountId).map(Account::getEmail)));
   }
 
   /** Uses the token up inside the owner's transaction, together with the LOGIN it authorizes. */
-  CredentialVerifier forLogin(UUID loginRequestId, UUID accountId, UUID tokenJti) {
+  public CredentialVerifier forLogin(UUID loginRequestId, UUID accountId, UUID tokenJti) {
     return new CredentialVerifier() {
       @Override
       public void verifyAbsentAccountCredential(String presentedCredential) {

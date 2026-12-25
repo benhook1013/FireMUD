@@ -51,28 +51,12 @@ final class AccountDevFirstWalkAssignmentOwner {
       DevInitialDraftCreationReceipt birth,
       DevOperatorAction action,
       AssignPreseededActorRequest request,
-      Optional<PreseededAssignmentOperationCodec.Result> existing) {
-    UUID primaryRequestId() {
-      return stable("primary-request");
-    }
-
-    UUID primaryContextId() {
-      return stable("primary-context");
-    }
-
-    private UUID stable(String purpose) {
-      return AccountDevFirstWalkAssignmentOwner.stable(
-          birth, action.targetAccountId(), action.operatorOperationId(), purpose);
-    }
-
-    boolean committed() {
-      return existing.filter(r -> r.outcome() == DevOperatorCustody.Outcome.COMMITTED).isPresent();
-    }
-  }
+      Optional<PreseededAssignmentOperationCodec.Result> existing) {}
 
   /**
    * Refuses an ineligible player before the creator signs in, so the same operation can be ordered
-   * again after that player's JOIN.
+   * again after that player's JOIN. An order Account already holds or settled is answered from its
+   * own stored request: only a new order needs the realm to be open now.
    */
   Prepared prepare(UUID operation, UUID player, String choice) {
     AccountDevOperatorInvocation.requireCurrent();
@@ -91,6 +75,12 @@ final class AccountDevFirstWalkAssignmentOwner {
     if (operation.equals(original.operatorOperationId())
         || operation.equals(original.targetOperationId())
         || assignment.equals(operation)) throw unavailable();
+    if (retained.isPresent()) {
+      var request = retained.get().request();
+      var action = action(birth, operation, assignment, player, request);
+      if (!retained.get().action().equals(action)) throw unavailable();
+      return new Prepared(birth, action, request, retained);
+    }
     var targets =
         published.listVisiblePublicProductionAdmissionTargets(UUID.randomUUID()).targets();
     if (targets.size() != 1) throw unavailable();
@@ -158,27 +148,33 @@ final class AccountDevFirstWalkAssignmentOwner {
                             CanonicalGameplayRosterActorKind.CANONICAL_ROSTER_ACTOR_KIND_PLAYER)
                         .setDisplayName(DISPLAY))
                 .build());
-    var action =
-        new DevOperatorAction(
-            DevOperatorAction.Kind.ASSIGN_PRESEEDED,
-            operation,
-            assignment,
-            original.tenantCreationOperationId(),
-            tenant,
-            original.actorAccountId(),
-            player,
-            version,
-            original.tenantCreationReceiptDigest(),
-            "sha256:" + request.getMutationIntentDigest());
-    if (retained.isPresent()
-        && (!retained.get().action().equals(action) || !retained.get().request().equals(request)))
-      throw unavailable();
-    return new Prepared(birth, action, request, retained);
+    return new Prepared(
+        birth, action(birth, operation, assignment, player, request), request, Optional.empty());
+  }
+
+  private static DevOperatorAction action(
+      DevInitialDraftCreationReceipt birth,
+      UUID operation,
+      UUID assignment,
+      UUID player,
+      AssignPreseededActorRequest request) {
+    var original = birth.request().action();
+    return new DevOperatorAction(
+        DevOperatorAction.Kind.ASSIGN_PRESEEDED,
+        operation,
+        assignment,
+        original.tenantCreationOperationId(),
+        birth.target().canonicalTenantId(),
+        original.actorAccountId(),
+        player,
+        birth.target().canonicalVersionId(),
+        original.tenantCreationReceiptDigest(),
+        "sha256:" + request.getMutationIntentDigest());
   }
 
   /**
-   * Finishes an assignment whose order expired while still held, before asking for a sign-in: the
-   * original one may have expired too, and Entity can only confirm or refuse, never assign here.
+   * Finishes an assignment whose order expired while still held, before asking for a sign-in.
+   * Entity can only confirm or refuse it, never assign here.
    */
   Prepared settleExpired(Prepared held) {
     boolean expired =
@@ -214,8 +210,8 @@ final class AccountDevFirstWalkAssignmentOwner {
   }
 
   PreseededAssignmentOperationCodec.Result readCommitted(UUID operation) {
-    // Exact operator mTLS and this install's unique actual birth/creator/publication
-    // are rechecked by prepare; never issue a human primary or extend source custody.
+    // Exact operator mTLS and this install's unique actual birth and creator are rechecked by
+    // prepare; never issue a human primary or extend source custody.
     // The receiving player comes only from the retained order.
     var player =
         operator

@@ -298,10 +298,9 @@ final class AccountDevHumanAuthoringPhaseRunner {
   }
 
   /**
-   * The creator signs in and orders the character for {@code player}. A new or held assignment
-   * reuses the operation's own sign-in identities, so an expired held order is never renewed:
-   * Entity first confirms or permanently refuses it. A settled receipt needs only a fresh sign-in
-   * by the same creator.
+   * The creator signs in and orders the character for {@code player}. Every call signs in afresh,
+   * so a sign-in that led to no order never blocks the operation. An existing order is only read,
+   * never renewed: once it expires, Entity first confirms or permanently refuses it.
    */
   PreseededAssignmentOperationCodec.Result assignPreseeded(
       UUID operation, UUID player, String choice, String email, String secret) {
@@ -310,11 +309,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
     var prepared = assignment.settleExpired(assignment.prepare(operation, player, choice));
     var signIn =
         new AccountControlUiIssuanceService.Request(
-            prepared.committed() ? UUID.randomUUID() : prepared.primaryRequestId(),
-            email,
-            secret,
-            prepared.action().tenantId(),
-            prepared.committed() ? UUID.randomUUID() : prepared.primaryContextId());
+            UUID.randomUUID(), email, secret, prepared.action().tenantId(), UUID.randomUUID());
     return selected(
         signIn,
         prepared.action().tenantId(),
