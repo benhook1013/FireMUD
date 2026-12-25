@@ -444,8 +444,7 @@ class OrdinaryFirstWalkAccountConfiguration {
           var channels = new GrpcChannelFactory();
           var outcomes =
               composed.open(
-                  new GameDesignOriginalTenantCreationOutcomeClient(
-                      tenantEndpoint, tls, channels, NS),
+                  new GameDesignOriginalTenantCreationOutcomeClient(terminals, tls, channels, NS),
                   GameDesignOriginalTenantCreationOutcomeClient::init);
           var tenants =
               new AccountTenantCreationCoordinator(
