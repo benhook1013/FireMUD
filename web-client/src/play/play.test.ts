@@ -112,7 +112,7 @@ it('signs in, connects, logs in at once and shows replies as plain text', async 
   expect(find<HTMLInputElement>('password').value).toBe('');
   expect(socket.url).toBe('ws://localhost:3000/ws/game');
   expect(socket.sent).toEqual(['LOGIN']);
-  expect(status()).toBe('Connected. Type PLAY small');
+  expect(status()).toBe('Connected. Type PLAY t/small');
   const connect = calls.at(-1)!;
   expect(connect.path).toBe('/connect-token');
   expect(new Headers(connect.init.headers).get('Authorization')).toBe(
@@ -188,7 +188,7 @@ it('offers several worlds and leaves out one that is closed', async () => {
   choices[1].click();
   await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
   FakeSocket.all[0].accept();
-  expect(status()).toBe('Connected. Type PLAY big');
+  expect(status()).toBe('Connected. Type PLAY t/big');
 });
 
 it('reconnects only when asked, with a new token, and keeps the text', async () => {

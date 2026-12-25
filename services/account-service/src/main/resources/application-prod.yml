@@ -47,6 +47,8 @@ firemud:
         - method: GET
           path-pattern: /auth/bootstrap/**
         - method: POST
+          path-pattern: /auth/bootstrap/join
+        - method: POST
           path-pattern: /auth/connect-token
         - method: POST
           path-pattern: /auth/request-password-reset

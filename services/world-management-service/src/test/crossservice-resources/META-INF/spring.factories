@@ -1,0 +1,2 @@
+org.springframework.boot.autoconfigure.AutoConfigurationImportFilter=\
+net.firedevops.firemud.worldmanagement.tenant.GatewayClasspathFilter

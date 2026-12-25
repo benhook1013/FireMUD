@@ -1,4 +1,4 @@
-package net.firedevops.firemud.gamesession.service;
+package net.firedevops.firemud.common.security;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -8,8 +8,8 @@ import java.nio.file.attribute.PosixFilePermissions;
 import org.springframework.context.support.GenericApplicationContext;
 
 /**
- * Game Session's copy of Account's public keys, laid out in a test directory as the kubelet
- * projects it. The real source reads it; only its fixed path under {@code /var/run} is replaced.
+ * One service's copy of Account's public keys, laid out in a test directory as the kubelet projects
+ * it. The real source reads it; only its fixed path under {@code /var/run} is replaced.
  */
 public final class FirstWalkPublicJwksMount {
   private FirstWalkPublicJwksMount() {}
@@ -27,13 +27,16 @@ public final class FirstWalkPublicJwksMount {
   public static void use(GenericApplicationContext gameSession, Path directory, String namespace) {
     gameSession.registerBean(
         "gameSessionAccountPublicJwksSource",
-        GameSessionAccountPublicJwksSource.class,
-        () ->
-            new GameSessionAccountPublicJwksSource(
-                gameSession.getBean(AccountPublicJwksReadClient.class)::readCurrent,
-                new ProtectedAccountPublicJwksProjection(
-                    directory.resolve("jwks.json"), owner(directory)),
-                namespace));
+        MountedAccountPublicJwksSource.class,
+        () -> source(gameSession.getBean(AccountPublicJwksReadClient.class), directory, namespace));
+  }
+
+  public static MountedAccountPublicJwksSource source(
+      AccountPublicJwksReadClient account, Path directory, String namespace) {
+    return new MountedAccountPublicJwksSource(
+        account::readCurrent,
+        new ProtectedAccountPublicJwksProjection(directory.resolve("jwks.json"), owner(directory)),
+        namespace);
   }
 
   private static long owner(Path directory) {

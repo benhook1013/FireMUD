@@ -119,7 +119,9 @@ export function startPlayPage(): void {
       opened = true;
       // The connect cookie allows one LOGIN, and only for its first seconds.
       next.send('LOGIN');
-      status.textContent = `Connected. Type PLAY ${realm?.worldSlug ?? ''}`;
+      status.textContent = realm
+        ? `Connected. Type PLAY ${realm.tenantSlug}/${realm.worldSlug}`
+        : 'Connected.';
       show(game);
       terminal.focus();
     });

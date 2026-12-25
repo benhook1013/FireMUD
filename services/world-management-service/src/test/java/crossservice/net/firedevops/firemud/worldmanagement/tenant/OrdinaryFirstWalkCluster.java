@@ -9,6 +9,7 @@ import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
@@ -18,8 +19,11 @@ import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -29,6 +33,7 @@ import java.util.Deque;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -49,6 +54,9 @@ import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract;
+import net.firedevops.firemud.common.security.AccountPublicJwksReadClient;
+import net.firedevops.firemud.common.security.FirstWalkPublicJwksMount;
 import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
 import net.firedevops.firemud.entitymanagement.EntityManagementServiceApplication;
 import net.firedevops.firemud.entitymanagement.config.PreseededActorAssignmentConfiguration;
@@ -66,7 +74,9 @@ import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerBootstrap;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayAccountInitialBarrierRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribution;
-import net.firedevops.firemud.gamesession.service.FirstWalkPublicJwksMount;
+import net.firedevops.firemud.springcloudgateway.SpringCloudGatewayApplication;
+import net.firedevops.firemud.springcloudgateway.connecttoken.ConnectTokenAdmissionMonitor;
+import net.firedevops.firemud.springcloudgateway.connecttoken.ConnectTokenReplayOwner;
 import net.firedevops.firemud.test.FirstWalkTestInstall;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.worldmanagement.WorldManagementServiceApplication;
@@ -74,6 +84,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPr
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.PublishedWorld;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.context.TypeExcludeFilter;
+import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.core.type.classreading.MetadataReader;
@@ -92,7 +103,8 @@ import tools.jackson.databind.node.ObjectNode;
 /**
  * The five services a player reaches after the launch, each started as its real Spring application
  * from its production settings and the {@code playable-dev} switches, on the databases of the
- * launch. They find each other by their cluster names over mutual TLS.
+ * launch. They find each other by their cluster names over mutual TLS. {@link #withBrowser} adds
+ * the real Gateway in front of them for players who come over the public WebSocket.
  */
 final class OrdinaryFirstWalkCluster implements AutoCloseable {
   static final String ACCOUNT = "account-service";
@@ -101,9 +113,10 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
   static final String ENTITY = "entity-management-service";
   static final String WORLD = "world-management-service";
   static final String GAME_DESIGN = "game-design-service";
-  private static final String GATEWAY = "spring-cloud-gateway";
+  static final String GATEWAY = "spring-cloud-gateway";
   private static final String NAMESPACE = FirstWalkWorkload.NAMESPACE;
   private static final String COORDINATION_USER = "gamesession_coord_app";
+  private static final String GATEWAY_USER = GatewayConnectTokenReplayContract.PRINCIPAL;
   private static final int REDIS_TLS_PORT = 6380;
   private static final JsonMapper JSON = JsonMapper.builder().build();
 
@@ -129,8 +142,12 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
           COORDINATION_USER,
           UUID.randomUUID().toString(),
           "account_cache_app",
+          UUID.randomUUID().toString(),
+          GATEWAY_USER,
           UUID.randomUUID().toString());
   private final String cachePort;
+  private KeyPair connectContextKeys;
+  private ConfigurableApplicationContext gateway;
   private ConfigurableApplicationContext account;
   private ConfigurableApplicationContext entity;
   private ConfigurableApplicationContext session;
@@ -249,6 +266,33 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     });
   }
 
+  /**
+   * Also opens the browser connection: its switch on all three services, Gateway's own user on
+   * Coordination, and the key that signs Gateway's connect context. Call it before {@link #start}.
+   */
+  OrdinaryFirstWalkCluster withBrowser() throws Exception {
+    var generator = KeyPairGenerator.getInstance("RSA");
+    generator.initialize(3072);
+    connectContextKeys = generator.generateKeyPair();
+    user(
+        coordination,
+        "user "
+            + GATEWAY_USER
+            + " reset on #PASSWORD_SHA256 resetchannels ~"
+            + GatewayConnectTokenReplayContract.PREFIX
+            + "* +hello +ping +client|setinfo +acl|whoami +info +eval +waitaof +time +get +set"
+            + " +del +exists +pexpiretime +hget +hmget +hgetall +hset");
+    var readiness =
+        coordination.execInContainer(
+            "redis-cli",
+            "ACL",
+            "SETUSER",
+            "account_coord_app",
+            "(~" + GatewayConnectTokenReplayContract.READINESS_KEY + " +hgetall)");
+    assertThat(readiness.getStdout().strip()).isEqualTo("OK");
+    return this;
+  }
+
   /** Starts everything in the order an installation needs: Game Session reads Account's keys. */
   void start() throws Exception {
     migrateEmptyLegacyBindings();
@@ -279,6 +323,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
             + "@"
             + FirstWalkClusterNames.host("redis-coord")
             + ":6380/0");
+    browser(install);
     var arguments = arguments(ACCOUNT, install, accountPostgres, accounts.schema());
     arguments.add("--firemud.services.game-session-service=" + ordinary(GAME_SESSION));
     account = open(accounts.start(new ProductionClassesOnly(), arguments));
@@ -298,6 +343,70 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
         worldPostgres,
         "game_logic_service");
     startGameSession();
+    if (connectContextKeys != null) startGateway();
+  }
+
+  private void browser(FirstWalkTestInstall install) {
+    if (connectContextKeys != null) install.set("firemud.first-walk.browser.enabled", "true");
+  }
+
+  /** The real Gateway, then the operator's step after every new Coordination Redis. */
+  private void startGateway() throws Exception {
+    FirstWalkClusterNames.useForGateway();
+    var install = FirstWalkTestInstall.create(directory.resolve("gateway"), PKI, GATEWAY);
+    browser(install);
+    install.write("gateway-coordination/username", GATEWAY_USER);
+    install.write("gateway-coordination/password", passwords.get(GATEWAY_USER));
+    install.write(
+        "gateway-coordination/ca.crt", Files.readString(Path.of(install.tls().getCaCert())));
+    install.write(
+        "connect-context-signing/private.pem",
+        pemText("PRIVATE KEY", connectContextKeys.getPrivate().getEncoded()));
+    install.set("firemud.first-walk.browser.origins", OrdinaryFirstWalkBrowser.ORIGIN);
+    install.set("firemud.gateway.replay-domain", GatewayConnectTokenReplayContract.REPLAY_DOMAIN);
+    install.set("firemud.services.account-service", ordinary(ACCOUNT));
+    install.set("FIREMUD_GATEWAY_ROUTE_ACCOUNT_URI", "http://localhost:" + publicPort(account));
+    install.set("spring.data.redis.host", "localhost");
+    install.set("spring.data.redis.port", cachePort);
+    var tls = install.tls();
+    var bridge = "firemud.gateway.gameplay.bridge.";
+    install.set(
+        bridge + "authenticated-upstream-url",
+        "wss://" + FirstWalkClusterNames.host(GAME_SESSION) + ":8444/ws/game/tcp");
+    install.set(bridge + "tls.cert-chain", tls.getCertChain());
+    install.set(bridge + "tls.private-key", tls.getPrivateKey());
+    install.set(bridge + "tls.ca-cert", tls.getCaCert());
+    var telnet = "firemud.gateway.tcp-proxy-listener.";
+    install.set(telnet + "enabled", "true");
+    install.set(telnet + "bind-address", FirstWalkClusterNames.address(GATEWAY));
+    install.set(telnet + "certificate-chain-path", tls.getCertChain());
+    install.set(telnet + "private-key-path", tls.getPrivateKey());
+    install.set(telnet + "trusted-client-ca-path", tls.getCaCert());
+    install.set(telnet + "environment", "local-dev");
+    install.set(telnet + "trust-profile", "production_uri");
+    install.set(
+        telnet + "production-uri.uri-san", "spiffe://firemud/ns/playable-dev/sa/tcp-proxy-service");
+    gateway =
+        start(
+            GATEWAY,
+            SpringCloudGatewayApplication.class,
+            install,
+            worldPostgres,
+            "spring_cloud_gateway");
+    var replay = gateway.getBean(ConnectTokenReplayOwner.class);
+    var quarantined = replay.observe();
+    TimeUnit.MILLISECONDS.sleep(
+        Math.max(0L, quarantined.quarantineUntilMillis() - System.currentTimeMillis()) + 500L);
+    replay.reopen(quarantined.replayAdmissionFence(), UUID.randomUUID());
+  }
+
+  /** One player's {@code /play} page, signed in through Gateway's public port. */
+  OrdinaryFirstWalkBrowser browser(Player player, String password) throws Exception {
+    return new OrdinaryFirstWalkBrowser(publicPort(gateway), player, password);
+  }
+
+  private static int publicPort(ConfigurableApplicationContext service) {
+    return ((WebServerApplicationContext) service).getWebServer().getPort();
   }
 
   private void startGameSession() throws Exception {
@@ -324,6 +433,12 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     install.set("firemud.services.account-service", ordinary(ACCOUNT));
     install.set("firemud.services.game-logic-service", ordinary(GAME_LOGIC));
     install.set("firemud.services.automation-scripting-service", ordinary("automation-scripting"));
+    browser(install);
+    if (connectContextKeys != null) {
+      install.write(
+          "connect-context-verification/public.pem",
+          pemText("PUBLIC KEY", connectContextKeys.getPublic().getEncoded()));
+    }
     session =
         start(
             GAME_SESSION,
@@ -496,8 +611,30 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
               if (GAME_SESSION.equals(service)) {
                 FirstWalkPublicJwksMount.use(beans, publicJwks(), NAMESPACE);
               }
+              if (GATEWAY.equals(service)) keysForGateway(beans);
             })
             .run(arguments(service, install, postgres, schema).toArray(String[]::new)));
+  }
+
+  /** Gateway's own monitor, reading Account's keys from the test's copy of the mount. */
+  private void keysForGateway(GenericApplicationContext beans) {
+    beans.registerBean(
+        "connectTokenAdmissionMonitor",
+        ConnectTokenAdmissionMonitor.class,
+        () ->
+            new ConnectTokenAdmissionMonitor(
+                FirstWalkPublicJwksMount.source(
+                    new AccountPublicJwksReadClient(
+                        beans.getBean(ServiceEndpointsProperties.class),
+                        beans.getBean(FirstWalkWorkload.class).tls(),
+                        beans.getBean(GrpcChannelFactory.class),
+                        NAMESPACE),
+                    publicJwks(),
+                    NAMESPACE),
+                beans.getBean(ConnectTokenReplayOwner.class),
+                beans.getBean(MeterRegistry.class),
+                Clock.systemUTC()),
+        definition -> definition.setInitMethodName("start"));
   }
 
   /** The service's own production settings, plus what its Deployment sets in this overlay. */
@@ -514,7 +651,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
             "--spring.config.location=file:" + resources + "/",
             "--spring.profiles.active=prod",
             "--spring.main.allow-bean-definition-overriding="
-                + (ACCOUNT.equals(service) || GAME_SESSION.equals(service)),
+                + Set.of(ACCOUNT, GAME_SESSION, GATEWAY).contains(service),
             "--spring.main.banner-mode=off",
             "--server.port=0",
             "--spring.grpc.server.host=" + FirstWalkClusterNames.address(service),
@@ -658,7 +795,16 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
         PKI.keyManagerFactory(PKI.identity(GATEWAY)).getKeyManagers(),
         PKI.trustManagerFactory().getTrustManagers(),
         null);
-    return new Connection(HttpClient.newBuilder().sslContext(context).build());
+    return new Connection(
+        HttpClient.newBuilder().sslContext(context).build(),
+        URI.create("wss://" + FirstWalkClusterNames.host(GAME_SESSION) + ":8444/ws/game/tcp"),
+        List.of(
+            "X-Client-IP",
+            "192.0.2.42",
+            "X-Proxy-Connection-Id",
+            UUID.randomUUID().toString(),
+            "X-Firemud-Connection-Mode",
+            "trusted_tcp_proxy"));
   }
 
   static final class Connection implements AutoCloseable, WebSocket.Listener {
@@ -668,20 +814,20 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     private final StringBuilder partial = new StringBuilder();
     private final CompletableFuture<Integer> closed = new CompletableFuture<>();
 
-    private Connection(HttpClient client) {
+    /**
+     * @param headers names and values in turn
+     */
+    Connection(HttpClient client, URI address, List<String> headers) {
       this.client = client;
-      socket =
-          client
-              .newWebSocketBuilder()
-              .header("X-Client-IP", "192.0.2.42")
-              .header("X-Proxy-Connection-Id", UUID.randomUUID().toString())
-              .header("X-Firemud-Connection-Mode", "trusted_tcp_proxy")
-              .connectTimeout(Duration.ofSeconds(10))
-              .buildAsync(
-                  URI.create(
-                      "wss://" + FirstWalkClusterNames.host(GAME_SESSION) + ":8444/ws/game/tcp"),
-                  this)
-              .join();
+      var opening = client.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(10));
+      for (int i = 0; i < headers.size(); i += 2)
+        opening.header(headers.get(i), headers.get(i + 1));
+      try {
+        socket = opening.buildAsync(address, this).join();
+      } catch (RuntimeException refused) {
+        client.shutdownNow();
+        throw refused;
+      }
     }
 
     /** Types one line and returns what the player reads. */
@@ -824,15 +970,17 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
   }
 
   private static Transferable pem(String type, byte[] der) {
-    return Transferable.of(
-        "-----BEGIN "
-            + type
-            + "-----\n"
-            + Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(der)
-            + "\n-----END "
-            + type
-            + "-----\n",
-        0644);
+    return Transferable.of(pemText(type, der), 0644);
+  }
+
+  private static String pemText(String type, byte[] der) {
+    return "-----BEGIN "
+        + type
+        + "-----\n"
+        + Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(der)
+        + "\n-----END "
+        + type
+        + "-----\n";
   }
 
   static byte[] canonical(JsonNode value) {
