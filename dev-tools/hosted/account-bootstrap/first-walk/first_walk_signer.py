@@ -228,8 +228,9 @@ class SignerLifecycle:
                 self._until(lambda: self._clock() >= plan["notBefore"], 420, "the readiness plan's start")
                 require(self._clock() < plan["expires"], f"The signer's readiness plan expired unused. {_START_OVER}")
                 self._deliver(plan)
+            # Account finishes only after Kubernetes has refreshed two of its mounts, over a minute each.
             self._until(lambda: self._materialize() == _PROMOTED or self.cluster.first_walk_up(layout.ACCOUNT),
-                        60, "the signer's promotion")
+                        240, "the signer's promotion")
             self._until(lambda: self.cluster.first_walk_up(layout.ACCOUNT), 300, "Account's private listeners")
         # Back to the ordinary, switched-off Game Session; its place in the order comes later.
         self.cluster.stop(layout.GAME_SESSION)
