@@ -41,6 +41,7 @@ _ORIGINAL_NEW_ACCOUNT_MEMBER_KEY = f"~session:game:index:account:{_UUID_GLOB}"
 _REGION_TAG_GLOB = "{r1-" + "-".join((_HEX * 32,) * 3) + "}"
 _REGION_LEASE_KEY = f"~tick-executor-lease:{_REGION_TAG_GLOB}"
 _REGION_META_KEY = f"~tick:{_REGION_TAG_GLOB}:meta"
+_REGION_PENDING_MOVEMENT_KEY = f"~tick:{_REGION_TAG_GLOB}:pending-movement"
 _REGION_BINDING_KEYS = tuple(
     f"~tick:{_REGION_TAG_GLOB}:session-binding:[1-9]" + "[0-9]" * digits
     for digits in range(19)
@@ -257,7 +258,7 @@ def _encode_installed_ca(pem: bytes) -> str:
 
 
 def game_session_selectors(*, initial_account_barrier, original_new_provisional, original_new_final,
-                           admission_ended=False):
+                           admission_ended=False, movement=False):
     """Game Session's issuer, barrier and admission key grants, beside its LOGIN keys."""
     issuer_key = installed_issuer_partition_key()
     # A separate selector keeps issuer hash operations off the LOGIN keys.
@@ -305,6 +306,13 @@ def game_session_selectors(*, initial_account_barrier, original_new_provisional,
             f" ({tenant_set_keys} {_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} +srem)"
             f" (~{issuer_key} +hdel)"
             f" ({string_keys} {tenant_set_keys} {_CAPACITY_EXECUTION_KEY} +evalsha_ro)"
+        )
+    if movement:
+        # One move is staged, marked applied and cleared beside the region it belongs to.
+        selectors += (
+            f" ({_REGION_LEASE_KEY} {_REGION_META_KEY} {_REGION_PENDING_MOVEMENT_KEY} +evalsha)"
+            f" ({_REGION_PENDING_MOVEMENT_KEY} +type +pttl +hlen +hget +hset +del)"
+            f" ({_REGION_META_KEY} +hdel)"
         )
     return selectors
 

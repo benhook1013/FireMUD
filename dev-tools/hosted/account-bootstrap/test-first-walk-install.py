@@ -244,7 +244,10 @@ class KeysTest(unittest.TestCase):
         members = f"session:game:index:account-tenant:{tag}:{one}", f"session:game:index:tenant:{tag}"
         account = f"session:game:index:account:{one}"
         execution = f"session:game:capacity-execution:{tag}:{one}"
-        region = "tick:{r1-" + "-".join(("a" * 32,) * 3) + "}:session-binding:7"
+        region_tag = "{r1-" + "-".join(("a" * 32,) * 3) + "}"
+        region = f"tick:{region_tag}:session-binding:7"
+        lease, meta = f"tick-executor-lease:{region_tag}", f"tick:{region_tag}:meta"
+        move = f"tick:{region_tag}:pending-movement"
         issuer = installed_issuer_partition_key()
         closing = session, character, *members
         for command in (
@@ -253,13 +256,26 @@ class KeysTest(unittest.TestCase):
             *(("SREM", key, one) for key in (*members, account)), ("SISMEMBER", account, one),
             ("EVALSHA", "x", "1", region), ("HLEN", region), ("HGET", region, "session_id"), ("DEL", region),
             ("EVALSHA", "x", "1", issuer), ("HGET", issuer, "x"), ("HDEL", issuer, "x"),
+            ("EVALSHA", "x", "3", lease, meta, move), ("HSET", move, "x", "1"), ("HGET", move, "x"),
+            ("HLEN", move), ("DEL", move), ("HDEL", meta, "x"),
         ):
             with self.subTest(command=command):
                 self.assertEqual(dry_run(*command), "OK")
         for command in (("DEL", session), ("DEL", execution), ("DEL", issuer), ("SREM", issuer, one),
-                        ("HDEL", execution, "x"), ("DEL", f"tick-executor-lease:{region}")):
+                        ("HDEL", execution, "x"), ("DEL", lease), ("DEL", meta)):
             with self.subTest(refused=command):
                 self.assertIn("no permissions", dry_run(*command))
+
+    def test_the_walk_test_runs_with_the_installed_coordination_grants(self):
+        def grants(users):
+            return [re.sub(r"#\S+", "#PASSWORD_SHA256", line) for line in users.splitlines()
+                    if line.split()[1] in ("account_coord_app", "gamesession_coord_app", "account_cache_app")]
+
+        installed = [line for member in ("redis-coord", "redis-cache") for line in grants(
+            shared_keys().redis_files(member, base_config())["users.acl"].decode())]
+        tested = layout.REPO / ("services/world-management-service/src/test/crossservice-resources"
+                                "/first-walk-coordination-users.acl")
+        self.assertEqual(grants(tested.read_text().replace("%", "[0-9a-f]")), installed)
 
     def test_another_workloads_secret_is_refused(self):
         def deployment(name, secret):
