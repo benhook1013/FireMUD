@@ -383,7 +383,7 @@ class AccountJwtJwksApiTransportTest {
     fixture.projectToken("..0002", "renewed-test-bearer", "token");
 
     assertThatThrownBy(() -> inFlight.send(ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null))
-        .isInstanceOf(AccountJwtJwksApiBinding.BindingRejectedException.class);
+        .isInstanceOf(AccountJwtJwksApiBinding.BearerRenewedException.class);
     inFlight.close();
     assertThat(binding.current().namespace()).isEqualTo(NAMESPACE);
   }

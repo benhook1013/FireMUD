@@ -22,6 +22,7 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalLeaseRequest;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredentialRequest;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionNeverAdmittedGrpcCodec;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Candidate;
@@ -40,6 +41,8 @@ public final class AccountGameplayAdmissionLeaseClient
     extends AbstractReloadingBlockingGrpcClient<
         AccountGameplayAdmissionLeaseServiceGrpc.AccountGameplayAdmissionLeaseServiceBlockingStub> {
   private static final long CALL_DEADLINE_SECONDS = 5L;
+  // Every live gameplay use waits on this read, so it is shorter than the admission calls.
+  private static final long LINEAGE_DEADLINE_SECONDS = 2L;
 
   private final String workloadNamespace;
 
@@ -356,6 +359,27 @@ public final class AccountGameplayAdmissionLeaseClient
     } catch (IllegalArgumentException malformed) {
       throw invalidEvidence(
           "Account returned invalid original-new admission confirmation", malformed);
+    }
+  }
+
+  /**
+   * Requires Account to report this exact confirmed lineage ACTIVE now. A revoked, superseded,
+   * expired, unknown or unreadable lineage throws; callers must refuse the live effect.
+   */
+  public void requireActiveOriginalNewLineage(OriginalNewLineage lineage) {
+    requireNoAmbientSql("Original-new lineage read requires no ambient SQL");
+    var wireRequest =
+        AccountGameplayAdmissionLeaseGrpcCodec.toReadActiveOriginalNewLineageRequest(lineage);
+    try {
+      AccountGameplayAdmissionLeaseGrpcCodec.requireActiveOriginalNewLineageResponse(
+          lineage,
+          requireInitializedStub("Account lease service is not initialized")
+              .withDeadlineAfter(LINEAGE_DEADLINE_SECONDS, TimeUnit.SECONDS)
+              .readActiveOriginalNewGameplayLineage(wireRequest));
+    } catch (StatusRuntimeException failure) {
+      throw statusFailure("Account original-new lineage is not active", failure);
+    } catch (IllegalArgumentException malformed) {
+      throw invalidEvidence("Account returned invalid original-new lineage evidence", malformed);
     }
   }
 
