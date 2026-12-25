@@ -50,6 +50,9 @@ final class OrdinaryFirstWalkRegionExecutors implements AutoCloseable {
     if (running()) throw new IllegalStateException("A first-walk region is already executing");
     issuer.requireOpen(registration.requireServing(target));
     stop();
+    if (current != null) {
+      throw new IllegalStateException("The last first-walk region executor is still stopping");
+    }
     var next = executors.apply(installation, () -> registration.requireServing(target));
     try {
       next.start();
@@ -65,11 +68,11 @@ final class OrdinaryFirstWalkRegionExecutors implements AutoCloseable {
     return current != null && current.running();
   }
 
-  /** Waits for the current bounded operation. Safe to repeat. */
+  /** Waits for the current bounded operation, and keeps an executor that did not finish in time. */
   synchronized void stop() {
     if (current == null) return;
     current.close();
-    current = null;
+    if (!current.running()) current = null;
   }
 
   @Override

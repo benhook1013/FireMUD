@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -63,6 +64,19 @@ class OrdinaryFirstWalkRegionExecutorsTest {
     assertThatThrownBy(() -> owner.start(installation, target)).hasMessage("not registered");
     verifyNoInteractions(factory, executor);
     assertThat(owner.running()).isFalse();
+  }
+
+  @Test
+  void anExecutorThatIsStillFinishingKeepsItsPlace() {
+    owner.start(installation, target);
+    when(executor.running()).thenReturn(true);
+    owner.stop();
+    assertThatThrownBy(() -> owner.start(installation, target))
+        .hasMessage("A first-walk region is already executing");
+
+    when(executor.running()).thenReturn(false);
+    owner.start(installation, target);
+    verify(factory, times(2)).apply(any(), any());
   }
 
   @Test

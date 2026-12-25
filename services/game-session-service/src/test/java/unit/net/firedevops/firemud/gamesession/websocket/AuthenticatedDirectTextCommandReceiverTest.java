@@ -630,7 +630,9 @@ class AuthenticatedDirectTextCommandReceiverTest {
         .doThrow(new IllegalStateException())
         .when(connection)
         .requireOrdinaryAdmission(ordinary);
-    assertThat(receiver.receive(socket, look).commandResult().errorCode()).isEqualTo("UNAVAILABLE");
+    var hidden = receiver.receive(socket, look);
+    assertThat(hidden.commandResult().errorCode()).isEqualTo("UNAVAILABLE");
+    assertThat(hidden.outputs()).doesNotContain(room);
 
     org.mockito.Mockito.doReturn(admission).when(connection).requireOrdinaryAdmission(ordinary);
     when(gameplay.move(any(), any(), any(), any()))

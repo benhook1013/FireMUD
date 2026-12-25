@@ -399,18 +399,24 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
       awaitStopped(executor);
     }
     var worldUp = new AtomicBoolean(false);
+    var unanswered = new java.util.concurrent.atomic.AtomicInteger();
     try (var executor =
         executor(
             installation,
             () -> {
-              if (!worldUp.getAndSet(false)) throw Status.UNAVAILABLE.asRuntimeException();
+              if (worldUp.getAndSet(false)) return;
+              unanswered.incrementAndGet();
+              throw Status.UNAVAILABLE.asRuntimeException();
             })) {
       worldUp.set(true);
       executor.start();
       // An unanswered check is not a revocation, but no move runs on it either.
       var waiting = queue("move north");
+      int before = unanswered.get();
+      Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> unanswered.get() > before + 2);
       assertThat(executor.running()).isTrue();
       assertThat(reread(waiting).getExecutionOutcome()).isEqualTo("ACCEPTED");
+      verify(world, times(0)).commit(any(), any());
     }
     try (var executor = executor(installation, () -> {})) {
       admin.pexpire(ascii(installation.grant.key()), 0);
