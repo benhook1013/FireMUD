@@ -1017,7 +1017,7 @@ jobs:
                   if (["Smoke Gate", "Optional stacked Smoke"].includes(job.name)) {
                     return job.status === "completed" && job.conclusion !== "success";
                   }
-                  if (!/^PR (Full-Stack Smoke|Hosted Identity Controller Smoke)/.test(job.name)) return false;
+                  if (!/^PR (Smoke Images|Full-Stack Smoke|Hosted Identity Controller Smoke)/.test(job.name)) return false;
                   return job.status === "completed" && !["success", "skipped"].includes(job.conclusion);
                 })) continue;
                 const owner = (await github.rest.actions.getWorkflowRun({...lookup, run_id: candidate.id})).data;
@@ -1989,13 +1989,125 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
-  pr-local-smoke:
-    name: PR Full-Stack Smoke (runtime-required=${{ needs.image-meta.outputs.runtime_smoke_required }}, ${{ matrix.transport }})
+  pr-smoke-images:
+    name: PR Smoke Images
     needs: [image-meta]
     if: ${{ (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.image-meta.outputs.head_current == 'true' && (github.run_attempt != '1' || needs.image-meta.outputs.smoke_owner == '')) || (github.event_name == 'repository_dispatch' && needs.image-meta.outputs.skip_build == 'false') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # A repository dispatch runs on the default branch but builds candidate code.
+    cache-mode: read
+    permissions:
+      # PR-controlled source receives no registry or repository write credential.
+      contents: read
+    env:
+      SMOKE_IMAGE_TAG: ${{ needs.image-meta.outputs.image_tag }}
+    steps:
+      - name: Checkout PR merge
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.image-meta.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          build-scan-publish: true
+          build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
+          build-scan-terms-of-use-agree: 'yes'
+          cache-read-only: true
+
+      - name: Build local PR runtime images
+        id: runtime-images-build
+        env:
+          MERGE_SHA: ${{ needs.image-meta.outputs.merge_sha }}
+          FIREMUD_BUILD_MIGRATION_DRIVER: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        run: |
+          set -euo pipefail
+          bash ./dev-tools/build-local-smoke-images.sh "$MERGE_SHA"
+          for service in \
+            account-service \
+            automation-scripting-service \
+            entity-management-service \
+            game-design-service \
+            game-logic-service \
+            game-session-service \
+            logging-admin-service \
+            social-groups-service \
+            spring-cloud-gateway \
+            tcp-proxy-service \
+            world-management-service; do
+            docker tag \
+              "ghcr.io/benhook1013/${service}:${MERGE_SHA}" \
+              "ghcr.io/benhook1013/${service}:${SMOKE_IMAGE_TAG}"
+          done
+
+      - name: Retain runtime bootJar compile-failure evidence
+        if: ${{ failure() && steps.runtime-images-build.outcome == 'failure' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: runtime-bootjar-compile-failure-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ steps.runtime-images-build.outputs.runtime_compile_failure_path || format('build/reports/compile-failure/runtime-bootjar/unavailable-{0}-{1}', github.run_id, github.run_attempt) }}
+          if-no-files-found: warn
+          retention-days: 3
+
+      # Both transports test these exact images, and the preview archive exports them.
+      - name: Save the images under test
+        env:
+          MERGE_SHA: ${{ needs.image-meta.outputs.merge_sha }}
+          RUNTIME_SMOKE_REQUIRED: ${{ needs.image-meta.outputs.runtime_smoke_required }}
+        run: |
+          set -euo pipefail
+          images=()
+          for service in \
+            account-service \
+            automation-scripting-service \
+            entity-management-service \
+            game-design-service \
+            game-logic-service \
+            game-session-service \
+            logging-admin-service \
+            social-groups-service \
+            spring-cloud-gateway \
+            tcp-proxy-service \
+            world-management-service; do
+            images+=("ghcr.io/benhook1013/${service}:${SMOKE_IMAGE_TAG}")
+          done
+          if [[ "$RUNTIME_SMOKE_REQUIRED" == true ]]; then
+            images+=("firemud-game-session-migration-driver:${MERGE_SHA}")
+          fi
+          docker save "${images[@]}" | zstd -T0 -3 > "$RUNNER_TEMP/pr-smoke-images.tar.zst"
+
+      - name: Upload the images under test
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pr-smoke-images-${{ needs.image-meta.outputs.image_tag }}
+          path: ${{ runner.temp }}/pr-smoke-images.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          # A full re-run rebuilds them; a failed transport's re-run loads the same ones.
+          overwrite: true
+          retention-days: 1
+
+  pr-local-smoke:
+    name: PR Full-Stack Smoke (runtime-required=${{ needs.image-meta.outputs.runtime_smoke_required }}, ${{ matrix.transport }})
+    needs: [image-meta, pr-smoke-images]
+    if: ${{ (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.image-meta.outputs.head_current == 'true' && (github.run_attempt != '1' || needs.image-meta.outputs.smoke_owner == '')) || (github.event_name == 'repository_dispatch' && needs.image-meta.outputs.skip_build == 'false') }}
     strategy:
-      # Each transport proves PLAY with its own images, cluster and player.
-      # Without runtime Smoke, one leg builds the images.
+      # Each transport proves PLAY on the same images with its own cluster and player.
+      # Without runtime Smoke, one leg only exports the images.
       fail-fast: false
       matrix:
         transport: ${{ fromJSON(needs.image-meta.outputs.runtime_smoke_required == 'true' && '["telnet","websocket"]' || '["build-only"]') }}
@@ -2048,40 +2160,17 @@ jobs:
           build-scan-terms-of-use-agree: 'yes'
           cache-read-only: true
 
-      - name: Build local PR runtime images
-        id: runtime-images-build
-        env:
-          MERGE_SHA: ${{ needs.image-meta.outputs.merge_sha }}
-          FIREMUD_BUILD_MIGRATION_DRIVER: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+      - name: Download the images under test
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pr-smoke-images-${{ needs.image-meta.outputs.image_tag }}
+          path: ${{ runner.temp }}/pr-smoke-images
+
+      - name: Load the images under test
         run: |
           set -euo pipefail
-          bash ./dev-tools/build-local-smoke-images.sh "$MERGE_SHA"
-          for service in \
-            account-service \
-            automation-scripting-service \
-            entity-management-service \
-            game-design-service \
-            game-logic-service \
-            game-session-service \
-            logging-admin-service \
-            social-groups-service \
-            spring-cloud-gateway \
-            tcp-proxy-service \
-            world-management-service; do
-            docker tag \
-              "ghcr.io/benhook1013/${service}:${MERGE_SHA}" \
-              "ghcr.io/benhook1013/${service}:${SMOKE_IMAGE_TAG}"
-          done
-
-      - name: Retain runtime bootJar compile-failure evidence
-        if: ${{ failure() && steps.runtime-images-build.outcome == 'failure' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: runtime-bootjar-compile-failure-${{ matrix.transport }}-${{ github.run_id }}-attempt-${{ github.run_attempt }}
-          path: ${{ steps.runtime-images-build.outputs.runtime_compile_failure_path || format('build/reports/compile-failure/runtime-bootjar/unavailable-{0}-{1}', github.run_id, github.run_attempt) }}
-          if-no-files-found: warn
-          retention-days: 3
+          zstd -dc "$RUNNER_TEMP/pr-smoke-images/pr-smoke-images.tar.zst" | docker load
+          rm -r -- "$RUNNER_TEMP/pr-smoke-images"
 
       - name: Build PR backup verifier image
         if: ${{ matrix.transport != 'telnet' }}
@@ -2525,8 +2614,8 @@ jobs:
           echo "Runtime smoke did not pass: image-meta=$IMAGE_META_RESULT local=$LOCAL_SMOKE_RESULT controller=$CONTROLLER_SMOKE_RESULT" >&2
           exit 1
 
-      - name: Report develop PR Smoke result
-        if: ${{ !cancelled() && steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'true' && github.event.pull_request.base.ref == 'develop' && github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Report PR Smoke result
+        if: ${{ !cancelled() && steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'true' && contains(fromJSON('["develop","main"]'), github.event.pull_request.base.ref) && github.event.pull_request.head.repo.full_name == github.repository }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           SMOKE_STATE: ${{ job.status == 'success' && 'success' || 'failure' }}
@@ -2534,6 +2623,7 @@ jobs:
           script: |
             const {head} = context.payload.pull_request;
             // The newest run owns this status: a later event may have retargeted the PR.
+            // A main run reports too, or a PR held on develop would stay pending after its retarget.
             const {data: statuses} = await github.rest.repos.listCommitStatusesForRef({
               ...context.repo, ref: head.sha, per_page: 100,
             });
