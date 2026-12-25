@@ -192,9 +192,7 @@ class OrdinaryDevPreseededAssignmentWireTest {
         List.of(
             empty,
             empty.toBuilder().setSchemaVersion(2).setRefused(refusal).build(),
-            empty.toBuilder()
-                .setCommitted(receipt.toBuilder().setIntent(otherIntent))
-                .build(),
+            empty.toBuilder().setCommitted(receipt.toBuilder().setIntent(otherIntent)).build(),
             empty.toBuilder()
                 .setCommitted(receipt.toBuilder().setOriginalGrantDigest(otherDigest))
                 .build(),
@@ -206,8 +204,8 @@ class OrdinaryDevPreseededAssignmentWireTest {
             empty.toBuilder()
                 .setRefused(refusal.toBuilder().setExpiredGrantEpochMillis(12346L))
                 .build())) {
-      assertThatThrownBy(() ->
-              OrdinaryDevPreseededAssignmentWire.terminal(grant, canonical, request, wrong))
+      assertThatThrownBy(
+              () -> OrdinaryDevPreseededAssignmentWire.terminal(grant, canonical, request, wrong))
           .isInstanceOf(IllegalArgumentException.class);
     }
   }

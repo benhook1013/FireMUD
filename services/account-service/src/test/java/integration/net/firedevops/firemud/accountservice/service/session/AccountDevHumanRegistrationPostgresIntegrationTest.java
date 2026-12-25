@@ -168,7 +168,10 @@ class AccountDevHumanRegistrationPostgresIntegrationTest {
     UUID operation = UUID.randomUUID();
     UUID account = register(operation, "walker", "walker@example.invalid", SECRET);
     String replaced = Argon2Factory.create().hash(1, 1024, 1, "replaced".toCharArray());
+    // Only the row a reset leaves behind matters here; the reset owner has its own tests.
+    dsl.execute("ALTER TABLE accounts DISABLE TRIGGER USER");
     dsl.execute("UPDATE accounts SET password_hash = ? WHERE account_uuid = ?", replaced, account);
+    dsl.execute("ALTER TABLE accounts ENABLE TRIGGER USER");
 
     assertThat(register(operation, "walker", "Walker@example.invalid", SECRET)).isEqualTo(account);
     for (Callable<UUID> other :

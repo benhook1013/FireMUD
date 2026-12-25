@@ -313,9 +313,9 @@ public class AccountServiceImpl implements AccountService {
   /**
    * {@link #createAccount} for a caller that owns an enrollment ID: the same verifier, uniqueness,
    * unverified email and audit, plus the certified restriction results that every protected sign-in
-   * reads. A repeat must present the original details and returns the original account. The password
-   * is one of those details only until it is replaced: the original verifier is not kept, so a repeat
-   * after a password reset returns the original account without checking the password.
+   * reads. A repeat must present the original details and returns the original account. The
+   * password is one of those details only until it is replaced: the original verifier is not kept,
+   * so a repeat after a password reset returns the original account without checking the password.
    */
   @Transactional(propagation = Propagation.MANDATORY)
   public UUID registerFreshEnrollment(
