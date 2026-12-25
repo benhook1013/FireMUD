@@ -158,7 +158,7 @@ if "actions: read" not in resolver or any(value in resolver for value in ["actio
     raise SystemExit("source resolver must be no-checkout and read-only")
 if "workflow_dispatch:" in workflow or "types: [pr-runtime-image-publication]" not in workflow:
     raise SystemExit("publisher handoff must retain default-branch repository dispatch")
-for job in ["pr-local-smoke", "pr-controller-smoke"]:
+for job in ["pr-smoke-images", "pr-local-smoke", "pr-controller-smoke"]:
     section = re.split(r"\n  [a-z][a-z-]*:", runtime_workflow.split("  " + job + ":\n", 1)[1], maxsplit=1)[0]
     if "contents: read" not in section or "contents: write" in section or "packages: write" in section:
         raise SystemExit("PR source jobs must remain read-only")
@@ -866,7 +866,7 @@ import yaml
 root, fixture = map(Path, sys.argv[1:3])
 merge_sha, feature_base_sha = sys.argv[3:5]
 workflow = yaml.load((root / ".github/workflows/runtime-images.yml").read_text(), Loader=yaml.BaseLoader)
-job = workflow["jobs"]["pr-local-smoke"]
+job = workflow["jobs"]["pr-smoke-images"]
 assert job["permissions"] == {"contents": "read"}
 gradle_setup = [step for step in job["steps"] if step.get("uses", "").startswith("gradle/actions/setup-gradle@")]
 assert len(gradle_setup) == 1 and gradle_setup[0]["with"]["cache-read-only"] == "true"
@@ -878,7 +878,7 @@ evidence = next(step for step in job["steps"] if step.get("name") == "Retain run
 assert evidence["if"] == "${{ failure() && steps.runtime-images-build.outcome == 'failure' }}"
 assert evidence["continue-on-error"] == "true"
 assert re.fullmatch(r"actions/upload-artifact@[0-9a-f]{40}", evidence["uses"])
-assert evidence["with"]["name"] == "runtime-bootjar-compile-failure-${{ matrix.transport }}-${{ github.run_id }}-attempt-${{ github.run_attempt }}"
+assert evidence["with"]["name"] == "runtime-bootjar-compile-failure-${{ github.run_id }}-attempt-${{ github.run_attempt }}"
 assert "steps.runtime-images-build.outputs.runtime_compile_failure_path" in evidence["with"]["path"]
 assert evidence["with"]["if-no-files-found"] == "warn"
 assert evidence["with"]["retention-days"] == "3"

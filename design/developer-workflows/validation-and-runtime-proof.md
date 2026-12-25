@@ -49,7 +49,7 @@ SIGKILL, WSL shutdown, unresponsive Docker, and cleanup exceeding the cancellati
 
 ## PR Smoke
 
-PR Smoke runs the real `LOGIN`, `PLAY` and `LOOK` through the installed services, once over Telnet and once over WebSocket. Each transport is its own job: it builds the PR's images, installs them in a temporary Kind cluster, plays, and then proves its cleanup. Telnet enters through the public Telnet listener. WebSocket connects straight to Game Session as the run's fixture, so it does not cover the browser's public route through Gateway. Both must pass. Preview images are published only after that. The jobs run `run_installed_smoke.py --transport <telnet|websocket>`; [`play-proof.sh`](../../dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh) runs the same proof locally.
+PR Smoke runs the real `LOGIN`, `PLAY` and `LOOK` through the installed services, once over Telnet and once over WebSocket. One job builds the PR's images. Each transport is then its own job: it loads that same set, installs it in a temporary Kind cluster, plays, and then proves its cleanup. Telnet enters through the public Telnet listener. WebSocket connects straight to Game Session as the run's fixture, so it does not cover the browser's public route through Gateway. Both must pass. Preview images are published only after that, and they are the images both transports tested. The jobs run `run_installed_smoke.py --transport <telnet|websocket>`; [`play-proof.sh`](../../dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh) runs the same proof locally.
 
 When it runs, for a change that affects the running services:
 
