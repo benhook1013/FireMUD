@@ -6,9 +6,7 @@ import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.GrpcPreseededAssignmentOperationClient;
 import net.firedevops.firemud.common.authoring.PreseededAssignmentOperationCodec.Result;
-import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec.Identity;
 import net.firedevops.firemud.gamesession.client.OrdinaryDevPreseededAssignmentClient;
-import net.firedevops.firemud.gamesession.dto.CanonicalPublishedPlayerRoute;
 import net.firedevops.firemud.gamesession.service.CanonicalPlayerRouteReadService;
 import net.firedevops.firemud.gamesession.service.CanonicalPublishedPlayerRouteReadService;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -49,7 +47,7 @@ public final class OrdinaryDevAssignmentOperatorOwner {
     // A settled receipt is final, so later changes to the realm or its instance don't matter.
     if (before.outcome() == DevOperatorCustody.Outcome.COMMITTED) return before;
     if (before.outcome() != DevOperatorCustody.Outcome.HELD) throw unavailable();
-    var source = source(before);
+    requireCurrentTarget(before);
     var assigned = entity.assign(before.request());
     var settled = account.read(operation);
     if (settled.outcome() != DevOperatorCustody.Outcome.COMMITTED
@@ -57,14 +55,12 @@ public final class OrdinaryDevAssignmentOperatorOwner {
         || !before.request().equals(settled.request())
         || !before.grantDigest().equals(settled.grantDigest())
         || before.validBeforeEpochMillis() != settled.validBeforeEpochMillis()
-        || !assigned.getCharacterUuid().equals(settled.receipt().getCharacterUuid())
-        || !source.equals(source(settled))) throw unavailable();
+        || !assigned.getCharacterUuid().equals(settled.receipt().getCharacterUuid()))
+      throw unavailable();
     return settled;
   }
 
-  private record Current(CanonicalPublishedPlayerRoute published, Identity registration) {}
-
-  private Current source(Result operation) {
+  private void requireCurrentTarget(Result operation) {
     var request = operation.request();
     var expected = request.getExpectedTarget();
     var target = routes.readCurrentTarget(operation.action().tenantId());
@@ -89,10 +85,9 @@ public final class OrdinaryDevAssignmentOperatorOwner {
             .equals(policy.policySetEvidence().publishedReleaseBundleRef())) {
       throw unavailable();
     }
-    var registration = world.requireServing(target);
+    world.requireServing(target);
     if (!target.equals(routes.readCurrentTarget(target))
         || !policy.equals(published.readCurrent(target))) throw unavailable();
-    return new Current(policy, registration.identity());
   }
 
   private static IllegalStateException unavailable() {
