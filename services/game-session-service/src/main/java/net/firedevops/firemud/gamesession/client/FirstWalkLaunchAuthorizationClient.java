@@ -4,6 +4,7 @@ import io.grpc.ManagedChannel;
 import java.io.IOException;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.account.v1.AuthorizeFirstWalkLaunchRequest;
 import net.firedevops.firemud.account.v1.FirstWalkLaunchAuthorizationServiceGrpc;
@@ -27,6 +28,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public final class FirstWalkLaunchAuthorizationClient
     extends AbstractReloadingBlockingGrpcClient<FirstWalkLaunchAuthorizationServiceBlockingStub> {
   private static final String ACCOUNT = "spiffe://firemud/ns/playable-dev/sa/account-service";
+  private static final String CLIENT_UNAVAILABLE = "Launch authorization client is not initialized";
   private static final long CALL_DEADLINE_SECONDS = 10L;
   private static final int MAX_RESPONSE_BYTES =
       StartSessionPostAuthorizationExecutionTuple.MAX_CANONICAL_TUPLE_BYTES
@@ -67,18 +69,18 @@ public final class FirstWalkLaunchAuthorizationClient
   }
 
   public void init() throws SSLException, IOException {
-    initReloadingClient();
+    initOnce("Launch authorization client is closed", CLIENT_UNAVAILABLE);
   }
 
   public Authorization authorize(UUID operatorOperationId) {
     String operation = operatorOperationId.toString();
     var response =
-        requireStub()
-            .authorizeFirstWalkLaunch(
+        call(client ->
+            client.authorizeFirstWalkLaunch(
                 AuthorizeFirstWalkLaunchRequest.newBuilder()
                     .setSchemaVersion(1)
                     .setOperatorOperationId(operation)
-                    .build());
+                    .build()));
     if (response.getSchemaVersion() != 1
         || !response.getUnknownFields().asMap().isEmpty()
         || !operation.equals(response.getOperatorOperationId())) throw invalid();
@@ -102,28 +104,27 @@ public final class FirstWalkLaunchAuthorizationClient
   public String settle(UUID operatorOperationId) {
     String operation = operatorOperationId.toString();
     var response =
-        requireStub()
-            .settleFirstWalkLaunch(
+        call(client ->
+            client.settleFirstWalkLaunch(
                 SettleFirstWalkLaunchRequest.newBuilder()
                     .setSchemaVersion(1)
                     .setOperatorOperationId(operation)
-                    .build());
+                    .build()));
     if (response.getSchemaVersion() != 1
         || !response.getUnknownFields().asMap().isEmpty()
         || !operation.equals(response.getOperatorOperationId())) throw invalid();
     return response.getReceiptDigest();
   }
 
-  private FirstWalkLaunchAuthorizationServiceBlockingStub requireStub() {
+  /** Keeps the current TLS generation open until the call ends. */
+  private <R> R call(Function<FirstWalkLaunchAuthorizationServiceBlockingStub, R> rpc) {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw new IllegalStateException("Launch authorization must run outside a transaction");
     }
-    var current = stub();
-    if (current == null) {
-      throw new IllegalStateException("Launch authorization client is not initialized");
-    }
-    return current.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
+    return withPublishedInitializedStub(
+        CLIENT_UNAVAILABLE,
+        client -> rpc.apply(client.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
   }
 
   @Override
