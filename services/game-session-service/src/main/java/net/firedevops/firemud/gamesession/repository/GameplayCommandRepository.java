@@ -24,6 +24,7 @@ import org.jooq.Field;
 import org.jooq.Record;
 import org.jooq.Select;
 import org.jooq.SelectFieldOrAsterisk;
+import org.jooq.conf.SettingsTools;
 import org.jooq.impl.DSL;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
@@ -50,6 +51,12 @@ public class GameplayCommandRepository {
 
   public GameplayCommandRepository(DSLContext dsl) {
     this.dsl = dsl;
+  }
+
+  /** The same repository for a caller that must not wait longer than this for one statement. */
+  GameplayCommandRepository withStatementTimeout(int seconds) {
+    var settings = SettingsTools.clone(dsl.settings()).withQueryTimeout(seconds);
+    return new GameplayCommandRepository(DSL.using(dsl.configuration().derive(settings)));
   }
 
   public Optional<GameplayCommand> findByTenantIdAndGameInstanceIdAndCommandId(

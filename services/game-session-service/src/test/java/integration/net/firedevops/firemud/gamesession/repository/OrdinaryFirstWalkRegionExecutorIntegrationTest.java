@@ -34,6 +34,7 @@ import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootReposi
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
 import org.awaitility.Awaitility;
+import org.jooq.exception.DataAccessException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -174,6 +175,24 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
       assertThatThrownBy(() -> owner.move(admission, target, move("north"), () -> true))
           .hasStackTraceContaining("exact active original NEW final receipt");
     }
+  }
+
+  @Test
+  void aStalledDatabaseReleasesThePlayersCommand() {
+    var owner = commandOwner(region -> true, Duration.ofSeconds(5));
+    var admission = admission();
+    var target = target();
+    fixture
+        .dsl()
+        .transaction(stalled -> {
+          stalled.dsl().execute("LOCK TABLE gameplay_command IN ACCESS EXCLUSIVE MODE");
+          long started = System.nanoTime();
+          assertThatThrownBy(() -> owner.move(admission, target, move("north"), () -> true))
+              .isInstanceOf(DataAccessException.class);
+          assertThat(Duration.ofNanos(System.nanoTime() - started))
+              .isLessThan(Duration.ofSeconds(10));
+        });
+    assertThat(commands.hasUnsettledCanonicalMove(admission.originalTransitionId())).isFalse();
   }
 
   /** World fails briefly after the move is durably staged and before anything was sent. */

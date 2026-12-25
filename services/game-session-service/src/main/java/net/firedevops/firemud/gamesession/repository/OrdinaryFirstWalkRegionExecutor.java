@@ -29,6 +29,7 @@ import org.slf4j.LoggerFactory;
 final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(OrdinaryFirstWalkRegionExecutor.class);
   private static final String NAMESPACE = "playable-dev";
+  private static final int STATEMENT_SECONDS = 2;
   // A command that keeps failing before anything selected it must not block the whole region.
   private static final int MAX_UNSELECTED_ATTEMPTS = 3;
   // One movement operation is bounded to five seconds; allow it to finish before interrupting it.
@@ -84,7 +85,7 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
     this.receiving = Objects.requireNonNull(receiving);
     this.recovery = Objects.requireNonNull(recovery);
     this.batches = Objects.requireNonNull(batches);
-    this.commands = Objects.requireNonNull(commands);
+    this.commands = commands.withStatementTimeout(STATEMENT_SECONDS);
     this.parser = Objects.requireNonNull(parser);
     this.requireRegistration = Objects.requireNonNull(requireRegistration);
     this.idleWait = Objects.requireNonNull(idleWait);
