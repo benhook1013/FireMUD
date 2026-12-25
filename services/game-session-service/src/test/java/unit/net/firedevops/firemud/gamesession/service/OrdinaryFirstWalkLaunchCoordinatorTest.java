@@ -21,6 +21,7 @@ import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecu
 import net.firedevops.firemud.gamesession.client.FirstWalkLaunchAuthorizationClient.Authorization;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository.AttemptClaim;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository.AttemptSnapshot;
+import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerBootstrap.Open;
 import net.firedevops.firemud.gamesession.service.GameSessionStartSessionOperatorAuthorizationCoordinator.AuthorizationResult;
 import net.firedevops.firemud.gamesession.service.GameSessionStartSessionOperatorAuthorizationCoordinator.Progress;
 import net.firedevops.firemud.gamesession.service.OrdinaryFirstWalkLaunchCoordinator.Steps;
@@ -32,6 +33,7 @@ class OrdinaryFirstWalkLaunchCoordinatorTest {
   private final OrdinaryFirstWalkLaunchRequest request = request();
   private final UUID operation = request.operatorOperationId();
   private final OrdinaryFirstWalkLaunchResult receipt = receipt(request.digest());
+  private final Open issuer = new Open(null, DIGEST, "1");
   private final AttemptClaim claim =
       new AttemptClaim(
           "playable-dev",
@@ -48,20 +50,23 @@ class OrdinaryFirstWalkLaunchCoordinatorTest {
       new OrdinaryFirstWalkLaunchCoordinator(steps);
 
   @Test
-  void firstCallAuthorizesRedeemsLaunchesAndSettlesInThatOrder() {
+  void firstCallAuthorizesRedeemsLaunchesSettlesAndOpensInThatOrder() {
     redeemed(Progress.ACCOUNT_PROJECTION_ATTACHED);
     when(steps.launch(claim, request)).thenReturn(receipt);
     when(steps.settle(operation)).thenReturn(receipt.digest());
+    when(steps.openIssuer(request, receipt)).thenReturn(issuer);
 
     var launched = coordinator.launch(operation);
 
-    assertThat(launched).isEqualTo(receipt);
+    assertThat(launched.receipt()).isEqualTo(receipt);
+    assertThat(launched.issuer()).isEqualTo(issuer);
     var order = inOrder(steps);
     order.verify(steps).retained(operation);
     order.verify(steps).authorize(operation);
     order.verify(steps).redeem(authorization);
     order.verify(steps).launch(claim, request);
     order.verify(steps).settle(operation);
+    order.verify(steps).openIssuer(request, receipt);
     order.verifyNoMoreInteractions();
   }
 
@@ -70,6 +75,7 @@ class OrdinaryFirstWalkLaunchCoordinatorTest {
     when(steps.retained(operation)).thenReturn(request);
     when(steps.continueRetained(request)).thenReturn(receipt);
     when(steps.settle(operation)).thenReturn(receipt.digest());
+    when(steps.openIssuer(request, receipt)).thenReturn(issuer);
 
     assertThat(coordinator.launch(operation)).isEqualTo(coordinator.launch(operation));
 
@@ -92,7 +98,7 @@ class OrdinaryFirstWalkLaunchCoordinatorTest {
   }
 
   @Test
-  void anotherReceiptOrSettlementIsRefused() {
+  void anotherReceiptOrSettlementNeverOpensTheIssuer() {
     when(steps.retained(operation)).thenReturn(request);
     when(steps.continueRetained(request)).thenReturn(receipt(DIGEST));
     assertThatThrownBy(() -> coordinator.launch(operation))
@@ -102,6 +108,7 @@ class OrdinaryFirstWalkLaunchCoordinatorTest {
     when(steps.continueRetained(request)).thenReturn(receipt);
     when(steps.settle(operation)).thenReturn(DIGEST);
     assertThatThrownBy(() -> coordinator.launch(operation)).hasMessageContaining("another receipt");
+    verify(steps, never()).openIssuer(any(), any());
   }
 
   @Test
@@ -120,7 +127,7 @@ class OrdinaryFirstWalkLaunchCoordinatorTest {
     when(steps.retained(operation))
         .thenAnswer(ignored -> {
           entered.countDown();
-          release.await(10, TimeUnit.SECONDS);
+          assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
           throw new IllegalStateException("first call stopped");
         });
     try (var executor = Executors.newSingleThreadExecutor()) {

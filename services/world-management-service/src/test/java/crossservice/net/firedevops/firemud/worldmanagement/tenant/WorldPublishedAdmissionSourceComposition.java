@@ -30,6 +30,7 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.publication.PublishedRealmEntryPolicyEvidence;
 import net.firedevops.firemud.common.publication.PublishedRealmEntryPolicyReadGrpcCodec;
 import net.firedevops.firemud.common.publication.PublishedRealmEntryPolicySetEvidence;
+import net.firedevops.firemud.common.world.GrpcFirstWalkInstanceSourceClient;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleClient;
 import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesRequest;
 import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesResponse;
@@ -62,6 +63,38 @@ final class WorldPublishedAdmissionSourceComposition {
           originalAccount,
       ServiceEndpointsProperties worldEndpoints,
       CommonGrpcClientProperties worldTls)
+      throws Exception {
+    exercise(
+        root,
+        gs,
+        gsTransactions,
+        redisHost,
+        redisPort,
+        target,
+        account,
+        originalAccount,
+        worldEndpoints,
+        worldTls,
+        false);
+  }
+
+  /**
+   * @param firstWalk whether Game Session answers with its ordinary first-walk receiver, which
+   *     reads World's registered instance, instead of the generic one
+   */
+  static void exercise(
+      Path root,
+      DSLContext gs,
+      org.springframework.transaction.PlatformTransactionManager gsTransactions,
+      String redisHost,
+      int redisPort,
+      CanonicalPlayableTarget target,
+      UUID account,
+      net.firedevops.firemud.accountservice.service.session.AccountControlUiOriginalOrderFixture
+          originalAccount,
+      ServiceEndpointsProperties worldEndpoints,
+      CommonGrpcClientProperties worldTls,
+      boolean firstWalk)
       throws Exception {
     assertThat(target.characterCreationPolicy()).isEqualTo("PRESEEDED_ONLY");
     var publication =
@@ -150,15 +183,21 @@ final class WorldPublishedAdmissionSourceComposition {
                   namespace);
           var worldClient =
               new WorldCanonicalInstanceLifecycleClient(
-                  worldEndpoints, worldTls, channels, namespace)) {
+                  worldEndpoints, worldTls, channels, namespace);
+          var firstWalkClient =
+              new GrpcFirstWalkInstanceSourceClient(worldEndpoints, worldTls, channels)) {
         policyClient.init();
-        worldClient.init();
+        if (firstWalk) firstWalkClient.init();
+        else worldClient.init();
         Server receiver =
             server(
                 pki,
                 "gs-server",
-                CanonicalPublishedAdmissionActualOwnerCompositionFixture.receiver(
-                    gs, namespace, policyClient, worldClient));
+                firstWalk
+                    ? CanonicalPublishedAdmissionActualOwnerCompositionFixture.firstWalkReceiver(
+                        gs, policyClient, firstWalkClient)
+                    : CanonicalPublishedAdmissionActualOwnerCompositionFixture.receiver(
+                        gs, namespace, policyClient, worldClient));
         try (var receiverLifetime = stopOnClose(receiver)) {
           endpoints.setGameSessionService("localhost:" + receiver.getPort());
           try (var accountClient =

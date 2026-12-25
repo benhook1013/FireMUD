@@ -425,6 +425,36 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     }
   }
 
+  /**
+   * The launched instance is the one a new player logs in to and joins. Game Session, World and
+   * Account answer from their own stores; public ingress, DEMO policy and the published policy's
+   * server are controlled, and no character is played.
+   */
+  @Test
+  void aNewPlayerLogsInAndJoinsTheLaunchedWorldAlsoAfterARestart() throws Exception {
+    try (var launch = new Composition(temporary, new LossyChannels())) {
+      var launched = launch.owner().launch(launch.claim, launch.request);
+      launch.assertCommitted(launched);
+      launch.restartGameSession();
+      launch.issuer.settleFirstWalkLaunch(launched);
+      var target = launch.currentTarget();
+      assertThat(target.canonicalGameInstanceId()).isEqualTo(launched.gameInstanceId());
+      assertThat(target.pointerVersion()).isEqualTo(1L);
+      WorldPublishedAdmissionSourceComposition.exercise(
+          launch.directory,
+          launch.gameSession.dsl(),
+          launch.gameSession.manager(),
+          REDIS.getHost(),
+          REDIS.getMappedPort(6379),
+          target,
+          launch.issuer.creatorAccountId(),
+          launch.account,
+          launch.endpoints.worldRegistration(),
+          launch.client(GAME_SESSION),
+          true);
+    }
+  }
+
   private static long count(Database database, String table) {
     return database.dsl().fetchSingle("SELECT count(*) FROM " + table).get(0, Long.class);
   }
