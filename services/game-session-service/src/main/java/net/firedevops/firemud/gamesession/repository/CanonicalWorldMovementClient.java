@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.AbstractReloadingBlockingGrpcClient;
@@ -77,7 +78,10 @@ final class CanonicalWorldMovementClient
             .build();
     final CanonicalWorldMovementRoute response;
     try {
-      response = call(deadline).withMaxOutboundMessageSize(16 * 1024).readMovementRoute(request);
+      response =
+          call(
+              deadline,
+              stub -> stub.withMaxOutboundMessageSize(16 * 1024).readMovementRoute(request));
     } catch (StatusRuntimeException unavailable) {
       if (unavailable.getStatus().getCode() != Status.Code.NOT_FOUND) throw unavailable;
       return Optional.empty();
@@ -105,9 +109,9 @@ final class CanonicalWorldMovementClient
   }
 
   Optional<WorldReceipt> readReceipt(RetainedMove move, OperationDeadline deadline) {
-    var stub = call(deadline);
     try {
-      return Optional.of(receipt(move, stub.readMovementReceipt(request(move))));
+      return Optional.of(
+          receipt(move, call(deadline, stub -> stub.readMovementReceipt(request(move)))));
     } catch (StatusRuntimeException unavailable) {
       if (unavailable.getStatus().getCode() != Status.Code.NOT_FOUND) throw unavailable;
       return Optional.empty();
@@ -120,24 +124,28 @@ final class CanonicalWorldMovementClient
   }
 
   WorldReceipt commit(RetainedMove move, OperationDeadline deadline) {
-    return receipt(move, call(deadline).commitMovement(request(move)));
+    return receipt(move, call(deadline, stub -> stub.commitMovement(request(move))));
   }
 
-  private CanonicalPlayerMovementServiceBlockingStub call(OperationDeadline deadline) {
+  private <T> T call(
+      OperationDeadline deadline, Function<CanonicalPlayerMovementServiceBlockingStub, T> rpc) {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw new IllegalStateException(
           "World movement requires no ambient Game Session transaction");
     }
-    var stub =
-        requireInitializedStub("World movement is unavailable")
-            .withMaxOutboundMessageSize(2048)
-            .withMaxInboundMessageSize(1024);
-    if (deadline == null) return stub.withDeadlineAfter(10, TimeUnit.SECONDS);
-    if (deadline.isExpired())
-      throw new IllegalStateException("Movement operation deadline expired");
-    return stub.withDeadline(
-        OperationDeadline.capGrpcDeadline(deadline.toGrpcDeadline(), 10, TimeUnit.SECONDS));
+    return withPublishedInitializedStub(
+        "World movement is unavailable",
+        selected -> {
+          var stub = selected.withMaxOutboundMessageSize(2048).withMaxInboundMessageSize(1024);
+          if (deadline == null) return rpc.apply(stub.withDeadlineAfter(10, TimeUnit.SECONDS));
+          if (deadline.isExpired())
+            throw new IllegalStateException("Movement operation deadline expired");
+          return rpc.apply(
+              stub.withDeadline(
+                  OperationDeadline.capGrpcDeadline(
+                      deadline.toGrpcDeadline(), 10, TimeUnit.SECONDS)));
+        });
   }
 
   private static CanonicalMovementDispatch request(RetainedMove move) {

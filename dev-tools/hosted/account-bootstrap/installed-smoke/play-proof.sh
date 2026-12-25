@@ -63,6 +63,12 @@ elif [[ ${#docker_cmd[@]} -ne 3 || ${docker_cmd[1]} != --host ||
         ${docker_cmd[2]} != unix:///var/run/docker.sock ]]; then
     fail "Docker must use unix:///var/run/docker.sock"
 fi
+# Resolve the selected executable before adding a Docker name for child
+# processes. Keep the absolute path for this script's own commands too.
+docker_executable=$(type -P -- "${docker_cmd[0]}") || fail "selected Docker executable is unavailable"
+docker_executable=$(realpath -ms -- "$docker_executable") || fail "cannot resolve selected Docker executable"
+[[ -f $docker_executable && -x $docker_executable ]] || fail "selected Docker executable is unavailable"
+docker_cmd[0]=$docker_executable
 # Context selection must not divert child Docker/Kind calls from the same daemon.
 unset DOCKER_CONTEXT
 export DOCKER_HOST=unix:///var/run/docker.sock
@@ -81,6 +87,17 @@ require_output_directory() {
             fail "RUN_DIR must be outside the checkout or an ignored directory"
         fi
     fi
+}
+
+# Python helpers and Kind invoke "docker" from PATH. A private temporary
+# launcher preserves the selected executable even if its basename is not
+# docker, without relying on a pre-existing PATH entry or changing the daemon.
+install_docker_path() {
+    docker_path_dir=$(mktemp -d -- "$run_directory/.docker-path.XXXXXX") || fail "cannot create Docker launcher directory"
+    trap 'rm -f -- "$docker_path_dir/docker" || true; rmdir -- "$docker_path_dir" || true' EXIT
+    printf '#!/bin/bash\nexec %q "$@"\n' "$docker_executable" > "$docker_path_dir/docker"
+    chmod 700 "$docker_path_dir/docker"
+    export PATH="$docker_path_dir:$PATH"
 }
 
 clean_head() {
@@ -115,6 +132,7 @@ build() {
     install -d -m 700 "$run_directory" "$run_directory/tmp" "$run_directory/docker-client"
     printf '{}\n' > "$run_directory/docker-client/config.json"
     export TMPDIR="$run_directory/tmp" DOCKER_CONFIG="$run_directory/docker-client"
+    install_docker_path
     printf 'Building player proof images for %s\n' "$head"
     gradle=(bash dev-tools/validation/run-locked-gradle.sh --no-daemon --no-configuration-cache
         "--max-workers=${FIREMUD_PLAY_GRADLE_WORKERS:-1}" -Dorg.gradle.jvmargs=-Xmx2560m -PincludeLoadTesting=false)
@@ -169,6 +187,7 @@ run() {
     check_build "$head"
     : "${FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON:?set FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON}"
     export TMPDIR="$run_directory/tmp" DOCKER_CONFIG="$run_directory/docker-client"
+    install_docker_path
     kind="$tools/bin/kind-0.33.0"
     version=$(sed -n 's/^KIND_NODE_IMAGE_VERSION=//p' config/workflow-tool-versions.env)
     digest=$(sed -n 's/^KIND_NODE_IMAGE_DIGEST=//p' config/workflow-tool-versions.env)

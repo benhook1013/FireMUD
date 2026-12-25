@@ -505,15 +505,17 @@ class AuthenticatedDirectTextSessionsTest {
 
   enum EntitlementRefusal {
     FRESH_DENIED,
-    RETAINED_DENIED,
+    RETRY_DENIED,
+    INITIAL_DENIED,
+    CANDIDATE_DENIED,
     FRESH_WRONG_SOURCE,
     FRESH_UNAVAILABLE
   }
 
   @ParameterizedTest
   @EnumSource(EntitlementRefusal.class)
-  void onlyFreshDefinitiveFixtureEntitlementDenialReleasesAttempt(EntitlementRefusal refusal)
-      throws Exception {
+  void onlyDefinitiveFixtureEntitlementDenialBeforeAnyPossibleEffectReleasesAttempt(
+      EntitlementRefusal refusal) throws Exception {
     var socket = socket();
     sessions.open(socket);
     var first = fixture();
@@ -528,8 +530,6 @@ class AuthenticatedDirectTextSessionsTest {
         new AuthenticatedDirectTextSessions.JoinedFixture(
             selection, CanonicalInitialPlayerLocationRequest.getDefaultInstance());
     connection.joinedFixture = join;
-    var prior =
-        refusal == EntitlementRefusal.RETAINED_DENIED ? connection.fixtureAttempt(join) : null;
     var selections = mock(DirectTextWorldSelectionService.class);
     when(selections.resolve(connection.menu, "demo")).thenReturn(Optional.of(target));
     var placements = mock(InstalledFixtureActorPlacement.class);
@@ -542,13 +542,27 @@ class AuthenticatedDirectTextSessionsTest {
         .thenReturn(refusal != EntitlementRefusal.FRESH_WRONG_SOURCE);
     when(evidence.membershipSource()).thenReturn(membership);
     when(membership.gameplayAdmissionAllowed()).thenReturn(true);
-    when(evidence.fields())
-        .thenReturn(Map.of("gameplayAvailable", true, "allowNewGameplayBindings", false));
     List<UUID> ids = new ArrayList<>();
+    boolean possibleEffect =
+        refusal == EntitlementRefusal.INITIAL_DENIED
+            || refusal == EntitlementRefusal.CANDIDATE_DENIED;
+    when(evidence.fields())
+        .thenAnswer(call ->
+            Map.of(
+                "gameplayAvailable",
+                true,
+                "allowNewGameplayBindings",
+                possibleEffect && ids.size() == 1));
+    if (refusal == EntitlementRefusal.CANDIDATE_DENIED) {
+      when(initial.verifyOrInitialize(any(), any(), any(), any())).thenReturn(true);
+      when(provisional.install(any(), any(), any(), any(), any()))
+          .thenThrow(new IllegalStateException("candidate response lost"));
+    }
     when(entitlements.read(any(), any(), any(), any(), any(), any()))
         .thenAnswer(call -> {
           ids.add(call.getArgument(3, UUID.class));
-          if (refusal == EntitlementRefusal.FRESH_UNAVAILABLE)
+          if (refusal == EntitlementRefusal.FRESH_UNAVAILABLE
+              || (refusal == EntitlementRefusal.RETRY_DENIED && ids.size() == 1))
             throw new IllegalStateException("unavailable");
           return evidence;
         });
@@ -580,28 +594,52 @@ class AuthenticatedDirectTextSessionsTest {
     var play = new TextCommand(TextCommandType.PLAY, List.of("demo"), "PLAY demo");
     var logout = new TextCommand(TextCommandType.LOGOUT, List.of(), "LOGOUT");
     try {
+      InstalledFixtureOriginalNewCandidate.Attempt prior = null;
       for (int index = 0; index < 2; index++) {
         var rejected = receiver.receive(socket, play).commandResult();
         assertThat(rejected.accepted()).isFalse();
         assertThat(rejected.errorCode())
             .isEqualTo(
                 refusal == EntitlementRefusal.FRESH_UNAVAILABLE
+                        || (index == 0
+                            && (refusal == EntitlementRefusal.RETRY_DENIED
+                                || refusal == EntitlementRefusal.CANDIDATE_DENIED))
                     ? "UNAVAILABLE"
-                    : "ENTITLEMENT_UNAVAILABLE");
+                    : index == 0 && refusal == EntitlementRefusal.INITIAL_DENIED
+                        ? "ADMISSION_UNAVAILABLE"
+                        : "ENTITLEMENT_UNAVAILABLE");
         assertThat(connection.joinedFixture).isSameAs(join);
         assertThat(connection.selectedScope).isSameAs(selection);
         assertThat(connection.admittedFixture).isNull();
-        assertThat(connection.hasFixtureAttempt())
-            .isEqualTo(refusal != EntitlementRefusal.FRESH_DENIED);
-        if (refusal == EntitlementRefusal.RETAINED_DENIED) {
-          assertThat(connection.fixtureAttempt(join)).isSameAs(prior);
+        boolean released =
+            refusal == EntitlementRefusal.FRESH_DENIED
+                || (index == 1 && refusal == EntitlementRefusal.RETRY_DENIED);
+        assertThat(connection.hasFixtureAttempt()).isEqualTo(!released);
+        if (!released) {
+          var retained = connection.fixtureAttempt(join);
+          if (index == 0) prior = retained;
+          else assertThat(retained).isSameAs(prior);
         }
       }
-      verifyNoInteractions(initial, provisional);
+      if (possibleEffect) {
+        verify(initial).verifyOrInitialize(any(), any(), any(), any());
+        if (refusal == EntitlementRefusal.CANDIDATE_DENIED) {
+          verify(provisional).install(any(), any(), any(), any(), any());
+        } else {
+          verifyNoInteractions(provisional);
+        }
+      } else {
+        verifyNoInteractions(initial, provisional);
+      }
       assertThat(ids).hasSize(2);
       var logoutResult = receiver.receive(socket, logout).commandResult();
-      if (refusal == EntitlementRefusal.FRESH_DENIED) {
-        assertThat(ids.get(0)).isNotEqualTo(ids.get(1));
+      if (refusal == EntitlementRefusal.FRESH_DENIED
+          || refusal == EntitlementRefusal.RETRY_DENIED) {
+        if (refusal == EntitlementRefusal.FRESH_DENIED) {
+          assertThat(ids.get(0)).isNotEqualTo(ids.get(1));
+        } else {
+          assertThat(ids.get(0)).isEqualTo(ids.get(1));
+        }
         assertThat(logoutResult.accepted()).isTrue();
         verify(first.cleanup()).abandonAndRetire(first.original());
       } else {
