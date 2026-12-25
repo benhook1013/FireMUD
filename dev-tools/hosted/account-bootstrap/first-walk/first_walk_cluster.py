@@ -291,11 +291,14 @@ class FirstWalkCluster:
         return self._run([*self.dock, "sh", "-c", f"test -d {_COPY} && echo yes || echo no"], None).strip() == "yes"
 
     def copy_back(self):
-        """Only what is inside each volume's directory changes: the directories themselves belong to the volumes."""
+        """Files are replaced and directories stay. Game Session knows Coordination's store by its directories."""
         for name in layout.BACKING:
             live = f"{layout.NODE_DATA}/{name}"
-            self.change_node("sh", "-ceu", f"find {live} -mindepth 1 -delete; cp -a {_COPY}/{name}/. {live}/; sync",
-                             timeout=600)
+            self.change_node("sh", "-ceu", (
+                f"find {live} -mindepth 1 ! -type d -delete; cp -a {_COPY}/{name}/. {live}/; "
+                # A directory that only the failed version made is empty now.
+                f"cd {live}; find . -mindepth 1 -depth -type d | while IFS= read -r part; do "
+                f'[ -d "{_COPY}/{name}/$part" ] || rmdir "$part"; done; sync'), timeout=600)
 
     def save_copy(self, path):
         """Write the copy to a new private file on this machine."""
