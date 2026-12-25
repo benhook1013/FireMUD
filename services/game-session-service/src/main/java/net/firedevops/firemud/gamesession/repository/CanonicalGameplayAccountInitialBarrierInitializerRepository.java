@@ -26,8 +26,9 @@ import tools.jackson.databind.json.JsonMapper;
  * Unregistered SQL owner for a single original-attempt INITIAL account barrier target.
  *
  * <p>This owner serializes with account-wide acquisition through inventory-clock then existing
- * account-control locks. Only the explicitly composed pristine installed fixture may materialize a
- * previously absent account control.
+ * account-control locks. An absent account control is no source by itself. Two compositions may
+ * establish it at epoch zero: the pristine installed fixture, and the first walk for an account
+ * that has never held a binding, index obligation or coverage operation here.
  */
 final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
   private static final String CONTROL = "game_session_canonical_account_coverage_control";
@@ -41,32 +42,46 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
 
   private final DSLContext dsl;
   private final Clock clock;
-  private final boolean installedFixtureBirth;
+  private final AccountControlBirth birth;
+
+  private enum AccountControlBirth {
+    NONE,
+    PRISTINE_FIXTURE,
+    FIRST_ENTRY
+  }
 
   CanonicalGameplayAccountInitialBarrierInitializerRepository(DSLContext dsl) {
     this(dsl, Clock.systemUTC());
   }
 
   CanonicalGameplayAccountInitialBarrierInitializerRepository(DSLContext dsl, Clock clock) {
-    this(dsl, clock, false);
+    this(dsl, clock, AccountControlBirth.NONE);
   }
 
   private CanonicalGameplayAccountInitialBarrierInitializerRepository(
-      DSLContext dsl, Clock clock, boolean installedFixtureBirth) {
+      DSLContext dsl, Clock clock, AccountControlBirth birth) {
     this.dsl = Objects.requireNonNull(dsl, "dsl");
     this.clock = Objects.requireNonNull(clock, "clock");
-    this.installedFixtureBirth = installedFixtureBirth;
+    this.birth = birth;
   }
 
   static CanonicalGameplayAccountInitialBarrierInitializerRepository forInstalledFixture(
       DSLContext dsl, Clock clock) {
-    return new CanonicalGameplayAccountInitialBarrierInitializerRepository(dsl, clock, true);
+    return new CanonicalGameplayAccountInitialBarrierInitializerRepository(
+        dsl, clock, AccountControlBirth.PRISTINE_FIXTURE);
+  }
+
+  /** The ordinary first walk, where a new player's first PLAY establishes the account control. */
+  static CanonicalGameplayAccountInitialBarrierInitializerRepository forFirstWalk(
+      DSLContext dsl, Clock clock) {
+    return new CanonicalGameplayAccountInitialBarrierInitializerRepository(
+        dsl, clock, AccountControlBirth.FIRST_ENTRY);
   }
 
   CanonicalGameplayAccountInitialBarrierInitializerRepository forBudget(
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     return new CanonicalGameplayAccountInitialBarrierInitializerRepository(
-        budget.sql(dsl), clock, installedFixtureBirth);
+        budget.sql(dsl), clock, birth);
   }
 
   /**
@@ -91,9 +106,8 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
       BigInteger inventoryRevision = lockInventoryRevision(transaction);
-      if (installedFixtureBirth) {
-        prepareInstalledFixtureAccountControl(
-            transaction, inventoryRevision, accountEvidence.accountId());
+      if (birth != AccountControlBirth.NONE) {
+        establishAccountControl(transaction, inventoryRevision, accountEvidence.accountId());
       }
       Record control = lockExistingControl(transaction, accountEvidence.accountId());
       AccountControlSource source = readNoActiveControl(control, accountEvidence.accountId());
@@ -115,7 +129,7 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
         requireSameCurrentSource(snapshot, source);
         return snapshot;
       }
-      if (installedFixtureBirth
+      if (birth == AccountControlBirth.PRISTINE_FIXTURE
           && hasRetainedTarget(
               transaction, accountEvidence.accountId(), tenantId, playableStateNamespaceId)) {
         throw conflict("Installed fixture cannot replace a retained INITIAL target");
@@ -169,7 +183,8 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     });
   }
 
-  private static void prepareInstalledFixtureAccountControl(
+  /** Under the inventory clock, which every writer of these histories holds as well. */
+  private void establishAccountControl(
       DSLContext transaction, BigInteger inventoryRevision, UUID accountId) {
     if (transaction.fetchOne(
             "SELECT account_id FROM " + CONTROL + " WHERE account_id = ?", accountId)
@@ -179,15 +194,29 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     var legacy =
         CanonicalGameplayBindingInventoryRepository.readVerifiedLegacyDisposition(
             transaction, inventoryRevision, true);
-    if (!legacy.canonicalInventoryRevision().equals(inventoryRevision)
-        || !Boolean.TRUE.equals(
-            transaction.fetchValue(
-                "SELECT NOT EXISTS (SELECT 1 FROM"
-                    + " game_session_canonical_gameplay_binding_inventory) AND NOT EXISTS (SELECT 1"
-                    + " FROM game_session_canonical_binding_transition) AND NOT EXISTS (SELECT 1"
-                    + " FROM game_session_canonical_account_coverage_control) AND NOT EXISTS"
-                    + " (SELECT 1 FROM game_session_canonical_account_coverage_operation)"))) {
-      throw conflict("Installed fixture no longer has a verified pristine account inventory");
+    if (birth == AccountControlBirth.PRISTINE_FIXTURE) {
+      if (!legacy.canonicalInventoryRevision().equals(inventoryRevision)
+          || !Boolean.TRUE.equals(
+              transaction.fetchValue(
+                  "SELECT NOT EXISTS (SELECT 1 FROM"
+                      + " game_session_canonical_gameplay_binding_inventory) AND NOT EXISTS (SELECT 1"
+                      + " FROM game_session_canonical_binding_transition) AND NOT EXISTS (SELECT 1"
+                      + " FROM game_session_canonical_account_coverage_control) AND NOT EXISTS"
+                      + " (SELECT 1 FROM game_session_canonical_account_coverage_operation)"))) {
+        throw conflict("Installed fixture no longer has a verified pristine account inventory");
+      }
+    } else if (!Boolean.TRUE.equals(
+        transaction.fetchValue(
+            "SELECT NOT EXISTS (SELECT 1 FROM game_session_canonical_gameplay_binding_inventory"
+                + " WHERE account_id = ?) AND NOT EXISTS (SELECT 1 FROM"
+                + " game_session_canonical_binding_account_index_obligation WHERE account_id = ?)"
+                + " AND NOT EXISTS"
+                + " (SELECT 1 FROM game_session_canonical_account_coverage_operation"
+                + " WHERE account_id = ?)",
+            accountId,
+            accountId,
+            accountId))) {
+      throw conflict("An account with gameplay history lacks its coverage control");
     }
     CanonicalGameplayBindingInventoryRepository.insertMissingAccountCoverageControl(
         transaction, accountId);
@@ -241,7 +270,7 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
   /** Fixture-only lookup of the unique actual target, including a current original pending row. */
   Optional<InitializerSnapshot> readInstalledFixtureTarget(
       UUID accountId, UUID tenantId, UUID playableStateNamespaceId) {
-    if (!installedFixtureBirth) throw conflict("Installed fixture target read is unavailable");
+    if (birth != AccountControlBirth.PRISTINE_FIXTURE) throw conflict("Installed fixture target read is unavailable");
     return readTarget(accountId, tenantId, playableStateNamespaceId, true);
   }
 
