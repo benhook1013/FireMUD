@@ -17,6 +17,7 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
@@ -54,6 +55,8 @@ public record WorldDraftStartLocationEvidence(
           "receiptDigest");
   private static final Set<String> ROOM_TEMPLATE_REF_FIELDS =
       Set.of("tenantId", "versionId", "roomTemplateId");
+  private static final RecentlyDecoded<RecentlyDecoded.Bytes, WorldDraftStartLocationEvidence>
+      RECENT = new RecentlyDecoded<>();
   private static final ObjectMapper JSON =
       JsonMapper.builder()
           .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
@@ -127,6 +130,10 @@ public record WorldDraftStartLocationEvidence(
    */
   public static WorldDraftStartLocationEvidence fromStored(byte[] stored) {
     Objects.requireNonNull(stored, "stored");
+    return RecentlyDecoded.bytes(RECENT, stored, () -> decodeStored(stored));
+  }
+
+  private static WorldDraftStartLocationEvidence decodeStored(byte[] stored) {
     try {
       String json =
           StandardCharsets.UTF_8

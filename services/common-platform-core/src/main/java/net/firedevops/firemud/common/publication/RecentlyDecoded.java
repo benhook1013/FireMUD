@@ -1,6 +1,6 @@
 package net.firedevops.firemud.common.publication;
 
-import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -28,10 +28,9 @@ public final class RecentlyDecoded<K, V> {
       };
 
   /** Decodes bytes, compared in full; large inputs are decoded every time. */
-  public static <V> V bytes(
-      RecentlyDecoded<ByteBuffer, V> recent, byte[] input, Supplier<V> decoder) {
+  public static <V> V bytes(RecentlyDecoded<Bytes, V> recent, byte[] input, Supplier<V> decoder) {
     if (input == null || input.length > MAX_REMEMBERED_BYTES) return decoder.get();
-    return recent.get(ByteBuffer.wrap(input.clone()), decoder);
+    return recent.get(new Bytes(input.clone()), decoder);
   }
 
   public V get(K input, Supplier<V> decoder) {
@@ -45,5 +44,27 @@ public final class RecentlyDecoded<K, V> {
       values.put(input, decoded);
     }
     return decoded;
+  }
+
+  /** Exact bytes. The hash is computed once because inputs run to hundreds of kilobytes. */
+  public static final class Bytes {
+    private final byte[] value;
+    private final int hash;
+
+    private Bytes(byte[] value) {
+      this.value = value;
+      this.hash = Arrays.hashCode(value);
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      return this == other
+          || (other instanceof Bytes that && hash == that.hash && Arrays.equals(value, that.value));
+    }
+
+    @Override
+    public int hashCode() {
+      return hash;
+    }
   }
 }

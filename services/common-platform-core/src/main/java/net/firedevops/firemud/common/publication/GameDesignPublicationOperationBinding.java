@@ -1,7 +1,6 @@
 package net.firedevops.firemud.common.publication;
 
 import java.io.ByteArrayOutputStream;
-import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Objects;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
@@ -9,8 +8,8 @@ import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 
 /** Original closed publication input; byte integrity never authenticates its producer. */
 public final class GameDesignPublicationOperationBinding {
-  private static final RecentlyDecoded<ByteBuffer, GameDesignPublicationOperationBinding> RECENT =
-      new RecentlyDecoded<>();
+  private static final RecentlyDecoded<RecentlyDecoded.Bytes, GameDesignPublicationOperationBinding>
+      RECENT = new RecentlyDecoded<>();
 
   public static final String SCHEMA = "game-design-publication-operation/v2";
   public static final int MAX_OPERATION_BYTES = 4 * 1024 * 1024;
