@@ -2,6 +2,7 @@ package integration.net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import com.google.protobuf.ByteString;
 import java.nio.charset.StandardCharsets;
@@ -569,6 +570,34 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
         .containsExactlyInAnyOrder(held, pending);
     assertThat(journal.readUnfinishedAbandonments(Optional.of(second.getFirst().requestId()), 128))
         .isEmpty();
+  }
+
+  @Test
+  void aRowSomeoneElseKeepsLockedFailsInsteadOfWaitingForever() throws Exception {
+    var stuck = coordinates();
+    var next = coordinates();
+    reserve(stuck);
+    reserve(next);
+    try (var holder = dataSource.getConnection()) {
+      holder.setAutoCommit(false);
+      DSL.using(holder, SQLDialect.POSTGRES)
+          .fetchSingle(
+              "SELECT request_id FROM " + TABLE + " WHERE request_id = ? FOR UPDATE",
+              stuck.requestId());
+      assertTimeoutPreemptively(
+          Duration.ofSeconds(20),
+          () -> {
+            assertThatThrownBy(
+                    () -> transactions.executeWithoutResult(status -> journal.abandon(stuck)))
+                .isInstanceOfSatisfying(
+                    DataAccessException.class,
+                    failure -> assertThat(failure.sqlState()).isEqualTo("55P03"));
+            transactions.executeWithoutResult(status -> journal.abandon(next));
+          });
+      holder.rollback();
+    }
+    assertThat(journal.readCommitted(stuck).orElseThrow().abandoned()).isFalse();
+    assertThat(journal.readCommitted(next).orElseThrow().abandoned()).isTrue();
   }
 
   private void reserve(InitialGameplayLoginAttemptCoordinates original) {

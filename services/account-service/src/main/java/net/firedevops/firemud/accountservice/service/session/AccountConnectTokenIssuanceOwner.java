@@ -58,6 +58,7 @@ public final class AccountConnectTokenIssuanceOwner {
   private final AccountResponseEnvelopeCryptography cryptography;
   private final AccountConnectTokenReplayReadiness readiness;
   private final TransactionTemplate transaction;
+  private final long lifetimeSeconds;
   private final Clock clock;
 
   AccountConnectTokenIssuanceOwner(
@@ -70,7 +71,13 @@ public final class AccountConnectTokenIssuanceOwner {
       AccountResponseEnvelopeCryptography cryptography,
       AccountConnectTokenReplayReadiness readiness,
       PlatformTransactionManager transactions,
+      long lifetimeMs,
       Clock clock) {
+    if (lifetimeMs < 1_000L || lifetimeMs > GameplayConnectToken.MAX_LIFETIME_SECONDS * 1_000L) {
+      throw new IllegalArgumentException(
+          "firemud.account.tokens.connect-token-expiration-ms must be from 1000 to 30000");
+    }
+    this.lifetimeSeconds = lifetimeMs / 1_000L;
     this.accounts = Objects.requireNonNull(accounts);
     this.operations = Objects.requireNonNull(operations);
     this.fences = Objects.requireNonNull(fences);
@@ -132,8 +139,7 @@ public final class AccountConnectTokenIssuanceOwner {
     // A late retry must not hand out a token that outlives the time its LOGIN is accepted.
     long expiresAt =
         Math.min(
-            issuedAt + GameplayConnectToken.MAX_LIFETIME_SECONDS,
-            claimed.operation().recoveryExpiresAt().getEpochSecond());
+            issuedAt + lifetimeSeconds, claimed.operation().recoveryExpiresAt().getEpochSecond());
     if (expiresAt <= issuedAt) throw expired();
     UUID jti = UUID.randomUUID();
     var source =
