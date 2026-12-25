@@ -133,10 +133,12 @@ class FakeCluster:
         return {"kind": "Deployment" if kind == "deployment" else "Secret",
                 "metadata": {"name": name, "uid": "u", "resourceVersion": "1", "annotations": {
                     "deployment.kubernetes.io/revision": "3"}},
+                "data": {"key": self.version},
                 "spec": {"replicas": 1, "version": self.version}, "status": {"ready": 1}}
 
     def apply(self, objects, *, force=False, only_try=False):
         if only_try:
+            assert "changed" not in [row["metadata"]["name"] for row in objects]
             if self.refuse:
                 raise RuntimeError("immutable")
             return
@@ -190,7 +192,7 @@ class FakeTool:
         self.registration = registrations.Registration(self.cluster, None, self.journal)
         self.operators = SimpleNamespace(read_registration=lambda: {
             "artifact": json.dumps({"issuerCohort": {**SCRIPTS, "other": 1}})})
-        self.redis, self.fails = "redis@1", None
+        self.redis, self.fails, self.no_key = "redis@1", None, False
         self.journal.finish("images", self.images(OLD))
 
     def out(self, line):
@@ -209,8 +211,12 @@ class FakeTool:
         return self.postgres
 
     def objects(self, _images):
-        return [{"kind": kind, "metadata": {"name": name}} for kind, name in (
-            ("PersistentVolume", "v"), ("Secret", "s"), ("Deployment", layout.WORLD), ("ConfigMap", "new"))]
+        if self.no_key:
+            raise KeyError("coord/new")
+        secrets = [{"kind": "Secret", "metadata": {"name": name}, "immutable": True, "data": {"key": value}}
+                   for name, value in (("same", OLD), ("changed", NEW))]
+        return [*secrets, *({"kind": kind, "metadata": {"name": name}} for kind, name in (
+            ("PersistentVolume", "v"), ("Deployment", layout.WORLD), ("ConfigMap", "new")))]
 
     def maybe_fail(self, name):
         if self.fails == name:
@@ -219,6 +225,7 @@ class FakeTool:
 
     def apply_objects(self, _objects):
         assert not self.cluster.running and self.cluster.copy == "old data"
+        assert [line for line in self.events if "delete" in line] == ["delete secret changed"]
         self.cluster.version = NEW
 
     def stop_services(self):
@@ -280,6 +287,7 @@ class UpdateTest(unittest.TestCase):
             ("no longer exists", self.packaged.clear), ("Kubernetes refuses", lambda: setattr(self.tool.cluster, "refuse", True)),
             ("Coordination Redis", lambda: setattr(self.tool, "redis", "redis@2")),
             ("PostgreSQL 20", lambda: setattr(self.tool, "postgres", "20")), ("Redis scripts", scripts),
+            ("needs a key", lambda: setattr(self.tool, "no_key", True)),
         ):
             with self.subTest(words):
                 self.tool = FakeTool(private_temporary(self))
@@ -310,7 +318,8 @@ class UpdateTest(unittest.TestCase):
                 cluster = self.tool.cluster
                 self.assertEqual((self.head(), cluster.version, cluster.data, cluster.copy, cluster.running),
                                  (OLD, OLD, "old data", None, True))
-                self.assertIn("delete configmap new", self.tool.events)
+                self.assertEqual(self.tool.events[self.tool.events.index("apply old") - 2:][:2],
+                                 ["delete configmap new", "delete secret changed"])
                 # The old version's own tool registers it again.
                 self.assertIsNone(self.tool.journal.registration)
                 self.assertEqual(self.tool.journal.state("update"), "DONE")

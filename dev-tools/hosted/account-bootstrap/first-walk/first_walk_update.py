@@ -46,11 +46,16 @@ def update(tool, release):
         return False
     tool.out(f"update: checking {release['commit']}")
     images = tool.import_images()
-    objects = tool.objects(images)
-    _require_same_world(tool, before, images, objects)
+    try:
+        objects = tool.objects(images)
+    except (KeyError, FileNotFoundError):
+        raise NeedsNewWorld("This version needs a key or password that an installation gets only when it is made."
+                            " Nothing was changed") from None
+    replaced = _replaced(tool.cluster, objects)
+    _require_same_world(tool, before, images, [row for row in objects if _name(row) not in replaced])
     require(tool.cluster.data_can_be_copied(), "The node has too little free disk space for a copy of the data")
     where = positions(tool.cluster)
-    _write_before(tool, objects)
+    _write_before(tool, objects, replaced)
     tool.journal.attempt(STEP)
     try:
         tool.out("update: stopping every service")
@@ -58,6 +63,7 @@ def update(tool, release):
         tool.cluster.stop(*layout.BACKING)
         tool.cluster.copy_data()
         tool.out("update: starting the new version")
+        _delete(tool.cluster, replaced)
         tool.apply_objects(objects)
         tool.cluster.start(*layout.BACKING)
         tool.start_services()
@@ -79,6 +85,26 @@ def update(tool, release):
     (tool.folder / _BEFORE).unlink(missing_ok=True)
     tool.out(f"update: {images['head']} is installed; both players and their positions are kept")
     return True
+
+
+def _name(row):
+    return [row["kind"].lower(), row["metadata"]["name"]]
+
+
+def _delete(cluster, names):
+    for kind, name in names:
+        cluster.change("delete", kind, name, "--ignore-not-found")
+
+
+def _replaced(cluster, objects):
+    """This tool's own Secrets and ConfigMaps can't be edited, so one with other content is made again."""
+    names = []
+    for row in objects:
+        if row.get("immutable"):
+            live = cluster.find(*_name(row))
+            if live is not None and any(live.get(part, {}) != row.get(part, {}) for part in ("data", "binaryData")):
+                names.append(_name(row))
+    return names
 
 
 def _references(images):
@@ -116,20 +142,20 @@ def _require_same_world(tool, before, images, objects):
                             + "\n- ".join(reasons))
 
 
-def _write_before(tool, objects):
+def _write_before(tool, objects, replaced):
     """The live objects that the update will overwrite, exactly as they can be applied again."""
     kept, added = [], []
     for row in objects:
         if row["kind"] in _FIXED:
             continue
-        live = tool.cluster.find(row["kind"].lower(), row["metadata"]["name"])
+        live = tool.cluster.find(*_name(row))
         if live is None:
-            added.append([row["kind"].lower(), row["metadata"]["name"]])
+            added.append(_name(row))
         else:
             kept.append(_appliable(live))
     path = tool.folder / _BEFORE
     path.unlink(missing_ok=True)
-    write_private(path, json.dumps({"objects": kept, "added": added}))
+    write_private(path, json.dumps({"objects": kept, "added": added, "replaced": replaced}))
 
 
 def _appliable(live):
@@ -157,8 +183,7 @@ def put_back(tool):
         if tool.cluster.has_copy():
             before = json.loads((tool.folder / _BEFORE).read_bytes())
             tool.cluster.copy_back()
-            for kind, name in before["added"]:
-                tool.cluster.change("delete", kind, name, "--ignore-not-found")
+            _delete(tool.cluster, [*before["added"], *before["replaced"]])
             tool.cluster.apply(before["objects"], force=True)
             # The copy was made after the revocation, so the old database says revoked too.
             tool.journal.registration = None
