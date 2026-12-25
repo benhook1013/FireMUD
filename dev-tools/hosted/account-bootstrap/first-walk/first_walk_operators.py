@@ -205,14 +205,14 @@ class Operators:
         require(answer["operation"] == operation, "Account answered another operation")
         if answer["outcome"] == "UNRESOLVED":
             raise OutcomeUnknown("The owner still holds this operation open; run the same command again")
-        require(answer["outcome"] == wanted, f"The owner ended the operation as {answer['outcome']}")
-        return exact_uuid(answer["id"])
+        require(answer["outcome"] == wanted and answer["id"], f"The owner ended the operation as {answer['outcome']}")
+        return answer["id"]
 
     def commit(self, receipt, reviewed_digest):
         commit = self.journal.operation("draft-commit")
         answer = self._phase("CommitReviewedDraft", (3, receipt), (4, commit), (5, reviewed_digest), reply={
             2: ("operation", str), 3: ("outcome", str), 4: ("id", str)}, timeout=300)
-        return self._settled(answer, commit, "COMMITTED")
+        return exact_uuid(self._settled(answer, commit, "COMMITTED"))
 
     def publish(self, receipt):
         commit, publish = self.journal.operation("draft-commit"), self.journal.operation("draft-publish")
