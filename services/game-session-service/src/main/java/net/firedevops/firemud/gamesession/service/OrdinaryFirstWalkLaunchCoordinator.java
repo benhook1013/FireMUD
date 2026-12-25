@@ -29,6 +29,12 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
   private final Steps steps;
   private final ReentrantLock running = new ReentrantLock();
 
+  /**
+   * Kept so a retry in this process can still make the original template selection. Guarded by
+   * running.
+   */
+  private Live live;
+
   /** The existing owners in the order they run; a closed seam for sequence tests. */
   interface Steps {
     OrdinaryFirstWalkLaunchRequest retained(UUID operatorOperationId);
@@ -150,9 +156,12 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
   }
 
   private Launched run(UUID operation) {
-    var request = steps.retained(operation);
+    var original = live != null && live.operation().equals(operation) ? live : null;
+    var request = original != null ? original.request() : steps.retained(operation);
     OrdinaryFirstWalkLaunchResult receipt;
-    if (request != null) {
+    if (original != null) {
+      receipt = steps.launch(original.claim(), request);
+    } else if (request != null) {
       receipt = steps.continueRetained(request);
     } else {
       var authorization = steps.authorize(operation);
@@ -164,8 +173,10 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
         // The original claim is gone or Account's answer is unknown; nobody may redeem again.
         throw unavailable("original attempt is " + redeemed.progress());
       }
-      receipt = steps.launch(redeemed.claim().orElseThrow(), request);
+      live = new Live(operation, redeemed.claim().orElseThrow(), request);
+      receipt = steps.launch(live.claim(), request);
     }
+    live = null;
     if (!operation.equals(request.operatorOperationId())
         || !operation.equals(receipt.operatorOperationId())
         || !request.digest().equals(receipt.requestDigest())) {
@@ -176,6 +187,12 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
     }
     return new Launched(receipt, steps.openIssuer(request, receipt));
   }
+
+  /** The one redeemed claim of a launch that has not finished in this process. */
+  private record Live(
+      UUID operation,
+      GameSessionStartSessionOperatorAttemptRepository.AttemptClaim claim,
+      OrdinaryFirstWalkLaunchRequest request) {}
 
   private static IllegalStateException unavailable(String reason) {
     return new IllegalStateException("Ordinary first-walk launch unavailable: " + reason);
