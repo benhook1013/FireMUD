@@ -29,8 +29,10 @@ public final class StuckTestGuard implements TestExecutionListener {
 
   private final Duration limit;
   private final Consumer<String> onStuck;
-  private volatile Progress last;
-  private volatile Thread watcher;
+
+  // Guarded by this, so new progress or a finished run always wins over an older reading.
+  private Progress last;
+  private Thread watcher;
 
   /** Used by the JUnit launcher. */
   public StuckTestGuard() {
@@ -43,7 +45,7 @@ public final class StuckTestGuard implements TestExecutionListener {
   }
 
   @Override
-  public void testPlanExecutionStarted(TestPlan plan) {
+  public synchronized void testPlanExecutionStarted(TestPlan plan) {
     if (!limit.isPositive()) return;
     record("test run started");
     watcher = Thread.ofPlatform().daemon().name("stuck-test-guard").start(this::watch);
@@ -60,30 +62,34 @@ public final class StuckTestGuard implements TestExecutionListener {
   }
 
   @Override
-  public void testPlanExecutionFinished(TestPlan plan) {
+  public synchronized void testPlanExecutionFinished(TestPlan plan) {
     var current = watcher;
     watcher = null;
     if (current != null) current.interrupt();
   }
 
-  private void record(String event) {
+  private synchronized void record(String event) {
     last = new Progress(event, System.nanoTime());
   }
 
   private void watch() {
     try {
-      while (true) {
-        var progress = last;
-        long remaining = limit.toNanos() - (System.nanoTime() - progress.atNanos());
-        if (remaining <= 0) {
-          onStuck.accept(report(progress));
-          return;
-        }
+      long remaining = remainingOrReport();
+      while (remaining > 0) {
         TimeUnit.NANOSECONDS.sleep(remaining);
+        remaining = remainingOrReport();
       }
     } catch (InterruptedException finished) {
       Thread.currentThread().interrupt();
     }
+  }
+
+  /** The time left before this run counts as stuck, or zero once it was reported or finished. */
+  private synchronized long remainingOrReport() {
+    if (watcher != Thread.currentThread()) return 0;
+    long remaining = limit.toNanos() - (System.nanoTime() - last.atNanos());
+    if (remaining <= 0) onStuck.accept(report(last));
+    return remaining;
   }
 
   private String report(Progress progress) {
