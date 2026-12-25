@@ -29,7 +29,7 @@ require_count() {
   fi
 }
 
-job="$(sed -n '/^  pr-local-smoke:$/,/^  pr-controller-smoke:$/p' "$WORKFLOW")"
+job="$(sed -n '/^  pr-smoke-images:$/,/^  pr-controller-smoke:$/p' "$WORKFLOW")"
 [[ -n "$job" ]] || {
   echo "PR Full-Stack Smoke job was not found." >&2
   exit 1
