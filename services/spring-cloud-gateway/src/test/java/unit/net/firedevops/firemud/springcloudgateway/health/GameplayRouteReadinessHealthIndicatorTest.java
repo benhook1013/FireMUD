@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import net.firedevops.firemud.common.health.ReadinessTransitionTracker;
+import net.firedevops.firemud.springcloudgateway.connecttoken.ConnectTokenAdmissionMonitor;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.health.contributor.Health;
 import org.springframework.boot.health.contributor.Status;
@@ -17,7 +18,7 @@ class GameplayRouteReadinessHealthIndicatorTest {
   @Test
   void firstPartyReadinessRemainsDownUntilCanonicalAdmissionPrerequisitesAreQualified() {
     GameplayRouteReadinessHealthIndicator indicator =
-        new GameplayRouteReadinessHealthIndicator(tracker());
+        new GameplayRouteReadinessHealthIndicator(tracker(), (ConnectTokenAdmissionMonitor) null);
 
     Health health = indicator.health();
     Object rawDependencies = Objects.requireNonNull(health.getDetails().get("dependencies"));

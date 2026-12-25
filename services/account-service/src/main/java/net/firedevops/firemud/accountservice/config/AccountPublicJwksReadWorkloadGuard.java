@@ -13,8 +13,7 @@ import net.firedevops.firemud.common.security.SessionContext;
 /** Exact method-local workload authorization, independent of finite rotation-readiness plans. */
 public final class AccountPublicJwksReadWorkloadGuard {
   /** Game Session verifies delegations; Gateway verifies only single-use connect tokens. */
-  private static final Set<String> READERS =
-      Set.of("game-session-service", "spring-cloud-gateway");
+  private static final Set<String> READERS = Set.of("game-session-service", "spring-cloud-gateway");
 
   private final Supplier<Optional<Binding>> materializer;
   private final Supplier<AccountJwtJwksApiBinding.ParsedBinding> api;

@@ -16,9 +16,9 @@ import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnv
 
 /**
  * The single-use {@code gameplay-connect} JWT of ADR 0029: one exact claim set that Account signs
- * and only Gateway verifies. It is not a registry-backed token, so it carries no {@code nbf}, {@code
- * tokenGeneration}, {@code issuanceFence} or roles. A verified token is not yet admission: Gateway
- * still has to consume its {@code jti}.
+ * and only Gateway verifies. It is not a registry-backed token, so it carries no {@code nbf},
+ * {@code tokenGeneration}, {@code issuanceFence} or roles. A verified token is not yet admission:
+ * Gateway still has to consume its {@code jti}.
  */
 public final class GameplayConnectToken {
   public static final String ISSUER = "firemud-account-service";
@@ -114,8 +114,7 @@ public final class GameplayConnectToken {
 
   /** Joins the signing input and its signature, refusing a token that no cookie could carry. */
   public static String compact(String signingInput, byte[] signature) {
-    String compact =
-        signingInput + "." + GatewayFirstPartyConnectContextEnvelope.encode(signature);
+    String compact = signingInput + "." + GatewayFirstPartyConnectContextEnvelope.encode(signature);
     if (compact.getBytes(StandardCharsets.US_ASCII).length > MAX_COMPACT_BYTES) {
       throw new IllegalArgumentException("gameplay-connect token exceeds its cookie bound");
     }
@@ -162,8 +161,7 @@ public final class GameplayConnectToken {
       throw new RejectedException();
     }
     long issuedAt = Math.multiplyExact(verified.issuedAtSeconds(), 1_000L);
-    long expiresAt =
-        Math.multiplyExact(verified.source().sourceExpiresAtEpochSeconds(), 1_000L);
+    long expiresAt = Math.multiplyExact(verified.source().sourceExpiresAtEpochSeconds(), 1_000L);
     if (issuedAt - clockSkewMillis > nowMillis) throw new RejectedException();
     if (nowMillis > expiresAt + clockSkewMillis) throw new ExpiredException();
     return verified;

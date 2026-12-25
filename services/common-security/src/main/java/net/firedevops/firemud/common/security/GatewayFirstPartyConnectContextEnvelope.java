@@ -574,8 +574,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     return result;
   }
 
-  static void exactFields(
-      Map<String, Object> object, Set<String> required, Set<String> optional) {
+  static void exactFields(Map<String, Object> object, Set<String> required, Set<String> optional) {
     Set<String> allowed = new LinkedHashSet<>(required);
     allowed.addAll(optional);
     if (!object.keySet().containsAll(required) || !allowed.containsAll(object.keySet())) {
@@ -791,7 +790,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
       }
     }
 
-    Map<String, Object> toMap() {
+    public Map<String, Object> toMap() {
       Map<String, Object> result = new LinkedHashMap<>();
       result.put("issuerAuthGeneration", issuerAuthGeneration);
       result.put("accountAuthorityGeneration", accountAuthorityGeneration);
@@ -1261,8 +1260,7 @@ public final class GatewayFirstPartyConnectContextEnvelope {
     }
   }
 
-  record CompactParts(
-      byte[] header, byte[] payload, byte[] signature, String signingInput) {}
+  record CompactParts(byte[] header, byte[] payload, byte[] signature, String signingInput) {}
 
   private static String accountStream(UUID accountId) {
     return "account:auth-authority:v1:account/" + accountId;

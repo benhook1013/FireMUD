@@ -40,6 +40,7 @@ import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.security.ControlUiJwtProfileValidator;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationRegistryRecord.AccountAuthoritySnapshot;
+import net.firedevops.firemud.common.security.GameplayConnectToken;
 import net.firedevops.firemud.common.security.PlayerBootstrapJwtProfileValidator;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -541,6 +542,47 @@ public final class AccountMountedJwtSignerBundle {
       wipe(signature);
       wipe(compact);
       wipe(callback);
+    }
+  }
+
+  /**
+   * Signs one gameplay connect token for its issuance owner. The caller must deliver it only after
+   * its evidence has committed.
+   */
+  static String signCommittedConnectToken(
+      Path privateMountRoot,
+      Path privateBundlePath,
+      Path publicMountRoot,
+      Path publicJwksPath,
+      ExpectedIdentity expectedIdentity,
+      Map<String, Object> claims) {
+    Objects.requireNonNull(claims);
+    if (org.springframework.transaction.support.TransactionSynchronizationManager
+        .isActualTransactionActive()) {
+      throw new IllegalStateException("Connect-token signing must occur outside owner SQL locks");
+    }
+    VerifiedMountedSigner mounted =
+        readAndVerifyMounted(
+            privateMountRoot, privateBundlePath, publicMountRoot, publicJwksPath, expectedIdentity);
+    byte[] signature = null;
+    try {
+      String signingInput = GameplayConnectToken.signingInput(expectedIdentity.kid(), claims);
+      byte[] input = signingInput.getBytes(StandardCharsets.US_ASCII);
+      Signature signer = Signature.getInstance("SHA256withRSA");
+      signer.initSign(mounted.privateKey());
+      signer.update(input);
+      signature = signer.sign();
+      Signature verifier = Signature.getInstance("SHA256withRSA");
+      verifier.initVerify(mounted.publicKey());
+      verifier.update(input);
+      if (!verifier.verify(signature)) {
+        throw invalid();
+      }
+      return GameplayConnectToken.compact(signingInput, signature);
+    } catch (Exception failure) {
+      throw invalid();
+    } finally {
+      wipe(signature);
     }
   }
 
