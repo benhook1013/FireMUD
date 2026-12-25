@@ -23,6 +23,8 @@ copy() {
   local source=$1 target=$2
   [[ -s $source ]] || return 0
   cmp -s -- "$source" "$target" && return 0
+  # Account refuses a file in a directory that even root may write, so it is writable only for the swap.
+  chmod 0755 "${target%/*}"
   install -m 0440 -- "$source" "$target.new"
   mv -Tf -- "$target.new" "$target"
 }
@@ -56,10 +58,11 @@ copy_token() {
 }
 
 chmod 0755 "$etc" "$token"
-install -d -m 0755 "$etc/account-jwt-api" "$etc/account-jwt-materializer" "$etc/account-jwt-readiness"
+install -d -m 0555 "$etc/account-jwt-api" "$etc/account-jwt-materializer" "$etc/account-jwt-readiness"
 trap 'exit 0' TERM INT
 while :; do
   copy_files || echo 'Account trust files are changing; trying again' >&2
+  chmod 0555 "$etc"/*
   copy_token || echo 'Account token is changing; trying again' >&2
   sleep 5 &
   wait $!

@@ -1356,8 +1356,9 @@ class SignerCluster:
 
     def __init__(self):
         self.now, self.events, self.objects = 1_800_000_000, [], {}
-        self.outcomes = ["generation_recorded", "private_promotion_receipt_recorded"]
-        self.plan_row, self.verified, self.up, self.pod_uids = None, False, False, {}
+        # The first pass records the key, then ends as denied: Account refuses the promotion it asks for next.
+        self.outcomes, self.generated = ["denied", "denied", "private_promotion_receipt_recorded"], False
+        self.plan_row, self.verified, self.up, self.pod_uids, self.offered = None, False, False, {}, False
 
     def pod_of(self, name):
         other = name == layout.GAME_SESSION
@@ -1387,6 +1388,10 @@ class SignerCluster:
         if verb != "logs":
             return ""
         outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
+        self.generated = True
+        if self.offered:  # Account sees its mounted keys during a pass, and plans once it also sees both validators.
+            self.plan_row = self.plan_row or {"operation": A, "digest": "1" * 64, "notBefore": self.now + 300,
+                                              "expires": self.now + 600, "complete": True}
         if outcome == "private_promotion_receipt_recorded":
             self.up = True
         return json.dumps({"schemaVersion": 1, "outcome": outcome}, separators=(",", ":")) + "\n"
@@ -1396,14 +1401,14 @@ class SignerCluster:
         row = self.objects.get(("ConfigMap", "playable-dev-account-readiness"))
         if row is None:
             raise RuntimeError("no file")
-        # Account plans by itself once it sees both validators.
-        self.plan_row = self.plan_row or {
-            "operation": A, "digest": "1" * 64, "notBefore": self.now + 300, "expires": self.now + 600, "complete": True}
+        self.offered = True
         return row["data"]["validator-inventory.json"]
 
     def sql(self, _database, statement):
         if "FROM account_jwt_readiness_probe_plans" in statement:
             return json.dumps(self.plan_row) if self.plan_row else ""
+        if "account_jwt_signer_generation_results" in statement:
+            return str(int(self.generated))
         return '["account-service", "game-session-service"]|0' if self.verified else "|2"
 
     def first_walk_up(self, _name):
@@ -1460,7 +1465,7 @@ class SignerTest(unittest.TestCase):
         self.assertGreaterEqual(self.cluster.now - started, 300)
         job, session = f"apply {layout.MATERIALIZER}", f"apply {layout.GAME_SESSION}"
         self.assertEqual(self.cluster.events, [
-            job, session, "delete job", job, f"stop {layout.GAME_SESSION}", session, "delete job"])
+            job, session, "delete job", job, "delete job", job, f"stop {layout.GAME_SESSION}", session, "delete job"])
         self.assertEqual(self.cluster.objects["Deployment", layout.GAME_SESSION], game_session_deployment())
         self.cluster.events.clear()
         self.establish()  # An active signer is never touched again.
@@ -1730,6 +1735,8 @@ class ProtectedFilesTest(unittest.TestCase):
         token = root / "protected/token/token"
         binding = root / "protected/etc/account-jwt-api/binding.json"
         self.assertEqual((binding.lstat().st_mode & 0o7777, binding.is_symlink()), (0o440, False))
+        # Account refuses a file whose directory anybody may write to, root included.
+        self.assertEqual(binding.parent.stat().st_mode & 0o777, 0o555)
         self.assertEqual((token.read_text(), token.stat().st_mode & 0o7777), ("one", 0o440))
         self.assertFalse((root / "protected/etc/account-jwt-readiness/binding.properties").exists())
         project("token", "2", {"token": "two"})
@@ -1774,6 +1781,21 @@ class OverlayAgainstSourcesTest(unittest.TestCase):
 
     def settle(self, missing, what):
         self.assertFalse(sorted(missing), f"{what} that no Java source reads")
+
+    def test_settings_without_a_default_are_supplied(self):
+        """A service does not start while a ${NAME} in its application.yml has neither a value nor a default."""
+        shared = {row["metadata"]["name"]: set(row.get("data", ())) for row in self.objects if row["kind"] == "ConfigMap"}
+        for name, item in manifests.deployments(self.objects).items():
+            if name not in layout.SERVICES:
+                continue
+            (container,) = item["spec"]["template"]["spec"]["containers"]
+            supplied = {row["name"] for row in container["env"]}
+            for source in container.get("envFrom") or ():
+                supplied |= shared.get(source.get("configMapRef", {}).get("name"), set())
+            needed = set()
+            for path in (layout.REPO / "services" / name / "src/main/resources").glob("application*.yml"):
+                needed |= set(re.findall(r"\$\{([A-Z][A-Z0-9_]*)\}", path.read_text(encoding="utf-8")))
+            self.assertFalse(sorted(needed - supplied), f"{name} needs settings that the overlay does not supply")
 
     def test_settings(self):
         used = {row["name"] for name, item in manifests.deployments(self.objects).items() if name in layout.SERVICES

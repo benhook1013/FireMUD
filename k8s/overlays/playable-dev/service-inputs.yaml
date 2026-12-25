@@ -265,6 +265,12 @@ spec:
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
             - name: FIREMUD_FIRST_WALK_PUBLIC_ASSET_ORIGIN
               value: https://assets.playable-dev.invalid/assets
+            # There is no asset store here. Game Design needs these to start; using them can only fail.
+            - {name: ASSET_STORE_ENDPOINT, value: "https://assets.playable-dev.invalid"}
+            - {name: ASSET_STORE_REGION, value: none}
+            - {name: ASSET_STORE_BUCKET, value: none}
+            - {name: ASSET_STORE_ACCESSKEY, value: none}
+            - {name: ASSET_STORE_SECRETKEY, value: none}
           volumeMounts:
             - {mountPath: /var/run/secrets/firemud/jwt, $patch: delete}
             - {name: tmp, mountPath: /tmp}
@@ -361,12 +367,16 @@ spec:
             - {name: FIREMUD_CANONICAL_GAME_INSTANCE_LAUNCH_ASSOCIATION_OWNER_READ_ENABLED, value: "true"}
             - {name: FIREMUD_SERVICES_ACCOUNT_SERVICE, value: "account-service.playable-dev.svc.cluster.local:6565"}
             - {name: FIREMUD_SERVICES_GAME_LOGIC_SERVICE, value: "game-logic-service.playable-dev.svc.cluster.local:6565"}
+            - {name: FIREMUD_SERVICES_AUTOMATION_SCRIPTING_SERVICE, value: "automation-scripting-service.playable-dev.svc.cluster.local:6565"}
           volumeMounts:
             - {mountPath: /var/run/secrets/firemud/jwt, $patch: delete}
             - {name: tmp, mountPath: /tmp}
             - {name: redis-trust, mountPath: /opt/java/openjdk/lib/security/jssecacerts, subPath: truststore.p12, readOnly: true}
             - {name: operator-ca, mountPath: /run/firemud/first-walk/operator, readOnly: true}
             - {name: pod-uid, mountPath: /run/firemud/first-walk/pod, readOnly: true}
+            # Account's signer proof and the player token check read these two fixed places.
+            - {name: pod-uid, mountPath: /var/run/secrets/firemud/pod-identity, readOnly: true}
+            - {name: jwt-jwks, mountPath: /var/run/secrets/firemud/jwks, readOnly: true}
             - {name: game-session-coordination, mountPath: /run/firemud/first-walk/game-session-coordination, readOnly: true}
             - {name: issuer-observer, mountPath: /run/firemud/first-walk/issuer-observer, readOnly: true}
       volumes:
@@ -374,7 +384,8 @@ spec:
         - {name: tmp, emptyDir: {}}
         - {name: redis-trust, configMap: {name: playable-dev-redis-trust}}
         - {name: operator-ca, configMap: {name: playable-dev-operator-ca}}
-        - {name: pod-uid, downwardAPI: {items: [{path: uid, fieldRef: {fieldPath: metadata.uid}}]}}
+        - {name: pod-uid, downwardAPI: {defaultMode: 0444, items: [{path: uid, fieldRef: {fieldPath: metadata.uid}}]}}
+        - {name: jwt-jwks, configMap: {name: jwt-jwks, defaultMode: 0444}}
         - {name: game-session-coordination, secret: {secretName: game-session-coordination, defaultMode: 0440}}
         # The install tool's private signer socket. The signing key never enters the cluster.
         - {name: issuer-observer, hostPath: {path: /firemud-playable-dev/initial-account, type: Directory}}

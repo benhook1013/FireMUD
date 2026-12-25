@@ -152,6 +152,9 @@ class InstallKeys:
                 usages=both if names else [ExtendedKeyUsageOID.CLIENT_AUTH],
                 uri=None if identity is None else layout.workload_uri(identity)).public_bytes(Encoding.PEM))
         self._write("attestor/private.pem", _private_pem(_new_key()))
+        # A PKCS#12 file is salted, so writing it again would differ from the immutable one in the cluster.
+        self._write("workload-ca/truststore.p12", serialize_java_truststore(
+            [PKCS12Certificate(authorities["workload-ca"][0], b"playable-dev-workloads")], NoEncryption()))
         self._write("passwords.json", json.dumps({
             "postgres": secrets.token_hex(32),
             "migration-postgres": secrets.token_hex(32),
@@ -277,8 +280,7 @@ class InstallKeys:
     def public_config(self):
         """Public trust only."""
         ca = self.read("workload-ca/ca.crt")
-        trust = serialize_java_truststore(
-            [PKCS12Certificate(x509.load_pem_x509_certificate(ca), b"playable-dev-workloads")], NoEncryption())
+        trust = self.read("workload-ca/truststore.p12")
         return [
             secret_object("firemud-grpc-tls", {"ca.crt": ca}),
             config_map("playable-dev-operator-ca", {"ca.crt": self.read("operator-ca/ca.crt").decode("ascii")}),

@@ -28,7 +28,6 @@ _PROFILES = {
     layout.GAME_SESSION: [_DELEGATION],
 }
 _DELIVER = "account.v1.AccountFixtureReadinessDeliveryService/DeliverCurrentPlan"
-_GENERATED = {"generation_recorded", "generation_already_recorded"}
 _PROMOTED = "private_promotion_receipt_recorded"
 _READINESS_HOURS = 2
 _START_OVER = "No account or world exists yet: use the discard command and start over"
@@ -218,9 +217,11 @@ class SignerLifecycle:
         """Every phase can be entered again: Account's own rows say what is already done."""
         if not self.cluster.first_walk_up(layout.ACCOUNT):
             if self.plan() is None:
-                self._until(lambda: self._materialize() in _GENERATED, 120, "Account to order its signer key")
+                self._until(self._generated, 120, "Account to order its signer key")
                 self._offer_validators()
-            plan = self._until(self.plan, 180, "Account's readiness plan")
+            # Account compares its mounted key files only when the materializer asks, so keep asking until it plans.
+            plan = self._until(lambda: self.plan() or (self._materialize() and self.plan()), 240,
+                               "Account's readiness plan", pause=10)
             self._require_same_validators()
             if not self._verified(plan):
                 self._out("signer: waiting about 5 minutes until every cached key list has expired")
@@ -239,6 +240,15 @@ class SignerLifecycle:
 
     # The materializer
 
+    def _generated(self):
+        """Account's own row decides. The materializer also asks for a promotion, which Account refuses this early."""
+        return self._recorded() or (self._materialize() and self._recorded())
+
+    def _recorded(self):
+        return self.cluster.sql("account_service", """
+SELECT count(*) FROM account_jwt_signer_desired_states state
+JOIN account_jwt_signer_generation_results result ON result.operation_id = state.generation_operation_id;""") != "0"
+
     def _materialize(self):
         """One bounded pass. It recovers its own earlier pass by the markers it left on the Secret."""
         if self.cluster.find("job", layout.MATERIALIZER) is not None:
@@ -253,7 +263,7 @@ class SignerLifecycle:
         self._until(finished, 150, "the signer materializer", pause=2)
         lines = self.cluster.read("logs", f"job/{layout.MATERIALIZER}", "-c", layout.MATERIALIZER).split()
         outcome = json.loads(lines[-1])["outcome"] if lines and lines[-1].startswith("{") else "denied"
-        self._out(f"signer: materializer {outcome}")
+        self._out("signer: Account isn't ready for the next pass yet" if outcome == "denied" else f"signer: {outcome}")
         return outcome
 
     def _serving_ca(self):
