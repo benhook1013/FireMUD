@@ -918,9 +918,25 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 identity.set(held.executionIdentity());
                 return held;
               };
-          var recovery =
+          var ownerRecovery =
               new WorldCanonicalInstanceOriginalOperationRecoveryVerifier(
                   historicalAccount, historicalGs);
+          var unlockedRecoveries = new AtomicInteger();
+          // Account's settlement calls World, whose recovery reads the same Account participation.
+          // NOWAIT refuses at once if any caller of that chain still holds its row.
+          WorldCanonicalInstancePreparationService.OriginalOperationRecoveryVerifier recovery =
+              execution -> {
+                assertThat(
+                        DSL.using(dataSource(issuer.sourceDsl()), SQLDialect.POSTGRES)
+                            .fetch(
+                                "SELECT participation_id"
+                                    + " FROM account_start_session_world_participations"
+                                    + " WHERE participation_id=? FOR UPDATE NOWAIT",
+                                execution.accountWorldParticipationId()))
+                    .hasSize(1);
+                unlockedRecoveries.incrementAndGet();
+                ownerRecovery.verifyOriginalOperation(execution);
+              };
           var service =
               firstWalk
                   ? new WorldCanonicalInstancePreparationService(
@@ -1161,6 +1177,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             assertThat(prepared.runtimeRoomInstanceId()).isPositive();
             assertThat(prepared.runtimeRoomInstanceId()).isGreaterThan(127L);
             if (firstWalk) {
+              assertThat(unlockedRecoveries)
+                  .as("World's own terminal read, then the one inside Account's settlement")
+                  .hasValueGreaterThanOrEqualTo(2);
               assertThat(rows(world.dsl(), "world_runtime_required_owner_snapshot"))
                   .isEqualTo(Map.of("world_runtime_required_owner_snapshot", List.of()));
               assertThat(
@@ -2255,6 +2274,15 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       assertThat(transitionStarted.await(5, TimeUnit.SECONDS)).isTrue();
       awaitTransitionQueuedBehindAcquisition(
           world.dsl(), gatePid, acquisitionPid, transitionPid.get(), acquiring, transitioning);
+      if (world.firstWalk() != null) {
+        // Activation's registration step finishes while the hold waits for the lifecycle row, so
+        // neither one waits for a lock that the other keeps.
+        assertThat(
+                world
+                    .firstWalk()
+                    .withFirstWalkLaunch(request.canonicalGameInstanceId(), () -> true))
+            .isTrue();
+      }
       assertThat(acquiring.isDone()).isFalse();
       assertThat(transitioning.isDone()).isFalse();
 

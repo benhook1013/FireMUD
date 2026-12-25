@@ -27,17 +27,17 @@ const event = (action, base, label, sameRepo = true, retarget = null) => ({
       head: { sha: 'head', repo: { full_name: sameRepo ? repo : 'example/fork' } } } },
 });
 
-test('only stacked priority and develop full-ci labels open runtime build mode', () => {
+test('only stacked priority and develop run-smoke labels open runtime build mode', () => {
   for (const [input, builds, requiredName] of [
     [event('labeled', 'stack', 'preview:priority'), true, false],
     [event('labeled', 'stack', 'other'), false, false],
     [event('labeled', 'stack', 'preview:priority', false), false, false],
     [event('labeled', 'main', 'preview:priority'), false, false],
     [event('labeled', 'develop', 'preview:priority'), false, false],
-    [event('labeled', 'develop', 'full-ci'), true, true],
-    [event('labeled', 'develop', 'full-ci', false), false, false],
-    [event('labeled', 'main', 'full-ci'), false, false],
-    [event('labeled', 'stack', 'full-ci'), false, false],
+    [event('labeled', 'develop', 'run-smoke'), true, true],
+    [event('labeled', 'develop', 'run-smoke', false), false, false],
+    [event('labeled', 'main', 'run-smoke'), false, false],
+    [event('labeled', 'stack', 'run-smoke'), false, false],
     [event('edited', 'main'), false, true],
     [event('edited', 'develop'), false, false],
     [event('edited', 'develop', undefined, true, { from: 'stack', to: 'develop' }), true, true],
@@ -70,7 +70,7 @@ test('priority label starts full exact-merge scope for an otherwise unchanged st
   assert.deepEqual(await run('synchronize', []), { run_smoke_full: 'false' });
 });
 
-test('a develop PR holds Smoke until its event carries full-ci', async () => {
+test('a develop PR holds Smoke until its event carries run-smoke', async () => {
   const script = changes.split('id: compute\n')[1].split('          script: |\n')[1]
     .split(/\n(?=      - |  [a-z])/)[0];
   const fn = new (Object.getPrototypeOf(async function () {}).constructor)('context', 'core', 'github', script);
@@ -88,16 +88,36 @@ test('a develop PR holds Smoke until its event carries full-ci', async () => {
   assert.equal(await run('develop', 'synchronize', []), 'held');
   assert.equal(await run('develop', 'edited', []), 'held');
   assert.equal(await run('develop', 'synchronize', [], null), 'held');
-  assert.equal(await run('develop', 'labeled', ['full-ci']), 'true');
-  assert.equal(await run('develop', 'synchronize', ['full-ci']), 'true');
+  assert.equal(await run('develop', 'labeled', ['run-smoke']), 'true');
+  assert.equal(await run('develop', 'synchronize', ['run-smoke']), 'true');
   assert.equal(await run('develop', 'synchronize', ['preview:priority']), 'true');
   assert.equal(await run('develop', 'synchronize', [], 'design/a.md'), 'false');
-  assert.equal(await run('develop', 'labeled', ['full-ci'], 'design/a.md'), 'false');
+  assert.equal(await run('develop', 'labeled', ['run-smoke'], 'design/a.md'), 'false');
   assert.equal(await run('main', 'synchronize', []), 'true');
 
   // A held head has no Smoke Gate, so a required gate waits instead of passing.
   const heldNeeds = { ...needs, changes: { result: 'success', outputs: { run_smoke_full: 'held' } } };
   assert.equal(evaluate(gateName, event('synchronize', 'develop'), heldNeeds), 'Smoke waiting for review close');
+});
+
+test('only the newest run keeps the PR Smoke status', async () => {
+  const run = async (step, statuses) => {
+    const script = gate.split(`- name: ${step}\n`)[1].split('          script: |\n')[1].split(/\n\n? {2,6}\S/)[0];
+    const fn = new (Object.getPrototypeOf(async function () {}).constructor)('context', 'github', 'process', script);
+    const posted = [];
+    await fn({ runId: 20, serverUrl: 'https://host', repo: { owner: 'o', repo: 'r' },
+      payload: { pull_request: { head: { sha: 'head' } } } },
+      { rest: { repos: { listCommitStatusesForRef: async () => ({ data: statuses }),
+        createCommitStatus: async (status) => posted.push(status.state) } } }, { env: { SMOKE_STATE: 'success' } });
+    return posted;
+  };
+  const status = (runId, context = 'PR Smoke') => ({ context, target_url: `https://host/o/r/actions/runs/${runId}` });
+  for (const [step, state] of [['Report Smoke waiting for review close', 'pending'], ['Report develop PR Smoke result', 'success']]) {
+    // The label's own run finished first, or a retarget started a newer held run.
+    assert.deepEqual(await run(step, [status(30)]), []);
+    // An older run may have tested another base of the same head.
+    assert.deepEqual(await run(step, [status(10), status(30, 'Other')]), [state]);
+  }
 });
 
 test('a develop refresh is held without preview:priority', () => {

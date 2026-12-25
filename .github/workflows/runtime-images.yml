@@ -10,7 +10,7 @@ on:
     types: [pr-runtime-base-refresh]
   workflow_dispatch:
 
-run-name: Build Runtime Images ${{ (github.event_name == 'pull_request' || github.event_name == 'repository_dispatch') && format('pr-{0} base-{1} head-{2} merge-{3} mode-{4}', github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pr_number, github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.client_payload.base_sha, github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.client_payload.head_sha, github.event_name == 'pull_request' && github.sha || github.event.client_payload.merge_sha, github.event_name == 'pull_request' && ((github.event.action == 'edited' && github.event.changes.base.ref == null) || (github.event.action == 'labeled' && !(((github.event.label.name == 'preview:priority' && !(github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) || (github.event.label.name == 'full-ci' && github.event.pull_request.base.ref == 'develop')) && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) && 'metadata' || 'required') || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && format('trusted-branch branch-{0} sha-{1}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha) || github.event_name == 'workflow_run' && format('base-refresh-only branch-{0} sha-{1} ci-{2}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha, github.event.workflow_run.conclusion) || github.ref_name }}
+run-name: Build Runtime Images ${{ (github.event_name == 'pull_request' || github.event_name == 'repository_dispatch') && format('pr-{0} base-{1} head-{2} merge-{3} mode-{4}', github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pr_number, github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.client_payload.base_sha, github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.client_payload.head_sha, github.event_name == 'pull_request' && github.sha || github.event.client_payload.merge_sha, github.event_name == 'pull_request' && ((github.event.action == 'edited' && github.event.changes.base.ref == null) || (github.event.action == 'labeled' && !(((github.event.label.name == 'preview:priority' && !(github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) || (github.event.label.name == 'run-smoke' && github.event.pull_request.base.ref == 'develop')) && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) && 'metadata' || 'required') || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && format('trusted-branch branch-{0} sha-{1}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha) || github.event_name == 'workflow_run' && format('base-refresh-only branch-{0} sha-{1} ci-{2}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha, github.event.workflow_run.conclusion) || github.ref_name }}
 
 permissions:
   contents: read
@@ -34,8 +34,8 @@ jobs:
       contents: read
       pull-requests: read
     # Label activity only refreshes same-repository stacked priority previews
-    # and starts a develop PR's held Smoke (full-ci).
-    if: ${{ github.event_name != 'pull_request' || (!(github.event.action == 'edited' && github.event.changes.base.ref == null) && !(github.event.action == 'labeled' && !(((github.event.label.name == 'preview:priority' && !(github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) || (github.event.label.name == 'full-ci' && github.event.pull_request.base.ref == 'develop')) && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) }}
+    # and starts a develop PR's held Smoke (run-smoke).
+    if: ${{ github.event_name != 'pull_request' || (!(github.event.action == 'edited' && github.event.changes.base.ref == null) && !(github.event.action == 'labeled' && !(((github.event.label.name == 'preview:priority' && !(github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) || (github.event.label.name == 'run-smoke' && github.event.pull_request.base.ref == 'develop')) && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) }}
     outputs:
       run_smoke_full: ${{ steps.compute.outputs.run_smoke_full }}
     steps:
@@ -120,7 +120,7 @@ jobs:
               return;
             }
             // Main and preview:priority PRs run it on every push; stacked PRs skip it.
-            // A develop PR waits for the full-ci label, which FireController adds once
+            // A develop PR waits for the run-smoke label, which FireController adds once
             // its reviews close. The event's own labels decide, so rerunning a held run
             // holds again instead of doubling the run its label started.
             const pullRequest = context.payload.pull_request;
@@ -130,7 +130,7 @@ jobs:
               return;
             }
             const needed = pullRequest.base.ref === "develop" &&
-              !labelled("full-ci") && !labelled("preview:priority") ? "held" : "true";
+              !labelled("run-smoke") && !labelled("preview:priority") ? "held" : "true";
             if (context.payload.action === "labeled" && pullRequest.base.ref !== "develop") {
               // A newly eligible stacked preview needs its own verified merge image,
               // even if the top PR only changes docs.
@@ -702,8 +702,8 @@ jobs:
                   const failed = step("Record failed installed PR Smoke")?.conclusion === "success";
                   const completed = Date.parse(step("Run credential-free full-stack smoke")?.completed_at);
                   if (!Number.isFinite(completed) || failed !== (job.conclusion === "failure")) return giveUp(`run ${run.id} Smoke outcome is unclear`);
-                  // One failed transport fails the merge.
-                  if (!verdict || (failed && !verdict.failed)) verdict = {run, completed, failed};
+                  // One failed transport fails the merge; the last one to finish dates the verdict.
+                  verdict = {run, completed: Math.max(completed, verdict?.completed ?? 0), failed: failed || Boolean(verdict?.failed)};
                 }
                 if (!verdict) continue;
                 if (!verdict.failed && jobs.some(job => job.conclusion !== "success")) return giveUp(`run ${run.id} has an unfinished transport`);
@@ -2486,18 +2486,26 @@ jobs:
         if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'false' }}
         run: echo "No runtime-stack smoke proof is required for this change."
 
-      # FireController labels a PR full-ci once its reviews close, while this
+      # FireController labels a PR run-smoke once its reviews close, while this
       # status is pending. Without Smoke Gate on the head, a required gate waits.
       - name: Report Smoke waiting for review close
         if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'held' && github.run_attempt == '1' && github.event.pull_request.head.repo.full_name == github.repository }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" --silent \
-            -f state=pending -f context='PR Smoke' \
-            -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-            -f description='Runs when reviews close. To run it now, add the full-ci label.'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const {head} = context.payload.pull_request;
+            // The newest run owns this status: the label's own run can finish before this one,
+            // while an older run may have tested another base.
+            const {data: statuses} = await github.rest.repos.listCommitStatusesForRef({
+              ...context.repo, ref: head.sha, per_page: 100,
+            });
+            const runOf = (status) => Number(status.target_url?.match(/\/actions\/runs\/([0-9]+)$/)?.[1] ?? 0);
+            if (statuses.some((status) => status.context === "PR Smoke" && runOf(status) > context.runId)) return;
+            await github.rest.repos.createCommitStatus({
+              ...context.repo, sha: head.sha, context: "PR Smoke", state: "pending",
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              description: "Runs when reviews close. To run it now, add the run-smoke label.",
+            });
 
       - name: Require this run's runtime smoke
         if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'true' }}
@@ -2518,15 +2526,23 @@ jobs:
 
       - name: Report develop PR Smoke result
         if: ${{ !cancelled() && steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'true' && github.event.pull_request.base.ref == 'develop' && github.event.pull_request.head.repo.full_name == github.repository }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           SMOKE_STATE: ${{ job.status == 'success' && 'success' || 'failure' }}
-        run: |
-          gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" --silent \
-            -f state="$SMOKE_STATE" -f context='PR Smoke' \
-            -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-            -f description='LOGIN, PLAY and LOOK on Telnet and WebSocket'
+        with:
+          script: |
+            const {head} = context.payload.pull_request;
+            // The newest run owns this status: a later event may have retargeted the PR.
+            const {data: statuses} = await github.rest.repos.listCommitStatusesForRef({
+              ...context.repo, ref: head.sha, per_page: 100,
+            });
+            const runOf = (status) => Number(status.target_url?.match(/\/actions\/runs\/([0-9]+)$/)?.[1] ?? 0);
+            if (statuses.some((status) => status.context === "PR Smoke" && runOf(status) > context.runId)) return;
+            await github.rest.repos.createCommitStatus({
+              ...context.repo, sha: head.sha, context: "PR Smoke", state: process.env.SMOKE_STATE,
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              description: "LOGIN, PLAY and LOOK on Telnet and WebSocket",
+            });
 
   select-protected-runtime-digests:
     name: Select Existing Complete Runtime Digest Set

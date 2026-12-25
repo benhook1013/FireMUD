@@ -601,7 +601,7 @@ for job in \
   assert_job_condition ci.yml "$job" "$required_condition"
 done
 
-assert_job_condition runtime-images.yml changes '${{ github.event_name != '\''pull_request'\'' || (!(github.event.action == '\''edited'\'' && github.event.changes.base.ref == null) && !(github.event.action == '\''labeled'\'' && !(((github.event.label.name == '\''preview:priority'\'' && !(github.event.pull_request.base.ref == '\''main'\'' || github.event.pull_request.base.ref == '\''develop'\'')) || (github.event.label.name == '\''full-ci'\'' && github.event.pull_request.base.ref == '\''develop'\'')) && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) }}'
+assert_job_condition runtime-images.yml changes '${{ github.event_name != '\''pull_request'\'' || (!(github.event.action == '\''edited'\'' && github.event.changes.base.ref == null) && !(github.event.action == '\''labeled'\'' && !(((github.event.label.name == '\''preview:priority'\'' && !(github.event.pull_request.base.ref == '\''main'\'' || github.event.pull_request.base.ref == '\''develop'\'')) || (github.event.label.name == '\''run-smoke'\'' && github.event.pull_request.base.ref == '\''develop'\'')) && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) }}'
 
 # Protected bases retain the required Smoke Gate. Stacked/label-only runs have
 # an optional context; verified in-flight duplicates use the follower name.

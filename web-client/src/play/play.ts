@@ -8,6 +8,8 @@ const MESSAGES: Record<string, string> = {
   ADMISSION_POINTER_UNAVAILABLE: 'That world is not open right now.',
   CONNECT_REPLAY_PROTECTION_UNAVAILABLE:
     'Browser play is closed right now. Try again later.',
+  JOIN_REQUIRED:
+    'You have not joined this world yet, and this page cannot do that yet.',
   CONNECT_SCOPE_MISMATCH: 'That world has just restarted. Try again.',
   PUBLIC_PRODUCTION_ADMISSION_DENIED: 'You cannot play in that world.',
   REALM_UNAVAILABLE: 'That world is not open right now.',
@@ -22,7 +24,6 @@ export function startPlayPage(): void {
   const email = byId<HTMLInputElement>('email');
   const password = byId<HTMLInputElement>('password');
   const realms = byId('realms');
-  const join = byId('join');
   const game = byId('game');
   const reconnect = byId<HTMLButtonElement>('reconnect');
   const signOut = byId<HTMLButtonElement>('sign-out');
@@ -44,19 +45,30 @@ export function startPlayPage(): void {
   );
 
   function show(...visible: HTMLElement[]): void {
-    for (const part of [signIn, realms, join, game, reconnect]) {
+    for (const part of [signIn, realms, game, reconnect]) {
       part.hidden = !visible.includes(part);
     }
     signOut.hidden = session === null;
   }
 
-  function leave(message: string): void {
-    session = null;
-    realm = null;
-    running = null;
+  /** The same world again, or another one when there was a choice. */
+  function offerAgain(): void {
+    show(game, reconnect, ...(realms.childElementCount ? [realms] : []));
+  }
+
+  /** The page owns at most one connection. */
+  function disconnect(): void {
     const old = socket;
     socket = null;
     old?.close();
+  }
+
+  function leave(message: string): void {
+    session?.end();
+    session = null;
+    realm = null;
+    running = null;
+    disconnect();
     terminal.clear();
     realms.replaceChildren();
     status.textContent = message;
@@ -80,10 +92,7 @@ export function startPlayPage(): void {
     } catch (failure) {
       if (running !== mine) return;
       const code = failure instanceof PlayError ? failure.code : 'UNREACHABLE';
-      if (code === 'JOIN_REQUIRED') {
-        status.textContent = '';
-        show(join);
-      } else if (signedIn && code === 'CONNECT_CONTEXT_INVALID') {
+      if (signedIn && code === 'CONNECT_CONTEXT_INVALID') {
         leave('Your sign-in has ended. Sign in again.');
       } else {
         status.textContent = MESSAGES[code] ?? `Refused: ${code}`;
@@ -94,22 +103,24 @@ export function startPlayPage(): void {
     }
   }
 
-  function connect(joinFirst = false): Promise<void> {
+  function connect(): Promise<void> {
     const chosen = realm;
     const current = session;
-    if (!chosen || !current) return Promise.resolve();
+    if (running || !chosen || !current) return Promise.resolve();
+    // Nothing offers a second connection until this one has opened or failed.
+    show(...(game.hidden ? [] : [game]));
     return step(
       'Connecting…',
       async () => {
-        if (joinFirst) await current.join(chosen);
         await current.requestConnectCookie(chosen);
-        if (session === current) open();
+        if (session === current) open(chosen);
       },
-      () => show(game, reconnect)
+      offerAgain
     );
   }
 
-  function open(): void {
+  function open(chosen: Realm): void {
+    disconnect();
     const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
     const next = new WebSocket(`${scheme}://${window.location.host}/ws/game`);
     socket = next;
@@ -119,9 +130,7 @@ export function startPlayPage(): void {
       opened = true;
       // The connect cookie allows one LOGIN, and only for its first seconds.
       next.send('LOGIN');
-      status.textContent = realm
-        ? `Connected. Type PLAY ${realm.tenantSlug}/${realm.worldSlug}`
-        : 'Connected.';
+      status.textContent = `Connected. Type PLAY ${chosen.tenantSlug}/${chosen.worldSlug}`;
       show(game);
       terminal.focus();
     });
@@ -137,7 +146,7 @@ export function startPlayPage(): void {
       status.textContent = opened
         ? 'Disconnected.'
         : 'The game refused the connection.';
-      show(game, reconnect);
+      offerAgain();
     });
   }
 
@@ -152,6 +161,7 @@ export function startPlayPage(): void {
         button.type = 'button';
         button.textContent = choice.label;
         button.addEventListener('click', () => {
+          if (running) return;
           realm = choice;
           void connect();
         });
@@ -183,8 +193,6 @@ export function startPlayPage(): void {
       }
     ).then(() => connect());
   });
-  byId('join-yes').addEventListener('click', () => void connect(true));
-  byId('join-no').addEventListener('click', () => leave(''));
   reconnect.addEventListener('click', () => void connect());
   signOut.addEventListener('click', () => leave('Signed out.'));
 

@@ -39,6 +39,8 @@ type Answer = unknown | { refuse: string };
 
 /** Stand-in for Account: the newest answer set for a path wins. */
 let answers: Record<string, Answer>;
+/** An answer waits for its path's promise, when there is one. */
+let held: Record<string, Promise<void>>;
 let calls: { path: string; init: RequestInit }[];
 
 const WORLD = { tenantSlug: 't', worldSlug: 'small', displayName: 'Small' };
@@ -55,17 +57,19 @@ beforeEach(() => {
   ).body.innerHTML;
   FakeSocket.all = [];
   calls = [];
+  held = {};
   answers = {
     '/player-bootstrap': { bootstrapToken: 'signed-in' },
     '/bootstrap/worlds': [WORLD],
     '/bootstrap/worlds/small/realms?tenantSlug=t': [REALM],
     '/connect-token': { requestId: 'r' },
-    '/bootstrap/join': { success: true },
   };
   vi.stubGlobal('WebSocket', FakeSocket);
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const path = url.replace('/api/account/auth', '');
     calls.push({ path, init });
+    await held[path];
+    init.signal?.throwIfAborted();
     const answer = answers[path] as { refuse?: string };
     return answer.refuse
       ? Response.json(
@@ -154,18 +158,16 @@ it('stays on the sign-in boxes after a wrong password', async () => {
   expect(FakeSocket.all).toHaveLength(0);
 });
 
-it('asks before joining and joins only on yes', async () => {
+it('offers no way to join a world the player has not joined', async () => {
   answers['/connect-token'] = { refuse: 'JOIN_REQUIRED' };
   signIn();
-  await vi.waitFor(() => expect(find('join').hidden).toBe(false));
-  expect(calls.some((call) => call.path === '/bootstrap/join')).toBe(false);
-
-  answers['/connect-token'] = { requestId: 'r' };
-  find('join-yes').click();
-  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
-  expect(calls.filter((call) => call.path === '/bootstrap/join')).toHaveLength(
-    1
+  await vi.waitFor(() =>
+    expect(status()).toBe(
+      'You have not joined this world yet, and this page cannot do that yet.'
+    )
   );
+  expect(calls.some((call) => call.path === '/bootstrap/join')).toBe(false);
+  expect(FakeSocket.all).toHaveLength(0);
 });
 
 it('offers several worlds and leaves out one that is closed', async () => {
@@ -233,4 +235,119 @@ it('signing out while connecting opens nothing and clears the text', async () =>
   expect(FakeSocket.all).toHaveLength(1);
   expect(lines()).toEqual([]);
   expect(status()).toBe('Signed out.');
+});
+
+/** Holds a path's next answers back until the returned function is called. */
+function hold(path: string): () => void {
+  let release = () => {};
+  held[path] = new Promise((resolve) => (release = resolve));
+  return () => {
+    delete held[path];
+    release();
+  };
+}
+
+const connectCalls = () =>
+  calls.filter((call) => call.path === '/connect-token');
+
+it('keeps one connection however often reconnect is pressed', async () => {
+  (await play()).close();
+  const reconnect = find<HTMLButtonElement>('reconnect');
+  reconnect.click();
+  reconnect.click();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(2));
+  // The next connection has not opened yet, and nothing offers another one.
+  expect(reconnect.hidden).toBe(true);
+  expect(connectCalls()).toHaveLength(2);
+
+  // Even a press that gets through replaces the old connection.
+  reconnect.click();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(3));
+  expect(FakeSocket.all[1].readyState).toBe(3);
+  FakeSocket.all[2].accept();
+  find('sign-out').click();
+  expect(FakeSocket.all.map((socket) => socket.readyState)).toEqual([3, 3, 3]);
+  expect(status()).toBe('Signed out.');
+});
+
+it('ignores a second world while the first is connecting', async () => {
+  answers['/bootstrap/worlds'] = [
+    WORLD,
+    { tenantSlug: 't', worldSlug: 'big', displayName: 'Big' },
+  ];
+  answers['/bootstrap/worlds/big/realms?tenantSlug=t'] = [REALM];
+  signIn();
+  await vi.waitFor(() => expect(status()).toBe('Choose a world.'));
+  const release = hold('/connect-token');
+  const [small, big] = find('realms').querySelectorAll('button');
+  small.click();
+  big.click();
+  release();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+  FakeSocket.all[0].accept();
+  expect(status()).toBe('Connected. Type PLAY t/small');
+});
+
+it('stops the old connect call on sign-out, so it cannot reach the next sign-in', async () => {
+  const release = hold('/connect-token');
+  signIn();
+  await vi.waitFor(() => expect(connectCalls()).toHaveLength(1));
+  find('sign-out').click();
+  expect(connectCalls()[0].init.signal!.aborted).toBe(true);
+  release();
+
+  answers['/player-bootstrap'] = { bootstrapToken: 'second' };
+  signIn();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+  expect(connectCalls()).toHaveLength(2);
+  const [, second] = connectCalls();
+  expect(second.init.signal!.aborted).toBe(false);
+  expect(new Headers(second.init.headers).get('Authorization')).toBe(
+    'Bearer second'
+  );
+});
+
+it('asks for no cookie when signed out before the world was read', async () => {
+  const release = hold('/bootstrap/worlds/small/realms?tenantSlug=t');
+  signIn();
+  await vi.waitFor(() => expect(calls).toHaveLength(3));
+  release();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+  FakeSocket.all[0].close();
+
+  const releaseAgain = hold('/bootstrap/worlds/small/realms?tenantSlug=t');
+  const before = connectCalls().length;
+  find('reconnect').click();
+  find('sign-out').click();
+  releaseAgain();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(connectCalls()).toHaveLength(before);
+});
+
+it('lets the player pick another world after one could not be entered', async () => {
+  answers['/bootstrap/worlds'] = [
+    WORLD,
+    { tenantSlug: 't', worldSlug: 'big', displayName: 'Big' },
+  ];
+  answers['/bootstrap/worlds/big/realms?tenantSlug=t'] = [REALM];
+  answers['/connect-token'] = { refuse: 'JOIN_REQUIRED' };
+  signIn();
+  await vi.waitFor(() => expect(status()).toBe('Choose a world.'));
+  const [small, big] = find('realms').querySelectorAll('button');
+  small.click();
+  expect(find('realms').hidden).toBe(true);
+  await vi.waitFor(() => expect(find('reconnect').hidden).toBe(false));
+  expect(find('realms').hidden).toBe(false);
+
+  answers['/connect-token'] = { requestId: 'r' };
+  small.click();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+  FakeSocket.all[0].close();
+  expect(find('realms').hidden).toBe(false);
+
+  big.click();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(2));
+  FakeSocket.all[1].accept();
+  expect(status()).toBe('Connected. Type PLAY t/big');
+  expect(find('realms').hidden).toBe(true);
 });

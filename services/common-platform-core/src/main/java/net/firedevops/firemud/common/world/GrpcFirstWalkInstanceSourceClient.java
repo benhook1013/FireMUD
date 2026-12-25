@@ -58,6 +58,11 @@ public final class GrpcFirstWalkInstanceSourceClient
   }
 
   @Override
+  protected boolean channelRetriesEnabled() {
+    return false;
+  }
+
+  @Override
   protected String configuredTarget(ServiceEndpointsProperties endpoints) {
     return endpoints.getWorldManagementService();
   }

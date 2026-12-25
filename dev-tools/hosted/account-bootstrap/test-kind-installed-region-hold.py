@@ -73,6 +73,22 @@ class InstalledRegionHoldTest(unittest.TestCase):
             window.close(Mock())
             self.assertEqual(checked.call_count, 3)
 
+    def test_readiness_polls_repeat_only_the_local_check_after_one_complete_answer(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            region = importlib.import_module("kind_installed_region_hold")
+        complete = Mock(side_effect=[RuntimeError("custody not proven"), None, None])
+        local = Mock()
+        served = region._ReadinessCheck(complete, local)
+        with self.assertRaisesRegex(RuntimeError, "custody not proven"):
+            served()
+        served()
+        served()
+        local.assert_not_called()
+        served()
+        self.assertEqual(complete.call_count, 3)
+        local.assert_called_once()
+
     def test_changed_generation_during_complete_recheck_refuses_answer(self):
         installed_smoke = Path(__file__).with_name("installed-smoke")
         with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
