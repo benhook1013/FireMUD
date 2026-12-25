@@ -415,7 +415,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       assertThatThrownBy(() -> f.owner().read(request()))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(25);
+      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(26);
     }
   }
 
@@ -574,7 +574,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       Request read = request();
       var original = f.owner().read(read);
       long installedEpoch = original.catalog().catalogEpoch();
-      assertThat(installedEpoch).isEqualTo(25);
+      assertThat(installedEpoch).isEqualTo(26);
       long installedRows = f.count("world_runtime_family_catalog_epoch");
       assertThat(installedRows).isEqualTo(installedEpoch);
       long futureEpoch = installedEpoch + 1;

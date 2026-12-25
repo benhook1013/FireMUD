@@ -4024,7 +4024,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var neverSent =
         new WorldPlayerMovementRepository.Move(
             actor,
-            UUID.randomUUID(),
+            UUID.fromString("01938c5e-7a3b-7c21-9d4f-6b1e2f3a4c5d"),
             "sha256:" + "c".repeat(64),
             regionId,
             regionEpoch,
