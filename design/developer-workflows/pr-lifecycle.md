@@ -35,7 +35,7 @@ These aren't specific to FireMUD. Each line is deleted once FireController has i
 
 The user's preferences:
 
-- Prefer the fewest PRs that stay reviewable: group related or small changes, even across domains, and split only for unrelated risk or when a PR gets hard to review.
+- Give each PR a clear boundary and a reasonable size to review, with room for review fixes. Group small or related changes inside that boundary, even across domains; doing a different job isn't by itself a reason for a separate PR. Split when a PR gets hard to review or mixes in unrelated risk.
 - Workers may split, add or retarget their own PRs within assigned work without asking. Take a much more fragmented stack, or an unclear owner, to the coordinator.
 - Only the user adds rounds beyond a cap, removes a PR from the queue, or waives Hosted review. The waiver is for one oversized PR whose feature work CodeRabbit has already substantially covered; record the waived review as not run.
 - The Overseer or the user reviews routed findings at milestones so they don't pile up unowned, and may prioritize deferred ones later.
