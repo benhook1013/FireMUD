@@ -49,6 +49,7 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from kind_coordination_live_readback import expected_installed_configuration
 from kind_coordination_tls import installed_issuer_partition_key
+from kind_play_check_window import RECEIPT
 
 A, B, C, D, E = (f"{n}{n}{n}{n}{n}{n}{n}{n}-1111-4111-8111-111111111111" for n in "abcde")
 SHA = "sha256:" + "1" * 64
@@ -909,6 +910,8 @@ class AttestorTest(unittest.TestCase):
             serving.keep_answering(stopped)
             self.assertEqual(asked, [1, 1, 1])  # One complete check for each player's first answer.
             self.assertEqual(len(checks), 3 + 2 * 3)  # And one at each start; each end checks the answers too.
+            receipt = json.loads((self.folder / RECEIPT).read_text())
+            self.assertEqual(len(receipt["windows"]), 1)  # However long the game stays open.
             with self.assertRaisesRegex(RuntimeError, "installation changed"):
                 self.current = {**self.binding, "coordOpsRoAclDigest": SHA}
                 serving.keep_answering(stopped)
