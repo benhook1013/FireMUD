@@ -111,6 +111,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private String initialBarrierKey;
   private Server server;
   private volatile boolean originReceivingEnabled;
+  private volatile long sessionDurationMillis = 120_000L;
 
   public static CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture open(
       DriverManagerDataSource accountDataSource,
@@ -1018,7 +1019,12 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var result =
         coordinator(account, jwks, capacityClient, coordinatorClock)
             .completeOriginalNew(
-                admission, originalLoginJwt, installation, 120_000L, deadline, capacityRequest);
+                admission,
+                originalLoginJwt,
+                installation,
+                sessionDurationMillis,
+                deadline,
+                capacityRequest);
     lastResult = result;
     return new Receipt(
         result.transitionId(),
@@ -1287,6 +1293,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                 new net.firedevops.firemud.gamesession.service
                     .CanonicalGameplayOriginalNewOriginFinalAdmissionRedisScriptContribution()));
     originReceivingEnabled = true;
+  }
+
+  /** Admits with the longest session, which outlives the bound token issued just before it. */
+  public void useLongestSession() {
+    sessionDurationMillis = 300_000L;
   }
 
   public void useOrdinaryFinalAdmission() {

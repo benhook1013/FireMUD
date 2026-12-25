@@ -133,6 +133,25 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     fixture.requireNoMutation();
   }
 
+  /** An executor may have selected another player's move after the caller found its own. */
+  @Test
+  void aSelectedMoveIsNeverReplacedByTheRegionsNextOne() {
+    var fixture = new Fixture(8, State.STAGED);
+    assertThatThrownBy(() ->
+            fixture.recovery.recoverSelected(
+                UUID.randomUUID(), fixture.installation, fixture.deadline))
+        .isInstanceOf(IllegalStateException.class);
+    verify(fixture.world, never()).settle(any(), any());
+    fixture.requireNoMutation();
+    when(fixture.world.settle(fixture.move, fixture.deadline))
+        .thenReturn(Optional.of(fixture.receipt));
+    fixture.commitAndClean();
+    assertThat(
+            fixture.recovery.recoverSelected(
+                fixture.batchId, fixture.installation, fixture.deadline))
+        .contains(fixture.receipt);
+  }
+
   @Test
   void commitBeforeCleanupRecoveryDoesNotRestageOrSendAndLostCleanupStaysHeld() {
     var fixture = new Fixture(8, State.COMMITTED);

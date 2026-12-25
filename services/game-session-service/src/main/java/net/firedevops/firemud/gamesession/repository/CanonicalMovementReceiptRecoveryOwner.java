@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionExecutionCurrentness.Phase;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
@@ -31,12 +32,24 @@ final class CanonicalMovementReceiptRecoveryOwner {
    * lasts. Returns the receipt of a move that happened, or empty for one that never will.
    */
   Optional<WorldReceipt> recoverCurrent(Installation installation, OperationDeadline deadline) {
+    return recover(null, installation, deadline);
+  }
+
+  /** The same for one batch only. It refuses when the region's active batch is another one. */
+  Optional<WorldReceipt> recoverSelected(
+      UUID batchId, Installation installation, OperationDeadline deadline) {
+    return recover(Objects.requireNonNull(batchId), installation, deadline);
+  }
+
+  private Optional<WorldReceipt> recover(
+      UUID selected, Installation installation, OperationDeadline deadline) {
     Objects.requireNonNull(installation);
     Objects.requireNonNull(deadline);
     var observed = installation.observeMovementLedger(batches, Phase.READ, deadline);
     var owner = observed.owner();
     var batch = observed.snapshot().active();
     if (batch == null || batch.cleared()) throw unavailable();
+    if (selected != null && !selected.equals(batch.batchId())) throw unavailable();
     var move =
         installation.withMovementBudget(
             deadline, budget -> batches.forBudget(budget).readRecoveryRoot(owner, batch));

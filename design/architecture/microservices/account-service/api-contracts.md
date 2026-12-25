@@ -379,13 +379,13 @@ The caller is the exact same-namespace Game Session workload certificate, which 
 
 Account answers ACTIVE only when all of the following hold:
 
-- the issuance is committed and confirmed, every supplied identity matches, and the confirmed continuity has not expired
+- the issuance is committed and confirmed, every supplied identity matches, and neither the confirmed continuity nor the bound token has expired; no refresh replaces that token yet
 - no Account-wide security intent is pending
 - the current issuance fence, authority tuple (including applicable security and billing cutoffs) and membership baseline equal those the lineage was issued under, and the membership is active and admits gameplay
 - the durable token-identity fence is ACTIVE
 - Coordination Redis holds the exact ACTIVE registry record
 
-A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds and refuses the live use on any failure. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
+A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds and refuses the live use on any failure; Account's SQL stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
 
 ### Operator Authorization References
 
