@@ -445,7 +445,10 @@ class AccountFirstWalkLaunchAuthorizationPostgresIntegrationTest {
     }
 
     int rows(String table) {
-      return sources.dsl.fetchSingle("SELECT count(*)::INTEGER FROM " + table).get(0, Integer.class);
+      return sources
+          .dsl
+          .fetchSingle("SELECT count(*)::INTEGER FROM " + table)
+          .get(0, Integer.class);
     }
 
     private AccountDevOperatorAuthority authority(long lifetimeMillis) {
