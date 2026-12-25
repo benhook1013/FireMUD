@@ -79,7 +79,6 @@ class OrdinaryFirstWalkAccountConfiguration {
   private static final String GAME_SESSION = "game-session-service";
   private static final String WORLD = "world-management-service";
   private static final String ENTITY = "entity-management-service";
-  private static final int ORDINARY_PORT = 6565;
   private static final long OPERATOR_GRANT_MILLIS = 30_000L;
 
   /** One local AOF sync and at least one replica, as agreed for playable-dev. */
@@ -417,7 +416,7 @@ class OrdinaryFirstWalkAccountConfiguration {
                   OPERATOR_GRANT_MILLIS,
                   channel(
                       composed, workload, GAME_DESIGN, FirstWalkPorts.GAME_DESIGN_INITIAL_DRAFT),
-                  channel(composed, workload, ENTITY, ORDINARY_PORT),
+                  channel(composed, workload, ENTITY, FirstWalkPorts.ENTITY_ASSIGNMENT),
                   channel(
                       composed, workload, GAME_SESSION, FirstWalkPorts.GAME_SESSION_LAUNCH_READ),
                   startSession);
