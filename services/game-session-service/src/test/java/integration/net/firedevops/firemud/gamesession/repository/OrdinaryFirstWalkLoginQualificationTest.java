@@ -77,6 +77,7 @@ class OrdinaryFirstWalkLoginQualificationTest {
                 assertThatThrownBy(
                         () -> currentness.read(current, Deadline.after(1, TimeUnit.SECONDS), null))
                     .isInstanceOf(IllegalStateException.class));
+        silent.setSoTimeout(5_000);
         assertThat(silent.accept().isConnected()).isTrue();
       } finally {
         redis.shutdown(Duration.ZERO, Duration.ofSeconds(2));
