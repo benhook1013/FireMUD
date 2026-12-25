@@ -12,15 +12,17 @@ import io.grpc.ServerInterceptors;
 import io.grpc.Status;
 import io.grpc.TlsServerCredentials;
 import io.grpc.stub.StreamObserver;
+import java.security.cert.CertificateParsingException;
+import java.security.cert.X509Certificate;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Supplier;
 import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
-import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract.Readiness;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract.State;
@@ -154,10 +156,7 @@ public final class ConnectTokenReplayOperatorRegistration {
     public <Q, R> ServerCall.Listener<Q> interceptCall(
         ServerCall<Q, R> call, Metadata headers, ServerCallHandler<Q, R> next) {
       SSLSession session = call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION);
-      if (headers.containsKey(AUTHORIZATION)
-          || GrpcPeerIdentity.fromSslSession(session)
-              .filter(peer -> OPERATOR_URI.equals(peer.uri()))
-              .isEmpty()) {
+      if (headers.containsKey(AUTHORIZATION) || !exactOperator(session)) {
         call.close(
             Status.PERMISSION_DENIED.withDescription("Exact dedicated operator mTLS required"),
             new Metadata());
@@ -165,6 +164,26 @@ public final class ConnectTokenReplayOperatorRegistration {
       }
       return Contexts.interceptCall(
           Context.current().withValue(VERIFIED, Boolean.TRUE), call, headers, next);
+    }
+  }
+
+  /**
+   * Exactly one URI name, and it is the operator's. The operator is a person's tool, not a FireMUD
+   * service, so the shared service identity does not know it.
+   */
+  private static boolean exactOperator(SSLSession session) {
+    if (session == null) return false;
+    try {
+      var peer = session.getPeerCertificates();
+      if (peer == null || peer.length == 0 || !(peer[0] instanceof X509Certificate leaf)) {
+        return false;
+      }
+      var names = leaf.getSubjectAlternativeNames();
+      if (names == null) return false;
+      var uris = names.stream().filter(name -> Integer.valueOf(6).equals(name.get(0))).toList();
+      return uris.size() == 1 && OPERATOR_URI.equals(uris.get(0).get(1));
+    } catch (SSLPeerUnverifiedException | CertificateParsingException unverified) {
+      return false;
     }
   }
 }

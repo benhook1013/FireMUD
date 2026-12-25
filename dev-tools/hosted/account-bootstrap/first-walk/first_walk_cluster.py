@@ -261,13 +261,16 @@ class FirstWalkCluster:
 def wait_until(check, seconds, description, *, pause=2):
     deadline = time.monotonic() + seconds
     while True:
+        last = ""
         try:
             value = check()
-        except (RuntimeError, subprocess.SubprocessError):
-            value = None
+        except RuntimeError as failure:
+            value, last = None, f". The last try ended with: {failure}"
+        except subprocess.SubprocessError:
+            value, last = None, ". The last command did not finish"
         if value:
             return value
-        require(time.monotonic() < deadline, f"Timed out waiting for {description}")
+        require(time.monotonic() < deadline, f"Timed out waiting for {description}{last}")
         time.sleep(pause)
 
 

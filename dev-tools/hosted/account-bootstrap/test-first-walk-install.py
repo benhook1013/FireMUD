@@ -91,6 +91,17 @@ def draft_receipt():
     return wire.frame("dev-initial-draft-creation-receipt/v2", wire.frame(*request), *target, *source)
 
 
+class WaitTest(unittest.TestCase):
+    def test_a_wait_that_runs_out_says_how_the_last_try_ended(self):
+        def refused():
+            raise RuntimeError("the door was refused")
+
+        with self.assertRaisesRegex(RuntimeError, "waiting for the door. The last try ended with: the door was refused"):
+            clusters.wait_until(refused, 0, "the door")
+        with self.assertRaisesRegex(RuntimeError, "waiting for the door$"):
+            clusters.wait_until(lambda: None, 0, "the door")
+
+
 class WireTest(unittest.TestCase):
     def test_receipt_descriptor_and_launch_request(self):
         initial = wire.decode_initial_draft_receipt(draft_receipt())
