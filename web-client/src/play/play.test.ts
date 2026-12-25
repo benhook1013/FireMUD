@@ -177,6 +177,7 @@ it('asks before joining and joins only on yes', async () => {
   answers['/connect-token'] = { refuse: 'JOIN_REQUIRED' };
   signIn();
   await vi.waitFor(() => expect(find('join').hidden).toBe(false));
+  expect(status()).toBe('You have not joined this world yet. Join it?');
   expect(calls.some((call) => call.path === '/bootstrap/join')).toBe(false);
 
   answers['/connect-token'] = { requestId: 'r' };
