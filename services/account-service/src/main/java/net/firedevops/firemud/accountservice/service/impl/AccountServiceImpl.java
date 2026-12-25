@@ -128,6 +128,7 @@ import net.firedevops.firemud.common.account.authority.PasswordResetAuthorityEve
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.RetainedTargetSelector;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.common.security.JwtAuthProperties;
 import net.firedevops.firemud.common.security.JwtClaims;
 import net.firedevops.firemud.common.security.JwtUtil;
@@ -635,6 +636,7 @@ public class AccountServiceImpl implements AccountService {
     } catch (AuthenticationException failure) {
       throw failure;
     } catch (RuntimeException failure) {
+      logger.warn("Gameplay target read refused causes={}", FailureCauses.of(failure));
       throw new AuthenticationException(
           "ADMISSION_POINTER_UNAVAILABLE",
           "Gameplay target authority is unavailable; retry the same request",
