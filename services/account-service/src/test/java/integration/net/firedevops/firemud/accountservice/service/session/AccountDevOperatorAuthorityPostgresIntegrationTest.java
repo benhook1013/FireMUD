@@ -9,7 +9,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -157,8 +159,10 @@ class AccountDevOperatorAuthorityPostgresIntegrationTest {
       var answer = new AtomicReference<DevInitialDraftOutcome>();
       var asked = new ArrayList<byte[]>();
       var start = new UUID(0L, 0L);
+      // A fixed moment, so a slow run never moves a sweep past the grace period.
+      var claimed = Clock.fixed(Instant.now(), ZoneOffset.UTC);
       var held =
-          owner(issued, answer, 30_000L)
+          sweeper(issued, answer, asked, null, claimed, 0)
               .claim(issued.compact(), issued.environment(), request.action(), wire, wire);
       var refusal =
           new DevInitialDraftOutcome.Refused(
@@ -170,20 +174,20 @@ class AccountDevOperatorAuthorityPostgresIntegrationTest {
 
       // A current grant, and one still within the grace period, is never sent for a decision.
       for (int seconds : new int[] {0, 45}) {
-        assertThat(sweeper(issued, answer, asked, null, seconds).settleExpired(start, 1))
+        assertThat(sweeper(issued, answer, asked, null, claimed, seconds).settleExpired(start, 1))
             .isEqualTo(start);
       }
       assertThat(asked).isEmpty();
 
       // An unreachable or undecided target keeps the hold, and the sweep itself goes on.
-      var undecided = sweeper(issued, answer, asked, null, 90);
+      var undecided = sweeper(issued, answer, asked, null, claimed, 90);
       assertThat(undecided.settleExpired(start, 1))
           .isEqualTo(request.action().operatorOperationId());
       assertThat(asked).hasSize(1);
       assertThatThrownBy(() -> resetPassword(f, token))
           .isInstanceOf(SourceEvidenceUnavailableException.class);
 
-      var sweeper = sweeper(issued, answer, asked, refusal, 90);
+      var sweeper = sweeper(issued, answer, asked, refusal, claimed, 90);
       assertThat(sweeper.settleExpired(start, 32)).isEqualTo(start);
       assertThat(asked).hasSize(2).allSatisfy(bytes -> assertThat(bytes).containsExactly(wire));
       assertThat(
@@ -208,12 +212,13 @@ class AccountDevOperatorAuthorityPostgresIntegrationTest {
       AtomicReference<DevInitialDraftOutcome> answer,
       List<byte[]> asked,
       DevInitialDraftOutcome decision,
+      Clock claimed,
       int seconds) {
     return owner(
         issued,
         answer,
         30_000L,
-        Clock.offset(Clock.systemUTC(), Duration.ofSeconds(seconds)),
+        Clock.offset(claimed, Duration.ofSeconds(seconds)),
         wire -> {
           asked.add(wire);
           if (decision == null) throw new IllegalStateException("target unavailable");
