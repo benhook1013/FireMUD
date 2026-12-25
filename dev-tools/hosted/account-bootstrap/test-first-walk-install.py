@@ -1246,12 +1246,22 @@ class InstallOrderTest(unittest.TestCase):
         starting = {layout.WORLD: 2, "redis-coord": 1}
 
         def pod_of(name):
-            # The rollout status is still the one from before the restart; only the Pod shows that it is starting.
+            # What Kubernetes shows is still from before the restart until a command ran in the Pod.
+            self.assertIn(name, reached)
             if starting.get(name, 0):
                 starting[name] -= 1
                 raise RuntimeError(f"The {name} Pod is not the ready one")
             self.events.append("ready " + name)
             return name
+
+        unknown, reached = {"redis-coord-replica", layout.WORLD}, set()
+
+        def run_in(name, *command):
+            if name in unknown:
+                unknown.remove(name)
+                raise RuntimeError("Scoped kubectl operation failed (1)")  # The node doesn't know the Pod yet.
+            reached.add(name)
+            return ""
 
         api = iter([RuntimeError("Scoped kubectl operation failed (1)")])
 
@@ -1260,7 +1270,7 @@ class InstallOrderTest(unittest.TestCase):
                 raise refused
             return self.bind(tool)
 
-        self.cluster.pod_of = pod_of
+        self.cluster.pod_of, self.cluster.exec = pod_of, run_in
         with patch.object(installer.FirstWalkInstall, "bind", bind), \
                 patch.object(self.tool, "refresh_coordination", side_effect=lambda: self.cluster.change("coordination")), \
                 patch.object(self.tool, "_require_listeners"), patch.object(clusters.time, "sleep"):

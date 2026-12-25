@@ -450,11 +450,16 @@ SELECT json_build_object(
         wait_until(self.bind, 300, "the cluster to answer")
         require(self.journal.state("register") == "DONE", "Nothing was registered yet; run install again")
 
+        def is_up(name):
+            # Just after a machine restart Kubernetes still shows how things were. Only a node that knows the
+            # Pod again can run a command in it, and what it shows after that is about the new process.
+            self.cluster.exec(name, "true")
+            return self.cluster.pod_of(name)
+
         def ready(names):
             for name in names:
                 self.cluster.read("rollout", "status", f"deployment/{name}", "--timeout=600s", timeout=615)
-                # Just after a machine restart that status is still the old one, so the Pod itself must be ready too.
-                wait_until(lambda name=name: self.cluster.pod_of(name), 600, f"{name} to be ready")
+                wait_until(lambda name=name: is_up(name), 600, f"{name} to be ready")
 
         # The refresh changes Account, and before any change World revokes the old registration.
         ready((*layout.BACKING, layout.WORLD))
