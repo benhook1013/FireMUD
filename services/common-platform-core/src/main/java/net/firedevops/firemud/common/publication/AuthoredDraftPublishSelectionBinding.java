@@ -95,6 +95,10 @@ public final class AuthoredDraftPublishSelectionBinding {
       String storedJson, String storedDigest) {
     Objects.requireNonNull(storedJson, "storedJson");
     Objects.requireNonNull(storedDigest, "storedDigest");
+    // Publication notes have no size limit, so a large selection is decoded every time.
+    if (storedJson.length() > RecentlyDecoded.MAX_REMEMBERED_BYTES) {
+      return decodeStored(storedJson, storedDigest);
+    }
     return RECENT.get(
         new Stored(storedJson, storedDigest), () -> decodeStored(storedJson, storedDigest));
   }

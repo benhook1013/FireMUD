@@ -58,7 +58,7 @@ When it runs, for a change that affects the running services:
 | Into `develop` | Once, when its reviews close |
 | Stacked on another PR | Not until it targets `develop` or `main` |
 
-A `develop` PR shows a pending `PR Smoke` status and no `Smoke Gate` until then, so it counts as waiting, not passed. FireController adds the `run-smoke` label once the reviews close, and that label starts the run. Add the label yourself to run it sooner, or take it off and add it again for a fresh run and images of the current merge. While the label is on, every push runs Smoke; FireController takes off a label it added when the run reports. Any later push waits again and needs its own run.
+A `develop` PR shows a pending `PR Smoke` status and no `Smoke Gate` until then, so it counts as waiting, not passed. The `run-smoke` label starts the run. For now, add it yourself once the reviews close; take it off and add it again for a fresh run and images of the current merge. While the label is on, every push runs Smoke, so take it off when the run reports. Any later push then waits again and needs its own run. FireController is planned to add and remove the label itself.
 
 After a push to `develop` or `main`, [`smoke-full.yml`](../../.github/workflows/smoke-full.yml) runs the same proof on the exact image digests just built. The commit and branch tags are assigned only if both transports pass.
 
