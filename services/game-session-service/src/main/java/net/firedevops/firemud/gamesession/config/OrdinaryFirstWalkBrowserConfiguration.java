@@ -6,6 +6,7 @@ import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnv
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Primary;
 import org.springframework.core.env.Environment;
 
 /**
@@ -19,7 +20,9 @@ import org.springframework.core.env.Environment;
 class OrdinaryFirstWalkBrowserConfiguration {
   private static final int MAX_KEY_BYTES = 4 * 1024;
 
+  /** Primary over the always-present source that knows no key. */
   @Bean
+  @Primary
   GatewayVerificationKeySource firstWalkGatewayContextKey(
       FirstWalkWorkload workload, Environment environment) {
     if (!environment.getProperty(

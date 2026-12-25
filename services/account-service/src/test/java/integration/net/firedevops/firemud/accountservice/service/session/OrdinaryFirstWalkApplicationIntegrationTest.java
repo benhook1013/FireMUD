@@ -251,6 +251,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
 
     promoteFirstSigner();
     awaitServing();
+    assertThat(running.getBeansOfType(AccountConnectTokenIssuanceOwner.class)).isEmpty();
 
     // A restart needs no materializer: the same mounted key is enough.
     restart();
@@ -278,7 +279,10 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
 
   @Test
   void signInLimitsAndTenantCreationUseTheRealRedisFacts() throws Exception {
+    properties.put("firemud.first-walk.browser.enabled", () -> "true");
     start();
+    assertThat(running.getBeansOfType(AccountConnectTokenIssuanceOwner.class)).hasSize(1);
+    assertThat(running.getBeansOfType(AccountConnectTokenLoginVerifier.class)).hasSize(1);
     var limits = running.getBean(AccountCredentialAbuseService.class);
     var source = new CredentialSourceContext("192.0.2.7", Transport.HTTP);
     // The limits count per window, so the whole sequence must fit in one.

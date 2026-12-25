@@ -1765,17 +1765,20 @@ public class AccountServiceImpl implements AccountService {
     }
   }
 
-  /** Internal primary-credential hook for the unregistered canonical gameplay LOGIN owner. */
+  /** The same locked, verified and active checks as a password LOGIN, without a password. */
   @Transactional(
       propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
       noRollbackFor = AuthenticationException.class)
-  /** The same locked, verified and active checks as a password LOGIN, without a password. */
   public void requireGameplayLoginEligible(Account lockedAccount) {
     requireWritableGameplayCredentialTransaction();
     requireAuthenticationPersistedIdentity(lockedAccount);
     requireAuthenticationEligible(lockedAccount);
   }
 
+  /** Internal primary-credential hook for the unregistered canonical gameplay LOGIN owner. */
+  @Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
+      noRollbackFor = AuthenticationException.class)
   public CredentialVerification verifyGameplayPrimaryCredential(
       Account lockedAccount, String secret) {
     requireWritableGameplayCredentialTransaction();

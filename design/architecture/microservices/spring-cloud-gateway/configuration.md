@@ -124,4 +124,23 @@ The [Security Architecture](../../system-architecture-security.md#authenticated-
 
 ## Ordinary First Walk
 
-In an [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev), the Gateway adds no port besides the private TCP Proxy listener described above. It refuses to start unless its authenticated upstream is Game Session's `playable-dev` TCP receiver on port 8444, and its private TCP Proxy listener is on with trust profile `production_uri` for exactly the `playable-dev` TCP Proxy. The fixture readiness relay must be off. The private listener then also serves `/actuator/health/firstWalk`, which TCP Proxy polls; the Deployment must use the same path for readiness, because the strict `readiness` group stays down in this mode, and must set `MANAGEMENT_ENDPOINT_HEALTH_SHOWCOMPONENTS=always` or that path answers 404. The public `/ws/game` socket stays closed: [ADR 0029](../../decisions/adr-0029-single-use-gameplay-connect-token-carriage.md) requires a connect token that nothing issues yet.
+In an [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev), the Gateway adds no port besides the private TCP Proxy listener described above. It refuses to start unless its authenticated upstream is Game Session's `playable-dev` TCP receiver on port 8444, and its private TCP Proxy listener is on with trust profile `production_uri` for exactly the `playable-dev` TCP Proxy. The fixture readiness relay must be off. The private listener then also serves `/actuator/health/firstWalk`, which TCP Proxy polls; the Deployment must use the same path for readiness, because the strict `readiness` group stays down in this mode, and must set `MANAGEMENT_ENDPOINT_HEALTH_SHOWCOMPONENTS=always` or that path answers 404. The public `/ws/game` socket stays closed unless the browser connection below is also switched on.
+
+### Browser Connection
+
+`firemud.first-walk.browser.enabled=true`, set beside `firemud.first-walk.enabled=true` on Gateway, Account and Game Session, opens the public `/ws/game` socket by single-use connect token only, under [ADR 0029](../../decisions/adr-0029-single-use-gameplay-connect-token-carriage.md). It is off by default, exists only in `playable-dev`, and Telnet depends on none of it. Outside this mode every browser connection stays refused.
+
+The order for one connection is: `POST /api/account/auth/player-bootstrap`, discovery (and JOIN where needed) under `/api/account/auth/bootstrap/`, `POST /api/account/auth/connect-token`, then the `/ws/game` upgrade with the cookie Account set. Gateway checks Origin, cookie, signature and times, consumes the token once in Coordination Redis, waits for the durability acknowledgement, and only then opens its authenticated upstream connection. The token is spent even if that upgrade then fails. The player then sends `LOGIN` without credentials inside the signed connect context's lifetime (at most 30 seconds), once per token, and `PLAY`, `LOOK` and moves as on Telnet. The external JOIN route opens only while both switches are on.
+
+Account's public JWKS read is Gateway's only source of verification keys. Any uncertainty in Redis or in the acknowledgement refuses the connection and closes the shared readiness record. A new or reset Coordination Redis therefore starts closed, and stays closed until the ADR 0029 deadline has passed and the installation operator reopens it.
+
+| Gateway input | Value |
+| --- | --- |
+| `firemud.first-walk.browser.origins` | The exact allowed browser origins, comma separated |
+| `firemud.gateway.replay-domain` | `gateway-connect-token-replay-v1` |
+| `firemud.gateway.connect-token-clock-skew-ms`, `firemud.gateway.replay-consume-ack-timeout-ms` | Optional; 5000 and 1000 |
+| `gateway-coordination/{username,password,ca.crt}` mount | Redis user `gateway_coord_app` on `redis-coord` port 6380, limited to the `gateway:connect-token:{gateway-connect-token-replay-v1}:*` keys |
+| `connect-context-signing/private.pem` mount | RSA key that signs the connect context. Only Gateway may read it; [Game Session](../game-session-service/configuration.md#ordinary-first-walk) mounts the public half |
+| Operator listener | `127.0.0.1` on `FirstWalkPorts.GATEWAY_OPERATOR`, operator CA only: read the admission state, and reopen it after a fresh probe |
+
+The first-walk install tool does not supply these inputs yet, so the switch cannot be turned on in an installed `playable-dev`.

@@ -1,5 +1,8 @@
 package integration.net.firedevops.firemud.springcloudgateway.connecttoken;
 
+import static integration.net.firedevops.firemud.springcloudgateway.connecttoken.ConnectTokenTestSupport.KEY_ID;
+import static integration.net.firedevops.firemud.springcloudgateway.connecttoken.ConnectTokenTestSupport.grantGateway;
+import static integration.net.firedevops.firemud.springcloudgateway.connecttoken.ConnectTokenTestSupport.redis;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -7,20 +10,13 @@ import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.SslOptions;
 import io.lettuce.core.api.StatefulRedisConnection;
-import io.lettuce.core.codec.StringCodec;
-import io.lettuce.core.output.StatusOutput;
-import io.lettuce.core.protocol.CommandArgs;
-import io.lettuce.core.protocol.CommandType;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
-import java.security.Signature;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -32,8 +28,6 @@ import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayCo
 import net.firedevops.firemud.common.security.GameplayConnectToken;
 import net.firedevops.firemud.common.security.GatewayConnectContextKeys;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope;
-import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.AuthorityTuple;
-import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.GameplayConnectSource;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.GatewaySigningKey;
 import net.firedevops.firemud.springcloudgateway.connecttoken.ConnectTokenReplayOwner;
 import net.firedevops.firemud.springcloudgateway.connecttoken.ConnectTokenReplayOwner.ReopenRefusedException;
@@ -42,7 +36,6 @@ import net.firedevops.firemud.springcloudgateway.connecttoken.FirstPartyConnectA
 import net.firedevops.firemud.springcloudgateway.connecttoken.FirstPartyConnectAdmission.Refusal;
 import net.firedevops.firemud.springcloudgateway.connecttoken.FirstPartyConnectAdmission.RefusedException;
 import net.firedevops.firemud.springcloudgateway.connecttoken.GatewayCoordinationConnections;
-import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.MethodOrderer;
@@ -62,13 +55,12 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class ConnectTokenReplayRedisIntegrationTest {
   private static final String PASSWORD = "gateway-coordination-test-password";
   private static final String PRIMARY_ALIAS = "connect-token-primary";
-  private static final String KEY_ID = "account-key";
   private static final String ORIGIN = "https://play.example.test";
   private static final Network NETWORK = Network.newNetwork();
   private static final GenericContainer<?> PRIMARY =
-      redis().withNetworkAliases(PRIMARY_ALIAS).withExposedPorts(6379);
+      redis(NETWORK).withNetworkAliases(PRIMARY_ALIAS).withExposedPorts(6379);
   private static final GenericContainer<?> REPLICA =
-      redis("--replicaof", PRIMARY_ALIAS, "6379").dependsOn(PRIMARY);
+      redis(NETWORK, "--replicaof", PRIMARY_ALIAS, "6379").dependsOn(PRIMARY);
 
   private static KeyPair accountKeys;
   private static GatewaySigningKey gatewayKey;
@@ -79,27 +71,6 @@ class ConnectTokenReplayRedisIntegrationTest {
   private static ConnectTokenReplayOwner owner;
   private static FirstPartyConnectAdmission admission;
   private static Readiness open;
-
-  private static GenericContainer<?> redis(String... extra) {
-    var command =
-        new java.util.ArrayList<>(
-            List.of(
-                "redis-server",
-                "--bind",
-                "0.0.0.0",
-                "--protected-mode",
-                "no",
-                "--appendonly",
-                "yes",
-                "--appendfsync",
-                "always",
-                "--maxmemory-policy",
-                "noeviction"));
-    command.addAll(List.of(extra));
-    return new GenericContainer<>(TestContainerImages.redis())
-        .withNetwork(NETWORK)
-        .withCommand(command.toArray(String[]::new));
-  }
 
   @BeforeAll
   static void start() throws Exception {
@@ -115,7 +86,7 @@ class ConnectTokenReplayRedisIntegrationTest {
             gatewayKeys.getPrivate());
     administrator = RedisClient.create(uri(null));
     admin = administrator.connect();
-    acl(admin);
+    grantGateway(admin, PASSWORD);
     connections = new GatewayCoordinationConnections(uri(PASSWORD), SslOptions.create());
     owner = owner(1);
     admission =
@@ -136,37 +107,6 @@ class ConnectTokenReplayRedisIntegrationTest {
     REPLICA.stop();
     PRIMARY.stop();
     NETWORK.close();
-  }
-
-  /** Exactly the permissions {@code first_walk_keys.py} installs for this user. */
-  private static void acl(StatefulRedisConnection<String, String> connection) {
-    var arguments = new CommandArgs<>(StringCodec.UTF8).add("SETUSER");
-    List.of(
-            GatewayConnectTokenReplayContract.PRINCIPAL,
-            "reset",
-            "on",
-            ">" + PASSWORD,
-            "~" + GatewayConnectTokenReplayContract.PREFIX + "*",
-            "-@all",
-            "+hello",
-            "+ping",
-            "+client|setinfo",
-            "+acl|whoami",
-            "+info",
-            "+eval",
-            "+waitaof",
-            "+time",
-            "+get",
-            "+set",
-            "+del",
-            "+exists",
-            "+pexpiretime",
-            "+hget",
-            "+hmget",
-            "+hgetall",
-            "+hset")
-        .forEach(arguments::add);
-    connection.sync().dispatch(CommandType.ACL, new StatusOutput<>(StringCodec.UTF8), arguments);
   }
 
   private static RedisURI uri(String password) {
@@ -311,44 +251,7 @@ class ConnectTokenReplayRedisIntegrationTest {
             RefusedException.class, refused -> assertThat(refused.refusal()).isEqualTo(refusal));
   }
 
-  /** Signed as Account signs it, with a scope as long as a real one. */
   private static String token(long fence, long ageSeconds) throws Exception {
-    long issuedAt = System.currentTimeMillis() / 1_000L - ageSeconds;
-    UUID tenant = UUID.randomUUID();
-    String tenantText = tenant.toString();
-    var source =
-        new GameplayConnectSource(
-            UUID.randomUUID(),
-            tenant,
-            UUID.randomUUID(),
-            "world",
-            "production",
-            UUID.randomUUID(),
-            "SHARED",
-            UUID.randomUUID(),
-            "1",
-            "1",
-            "s".repeat(1_200),
-            "request-1",
-            new AuthorityTuple(
-                "1",
-                "1",
-                Map.of(tenantText, "1"),
-                Map.of(tenantText, "1"),
-                List.of(),
-                null,
-                Map.of()),
-            Map.of(tenantText, "1"),
-            UUID.randomUUID().toString(),
-            Long.toString(fence),
-            null,
-            null,
-            issuedAt + GameplayConnectToken.MAX_LIFETIME_SECONDS);
-    String input =
-        GameplayConnectToken.signingInput(KEY_ID, GameplayConnectToken.claims(source, issuedAt));
-    var signer = Signature.getInstance("SHA256withRSA");
-    signer.initSign(accountKeys.getPrivate());
-    signer.update(input.getBytes(StandardCharsets.US_ASCII));
-    return GameplayConnectToken.compact(input, signer.sign());
+    return ConnectTokenTestSupport.token(accountKeys, fence, ageSeconds);
   }
 }

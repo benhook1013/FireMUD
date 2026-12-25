@@ -25,8 +25,9 @@ public class AccountConnectTokenIssuanceRepository {
   private final DSLContext dsl;
 
   @SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification = "The injected DSLContext is an internal transaction collaborator.")
+      value = {"CT_CONSTRUCTOR_THROW", "EI_EXPOSE_REP2"},
+      justification =
+          "Required-collaborator failure is intentional; the injected DSLContext is internal.")
   public AccountConnectTokenIssuanceRepository(DSLContext dsl) {
     this.dsl = Objects.requireNonNull(dsl);
   }

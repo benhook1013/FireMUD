@@ -30,6 +30,7 @@ import java.util.UUID;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
 import net.firedevops.firemud.account.v1.AuthenticateResponse;
+import net.firedevops.firemud.account.v1.FirstPartyConnectLogin;
 import net.firedevops.firemud.account.v1.GameplayLoginSourceContext;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding;
@@ -44,6 +45,7 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegatio
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.RecoveredCredential;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import net.firedevops.firemud.accountservice.service.session.AccountConnectTokenLoginVerifier;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAuthenticateReceiver;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCanonicalLoginOwner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayPrimaryCredentialVerifier;
@@ -303,6 +305,40 @@ class AccountGameplayAuthenticateReceiverTest {
   }
 
   @Test
+  void browserLoginAcceptsOnlyAConnectLoginAndNeverMixesCredentialKinds() {
+    var logins = mock(AccountConnectTokenLoginVerifier.class);
+    var browser =
+        new AccountGameplayAuthenticateReceiver(owner, verifier, "test", null, null, logins);
+    var connect =
+        FirstPartyConnectLogin.newBuilder()
+            .setAccountId(ACCOUNT_ID.toString())
+            .setConnectTokenJti(TOKEN_JTI.toString())
+            .build();
+    var web =
+        source()
+            .setTransportClass(
+                GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_FIRST_PARTY_WEB);
+    var bare = request().clearEmail().clearPassword().setSourceContext(web);
+    for (var refused :
+        List.of(
+            bare.clone().build(),
+            request().setSourceContext(web).build(),
+            request().setSourceContext(web).setConnectLogin(connect).build(),
+            request().setConnectLogin(connect).build(),
+            bare.clone().setConnectLogin(connect.toBuilder().setAccountId("1")).build(),
+            bare.clone().setConnectLogin(connect.toBuilder().setConnectTokenJti("1")).build())) {
+      assertFailure(
+          call(browser, WORKLOAD, refused), Status.Code.INVALID_ARGUMENT, "INVALID_ARGUMENT");
+    }
+    // Switched off, the same well-formed browser LOGIN is refused before anything is read.
+    assertFailure(
+        call(WORKLOAD, bare.clone().setConnectLogin(connect).build()),
+        Status.Code.PERMISSION_DENIED,
+        "PERMISSION_DENIED");
+    verifyNoInteractions(owner, verifier, logins);
+  }
+
+  @Test
   void exactOwnerAggregateIsProjectedWithoutNumericFallbackOrDroppedEvidence() {
     var result = result();
     when(owner.authenticate(any(), eq(WORKLOAD), eq(verifier))).thenReturn(result);
@@ -433,6 +469,11 @@ class AccountGameplayAuthenticateReceiverTest {
   }
 
   private Observed call(String peer, AuthenticateRequest request) {
+    return call(receiver, peer, request);
+  }
+
+  private static Observed call(
+      AccountGameplayAuthenticateReceiver receiver, String peer, AuthenticateRequest request) {
     var observed = new Observed();
     GrpcPeerIdentity identity = peer == null ? null : GrpcPeerIdentity.parseUri(peer).orElseThrow();
     Context.current()
