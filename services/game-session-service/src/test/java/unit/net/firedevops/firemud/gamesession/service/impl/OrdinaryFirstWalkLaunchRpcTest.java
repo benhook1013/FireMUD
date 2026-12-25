@@ -96,7 +96,7 @@ class OrdinaryFirstWalkLaunchRpcTest {
                 operation -> {
                   launched.add(operation);
                   if (launched.size() > 1) throw new IllegalStateException("not finished");
-                  return new Launched(receipt, new Open(null, DIGEST, "1"));
+                  return new Launched(receipt, new Open(null, DIGEST, "7"));
                 })
             .start();
     try {
@@ -126,7 +126,7 @@ class OrdinaryFirstWalkLaunchRpcTest {
       assertThat(response.getCanonicalLaunchReceipt().toByteArray())
           .containsExactly(receipt.canonicalBytes());
       assertThat(response.getReceiptDigest()).isEqualTo(receipt.digest());
-      assertThat(response.getIssuerLiveEpoch()).isEqualTo("1");
+      assertThat(response.getIssuerLiveEpoch()).isEqualTo("7");
       assertThat(refusal(pki, "operator", server, wire, null)).isEqualTo(Status.Code.UNAVAILABLE);
       assertThat(launched)
           .containsExactly(request.operatorOperationId(), request.operatorOperationId());

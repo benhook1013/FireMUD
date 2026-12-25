@@ -113,6 +113,22 @@ class AuthoredDraftPublishSelectionBindingTest {
         .isInstanceOf(IllegalArgumentException.class);
   }
 
+  @Test
+  void selectionWithVeryLargeNotesIsNotRemembered() {
+    var small = selection("remembered");
+    var large = selection("x".repeat(1024 * 1024));
+
+    assertThat(restored(small)).isSameAs(restored(small));
+    assertThat(restored(large)).isNotSameAs(restored(large));
+    assertThat(restored(large).digest()).isEqualTo(large.digest());
+  }
+
+  private static AuthoredDraftPublishSelectionBinding restored(
+      AuthoredDraftPublishSelectionBinding original) {
+    return AuthoredDraftPublishSelectionBinding.fromStored(
+        original.canonicalJson(), original.digest());
+  }
+
   private static AuthoredDraftPublishSelectionBinding selection(String notes) {
     var target =
         new DraftCommitBinding.TargetProof(

@@ -110,10 +110,20 @@ public final class OrdinaryDevPreseededActorAssignmentOwner {
     if (result.outcome() != PreseededActorAssignmentResult.Outcome.ASSIGNED) {
       return result;
     }
-    return settled(
-        request,
-        held,
-        characters.readOrdinaryDevAssignmentByIntent(request).orElseThrow(Unsettled::new));
+    return settled(request, held, committedReceipt(request));
+  }
+
+  /** The assignment has committed, so failing to read it back is retryable, not a refusal. */
+  private OrdinaryDevAssignmentReceipt committedReceipt(PreseededActorAssignmentRequest request) {
+    try {
+      return characters.readOrdinaryDevAssignmentByIntent(request).orElseThrow(Unsettled::new);
+    } catch (Unsettled missing) {
+      throw missing;
+    } catch (RuntimeException unread) {
+      var unsettled = new Unsettled();
+      unsettled.initCause(unread);
+      throw unsettled;
+    }
   }
 
   /** What Entity has permanently recorded for one original order. */

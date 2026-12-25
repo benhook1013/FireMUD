@@ -43,7 +43,6 @@ import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationClient;
 import net.firedevops.firemud.common.gamesession.GrpcOriginalStartSessionCurrentAttemptClient;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
-import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
@@ -441,7 +440,7 @@ class OrdinaryFirstWalkAccountConfiguration {
               FirstWalkWorkload.endpoint(
                   GAME_SESSION, FirstWalkPorts.GAME_SESSION_ASSIGNMENT_SOURCE));
           var tls = workload.tls();
-          var channels = new GrpcChannelFactory();
+          var channels = workload.channels();
           var outcomes =
               composed.open(
                   new GameDesignOriginalTenantCreationOutcomeClient(terminals, tls, channels, NS),
@@ -520,7 +519,7 @@ class OrdinaryFirstWalkAccountConfiguration {
     owners.setWorldManagementService(
         FirstWalkWorkload.endpoint(WORLD, FirstWalkPorts.WORLD_LAUNCH));
     var tls = workload.tls();
-    var channels = new GrpcChannelFactory();
+    var channels = workload.channels();
     var preparations =
         listeners.open(
             new WorldStartSessionExecutionTerminalReadClient(owners, tls, channels, NS),
@@ -562,7 +561,8 @@ class OrdinaryFirstWalkAccountConfiguration {
       FirstWalkListeners listeners, FirstWalkWorkload workload, String service, int port)
       throws IOException {
     var channel =
-        new GrpcChannelFactory()
+        workload
+            .channels()
             .buildChannelWithoutRetries(
                 FirstWalkWorkload.endpoint(service, port), port, workload.tls(), true);
     listeners.own(channel::shutdownNow);
