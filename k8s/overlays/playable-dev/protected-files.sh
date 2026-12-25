@@ -1,6 +1,7 @@
 #!/bin/bash
 # Keeps root-owned, read-only copies of Account's trust files and Kubernetes token current.
-# Kubernetes projects such files through links; Account accepts only plain files it cannot change.
+# Kubernetes projects such files through links; Account accepts only plain trust files it cannot change.
+# Its token reader follows a link, so the token is published as one: a reader never sees half a token.
 # "check" succeeds once everything Account needs at its start is there.
 set -euo pipefail
 root=${PROTECTED_FILES_ROOT:-}

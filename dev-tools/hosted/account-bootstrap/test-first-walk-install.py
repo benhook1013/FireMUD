@@ -496,6 +496,21 @@ class LockedSessionTest(unittest.TestCase):
             time.sleep(0.3)
 
 
+    def test_a_session_that_goes_silent_is_ended(self):
+        cluster, _ = self.cluster("")
+        with (
+            patch.object(clusters, "_SESSION_SECONDS", 0.3), self.assertRaisesRegex(RuntimeError, "does not answer"),
+            cluster.locked_session("account_service", "lock", seconds=0),
+        ):
+            self.fail("changed without the lock")
+        cluster, _ = self.cluster("\"SELECT 'held';\") echo held;;")
+        with (
+            patch.object(clusters, "_SESSION_SECONDS", 0.3), self.assertRaisesRegex(RuntimeError, "ended before"),
+            cluster.locked_session("account_service", "lock"),
+        ):
+            pass
+
+
 class KeptReadsTest(unittest.TestCase):
     """The program stands in for kubectl and psql: it answers every read, and repeats the marker that ends it."""
 
@@ -914,6 +929,18 @@ class AttestorTest(unittest.TestCase):
                 self.owner = {"originalRequestId": C, "accountId": B}
                 self.assertNotEqual(self.ask(), b"")
                 self.assertNotEqual(self.ask(), b"")
+
+    def test_a_player_who_left_may_come_back_in_the_same_window(self):
+        with self.serving() as serving, patch("sys.stderr", io.StringIO()):
+            with serving.play(new_players=True):
+                self.assertNotEqual(self.ask(), b"")
+                self.owner = {"originalRequestId": C, "accountId": B}
+                self.assertNotEqual(self.ask(), b"")
+                self.assertNotEqual(self.ask(), b"")
+            with serving.play():
+                self.assertNotEqual(self.ask(), b"")
+                self.owner = {"originalRequestId": D, "accountId": B}
+                self.assertEqual(self.ask(), b"")  # A play of the walk itself keeps to one request.
 
     def test_a_trust_file_that_was_cut_off_is_written_again(self):
         real, trust = attestor.write_private, self.folder / "owner/initial-account/trust.json"
