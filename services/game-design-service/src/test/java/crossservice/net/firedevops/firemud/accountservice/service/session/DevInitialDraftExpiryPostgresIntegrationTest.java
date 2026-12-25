@@ -22,7 +22,6 @@ import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.GrpcDevOperatorCustodyClient;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.gamedesign.service.impl.DevInitialDraftCreationManualFactory;
-import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -30,7 +29,6 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.lang.Nullable;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
-import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
@@ -48,14 +46,6 @@ class DevInitialDraftExpiryPostgresIntegrationTest {
   private static final long GRANT_MILLIS = 10_000L;
   private static final UUID START = new UUID(0L, 0L);
   private static final Network NETWORK = Network.newNetwork();
-
-  @Container
-  static final PostgreSQLContainer<?> GD =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
-
-  @Container
-  static final PostgreSQLContainer<?> ACCOUNT =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Container
   static final GenericContainer<?> REDIS =
@@ -87,17 +77,20 @@ class DevInitialDraftExpiryPostgresIntegrationTest {
   @BeforeEach
   void composeActualOwners() throws Exception {
     pki = new GenuineWorldSourceProofPki(temporary.resolve("pki"), NAMESPACE);
-    gameDesign = DevReviewedDraftPhasesPostgresIntegrationTest.store(GD, "game-design");
+    var gameDesigns = DevReviewedDraftPhasesPostgresIntegrationTest.GAME_DESIGNS.checkout();
+    resources.add(gameDesigns);
+    gameDesign = DevReviewedDraftPhasesPostgresIntegrationTest.store(gameDesigns, "game-design");
+    var accounts = DevReviewedDraftPhasesPostgresIntegrationTest.ACCOUNTS.checkout();
+    resources.add(accounts);
     var tenant = UUID.randomUUID();
     var account =
         new AccountControlUiOriginalOrderFixture(
-            ACCOUNT.getJdbcUrl(),
-            ACCOUNT.getUsername(),
-            ACCOUNT.getPassword(),
+            accounts,
             REDIS.getHost(),
             REDIS.getMappedPort(6379),
             temporary.resolve("account"),
-            tenant);
+            tenant,
+            Clock.systemUTC());
     resources.add(account);
     creator = account.issueCreator();
     var f = creator.sources();
