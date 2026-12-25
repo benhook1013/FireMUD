@@ -7,7 +7,9 @@ import java.util.List;
 import java.util.UUID;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorRequest;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
+import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentOutcome;
 import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentReceipt;
+import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentRefusal;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePayload;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
@@ -127,6 +129,87 @@ class OrdinaryDevPreseededAssignmentWireTest {
             OrdinaryDevPreseededAssignmentWire.committedReceipt(
                 grant, canonical, request, receipt.toBuilder().clearOriginalGrantDigest().build()))
         .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void onlyTheExactRecordedOutcomeSettlesTheOriginalOrder() {
+    var request = request();
+    byte[] canonical = OrdinaryDevPreseededAssignmentWire.canonicalIntent(request);
+    var action =
+        new DevOperatorAction(
+            DevOperatorAction.Kind.ASSIGN_PRESEEDED,
+            id(8),
+            id(1),
+            id(9),
+            id(3),
+            id(10),
+            id(2),
+            id(6),
+            "sha256:" + "a".repeat(64),
+            "sha256:" + DIGEST);
+    var grant = new DevOperatorGrant(action, id(12), "sha256:" + "a".repeat(64), 12345L);
+    var receipt =
+        OrdinaryDevPreseededActorAssignmentReceipt.newBuilder()
+            .setSchemaVersion(1)
+            .setIntent(request)
+            .setCharacterUuid(id(11).toString())
+            .setMembershipAuthorityGeneration(2)
+            .setPublishedOwnerProofDigest("c".repeat(64))
+            .setAccountStagingEvidenceDigest("d".repeat(64))
+            .setAccountAuthoritySnapshotDigest("e".repeat(64))
+            .setOriginalGrantDigest(grant.digest())
+            .build();
+    var refusal =
+        OrdinaryDevPreseededActorAssignmentRefusal.newBuilder()
+            .setSchemaVersion(1)
+            .setIntent(request)
+            .setOriginalGrantDigest(grant.digest())
+            .setExpiredGrantEpochMillis(12345L)
+            .build();
+    var empty = OrdinaryDevPreseededActorAssignmentOutcome.newBuilder().setSchemaVersion(1).build();
+
+    var committed =
+        OrdinaryDevPreseededAssignmentWire.terminal(
+            grant, canonical, request, empty.toBuilder().setCommitted(receipt).build());
+    assertThat(committed.action()).isEqualTo(action);
+    assertThat(committed.outcome()).isEqualTo(DevOperatorCustody.Outcome.COMMITTED);
+    assertThat(committed.receiptBytes()).isEqualTo(receipt.toByteArray());
+    var refused =
+        OrdinaryDevPreseededAssignmentWire.terminal(
+            grant, canonical, request, empty.toBuilder().setRefused(refusal).build());
+    assertThat(refused.action()).isEqualTo(action);
+    assertThat(refused.outcome()).isEqualTo(DevOperatorCustody.Outcome.NOT_APPLIED);
+    assertThat(refused.receiptBytes()).isEqualTo(refusal.toByteArray());
+
+    var otherIntent =
+        OrdinaryDevPreseededAssignmentWire.bindIntent(
+            request.toBuilder()
+                .clearMutationIntentDigest()
+                .setCorePayload(request.getCorePayload().toBuilder().setDisplayName("West"))
+                .build());
+    String otherDigest = "sha256:" + "f".repeat(64);
+    for (var wrong :
+        List.of(
+            empty,
+            empty.toBuilder().setSchemaVersion(2).setRefused(refusal).build(),
+            empty.toBuilder()
+                .setCommitted(receipt.toBuilder().setIntent(otherIntent))
+                .build(),
+            empty.toBuilder()
+                .setCommitted(receipt.toBuilder().setOriginalGrantDigest(otherDigest))
+                .build(),
+            empty.toBuilder().setRefused(refusal.toBuilder().setIntent(otherIntent)).build(),
+            empty.toBuilder().setRefused(refusal.toBuilder().clearIntent()).build(),
+            empty.toBuilder()
+                .setRefused(refusal.toBuilder().setOriginalGrantDigest(otherDigest))
+                .build(),
+            empty.toBuilder()
+                .setRefused(refusal.toBuilder().setExpiredGrantEpochMillis(12346L))
+                .build())) {
+      assertThatThrownBy(() ->
+              OrdinaryDevPreseededAssignmentWire.terminal(grant, canonical, request, wrong))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
   }
 
   @Test

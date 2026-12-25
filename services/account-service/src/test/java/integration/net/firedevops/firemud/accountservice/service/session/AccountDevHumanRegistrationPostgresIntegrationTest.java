@@ -163,6 +163,27 @@ class AccountDevHumanRegistrationPostgresIntegrationTest {
   }
 
   @Test
+  void aRepeatAfterThePasswordWasReplacedStillReturnsTheOriginalAccount() throws Exception {
+    policies("CERTIFY_NEW_ACTIVE_ACCOUNT");
+    UUID operation = UUID.randomUUID();
+    UUID account = register(operation, "walker", "walker@example.invalid", SECRET);
+    String replaced = Argon2Factory.create().hash(1, 1024, 1, "replaced".toCharArray());
+    dsl.execute("UPDATE accounts SET password_hash = ? WHERE account_uuid = ?", replaced, account);
+
+    assertThat(register(operation, "walker", "Walker@example.invalid", SECRET)).isEqualTo(account);
+    for (Callable<UUID> other :
+        List.<Callable<UUID>>of(
+            () -> register(operation, "other", "walker@example.invalid", SECRET),
+            () -> register(operation, "walker", "other@example.invalid", SECRET))) {
+      assertThatThrownBy(other::call)
+          .isInstanceOf(AccountDevHumanRegistrationOwner.NotRegistered.class);
+    }
+    assertThat(accounts.findByAccountUuid(account).orElseThrow().getPasswordHash())
+        .isEqualTo(replaced);
+    assertThat(dsl.fetchCount(DSL.table("accounts"))).isEqualTo(1);
+  }
+
+  @Test
   void furtherPeopleRegisterUntilTheInstallationHasEightAccounts() throws Exception {
     policies("CERTIFY_NEW_ACTIVE_ACCOUNT");
     UUID creatorOperation = UUID.randomUUID();
