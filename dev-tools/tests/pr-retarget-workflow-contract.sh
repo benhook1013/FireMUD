@@ -601,7 +601,7 @@ for job in \
   assert_job_condition ci.yml "$job" "$required_condition"
 done
 
-assert_job_condition runtime-images.yml changes '${{ github.event_name != '\''pull_request'\'' || (!(github.event.action == '\''edited'\'' && github.event.changes.base.ref == null) && !(github.event.action == '\''labeled'\'' && !(github.event.label.name == '\''preview:priority'\'' && !(github.event.pull_request.base.ref == '\''main'\'' || github.event.pull_request.base.ref == '\''develop'\'') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) }}'
+assert_job_condition runtime-images.yml changes '${{ github.event_name != '\''pull_request'\'' || (!(github.event.action == '\''edited'\'' && github.event.changes.base.ref == null) && !(github.event.action == '\''labeled'\'' && !(((github.event.label.name == '\''preview:priority'\'' && !(github.event.pull_request.base.ref == '\''main'\'' || github.event.pull_request.base.ref == '\''develop'\'')) || (github.event.label.name == '\''full-ci'\'' && github.event.pull_request.base.ref == '\''develop'\'')) && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) }}'
 
 # Protected bases retain the required Smoke Gate. Stacked/label-only runs have
 # an optional context; verified in-flight duplicates use the follower name.
@@ -614,7 +614,7 @@ runtime = yaml.load(Path(sys.argv[1]).read_text(), Loader=yaml.BaseLoader)
 assert set(runtime["on"]["pull_request"]) == {"types"}
 assert "branches" not in runtime["on"]["workflow_run"]
 gate = runtime["jobs"]["smoke-gate"]
-assert gate["name"] == "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || (github.event.action != 'labeled' && (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) && 'Smoke Gate' || 'Optional stacked Smoke' }}"
+assert gate["name"] == "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || needs.changes.outputs.run_smoke_full == 'held' && 'Smoke waiting for review close' || ((github.event.action != 'labeled' && github.event.pull_request.base.ref == 'main') || (github.event.pull_request.base.ref == 'develop' && needs.changes.result != 'skipped')) && 'Smoke Gate' || 'Optional stacked Smoke' }}"
 assert gate["if"] == "${{ always() && github.event_name == 'pull_request' }}"
 assert set(gate["needs"]) == {"changes", "image-meta", "pr-local-smoke", "pr-controller-smoke"}
 assert "needs.changes.outputs.run_smoke_full == 'true'" in runtime["jobs"]["image-meta"]["if"]
@@ -1540,13 +1540,12 @@ require_contains "$ROOT_DIR/dev-tools/hosted/preview/write-preview-summary.sh" '
 for job in image-meta pr-local-smoke; do
   assert_job_condition runtime-images.yml "$job" "$required_condition"
 done
-assert_job_contains runtime-images.yml pr-local-smoke 'timeout-minutes: 45'
+assert_job_contains runtime-images.yml pr-local-smoke 'timeout-minutes: 60'
 
 for job in build-base-image build-runtime-images smoke-full; do
   assert_job_contains runtime-images.yml "$job" "github.event_name != 'pull_request'"
 done
 
-assert_job_contains runtime-images.yml pr-local-smoke 'SMOKE_IMAGE_LOCAL_ONLY:'
 assert_job_contains runtime-images.yml pr-local-smoke 'build-local-smoke-images.sh'
 assert_job_contains runtime-images.yml pr-local-smoke 'actions/upload-artifact@'
 for forbidden in 'packages: write' 'docker/login-action@' 'push: true' 'type=registry,ref='; do

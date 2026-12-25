@@ -101,13 +101,6 @@ jobs:
                 const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
                   ...context.repo, run_id: sourceId, per_page: 100,
                 });
-                if (jobs.some(job => job.name === "PR Full-Stack Smoke (runtime-required=true)" &&
-                    (job.steps ?? []).some(step =>
-                      step.name === "Known canonical transition PLAY failure with successful authenticated cleanup" &&
-                      step.status === "completed" && step.conclusion === "success"))) {
-                  core.notice("CI passed under the canonical PLAY transition exception; no runtime images are eligible for publication.");
-                  return;
-                }
                 // Publish only the archive this run exported for its titled merge.
                 // Docs-only PRs, skipped refreshes and runs that built a recomputed
                 // merge export none; a failed lookup throws rather than skipping.

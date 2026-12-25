@@ -151,13 +151,15 @@ if [[ $1 == --verify-cleanup ]]; then
     exit 0
 fi
 while [[ $# -gt 0 ]]; do
-    if [[ $1 == --run-directory ]]; then path=$2; break; fi
+    case $1 in
+        --run-directory) path=$2 ;;
+        --transport) transport=$2 ;;
+    esac
     shift
 done
 [[ ! -e $path ]] || exit 22
 mkdir -m 700 "$path"
 printf '%s\n' "$path" >> "$FAKE_RUNS"
-transport=$FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT
 [[ $transport == websocket && -e $FAKE_UNCLEAN ]] || touch "$path/disposed"
 if [[ $transport == websocket && -e $FAKE_FAIL ]]; then
     exit 37

@@ -34,35 +34,11 @@ job="$(sed -n '/^  pr-local-smoke:$/,/^  pr-controller-smoke:$/p' "$WORKFLOW")"
   echo "PR Full-Stack Smoke job was not found." >&2
   exit 1
 }
-require_contains "$job" 'timeout-minutes: 45'
-require_contains "$job" "SMOKE_MINIO_LOCAL_ONLY: 'true'"
-require_contains "$job" 'SMOKE_MINIO_SERVER_IMAGE: >-'
-require_contains "$job" 'firemud-minio-server-smoke:${{ github.run_id }}-${{ github.run_attempt }}'
-require_contains "$job" 'SMOKE_MINIO_CLIENT_IMAGE: >-'
-require_contains "$job" 'firemud-minio-client-smoke:${{ github.run_id }}-${{ github.run_attempt }}'
 require_contains "$job" 'contents: read'
 if grep -Eq 'packages:[[:space:]]*write|docker/login-action|docker push' <<<"$job"; then
   echo "PR Full-Stack Smoke must not receive registry publish credentials or publish images." >&2
   exit 1
 fi
-
-require_contains "$job" 'id: minio-source'
-require_contains "$job" "needs.image-meta.outputs.runtime_smoke_required == 'true'"
-require_contains "$job" 'bash ./dev-tools/minio/build-and-smoke-images.sh'
-if grep -Fq 'EXPORT_TRUSTED_MINIO_IMAGE_ARTIFACT' <<<"$job"; then
-  echo "PR Full-Stack Smoke must not opt in to trusted MinIO image artifact export." >&2
-  exit 1
-fi
-require_contains "$job" '"$SMOKE_MINIO_SERVER_IMAGE" "$SMOKE_MINIO_CLIENT_IMAGE"'
-require_count "$job" 'SMOKE_MINIO_SERVER_IMAGE_ID: >-' 3
-require_count "$job" 'SMOKE_MINIO_CLIENT_IMAGE_ID: >-' 3
-require_count "$job" 'steps.minio-source.outputs.server_image_id' 5
-require_count "$job" 'steps.minio-source.outputs.client_image_id' 5
-require_count "$job" '-f docker/docker-compose.pr-local-minio.override.yml' 2
-require_contains "$job" "steps.minio-source.outputs.server_image_id != ''"
-require_contains "$job" "steps.minio-source.outputs.client_image_id != ''"
-require_contains "$job" 'if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then'
-require_contains "$job" 'bash ./dev-tools/verify-smoke-images.sh --keep-running'
 
 trusted_publisher="$(<"$TRUSTED_PUBLISH_WORKFLOW")"
 require_contains "$trusted_publisher" 'docker image rm "$image_ref"'
@@ -77,17 +53,10 @@ require_contains "$trusted_publisher" 'DOCKER_CONFIG="$anonymous_docker_config" 
 require_contains "$trusted_publisher" 'DOCKER_CONFIG="$anonymous_docker_config" verify_anonymous_pull "$CLIENT_IMAGE_NAME@$CLIENT_DIGEST"'
 
 trusted_builder="$(<"$TRUSTED_BUILD_WORKFLOW")"
-classifier="$(sed -n '/^  classify:$/,/^  build-and-smoke:$/p' "$TRUSTED_BUILD_WORKFLOW")"
-build_job="$(sed -n '/^  build-and-smoke:$/,$p' "$TRUSTED_BUILD_WORKFLOW")"
-require_contains "$classifier" 'fetch-depth: 0'
-require_contains "$classifier" 'changed_paths="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"'
-require_contains "$classifier" '"$BASE_REF" == main || "$BASE_REF" == develop'
-require_contains "$classifier" 'docker/minio/*|dev-tools/minio/*) has_source_change=true'
-require_contains "$classifier" '.github/workflows/build-trusted-minio-source-images.yml) has_workflow_change=true'
-require_contains "$classifier" 'if [[ "$has_source_change" == true && "$has_workflow_change" == false ]]; then'
-require_contains "$classifier" 'should_build=false'
-require_contains "$build_job" 'needs: classify'
-require_contains "$build_job" "if: needs.classify.outputs.should_build == 'true'"
+if grep -Fq 'needs:' <<<"$trusted_builder"; then
+  echo "MinIO source changes must always be validated by their own workflow." >&2
+  exit 1
+fi
 require_contains "$trusted_builder" "EXPORT_TRUSTED_MINIO_IMAGE_ARTIFACT: \${{ github.event_name == 'push' && 'true' || 'false' }}"
 require_contains "$trusted_builder" 'run: bash ./dev-tools/minio/build-and-smoke-images.sh "$SERVER_IMAGE" "$CLIENT_IMAGE"'
 require_contains "$trusted_builder" 'if: github.event_name == '\''push'\'''

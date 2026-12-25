@@ -196,16 +196,6 @@ run() {
     python_lib="$(dirname "$(readlink -f "$python")")/../lib"
     export LD_LIBRARY_PATH="$python_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     export PYTHONUNBUFFERED=1
-    export FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP=true
-    export FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT=true
-    export FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF=true
-    export FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER=true
-    export FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL=true
-    export FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_BIRTH_ENABLED=true
-    export FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK=true
-    export FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL=true
-    export FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_MAX_REFUSALS=8
-    export FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_REQUIRED_HEADROOM=1
     # Existing attempts are kept as evidence. Recheck the clean-up of each one
     # before starting another cluster.
     for prior in "$run_directory"/{telnet,websocket}{,.[0-9]*}; do
@@ -232,11 +222,11 @@ run() {
         [[ $attempt_bytes -le 54 ]] || fail "$run_directory is too long for the proof's sockets; use a shorter RUN_DIR"
         [[ $(clean_head) == "$head" ]] || fail "the checkout moved before starting a player proof attempt"
         printf 'Player proof attempt for %s: %s\n' "$transport" "$attempt"
-        export FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT="$transport"
         result=0
         "$python" dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
             --repo "$root" --run-directory "$attempt" --kind-binary "$kind" \
-            --node-image "kindest/node:$version@$digest" --image-tag "$head" --checkout-sha "$head" || result=$?
+            --node-image "kindest/node:$version@$digest" --image-tag "$head" --checkout-sha "$head" \
+            --transport "$transport" || result=$?
         cleanup_result=0
         "$python" dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
             --verify-cleanup "$attempt" || cleanup_result=$?
