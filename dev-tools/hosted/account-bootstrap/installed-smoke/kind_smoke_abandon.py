@@ -35,8 +35,11 @@ _OWNER_RECORDS = (
 
 
 def _digest(path):
+    digest = hashlib.sha256()
     with path.open("rb") as source:
-        return {"sha256": hashlib.file_digest(source, "sha256").hexdigest(), "bytes": path.stat().st_size}
+        while chunk := source.read(1 << 20):
+            digest.update(chunk)
+    return {"sha256": digest.hexdigest(), "bytes": path.stat().st_size}
 
 
 def _save(command, path, *, may_be_absent=False):

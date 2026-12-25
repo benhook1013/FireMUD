@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import signal
 import tarfile
 import tempfile
 import unittest
@@ -146,6 +147,23 @@ class AbandonRunTest(unittest.TestCase):
             self.abandon()
         self.assertEqual(caught.exception.cmd[3], "pause")
         self.assertEqual([command[0] for command in self.commands], ["exec", "pause", "unpause"])
+        self.assert_nothing_deleted()
+
+    def test_stop_request_while_paused_unpauses_the_kept_cluster(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+
+        def docker(command, **options):
+            result = self.docker(command, **options)
+            if command[3] == "pause":
+                os.kill(os.getpid(), signal.SIGTERM)
+            return result
+
+        with patch.object(abandon.subprocess, "run", side_effect=docker), \
+                patch.object(runner.sys, "argv", ["run_installed_smoke.py", "--abandon-run", str(self.root), RUN]), \
+                self.assertRaises(SystemExit) as caught:
+            runner.main()
+        self.assertEqual(caught.exception.code, 143)
+        self.assertEqual(self.commands[-1][0], "unpause")
         self.assert_nothing_deleted()
 
     def test_stopped_node_or_exited_postgres_saves_the_data_files(self):

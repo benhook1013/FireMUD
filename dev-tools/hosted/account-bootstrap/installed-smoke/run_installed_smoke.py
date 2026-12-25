@@ -1702,6 +1702,8 @@ def maybe_queue_heavy_job(repo):
 
 
 def main():
+    # A stop request must still unwind: dispose of a run's cluster, or unpause one being abandoned.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     if len(sys.argv) == 4 and sys.argv[1] == "--abandon-run":
         from kind_smoke_abandon import abandon_run
 
@@ -1739,8 +1741,6 @@ def main():
     ):
         raise ValueError("Installed Smoke requires the exact CI checkout and local image tag")
     maybe_queue_heavy_job(repo)
-    # A stop request must still unwind the owners and dispose of the cluster.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     sys.path[:0] = [str(repo / "dev-tools/hosted/account-bootstrap"), str(repo / "dev-tools/smoke")]
     qualify_installed_smoke(repo, args.run_directory, args.kind_binary, args.node_image, args.image_tag, actual)
 
