@@ -210,7 +210,7 @@ class PlayCheckWindowTest(unittest.TestCase):
         with patch.object(attestation, "read_original_initial_account_context", return_value=context) as sql:
             self.window.open()
             reply()
-            self.assertEqual((read_binding.call_count, access.call_count, local.call_count), (1, 1, 0))
+            self.assertEqual((read_binding.call_count, custody.call_count, access.call_count), (1, 1, 1))
             reply()
             self.assertEqual((read_binding.call_count, custody.call_count, access.call_count), (0, 0, 0))
             local.assert_called_once_with()
@@ -223,7 +223,7 @@ class PlayCheckWindowTest(unittest.TestCase):
             self.window.open()
             sql.return_value = context
             reply()
-            self.assertEqual((read_binding.call_count, access.call_count, local.call_count), (1, 1, 0))
+            self.assertEqual((read_binding.call_count, custody.call_count, access.call_count), (1, 1, 1))
             # Even a single full answer owes a closing check in the new window.
             self.window.close(Mock())
             self.assertEqual((read_binding.call_count, access.call_count), (2, 2))
@@ -235,7 +235,7 @@ class PlayCheckWindowTest(unittest.TestCase):
             self.assertEqual(key.sign.call_count, signatures)
             read_binding.return_value = binding
             reply()
-            self.assertEqual((read_binding.call_count, access.call_count, local.call_count), (1, 1, 0))
+            self.assertEqual((read_binding.call_count, custody.call_count, access.call_count), (1, 1, 1))
             reply()
             self.assertEqual((read_binding.call_count, access.call_count, local.call_count), (0, 0, 1))
             read_binding.return_value = {**binding, "attestorBinding": "replaced"}
