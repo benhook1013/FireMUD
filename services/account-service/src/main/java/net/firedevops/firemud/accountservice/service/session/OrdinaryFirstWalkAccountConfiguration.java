@@ -385,7 +385,8 @@ class OrdinaryFirstWalkAccountConfiguration {
                       FirstWalkWorkload.endpoint(
                           "automation-scripting-service", FirstWalkPorts.AUTOMATION_PUBLICATION)),
                   workload.tls()));
-          launchProtection(composed, workload, dsl, transactions, startSession);
+          var expiredLaunches =
+              launchProtection(composed, workload, dsl, transactions, startSession);
           composed.add(
               AccountDevTenantAuthorizationManualFactory.openUnstarted(
                   true,
@@ -422,6 +423,7 @@ class OrdinaryFirstWalkAccountConfiguration {
                   channel(composed, workload, ENTITY, FirstWalkPorts.ENTITY_ASSIGNMENT),
                   channel(
                       composed, workload, GAME_SESSION, FirstWalkPorts.GAME_SESSION_LAUNCH_READ),
+                  expiredLaunches,
                   startSession);
           operatorOwner.set(operator.owner());
           composed.add(operator.unstartedServer());
@@ -505,7 +507,8 @@ class OrdinaryFirstWalkAccountConfiguration {
         after -> operatorOwner.get().settleExpired(after, EXPIRED_OPERATIONS_PER_SWEEP));
   }
 
-  private static void launchProtection(
+  /** Opens the launch receivers; returns the recovery that shares their two World clients. */
+  private static AccountExpiredLaunchProtections launchProtection(
       FirstWalkListeners listeners,
       FirstWalkWorkload workload,
       DSLContext dsl,
@@ -519,6 +522,15 @@ class OrdinaryFirstWalkAccountConfiguration {
         FirstWalkWorkload.endpoint(WORLD, FirstWalkPorts.WORLD_LAUNCH));
     var tls = workload.tls();
     var channels = new GrpcChannelFactory();
+    var preparations =
+        listeners.open(
+            new WorldStartSessionExecutionTerminalReadClient(owners, tls, channels, NS),
+            WorldStartSessionExecutionTerminalReadClient::init);
+    var activations =
+        listeners.open(
+            new GrpcWorldOriginalStartSessionActivationTerminalReadClient(
+                owners, tls, channels, NS),
+            GrpcWorldOriginalStartSessionActivationTerminalReadClient::init);
     listeners.add(
         AccountOrdinaryDevLaunchProtectionRegistration.createUnstarted(
             true,
@@ -542,13 +554,9 @@ class OrdinaryFirstWalkAccountConfiguration {
                 listeners.open(
                     new GrpcAccountInitialAdmissionSettlementReadClient(owners, tls, channels, NS),
                     GrpcAccountInitialAdmissionSettlementReadClient::init),
-                listeners.open(
-                    new WorldStartSessionExecutionTerminalReadClient(owners, tls, channels, NS),
-                    WorldStartSessionExecutionTerminalReadClient::init),
-                listeners.open(
-                    new GrpcWorldOriginalStartSessionActivationTerminalReadClient(
-                        owners, tls, channels, NS),
-                    GrpcWorldOriginalStartSessionActivationTerminalReadClient::init))));
+                preparations,
+                activations)));
+    return new AccountExpiredLaunchProtections(dsl, transactions, preparations, activations);
   }
 
   private static io.grpc.ManagedChannel channel(

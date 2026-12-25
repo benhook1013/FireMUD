@@ -1,18 +1,23 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
+import net.firedevops.firemud.common.gamesession.OriginalStartSessionCurrentAttemptEvidenceGrpcCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminal;
 import net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminalReadGrpcCodec;
 import net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminalReadRequest;
+import net.firedevops.firemud.gamesession.v1.ReadOriginalStartSessionCurrentAttemptResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldStartSessionExecutionTerminalRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldStartSessionExecutionTerminalResponse;
+import net.firedevops.firemud.worldmanagement.v1.ResolveExpiredWorldStartSessionExecutionRequest;
 import net.firedevops.firemud.worldmanagement.v1.WorldStartSessionExecutionTerminalReadServiceGrpc;
 import org.jooq.exception.DataAccessException;
+import org.springframework.lang.Nullable;
 import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -35,6 +40,21 @@ public final class WorldStartSessionExecutionTerminalReadGrpcService
   @Override
   public void readWorldStartSessionExecutionTerminal(
       ReadWorldStartSessionExecutionTerminalRequest request,
+      StreamObserver<ReadWorldStartSessionExecutionTerminalResponse> responseObserver) {
+    answer(request, null, responseObserver);
+  }
+
+  @Override
+  public void resolveExpiredWorldStartSessionExecution(
+      ResolveExpiredWorldStartSessionExecutionRequest request,
+      StreamObserver<ReadWorldStartSessionExecutionTerminalResponse> responseObserver) {
+    answer(request.getOriginal(), request, responseObserver);
+  }
+
+  /** Only reads, unless an expiry request carries Account's retained original attempt. */
+  private void answer(
+      ReadWorldStartSessionExecutionTerminalRequest request,
+      @Nullable ResolveExpiredWorldStartSessionExecutionRequest expired,
       StreamObserver<ReadWorldStartSessionExecutionTerminalResponse> responseObserver) {
     if (!requireAuthenticatedAccountPeer(responseObserver)) return;
     if (TransactionSynchronizationManager.isActualTransactionActive()
@@ -66,16 +86,8 @@ public final class WorldStartSessionExecutionTerminalReadGrpcService
 
     final WorldCanonicalInstanceExecutionIdentity identity;
     try {
-      identity =
-          new WorldCanonicalInstanceExecutionIdentity(
-              decoded.originalPostAuthorizationTuple(),
-              decoded.accountWorldParticipationId(),
-              decoded.accountWorldParticipationFence(),
-              decoded.gameSessionOwnerAttemptId(),
-              decoded.gameSessionOwnerFence(),
-              decoded.canonicalGameInstanceId(),
-              decoded.preparationInputJson());
-    } catch (IllegalArgumentException malformed) {
+      identity = expired == null ? identity(decoded) : completeIdentity(decoded, expired);
+    } catch (IllegalArgumentException | InvalidProtocolBufferException malformed) {
       fail(
           responseObserver,
           Status.INVALID_ARGUMENT,
@@ -85,7 +97,10 @@ public final class WorldStartSessionExecutionTerminalReadGrpcService
 
     final WorldStartSessionExecutionTerminal terminal;
     try {
-      terminal = preparationService.recoverExactTerminal(identity).orElse(null);
+      terminal =
+          expired == null
+              ? preparationService.recoverExactTerminal(identity).orElse(null)
+              : preparationService.resolveExpired(identity);
     } catch (WorldCanonicalInstancePreparationService.PreparationDeniedException denied) {
       fail(
           responseObserver,
@@ -137,6 +152,45 @@ public final class WorldStartSessionExecutionTerminalReadGrpcService
     }
     responseObserver.onNext(response);
     responseObserver.onCompleted();
+  }
+
+  private static WorldCanonicalInstanceExecutionIdentity identity(
+      WorldStartSessionExecutionTerminalReadRequest original) {
+    return new WorldCanonicalInstanceExecutionIdentity(
+        original.originalPostAuthorizationTuple(),
+        original.accountWorldParticipationId(),
+        original.accountWorldParticipationFence(),
+        original.gameSessionOwnerAttemptId(),
+        original.gameSessionOwnerFence(),
+        original.canonicalGameInstanceId(),
+        original.preparationInputJson());
+  }
+
+  /** World retains Account's observation with the execution, so an abort must name it exactly. */
+  private static WorldCanonicalInstanceExecutionIdentity completeIdentity(
+      WorldStartSessionExecutionTerminalReadRequest original,
+      ResolveExpiredWorldStartSessionExecutionRequest expired)
+      throws InvalidProtocolBufferException {
+    if (!expired.getUnknownFields().asMap().isEmpty()) {
+      throw new IllegalArgumentException("Unknown expired execution fields");
+    }
+    byte[] evidence = expired.getOriginalAttemptEvidence().toByteArray();
+    var response = ReadOriginalStartSessionCurrentAttemptResponse.parseFrom(evidence);
+    var observed =
+        OriginalStartSessionCurrentAttemptEvidenceGrpcCodec.fromRetainedHistoricalResponse(
+            OriginalStartSessionCurrentAttemptEvidenceGrpcCodec.fromRequest(response.getRequest()),
+            response);
+    return new WorldCanonicalInstanceExecutionIdentity(
+        original.originalPostAuthorizationTuple(),
+        original.accountWorldParticipationId(),
+        original.accountWorldParticipationFence(),
+        observed.request().expectedOwnerMutationId(),
+        original.gameSessionOwnerAttemptId(),
+        original.gameSessionOwnerFence(),
+        observed,
+        original.canonicalGameInstanceId(),
+        original.preparationInputJson(),
+        evidence);
   }
 
   private boolean requireAuthenticatedAccountPeer(StreamObserver<?> responseObserver) {

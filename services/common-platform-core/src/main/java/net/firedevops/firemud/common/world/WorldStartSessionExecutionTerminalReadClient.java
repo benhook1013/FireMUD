@@ -1,5 +1,6 @@
 package net.firedevops.firemud.common.world;
 
+import com.google.protobuf.ByteString;
 import io.grpc.ManagedChannel;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -14,7 +15,9 @@ import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import net.firedevops.firemud.worldmanagement.v1.ResolveExpiredWorldStartSessionExecutionRequest;
 import net.firedevops.firemud.worldmanagement.v1.WorldStartSessionExecutionTerminalReadServiceGrpc;
+import org.springframework.lang.Nullable;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Explicit file-backed mTLS client for the unregistered Account-authenticated World read. */
@@ -69,6 +72,22 @@ public final class WorldStartSessionExecutionTerminalReadClient
   /** Reads one exact historical terminal without renewing or settling its source participation. */
   public WorldStartSessionExecutionTerminal read(
       WorldStartSessionExecutionTerminalReadRequest request) {
+    return call(request, null);
+  }
+
+  /**
+   * After the original Game Session lease ended, asks World to abort an execution that never
+   * finished, or returns its terminal. {@code originalAttemptEvidence} is the exact response that
+   * Account first retained; World records an abort only for that complete original operation.
+   */
+  public WorldStartSessionExecutionTerminal resolveExpired(
+      WorldStartSessionExecutionTerminalReadRequest request, byte[] originalAttemptEvidence) {
+    return call(request, Objects.requireNonNull(originalAttemptEvidence));
+  }
+
+  private WorldStartSessionExecutionTerminal call(
+      WorldStartSessionExecutionTerminalReadRequest request,
+      @Nullable byte[] expiredAttemptEvidence) {
     Objects.requireNonNull(request, "World StartSession terminal read request");
     if (!workloadNamespace.equals(request.targetNamespace())) {
       throw new IllegalArgumentException(
@@ -79,11 +98,16 @@ public final class WorldStartSessionExecutionTerminalReadClient
       throw new IllegalStateException(
           "World StartSession terminal read must start outside an ambient transaction");
     }
+    var original = WorldStartSessionExecutionTerminalReadGrpcCodec.toRequest(request);
+    var world = requireStub().withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
     var response =
-        requireStub()
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            .readWorldStartSessionExecutionTerminal(
-                WorldStartSessionExecutionTerminalReadGrpcCodec.toRequest(request));
+        expiredAttemptEvidence == null
+            ? world.readWorldStartSessionExecutionTerminal(original)
+            : world.resolveExpiredWorldStartSessionExecution(
+                ResolveExpiredWorldStartSessionExecutionRequest.newBuilder()
+                    .setOriginal(original)
+                    .setOriginalAttemptEvidence(ByteString.copyFrom(expiredAttemptEvidence))
+                    .build());
     try {
       return WorldStartSessionExecutionTerminalReadGrpcCodec.fromResponse(request, response);
     } catch (IllegalArgumentException invalid) {

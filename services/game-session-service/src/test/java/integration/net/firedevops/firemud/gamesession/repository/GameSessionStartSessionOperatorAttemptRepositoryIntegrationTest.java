@@ -1021,16 +1021,16 @@ class GameSessionStartSessionOperatorAttemptRepositoryIntegrationTest {
     var request = launchRequest();
     var refusal = refusal(request, System.currentTimeMillis() - 1L);
 
-    assertThatThrownBy(
-            () -> launches.refuseExpired(refusal(request, System.currentTimeMillis() + 60_000L)))
+    assertThatThrownBy(() ->
+            launches.refuseExpired(refusal(request, System.currentTimeMillis() + 60_000L), false))
         .hasStackTraceContaining("An unexpired launch permission cannot be refused");
     assertThat(launches.readRefusal(request.operatorOperationId())).isEmpty();
 
-    launches.refuseExpired(refusal);
-    launches.refuseExpired(refusal);
+    launches.refuseExpired(refusal, false);
+    launches.refuseExpired(refusal, false);
     assertThat(launches.readRefusal(request.operatorOperationId())).contains(refusal);
-    assertThatThrownBy(
-            () -> launches.refuseExpired(refusal(request, refusal.expiredGrantEpochMillis() - 1L)))
+    assertThatThrownBy(() ->
+            launches.refuseExpired(refusal(request, refusal.expiredGrantEpochMillis() - 1L), false))
         .isInstanceOf(IllegalStateException.class);
 
     // An authorization that Account issued before expiry arrives only now.
@@ -1057,13 +1057,13 @@ class GameSessionStartSessionOperatorAttemptRepositoryIntegrationTest {
     var claim = fixture.redeemedLaunch(request);
     launches.open(claim, request);
 
-    assertThatThrownBy(() -> launches.refuseExpired(refusal))
+    assertThatThrownBy(() -> launches.refuseExpired(refusal, false))
         .hasStackTraceContaining("A started launch cannot be refused");
     assertThat(launches.readRefusal(request.operatorOperationId())).isEmpty();
 
     // Its original attempt ended before an instance existed, so nothing can start it any more.
     Thread.sleep(3_100L);
-    launches.refuseExpired(refusal);
+    launches.refuseExpired(refusal, false);
     assertThat(launches.readRefusal(request.operatorOperationId())).contains(refusal);
     assertThatThrownBy(() ->
             fixture.dsl.execute(
@@ -1071,32 +1071,22 @@ class GameSessionStartSessionOperatorAttemptRepositoryIntegrationTest {
                     + " SET activation_input_bytes = '\\x01'::bytea"))
         .hasStackTraceContaining("A refused launch can never run");
 
-    // The same ended attempt with an instance has started and keeps its hold.
-    var started = launchRequest();
-    launches.open(fixture.redeemedLaunch(started), started);
-    fixture.transactions.executeWithoutResult(status -> {
-      fixture.dsl.execute("SET LOCAL session_replication_role = replica");
-      fixture.dsl.execute(
-          """
-          DO $$ DECLARE name NAME; BEGIN
-            FOR name IN SELECT conname FROM pg_constraint WHERE contype = 'c'
-                AND conrelid = 'game_session_canonical_instance_launch'::regclass LOOP
-              EXECUTE format('ALTER TABLE game_session_canonical_instance_launch'
-                  || ' DROP CONSTRAINT %I', name);
-            END LOOP;
-          END $$
-          """);
-      fixture.dsl.execute(
-          """
-          INSERT INTO game_session_canonical_instance_launch
-          SELECT (jsonb_populate_record(NULL::game_session_canonical_instance_launch, ?::jsonb)).*
-          """,
-          instanceRow(fixture, started.controlPlaneRequestId()));
-    });
+    // Once the activation input is retained it may have been sent, so only World's exclusion
+    // counts.
+    var sent = launchRequest();
+    launches.open(fixture.redeemedLaunch(sent), sent);
+    assertThat(
+            fixture.dsl.execute(
+                "UPDATE game_session_ordinary_first_walk_launch SET activation_input_bytes ="
+                    + " '\\x01'::bytea WHERE operator_operation_id = ?",
+                sent.operatorOperationId()))
+        .isEqualTo(1);
     Thread.sleep(3_100L);
-    assertThatThrownBy(
-            () -> launches.refuseExpired(refusal(started, System.currentTimeMillis() - 1L)))
+    var expired = refusal(sent, System.currentTimeMillis() - 1L);
+    assertThatThrownBy(() -> fixture.refuseRow(expired, false))
         .hasStackTraceContaining("A started launch cannot be refused");
+    fixture.refuseRow(expired, true);
+    assertThat(launches.readRefusal(sent.operatorOperationId())).contains(expired);
   }
 
   @Test
@@ -1112,7 +1102,7 @@ class GameSessionStartSessionOperatorAttemptRepositoryIntegrationTest {
         Future<?> refused =
             executor.submit(() -> {
               start.await();
-              launches.refuseExpired(refusal);
+              launches.refuseExpired(refusal, false);
               return null;
             });
         Future<?> opened =
@@ -1137,30 +1127,6 @@ class GameSessionStartSessionOperatorAttemptRepositoryIntegrationTest {
   }
 
   /** A stipulated instance association: only its key matters to the refusal guard. */
-  private static String instanceRow(Fixture fixture, String controlPlaneRequestId) {
-    return fixture
-        .dsl
-        .fetchSingle(
-            """
-            SELECT (jsonb_object_agg(column_name, CASE
-                WHEN column_name = 'target_namespace' THEN to_jsonb('playable-dev'::text)
-                WHEN column_name = 'control_plane_request_id' THEN to_jsonb(?::text)
-                WHEN data_type = 'uuid' THEN to_jsonb(gen_random_uuid()::text)
-                WHEN data_type IN ('bigint', 'integer') THEN to_jsonb(1)
-                WHEN data_type = 'boolean' THEN to_jsonb(false)
-                WHEN data_type = 'jsonb' THEN '{}'::jsonb
-                WHEN data_type LIKE 'timestamp%' THEN to_jsonb(now())
-                WHEN data_type = 'bytea' THEN to_jsonb('\\x01'::text)
-                ELSE to_jsonb('x'::text) END))::text
-              FROM information_schema.columns
-             WHERE table_schema = current_schema()
-               AND table_name = 'game_session_canonical_instance_launch'
-               AND is_nullable = 'NO'
-            """,
-            controlPlaneRequestId)
-        .get(0, String.class);
-  }
-
   private static OrdinaryFirstWalkLaunchRequest launchRequest() {
     String digest = "sha256:" + "a".repeat(64);
     return new OrdinaryFirstWalkLaunchRequest(
@@ -1543,6 +1509,22 @@ class GameSessionStartSessionOperatorAttemptRepositoryIntegrationTest {
     OrdinaryFirstWalkLaunchRepository launches() {
       return new OrdinaryFirstWalkLaunchRepository(
           dsl, repository, Objects.requireNonNull(transactions.getTransactionManager()));
+    }
+
+    /** The database's own decision, for a launch whose retained input is only a placeholder. */
+    void refuseRow(OrdinaryFirstWalkLaunchRefusal refusal, boolean activationExcluded) {
+      dsl.execute(
+          """
+          INSERT INTO game_session_refused_first_walk_launch
+              (operator_operation_id, request_digest, grant_digest,
+               expired_grant_epoch_millis, activation_excluded)
+          VALUES (?, ?, ?, ?, ?)
+          """,
+          refusal.operatorOperationId(),
+          refusal.requestDigest(),
+          refusal.originalGrantDigest(),
+          refusal.expiredGrantEpochMillis(),
+          activationExcluded);
     }
 
     /** The original claim of a launch that Account authorized and redeemed. */

@@ -495,6 +495,16 @@ public final class GrpcRequestBytePolicy {
                     + LAUNCH_TUPLE_REQUEST_BYTES),
             new MethodBound(
                 net.firedevops.firemud.worldmanagement.v1
+                    .WorldStartSessionExecutionTerminalReadServiceGrpc
+                    .getResolveExpiredWorldStartSessionExecutionMethod(),
+                net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminal
+                        .MAX_CANONICAL_BYTES
+                    + LAUNCH_TUPLE_REQUEST_BYTES
+                    + net.firedevops.firemud.common.gamesession
+                        .OriginalStartSessionCurrentAttemptEvidenceGrpcCodec.MAX_RESPONSE_BYTES
+                    + 32),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
                     .WorldOriginalStartSessionProtectedActivationServiceGrpc
                     .getActivateOriginalStartSessionProtectedMethod(),
                 net.firedevops.firemud.common.world
@@ -503,6 +513,13 @@ public final class GrpcRequestBytePolicy {
                 net.firedevops.firemud.worldmanagement.v1
                     .WorldOriginalStartSessionActivationTerminalReadServiceGrpc
                     .getReadOriginalStartSessionActivationTerminalEvidenceMethod(),
+                net.firedevops.firemud.common.world
+                    .WorldOriginalStartSessionActivationTerminalReadGrpcCodec
+                    .MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1
+                    .WorldOriginalStartSessionActivationTerminalReadServiceGrpc
+                    .getResolveExpiredOriginalStartSessionActivationMethod(),
                 net.firedevops.firemud.common.world
                     .WorldOriginalStartSessionActivationTerminalReadGrpcCodec
                     .MAX_REQUEST_WIRE_BYTES),

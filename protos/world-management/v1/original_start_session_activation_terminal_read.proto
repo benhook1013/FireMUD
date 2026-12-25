@@ -10,6 +10,11 @@ service WorldOriginalStartSessionActivationTerminalReadService {
   rpc ReadOriginalStartSessionActivationTerminalEvidence(
       ReadOriginalStartSessionActivationTerminalEvidenceRequest)
       returns (ReadOriginalStartSessionActivationTerminalEvidenceResponse);
+  // After the original Game Session lease ended: returns the committed terminal, or durably aborts
+  // the activation so that it can never make the instance ACTIVE.
+  rpc ResolveExpiredOriginalStartSessionActivation(
+      ReadOriginalStartSessionActivationTerminalEvidenceRequest)
+      returns (ReadOriginalStartSessionActivationTerminalEvidenceResponse);
 }
 
 // Repeated fields preserve duplicate-field evidence for receiver-side fail-closed validation.

@@ -42,13 +42,18 @@ final class AccountDevOperatorManualFactory {
       ManagedChannel gdsChannel,
       ManagedChannel entityChannel,
       ManagedChannel gameSessionChannel,
+      AccountExpiredLaunchProtections expiredLaunches,
       AccountStartSessionOperatorAuthorizationService startSession) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) {
       throw new IllegalStateException("Explicit playable-dev operator policy required");
     }
     OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(enabled, namespace, address);
     var readback =
-        new AccountDevOperatorTargetReadback(gdsChannel, entityChannel, gameSessionChannel);
+        new AccountDevOperatorTargetReadback(
+            gdsChannel,
+            entityChannel,
+            gameSessionChannel,
+            expiredLaunches::settleAndExcludeActivation);
     var owner =
         new AccountDevOperatorAuthority(
             enabled, namespace, dsl, actors, fences, readback, manager, clock, lifetimeMillis);

@@ -128,6 +128,22 @@ public final class WorldCanonicalInstanceActivationService {
   }
 
   /**
+   * Ends an activation whose original Game Session lease is over: returns its terminal, or durably
+   * aborts it so that it can never make the instance ACTIVE. The activation transaction itself
+   * requires that lease under the same operation lock, so nothing that could still commit is cut
+   * off.
+   */
+  public WorldOriginalStartSessionActivationTerminalEvidence resolveExpired(
+      AccountStartSessionActivationProtectionEvidence protection) {
+    var retained = readTerminalEvidence(protection);
+    if (retained.isPresent()) return retained.orElseThrow();
+    if (!repository.databaseTimeReached(protection.request().originalLeaseExpiresAt())) {
+      throw new ActivationDeniedException("The original Game Session lease has not ended");
+    }
+    return repository.abortProtected(protection, "ORIGINAL_LEASE_EXPIRED");
+  }
+
+  /**
    * Read-only early refusal; the held installation check at actual commit remains authoritative.
    */
   void preflightInstallationRegistry(UUID gameInstanceId) {

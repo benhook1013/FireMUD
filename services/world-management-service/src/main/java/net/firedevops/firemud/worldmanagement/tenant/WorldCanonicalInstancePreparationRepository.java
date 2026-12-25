@@ -6,6 +6,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -667,6 +668,14 @@ public final class WorldCanonicalInstancePreparationRepository {
     Long worldInstanceId = row.get("world_instance_id", Long.class);
     return new ExecutionOperation(
         executionState, required(row, "world_execution_fence", Long.class), worldInstanceId);
+  }
+
+  /** Compares with this database's clock, which also decides whether World admits an execution. */
+  boolean databaseTimeReached(Instant instant) {
+    return Boolean.TRUE.equals(
+        dsl.fetchValue(
+            "SELECT CAST(? AS TIMESTAMPTZ) <= clock_timestamp()",
+            OffsetDateTime.ofInstant(instant, java.time.ZoneOffset.UTC)));
   }
 
   public enum ExecutionState {

@@ -186,9 +186,10 @@ public final class OrdinaryFirstWalkCatalogPreparation {
             .toList());
   }
 
+  /** One world has one source, tenant and catalog here, so a new launch of it reuses them. */
   private static UUID operationId(OrdinaryFirstWalkLaunchRequest request, String purpose) {
     return UUID.nameUUIDFromBytes(
-        ("ordinary-first-walk-catalog/v1:" + purpose + ":" + request.operatorOperationId())
+        ("ordinary-first-walk-catalog/v1:" + purpose + ":" + request.sourceOperationId())
             .getBytes(StandardCharsets.UTF_8));
   }
 

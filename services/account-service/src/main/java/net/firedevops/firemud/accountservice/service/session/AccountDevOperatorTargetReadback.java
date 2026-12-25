@@ -3,10 +3,13 @@ package net.firedevops.firemud.accountservice.service.session;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.ManagedChannel;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevInitialDraftOutcome;
@@ -44,9 +47,17 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
       entity;
   private final FirstWalkLaunchReceiptReadServiceGrpc.FirstWalkLaunchReceiptReadServiceBlockingStub
       launches;
+  private final Predicate<String> expiredLaunches;
 
+  /**
+   * {@code expiredLaunches} closes a launch's World steps and answers whether none can activate.
+   */
   AccountDevOperatorTargetReadback(
-      ManagedChannel gdsChannel, ManagedChannel entityChannel, ManagedChannel gameSessionChannel) {
+      ManagedChannel gdsChannel,
+      ManagedChannel entityChannel,
+      ManagedChannel gameSessionChannel,
+      Predicate<String> expiredLaunches) {
+    this.expiredLaunches = Objects.requireNonNull(expiredLaunches);
     launches =
         FirstWalkLaunchReceiptReadServiceGrpc.newBlockingStub(
                 Objects.requireNonNull(gameSessionChannel))
@@ -106,6 +117,9 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
       }
       case LAUNCH_FIRST_WALK -> {
         var original = launch(action, canonicalRequest, ownerRequest);
+        if (finished(original)) return;
+        // World answers first, so Game Session never refuses a launch World could still activate.
+        boolean activationExcluded = expiredLaunches.test(original.controlPlaneRequestId());
         launchTerminal(
             grant,
             original,
@@ -114,6 +128,7 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
                 .resolveExpiredFirstWalkLaunch(
                     ResolveExpiredFirstWalkLaunchRequest.newBuilder()
                         .setSchemaVersion(1)
+                        .setActivationExcluded(activationExcluded)
                         .setCanonicalRefusal(
                             ByteString.copyFrom(launchRefusal(grant, original).canonicalBytes()))
                         .build()));
@@ -148,18 +163,31 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
       }
       case LAUNCH_FIRST_WALK -> {
         var original = launch(action, canonicalRequest, ownerRequest);
-        var response =
-            launches
-                .withDeadlineAfter(4, TimeUnit.SECONDS)
-                .readFirstWalkLaunchReceipt(
-                    ReadFirstWalkLaunchReceiptRequest.newBuilder()
-                        .setSchemaVersion(1)
-                        .setOperatorOperationId(original.operatorOperationId().toString())
-                        .setRequestDigest(original.digest())
-                        .build());
-        yield launchTerminal(grant, original, response);
+        yield launchTerminal(grant, original, readLaunch(original));
       }
     };
+  }
+
+  /** Game Session already keeps the answer, so it can settle while the authorization is live. */
+  private boolean finished(OrdinaryFirstWalkLaunchRequest original) {
+    try {
+      readLaunch(original);
+      return true;
+    } catch (StatusRuntimeException failure) {
+      if (failure.getStatus().getCode() == Status.Code.FAILED_PRECONDITION) return false;
+      throw failure;
+    }
+  }
+
+  private ReadFirstWalkLaunchReceiptResponse readLaunch(OrdinaryFirstWalkLaunchRequest original) {
+    return launches
+        .withDeadlineAfter(4, TimeUnit.SECONDS)
+        .readFirstWalkLaunchReceipt(
+            ReadFirstWalkLaunchReceiptRequest.newBuilder()
+                .setSchemaVersion(1)
+                .setOperatorOperationId(original.operatorOperationId().toString())
+                .setRequestDigest(original.digest())
+                .build());
   }
 
   private static OrdinaryFirstWalkLaunchRequest launch(

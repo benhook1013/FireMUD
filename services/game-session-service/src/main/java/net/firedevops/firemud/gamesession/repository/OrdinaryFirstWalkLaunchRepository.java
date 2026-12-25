@@ -114,9 +114,10 @@ public final class OrdinaryFirstWalkLaunchRepository {
 
   /**
    * Refuses an expired operation for good, unless its launch has finished. The database excludes a
-   * later launch, and refuses this while the grant is current or a launch may still go on.
+   * later launch, and refuses this while the grant is current or a launch may still go on. {@code
+   * activationExcluded} says that World can never activate the instance of a started launch.
    */
-  public void refuseExpired(OrdinaryFirstWalkLaunchRefusal refusal) {
+  public void refuseExpired(OrdinaryFirstWalkLaunchRefusal refusal, boolean activationExcluded) {
     Objects.requireNonNull(refusal, "refusal");
     var launch = read(refusal.operatorOperationId()).orElse(null);
     if (launch != null) {
@@ -129,11 +130,13 @@ public final class OrdinaryFirstWalkLaunchRepository {
               "INSERT INTO "
                   + REFUSALS
                   + " (operator_operation_id, request_digest, grant_digest,"
-                  + " expired_grant_epoch_millis) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                  + " expired_grant_epoch_millis, activation_excluded)"
+                  + " VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
               refusal.operatorOperationId(),
               refusal.requestDigest(),
               refusal.originalGrantDigest(),
-              refusal.expiredGrantEpochMillis()));
+              refusal.expiredGrantEpochMillis(),
+              activationExcluded));
     }
     if (!readRefusal(refusal.operatorOperationId()).filter(refusal::equals).isPresent()) {
       throw unavailable();

@@ -28,6 +28,8 @@ CREATE TABLE game_session_refused_first_walk_launch (
     request_digest VARCHAR(71) NOT NULL CHECK (request_digest ~ '^sha256:[0-9a-f]{64}$'),
     grant_digest VARCHAR(71) NOT NULL CHECK (grant_digest ~ '^sha256:[0-9a-f]{64}$'),
     expired_grant_epoch_millis BIGINT NOT NULL CHECK (expired_grant_epoch_millis > 0),
+    -- Account's statement, from World's own terminal, that the instance can never become ACTIVE.
+    activation_excluded BOOLEAN NOT NULL,
     refused_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
 
@@ -54,11 +56,11 @@ BEGIN
     PERFORM pg_advisory_xact_lock(hashtextextended(request_id, 0));
     SELECT * INTO launch FROM game_session_ordinary_first_walk_launch
         WHERE operator_operation_id = NEW.operator_operation_id;
-    -- An opened launch can still create its instance only while its original attempt is live.
-    IF FOUND AND (launch.activation_input_bytes IS NOT NULL
-        OR attempt_ended IS NOT TRUE
-        OR EXISTS (SELECT 1 FROM game_session_canonical_instance_launch
-            WHERE target_namespace = 'playable-dev' AND control_plane_request_id = request_id)) THEN
+    -- An opened launch reaches World's activation only by retaining its input, which this refusal
+    -- blocks. Once retained it may have been sent, so World must have excluded it.
+    IF FOUND AND (attempt_ended IS NOT TRUE
+        OR launch.receipt_bytes IS NOT NULL
+        OR (launch.activation_input_bytes IS NOT NULL AND NOT NEW.activation_excluded)) THEN
         RAISE EXCEPTION 'A started launch cannot be refused' USING ERRCODE = '55000';
     END IF;
     RETURN NEW;
