@@ -94,6 +94,8 @@ class OrdinaryDevGdsLaunchReadRegistrationTest {
         new GetLaunchDescriptorRequest[] {
           BINDING.toBuilder().setControlPlaneRequestId("operator-launch").build(),
           BINDING.toBuilder().setCanonicalTenantId("not-a-uuid").build(),
+          BINDING.toBuilder().setCanonicalTenantId(new UUID(0, 0).toString()).build(),
+          BINDING.toBuilder().setRequestId(new UUID(0, 0).toString()).build(),
           BINDING.toBuilder()
               .setWorldPendingOperation(WorldPendingLaunchReadScope.getDefaultInstance())
               .build()
