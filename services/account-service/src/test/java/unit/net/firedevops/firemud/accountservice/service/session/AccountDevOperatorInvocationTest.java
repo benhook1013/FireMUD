@@ -574,7 +574,7 @@ class AccountDevOperatorInvocationTest {
   }
 
   @SuppressWarnings("unchecked")
-  private static <Q, R> void asOperator(MethodDescriptor<Q, R> descriptor, Runnable action)
+  static <Q, R> void asOperator(MethodDescriptor<Q, R> descriptor, Runnable action)
       throws Exception {
     var certificate = mock(X509Certificate.class);
     when(certificate.getSubjectAlternativeNames())
