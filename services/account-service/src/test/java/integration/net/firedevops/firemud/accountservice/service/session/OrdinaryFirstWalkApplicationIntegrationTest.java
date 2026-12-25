@@ -315,6 +315,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
     try (var installer = installerConnection()) {
       assertThat(lock(installer)).isTrue();
       assertThat(qualification.acquire(scope, binding)).isEmpty();
+      unlock(installer);
     }
     // Leases never take the whole pool, and every one of them comes back.
     for (int round = 0; round < 2; round++) {
@@ -569,7 +570,16 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
 
   private static boolean installerCanReset() throws Exception {
     try (var installer = installerConnection()) {
-      return lock(installer);
+      boolean locked = lock(installer);
+      unlock(installer);
+      return locked;
+    }
+  }
+
+  /** Closing alone frees the lock only once PostgreSQL has ended that session. */
+  private static void unlock(java.sql.Connection installer) throws Exception {
+    try (var statement = installer.createStatement()) {
+      statement.execute("SELECT pg_advisory_unlock_all()");
     }
   }
 
