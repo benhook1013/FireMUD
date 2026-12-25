@@ -3,6 +3,7 @@ package net.firedevops.firemud.worldmanagement.tenant;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -45,6 +46,7 @@ import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkInstallationOpera
 import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkIssuerCohortReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldStartSessionExecutionTerminalReadServiceGrpc;
 import org.junit.jupiter.api.Test;
+import org.springframework.transaction.CannotCreateTransactionException;
 
 /** Real loopback mTLS for the two first-walk listeners; World storage is mocked. */
 class WorldFirstWalkListenersMtlsTest {
@@ -140,9 +142,22 @@ class WorldFirstWalkListenersMtlsTest {
                   server,
                   channel -> operator(channel).registerFirstWalkInstallation(register)))
           .isEqualTo(Status.Code.FAILED_PRECONDITION);
+      doThrow(storageLost()).when(registry).register(any());
+      assertThat(
+              refusal(
+                  pki,
+                  "operator",
+                  server,
+                  channel -> operator(channel).registerFirstWalkInstallation(register)))
+          .isEqualTo(Status.Code.UNAVAILABLE);
     } finally {
       stop(server);
     }
+  }
+
+  private static RuntimeException storageLost() {
+    return new WorldRuntimeInstallationRegistry.RegistryUnavailableException(
+        "storage", new CannotCreateTransactionException("connection lost"));
   }
 
   @Test
@@ -203,6 +218,14 @@ class WorldFirstWalkListenersMtlsTest {
                   server,
                   channel -> cohort(channel).readCurrentFirstWalkIssuerCohort(stale)))
           .isEqualTo(Status.Code.FAILED_PRECONDITION);
+      doThrow(storageLost()).when(registry).current();
+      assertThat(
+              refusal(
+                  pki,
+                  "game-session",
+                  server,
+                  channel -> cohort(channel).readCurrentFirstWalkIssuerCohort(request)))
+          .isEqualTo(Status.Code.UNAVAILABLE);
       verifyNoInteractions(lifecycle);
     } finally {
       stop(server);

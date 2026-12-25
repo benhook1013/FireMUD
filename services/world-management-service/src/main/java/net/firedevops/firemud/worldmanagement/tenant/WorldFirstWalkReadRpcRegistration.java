@@ -138,16 +138,20 @@ public final class WorldFirstWalkReadRpcRegistration {
     } catch (io.grpc.StatusRuntimeException refused) {
       observer.onError(refused);
       return;
-    } catch (IllegalStateException | IllegalArgumentException refused) {
+    } catch (RuntimeException failure) {
+      boolean refused =
+          failure instanceof IllegalArgumentException
+              || (failure instanceof IllegalStateException
+                  && !(failure
+                          instanceof
+                          WorldRuntimeInstallationRegistry.RegistryUnavailableException registry
+                      && registry.storageUnavailable()));
       observer.onError(
-          Status.FAILED_PRECONDITION
-              .withDescription("Current first-walk registration is unavailable")
-              .asRuntimeException());
-      return;
-    } catch (RuntimeException unavailable) {
-      observer.onError(
-          Status.UNAVAILABLE
-              .withDescription("First-walk registration storage is unavailable")
+          (refused
+                  ? Status.FAILED_PRECONDITION.withDescription(
+                      "Current first-walk registration is unavailable")
+                  : Status.UNAVAILABLE.withDescription(
+                      "First-walk registration storage is unavailable"))
               .asRuntimeException());
       return;
     }

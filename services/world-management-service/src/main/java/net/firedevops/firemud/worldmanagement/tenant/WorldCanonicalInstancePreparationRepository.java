@@ -126,7 +126,7 @@ public final class WorldCanonicalInstancePreparationRepository {
    * Rebuilds the exact execution identity World retained for an already COMMITTED original
    * operation. It is integrity input for authenticated recovery, not permission.
    */
-  Optional<WorldCanonicalInstanceExecutionIdentity> readRetainedCommittedIdentity(
+  public Optional<WorldCanonicalInstanceExecutionIdentity> readRetainedCommittedIdentity(
       Input input, WorldCanonicalInstancePreparation.OriginalStartSessionOperationInput operation) {
     return readCommittedCandidate(input, operation)
         .map(row -> {

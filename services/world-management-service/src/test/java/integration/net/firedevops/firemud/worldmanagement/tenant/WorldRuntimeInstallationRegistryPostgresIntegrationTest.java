@@ -993,6 +993,10 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       assertThatThrownBy(() -> f.lockFirstWalk(registry, instance))
           .as("another installation never adopts an earlier instance")
           .isInstanceOf(REFUSED);
+      assertThatThrownBy(() -> registry.preflightFirstWalkLaunch(instance))
+          .as("refused before the launch takes any Account protection")
+          .isInstanceOf(REFUSED);
+      registry.preflightFirstWalkLaunch(UUID.randomUUID());
     }
   }
 
@@ -1094,7 +1098,7 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
                         committedFirst.equals("FULL")
                             ? firstWalk.withFirstWalkLaunch(instance, calls::incrementAndGet)
                             : full.withLaunchOwners(instance, calls::incrementAndGet));
-                f.awaitBlockedSession();
+                f.awaitSessionBlockedByThisTransaction();
                 assertThat(pending.isDone()).isFalse();
                 return pending;
               });
@@ -1125,7 +1129,7 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
                 var pending =
                     worker.submit(
                         () -> registry.revoke(first.revision(), first.identity().digest()));
-                f.awaitBlockedSession();
+                f.awaitSessionBlockedByThisTransaction();
                 assertThat(pending.isDone()).isFalse();
                 return pending;
               });
@@ -1359,12 +1363,15 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
               status -> new WorldFirstWalkConsumerGuard(registry).requireCurrentForWrite(instance));
     }
 
-    void awaitBlockedSession() {
+    /** Call inside the transaction that holds the lock; only the tested worker can wait for it. */
+    void awaitSessionBlockedByThisTransaction() {
+      int holder = dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
       var observer = DSL.using(source, SQLDialect.POSTGRES);
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
       while (observer
               .fetchSingle(
-                  "SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid))>0")
+                  "SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",
+                  holder)
               .get(0, Long.class)
           == 0) {
         assertThat(System.nanoTime()).as("a session waits for the lock").isLessThan(deadline);
