@@ -197,6 +197,7 @@ public class GameplayCommandRepository {
               + commandId);
     }
     return "ACCEPTED".equals(command.getExecutionOutcome())
+        && command.getOriginalMoveTransitionId() == null
         && command.getStagedAt() == null
         && command.getCompletedAt() == null;
   }
@@ -214,6 +215,7 @@ public class GameplayCommandRepository {
                     .and(GAMEPLAY_COMMAND.GAME_INSTANCE_ID.eq(gameInstanceId))
                     .and(GAMEPLAY_COMMAND.COMMAND_ID.eq(commandId))
                     .and(GAMEPLAY_COMMAND.EXECUTION_OUTCOME.eq("ACCEPTED"))
+                    .and(GAMEPLAY_COMMAND.ORIGINAL_MOVE_TRANSITION_ID.isNull())
                     .and(GAMEPLAY_COMMAND.STAGED_AT.isNull())
                     .and(GAMEPLAY_COMMAND.COMPLETED_AT.isNull()))
             .execute()
@@ -267,6 +269,7 @@ public class GameplayCommandRepository {
         GAMEPLAY_COMMAND
             .EXECUTION_OUTCOME
             .eq("ACCEPTED")
+            .and(GAMEPLAY_COMMAND.ORIGINAL_MOVE_TRANSITION_ID.isNull())
             .and(GAMEPLAY_COMMAND.STAGED_AT.isNull())
             .and(GAMEPLAY_COMMAND.ACCEPTED_AT.lt(toLocalDateTime(acceptedBefore)));
     if (afterAcceptedAt != null) {
@@ -355,6 +358,10 @@ public class GameplayCommandRepository {
             .set(GAMEPLAY_COMMAND.GAME_INSTANCE_ID, entity.getGameInstanceId())
             .set(GAMEPLAY_COMMAND.SESSION_ID, entity.getSessionId())
             .set(GAMEPLAY_COMMAND.ACCOUNT_ID, entity.getAccountId())
+            .set(GAMEPLAY_COMMAND.ORIGINAL_MOVE_TRANSITION_ID, entity.getOriginalMoveTransitionId())
+            .set(
+                GAMEPLAY_COMMAND.ORIGINAL_MOVE_FINAL_SESSION_SHA256,
+                entity.getOriginalMoveFinalSessionSha256())
             .set(GAMEPLAY_COMMAND.CHARACTER_ID, entity.getCharacterId())
             .set(GAMEPLAY_COMMAND.COMMAND_NAME, entity.getCommandName())
             .set(GAMEPLAY_COMMAND.COMMAND_TEXT, entity.getCommandText())
@@ -603,6 +610,8 @@ public class GameplayCommandRepository {
     record.setSessionId(entity.getSessionId());
     record.setAccountId(entity.getAccountId());
     record.setAccountUuid(entity.getAccountUuid());
+    record.setOriginalMoveTransitionId(entity.getOriginalMoveTransitionId());
+    record.setOriginalMoveFinalSessionSha256(entity.getOriginalMoveFinalSessionSha256());
     record.setCharacterId(entity.getCharacterId());
     record.setCommandName(entity.getCommandName());
     record.setCommandText(entity.getCommandText());
@@ -662,6 +671,9 @@ public class GameplayCommandRepository {
     entity.setSessionId(record.get(GAMEPLAY_COMMAND.SESSION_ID));
     entity.setAccountId(record.get(GAMEPLAY_COMMAND.ACCOUNT_ID));
     entity.setAccountUuid(record.get(GAMEPLAY_COMMAND.ACCOUNT_UUID));
+    entity.setOriginalMoveTransitionId(record.get(GAMEPLAY_COMMAND.ORIGINAL_MOVE_TRANSITION_ID));
+    entity.setOriginalMoveFinalSessionSha256(
+        record.get(GAMEPLAY_COMMAND.ORIGINAL_MOVE_FINAL_SESSION_SHA256));
     entity.setCharacterId(record.get(GAMEPLAY_COMMAND.CHARACTER_ID));
     entity.setCommandName(record.get(GAMEPLAY_COMMAND.COMMAND_NAME));
     entity.setCommandText(record.get(GAMEPLAY_COMMAND.COMMAND_TEXT));

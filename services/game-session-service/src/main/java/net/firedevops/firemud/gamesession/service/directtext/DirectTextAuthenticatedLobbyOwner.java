@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.service.directtext;
 
 import java.time.Clock;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -169,6 +170,75 @@ public final class DirectTextAuthenticatedLobbyOwner {
     var retained = repository.readCommittedJoin(possible);
     if (!retained.reply().filter(response::equals).isPresent()) throw unavailable();
     return observe(retained, original, verified, custody);
+  }
+
+  /**
+   * Borrows exact current completed JOIN evidence; no new JOIN, membership mutation, or admitting
+   * authority is created. Recheck the selected scope and retained reply after the action.
+   */
+  public <T> T withCurrentCompletedJoin(
+      InitialGameplayLoginAttemptCoordinates original,
+      CanonicalGameplayLoginResult verified,
+      DirectTextAuthenticatedLobbyCustody custody,
+      UUID scopeRecordId,
+      UUID joinRequestId,
+      Function<CurrentJoin, T> action) {
+    requireNoTransaction();
+    return current(
+        original,
+        verified,
+        custody,
+        transport -> {
+          var retained =
+              readCurrentCompletedJoin(original, verified, transport, scopeRecordId, joinRequestId);
+          T result = Objects.requireNonNull(action).apply(new CurrentJoin(retained));
+          var after =
+              readCurrentCompletedJoin(original, verified, transport, scopeRecordId, joinRequestId);
+          if (!sameJoin(retained, after)) throw unavailable();
+          return result;
+        });
+  }
+
+  private DirectTextAuthenticatedLobbyJoin readCurrentCompletedJoin(
+      InitialGameplayLoginAttemptCoordinates original,
+      CanonicalGameplayLoginResult verified,
+      ObservedDirectTextTransport transport,
+      UUID scopeRecordId,
+      UUID joinRequestId) {
+    var retained =
+        transaction.execute(
+            status -> repository.readCurrentCompletedJoin(original, verified, transport, clock));
+    if (retained == null
+        || !retained.scope().recordId().equals(scopeRecordId)
+        || !retained.requestId().equals(joinRequestId)) throw unavailable();
+    var committed = repository.readCommittedJoin(retained);
+    if (!sameJoin(retained, committed)) throw unavailable();
+    return committed;
+  }
+
+  private static boolean sameJoin(
+      DirectTextAuthenticatedLobbyJoin expected, DirectTextAuthenticatedLobbyJoin actual) {
+    return Arrays.equals(expected.scope().encode(), actual.scope().encode())
+        && expected.request().equals(actual.request())
+        && expected.state() == actual.state()
+        && expected.reply().equals(actual.reply());
+  }
+
+  /** Can be constructed only by the live lobby owner; this is membership evidence, not PLAY. */
+  public static final class CurrentJoin {
+    private final DirectTextAuthenticatedLobbyJoin retained;
+
+    private CurrentJoin(DirectTextAuthenticatedLobbyJoin retained) {
+      this.retained = retained;
+    }
+
+    public DirectTextAuthenticatedLobbyScope scope() {
+      return retained.scope();
+    }
+
+    public UUID requestId() {
+      return retained.requestId();
+    }
   }
 
   private Observation observe(

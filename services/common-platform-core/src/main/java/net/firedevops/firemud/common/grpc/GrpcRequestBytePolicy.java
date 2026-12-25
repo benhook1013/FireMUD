@@ -12,7 +12,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import net.firedevops.firemud.account.v1.AccountStartSessionActivationProtectionAcquisitionServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountStartSessionActivationProtectionSettlementServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountStartSessionAdmissionProtectionServiceGrpc;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionGrpcCodec;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementGrpcCodec;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdmissionProtectionAcquisitionGrpcCodec;
 import net.firedevops.firemud.common.authoring.DraftTerminalReadGrpcLimits;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityGrpcCodec;
@@ -234,6 +238,21 @@ public final class GrpcRequestBytePolicy {
       throw new IllegalArgumentException(
           "Exact closed private authoring method descriptors required");
     }
+  }
+
+  /** Closed, purpose-specific preparse bounds for the paired original activation receivers. */
+  public static GrpcRequestBytePolicy accountStartSessionActivationProtection() {
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                AccountStartSessionActivationProtectionAcquisitionServiceGrpc
+                    .getAcquireOriginalStartSessionActivationProtectionMethod(),
+                AccountStartSessionActivationProtectionAcquisitionGrpcCodec.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                AccountStartSessionActivationProtectionSettlementServiceGrpc
+                    .getSettleOriginalStartSessionActivationProtectionMethod(),
+                AccountStartSessionActivationProtectionSettlementGrpcCodec
+                    .MAX_REQUEST_WIRE_BYTES)));
   }
 
   /** Retains the catalog ceiling for the installed fixture assignment and LOOK RPCs. */

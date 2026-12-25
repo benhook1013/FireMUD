@@ -1,5 +1,7 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.Context;
 import io.grpc.Deadline;
 import io.lettuce.core.RedisClient;
@@ -26,6 +28,9 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec;
@@ -37,6 +42,7 @@ import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAccountIndexM
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerBindingLocalAcknowledgement.Evidence;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.impl.DSL;
@@ -77,6 +83,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
   private final CanonicalGameplayTenantGameplayTagRepository tenantTags;
   private final String workloadNamespace;
   private final Clock clock;
+  private final CanonicalGameplayOriginalNewCapacityExecutionBudget budget;
 
   public CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
       DSLContext dsl,
@@ -84,6 +91,17 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
       CanonicalGameplayTenantGameplayTagRepository tenantTags,
       String workloadNamespace,
       Clock clock) {
+    this(dsl, redisClient, tenantTags, workloadNamespace, clock, null);
+  }
+
+  private CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
+      DSLContext dsl,
+      RedisClient redisClient,
+      CanonicalGameplayTenantGameplayTagRepository tenantTags,
+      String workloadNamespace,
+      Clock clock,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    this.budget = budget;
     this.dsl = Objects.requireNonNull(dsl, "Game Session DSLContext required");
     this.redisClient = Objects.requireNonNull(redisClient, "Coordination Redis client required");
     this.tenantTags = Objects.requireNonNull(tenantTags, "Persisted tenant-tag owner required");
@@ -99,18 +117,96 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
    */
   public FinalResult readActualOriginalFinalAdmission(
       Selector selector, String requestedNamespace) {
+    return readExactAdmission(selector, requestedNamespace, false).result();
+  }
+
+  /** Private serving identity, never derived from a command, transport ID or fixture source. */
+  OrdinaryAdmissionRead readOrdinaryAdmission(Selector selector, String requestedNamespace) {
+    return readExactAdmission(selector, requestedNamespace, true);
+  }
+
+  record OrdinaryAdmissionRead(FinalResult result, CanonicalGameplayBindingIdentity identity) {}
+
+  private OrdinaryAdmissionRead readExactAdmission(
+      Selector selector, String requestedNamespace, boolean ordinaryOnly) {
     Objects.requireNonNull(selector, "Account selector required");
+    return readVerifiedFinalAdmission(
+        selector.bindingDecisionId(),
+        requestedNamespace,
+        source -> {
+          requireAccountSelector(selector, source.candidate());
+          if (ordinaryOnly && !source.ordinaryWorldSource()) {
+            throw conflict("An ordinary admission requires the retained authored World source");
+          }
+        },
+        (source, physical) ->
+            new OrdinaryAdmissionRead(
+                parseAndMatchFinalSession(selector, source, physical),
+                source.candidate().bindingIdentity()));
+  }
+
+  /** Reads the exact original admission that Game Session retained with the durable command. */
+  MovementBinding readMovementBinding(
+      UUID transitionId, String requestedNamespace, String confirmedSessionSha256) {
+    return readVerifiedFinalAdmission(
+        transitionId,
+        requestedNamespace,
+        source -> {
+          if (!source.ordinaryWorldSource()
+              || !source.finalReceipt().sessionSha256().equals(confirmedSessionSha256)) {
+            throw conflict(
+                "Movement requires the same confirmed admission and a World-placed actor");
+          }
+        },
+        (source, physical) ->
+            readCurrentFinalized(
+                source,
+                physical,
+                (finalized, receipt) ->
+                    new MovementBinding(
+                        finalized.candidate().bindingIdentity(),
+                        source.movementPlacementRequest())));
+  }
+
+  /** The ordinary receiving owner supplies its already-started, nonrenewable MOVE budget. */
+  MovementBinding readMovementBinding(
+      UUID transitionId,
+      String requestedNamespace,
+      String confirmedSessionSha256,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget operationBudget) {
+    Objects.requireNonNull(operationBudget, "Movement budget required");
+    operationBudget.check();
+    return new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
+            operationBudget.sql(dsl),
+            redisClient,
+            tenantTags,
+            workloadNamespace,
+            clock,
+            operationBudget)
+        .readMovementBinding(transitionId, requestedNamespace, confirmedSessionSha256);
+  }
+
+  private <T> T readVerifiedFinalAdmission(
+      UUID transitionId,
+      String requestedNamespace,
+      Consumer<SourceSnapshot> requireSource,
+      BiFunction<SourceSnapshot, byte[], T> readback) {
+    Objects.requireNonNull(transitionId, "Original NEW transition required");
     if (!workloadNamespace.equals(requestedNamespace)) {
       throw conflict("Original NEW read namespace differs from the configured workload");
     }
     requireNoAmbientTransaction();
-    SourceSnapshot before = readCurrentSource(selector);
+    SourceSnapshot before = readCurrentSource(transitionId);
+    requireSource.accept(before);
 
     CanonicalGameplayTenantGameplayTagRepository.Assignment assignment;
     try {
       // readCurrentSource has proved the immutable mapping already exists. This call only resolves
       // that persisted row; a missing mapping fails before the tag owner can allocate anything.
-      assignment = tenantTags.assignmentForTransition(selector.bindingDecisionId());
+      assignment =
+          budget == null
+              ? tenantTags.assignmentForTransition(transitionId)
+              : tenantTags.existingAssignmentForTransition(transitionId, budget);
     } catch (RuntimeException unavailable) {
       throw conflict("Persisted tenant gameplay-tag assignment is unavailable");
     }
@@ -118,10 +214,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
 
     byte[] physical = readPersistentSession(assignment, before.candidate());
     try {
-      FinalResult result = parseAndMatchFinalSession(selector, before, physical);
-      SourceSnapshot after = readCurrentSource(selector);
+      T result = readback.apply(before, physical);
+      SourceSnapshot after = readCurrentSource(transitionId);
       if (!before.fingerprint().equals(after.fingerprint())
-          || !before.candidate().equals(after.candidate())) {
+          || !before.candidate().equals(after.candidate())
+          || before.ordinaryWorldSource() != after.ordinaryWorldSource()) {
         throw unavailable("Original NEW retained SQL source changed during Redis readback");
       }
       return result;
@@ -130,16 +227,15 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
     }
   }
 
-  private SourceSnapshot readCurrentSource(Selector selector) {
+  private SourceSnapshot readCurrentSource(UUID transitionId) {
     requireNoAmbientTransaction();
     SourceRows rows =
         dsl.transactionResult(configuration -> {
           DSLContext tx = DSL.using(configuration);
           tx.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+          if (budget != null) budget.boundPostgresReadTransaction(tx);
           Record transition =
-              tx.fetchOne(
-                  "SELECT * FROM " + TRANSITION + " WHERE transition_id = ?",
-                  selector.bindingDecisionId());
+              tx.fetchOne("SELECT * FROM " + TRANSITION + " WHERE transition_id = ?", transitionId);
           if (transition == null) throw conflict("Original NEW transition is unavailable");
 
           byte[] bindingRef = requiredBytes(transition, "candidate_binding_ref");
@@ -153,7 +249,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
           CanonicalGameplayOriginalNewCandidate candidate =
               CanonicalGameplayOriginalNewCandidate.parseCanonical(candidateBytes);
           AccountGameplayAdmissionLeaseEvidence lease =
-              requireOriginalSources(selector, workloadNamespace, transition, candidate);
+              requireOriginalSources(transitionId, workloadNamespace, transition, candidate);
           requireCandidateAndReservationRows(transition, candidateRow, reservationRow, candidate);
 
           List<Record> accountRows =
@@ -161,13 +257,13 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
                   "SELECT * FROM "
                       + ACCOUNT_OBLIGATION
                       + " WHERE transition_id = ? ORDER BY obligation_ordinal",
-                  selector.bindingDecisionId());
+                  transitionId);
           List<Record> accountRepairRows =
               tx.fetch(
                   "SELECT * FROM "
                       + ACCOUNT_MEMBER_REPAIR
                       + " WHERE transition_id = ? AND obligation_ordinal = 0",
-                  selector.bindingDecisionId());
+                  transitionId);
           Record accountControlRow =
               tx.fetchOne(
                   "SELECT * FROM " + ACCOUNT_COVERAGE_CONTROL + " WHERE account_id = ?",
@@ -177,16 +273,15 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
                   "SELECT * FROM "
                       + ISSUER_OBLIGATION
                       + " WHERE transition_id = ? AND binding_ref = ?",
-                  selector.bindingDecisionId(),
+                  transitionId,
                   bindingRef);
           Record regionRow =
               tx.fetchOne(
-                  "SELECT * FROM " + REGION_OBLIGATION + " WHERE transition_id = ?",
-                  selector.bindingDecisionId());
+                  "SELECT * FROM " + REGION_OBLIGATION + " WHERE transition_id = ?", transitionId);
           List<Record> issuerAckRows =
               tx.fetch(
                   "SELECT * FROM " + ISSUER_ACK + " WHERE transition_id = ? AND binding_ref = ?",
-                  selector.bindingDecisionId(),
+                  transitionId,
                   bindingRef);
           Record tagRow =
               tx.fetchOne(
@@ -225,10 +320,14 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
                           "candidateBytes", Base64.getEncoder().encodeToString(candidateBytes)),
                       Map.entry("leaseSha256", lease.sha256())));
           wipe(candidateBytes);
+          byte[] placementRequest = regionRow.get("movement_placement_request", byte[].class);
           return new SourceRows(
               candidate,
               issuerAckOperationId,
               sourceFingerprint,
+              CanonicalGameplayRegionRuntimeStatusRepository.HUMAN_CAPTURE_SOURCE_KIND.equals(
+                  requiredText(regionRow, "world_source_kind")),
+              placementRequest == null ? ByteString.EMPTY : ByteString.copyFrom(placementRequest),
               new FinalReceipt(
                   requiredText(transition, "original_new_final_session_sha256"),
                   requiredLong(transition, "original_new_admission_at_ms"),
@@ -242,18 +341,23 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
             dsl, rows.issuerAckOperationId());
     if (issuerAck == null)
       throw conflict("Exact original NEW issuer acknowledgement is unavailable");
-    requireIssuerAcknowledgement(issuerAck, issuerAck.evidence(), rows.candidate(), selector);
+    requireIssuerAcknowledgement(issuerAck, issuerAck.evidence(), rows.candidate(), transitionId);
 
     String fingerprint =
         CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.canonicalJsonSha256(
             Map.of(
                 "sqlSource", rows.fingerprint(),
                 "issuerAcknowledgementSha256", issuerAck.digest()));
-    return new SourceSnapshot(rows.candidate(), fingerprint, rows.finalReceipt());
+    return new SourceSnapshot(
+        rows.candidate(),
+        fingerprint,
+        rows.ordinaryWorldSource(),
+        rows.movementPlacementRequest(),
+        rows.finalReceipt());
   }
 
   private static AccountGameplayAdmissionLeaseEvidence requireOriginalSources(
-      Selector selector,
+      UUID transitionId,
       String workloadNamespace,
       Record transition,
       CanonicalGameplayOriginalNewCandidate candidate) {
@@ -280,8 +384,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
 
     if (optionalBytes(transition, "expected_prior_binding_ref") != null
         || decimalNullable(transition, "expected_prior_binding_generation") != null
-        || !candidate.bindingDecisionId().equals(selector.bindingDecisionId())
-        || !candidate.transition().transitionId().equals(selector.bindingDecisionId())
+        || !candidate.bindingDecisionId().equals(transitionId)
+        || !candidate.transition().transitionId().equals(transitionId)
         || !candidate.bindingIdentity().tenantId().equals(requiredUuid(transition, "tenant_id"))
         || !candidate
             .bindingIdentity()
@@ -329,13 +433,6 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
         || !lease.leaseFence().equals(decimal(transition, "admission_lease_fence"))
         || !leaseUuid(carrier, "requestId").equals(requiredUuid(transition, "admission_request_id"))
         || !leaseUuid(carrier, "leaseId").equals(requiredUuid(transition, "admission_lease_id"))
-        || !selector.originalLeaseId().equals(leaseUuid(carrier, "leaseId"))
-        || selector.originalLeaseFence() != longExact(lease.leaseFence(), "lease fence")
-        || !selector.originalLeaseEvidenceSha256().equals(lease.sha256())
-        || !selector.requestId().equals(leaseUuid(carrier, "requestId"))
-        || !selector.accountId().equals(candidate.bindingIdentity().accountId())
-        || !selector.tenantId().equals(candidate.bindingIdentity().tenantId())
-        || !selector.sessionId().toString().equals(candidate.bindingIdentity().sessionId())
         || !workloadNamespace.equals(carrier.get("targetNamespace"))
         || !("spiffe://firemud/ns/" + workloadNamespace + "/sa/game-session-service")
             .equals(carrier.get("callerWorkload"))
@@ -352,7 +449,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
       CanonicalGameplayIssuerBindingLocalAcknowledgement acknowledgement,
       Evidence evidence,
       CanonicalGameplayOriginalNewCandidate candidate,
-      Selector selector) {
+      UUID transitionId) {
     var reservation = candidate.reservation();
     if (!acknowledgement.transitionId().equals(candidate.transition().transitionId())
         || !evidence.transitionId().equals(candidate.transition().transitionId())
@@ -379,7 +476,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
             .reservation()
             .inventorySnapshotRevision()
             .equals(reservation.inventorySnapshotRevision())
-        || !selector.bindingDecisionId().equals(candidate.bindingDecisionId())) {
+        || !transitionId.equals(candidate.bindingDecisionId())) {
       throw conflict("Retained issuer acknowledgement differs from the exact original candidate");
     }
   }
@@ -837,23 +934,25 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
             assignment, candidate.bindingIdentity().bindingRef());
     if (textKey.length() > 512) throw conflict("Canonical session key exceeds its bound");
     byte[] key = textKey.getBytes(StandardCharsets.UTF_8);
-    try (StatefulRedisConnection<byte[], byte[]> connection =
-        redisClient.connect(ByteArrayCodec.INSTANCE)) {
-      RedisAsyncCommands<byte[], byte[]> commands = requireCommands(connection);
-      requirePrincipal(await(commands.aclWhoami()));
-      if (!"string".equals(await(commands.type(key)))
-          || !Long.valueOf(-1L).equals(await(commands.pttl(key)))) {
+    byte[] physical = null;
+    try (var owned = new OwnedSessionConnection(connectForRead(), budget)) {
+      RedisAsyncCommands<byte[], byte[]> commands = requireCommands(owned.connection());
+      requirePrincipal(await(commands::aclWhoami));
+      if (!"string".equals(await(() -> commands.type(key)))
+          || !Long.valueOf(-1L).equals(await(() -> commands.pttl(key)))) {
         throw conflict("Finalized canonical session is absent, non-string, or expiring");
       }
-      byte[] physical = await(commands.get(key));
+      physical = await(() -> commands.get(key));
       if (physical == null || physical.length == 0 || physical.length > MAX_SESSION_BYTES) {
         wipe(physical);
         throw conflict("Finalized canonical session is absent or exceeds its bound");
       }
       return physical;
     } catch (CanonicalGameplayBindingInventoryConflictException conflict) {
+      wipe(physical);
       throw conflict;
     } catch (RuntimeException unavailable) {
+      wipe(physical);
       throw unavailable("Finalized canonical session Redis readback is unavailable", unavailable);
     } finally {
       wipe(key);
@@ -862,61 +961,96 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
 
   private FinalResult parseAndMatchFinalSession(
       Selector selector, SourceSnapshot source, byte[] physical) {
-    CanonicalGameplayOriginalNewCandidate expectedCandidate = source.candidate();
-    final FinalResult result;
+    return readCurrentFinalized(
+        source,
+        physical,
+        (finalized, receipt) -> {
+          var expectedCandidate = source.candidate();
+          var lease = expectedCandidate.leaseEvidence();
+          var carrier = lease.carrier();
+          // Account independently supplies the final token and rebind-handle digests.
+          if (!selector.tokenSha256().equals(finalized.authTokenHash())
+              || selector.tokenGeneration() != 1L
+              || selector.issuanceFence()
+                  != positiveLong(carrier.get("issuanceFence"), "issuance fence")
+              || !selector
+                  .bindingScopeSha256()
+                  .equals(
+                      CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.canonicalJsonSha256(
+                          carrier.get("bindingScope")))
+              || !selector
+                  .membershipBaselineSha256()
+                  .equals(
+                      CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.canonicalJsonSha256(
+                          carrier.get("membershipBaseline")))
+              || !selector
+                  .checkpointsSha256()
+                  .equals(
+                      CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.canonicalJsonSha256(
+                          carrier.get("outboxCheckpoints")))) {
+            throw conflict(
+                "Finalized session authentication values differ from Account's original anchors");
+          }
+          byte[] handle = finalized.opaqueRebindHandle();
+          try {
+            if (!selector.rebindHandleSha256().equals(sha256(handle))) {
+              throw conflict(
+                  "Finalized session rebind handle digest differs from Account's anchor");
+            }
+          } finally {
+            wipe(handle);
+          }
+
+          return new FinalResult(
+              selector,
+              receipt.admissionAtMillis(),
+              receipt.continuityExpiresAtMillis(),
+              receipt.durationMillis(),
+              receipt.sessionSha256());
+        });
+  }
+
+  private static void requireAccountSelector(
+      Selector selector, CanonicalGameplayOriginalNewCandidate candidate) {
+    var lease = candidate.leaseEvidence();
+    var carrier = lease.carrier();
+    var identity = candidate.bindingIdentity();
+    if (!selector.originalLeaseId().equals(leaseUuid(carrier, "leaseId"))
+        || selector.originalLeaseFence() != longExact(lease.leaseFence(), "lease fence")
+        || !selector.originalLeaseEvidenceSha256().equals(lease.sha256())
+        || !selector.requestId().equals(leaseUuid(carrier, "requestId"))
+        || !selector.accountId().equals(identity.accountId())
+        || !selector.tenantId().equals(identity.tenantId())
+        || !selector.sessionId().toString().equals(identity.sessionId())) {
+      throw conflict("Original NEW Account lease or target differs from retained SQL decision");
+    }
+  }
+
+  private <T> T readCurrentFinalized(
+      SourceSnapshot source,
+      byte[] physical,
+      BiFunction<CanonicalGameplayOriginalNewAuthenticatedSession.Finalized, FinalReceipt, T>
+          reader) {
+    var expectedCandidate = source.candidate();
+    var receipt = source.finalReceipt();
     final BigInteger leaseExpiryMillis;
-    // Parse immutable receipt consistency at its retained admission instant; this grants no
-    // current authority. Check the real clock separately without reclassifying malformed bytes.
-    try (CanonicalGameplayOriginalNewAuthenticatedSession.Finalized finalized =
+    final T result;
+    // The retained instant validates the encoded receipt. Current authority uses the real clock.
+    try (var finalized =
         CanonicalGameplayOriginalNewAuthenticatedSession.parseFinalized(
             physical,
             Clock.fixed(
                 Instant.ofEpochMilli(source.finalReceipt().admissionAtMillis()), ZoneOffset.UTC))) {
-      CanonicalGameplayOriginalNewCandidate actualCandidate = finalized.candidate();
-      if (!expectedCandidate.equals(actualCandidate)) {
+      if (!expectedCandidate.equals(finalized.candidate())) {
         throw conflict("Finalized session candidate differs from the retained original candidate");
       }
-      AccountGameplayAdmissionLeaseEvidence lease = expectedCandidate.leaseEvidence();
-      Map<String, Object> carrier = lease.carrier();
-      if (!selector.requestId().toString().equals(carrier.get("requestId"))
-          || !selector.accountId().equals(expectedCandidate.bindingIdentity().accountId())
-          || !selector.tenantId().equals(expectedCandidate.bindingIdentity().tenantId())
-          || !selector
-              .sessionId()
-              .toString()
-              .equals(expectedCandidate.bindingIdentity().sessionId())
-          || !selector.bindingDecisionId().equals(expectedCandidate.bindingDecisionId())
-          || !selector.originalLeaseId().toString().equals(carrier.get("leaseId"))
-          || selector.originalLeaseFence() != longExact(lease.leaseFence(), "original lease fence")
-          || !selector.originalLeaseEvidenceSha256().equals(lease.sha256())
-          || !selector.tokenSha256().equals(finalized.authTokenHash())
-          || selector.tokenGeneration() != 1L
-          || !"1".equals(finalized.tokenGeneration())
-          || selector.issuanceFence()
-              != positiveLong(carrier.get("issuanceFence"), "issuance fence")
-          || !Long.toString(selector.issuanceFence()).equals(finalized.issuanceFence())
-          || !selector
-              .bindingScopeSha256()
-              .equals(
-                  CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.canonicalJsonSha256(
-                      carrier.get("bindingScope")))
-          || !selector
-              .membershipBaselineSha256()
-              .equals(
-                  CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.canonicalJsonSha256(
-                      carrier.get("membershipBaseline")))
-          || !selector
-              .checkpointsSha256()
-              .equals(
-                  CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.canonicalJsonSha256(
-                      carrier.get("outboxCheckpoints")))) {
+      var carrier = expectedCandidate.leaseEvidence().carrier();
+      long issuanceFence = positiveLong(carrier.get("issuanceFence"), "issuance fence");
+      if (!"1".equals(finalized.tokenGeneration())
+          || !Long.toString(issuanceFence).equals(finalized.issuanceFence())) {
         throw conflict(
             "Finalized session authentication values differ from Account's original anchors");
       }
-      // The final token is Account's new bound lineage, not the earlier LOGIN token
-      // retained in the immutable admission lease. Account supplies its own exact bound
-      // token hash; the SQL receipt independently anchors the complete physical value.
-      FinalReceipt receipt = source.finalReceipt();
       if (!SHA256.matcher(receipt.sessionSha256()).matches()
           || !receipt.sessionSha256().equals(sha256(physical))
           || receipt.admissionAtMillis() != finalized.admissionAtMillis()
@@ -924,35 +1058,19 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
           || receipt.durationMillis() != finalized.canonicalSessionDurationMillis()) {
         throw conflict("Finalized session differs from the committed original controller receipt");
       }
-
-      byte[] handle = finalized.opaqueRebindHandle();
-      try {
-        if (!selector.rebindHandleSha256().equals(sha256(handle))) {
-          throw conflict("Finalized session rebind handle digest differs from Account's anchor");
-        }
-      } finally {
-        wipe(handle);
-      }
-
       leaseExpiryMillis = positiveBigInteger(carrier.get("expiresAt"), "lease expiry");
-      result =
-          new FinalResult(
-              selector,
-              finalized.admissionAtMillis(),
-              finalized.continuityExpiresAtMillis(),
-              finalized.canonicalSessionDurationMillis(),
-              sha256(physical));
+      result = reader.apply(finalized, receipt);
     } catch (CanonicalGameplayBindingInventoryConflictException conflict) {
       throw conflict;
     } catch (RuntimeException malformed) {
       throw conflict("Physical finalized original session does not match its retained source");
     }
     long nowMillis = clock.millis();
-    if (nowMillis <= 0L || result.admissionAtMillis() > nowMillis) {
+    if (nowMillis <= 0L || receipt.admissionAtMillis() > nowMillis) {
       throw unavailable("Current clock cannot observe the finalized original admission instant");
     }
-    if (BigInteger.valueOf(result.admissionAtMillis()).compareTo(leaseExpiryMillis) > 0
-        || nowMillis >= result.continuityExpiresAtMillis()) {
+    if (BigInteger.valueOf(receipt.admissionAtMillis()).compareTo(leaseExpiryMillis) > 0
+        || nowMillis >= receipt.continuityExpiresAtMillis()) {
       throw conflict("Finalized original admission is outside its retained current time bounds");
     }
     return result;
@@ -972,7 +1090,28 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
     }
   }
 
-  private static <T> T await(RedisFuture<T> future) {
+  private StatefulRedisConnection<byte[], byte[]> connectForRead() {
+    return budget == null
+        ? redisClient.connect(ByteArrayCodec.INSTANCE)
+        : CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(redisClient, budget);
+  }
+
+  private record OwnedSessionConnection(
+      StatefulRedisConnection<byte[], byte[]> connection,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget)
+      implements AutoCloseable {
+    @Override
+    public void close() {
+      if (budget == null) connection.close();
+      else
+        budget.awaitAsyncClose(
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
+    }
+  }
+
+  private <T> T await(Supplier<RedisFuture<T>> command) {
+    if (budget != null) budget.check();
+    RedisFuture<T> future = command.get();
     try {
       long timeoutMillis = REDIS_TIMEOUT_MILLIS;
       Deadline requestDeadline = Context.current().getDeadline();
@@ -981,7 +1120,18 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
         if (remainingMillis <= 0L) throw unavailable("Original NEW final read deadline expired");
         timeoutMillis = Math.min(timeoutMillis, remainingMillis);
       }
-      return future.get(timeoutMillis, TimeUnit.MILLISECONDS);
+      if (budget == null) return future.get(timeoutMillis, TimeUnit.MILLISECONDS);
+      T result =
+          future.get(
+              Math.min(TimeUnit.MILLISECONDS.toNanos(timeoutMillis), budget.remainingNanos()),
+              TimeUnit.NANOSECONDS);
+      try {
+        budget.check();
+      } catch (RuntimeException expired) {
+        if (result instanceof byte[] bytes) wipe(bytes);
+        throw expired;
+      }
+      return result;
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       future.cancel(true);
@@ -1176,6 +1326,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
       CanonicalGameplayOriginalNewCandidate candidate,
       UUID issuerAckOperationId,
       String fingerprint,
+      boolean ordinaryWorldSource,
+      ByteString movementPlacementRequest,
       FinalReceipt finalReceipt) {}
 
   private record FinalReceipt(
@@ -1187,5 +1339,49 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
   private record SourceSnapshot(
       CanonicalGameplayOriginalNewCandidate candidate,
       String fingerprint,
+      boolean ordinaryWorldSource,
+      ByteString movementPlacementRequest,
       FinalReceipt finalReceipt) {}
+
+  static final class MovementBinding {
+    private static final String PLACEMENT_UNAVAILABLE =
+        "Exact original World placement selector unavailable for movement";
+    private final CanonicalGameplayBindingIdentity identity;
+    private final ByteString movementPlacementRequest;
+
+    private MovementBinding(
+        CanonicalGameplayBindingIdentity identity, ByteString movementPlacementRequest) {
+      this.identity = identity;
+      this.movementPlacementRequest = movementPlacementRequest;
+    }
+
+    CanonicalInitialPlayerLocationRequest requirePlacementRequest() {
+      if (movementPlacementRequest.isEmpty()) throw conflict(PLACEMENT_UNAVAILABLE);
+      final CanonicalInitialPlayerLocationRequest placement;
+      try {
+        placement = CanonicalInitialPlayerLocationRequest.parseFrom(movementPlacementRequest);
+      } catch (InvalidProtocolBufferException malformed) {
+        throw conflict(PLACEMENT_UNAVAILABLE);
+      }
+      var target = placement.getExpectedTarget();
+      if ((placement.getSchemaVersion() != 1 && placement.getSchemaVersion() != 2)
+          || !placement.getUnknownFields().asMap().isEmpty()
+          || !placement.toByteString().equals(movementPlacementRequest)
+          || !identity.accountId().toString().equals(placement.getCanonicalAccountUuid())
+          || !identity.characterId().toString().equals(placement.getCharacterUuid())
+          || !identity.tenantId().toString().equals(target.getCanonicalTenantUuid())
+          || !identity.gameInstanceId().toString().equals(target.getGameInstanceId())
+          || !identity
+              .playableStateNamespaceId()
+              .toString()
+              .equals(target.getPlayableStateNamespaceUuid())) {
+        throw conflict(PLACEMENT_UNAVAILABLE);
+      }
+      return placement;
+    }
+
+    CanonicalGameplayBindingIdentity identity() {
+      return identity;
+    }
+  }
 }

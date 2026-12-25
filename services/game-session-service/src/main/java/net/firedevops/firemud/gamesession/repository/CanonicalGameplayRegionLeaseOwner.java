@@ -25,6 +25,7 @@ import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeS
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayBindingInventoryRepository.RegionTransferTopologyCandidate;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionOwnerTransferRepository.FrozenOriginal;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
+import net.firedevops.firemud.gamesession.service.CanonicalRegionBootstrapAssignmentResolver;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -47,10 +48,27 @@ final class CanonicalGameplayRegionLeaseOwner {
     CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion resolve(
         CanonicalInitialPlayerLocationRequest request, Deadline operationDeadline);
 
+    default CanonicalRegionBootstrapAssignmentResolver.Assignment readCurrentRegion(
+        CanonicalGameplayRegionRuntimeStatusRepository.Source source, Deadline deadline) {
+      throw unavailable();
+    }
+
     static PlacementSource world(CanonicalInitialPlayerLocationRegionResolver resolver) {
       Objects.requireNonNull(resolver, "worldRegionResolver");
-      return (request, deadline) ->
-          deadline == null ? resolver.resolve(request) : resolver.resolve(request, deadline);
+      return new PlacementSource() {
+        @Override
+        public CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion resolve(
+            CanonicalInitialPlayerLocationRequest request, Deadline deadline) {
+          return deadline == null ? resolver.resolve(request) : resolver.resolve(request, deadline);
+        }
+
+        @Override
+        public CanonicalRegionBootstrapAssignmentResolver.Assignment readCurrentRegion(
+            CanonicalGameplayRegionRuntimeStatusRepository.Source source, Deadline deadline) {
+          return resolver.resolveCurrentRegion(
+              source.lifecycleRequest(), source.canonicalRegionId(), deadline);
+        }
+      };
     }
   }
 
@@ -1429,6 +1447,182 @@ final class CanonicalGameplayRegionLeaseOwner {
     currentBridgeContext(installation);
   }
 
+  private void requireMovementExecutor(
+      Installation installation,
+      UUID tenantId,
+      UUID gameInstanceId,
+      UUID regionId,
+      long regionEpoch,
+      long expectedFence) {
+    requireNoAmbientTransaction();
+    var source = installation.source;
+    if (source.runOwnedFixture()
+        || !source.tenantId().equals(tenantId)
+        || !source.gameInstanceId().equals(gameInstanceId)
+        || !source.regionId().equals(regionId)) {
+      throw unavailable();
+    }
+    var status =
+        statusRepository.find(source).orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+    if (status.paused()
+        || status.regionEpoch() != regionEpoch
+        || !status.executorFence().equals(BigInteger.valueOf(expectedFence))
+        || !status.executorFence().equals(installation.status.executorFence())
+        || !status.leaseTokenCorrelation().equals(installation.status.leaseTokenCorrelation())
+        || !status.ownerService().equals(installation.status.ownerService())
+        || !status.ownerInstanceId().equals(installation.status.ownerInstanceId())) {
+      throw unavailable();
+    }
+    // Movement may have changed the actor's original location. Read the live region lease and
+    // storage incarnation without using the first-placement read as current location authority.
+    requireSameIncarnation(installation.incarnation, readCurrentIncarnation(source));
+    redisOwner.requireGrantScope(installation.grant, source, regionEpoch, runtimeIdentity);
+    redisOwner.requireCurrent(installation.grant);
+  }
+
+  // The ordinary operation uses the existing private live grant, authored World currentness,
+  // and an exact durable/physical ledger observation. It never renews admission.
+  private CanonicalGameplayRegionExecutionCurrentness.Ledger observeOrdinaryMovementLedger(
+      Installation installation,
+      CanonicalMovementBatchRepository batches,
+      CanonicalGameplayRegionExecutionCurrentness.Phase phase,
+      CanonicalMovementBatchRepository.Batch expected,
+      OperationDeadline deadline) {
+    Objects.requireNonNull(batches);
+    Objects.requireNonNull(phase);
+    Objects.requireNonNull(deadline);
+    UUID tenantId = installation.status.tenantId();
+    UUID gameInstanceId = installation.status.gameInstanceId();
+    UUID regionId = installation.status.regionId();
+    long regionEpoch = installation.status.regionEpoch();
+    long expectedFence = installation.status.executorFence().longValueExact();
+    requireNoAmbientTransaction();
+    var source = installation.source;
+    if (installation.owner != this
+        || installation.evidence != null
+        || source.runOwnedFixture()
+        || !source.tenantId().equals(tenantId)
+        || !source.gameInstanceId().equals(gameInstanceId)
+        || !source.regionId().equals(regionId)
+        || installation.status.regionEpoch() != regionEpoch
+        || !installation.status.executorFence().equals(BigInteger.valueOf(expectedFence))) {
+      throw unavailable();
+    }
+    // The original preparation supplies historical evidence only. Do not request first-init
+    // qualification again after a committed actor has started moving.
+    var ledger =
+        CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+            clock,
+            deadline,
+            budget -> {
+              CanonicalGameplayRegionExecutionCurrentness.requireSameAssignment(
+                  source, placementSource.readCurrentRegion(source, grpcDeadline(deadline)));
+              var repository = statusRepository.forBudget(budget);
+              var owner = redisOwner.forInstallation(clock, budget);
+              var current =
+                  repository
+                      .find(source)
+                      .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+              requireCurrentSuccessorOwnerStatus(source, installation.status, current);
+              OperationDeadline transferFreshness = null;
+              if (installation.completedTransfer != null) {
+                // Keep the existing protected transfer currentness contract unchanged.
+                var verified =
+                    recheckServingSuccessor(
+                        installation.completedTransfer,
+                        installation.grant,
+                        current,
+                        deadline,
+                        budget);
+                transferFreshness = deadline.withLimit(verified.freshness());
+                current = verified.status();
+                owner = owner.withGrantDeadline(clock, transferFreshness);
+              }
+              var currentIncarnation = readInstallationIncarnation(budget, source);
+              requireSameIncarnation(installation.incarnation, currentIncarnation);
+              var preparation =
+                  repository
+                      .findTimelinePreparation(source)
+                      .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+              if (!repository.matchesCurrentInstalledTimelineInitialization(
+                  installation.preparation, preparation, source, currentIncarnation, current)) {
+                throw unavailable();
+              }
+              owner.requireGrantScope(installation.grant, source, regionEpoch, runtimeIdentity);
+              var initialGrantDeadline = owner.requireCurrentDeadline(installation.grant);
+              owner = owner.withGrantDeadline(clock, initialGrantDeadline);
+              owner.verifyInitializedTimeline(
+                  installation.grant, preparation, current.lastCommittedTickId());
+              var durable = movementBatchOwner(current);
+              budget.check();
+              var boundedBatches = batches.forBudget(budget);
+              var before = boundedBatches.read(durable);
+              if (phase != CanonicalGameplayRegionExecutionCurrentness.Phase.READ
+                  && (expected == null || !expected.equals(before.active()))) throw unavailable();
+              budget.check();
+              var pending =
+                  switch (phase) {
+                    case READ ->
+                        owner.readMovementPending(
+                            installation.grant,
+                            current,
+                            preparation.operationId(),
+                            preparation.sourceDigest(),
+                            before);
+                    case STAGE ->
+                        owner.stageMovementPending(
+                            installation.grant,
+                            current,
+                            preparation.operationId(),
+                            preparation.sourceDigest(),
+                            before);
+                    case CLEANUP ->
+                        owner.cleanupCommittedMovement(
+                            installation.grant,
+                            current,
+                            preparation.operationId(),
+                            preparation.sourceDigest(),
+                            before);
+                  };
+              var after =
+                  repository
+                      .find(source)
+                      .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+              requireCurrentSuccessorOwnerStatus(source, current, after);
+              if (!durable.equals(movementBatchOwner(after))
+                  || current.lastCommittedTickId() != after.lastCommittedTickId()
+                  || !Objects.equals(
+                      current.lastCommittedTickBatchId(), after.lastCommittedTickBatchId())
+                  || !before.equals(boundedBatches.read(durable))) throw unavailable();
+              requireSameIncarnation(
+                  currentIncarnation, readInstallationIncarnation(budget, source));
+              // The final exact-grant reply must still be live when its consumer receives it.
+              // The earlier observation bounds the whole Redis proof; neither sample renews
+              // custody.
+              var finalGrantDeadline = owner.requireCurrentDeadline(installation.grant);
+              requireLiveTransferFreshness(transferFreshness);
+              budget.check();
+              return new CanonicalGameplayRegionExecutionCurrentness.Ledger(
+                  durable, before, pending, finalGrantDeadline, clock);
+            },
+            null);
+    ledger.requireLive();
+    return ledger;
+  }
+
+  private static CanonicalMovementBatchRepository.Owner movementBatchOwner(
+      CanonicalGameplayRegionRuntimeStatus status) {
+    return new CanonicalMovementBatchRepository.Owner(
+        status.tenantId(),
+        status.gameInstanceId(),
+        status.regionId(),
+        status.regionEpoch(),
+        status.executorFence().longValueExact(),
+        status.leaseTokenCorrelation(),
+        status.ownerService(),
+        status.ownerInstanceId());
+  }
+
   BridgeContext currentBridgeContext(Installation installation) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(installation, "installation");
@@ -2639,6 +2833,60 @@ final class CanonicalGameplayRegionLeaseOwner {
       this.grant = grant;
       this.status = status;
       this.completedTransfer = completedTransfer;
+    }
+
+    CanonicalGameplayRegionExecutionCurrentness.Ledger observeMovementLedger(
+        CanonicalMovementBatchRepository batches,
+        CanonicalGameplayRegionExecutionCurrentness.Phase phase,
+        OperationDeadline deadline) {
+      return owner.observeOrdinaryMovementLedger(this, batches, phase, null, deadline);
+    }
+
+    CanonicalGameplayRegionExecutionCurrentness.Ledger observeMovementLedger(
+        CanonicalMovementBatchRepository batches,
+        CanonicalGameplayRegionExecutionCurrentness.Phase phase,
+        CanonicalMovementBatchRepository.Batch expected,
+        OperationDeadline deadline) {
+      return owner.observeOrdinaryMovementLedger(this, batches, phase, expected, deadline);
+    }
+
+    OperationDeadline movementDeadline() {
+      return OperationDeadline.start(owner.clock, Long.MAX_VALUE);
+    }
+
+    <T> T withMovementBudget(
+        OperationDeadline deadline,
+        Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, T> operation) {
+      return CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackgroundWithin(
+          owner.clock, deadline, operation, null);
+    }
+
+    long requireMovementPlanning(CanonicalGameplayBindingIdentity identity) {
+      long fence = status.executorFence().longValueExact();
+      owner.requireMovementExecutor(
+          this,
+          identity.tenantId(),
+          identity.gameInstanceId(),
+          identity.regionId(),
+          identity.regionEpoch().longValueExact(),
+          fence);
+      return fence;
+    }
+
+    void requireMovementExecutor(CanonicalMovementPlan plan) {
+      requireMovementFence(plan, plan.executorFence());
+    }
+
+    long requireMovementReceiptRecovery(CanonicalMovementPlan original) {
+      long currentFence = status.executorFence().longValueExact();
+      if (currentFence <= original.executorFence()) throw unavailable();
+      requireMovementFence(original, currentFence);
+      return currentFence;
+    }
+
+    private void requireMovementFence(CanonicalMovementPlan plan, long fence) {
+      owner.requireMovementExecutor(
+          this, plan.tenantId(), plan.gameInstanceId(), plan.regionId(), plan.regionEpoch(), fence);
     }
   }
 

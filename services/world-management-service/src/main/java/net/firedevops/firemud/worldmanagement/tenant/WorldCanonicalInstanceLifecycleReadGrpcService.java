@@ -25,24 +25,39 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
         .WorldCanonicalInstanceLifecycleReadServiceImplBase {
   private final WorldCanonicalInstanceLifecycleReadRepository repository;
   private final String trustedNamespace;
-  private final boolean fixtureOnly;
+
+  private enum Mode {
+    ALL,
+    FIXTURE_ONLY,
+    AUTHORED_ONLY
+  }
+
+  private final Mode mode;
 
   public WorldCanonicalInstanceLifecycleReadGrpcService(
       WorldCanonicalInstanceLifecycleReadRepository repository,
       @Value("${firemud.grpc.workload-namespace:}") String trustedNamespace) {
-    this(repository, trustedNamespace, false);
+    this(repository, trustedNamespace, Mode.ALL);
   }
 
   public static WorldCanonicalInstanceLifecycleReadGrpcService fixtureOnly(
       WorldCanonicalInstanceLifecycleReadRepository repository, String trustedNamespace) {
-    return new WorldCanonicalInstanceLifecycleReadGrpcService(repository, trustedNamespace, true);
+    return new WorldCanonicalInstanceLifecycleReadGrpcService(
+        repository, trustedNamespace, Mode.FIXTURE_ONLY);
+  }
+
+  /** Explicit authored-only boundary: no fixture lifecycle or fixture room authority. */
+  public static WorldCanonicalInstanceLifecycleReadGrpcService authoredOnly(
+      WorldCanonicalInstanceLifecycleReadRepository repository, String trustedNamespace) {
+    return new WorldCanonicalInstanceLifecycleReadGrpcService(
+        repository, trustedNamespace, Mode.AUTHORED_ONLY);
   }
 
   private WorldCanonicalInstanceLifecycleReadGrpcService(
       WorldCanonicalInstanceLifecycleReadRepository repository,
       String trustedNamespace,
-      boolean fixtureOnly) {
-    this.fixtureOnly = fixtureOnly;
+      Mode mode) {
+    this.mode = mode;
     this.repository = Objects.requireNonNull(repository, "repository");
     if (!GrpcPeerIdentity.isValidNamespace(trustedNamespace)) {
       throw new IllegalArgumentException("World workload namespace is invalid");
@@ -86,12 +101,22 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
     WorldCanonicalInstanceLifecycleEvidence evidence;
     try {
       var variant =
-          fixtureOnly
-              ? repository
-                  .readRunOwnedFixture(readRequest)
-                  .map(WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Fixture::new)
-                  .orElse(null)
-              : repository.readLifecycleVariant(readRequest).orElse(null);
+          switch (mode) {
+            case FIXTURE_ONLY ->
+                repository
+                    .readRunOwnedFixture(readRequest)
+                    .map(
+                        WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Fixture::new)
+                    .orElse(null);
+            case AUTHORED_ONLY ->
+                repository
+                    .read(readRequest)
+                    .map(
+                        WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Authored
+                            ::new)
+                    .orElse(null);
+            case ALL -> repository.readLifecycleVariant(readRequest).orElse(null);
+          };
       if (variant
           instanceof
           WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Fixture fixture) {
@@ -167,6 +192,10 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
       ReadRunOwnedFixtureStartRoomRequest request,
       StreamObserver<ReadRunOwnedFixtureStartRoomResponse> observer) {
     if (!requireAuthenticatedGameSessionPeer(observer)) return;
+    if (mode == Mode.AUTHORED_ONLY) {
+      observer.onError(Status.UNIMPLEMENTED.asRuntimeException());
+      return;
+    }
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
