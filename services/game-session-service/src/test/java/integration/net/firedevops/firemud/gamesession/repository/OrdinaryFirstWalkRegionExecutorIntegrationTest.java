@@ -367,10 +367,9 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
     }
     var identity = committed.candidate().bindingIdentity();
     var marker =
-        ascii(
-            CanonicalGameplayRegionRedisKeys.pendingMovement(
-                identity.tenantId(), identity.gameInstanceId(), identity.regionId()));
-    assertThat(admin.exists(new byte[][] {marker}))
+        CanonicalGameplayRegionRedisKeys.pendingMovement(
+            identity.tenantId(), identity.gameInstanceId(), identity.regionId());
+    assertThat(admin.exists(ascii(marker)))
         .isEqualTo(point == Interrupted.BEFORE_THE_MARKER ? 0 : 1);
     return command;
   }
@@ -471,25 +470,24 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
     var original = regionBinding.installation();
     var identity = committed.candidate().bindingIdentity();
     var meta =
-        ascii(
-            CanonicalGameplayRegionRedisKeys.meta(
-                identity.tenantId(), identity.gameInstanceId(), identity.regionId()));
-    var before = admin.hgetall(meta);
+        CanonicalGameplayRegionRedisKeys.meta(
+            identity.tenantId(), identity.gameInstanceId(), identity.regionId());
+    var before = admin.hgetall(ascii(meta));
     try (var executor = executor(original, () -> {})) {
       executor.start();
       awaitOutcome(queue("move north"), "APPLIED");
     }
-    byte[] intact = admin.dump(meta);
-    admin.del(new byte[][] {meta});
-    if (lost == LostRedisData.LAST_TICK) admin.hset(meta, before);
+    byte[] intact = admin.dump(ascii(meta));
+    admin.del(ascii(meta));
+    if (lost == LostRedisData.LAST_TICK) admin.hset(ascii(meta), before);
     assertThatThrownBy(this::successor).isInstanceOf(IllegalStateException.class);
     var status = new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl());
     assertThat(status.find(original.source).orElseThrow().executorFence())
         .isEqualTo(original.status.executorFence());
 
     // The same store with its data intact is taken over again.
-    admin.del(new byte[][] {meta});
-    admin.restore(meta, 0, intact);
+    admin.del(ascii(meta));
+    admin.restore(ascii(meta), 0, intact);
     try (var executor = executor(successor(), () -> {})) {
       executor.start();
       awaitOutcome(queue("move north"), "APPLIED");
@@ -507,10 +505,9 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
   void aLostPendingMarkerHoldsTheMoveInsteadOfSendingItAgain() throws Exception {
     var identity = committed.candidate().bindingIdentity();
     var meta =
-        ascii(
-            CanonicalGameplayRegionRedisKeys.meta(
-                identity.tenantId(), identity.gameInstanceId(), identity.regionId()));
-    var before = admin.hgetall(meta);
+        CanonicalGameplayRegionRedisKeys.meta(
+            identity.tenantId(), identity.gameInstanceId(), identity.regionId());
+    var before = admin.hgetall(ascii(meta));
     var command = queue("move north");
     loseWorldAnswers.set(true);
     try (var executor = executor(regionBinding.installation(), () -> {})) {
@@ -519,11 +516,10 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
     }
     loseWorldAnswers.set(false);
     var marker =
-        ascii(
-            CanonicalGameplayRegionRedisKeys.pendingMovement(
-                identity.tenantId(), identity.gameInstanceId(), identity.regionId()));
-    assertThat(admin.del(new byte[][] {marker, meta})).isEqualTo(2);
-    admin.hset(meta, before);
+        CanonicalGameplayRegionRedisKeys.pendingMovement(
+            identity.tenantId(), identity.gameInstanceId(), identity.regionId());
+    assertThat(admin.del(ascii(marker), ascii(meta))).isEqualTo(2);
+    admin.hset(ascii(meta), before);
     var checks = new java.util.concurrent.atomic.AtomicInteger();
     try (var executor = executor(successor(), checks::incrementAndGet)) {
       executor.start();

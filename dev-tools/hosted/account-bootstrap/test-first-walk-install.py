@@ -1143,8 +1143,15 @@ class InstallOrderTest(unittest.TestCase):
             self.events.append("ready " + name)
             return name
 
+        api = iter([RuntimeError("Scoped kubectl operation failed (1)")])
+
+        def bind(tool):
+            for refused in api:
+                raise refused
+            return self.bind(tool)
+
         self.cluster.pod_of = pod_of
-        with patch.object(installer.FirstWalkInstall, "bind", lambda tool: self.bind(tool)), \
+        with patch.object(installer.FirstWalkInstall, "bind", bind), \
                 patch.object(self.tool, "refresh_coordination", side_effect=lambda: self.cluster.change("coordination")), \
                 patch.object(self.tool, "_require_listeners"), patch.object(clusters.time, "sleep"):
             self.tool.reregister()

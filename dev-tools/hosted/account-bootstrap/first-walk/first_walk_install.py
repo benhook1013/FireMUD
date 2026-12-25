@@ -436,7 +436,7 @@ SELECT json_build_object(
 
     def reregister(self):
         """After a PC restart every process is new. Storage first, then the services, then World's registration."""
-        self.bind()
+        wait_until(self.bind, 300, "the cluster to answer")
         require(self.journal.state("register") == "DONE", "Nothing was registered yet; run install again")
 
         def ready(names):
