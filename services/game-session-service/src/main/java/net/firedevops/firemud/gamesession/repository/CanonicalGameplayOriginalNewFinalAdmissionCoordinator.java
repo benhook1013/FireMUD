@@ -239,7 +239,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       Currentness beforeEffects;
       try {
         var accountOpen = readAccountOpen(source, operation);
-        beforeEffects = currentness(source, privateRegionInstallation, accountOpen, operation);
+        beforeEffects = firstCurrentness(source, privateRegionInstallation, accountOpen, operation);
         source = readSameSource(source, originalDecision, false, operation);
       } catch (RuntimeException staleSource) {
         throw reconcileAbortedDenialOrOriginalFailure(
@@ -266,7 +266,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         requireDeadline(operation);
         requireConfirmation(source, recoveredConfirmation, null, originalDecision);
         steps.accept("recovered_confirmation");
-        Currentness afterRecovery = currentness(source, privateRegionInstallation, operation);
+        Currentness afterRecovery =
+            currentness(source, privateRegionInstallation, beforeEffects, operation);
         requireSameCurrentness(beforeEffects, afterRecovery);
         source = readSameSource(source, originalDecision, false, operation);
         beforeEffects = afterRecovery;
@@ -290,7 +291,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
           CanonicalGameplayCapacityEvidenceBudget.RetainedCharge retainedCharge;
           try {
             source = readSameSource(source, originalDecision, false, operation);
-            beforeFinalCas = currentness(source, privateRegionInstallation, operation);
+            beforeFinalCas =
+                currentness(source, privateRegionInstallation, beforeEffects, operation);
             requireSameCurrentness(beforeEffects, beforeFinalCas);
             requireDeadline(operation);
 
@@ -399,7 +401,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
             // Account commitment and capacity installation may outlive the prior grant check.
             // Revalidate immediately before dispatch; durable execution custody excludes owner
             // replacement throughout the residual lease-loss race and result reconciliation.
-            Currentness atDispatch = currentness(source, privateRegionInstallation, operation);
+            Currentness atDispatch =
+                currentness(source, privateRegionInstallation, beforeFinalCas, operation);
             requireSameCurrentness(beforeFinalCas, atDispatch);
             requireDeadline(operation);
             var exactFinalOwner =
@@ -446,7 +449,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
               }
               steps.accept("final_receipt");
               Currentness beforeConfirmation =
-                  currentness(source, privateRegionInstallation, operation);
+                  currentness(source, privateRegionInstallation, atDispatch, operation);
               requireSameCurrentness(atDispatch, beforeConfirmation, committedByThisAttempt);
 
               requireDeadline(operation);
@@ -463,7 +466,11 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
               CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
                   afterConfirmation = readSameSource(source, originalDecision, false, operation);
               Currentness afterConfirmationCurrentness =
-                  currentness(afterConfirmation, privateRegionInstallation, operation);
+                  currentness(
+                      afterConfirmation,
+                      privateRegionInstallation,
+                      beforeConfirmation,
+                      operation);
               requireSameCurrentness(beforeConfirmation, afterConfirmationCurrentness);
               source = afterConfirmation;
               if (recoveredConfirmation != null) {
@@ -649,15 +656,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         null);
   }
 
-  private Currentness currentness(
-      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
-      CanonicalGameplayRegionLeaseOwner.Installation privateRegionInstallation,
-      OperationDeadline operation) {
-    return currentness(
-        source, privateRegionInstallation, readAccountOpen(source, operation), operation);
-  }
-
-  private Currentness currentness(
+  /** Makes sure the issuer's OPEN exists; each later round only reads that same OPEN again. */
+  private Currentness firstCurrentness(
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
       CanonicalGameplayRegionLeaseOwner.Installation privateRegionInstallation,
       CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen,
@@ -665,6 +665,37 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     steps.accept("current_account");
     var currentOpen = openDeadline(accountOpen, operation);
     var issuerOpen = readIssuerOpen(source, currentOpen);
+    return withRegion(
+        source, privateRegionInstallation, accountOpen, issuerOpen, currentOpen);
+  }
+
+  /**
+   * Reads everything again. OPEN was confirmed by the {@code earlier} round, so this one needs no
+   * claim, write or record of it: the stored initializer, the physical value and then a fresh
+   * issuer read must still give exactly the earlier OPEN.
+   */
+  private Currentness currentness(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      CanonicalGameplayRegionLeaseOwner.Installation privateRegionInstallation,
+      Currentness earlier,
+      OperationDeadline operation) {
+    var accountOpen = readAccountOpen(source, operation);
+    steps.accept("current_account");
+    var currentOpen = openDeadline(accountOpen, operation);
+    var open = readExistingIssuerOpen(source, currentOpen);
+    if (!Arrays.equals(open.exactBytes(), earlier.issuerOpen.exactPhysicalPayload())) {
+      throw unavailable();
+    }
+    return withRegion(
+        source, privateRegionInstallation, accountOpen, earlier.issuerOpen, currentOpen);
+  }
+
+  private Currentness withRegion(
+      CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource source,
+      CanonicalGameplayRegionLeaseOwner.Installation privateRegionInstallation,
+      CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen,
+      CanonicalGameplayIssuerAdmissionBarrierRedisOwner.Readback issuerOpen,
+      OperationDeadline currentOpen) {
     steps.accept("current_issuer");
     var regionCurrent =
         regionBridge.revalidateOriginalNewFinalBinding(
