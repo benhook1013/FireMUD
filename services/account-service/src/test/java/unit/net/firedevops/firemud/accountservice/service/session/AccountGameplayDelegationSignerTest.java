@@ -298,11 +298,26 @@ class AccountGameplayDelegationSignerTest {
             tenantId.toString(),
             tuple,
             Map.of(tenantId.toString(), "8"));
+    assertEquals(2, fixture.publicSourceLoadCount.get());
     assertThat(recovered.tokenSha256()).isEqualTo(result.compactTokenSha256());
     assertThat(recovered.lineageId()).isEqualTo(lineageId);
     assertThat(recovered.tokenJti()).isEqualTo(boundJti);
-    fixture.sourceJwks.set(
-        jwksJson(mismatchedPair, "account-key-43").getBytes(StandardCharsets.UTF_8));
+    byte[] withoutOriginalKey =
+        jwksJson(mismatchedPair, "account-key-43").getBytes(StandardCharsets.UTF_8);
+    // The second load of one verification still sees a key withdrawn since the first.
+    fixture.changeSourceJwksOnLoad(4, withoutOriginalKey);
+    assertThrows(
+        AccountGameplayDelegationSigner.SigningUnavailableException.class,
+        () ->
+            fixture.signer.verifyOriginalNewBoundCredential(
+                savedBoundJwt,
+                genesis,
+                fixture.authoritySnapshot,
+                tenantId.toString(),
+                tuple,
+                Map.of(tenantId.toString(), "8")));
+    assertEquals(4, fixture.publicSourceLoadCount.get());
+    fixture.sourceJwks.set(withoutOriginalKey);
     assertThrows(
         AccountGameplayDelegationSigner.SigningUnavailableException.class,
         () ->
@@ -381,7 +396,7 @@ class AccountGameplayDelegationSignerTest {
     assertFalse(proof.toString().contains(transientJwt));
     assertFalse(proof.signerCorrespondence().toString().contains(transientJwt));
     assertProofHasNoPublicConstructionOrMutableAggregateFields();
-    assertEquals(3, fixture.publicSourceLoadCount.get());
+    assertEquals(2, fixture.publicSourceLoadCount.get());
     assertTrue(fixture.sourceLoadsWereOutsideTransactions.get());
     verify(fixture.issuance, times(2)).readPendingSigningIdentity(REQUEST_ID);
     verify(fixture.issuance).bindSignedCandidate(REQUEST_ID, transientJwt, GENERATION);
@@ -574,7 +589,7 @@ class AccountGameplayDelegationSignerTest {
     fixture.signer.requireRetainedCommittedPublicKey(committed);
 
     assertTrue(fixture.sourceLoadsWereOutsideTransactions.get());
-    verify(fixture.trustedJwksSource, times(4)).load();
+    verify(fixture.trustedJwksSource, times(3)).load();
     assertThrows(
         AccountGameplayDelegationSigner.SigningUnavailableException.class,
         () ->
@@ -702,8 +717,8 @@ class AccountGameplayDelegationSignerTest {
         () -> fixture.signer.signPendingCandidate(REQUEST_ID));
 
     verify(fixture.issuance).readPendingSigningIdentity(REQUEST_ID);
-    // The initial pin read is followed by the cache's independent source parse/refresh.
-    assertEquals(2, fixture.publicSourceLoadCount.get());
+    // The cache parses the snapshot that was just loaded; it does not load it again.
+    assertEquals(1, fixture.publicSourceLoadCount.get());
     verify(fixture.issuance, never()).bindSignedCandidate(any(), anyString(), anyString());
     verifyNoInteractions(fixture.envelopeService);
     assertTrue(fixture.sourceLoadsWereOutsideTransactions.get());
@@ -712,13 +727,13 @@ class AccountGameplayDelegationSignerTest {
   @Test
   void rejectsPublicProjectionDriftAfterSigningAndBeforeCandidatePersistence() throws Exception {
     Fixture fixture = new Fixture(temporaryDirectory, false);
-    fixture.changeSourceJwksOnLoad(3, jwksJson(mismatchedPair).getBytes(StandardCharsets.UTF_8));
+    fixture.changeSourceJwksOnLoad(2, jwksJson(mismatchedPair).getBytes(StandardCharsets.UTF_8));
 
     assertThrows(
         AccountGameplayDelegationSigner.SigningUnavailableException.class,
         () -> fixture.signer.signPendingCandidate(REQUEST_ID));
 
-    assertEquals(3, fixture.publicSourceLoadCount.get());
+    assertEquals(2, fixture.publicSourceLoadCount.get());
     assertTrue(fixture.sourceLoadsWereOutsideTransactions.get());
     verify(fixture.issuance, never()).bindSignedCandidate(any(), anyString(), anyString());
     verifyNoInteractions(fixture.envelopeService);
@@ -757,7 +772,7 @@ class AccountGameplayDelegationSignerTest {
     verify(fixture.issuance, times(2)).readPendingSigningIdentity(REQUEST_ID);
     verify(fixture.issuance, never()).bindSignedCandidate(any(), anyString(), anyString());
     verifyNoInteractions(fixture.envelopeService);
-    assertEquals(3, fixture.publicSourceLoadCount.get());
+    assertEquals(2, fixture.publicSourceLoadCount.get());
     assertTrue(fixture.sourceLoadsWereOutsideTransactions.get());
   }
 

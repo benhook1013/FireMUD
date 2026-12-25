@@ -209,25 +209,8 @@ public final class AccountGameplayDelegationSigner {
       PublicJwksSnapshot initialSnapshot = trustedJwksSource.load();
       firstJwksBytes =
           requireExactTrustedSnapshot(initial.currentSigner(), sourcePin, initialSnapshot);
-      byte[] initialJwksProjection = firstJwksBytes;
       AccountPublicJwksCache keyCache =
-          new AccountPublicJwksCache(
-              () -> {
-                PublicJwksSnapshot observed = trustedJwksSource.load();
-                byte[] observedBytes =
-                    requireExactTrustedSnapshot(initial.currentSigner(), sourcePin, observed);
-                try {
-                  if (!Arrays.equals(initialJwksProjection, observedBytes)) {
-                    throw new AccountPublicJwksCache.InvalidJwksException();
-                  }
-                  return observed;
-                } finally {
-                  wipe(observedBytes);
-                }
-              },
-              sourcePin,
-              clock,
-              PUBLIC_KEY_CACHE_AGE);
+          pinnedKeyCache(initial.currentSigner(), sourcePin, initialSnapshot, firstJwksBytes);
       keyCache.keyFor(initial.currentSigner().expectedIdentity().kid());
 
       AccountMountedJwtSignerBundle.SignedDelegationDigest digest = null;
@@ -339,25 +322,10 @@ public final class AccountGameplayDelegationSigner {
         throw unavailable();
       }
       SourceIdentity sourcePin = trustedJwksSource.sourceIdentity();
-      firstJwksBytes = requireExactTrustedSnapshot(initial, sourcePin, trustedJwksSource.load());
-      byte[] pinnedJwks = firstJwksBytes;
+      PublicJwksSnapshot initialSnapshot = trustedJwksSource.load();
+      firstJwksBytes = requireExactTrustedSnapshot(initial, sourcePin, initialSnapshot);
       AccountPublicJwksCache keyCache =
-          new AccountPublicJwksCache(
-              () -> {
-                PublicJwksSnapshot observed = trustedJwksSource.load();
-                byte[] observedBytes = requireExactTrustedSnapshot(initial, sourcePin, observed);
-                try {
-                  if (!Arrays.equals(pinnedJwks, observedBytes)) {
-                    throw new AccountPublicJwksCache.InvalidJwksException();
-                  }
-                  return observed;
-                } finally {
-                  wipe(observedBytes);
-                }
-              },
-              sourcePin,
-              clock,
-              PUBLIC_KEY_CACHE_AGE);
+          pinnedKeyCache(initial, sourcePin, initialSnapshot, firstJwksBytes);
       keyCache.keyFor(initial.expectedIdentity().kid());
 
       var bound =
@@ -478,25 +446,9 @@ public final class AccountGameplayDelegationSigner {
       // Recovery verifies the frozen JWT's original key against today's trusted JWKS.
       // A completed rotation can retain that key without making it the active signer.
       SourceIdentity pin = trustedJwksSource.sourceIdentity();
-      initialJwks = requireExactTrustedSnapshot(initial, pin, trustedJwksSource.load());
-      byte[] pinned = initialJwks;
-      AccountPublicJwksCache keyCache =
-          new AccountPublicJwksCache(
-              () -> {
-                PublicJwksSnapshot observed = trustedJwksSource.load();
-                byte[] observedBytes = requireExactTrustedSnapshot(initial, pin, observed);
-                try {
-                  if (!Arrays.equals(pinned, observedBytes)) {
-                    throw new AccountPublicJwksCache.InvalidJwksException();
-                  }
-                  return observed;
-                } finally {
-                  wipe(observedBytes);
-                }
-              },
-              pin,
-              clock,
-              PUBLIC_KEY_CACHE_AGE);
+      PublicJwksSnapshot initialSnapshot = trustedJwksSource.load();
+      initialJwks = requireExactTrustedSnapshot(initial, pin, initialSnapshot);
+      AccountPublicJwksCache keyCache = pinnedKeyCache(initial, pin, initialSnapshot, initialJwks);
       keyCache.keyFor(genesis.signerKid());
       VerifiedClaims verified =
           new AccountAsymmetricJwtVerifier(keyCache, clock).verify(compactJwt, GSA_SIGNING_POLICY);
@@ -984,6 +936,36 @@ public final class AccountGameplayDelegationSigner {
         promotion.activeJwksObservedResourceVersion(),
         promotion.activeJwksPublicDataDigest(),
         promotion.activeJwksReceiptDigest());
+  }
+
+  /**
+   * Parses the snapshot that was just loaded instead of loading it again at once. Any later refresh
+   * reads the live source and must return the same bytes; callers load it afresh after their work.
+   */
+  private AccountPublicJwksCache pinnedKeyCache(
+      CurrentSigner currentSigner,
+      SourceIdentity sourcePin,
+      PublicJwksSnapshot loaded,
+      byte[] pinnedJwks) {
+    AtomicReference<PublicJwksSnapshot> first = new AtomicReference<>(loaded);
+    return new AccountPublicJwksCache(
+        () -> {
+          PublicJwksSnapshot justLoaded = first.getAndSet(null);
+          if (justLoaded != null) return justLoaded;
+          PublicJwksSnapshot observed = trustedJwksSource.load();
+          byte[] observedBytes = requireExactTrustedSnapshot(currentSigner, sourcePin, observed);
+          try {
+            if (!Arrays.equals(pinnedJwks, observedBytes)) {
+              throw new AccountPublicJwksCache.InvalidJwksException();
+            }
+            return observed;
+          } finally {
+            wipe(observedBytes);
+          }
+        },
+        sourcePin,
+        clock,
+        PUBLIC_KEY_CACHE_AGE);
   }
 
   private byte[] requireExactTrustedSnapshot(
