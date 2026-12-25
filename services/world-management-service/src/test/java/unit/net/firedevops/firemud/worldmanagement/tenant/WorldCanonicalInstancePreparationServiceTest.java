@@ -2,6 +2,7 @@ package unit.net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -221,12 +222,19 @@ class WorldCanonicalInstancePreparationServiceTest {
     assertThatThrownBy(() -> service.prepare(input, operation)).isSameAs(settled);
     verifyNoInteractions(recovery);
 
+    clearInvocations(repository, verifier);
+
     // The first call committed between the second call's look and its acquisition.
     when(repository.readRetainedCommittedIdentity(input, operation))
         .thenReturn(Optional.empty(), Optional.of(identity));
     var reached = new IllegalStateException("authenticated recovery reached");
     doThrow(reached).when(recovery).verifyOriginalOperation(identity);
     assertThatThrownBy(() -> service.prepare(input, operation)).isSameAs(reached);
+    var order = inOrder(repository, verifier, recovery);
+    order.verify(repository).readRetainedCommittedIdentity(input, operation);
+    order.verify(verifier).verifyAndHold(input, operation);
+    order.verify(repository).readRetainedCommittedIdentity(input, operation);
+    order.verify(recovery).verifyOriginalOperation(identity);
   }
 
   @Test
