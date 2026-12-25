@@ -11,13 +11,10 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwnerFactory {
   static CanonicalGameplayIssuerAdmissionBarrierRedisOwner create(
       RedisClient redisClient,
       RedisScriptCatalog catalog,
-      CanonicalGameplayIssuerAdmissionBarrierRedisOwner.ProjectionRepository repository,
-      CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource
-          currentStateSource) {
+      CanonicalGameplayIssuerAdmissionBarrierRedisOwner.ProjectionRepository repository) {
     return new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
         Objects.requireNonNull(redisClient, "redisClient"),
         Objects.requireNonNull(catalog, "catalog"),
-        Objects.requireNonNull(repository, "repository"),
-        Objects.requireNonNull(currentStateSource, "currentStateSource"));
+        Objects.requireNonNull(repository, "repository"));
   }
 }
