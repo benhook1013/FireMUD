@@ -1031,6 +1031,54 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
   }
 
+  @Test
+  void expiredBoundTokenEndsTheLineageBeforeItsContinuityDoes() throws Exception {
+    try (Session session = session()) {
+      assertConfirmed(session.complete(), session.genesis());
+      OriginalNewLineage lineage = session.gs.lastLineage();
+      Genesis genesis = session.genesis();
+      Instant tokenExpiry = Instant.ofEpochSecond(genesis.expiresAtEpochSecond());
+      assertThat(tokenExpiry.toEpochMilli())
+          .isLessThan(genesis.confirmedContinuityExpiresAtMillis());
+
+      session.restartAccount(Clock.fixed(tokenExpiry.minusSeconds(1), ZoneOffset.UTC));
+      session.client.requireActiveOriginalNewLineage(lineage);
+      session.restartAccount(Clock.fixed(tokenExpiry, ZoneOffset.UTC));
+      assertLineageRefused(session.client, lineage, Status.Code.FAILED_PRECONDITION);
+    }
+  }
+
+  @Test
+  void lineageReadStopsWaitingForTheAccountLockWithItsCaller() throws Exception {
+    try (Session session = session()) {
+      assertConfirmed(session.complete(), session.genesis());
+      OriginalNewLineage lineage = session.gs.lastLineage();
+      try (var inspector = session.account.dataSource.getConnection();
+          var holder = session.account.dataSource.getConnection()) {
+        holder.setAutoCommit(false);
+        var locked = DSL.using(holder, SQLDialect.POSTGRES);
+        locked.fetch("SELECT account_uuid FROM accounts FOR UPDATE");
+        int blocker = locked.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+        assertThatThrownBy(() -> session.client.requireActiveOriginalNewLineage(lineage))
+            .isInstanceOf(IllegalStateException.class);
+        // The lock is still held, so only the read's own limit can have ended its wait.
+        org.awaitility.Awaitility.await()
+            .atMost(Duration.ofSeconds(2))
+            .untilAsserted(() ->
+                assertThat(
+                        DSL.using(inspector, SQLDialect.POSTGRES)
+                            .fetchSingle(
+                                "SELECT count(*) FROM pg_stat_activity"
+                                    + " WHERE ? = ANY(pg_blocking_pids(pid))",
+                                blocker)
+                            .get(0, Long.class))
+                    .isZero());
+        holder.rollback();
+      }
+      session.client.requireActiveOriginalNewLineage(lineage);
+    }
+  }
+
   private static OriginalNewLineage lineage(Genesis genesis) {
     return new OriginalNewLineage(
         genesis.lineageId(),
@@ -4505,6 +4553,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
 
     private void restartAccount() throws Exception {
+      restartAccount(CLOCK);
+    }
+
+    private void restartAccount(Clock credentialClock) throws Exception {
       if (client != null) client.close();
       if (accountServer != null) {
         accountServer.shutdownNow();
@@ -4524,7 +4576,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               account.signerFixture.signer(),
               registry,
               responseCrypto,
-              CLOCK,
+              credentialClock,
               finalRead);
       accountServer =
           AccountGameplayAdmissionLeaseManualFactory.createUnregisteredServer(
