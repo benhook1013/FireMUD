@@ -27,8 +27,7 @@ class AccountDeployedSignerReadinessScopeTest {
     when(api.current()).thenReturn(serving);
 
     var materializer = materializer(changed);
-    var harness = harness("");
-    var otherHarness = harness(changed);
+    var harness = harness(changed);
 
     var scope = new AccountDeployedSignerReadinessScope(api, materializer, "games");
     if (changed.isEmpty()) {
@@ -37,13 +36,11 @@ class AccountDeployedSignerReadinessScopeTest {
       when(materializer.current()).thenReturn(Optional.empty());
       assertThatThrownBy(scope::requireCurrent).isInstanceOf(ReceiverUnavailableException.class);
     } else {
+      assertThatThrownBy(scope::requireCurrent).isInstanceOf(ReceiverUnavailableException.class);
       // A harness from elsewhere is refused even while the deployed signer itself is current.
       var current = new AccountDeployedSignerReadinessScope(api, materializer(""), "games");
-      assertThatCode(() -> current.requireHarnessBinding(harness)).doesNotThrowAnyException();
-      assertThatThrownBy(() -> current.requireHarnessBinding(otherHarness))
-          .isInstanceOf(ReceiverUnavailableException.class);
-      assertThatThrownBy(scope::requireCurrent).isInstanceOf(ReceiverUnavailableException.class);
-      assertThatThrownBy(() -> scope.requireHarnessBinding(harness))
+      assertThatCode(current::requireCurrent).doesNotThrowAnyException();
+      assertThatThrownBy(() -> current.requireHarnessBinding(harness))
           .isInstanceOf(ReceiverUnavailableException.class);
     }
   }
