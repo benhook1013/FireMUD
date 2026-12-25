@@ -732,7 +732,7 @@
   },
   "kubernetes": {
     "managerFilePatterns": [
-      "/^k8s\\/(?:base|monitoring|minio|postgres|velero|hosted-identity-controller)\\/.*\\.ya?ml$/"
+      "/^k8s\\/(?:base|monitoring|minio|postgres|velero|hosted-identity-controller|overlays\\/playable-dev)\\/.*\\.ya?ml$/"
     ]
   },
   "ignorePaths": [

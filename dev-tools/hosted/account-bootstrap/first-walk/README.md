@@ -12,43 +12,55 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
 
 1. **Give WSL its memory.** In `%UserProfile%\.wslconfig` on Windows, then `wsl --shutdown` once:
 
-        [wsl2]
-        memory=10GB
-        swap=8GB
+   ```ini
+   [wsl2]
+   memory=10GB
+   swap=8GB
+   ```
 
 2. **Put the checkout on the commit to run**, with no uncommitted changes. All commands below start in the checkout.
 3. **Build the images first.** This is the same build as the installed PLAY proof, plus the image that writes Account's signing key. The base-image settings are explained at the top of `play-proof.sh`.
 
-        export FIREMUD_PLAY_BASE_IMAGE=ghcr.io/benhook1013/firemud-base@sha256:...
-        export FIREMUD_PLAY_BASE_SOURCE=<commit that built that base image>
-        head=$(git rev-parse HEAD)
-        bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build ~/.local/state/firemud-play-build
-        bash dev-tools/validation/run-locked-gradle.sh :account-jwt-materializer:installDist
-        docker buildx build --load --provenance=false --sbom=false --build-arg "BASE_IMAGE=$FIREMUD_PLAY_BASE_IMAGE" \
-            --label "net.firedevops.firemud.play.source=$head" --file k8s/account-jwt-materializer/Dockerfile \
-            --tag "firemud-account-jwt-materializer:$head" .
+   ```bash
+   export FIREMUD_PLAY_BASE_IMAGE=ghcr.io/benhook1013/firemud-base@sha256:...
+   export FIREMUD_PLAY_BASE_SOURCE=<commit that built that base image>
+   head=$(git rev-parse HEAD)
+   bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build ~/.local/state/firemud-play-build
+   bash dev-tools/validation/run-locked-gradle.sh :account-jwt-materializer:installDist
+   docker buildx build --load --provenance=false --sbom=false --build-arg "BASE_IMAGE=$FIREMUD_PLAY_BASE_IMAGE" \
+       --label "net.firedevops.firemud.play.source=$head" --file k8s/account-jwt-materializer/Dockerfile \
+       --tag "firemud-account-jwt-materializer:$head" .
+   ```
 
 4. **Stop Gradle, and don't start it again while the cluster runs.** Thirteen Pods and a Gradle build don't fit in 10 GB together.
 
-        ./gradlew --stop
+   ```bash
+   ./gradlew --stop
+   ```
 
 5. **Write your creator terms.** Creating a world records that you, as its creator, accepted the operator's terms. The tool never supplies wording. Put the exact text to show in one file and the facts about it in another:
 
-        {"operatorLegalIdentity": "...", "operatorIdentityVersion": 1, "effectiveAt": "2026-01-31T00:00:00Z",
-         "publicationEvidenceReference": "...", "noticeEvidenceReference": "...", "adultStatement": "...",
-         "adultStatementPolicyReference": "...", "adultStatementPolicyVersion": 1}
+   ```json
+   {"operatorLegalIdentity": "...", "operatorIdentityVersion": 1, "effectiveAt": "2026-01-31T00:00:00Z",
+    "publicationEvidenceReference": "...", "noticeEvidenceReference": "...", "adultStatement": "...",
+    "adultStatementPolicyReference": "...", "adultStatementPolicyVersion": 1}
+   ```
 
    `effectiveAt` must be in the past. The two evidence references say where you published the text and where you gave notice of it. Account keeps both files for good at its first start, so check them now.
 6. **Install.** The folder holds every key, so keep it private and outside any checkout. Keep its path short: a Unix socket in it may have at most 107 characters.
 
-        python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py install \
-            --folder ~/.local/state/firemud-first-walk --kind ~/.local/state/firemud-gameplay/installed-smoke/bin/kind-0.33.0 \
-            --creator-terms ~/creator-terms.json --creator-terms-document ~/creator-terms.txt
+   ```bash
+   python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py install \
+       --folder ~/.local/state/firemud-first-walk --kind ~/.local/state/firemud-gameplay/installed-smoke/bin/kind-0.33.0 \
+       --creator-terms ~/creator-terms.json --creator-terms-document ~/creator-terms.txt
+   ```
 
    It stops at `creator-terms` and shows the terms as Account installed them. If you accept them, run it again with `--accept-creator-terms`; the other options are no longer needed:
 
-        python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py install \
-            --folder ~/.local/state/firemud-first-walk --accept-creator-terms
+   ```bash
+   python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py install \
+       --folder ~/.local/state/firemud-first-walk --accept-creator-terms
+   ```
 
 **Time.** Nobody has measured it. Expect the image build to take well over half an hour on this PC, and the installation another half hour or so. The step `signer` alone takes about 6 minutes, of which 5 are a fixed wait. Don't stop the tool or the PC during `signer`: its plan works for only 5 minutes and is made once.
 
@@ -57,7 +69,7 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
 **Afterwards**, each with `--folder ~/.local/state/firemud-first-walk`:
 
 | Command | Use |
-|---|---|
+| --- | --- |
 | `status` | Shows each step and World's registration. |
 | `walk` | Repeats the walking proof. |
 | `restart-services` | Stops and starts all services on the same data. |
@@ -66,8 +78,10 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
 
 **Logs.** The tool prints one line per step and one reason when it stops. For a service's own log:
 
-        kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind-firemud-playable-dev \
-            --namespace playable-dev logs deployment/account-service --container account-service
+```bash
+kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind-firemud-playable-dev \
+    --namespace playable-dev logs deployment/account-service --container account-service
+```
 
 Use `get pods` in place of `logs ...` for an overview. Only read this way; don't change anything by hand.
 

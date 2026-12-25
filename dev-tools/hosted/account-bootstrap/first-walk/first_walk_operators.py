@@ -271,10 +271,13 @@ class Operators:
 def launch_state(cluster, operation):
     """Game Session writes its row before it redeems anything, so no row means never used.
 
-    A row without Account's redemption can launch nothing once its lease is over: that is LOST.
+    A row without Account's redemption can launch nothing once its lease is over: that is LOST. A launch that
+    Game Session refused for good can never run either and holds nothing, so a new operation may follow it.
     """
     return cluster.sql("game_session_service", (
-        "SELECT CASE WHEN account_redemption_projection IS NOT NULL THEN 'REDEEMED' "
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM game_session_refused_first_walk_launch "
+        f"WHERE operator_operation_id='{exact_uuid(operation)}') THEN 'UNUSED' "
+        "WHEN account_redemption_projection IS NOT NULL THEN 'REDEEMED' "
         "WHEN lease_expires_at > clock_timestamp() THEN 'PENDING' ELSE 'LOST' END "
         "FROM game_session_start_session_operator_attempt "
         f"WHERE target_namespace='{layout.NAMESPACE}' "
