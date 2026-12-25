@@ -12,6 +12,8 @@ service DevOperatorCustodyService {
   rpc ReadPreseeded(DevOperatorCustodyRequest) returns (DevOperatorCustodyResponse);
   rpc CurrentPreseeded(DevOperatorCustodyRequest) returns (DevOperatorCustodyResponse);
   rpc SettlePreseeded(DevOperatorCustodyRequest) returns (DevOperatorCustodyResponse);
+  // Only exact same-install Game Session workload; read existing original, never claim or renew.
+  rpc ReadPreseededOperation(ReadPreseededOperationRequest) returns (ReadPreseededOperationResponse);
 }
 message DevOperatorCustodyRequest {
   uint32 schema_version = 1;
@@ -30,4 +32,21 @@ message DevOperatorCustodyResponse {
   string grant_digest = 7;
   string outcome = 8;
   string receipt_digest = 9;
+}
+
+// Operation-only read selector: retain duplicate occurrences for strict validation.
+message ReadPreseededOperationRequest {
+  repeated uint32 schema_version = 1;
+  repeated string operator_operation_id = 2;
+}
+message ReadPreseededOperationResponse {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+  bytes original_action = 3;
+  bytes original_owner_request = 4;
+  string original_grant_digest = 5;
+  uint64 original_valid_before_epoch_millis = 6;
+  string outcome = 7;
+  bytes committed_receipt = 8;
+  string committed_receipt_digest = 9;
 }

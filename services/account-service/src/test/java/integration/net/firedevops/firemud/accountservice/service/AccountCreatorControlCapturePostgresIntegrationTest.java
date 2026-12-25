@@ -15,18 +15,22 @@ import net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorParty
 import net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorPartySource;
 import net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorPartySource.VerificationStatus;
 import net.firedevops.firemud.accountservice.dto.AccountTenantCreationBootstrapResult;
+import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.repository.AccountAuditOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
+import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.repository.AccountJoinOperationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository;
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.PairAuthority;
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.TenantProvenanceKind;
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.VerifiedTenantProvenance;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantCreationBootstrapOperationRepository;
+import net.firedevops.firemud.accountservice.repository.AccountTenantEntitlementOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRoleSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRoleSnapshotRepository.RoleSnapshot;
@@ -126,6 +130,92 @@ class AccountCreatorControlCapturePostgresIntegrationTest {
         .usingRecursiveComparison()
         .ignoringFields("creator.evaluatedAt")
         .isEqualTo(first);
+  }
+
+  @Test
+  void capturesTheTenantsCurrentEntitlementEventAndRefusesAnUnprovenTenantGeneration() {
+    UUID bootstrapRequestId = UUID.randomUUID();
+    var fixture = new Fixture(UUID.randomUUID());
+    FreshTenantCreationEvidence creation = tenantCreation();
+    UUID tenantId = creation.canonicalTenantId();
+    UUID accountId = fixture.account.getAccountUuid();
+    String authorizationDigest = "sha256:" + "a".repeat(64);
+    var creator =
+        new FreshTenantCreatorEvidence(
+            1,
+            creation,
+            accountId,
+            bootstrapRequestId,
+            authorizationDigest,
+            FreshTenantCreatorDigest.evidenceDigest(
+                1, creation, accountId, bootstrapRequestId, authorizationDigest));
+    // Creator membership and entitlement in one transaction, as a nonpaid tenant completes.
+    fixture.transaction.executeWithoutResult(ignored -> {
+      fixture.tenants.importVerified(creation);
+      fixture.generations.initializeTenantIfAbsent(tenantId);
+      fixture.bootstrap.bootstrap(creator);
+      fixture.demos.provision(
+          new DemoTenantEntitlementRequest(
+              UUID.randomUUID(),
+              tenantId,
+              creation.creationRequestId(),
+              creation.requestDigest(),
+              null,
+              null,
+              null,
+              true,
+              true,
+              true,
+              true,
+              new DemoTenantEntitlementRequest.Quotas(2, 1, 1024)),
+          creation);
+    });
+
+    var captured = fixture.captureCreator(accountId, tenantId);
+    var event =
+        Objects.requireNonNull(
+            fixture.transaction.execute(
+                ignored -> fixture.tenantEvents.readCurrentSourceSelection(tenantId).checkpoint()));
+    String generation = Long.toString(event.tenantAuthorityGeneration());
+    assertThat(generation).isEqualTo("2");
+    assertThat(captured.authorityTuple().tenantAuthorityGeneration())
+        .isEqualTo(Map.of(tenantId.toString(), generation));
+    assertThat(captured.authorityTuple().tenantBillingCutoff())
+        .contains(
+            Map.of(
+                tenantId.toString(),
+                new MembershipAuthorityEventV1Codec.TenantBillingCutoff(
+                    generation,
+                    Long.toString(event.tenantBillingSequence()),
+                    event.outboxStreamKey(),
+                    Long.toString(event.outboxSequence()))));
+    assertThat(captured.sourceEvent().authorityTuple().tenantAuthorityGeneration())
+        .isEqualTo(Map.of(tenantId.toString(), "1"));
+    assertThat(captured.outboxCheckpoints())
+        .hasSize(4)
+        .contains(new OutboxCheckpointEntry(event.outboxStreamKey(), "1"));
+    assertThat(captured.outboxSourceEvidence())
+        .hasSize(2)
+        .contains(
+            new OutboxSourceEvidence(
+                event.outboxStreamKey(),
+                "1",
+                event.eventId().toString(),
+                event.eventDigest(),
+                new String(event.payload(), StandardCharsets.UTF_8)));
+
+    // A tenant generation that no retained event established is refused.
+    fixture.transaction.executeWithoutResult(ignored -> {
+      fixture.dsl.execute("SET LOCAL session_replication_role = replica");
+      assertThat(
+              fixture.dsl.execute(
+                  "UPDATE account_authority_generations SET generation = 3, source_version = 3 "
+                      + "WHERE scope_kind = 'TENANT' AND tenant_uuid = ?",
+                  tenantId))
+          .isEqualTo(1);
+    });
+    assertThatThrownBy(() -> fixture.captureCreator(accountId, tenantId))
+        .isInstanceOf(IllegalStateException.class);
   }
 
   private static void assertExactSources(
@@ -251,6 +341,8 @@ class AccountCreatorControlCapturePostgresIntegrationTest {
     private final FreshTenantIdentityAssociationRepository tenants;
     private final AccountAuthorityGenerationRepository generations;
     private final IndividualCreatorPartyRepository parties;
+    private final AccountTenantAuthorityEventRepository tenantEvents;
+    private final AccountDemoTenantEntitlementRepository demos;
     private final AccountTenantCreationBootstrapService bootstrap;
     private final AccountTenantCreationBootstrapService bootstrapWithUnavailableReceipt;
 
@@ -280,6 +372,12 @@ class AccountCreatorControlCapturePostgresIntegrationTest {
       var memberships = new AccountTenantMembershipRepository(dsl, accounts, tenants, pairs);
       var roles = new AccountTenantMembershipRoleSnapshotRepository(dsl);
       var operations = new AccountTenantCreationBootstrapOperationRepository(dsl);
+      var billing = new AccountTenantEntitlementOutboxRepository(dsl);
+      tenantEvents =
+          new AccountTenantAuthorityEventRepository(dsl, outbox, billing, tenants, generations);
+      demos =
+          new AccountDemoTenantEntitlementRepository(
+              dsl, tenants, generations, billing, tenantEvents);
       var reader =
           new AccountCreatorMembershipSourceReader(
               accounts,
@@ -291,7 +389,8 @@ class AccountCreatorControlCapturePostgresIntegrationTest {
               generations,
               outbox,
               sources,
-              operations);
+              operations,
+              tenantEvents);
       var providers = new StaticListableBeanFactory();
       providers.addBean(
           "controlledCreatorAuthorization",
@@ -361,6 +460,12 @@ class AccountCreatorControlCapturePostgresIntegrationTest {
           party.verificationEvidenceReference(),
           payload,
           CreatorPartyEncoding.digest(payload));
+    }
+
+    private CreatorControlCaptureSources captureCreator(UUID accountId, UUID tenantId) {
+      return Objects.requireNonNull(
+          transaction.execute(
+              ignored -> bootstrap.readExistingCreatorControlCaptureSources(accountId, tenantId)));
     }
 
     private CapturedSources capture(AccountTenantCreationBootstrapService owner, UUID tenantId) {

@@ -16,6 +16,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.RuntimeAccountIdentityEvidence;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.world.CanonicalGameplayRunOwnedFixtureSourceEvidence;
 import net.firedevops.firemud.entitymanagement.entity.ActorIdentityStatus;
 import net.firedevops.firemud.entitymanagement.entity.Character;
@@ -57,6 +59,8 @@ import org.springframework.transaction.annotation.Transactional;
 public class CharacterRepository {
   private static final Table<?> ASSIGNMENT_OPERATIONS =
       DSL.table(DSL.name("entity_preseeded_actor_assignment_operations"));
+  private static final Table<?> ORDINARY_DEV_REFUSALS =
+      DSL.table(DSL.name("entity_ordinary_dev_assignment_refusals"));
   private static final Table<?> TENANT_IDENTITIES = DSL.table(DSL.name("entity_tenant_identities"));
   private static final Table<?> ROSTER_SNAPSHOTS =
       DSL.table(DSL.name("entity_canonical_gameplay_roster_snapshots"));
@@ -88,6 +92,9 @@ public class CharacterRepository {
       DSL.field(DSL.name("fixture_source_bytes"), byte[].class);
   private static final Field<String> FIXTURE_OWNER_PROOF_DIGEST =
       stringField("fixture_owner_proof_digest");
+  private static final Field<String> ORIGINAL_GRANT_DIGEST = stringField("original_grant_digest");
+  private static final Field<Long> ORIGINAL_GRANT_VALID_BEFORE =
+      DSL.field(DSL.name("original_grant_valid_before_epoch_millis"), Long.class);
   private static final String FIXTURE_EVIDENCE_FORMAT = "RUN_OWNED_FIXTURE";
   private static final Field<String> PUBLISHED_OWNER_PROOF_DIGEST =
       stringField("published_owner_proof_digest");
@@ -303,6 +310,37 @@ public class CharacterRepository {
       PreseededActorAssignmentOwnerEvidence evidence,
       RuntimeAccountIdentityEvidence accountIdentityEvidence,
       String intentDigest) {
+    return assignPreseededActor(request, evidence, accountIdentityEvidence, intentDigest, null);
+  }
+
+  /**
+   * Assigns under one original Account order and stores that order with the assignment. A replay
+   * must carry the same order; another order for the same assignment is a conflict.
+   */
+  @Transactional
+  public PreseededActorAssignmentResult assignOrdinaryDevPreseededActor(
+      PreseededActorAssignmentRequest request,
+      PreseededActorAssignmentOwnerEvidence evidence,
+      RuntimeAccountIdentityEvidence accountIdentityEvidence,
+      String intentDigest,
+      DevOperatorGrant grant) {
+    requireOriginalOrder(request, grant);
+    if (evidence == null
+        || evidence.fixtureSource() != null
+        || accountIdentityEvidence == null
+        || !DevOperatorAction.NAMESPACE.equals(accountIdentityEvidence.targetNamespace())
+        || !request.mutationIntentDigest().equals(intentDigest)) {
+      throw new IllegalArgumentException("Exact original assignment order is required");
+    }
+    return assignPreseededActor(request, evidence, accountIdentityEvidence, intentDigest, grant);
+  }
+
+  private PreseededActorAssignmentResult assignPreseededActor(
+      PreseededActorAssignmentRequest request,
+      PreseededActorAssignmentOwnerEvidence evidence,
+      RuntimeAccountIdentityEvidence accountIdentityEvidence,
+      String intentDigest,
+      DevOperatorGrant grant) {
     if (request == null
         || evidence == null
         || evidence.eligibility() != PreseededActorAssignmentOwnerEvidence.Eligibility.ELIGIBLE
@@ -325,9 +363,9 @@ public class CharacterRepository {
     }
 
     var insertedGuard =
-        insertAssignmentGuard(request, evidence, accountIdentityEvidence, intentDigest);
+        insertAssignmentGuard(request, evidence, accountIdentityEvidence, intentDigest, grant);
     if (insertedGuard == null) {
-      return replayOrConflict(request, evidence, intentDigest);
+      return replayOrConflict(request, evidence, intentDigest, grant);
     }
 
     enrollNamespace(evidence);
@@ -374,7 +412,8 @@ public class CharacterRepository {
       PreseededActorAssignmentRequest request,
       PreseededActorAssignmentOwnerEvidence evidence,
       RuntimeAccountIdentityEvidence accountIdentityEvidence,
-      String intentDigest) {
+      String intentDigest,
+      DevOperatorGrant grant) {
     return dsl.insertInto(ASSIGNMENT_OPERATIONS)
         .set(ASSIGNMENT_UUID, evidence.assignmentUuid())
         .set(INTENT_DIGEST, intentDigest)
@@ -420,6 +459,8 @@ public class CharacterRepository {
         .set(ENTRY_POLICY, evidence.entryPolicy().name())
         .set(ACTOR_KIND, request.corePayload().actorKind().name())
         .set(DISPLAY_NAME, request.corePayload().displayName())
+        .set(ORIGINAL_GRANT_DIGEST, grant == null ? null : grant.digest())
+        .set(ORIGINAL_GRANT_VALID_BEFORE, grant == null ? null : grant.validBeforeEpochMillis())
         .set(ASSIGNMENT_STATUS, "PENDING")
         .onConflict(ASSIGNMENT_UUID)
         .doNothing()
@@ -430,7 +471,8 @@ public class CharacterRepository {
   private PreseededActorAssignmentResult replayOrConflict(
       PreseededActorAssignmentRequest request,
       PreseededActorAssignmentOwnerEvidence evidence,
-      String requestedDigest) {
+      String requestedDigest,
+      DevOperatorGrant grant) {
     Record stored =
         dsl.select(
                 INTENT_DIGEST,
@@ -453,7 +495,8 @@ public class CharacterRepository {
                 ASSIGNMENT_STATUS,
                 ASSIGNED_CHARACTER_UUID,
                 PUBLISHED_RELEASE_BUNDLE_REF,
-                FIXTURE_SOURCE_BYTES)
+                FIXTURE_SOURCE_BYTES,
+                ORIGINAL_GRANT_DIGEST)
             .from(ASSIGNMENT_OPERATIONS)
             .where(ASSIGNMENT_UUID.eq(evidence.assignmentUuid()))
             .forUpdate()
@@ -465,7 +508,9 @@ public class CharacterRepository {
         && !FIXTURE_EVIDENCE_FORMAT.equals(stored.get(PUBLICATION_EVIDENCE_FORMAT))) {
       throw new IllegalStateException("PRESEEDED_ASSIGNMENT_LEGACY_PUBLICATION_EVIDENCE");
     }
-    if (!requestedDigest.equals(stored.get(INTENT_DIGEST))) {
+    if (!requestedDigest.equals(stored.get(INTENT_DIGEST))
+        || !Objects.equals(
+            grant == null ? null : grant.digest(), stored.get(ORIGINAL_GRANT_DIGEST))) {
       return new PreseededActorAssignmentResult(
           evidence.assignmentUuid(), Outcome.IDEMPOTENCY_CONFLICT, null, requestedDigest);
     }
@@ -510,6 +555,113 @@ public class CharacterRepository {
             && request.corePayload().displayName().equals(stored.get(DISPLAY_NAME));
     if (!sameIntent) {
       throw new IllegalStateException("PRESEEDED_ASSIGNMENT_STORED_INTENT_MISMATCH");
+    }
+  }
+
+  /** One committed ordinary assignment with the original Account order that authorized it. */
+  public record OrdinaryDevAssignmentReceipt(
+      PreseededActorAssignmentReceipt receipt,
+      String originalGrantDigest,
+      long originalGrantValidBeforeEpochMillis) {
+    public OrdinaryDevAssignmentReceipt {
+      Objects.requireNonNull(receipt, "receipt");
+      if (originalGrantDigest == null
+          || !originalGrantDigest.matches("sha256:[0-9a-f]{64}")
+          || originalGrantValidBeforeEpochMillis <= 0) {
+        throw new IllegalArgumentException("Exact original assignment order is required");
+      }
+    }
+  }
+
+  /** Reads a committed ordinary assignment; any other assignment path returns nothing. */
+  @Transactional(readOnly = true)
+  public Optional<OrdinaryDevAssignmentReceipt> readOrdinaryDevAssignmentByIntent(
+      PreseededActorAssignmentRequest intent) {
+    Objects.requireNonNull(intent, "intent");
+    Record stored =
+        dsl.select(ASSIGNED_CHARACTER_UUID, ORIGINAL_GRANT_DIGEST, ORIGINAL_GRANT_VALID_BEFORE)
+            .from(ASSIGNMENT_OPERATIONS)
+            .where(ASSIGNMENT_UUID.eq(intent.assignmentUuid()))
+            .and(INTENT_DIGEST.eq(intent.mutationIntentDigest()))
+            .and(ORIGINAL_GRANT_DIGEST.isNotNull())
+            .and(ASSIGNMENT_STATUS.eq("ASSIGNED"))
+            .fetchOne();
+    if (stored == null || stored.get(ASSIGNED_CHARACTER_UUID) == null) {
+      return Optional.empty();
+    }
+    return readPreseededActorAssignmentReceipt(
+            new PreseededActorAssignmentReceiptRequest(
+                intent.assignmentUuid(),
+                intent.canonicalAccountUuid(),
+                stored.get(ASSIGNED_CHARACTER_UUID),
+                intent.mutationIntentDigest(),
+                intent.expectedTarget()))
+        .filter(receipt -> receipt.corePayload().equals(intent.corePayload()))
+        .map(receipt ->
+            new OrdinaryDevAssignmentReceipt(
+                receipt,
+                stored.get(ORIGINAL_GRANT_DIGEST),
+                stored.get(ORIGINAL_GRANT_VALID_BEFORE)));
+  }
+
+  /** The original order that expired before this assignment created an actor. */
+  public record OrdinaryDevAssignmentRefusal(
+      String originalGrantDigest, long originalGrantValidBeforeEpochMillis) {
+    public OrdinaryDevAssignmentRefusal {
+      if (originalGrantDigest == null
+          || !originalGrantDigest.matches("sha256:[0-9a-f]{64}")
+          || originalGrantValidBeforeEpochMillis <= 0) {
+        throw new IllegalArgumentException("Exact original assignment order is required");
+      }
+    }
+  }
+
+  /** Reads a permanent refusal of this exact intent. Absence decides nothing. */
+  @Transactional(readOnly = true)
+  public Optional<OrdinaryDevAssignmentRefusal> readOrdinaryDevRefusalByIntent(
+      PreseededActorAssignmentRequest intent) {
+    Objects.requireNonNull(intent, "intent");
+    return dsl.select(ORIGINAL_GRANT_DIGEST, ORIGINAL_GRANT_VALID_BEFORE)
+        .from(ORDINARY_DEV_REFUSALS)
+        .where(ASSIGNMENT_UUID.eq(intent.assignmentUuid()))
+        .and(INTENT_DIGEST.eq(intent.mutationIntentDigest()))
+        .fetchOptional()
+        .map(stored ->
+            new OrdinaryDevAssignmentRefusal(
+                stored.get(ORIGINAL_GRANT_DIGEST), stored.get(ORIGINAL_GRANT_VALID_BEFORE)));
+  }
+
+  /**
+   * Refuses one expired order for good. The database waits for an assignment still in progress,
+   * then rejects this if the order is current or the actor exists. A repeated refusal changes
+   * nothing.
+   */
+  @Transactional
+  public void refuseOrdinaryDevAssignment(
+      PreseededActorAssignmentRequest intent, DevOperatorGrant grant) {
+    requireOriginalOrder(intent, grant);
+    dsl.insertInto(ORDINARY_DEV_REFUSALS)
+        .set(ASSIGNMENT_UUID, intent.assignmentUuid())
+        .set(INTENT_DIGEST, intent.mutationIntentDigest())
+        .set(ORIGINAL_GRANT_DIGEST, grant.digest())
+        .set(ORIGINAL_GRANT_VALID_BEFORE, grant.validBeforeEpochMillis())
+        .onConflict(ASSIGNMENT_UUID)
+        .doNothing()
+        .execute();
+  }
+
+  private static void requireOriginalOrder(
+      PreseededActorAssignmentRequest request, DevOperatorGrant grant) {
+    Objects.requireNonNull(grant, "grant");
+    if (request == null
+        || request.expectedTarget().fixturePolicySeal() != null
+        || grant.action().kind() != DevOperatorAction.Kind.ASSIGN_PRESEEDED
+        || !grant.action().targetOperationId().equals(request.assignmentUuid())
+        || !grant.action().targetAccountId().equals(request.canonicalAccountUuid())
+        || !grant.action().tenantId().equals(request.expectedTarget().canonicalTenantUuid())
+        || !grant.action().targetVersionId().equals(request.expectedTarget().canonicalVersionUuid())
+        || !grant.action().requestDigest().equals("sha256:" + request.mutationIntentDigest())) {
+      throw new IllegalArgumentException("Exact original assignment order is required");
     }
   }
 

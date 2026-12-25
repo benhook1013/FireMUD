@@ -7,6 +7,7 @@ import io.grpc.ServerInterceptors;
 import io.grpc.Status;
 import io.grpc.TlsServerCredentials;
 import io.grpc.stub.StreamObserver;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -16,7 +17,11 @@ import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.DevHumanAcceptCreatorTermsRequest;
 import net.firedevops.firemud.account.v1.DevHumanAcceptCreatorTermsResponse;
+import net.firedevops.firemud.account.v1.DevHumanAssignPreseededRequest;
+import net.firedevops.firemud.account.v1.DevHumanAssignPreseededResponse;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
+import net.firedevops.firemud.account.v1.DevHumanClaimFirstWalkLaunchRequest;
+import net.firedevops.firemud.account.v1.DevHumanClaimFirstWalkLaunchResponse;
 import net.firedevops.firemud.account.v1.DevHumanCommitReviewedDraftRequest;
 import net.firedevops.firemud.account.v1.DevHumanCommitReviewedDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanDeliverInitialDraftSourceRequest;
@@ -30,24 +35,34 @@ import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftRequest;
 import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsRequest;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsResponse;
+import net.firedevops.firemud.account.v1.DevHumanReadPreseededReceiptRequest;
+import net.firedevops.firemud.account.v1.DevHumanRegisterHumanRequest;
+import net.firedevops.firemud.account.v1.DevHumanRegisterHumanResponse;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
+import net.firedevops.firemud.accountservice.dto.CreateAccountRequest;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityGrpcCodec;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Explicit private human phase listener using the dedicated operator-only CA. No startup,
  * credential provisioning, public registration or secret-bearing logging interceptors.
  */
 final class AccountDevHumanOperatorRpcRegistration {
+  private static final Logger LOGGER =
+      LoggerFactory.getLogger(AccountDevHumanOperatorRpcRegistration.class);
   static final int MAX_REQUEST_BYTES = 32 * 1024;
 
   private AccountDevHumanOperatorRpcRegistration() {}
@@ -72,26 +87,44 @@ final class AccountDevHumanOperatorRpcRegistration {
             TlsServerCredentials.ClientAuth.REQUIRE,
             policy,
             MAX_REQUEST_BYTES);
-    var gate = gate();
+    var gate = gate(runner.assignmentAvailable(), runner.registrationAvailable());
     factory.addService(ServerInterceptors.interceptForward(service, gate));
     return factory.createServer();
   }
 
   /** Admits only the exact operator, and only to these methods. */
-  static AccountDevOperatorInvocation gate() {
-    return new AccountDevOperatorInvocation(
-        Set.of(
-            DevHumanAuthoringOperatorServiceGrpc.getReadCreatorTermsMethod().getFullMethodName(),
-            DevHumanAuthoringOperatorServiceGrpc.getAcceptCreatorTermsMethod().getFullMethodName(),
-            DevHumanAuthoringOperatorServiceGrpc.getCreateTenantMethod().getFullMethodName(),
-            DevHumanAuthoringOperatorServiceGrpc.getCreateInitialDraftMethod().getFullMethodName(),
-            DevHumanAuthoringOperatorServiceGrpc.getDeliverInitialDraftSourceMethod()
-                .getFullMethodName(),
-            DevHumanAuthoringOperatorServiceGrpc.getPrepareReviewedDraftMethod()
-                .getFullMethodName(),
-            DevHumanAuthoringOperatorServiceGrpc.getCommitReviewedDraftMethod().getFullMethodName(),
-            DevHumanAuthoringOperatorServiceGrpc.getPublishCommittedDraftMethod()
-                .getFullMethodName()));
+  static AccountDevOperatorInvocation gate(boolean assignment, boolean registration) {
+    var methods =
+        new HashSet<>(
+            Set.of(
+                DevHumanAuthoringOperatorServiceGrpc.getReadCreatorTermsMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getAcceptCreatorTermsMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getCreateTenantMethod().getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getCreateInitialDraftMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getDeliverInitialDraftSourceMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getPrepareReviewedDraftMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getCommitReviewedDraftMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getPublishCommittedDraftMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getClaimFirstWalkLaunchMethod()
+                    .getFullMethodName()));
+    if (assignment) {
+      methods.add(
+          DevHumanAuthoringOperatorServiceGrpc.getAssignPreseededMethod().getFullMethodName());
+      methods.add(
+          DevHumanAuthoringOperatorServiceGrpc.getReadPreseededReceiptMethod().getFullMethodName());
+    }
+    if (registration) {
+      methods.add(
+          DevHumanAuthoringOperatorServiceGrpc.getRegisterHumanMethod().getFullMethodName());
+    }
+    return new AccountDevOperatorInvocation(methods);
   }
 
   static final class OperatorService
@@ -100,6 +133,45 @@ final class AccountDevHumanOperatorRpcRegistration {
 
     OperatorService(AccountDevHumanAuthoringPhaseRunner runner) {
       this.runner = runner;
+    }
+
+    @Override
+    public void registerHuman(
+        DevHumanRegisterHumanRequest wire, StreamObserver<DevHumanRegisterHumanResponse> out) {
+      if (!authorized(out)) return;
+      final AccountDevHumanRegistrationOwner.Registration registration;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        registration =
+            new AccountDevHumanRegistrationOwner.Registration(
+                uuid(single(wire.getOperationIdList())),
+                new CreateAccountRequest(
+                    single(wire.getUsernameList()),
+                    single(wire.getEmailList()),
+                    single(wire.getSecretList())));
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var account = runner.registerHuman(registration);
+        out.onNext(
+            DevHumanRegisterHumanResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addOperationId(registration.operationId().toString())
+                .addAccountId(account.toString())
+                .build());
+        out.onCompleted();
+      } catch (AccountDevHumanRegistrationOwner.NotRegistered refused) {
+        out.onError(
+            Status.FAILED_PRECONDITION
+                .withDescription(
+                    "Nothing was registered: the name, address or operation is taken, or the"
+                        + " installation already has its eight accounts")
+                .asRuntimeException());
+      } catch (RuntimeException unresolved) {
+        unavailable(out, unresolved);
+      }
     }
 
     @Override
@@ -132,7 +204,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        if (!authenticationDenied(out, unresolved)) unavailable(out);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -174,7 +246,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        if (!authenticationDenied(out, unresolved)) unavailable(out);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -252,7 +324,7 @@ final class AccountDevHumanOperatorRpcRegistration {
         out.onNext(response.build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        if (!authenticationDenied(out, unresolved)) unavailable(out);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -286,7 +358,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        if (!authenticationDenied(out, unresolved)) unavailable(out);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -358,7 +430,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        if (!authenticationDenied(out, unresolved)) unavailable(out);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -393,7 +465,7 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        if (!authenticationDenied(out, unresolved)) unavailable(out);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
@@ -428,13 +500,135 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        if (!authenticationDenied(out, unresolved)) unavailable(out);
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
+      }
+    }
+
+    @Override
+    public void claimFirstWalkLaunch(
+        DevHumanClaimFirstWalkLaunchRequest wire,
+        StreamObserver<DevHumanClaimFirstWalkLaunchResponse> out) {
+      if (!authorized(out)) return;
+      final DevInitialDraftCreationReceipt initial;
+      final AccountControlUiIssuanceService.Request login;
+      final OrdinaryFirstWalkLaunchRequest launch;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        initial = initialReceipt(single(wire.getInitialDraftReceiptList()));
+        launch =
+            OrdinaryFirstWalkLaunchRequest.decode(
+                single(wire.getCanonicalLaunchRequestList()).toByteArray());
+        login = selected(primary(single(wire.getPrimaryList())), initial.request());
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var held = runner.claimFirstWalkLaunch(login, initial, launch);
+        out.onNext(
+            DevHumanClaimFirstWalkLaunchResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addOperatorOperationId(launch.operatorOperationId().toString())
+                .addValidBeforeEpochMillis(held.grant().validBeforeEpochMillis())
+                .addOutcome(held.outcome().name())
+                .build());
+        out.onCompleted();
+      } catch (RuntimeException unresolved) {
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
     }
 
     /** Refuses an ID that the initial Draft already uses, for a commit or a publication. */
     private static UUID reviewedOperation(String text, DevInitialDraftCreationReceipt initial) {
       return new DevReviewedDraftGrpcCodec.ProposalRequest(uuid(text), initial).commitOperationId();
+    }
+
+    @Override
+    public void assignPreseeded(
+        DevHumanAssignPreseededRequest wire, StreamObserver<DevHumanAssignPreseededResponse> out) {
+      if (!authorized(out)) return;
+      final UUID operation;
+      final UUID player;
+      final String choice, email, primarySecret;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        operation = uuid(single(wire.getOperatorOperationIdList()));
+        choice = single(wire.getCharacterChoiceList());
+        email = single(wire.getPrimaryEmailList());
+        primarySecret = secret(single(wire.getPrimarySecretList()));
+        player = uuid(single(wire.getPlayerAccountIdList()));
+        if (!AccountDevFirstWalkAssignmentOwner.CHOICE.equals(choice)
+            || email.isBlank()
+            || email.length() > 254) throw invalid();
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var result = runner.assignPreseeded(operation, player, choice, email, primarySecret);
+        var response =
+            DevHumanAssignPreseededResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addOperatorOperationId(result.operationId().toString())
+                .addOutcome(result.outcome().name());
+        if (result.receipt() != null)
+          response
+              .addCommittedReceipt(result.receipt().toByteString())
+              .addCommittedReceiptDigest(result.receiptDigest());
+        out.onNext(response.build());
+        out.onCompleted();
+      } catch (AccountDevOperatorAuthority.PlayerNotEligible refused) {
+        out.onNext(
+            DevHumanAssignPreseededResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addOperatorOperationId(operation.toString())
+                .addRefusal(DevHumanAssignPreseededResponse.Refusal.PLAYER_NOT_ELIGIBLE)
+                .build());
+        out.onCompleted();
+      } catch (AccountDevOperatorAuthority.AssignmentNotApplied refused) {
+        notApplied(out);
+      } catch (RuntimeException unresolved) {
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
+      }
+    }
+
+    @Override
+    public void readPreseededReceipt(
+        DevHumanReadPreseededReceiptRequest wire,
+        StreamObserver<DevHumanAssignPreseededResponse> out) {
+      if (!authorized(out)) return;
+      final UUID operation;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        operation = uuid(single(wire.getOperatorOperationIdList()));
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var result = runner.readPreseededReceipt(operation);
+        out.onNext(
+            DevHumanAssignPreseededResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addOperatorOperationId(result.operationId().toString())
+                .addOutcome(result.outcome().name())
+                .addCommittedReceipt(result.receipt().toByteString())
+                .addCommittedReceiptDigest(result.receiptDigest())
+                .build());
+        out.onCompleted();
+      } catch (AccountDevOperatorAuthority.AssignmentNotApplied refused) {
+        notApplied(out);
+      } catch (RuntimeException unresolved) {
+        if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
+      }
+    }
+
+    private static void notApplied(StreamObserver<?> out) {
+      out.onError(
+          Status.FAILED_PRECONDITION
+              .withDescription(
+                  "The character was not assigned and never will be; retry with a new operation id")
+              .asRuntimeException());
     }
 
     private static DevInitialDraftCreationReceipt initialReceipt(ByteString bytes) {
@@ -545,7 +739,9 @@ final class AccountDevHumanOperatorRpcRegistration {
       return true;
     }
 
-    private static void unavailable(StreamObserver<?> out) {
+    private static void unavailable(StreamObserver<?> out, RuntimeException unresolved) {
+      // Exception types, status codes and our own frames only.
+      LOGGER.warn("Developer authoring phase unresolved causes={}", FailureCauses.of(unresolved));
       // Never relay secrets, owner exception text or claim a terminal outcome on uncertainty.
       out.onError(
           Status.UNAVAILABLE

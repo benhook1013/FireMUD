@@ -107,9 +107,14 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
                     .resolveExpiredInitialDraft(
                         DevInitialDraftCreationGrpcCodec.request(id, original))));
       }
-      // Entity has no permanent refusal yet, so an unanswered assignment stays held.
-      case ASSIGN_PRESEEDED ->
-          throw new IllegalStateException("Expired assignment has no target refusal");
+      case ASSIGN_PRESEEDED -> {
+        var original = assignment(action, canonicalRequest, ownerRequest);
+        OrdinaryDevPreseededAssignmentWire.terminal(
+            grant,
+            canonicalRequest,
+            original,
+            entity.withDeadlineAfter(10, TimeUnit.SECONDS).resolveExpiredAssignment(original));
+      }
       case LAUNCH_FIRST_WALK -> {
         var original = launch(action, canonicalRequest, ownerRequest);
         if (finished(original)) return;
@@ -152,12 +157,9 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
       case ASSIGN_PRESEEDED -> {
         var original = assignment(action, canonicalRequest, ownerRequest);
         var response =
-            entity.withDeadlineAfter(4, TimeUnit.SECONDS).readAssignmentReceipt(original);
-        yield new DevOperatorTerminal(
-            action,
-            DevOperatorCustody.Outcome.COMMITTED,
-            OrdinaryDevPreseededAssignmentWire.committedReceipt(
-                grant, canonicalRequest, original, response));
+            entity.withDeadlineAfter(4, TimeUnit.SECONDS).readAssignmentOutcome(original);
+        yield OrdinaryDevPreseededAssignmentWire.terminal(
+            grant, canonicalRequest, original, response);
       }
       case LAUNCH_FIRST_WALK -> {
         var original = launch(action, canonicalRequest, ownerRequest);

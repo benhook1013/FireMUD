@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.repository;
 
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.dto.AccountPlatformRestrictionBirthSource.Category;
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.Operation;
@@ -89,6 +90,14 @@ public final class AccountFreshEnrollmentRepository {
                   request.enrollmentId());
           return readResult(Objects.requireNonNull(completed));
         });
+  }
+
+  /** The account this enrollment originally created, if it committed. */
+  public Optional<UUID> originalAccount(UUID enrollmentId) {
+    return dsl.fetchOptional(
+            "SELECT account_uuid FROM account_fresh_enrollments WHERE enrollment_id = ?",
+            Objects.requireNonNull(enrollmentId))
+        .map(row -> row.get("account_uuid", UUID.class));
   }
 
   private void checkCompletedSourceBoundary() {
