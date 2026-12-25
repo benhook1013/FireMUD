@@ -91,6 +91,24 @@ class ScriptPinOperationRepositoryIntegrationTest {
   }
 
   @Test
+  void numericTickKeepsRunningInstancesOfNumericTenants() {
+    assertThat(
+            dsl.fetchValue(
+                "SELECT reservation_kind FROM game_session_tenant_scope_reservation"
+                    + " WHERE game_session_tenant_id = 1"))
+        .isEqualTo("LEGACY_OCCUPIED");
+    assertThat(repository.findRunningForNumericTick())
+        .singleElement()
+        .satisfies(running -> {
+          assertThat(running.getId()).isEqualTo(7L);
+          assertThat(running.getTenantId()).isEqualTo(1L);
+        });
+
+    dsl.update(GAME_INSTANCES).set(GAME_INSTANCES.STATUS, "STOPPED").execute();
+    assertThat(repository.findRunningForNumericTick()).isEmpty();
+  }
+
+  @Test
   void baselineEnforcesScriptPinOperationChecksAndAllowsValidOutcomeShapes() {
     insertScriptPinOperation(
         "direct-valid-committed",
