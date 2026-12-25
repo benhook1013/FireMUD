@@ -442,8 +442,11 @@ SELECT json_build_object(
         def ready(names):
             for name in names:
                 self.cluster.read("rollout", "status", f"deployment/{name}", "--timeout=600s", timeout=615)
+                # Just after a machine restart that status is still the old one, so the Pod itself must be ready too.
+                wait_until(lambda name=name: self.cluster.pod_of(name), 600, f"{name} to be ready")
 
-        ready(layout.BACKING)
+        # The refresh changes Account, and before any change World revokes the old registration.
+        ready((*layout.BACKING, layout.WORLD))
         self.refresh_coordination()
         ready(layout.DATABASES)
         self._require_listeners(layout.ACCOUNT)

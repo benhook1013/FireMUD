@@ -1092,6 +1092,29 @@ class InstallOrderTest(unittest.TestCase):
         # The INITIAL signer answers for the two players, never for the creator.
         self.assertEqual([grant["accountId"] for grant in self.granted], [E, A])
 
+    def test_after_a_machine_restart_world_is_up_before_the_first_change(self):
+        self.run_tool()
+        self.events.clear()
+        starting = {layout.WORLD: 2, "redis-coord": 1}
+
+        def pod_of(name):
+            # The rollout status is still the one from before the restart; only the Pod shows that it is starting.
+            if starting.get(name, 0):
+                starting[name] -= 1
+                raise RuntimeError(f"The {name} Pod is not the ready one")
+            self.events.append("ready " + name)
+            return name
+
+        self.cluster.pod_of = pod_of
+        with patch.object(installer.FirstWalkInstall, "bind", lambda tool: self.bind(tool)), \
+                patch.object(self.tool, "refresh_coordination", side_effect=lambda: self.cluster.change("coordination")), \
+                patch.object(self.tool, "_require_listeners"), patch.object(clusters.time, "sleep"):
+            self.tool.reregister()
+        first_change = min(self.events.index("coordination"), self.events.index("revoke"))
+        for name in (*layout.BACKING, layout.WORLD):
+            self.assertLess(self.events.index("ready " + name), first_change)
+        self.assertEqual(self.events.count("register"), 1)
+
     def test_players_join_again_after_account_refuses_one(self):
         original = self.bind
 
