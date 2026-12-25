@@ -43,7 +43,7 @@ DATA_UID = 999
 GENERATION = "first-walk-v1"
 OPERATOR_URI = f"spiffe://firemud/ns/{NAMESPACE}/sa/playable-dev-installation-operator"
 # Listener ports on Pod loopback. They must never appear in a Service.
-OPERATOR_PORTS = {WORLD: 17619, ACCOUNT: 17669, GAME_SESSION: 17679}
+OPERATOR_PORTS = {WORLD: 17619, ACCOUNT: 17669, GAME_SESSION: 17679, GATEWAY: 17689}
 ASSIGNMENT_OPERATOR_PORT = 17678
 
 # Account's signer lifecycle. The materializer is the only writer of the signer Secret.

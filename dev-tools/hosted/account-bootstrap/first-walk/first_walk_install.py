@@ -45,7 +45,7 @@ STEPS = (
     "keys", "terms", "cluster", "images", "manifests", "backing", "migration", "databases", "coordination",
     "account-and-design", "signer", "creator", "creator-terms", "players", "tenant", "draft", "target", "owners",
     "deliver", "commit", "publish",
-    "game-session", "register", "launch", "issuer", "ingress", "join", "assignment", "walk",
+    "game-session", "register", "launch", "issuer", "ingress", "browser", "join", "assignment", "walk",
 )
 # A started step of these cannot be repeated. Its own read-back decides, or the tool stops.
 _ONCE = {"keys", "cluster", "migration", "databases"}
@@ -371,6 +371,20 @@ SELECT json_build_object(
         self.cluster.start(*layout.INGRESS)
         return self.ensure_registered()
 
+    def step_browser(self):
+        return self.open_browser()
+
+    def open_browser(self):
+        """A new Coordination Redis cannot prove which browser tokens were spent, so every old one must expire first."""
+        def opened():
+            found = self.operators.read_browser_admission()
+            if not found["open"] and time.time() * 1000 > found["quarantineUntil"] + 500:
+                found = self.operators.open_browser_admission(found["fence"])
+            return found["open"]
+
+        wait_until(opened, 300, "Gateway to open the browser connection")
+        return {"browser": "OPEN"}
+
     def step_join(self):
         """Each player joins as any player would. A second JOIN returns the membership unchanged."""
         self.ensure_registered()
@@ -413,6 +427,7 @@ SELECT json_build_object(
         self.cluster.start(*_TARGET_OWNERS)
         self.cluster.start(layout.GAME_SESSION)
         self.cluster.start(*layout.INGRESS)
+        self.open_browser()
         return self.ensure_registered()
 
     def _require_listeners(self, service):
@@ -431,6 +446,9 @@ SELECT json_build_object(
         self.refresh_coordination()
         ready(layout.DATABASES)
         self._require_listeners(layout.ACCOUNT)
+        if self.journal.state("browser") == "DONE":
+            ready(layout.INGRESS)
+            self.open_browser()
         return self.ensure_registered()
 
     def discard(self):

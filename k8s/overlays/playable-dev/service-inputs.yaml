@@ -46,6 +46,7 @@ spec:
               value: account_service
             - name: FIREMUD_FIRST_WALK_ENABLED
               value: "true"
+            - {name: FIREMUD_FIRST_WALK_BROWSER_ENABLED, value: "true"}
             - name: FIREMUD_FIRST_WALK_POD_IP
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
             # Written out, not taken with envFrom: Account refuses a validator whose settings it cannot read in full.
@@ -326,6 +327,7 @@ spec:
               value: game_session_service
             - name: FIREMUD_FIRST_WALK_ENABLED
               value: "true"
+            - {name: FIREMUD_FIRST_WALK_BROWSER_ENABLED, value: "true"}
             - name: FIREMUD_FIRST_WALK_POD_IP
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
             - name: FIREMUD_GAMEPLAY_AUTHENTICATED_LISTENER_ENABLED
@@ -379,6 +381,7 @@ spec:
             - {name: jwt-jwks, mountPath: /var/run/secrets/firemud/jwks, readOnly: true}
             - {name: game-session-coordination, mountPath: /run/firemud/first-walk/game-session-coordination, readOnly: true}
             - {name: issuer-observer, mountPath: /run/firemud/first-walk/issuer-observer, readOnly: true}
+            - {name: connect-context-verification, mountPath: /run/firemud/first-walk/connect-context-verification, readOnly: true}
       volumes:
         - {name: jwt-signing-keys, $patch: delete}
         - {name: tmp, emptyDir: {}}
@@ -387,6 +390,7 @@ spec:
         - {name: pod-uid, downwardAPI: {defaultMode: 0444, items: [{path: uid, fieldRef: {fieldPath: metadata.uid}}]}}
         - {name: jwt-jwks, configMap: {name: jwt-jwks, defaultMode: 0444}}
         - {name: game-session-coordination, secret: {secretName: game-session-coordination, defaultMode: 0440}}
+        - {name: connect-context-verification, configMap: {name: connect-context-verification}}
         # The install tool's private signer socket. The signing key never enters the cluster.
         - {name: issuer-observer, hostPath: {path: /firemud-playable-dev/initial-account, type: Directory}}
 ---

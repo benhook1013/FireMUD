@@ -34,6 +34,10 @@ from kind_native_backing import require, write_private
 OBSERVER = "playable_dev_observer"
 _OBSERVER_COMMANDS = "+hello +ping +info +client|setinfo +config|get +acl|getuser +acl|list +dbsize"
 _CERTIFICATE_DAYS = 365
+# Gateway's single-use browser tokens (ADR 0029). Account only reads whether they may be issued.
+_CONNECT_TOKENS = "gateway:connect-token:{gateway-connect-token-replay-v1}:"
+_GATEWAY_ACL = (f"~{_CONNECT_TOKENS}* +hello +ping +client|setinfo +acl|whoami +info +eval +waitaof +time +get +set "
+                "+del +exists +pexpiretime +hget +hmget +hgetall +hset")
 # What Account's sign-in limit script needs, on its own keys only.
 _ABUSE_ACL = ("~ratelimit:account-credential:v1:* +hello +ping +client|setinfo +acl|whoami +script|load +evalsha "
               "+info +time +dbsize +strlen +get +set +memory|usage +del +pexpiretime")
@@ -62,6 +66,8 @@ SECRET_OWNERS = {
     "control-ui-keyring": layout.ACCOUNT,
     "account-abuse-hmac": layout.ACCOUNT,
     "game-session-coordination": layout.GAME_SESSION,
+    "gateway-coordination": layout.GATEWAY,
+    "connect-context-signing": layout.GATEWAY,
 }
 
 
@@ -155,6 +161,10 @@ class InstallKeys:
         # A PKCS#12 file is salted, so writing it again would differ from the immutable one in the cluster.
         self._write("workload-ca/truststore.p12", serialize_java_truststore(
             [PKCS12Certificate(authorities["workload-ca"][0], b"playable-dev-workloads")], NoEncryption()))
+        connect_context = _new_key()
+        self._write("connect-context/private.pem", _private_pem(connect_context))
+        self._write("connect-context/public.pem", connect_context.public_key().public_bytes(
+            Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
         self._write("passwords.json", json.dumps({
             "postgres": secrets.token_hex(32),
             "migration-postgres": secrets.token_hex(32),
@@ -166,7 +176,7 @@ class InstallKeys:
             **{f"database/{name}": secrets.token_hex(32) for name in layout.DATABASES},
             **{f"cache/{name}": secrets.token_hex(32) for name in (*layout.DATABASES, layout.GATEWAY)},
             **{f"coord/{name}": secrets.token_hex(32) for name in (
-                "account_coord_app", "gamesession_coord_app", "coord_replica", "coord_ops_ro", OBSERVER)},
+                "account_coord_app", "gamesession_coord_app", "gateway_coord_app", "coord_replica", "coord_ops_ro", OBSERVER)},
             **{f"keyring/{name}": base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=") for name in (
                 "encryption", "request-mac", "start-session-keyring", "request-digest", "response-envelope")},
             "request-digest-until": str(int((time.time() + _CERTIFICATE_DAYS * 86400) * 1000)),
@@ -215,10 +225,12 @@ class InstallKeys:
                 # Creating the tenant keeps a receipt beside the creator's token; the token script
                 # refuses late writes by the server clock.
                 login_acl("account_coord_app", self._hash("coord/account_coord_app"))
-                + " ~session:auth:creation-admission:{session:auth:token:*}:* +info +time",
+                + " ~session:auth:creation-admission:{session:auth:token:*}:* +info +time"
+                f" (~{_CONNECT_TOKENS}readiness +hgetall)",
                 game_session + " +info" + game_session_selectors(
                     initial_account_barrier=True, original_new_provisional=True, original_new_final=True,
                     admission_ended=True, movement=True),
+                f"user gateway_coord_app reset on #{self._hash('coord/gateway_coord_app')} resetchannels {_GATEWAY_ACL}",
                 replica_acl_user(self._hash("coord/coord_replica")),
             ]
         if not migration:
@@ -256,8 +268,10 @@ class InstallKeys:
             prefix = "SPRING_DATA_REDIS_" if name == layout.GATEWAY else "FIREMUD_REDIS_"
             rows[f"{name}-redis-cache"] = {prefix + "USERNAME": name, prefix + "PASSWORD": self.password(f"cache/{name}")}
         for secret, user in (("account-coordination", "account_coord_app"),
-                             ("game-session-coordination", "gamesession_coord_app")):
+                             ("game-session-coordination", "gamesession_coord_app"),
+                             ("gateway-coordination", "gateway_coord_app")):
             rows[secret] = {"username": user, "password": self.password(f"coord/{user}"), "ca.crt": ca}
+        rows["connect-context-signing"] = {"private.pem": self.read("connect-context/private.pem")}
         rows["control-ui-keyring"] = {name: self._keyring(name) for name in ("encryption", "request-mac")}
         rows["account-abuse-hmac"] = {"key": self.password("abuse-hmac")}
         rows["account-abuse-cache"] = {
@@ -286,6 +300,8 @@ class InstallKeys:
             config_map("playable-dev-operator-ca", {"ca.crt": self.read("operator-ca/ca.crt").decode("ascii")}),
             {**config_map("playable-dev-redis-trust", {}),
              "binaryData": {"truststore.p12": base64.b64encode(trust).decode("ascii")}},
+            config_map("connect-context-verification", {
+                "public.pem": self.read("connect-context/public.pem").decode("ascii")}),
             config_map("account-enrollment-policy", json.loads(self.read("enrollment-policy.json"))),
         ]
 

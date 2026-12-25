@@ -246,6 +246,12 @@ class KeysTest(unittest.TestCase):
                         ("SET", receipt, "x"), ("PEXPIRETIME", receipt), ("INFO", "server")):
             with self.subTest(account=command):
                 self.assertEqual(dry_run(*command, user="account_coord_app"), "OK")
+        # Account only reads whether Gateway takes browser tokens; Gateway keeps that record and the spent ones.
+        ready = "gateway:connect-token:{gateway-connect-token-replay-v1}:readiness"
+        self.assertEqual(dry_run("HGETALL", ready, user="account_coord_app"), "OK")
+        self.assertIn("no permissions", dry_run("HSET", ready, "state", "OPEN", user="account_coord_app"))
+        self.assertEqual(dry_run("HSET", ready, "state", "OPEN", user="gateway_coord_app"), "OK")
+        self.assertIn("no permissions", dry_run("GET", token, user="gateway_coord_app"))
         for command in (("DEL", token), ("SET", "session:auth:creation-admission:other", "x")):
             with self.subTest(account_refused=command):
                 self.assertIn("no permissions", dry_run(*command, user="account_coord_app"))
@@ -280,7 +286,7 @@ class KeysTest(unittest.TestCase):
     def test_the_walk_test_runs_with_the_installed_coordination_grants(self):
         def grants(users):
             return [re.sub(r"#\S+", "#PASSWORD_SHA256", line) for line in users.splitlines()
-                    if line.split()[1] in ("account_coord_app", "gamesession_coord_app", "account_cache_app")]
+                    if line.split()[1] in ("account_coord_app", "gamesession_coord_app", "gateway_coord_app", "account_cache_app")]
 
         installed = [line for member in ("redis-coord", "redis-cache") for line in grants(
             shared_keys().redis_files(member, base_config())["users.acl"].decode())]
@@ -844,6 +850,7 @@ class FakeServiceOperators(FakeOperators):
     def __init__(self, events, cluster):
         super().__init__(events)
         self.cluster, self.fail_after, self.refuse_players = cluster, None, False
+        self.browser_open = False
 
     def _event(self, name, value):
         self.events.append(name)
@@ -890,6 +897,14 @@ class FakeServiceOperators(FakeOperators):
         self.launched = operation
         return self._event("launch", {"operation": operation})
 
+    def read_browser_admission(self):
+        return {"open": self.browser_open, "fence": 4, "quarantineUntil": 1}
+
+    def open_browser_admission(self, fence):
+        assert fence == 4
+        self.browser_open = True
+        return self._event("open browser", {"open": True, "fence": 4, "quarantineUntil": 1})
+
     def assign_character(self, person, account):
         assert account == {"player": E, "second-player": A}[person]
         if self.refuse_players:
@@ -923,7 +938,7 @@ FULL_ORDER = [
     f"start {layout.WORLD}", f"start {layout.ENTITY}", f"start {layout.AUTOMATION}", f"start {layout.GAME_LOGIC}",
     "deliver", "prepare", "commit", "publish", f"start {layout.GAME_SESSION}", "coordination", "register",
     "coordination", "claim", "launch", "revoke", f"start {layout.GATEWAY}", f"start {layout.TCP_PROXY}",
-    "coordination", "register", "coordination", "join player", "join second-player",
+    "coordination", "register", "open browser", "coordination", "join player", "join second-player",
     "coordination", "assign player", "assign second-player", "coordination", "walk",
 ]
 

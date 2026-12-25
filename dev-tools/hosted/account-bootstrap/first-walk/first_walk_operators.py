@@ -15,6 +15,7 @@ from kind_native_backing import require
 _ACCOUNT = "account.v1.DevHumanAuthoringOperatorService"
 _WORLD = "world_management.v1.WorldFirstWalkInstallationOperatorService"
 _LAUNCH = "game_session.v1.FirstWalkLaunchOperatorService"
+_REPLAY = "gateway.v1.ConnectTokenReplayOperatorService"
 _ASSIGNMENT = "game_session.v1.OrdinaryDevAssignmentOperatorService"
 # Only these prove that the owner refused before it changed anything.
 _REFUSED = {"INVALID_ARGUMENT", "UNAUTHENTICATED", "PERMISSION_DENIED", "UNIMPLEMENTED"}
@@ -215,6 +216,22 @@ class Operators:
         answer = self._phase("PublishCommittedDraft", (3, receipt), (4, commit), (5, publish), reply={
             2: ("operation", str), 3: ("outcome", str), 4: ("id", str)}, timeout=300)
         return self._settled(answer, publish, "PUBLISHED")
+
+    # Gateway: may browsers connect
+
+    def _browser_admission(self, method, *body):
+        answer = fields(self._call(layout.GATEWAY, f"{_REPLAY}/{method}", message((1, 1), *body)), {
+            1: ("schemaVersion", int), 2: ("open", int), 3: ("fence", int), 4: ("quarantineUntil", int)})
+        require(answer.get("schemaVersion") == 1 and answer.get("fence", 0) > 0, "Gateway answered in another format")
+        return {"open": bool(answer.get("open")), "fence": answer["fence"],
+                "quarantineUntil": answer.get("quarantineUntil", 0)}
+
+    def read_browser_admission(self):
+        return self._browser_admission("ReadReplayAdmission")
+
+    def open_browser_admission(self, fence):
+        """Gateway itself proves that the wait is over; another fence than the one just read refuses."""
+        return self._browser_admission("ReopenReplayAdmission", (2, str(uuid4())), (3, fence))
 
     # Launch: Account holds the human's authority for at most 30 seconds, Game Session redeems it
 
