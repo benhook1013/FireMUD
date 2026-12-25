@@ -38,6 +38,7 @@ public final class AccountGameplayAuthenticateReceiver {
   private final String expectedWorkload;
   private final AccountInitialGameplayLoginDisposalOwner disposalOwner;
   private final AccountInstalledFixtureScope installedFixture;
+  private final AccountConnectTokenLoginVerifier connectLogins;
 
   public AccountGameplayAuthenticateReceiver(
       AccountGameplayCanonicalLoginOwner owner,
@@ -60,6 +61,17 @@ public final class AccountGameplayAuthenticateReceiver {
       String expectedNamespace,
       AccountInitialGameplayLoginDisposalOwner disposalOwner,
       AccountInstalledFixtureScope installedFixture) {
+    this(owner, verifier, expectedNamespace, disposalOwner, installedFixture, null);
+  }
+
+  /** {@code connectLogins} is null where browser connections are switched off. */
+  public AccountGameplayAuthenticateReceiver(
+      AccountGameplayCanonicalLoginOwner owner,
+      AccountGameplayPrimaryCredentialVerifier verifier,
+      String expectedNamespace,
+      AccountInitialGameplayLoginDisposalOwner disposalOwner,
+      AccountInstalledFixtureScope installedFixture,
+      AccountConnectTokenLoginVerifier connectLogins) {
     if (!GrpcPeerIdentity.isValidNamespace(expectedNamespace)) {
       throw new IllegalArgumentException("An exact Account workload namespace is required");
     }
@@ -67,6 +79,7 @@ public final class AccountGameplayAuthenticateReceiver {
     this.verifier = Objects.requireNonNull(verifier, "Primary credential authority is required");
     this.disposalOwner = disposalOwner;
     this.installedFixture = installedFixture;
+    this.connectLogins = connectLogins;
     expectedWorkload = "spiffe://firemud/ns/" + expectedNamespace + "/sa/game-session-service";
   }
 
@@ -227,10 +240,13 @@ public final class AccountGameplayAuthenticateReceiver {
         transport
             == GameplayLoginTransportClass
                 .GAMEPLAY_LOGIN_TRANSPORT_CLASS_RUN_OWNED_FIXTURE_WEBSOCKET;
+    boolean firstPartyWeb =
+        transport == GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_FIRST_PARTY_WEB;
     if (transport != GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_TRUSTED_TCP_PROXY
         && !(fixtureWebSocket
             && installedFixture != null
-            && installedFixture.permitsGameSessionPeer(peer))) {
+            && installedFixture.permitsGameSessionPeer(peer))
+        && !(firstPartyWeb && connectLogins != null)) {
       fail(
           responseObserver,
           Status.PERMISSION_DENIED,
@@ -240,6 +256,7 @@ public final class AccountGameplayAuthenticateReceiver {
     }
 
     CanonicalGameplayLoginRequest canonical;
+    AccountGameplayCanonicalLoginOwner.CredentialVerifier credentials = verifier;
     try {
       if (!request.getUnknownFields().asMap().isEmpty()
           || !request.getSourceContext().getUnknownFields().asMap().isEmpty()) {
@@ -251,10 +268,34 @@ public final class AccountGameplayAuthenticateReceiver {
           new GameplayCredentialSourceContext(
               requireV4(source.getCallerContextId()),
               source.getCanonicalClientAddress(),
-              fixtureWebSocket ? "run_owned_fixture_websocket" : "trusted_tcp_proxy");
-      canonical =
-          new CanonicalGameplayLoginRequest(
-              requestId, request.getEmail(), request.getPassword(), context);
+              firstPartyWeb
+                  ? "first_party_web"
+                  : fixtureWebSocket ? "run_owned_fixture_websocket" : "trusted_tcp_proxy");
+      if (firstPartyWeb != request.hasConnectLogin()
+          || (firstPartyWeb
+              && (!request.getEmail().isEmpty()
+                  || !request.getPassword().isEmpty()
+                  || !request.getConnectLogin().getUnknownFields().asMap().isEmpty()))) {
+        throw new IllegalArgumentException("Exactly one LOGIN credential kind is required");
+      }
+      String email = request.getEmail();
+      String credential = request.getPassword();
+      if (firstPartyWeb) {
+        UUID accountId = AccountUuidText.parseOrNull(request.getConnectLogin().getAccountId());
+        if (accountId == null) throw new IllegalArgumentException("Canonical Account required");
+        UUID tokenJti = requireV4(request.getConnectLogin().getConnectTokenJti());
+        var retained = connectLogins.email(accountId);
+        if (retained.isEmpty()) {
+          responseObserver.onNext(
+              rejection(AuthenticationErrorCodes.INVALID_CREDENTIALS, "Invalid credentials"));
+          responseObserver.onCompleted();
+          return;
+        }
+        email = retained.get();
+        credential = tokenJti.toString();
+        credentials = connectLogins.forLogin(requestId, accountId, tokenJti);
+      }
+      canonical = new CanonicalGameplayLoginRequest(requestId, email, credential, context);
     } catch (IllegalArgumentException invalid) {
       fail(
           responseObserver,
@@ -266,7 +307,7 @@ public final class AccountGameplayAuthenticateReceiver {
 
     AuthenticateResponse response;
     try {
-      InitialGameplayLoginResult result = owner.authenticate(canonical, peer.uri(), verifier);
+      InitialGameplayLoginResult result = owner.authenticate(canonical, peer.uri(), credentials);
       if (result == null
           || !canonical.requestId().equals(result.requestId())
           || !canonical.sourceContext().contextId().equals(result.callerContextId())) {

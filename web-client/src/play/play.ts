@@ -1,0 +1,198 @@
+import { PlayError, PlaySession, type Realm } from './session';
+import { Terminal } from './terminal';
+
+const MESSAGES: Record<string, string> = {
+  AUTH_ACCOUNT_LOCKED: 'This account is locked.',
+  AUTH_INVALID_CREDENTIALS: 'That email or password is not right.',
+  AUTH_RETRY_LATER: 'Too many tries. Wait a while, then try again.',
+  ADMISSION_POINTER_UNAVAILABLE: 'That world is not open right now.',
+  CONNECT_REPLAY_PROTECTION_UNAVAILABLE:
+    'Browser play is closed right now. Try again later.',
+  CONNECT_SCOPE_MISMATCH: 'That world has just restarted. Try again.',
+  PUBLIC_PRODUCTION_ADMISSION_DENIED: 'You cannot play in that world.',
+  REALM_UNAVAILABLE: 'That world is not open right now.',
+  TENANT_BILLING_BLOCKED: 'That world is not open right now.',
+  UNREACHABLE: 'The server did not answer. Try again.',
+};
+
+/** Runs the page in `play.html`. Nothing here is kept after the page closes. */
+export function startPlayPage(): void {
+  const status = byId('status');
+  const signIn = byId<HTMLFormElement>('sign-in');
+  const email = byId<HTMLInputElement>('email');
+  const password = byId<HTMLInputElement>('password');
+  const realms = byId('realms');
+  const join = byId('join');
+  const game = byId('game');
+  const reconnect = byId<HTMLButtonElement>('reconnect');
+  const signOut = byId<HTMLButtonElement>('sign-out');
+
+  let session: PlaySession | null = null;
+  let realm: Realm | null = null;
+  let socket: WebSocket | null = null;
+  let running: object | null = null;
+
+  const terminal = new Terminal(
+    byId('output'),
+    byId<HTMLFormElement>('command-form'),
+    byId<HTMLInputElement>('command'),
+    (line) => {
+      if (socket?.readyState !== WebSocket.OPEN) return false;
+      socket.send(line);
+      return true;
+    }
+  );
+
+  function show(...visible: HTMLElement[]): void {
+    for (const part of [signIn, realms, join, game, reconnect]) {
+      part.hidden = !visible.includes(part);
+    }
+    signOut.hidden = session === null;
+  }
+
+  function leave(message: string): void {
+    session = null;
+    realm = null;
+    running = null;
+    const old = socket;
+    socket = null;
+    old?.close();
+    terminal.clear();
+    realms.replaceChildren();
+    status.textContent = message;
+    show(signIn);
+    email.focus();
+  }
+
+  /** One step at a time; an answer that arrives after signing out is dropped. */
+  async function step(
+    message: string,
+    action: () => Promise<void>,
+    onFailure: () => void
+  ): Promise<void> {
+    if (running) return;
+    const mine = {};
+    running = mine;
+    const signedIn = session !== null;
+    status.textContent = message;
+    try {
+      await action();
+    } catch (failure) {
+      if (running !== mine) return;
+      const code = failure instanceof PlayError ? failure.code : 'UNREACHABLE';
+      if (code === 'JOIN_REQUIRED') {
+        status.textContent = '';
+        show(join);
+      } else if (signedIn && code === 'CONNECT_CONTEXT_INVALID') {
+        leave('Your sign-in has ended. Sign in again.');
+      } else {
+        status.textContent = MESSAGES[code] ?? `Refused: ${code}`;
+        onFailure();
+      }
+    } finally {
+      if (running === mine) running = null;
+    }
+  }
+
+  function connect(joinFirst = false): Promise<void> {
+    const chosen = realm;
+    const current = session;
+    if (!chosen || !current) return Promise.resolve();
+    return step(
+      'Connecting…',
+      async () => {
+        if (joinFirst) await current.join(chosen);
+        await current.requestConnectCookie(chosen);
+        if (session === current) open();
+      },
+      () => show(game, reconnect)
+    );
+  }
+
+  function open(): void {
+    const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
+    const next = new WebSocket(`${scheme}://${window.location.host}/ws/game`);
+    socket = next;
+    let opened = false;
+    next.addEventListener('open', () => {
+      if (socket !== next) return;
+      opened = true;
+      // The connect cookie allows one LOGIN, and only for its first seconds.
+      next.send('LOGIN');
+      status.textContent = realm
+        ? `Connected. Type PLAY ${realm.tenantSlug}/${realm.worldSlug}`
+        : 'Connected.';
+      show(game);
+      terminal.focus();
+    });
+    next.addEventListener('message', (event) => {
+      if (socket === next && typeof event.data === 'string') {
+        terminal.print(event.data);
+      }
+    });
+    next.addEventListener('close', () => {
+      if (socket !== next) return;
+      socket = null;
+      // A browser never says why a connection was refused.
+      status.textContent = opened
+        ? 'Disconnected.'
+        : 'The game refused the connection.';
+      show(game, reconnect);
+    });
+  }
+
+  function choose(choices: Realm[]): void {
+    if (choices.length === 1) {
+      realm = choices[0];
+      return;
+    }
+    realms.replaceChildren(
+      ...choices.map((choice) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = choice.label;
+        button.addEventListener('click', () => {
+          realm = choice;
+          void connect();
+        });
+        return button;
+      })
+    );
+    status.textContent = choices.length
+      ? 'Choose a world.'
+      : 'No world is open right now.';
+    show(realms);
+  }
+
+  signIn.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (running) return;
+    const secret = password.value;
+    password.value = '';
+    void step(
+      'Signing in…',
+      async () => {
+        const signedIn = await PlaySession.signIn(email.value.trim(), secret);
+        const choices = await signedIn.realms();
+        session = signedIn;
+        choose(choices);
+      },
+      () => {
+        show(signIn);
+        password.focus();
+      }
+    ).then(() => connect());
+  });
+  byId('join-yes').addEventListener('click', () => void connect(true));
+  byId('join-no').addEventListener('click', () => leave(''));
+  reconnect.addEventListener('click', () => void connect());
+  signOut.addEventListener('click', () => leave('Signed out.'));
+
+  show(signIn);
+}
+
+function byId<T extends HTMLElement = HTMLElement>(id: string): T {
+  const element = document.getElementById(id);
+  if (!element) throw new Error(`play.html has no #${id}`);
+  return element as T;
+}

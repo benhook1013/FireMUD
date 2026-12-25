@@ -83,6 +83,8 @@ With the [ordinary first walk](../../infrastructure/deployment-environments.md#o
 
 It also reads its Coordination user from `account-coordination/`, the Control UI keyring from `control-ui-keyring/` and `firemud.first-walk.coordination-binding-id`. The switches for the signer lifecycle and materialization, readiness validation, public JWKS read, gameplay LOGIN, canonical realm admission, actor staging eligibility and StartSession operator authorization must all be on: Account refuses to start and names each one that is off. Checkout receiving must be off.
 
+`firemud.first-walk.browser.enabled=true` also lets Account issue and later accept the single-use connect tokens of the [browser connection](../spring-cloud-gateway/configuration.md#browser-connection). It needs no further mount. Account's Coordination user must also be allowed `HGETALL` on `gateway:connect-token:{gateway-connect-token-replay-v1}:readiness`, because a token is issued only while Gateway's readiness record is OPEN and only for the fence that it shows.
+
 ## Proto Files
 
 The gRPC schemas for this service live in [`protos/account/v1`](../../../../protos/account/v1). Use `./gradlew generateProto` to regenerate Java stubs when the definitions change.

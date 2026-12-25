@@ -5,6 +5,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -23,16 +24,20 @@ import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionS
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.UnknownWorldSelectorException;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
+import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
+import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayCommandOwner;
+import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextService;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.InstalledFixtureActorPlacement;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
+import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -209,6 +214,9 @@ public final class AuthenticatedDirectTextCommandReceiver {
         if (ordinary != null) connection.cancelExpiredUnstartedOrdinary(ordinary);
         return switch (command.type()) {
           case LOGIN -> {
+            if (connection.connectContext().isPresent()) {
+              yield loginWithConnectToken(connection, command, ordinary);
+            }
             var credentials = command.credentialsPayload().orElse(null);
             if (command.args().size() != 2
                 || credentials == null
@@ -250,6 +258,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
                   required(lobbies)
                       .realms(
                           original, result, connection, connection.menu, request.worldSelector());
+              if (!permitsTarget(connection, replacement)) return scopeMismatch();
               connection.joinedFixture = null;
               connection.admittedFixture = null;
               connection.joinedOrdinary = null;
@@ -279,24 +288,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
                 return failure(
                     "INVALID_ARGUMENT", "Use REALMS <world> before JOIN of a different world");
               if (serialize) connection.requireNoOrdinaryAttempt();
-              connection.joinedFixture = null;
-              connection.admittedFixture = null;
-              connection.joinedOrdinary = null;
-              var observation = required(lobbies).join(original, result, connection);
-              if (observation.status()
-                      != DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING
-                  || observation.currentReply().isEmpty()) throw new IllegalStateException();
-              if (ordinary != null) {
-                if (!connection.isOrdinaryTransport()) {
-                  throw new IllegalStateException("Ordinary gameplay transport unavailable");
-                }
-                if (!observation.scopeRecordId().equals(connection.selectedScope.recordId())) {
-                  throw new IllegalStateException("Current ordinary JOIN scope differs");
-                }
-                connection.joinedOrdinary =
-                    new AuthenticatedDirectTextSessions.JoinedOrdinary(
-                        connection.selectedScope, observation.requestId());
-              } else if (fixturePlacements != null) {
+              joinSelected(connection, ordinary, original, result);
+              if (ordinary == null && fixturePlacements != null) {
                 var placement = fixturePlacements.getIfAvailable();
                 if (placement != null) {
                   var scope = connection.selectedScope;
@@ -465,6 +458,12 @@ public final class AuthenticatedDirectTextCommandReceiver {
     if (!connection.isOrdinaryTransport()) {
       return failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
     }
+    if (connection.connectContext().isPresent()
+        && connection.joinedOrdinary == null
+        && connection.ordinaryAttempt == null) {
+      var refusal = joinConnectScope(connection, request.worldSelector(), owner);
+      if (refusal.isPresent()) return refusal.orElseThrow();
+    }
     return connection.withLogin((original, login) -> {
       var joined = connection.joinedOrdinary;
       if (joined == null || joined.scope() != connection.selectedScope || connection.menu == null) {
@@ -522,6 +521,88 @@ public final class AuthenticatedDirectTextCommandReceiver {
       connection.admittedOrdinary = admitted;
       return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
     });
+  }
+
+  /** Completes the JOIN of the selected realm and retains it for PLAY. */
+  private void joinSelected(
+      AuthenticatedDirectTextSessions.Connection connection,
+      OrdinaryGameplayAdmissionOwner ordinary,
+      InitialGameplayLoginAttemptCoordinates original,
+      CanonicalGameplayLoginResult result) {
+    connection.joinedFixture = null;
+    connection.admittedFixture = null;
+    connection.joinedOrdinary = null;
+    var observation = required(lobbies).join(original, result, connection);
+    if (observation.status()
+            != DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING
+        || observation.currentReply().isEmpty()) throw new IllegalStateException();
+    if (ordinary == null) return;
+    if (!connection.isOrdinaryTransport()) {
+      throw new IllegalStateException("Ordinary gameplay transport unavailable");
+    }
+    if (!observation.scopeRecordId().equals(connection.selectedScope.recordId())) {
+      throw new IllegalStateException("Current ordinary JOIN scope differs");
+    }
+    connection.joinedOrdinary =
+        new AuthenticatedDirectTextSessions.JoinedOrdinary(
+            connection.selectedScope, observation.requestId());
+  }
+
+  /**
+   * The bare LOGIN of a browser socket. The player signed in to get the connect token, so typing a
+   * password here is refused rather than sent on.
+   */
+  private TextCommandInterpretationResult loginWithConnectToken(
+      AuthenticatedDirectTextSessions.Connection connection,
+      TextCommand command,
+      OrdinaryGameplayAdmissionOwner ordinary) {
+    if (!command.args().isEmpty()) {
+      return failure("INVALID_ARGUMENT", "Usage: LOGIN (this page has already signed you in)");
+    }
+    var context = connection.connectContext().orElseThrow();
+    if (System.currentTimeMillis() >= context.expiresAtMillis()) {
+      return failure("CONNECT_CONTEXT_INVALID", "This connection has expired; connect again");
+    }
+    connection.loginWithConnectToken(required(logins), ordinary);
+    boolean sameAccount =
+        connection.withLogin(
+            (original, result) -> result.evidence().accountId().equals(context.accountId()));
+    if (!sameAccount) {
+      connection.logout();
+      return failure("ACCOUNT_MISMATCH", "This connection belongs to another account");
+    }
+    return success("Logged in");
+  }
+
+  /** A browser already chose its realm, so its first PLAY also does WORLDS, REALMS and JOIN. */
+  private Optional<TextCommandInterpretationResult> joinConnectScope(
+      AuthenticatedDirectTextSessions.Connection connection,
+      String worldSelector,
+      OrdinaryGameplayAdmissionOwner owner) {
+    return connection.withLogin((original, result) -> {
+      connection.menu = required(selections).browse().orElseThrow();
+      var selected =
+          required(lobbies).realms(original, result, connection, connection.menu, worldSelector);
+      if (!permitsTarget(connection, selected)) return Optional.of(scopeMismatch());
+      connection.selectedScope = selected;
+      joinSelected(connection, owner, original, result);
+      return Optional.empty();
+    });
+  }
+
+  /** A browser socket reaches only the realm its connect token was issued for. */
+  private static boolean permitsTarget(
+      AuthenticatedDirectTextSessions.Connection connection,
+      DirectTextAuthenticatedLobbyScope selected) {
+    return connection
+        .connectContext()
+        .map(context -> FirstPartyConnectContextService.matches(context, selected.publicTarget()))
+        .orElse(true);
+  }
+
+  private static TextCommandInterpretationResult scopeMismatch() {
+    return failure(
+        "CONNECT_SCOPE_MISMATCH", "This connection is for another world or an older version of it");
   }
 
   private static TextCommandInterpretationResult originalFixturePlayRequired() {

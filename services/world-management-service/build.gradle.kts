@@ -40,9 +40,12 @@ dependencies {
       "crossServiceTestImplementation",
       project(mapOf("path" to ":game-logic-service", "configuration" to "gameLogicClassesProof"))
   )
+  add("crossServiceTestImplementation", project(":spring-cloud-gateway"))
+  add("crossServiceTestImplementation", project(":common-redis-contracts"))
   add("crossServiceTestImplementation", testFixtures(project(":common-test-support")))
   add("crossServiceTestImplementation", libs.spring.boot.starter.test)
   add("crossServiceTestImplementation", "io.netty:netty-resolver-dns")
+  add("crossServiceTestImplementation", "io.projectreactor.netty:reactor-netty-http")
   add("crossServiceTestImplementation", "io.grpc:grpc-util:${libs.versions.grpc.get()}")
 }
 

@@ -132,7 +132,18 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
     }
     HttpHeaders upstreamHeaders = buildUpstreamHeaders(downstream);
     Function<WebSocketHandler, Mono<Void>> upstreamConnector;
-    if (origin == null) {
+    int reconnectAttempts = properties.reconnectAttempts();
+    if (origin == null && isFirstPartyWeb(downstream)) {
+      if (authenticatedClient == null) {
+        return closeDownstream(state, gameplayWebSocketObservability.classify(BACKEND_UNAVAILABLE))
+            .doFinally(signal -> activeBridges.remove(state));
+      }
+      HttpHeaders firstParty = firstPartyHeaders(downstream);
+      upstreamConnector =
+          upstreamHandler -> authenticatedClient.executeFirstParty(firstParty, upstreamHandler);
+      // Its context is spent with the first attempt; the browser reconnects with a new token.
+      reconnectAttempts = 0;
+    } else if (origin == null) {
       URI upstreamUri = URI.create(properties.upstreamUrl());
       upstreamConnector =
           upstreamHandler -> client.execute(upstreamUri, upstreamHeaders, upstreamHandler);
@@ -163,7 +174,8 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
               state.outboundToClient.tryEmitComplete();
             });
 
-    Mono<Void> upstreamLoop = connectWithRetry(downstream, upstreamConnector, state, 0);
+    Mono<Void> upstreamLoop =
+        connectWithRetry(downstream, upstreamConnector, state, 0, reconnectAttempts);
     return Mono.when(downstreamSend, downstreamReceive, upstreamLoop)
         .then()
         .doFinally(signal -> activeBridges.remove(state));
@@ -219,7 +231,8 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
       WebSocketSession downstream,
       Function<WebSocketHandler, Mono<Void>> upstreamConnector,
       BridgeState state,
-      int attempt) {
+      int attempt,
+      int reconnectAttempts) {
     if (state.downstreamClosed.get()) {
       return Mono.empty();
     }
@@ -237,7 +250,7 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
               if (state.downstreamClosed.get()) {
                 return Mono.empty();
               }
-              if (attempt >= properties.reconnectAttempts()) {
+              if (attempt >= reconnectAttempts) {
                 try (RuntimeLoggingContext ignored = openLoggingContext(downstream)) {
                   LOG.warn(
                       "Gameplay upstream reconnect exhausted after {} attempts for downstream {}",
@@ -255,7 +268,8 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
               }
               return Mono.delay(Duration.ofMillis(properties.reconnectDelayMs()))
                   .flatMap(ignored ->
-                      connectWithRetry(downstream, upstreamConnector, state, attempt + 1));
+                      connectWithRetry(
+                          downstream, upstreamConnector, state, attempt + 1, reconnectAttempts));
             })
         .onErrorResume(
             GameplayBridgeTerminalCloseException.class,
@@ -265,19 +279,21 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
               }
               return closeDownstream(state, terminal.closeClassification());
             })
-        .onErrorResume(
-            transportError -> retryTransportFailure(downstream, upstreamConnector, state, attempt));
+        .onErrorResume(transportError ->
+            retryTransportFailure(
+                downstream, upstreamConnector, state, attempt, reconnectAttempts));
   }
 
   private Mono<Void> retryTransportFailure(
       WebSocketSession downstream,
       Function<WebSocketHandler, Mono<Void>> upstreamConnector,
       BridgeState state,
-      int attempt) {
+      int attempt,
+      int reconnectAttempts) {
     if (state.downstreamClosed.get()) {
       return Mono.empty();
     }
-    if (attempt >= properties.reconnectAttempts()) {
+    if (attempt >= reconnectAttempts) {
       try (RuntimeLoggingContext ignored = openLoggingContext(downstream)) {
         LOG.warn(
             "Gameplay upstream transport reconnect exhausted after {} attempts for downstream {}",
@@ -293,7 +309,8 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
           downstream.getId());
     }
     return Mono.delay(Duration.ofMillis(properties.reconnectDelayMs()))
-        .flatMap(ignored -> connectWithRetry(downstream, upstreamConnector, state, attempt + 1));
+        .flatMap(ignored ->
+            connectWithRetry(downstream, upstreamConnector, state, attempt + 1, reconnectAttempts));
   }
 
   private Mono<Void> bridgeUpstreamSession(
@@ -448,6 +465,23 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
 
   private static String firstNonBlank(String primary, String fallback) {
     return StringUtils.hasText(primary) ? primary : fallback;
+  }
+
+  /** The mode is Gateway-owned: every caller-sent value was removed before this one was set. */
+  private static boolean isFirstPartyWeb(WebSocketSession downstream) {
+    HttpHeaders headers = downstream.getHandshakeInfo().getHeaders();
+    return "first_party_web".equals(headers.getFirst(CONNECTION_MODE_HEADER))
+        && StringUtils.hasText(headers.getFirst(CONNECT_CONTEXT_HEADER));
+  }
+
+  /** Only the signed context: it already carries the target and the browser's address. */
+  private static HttpHeaders firstPartyHeaders(WebSocketSession downstream) {
+    HttpHeaders headers = new HttpHeaders();
+    headers.set(CONNECTION_MODE_HEADER, "first_party_web");
+    headers.set(
+        CONNECT_CONTEXT_HEADER,
+        downstream.getHandshakeInfo().getHeaders().getFirst(CONNECT_CONTEXT_HEADER));
+    return headers;
   }
 
   private HttpHeaders buildUpstreamHeaders(WebSocketSession downstream) {

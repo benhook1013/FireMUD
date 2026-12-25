@@ -546,6 +546,46 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
   }
 
   /**
+   * The same launched world from a browser: Account's sign-in and discovery behind the real
+   * Gateway, one connect token for one WebSocket, and Game Session's plain text answers. The
+   * stand-ins are those of the walk above, except that here the Gateway is the real application.
+   */
+  @Test
+  void aBrowserPlayerWalksThroughTheGatewayAndGoesOnOverTelnet() throws Exception {
+    try (var launch = new Composition(temporary, new LossyChannels())) {
+      var launched = launch.owner().launch(launch.claim, launch.request);
+      launch.assertCommitted(launched);
+      launch.restartGameSession();
+      launch.issuer.settleFirstWalkLaunch(launched);
+      try (var cluster = launch.cluster()) {
+        cluster.answerForGameDesign(launch.gameDesignAnswers.services());
+        cluster.withBrowser().start();
+        cluster.openIssuer();
+        var account = cluster.accounts().player(PASSWORD);
+        String world;
+        try (var browser = cluster.browser(account, PASSWORD)) {
+          world = browser.world();
+          browser.join();
+          assertThat(cluster.assign(UUID.randomUUID(), account.accountId())).isEqualTo(ASSIGNED);
+          var cookie = browser.connectCookie();
+          try (var player = browser.open(cookie)) {
+            assertThat(player.type("LOGIN")).startsWith("OK");
+            assertThat(player.type("PLAY " + world)).startsWith("OK");
+            assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
+            assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
+            assertThat(player.type("LOOK")).contains(SECOND_ROOM);
+            assertThat(browser.refusal(cookie)).isEqualTo("CONNECT_TOKEN_REPLAYED");
+            assertThat(player.type("LOGOUT")).startsWith("OK");
+          }
+        }
+        try (var telnet = playing(cluster, account, world, false)) {
+          assertThat(telnet.type("LOOK")).contains(SECOND_ROOM);
+        }
+      }
+    }
+  }
+
+  /**
    * Signs in and plays again until the region has passed from the stopped process to the new one.
    */
   private static OrdinaryFirstWalkCluster.Connection playing(

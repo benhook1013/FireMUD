@@ -7,9 +7,13 @@ export default defineConfig({
   server: {
     proxy: {
       '/api': 'http://localhost:8080',
+      '/ws/game': { target: 'http://localhost:8080', ws: true },
     },
   },
   build: {
     assetsDir: 'frontend-assets',
+    rolldownOptions: {
+      input: ['index.html', 'play.html'],
+    },
   },
 })

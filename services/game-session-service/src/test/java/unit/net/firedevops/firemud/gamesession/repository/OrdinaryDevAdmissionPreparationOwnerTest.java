@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec.Identity;
+import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
 import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
 import net.firedevops.firemud.gamesession.client.CanonicalPreseededActorRuntimeReferenceClient.RuntimeActorReference;
@@ -51,6 +52,41 @@ class OrdinaryDevAdmissionPreparationOwnerTest {
     var foreign = actor();
     when(foreign.matchesWorldRequest(any())).thenReturn(false);
     assertThatThrownBy(() -> OrdinaryDevPreseededPlacementRequest.build(target, foreign))
+        .isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
+  void theAssignedPlacementIsTheOnlyShapeAdmissionAccepts() {
+    when(target.characterCreationPolicy()).thenReturn("PRESEEDED_ONLY");
+    when(target.playableStateScope()).thenReturn("SHARED");
+    when(target.realmId()).thenReturn(UUID.randomUUID());
+    when(target.worldSlug()).thenReturn("world");
+    when(target.realmSlug()).thenReturn("production");
+    when(target.canonicalGameInstanceId()).thenReturn(UUID.randomUUID());
+    when(target.catalogRevision()).thenReturn(1L);
+    when(target.canonicalVersionId()).thenReturn(UUID.randomUUID());
+    var assigned =
+        PreseededActorAssignmentExpectedTarget.newBuilder()
+            .setCanonicalTenantUuid(target.canonicalTenantId().toString())
+            .setRealmUuid(target.realmId().toString())
+            .setWorldSlug("world")
+            .setRealmSlug("production")
+            .setGameInstanceId(target.canonicalGameInstanceId().toString())
+            .setCatalogRevision(1L)
+            .setCanonicalVersionUuid(target.canonicalVersionId().toString())
+            .setPlayableStateNamespaceUuid(target.playableStateNamespaceId().toString())
+            .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+            .setPublishedReleaseBundleRef("release")
+            .build();
+    var actor = actor();
+    when(actor.target()).thenReturn(assigned);
+    OrdinaryGameplayAdmissionOwner.requireOrdinaryPreseededPlacement(
+        target, OrdinaryDevPreseededPlacementRequest.build(target, actor));
+
+    when(actor.target()).thenReturn(assigned.toBuilder().setCatalogRevision(2L).build());
+    var stale = OrdinaryDevPreseededPlacementRequest.build(target, actor);
+    assertThatThrownBy(
+            () -> OrdinaryGameplayAdmissionOwner.requireOrdinaryPreseededPlacement(target, stale))
         .isInstanceOf(IllegalStateException.class);
   }
 

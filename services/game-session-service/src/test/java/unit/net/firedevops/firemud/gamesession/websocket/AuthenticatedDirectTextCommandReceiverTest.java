@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -72,7 +73,8 @@ class AuthenticatedDirectTextCommandReceiverTest {
     assertThat(result.commandResult().errorCode()).isEqualTo("UNAVAILABLE");
     assertThat(result.commandResult().errorMessage())
         .isEqualTo("Authenticated gameplay authority unavailable");
-    verifyNoInteractions(fixture.connection, fixture.lobby, fixture.selections);
+    verifyOnlyTransportRead(fixture.connection);
+    verifyNoInteractions(fixture.lobby, fixture.selections);
   }
 
   @Test
@@ -102,7 +104,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     assertThat(result.commandResult().errorCode()).isEqualTo("INVALID_ARGUMENT");
     assertThat(result.commandResult().errorMessage()).isEqualTo("Usage: LOGIN <email> <password>");
     verify(logins, never()).getIfAvailable();
-    verifyNoInteractions(connection);
+    verifyOnlyTransportRead(connection);
   }
 
   @Test
@@ -665,7 +667,8 @@ class AuthenticatedDirectTextCommandReceiverTest {
             new TextPlayerOutputRenderer(new PresentationProperties())
                 .renderAll(command, result.commandResult(), result.outputs()))
         .startsWith("ERROR INVALID_ARGUMENT Usage: " + command.type());
-    verifyNoInteractions(fixture.connection, fixture.lobby, fixture.selections);
+    verifyOnlyTransportRead(fixture.connection);
+    verifyNoInteractions(fixture.lobby, fixture.selections);
   }
 
   private static Stream<TextCommand> malformedCommands() {
@@ -768,6 +771,11 @@ class AuthenticatedDirectTextCommandReceiverTest {
           .isEqualTo("Authenticated gameplay authority unavailable");
       verifyNoInteractions(join.lobby);
     }
+  }
+
+  private static void verifyOnlyTransportRead(AuthenticatedDirectTextSessions.Connection value) {
+    verify(value, atLeast(0)).connectContext();
+    verifyNoMoreInteractions(value);
   }
 
   private Fixture fixture() {

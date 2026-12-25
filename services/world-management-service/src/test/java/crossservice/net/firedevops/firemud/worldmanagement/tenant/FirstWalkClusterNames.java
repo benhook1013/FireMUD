@@ -1,6 +1,8 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
 import io.lettuce.core.resource.DefaultClientResources;
+import io.netty.resolver.AddressResolverGroup;
+import io.netty.resolver.DefaultAddressResolverGroup;
 import io.netty.resolver.HostsFileEntriesResolver;
 import io.netty.resolver.dns.DnsAddressResolverGroup;
 import io.netty.resolver.dns.DnsNameResolverBuilder;
@@ -10,7 +12,10 @@ import java.net.spi.InetAddressResolver;
 import java.net.spi.InetAddressResolver.LookupPolicy;
 import java.net.spi.InetAddressResolverProvider;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
+import reactor.netty.http.HttpResources;
+import reactor.netty.tcp.TcpResources;
 
 /**
  * The names a {@code playable-dev} cluster would resolve, each on its own loopback address, because
@@ -27,6 +32,7 @@ public final class FirstWalkClusterNames extends InetAddressResolverProvider {
           "entity-management-service", "127.0.0.5",
           "world-management-service", "127.0.0.8",
           "game-design-service", "127.0.0.9",
+          "spring-cloud-gateway", "127.0.0.10",
           "redis-coord", "127.0.0.6",
           "redis-cache", "127.0.0.7");
 
@@ -50,6 +56,15 @@ public final class FirstWalkClusterNames extends InetAddressResolverProvider {
             host.endsWith(DOMAIN) && host.startsWith("redis-")
                 ? at(host, HOSTS.get(host.substring(0, host.length() - DOMAIN.length())))
                 : HostsFileEntriesResolver.DEFAULT.address(host, types));
+  }
+
+  /** Gateway's WebSocket client asks DNS too; this sends it to the JVM's names, given above. */
+  static void useForGateway() throws ReflectiveOperationException {
+    var resolver = TcpResources.class.getDeclaredField("defaultResolver");
+    resolver.setAccessible(true);
+    @SuppressWarnings("unchecked")
+    var current = (AtomicReference<AddressResolverGroup<?>>) resolver.get(HttpResources.get());
+    current.set(DefaultAddressResolverGroup.INSTANCE);
   }
 
   @Override

@@ -1,4 +1,4 @@
-package net.firedevops.firemud.gamesession.service;
+package net.firedevops.firemud.common.security;
 
 import io.grpc.CallOptions;
 import io.grpc.Channel;
@@ -27,7 +27,6 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.InvalidJwksException;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceUnavailableException;
-import net.firedevops.firemud.common.security.AccountPublicJwksReadCodec;
 import net.firedevops.firemud.common.security.AccountPublicJwksReadCodec.ReadResult;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
