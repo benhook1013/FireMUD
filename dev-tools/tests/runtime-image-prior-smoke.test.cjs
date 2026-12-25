@@ -77,6 +77,14 @@ test('a later pass wins over an earlier failure', async () => {
   assert.equal(got.failedRun, undefined);
 });
 
+test('the last transport to finish dates a run', async () => {
+  const got = await evaluate([run(1, 'failure'), run(3, 'success')], {
+    1: failedSmoke(1, '2026-12-23T01:10:00Z'),
+    3: [smoke(3, 'telnet', 'success', '2026-12-23T01:05:00Z'), smoke(3, 'websocket', 'success', '2026-12-23T01:20:00Z')],
+  });
+  assert.equal(got.failedRun, undefined);
+});
+
 test('one passed transport beside an unfinished one is not a verdict', async () => {
   const at = '2026-12-23T01:30:00Z';
   for (const other of [smoke(5, 'websocket', 'cancelled', at), smoke(5, 'websocket', 'failure', at, 'skipped')]) {
