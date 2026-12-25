@@ -1,6 +1,7 @@
 package net.firedevops.firemud.common.world;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -22,6 +23,7 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.WorldDraftTerminalReadEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
@@ -71,12 +73,32 @@ public record WorldPublishedStartLocationEvidence(
           .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
           .build();
 
+  private static final RecentlyDecoded<ByteBuffer, WorldPublishedStartLocationEvidence> RECENT =
+      new RecentlyDecoded<>();
+  private static final RecentlyDecoded<Relation, Boolean> RECENT_RELATIONS =
+      new RecentlyDecoded<>();
+  private static final RecentlyDecoded<WorldPublishedStartLocationEvidence, byte[]>
+      RECENT_CANONICAL_BYTES = new RecentlyDecoded<>();
+
+  /** The complete input of the relation check. */
+  private record Relation(
+      Request request, ByteBuffer receipt, ByteBuffer account, ByteBuffer applied) {}
+
   public WorldPublishedStartLocationEvidence {
     Objects.requireNonNull(request, "request");
     selectorReceiptBytes = bytes(selectorReceiptBytes, "selectorReceiptBytes");
     originalAccountBindingBytes = bytes(originalAccountBindingBytes, "originalAccountBindingBytes");
     appliedResultBytes = bytes(appliedResultBytes, "appliedResultBytes");
-    requireRelation(request, selectorReceiptBytes, originalAccountBindingBytes, appliedResultBytes);
+    byte[] receipt = selectorReceiptBytes;
+    byte[] account = originalAccountBindingBytes;
+    byte[] applied = appliedResultBytes;
+    RECENT_RELATIONS.get(
+        new Relation(
+            request, ByteBuffer.wrap(receipt), ByteBuffer.wrap(account), ByteBuffer.wrap(applied)),
+        () -> {
+          requireRelation(request, receipt, account, applied);
+          return true;
+        });
   }
 
   @Override
@@ -115,6 +137,10 @@ public record WorldPublishedStartLocationEvidence(
 
   /** Canonical, closed durable representation; this encoding does not authenticate World. */
   public byte[] canonicalBytes() {
+    return RECENT_CANONICAL_BYTES.get(this, this::encode).clone();
+  }
+
+  private byte[] encode() {
     Map<String, Object> value = new LinkedHashMap<>();
     value.put("schema", SCHEMA);
     value.put("request", requestJson(request));
@@ -137,6 +163,10 @@ public record WorldPublishedStartLocationEvidence(
    */
   public static WorldPublishedStartLocationEvidence fromStored(byte[] stored) {
     Objects.requireNonNull(stored, "stored");
+    return RecentlyDecoded.bytes(RECENT, stored, () -> decodeStored(stored));
+  }
+
+  private static WorldPublishedStartLocationEvidence decodeStored(byte[] stored) {
     try {
       JsonNode root = JSON.readTree(stored);
       requireFields(root, EVIDENCE_FIELDS, "published World selector evidence");

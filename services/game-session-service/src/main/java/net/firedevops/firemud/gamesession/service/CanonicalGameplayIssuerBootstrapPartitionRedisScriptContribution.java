@@ -11,7 +11,7 @@ public final class CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribut
   public static final String SCRIPT_ID = "game-session.issuer-bootstrap-partition-build.v1";
   public static final String RESOURCE_PATH =
       "redis/lua/game-session-issuer-bootstrap-partition-build.lua";
-  private static final String DESCRIPTOR_PATH =
+  public static final String DESCRIPTOR_PATH =
       "/redis/scripts/game-session-issuer-bootstrap-partition-build.json";
 
   @Override

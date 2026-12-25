@@ -266,6 +266,33 @@ class CommonSecurityAutoConfigurationTest {
         });
   }
 
+  @Test
+  void processLocalKeyIsDifferentInEveryProcess() {
+    var local = contextRunner.withPropertyValues("firemud.auth.jwt-process-local=true");
+    local.run(first -> {
+      String token = first.getBean(JwtUtil.class).generateToken("subject", Map.of());
+      assertThat(first.getBean(JwtUtil.class).parseToken(token)).isNotNull();
+      local.run(second ->
+          assertThatThrownBy(() -> second.getBean(JwtUtil.class).parseToken(token))
+              .isInstanceOf(SignatureException.class));
+    });
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "firemud.auth.jwt-secret=a-shared-secret-of-sufficient-length",
+        "firemud.auth.jwt-secret-path=/run/shared"
+      })
+  void processLocalKeyRefusesASharedSecret(String shared) {
+    contextRunner
+        .withPropertyValues("firemud.auth.jwt-process-local=true", shared)
+        .run(ctx ->
+            assertThat(ctx.getStartupFailure())
+                .hasRootCauseMessage(
+                    "firemud.auth.jwt-process-local does not accept a shared JWT secret"));
+  }
+
   private ApplicationContextRunner kindReceiverContext() {
     return contextRunner.withPropertyValues(
         "spring.application.name=account-service",

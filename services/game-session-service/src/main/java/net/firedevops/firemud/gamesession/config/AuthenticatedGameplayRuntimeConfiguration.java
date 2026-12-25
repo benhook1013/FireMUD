@@ -44,6 +44,7 @@ import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocation
 import net.firedevops.firemud.gamesession.service.CanonicalPlayerRouteReadService;
 import net.firedevops.firemud.gamesession.service.CanonicalRegionBootstrapAssignmentResolver;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupOwner;
+import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupSweep;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginContextRedisClient;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCoordinationQualification;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
@@ -500,6 +501,12 @@ public class AuthenticatedGameplayRuntimeConfiguration {
         Clock.systemUTC(),
         Duration.ofSeconds(3),
         verifier);
+  }
+
+  @Bean
+  InitialGameplayLoginCleanupSweep initialGameplayLoginCleanupSweep(
+      InitialGameplayLoginOwner logins) {
+    return new InitialGameplayLoginCleanupSweep(logins::resumeUnfinishedCleanup);
   }
 
   @Bean
