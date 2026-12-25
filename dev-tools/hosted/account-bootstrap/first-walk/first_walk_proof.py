@@ -14,6 +14,7 @@ TELNET_PORT, WEBSOCKET_PORT = 2323, 8080
 _ROOMS = (layout.START_ROOM, layout.FAR_ROOM)
 _DIRECTION = {layout.START_ROOM: "EAST", layout.FAR_ROOM: "WEST"}
 _OTHER = {layout.START_ROOM: layout.FAR_ROOM, layout.FAR_ROOM: layout.START_ROOM}
+_REGION_LEASE_SECONDS = 60
 _COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 _ROOM_LINE = re.compile(r"^Room: (.+?)(?: \(ID: [^)]*\))?$", re.MULTILINE)
 
@@ -103,13 +104,15 @@ def round_trip(player, password, *, expected=None):
 
 
 def walking_proof(cluster, keys, restart, *, first_walk, telnet=telnet_player,
-                  websocket=require_public_websocket_closed):
+                  websocket=require_public_websocket_closed, sleep=time.sleep):
     """There and back over Telnet, a restart of all services, then the player must still be in the forest."""
     password = keys.password("creator")
     with telnet(cluster, keys) as player:
         sessions = [round_trip(player, password, expected=layout.START_ROOM if first_walk else None)]
     sessions.append(websocket(cluster, keys))
     restart()
+    # The stopped Game Session's hold on the region is never given back early; PLAY is refused until it ends.
+    sleep(_REGION_LEASE_SECONDS)
     with telnet(cluster, keys) as player:
         player.enter(password)
         room = player.look()

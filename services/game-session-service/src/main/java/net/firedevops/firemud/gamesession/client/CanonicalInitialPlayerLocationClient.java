@@ -392,8 +392,10 @@ public final class CanonicalInitialPlayerLocationClient
       throw invalidResponse("Region response has an invalid World or runtime room identity");
     }
     requirePositivePrivateRuntimeRoomKey(placement.getPrivateRuntimeRoomKey());
-    if (Long.parseLong(placement.getPrivateRuntimeRoomKey())
-        != response.getObservedRuntimeRoomKey()) {
+    // Only a character of an authored world can have moved since its placement.
+    if (fixture
+        && Long.parseLong(placement.getPrivateRuntimeRoomKey())
+            != response.getObservedRuntimeRoomKey()) {
       throw invalidResponse("Region response changed the retained initial runtime room");
     }
 

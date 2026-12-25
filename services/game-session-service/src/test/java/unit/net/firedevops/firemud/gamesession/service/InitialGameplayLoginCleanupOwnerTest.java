@@ -188,12 +188,13 @@ class InitialGameplayLoginCleanupOwnerTest {
       assertThat(appender.list).hasSize(1);
       ILoggingEvent event = appender.list.getFirst();
       assertThat(event.getFormattedMessage())
-          .isEqualTo("Initial LOGIN cleanup operation=ABANDON_AND_RETIRE reason=" + reason)
+          .startsWith(
+              "Initial LOGIN cleanup operation=ABANDON_AND_RETIRE reason=" + reason + " causes=")
           .doesNotContain(
               sensitiveMessage,
               ORIGINAL.requestId().toString(),
               ORIGINAL.callerContextId().toString());
-      assertThat(event.getArgumentArray()).containsExactly(reason);
+      assertThat(event.getArgumentArray()).hasSize(2).startsWith(reason);
       assertThat(event.getThrowableProxy()).isNull();
       verify(fixture.journal).abandon(ORIGINAL);
       verifyNoInteractions(fixture.closure, fixture.account);

@@ -12,43 +12,55 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
 
 1. **Give WSL its memory.** In `%UserProfile%\.wslconfig` on Windows, then `wsl --shutdown` once:
 
-        [wsl2]
-        memory=10GB
-        swap=8GB
+   ```ini
+   [wsl2]
+   memory=10GB
+   swap=8GB
+   ```
 
 2. **Put the checkout on the commit to run**, with no uncommitted changes. All commands below start in the checkout.
 3. **Build the images first.** This is the same build as the installed PLAY proof, plus the image that writes Account's signing key. The base-image settings are explained at the top of `play-proof.sh`.
 
-        export FIREMUD_PLAY_BASE_IMAGE=ghcr.io/benhook1013/firemud-base@sha256:...
-        export FIREMUD_PLAY_BASE_SOURCE=<commit that built that base image>
-        head=$(git rev-parse HEAD)
-        bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build ~/.local/state/firemud-play-build
-        bash dev-tools/validation/run-locked-gradle.sh :account-jwt-materializer:installDist
-        docker buildx build --load --provenance=false --sbom=false --build-arg "BASE_IMAGE=$FIREMUD_PLAY_BASE_IMAGE" \
-            --label "net.firedevops.firemud.play.source=$head" --file k8s/account-jwt-materializer/Dockerfile \
-            --tag "firemud-account-jwt-materializer:$head" .
+   ```bash
+   export FIREMUD_PLAY_BASE_IMAGE=ghcr.io/benhook1013/firemud-base@sha256:...
+   export FIREMUD_PLAY_BASE_SOURCE=<commit that built that base image>
+   head=$(git rev-parse HEAD)
+   bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build ~/.local/state/firemud-play-build
+   bash dev-tools/validation/run-locked-gradle.sh :account-jwt-materializer:installDist
+   docker buildx build --load --provenance=false --sbom=false --build-arg "BASE_IMAGE=$FIREMUD_PLAY_BASE_IMAGE" \
+       --label "net.firedevops.firemud.play.source=$head" --file k8s/account-jwt-materializer/Dockerfile \
+       --tag "firemud-account-jwt-materializer:$head" .
+   ```
 
 4. **Stop Gradle, and don't start it again while the cluster runs.** Thirteen Pods and a Gradle build don't fit in 10 GB together.
 
-        ./gradlew --stop
+   ```bash
+   ./gradlew --stop
+   ```
 
 5. **Write your creator terms.** Creating a world records that you, as its creator, accepted the operator's terms. The tool never supplies wording. Put the exact text to show in one file and the facts about it in another:
 
-        {"operatorLegalIdentity": "...", "operatorIdentityVersion": 1, "effectiveAt": "2026-01-31T00:00:00Z",
-         "publicationEvidenceReference": "...", "noticeEvidenceReference": "...", "adultStatement": "...",
-         "adultStatementPolicyReference": "...", "adultStatementPolicyVersion": 1}
+   ```json
+   {"operatorLegalIdentity": "...", "operatorIdentityVersion": 1, "effectiveAt": "2026-01-31T00:00:00Z",
+    "publicationEvidenceReference": "...", "noticeEvidenceReference": "...", "adultStatement": "...",
+    "adultStatementPolicyReference": "...", "adultStatementPolicyVersion": 1}
+   ```
 
    `effectiveAt` must be in the past. The two evidence references say where you published the text and where you gave notice of it. Account keeps both files for good at its first start, so check them now.
 6. **Install.** The folder holds every key, so keep it private and outside any checkout. Keep its path short: a Unix socket in it may have at most 107 characters.
 
-        python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py install \
-            --folder ~/.local/state/firemud-first-walk --kind ~/.local/state/firemud-gameplay/installed-smoke/bin/kind-0.33.0 \
-            --creator-terms ~/creator-terms.json --creator-terms-document ~/creator-terms.txt
+   ```bash
+   python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py install \
+       --folder ~/.local/state/firemud-first-walk --kind ~/.local/state/firemud-gameplay/installed-smoke/bin/kind-0.33.0 \
+       --creator-terms ~/creator-terms.json --creator-terms-document ~/creator-terms.txt
+   ```
 
    It stops at `creator-terms` and shows the terms as Account installed them. If you accept them, run it again with `--accept-creator-terms`; the other options are no longer needed:
 
-        python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py install \
-            --folder ~/.local/state/firemud-first-walk --accept-creator-terms
+   ```bash
+   python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py install \
+       --folder ~/.local/state/firemud-first-walk --accept-creator-terms
+   ```
 
 **Time.** Nobody has measured it. Expect the image build to take well over half an hour on this PC, and the installation another half hour or so. The step `signer` alone takes about 6 minutes, of which 5 are a fixed wait. Don't stop the tool or the PC during `signer`: its plan works for only 5 minutes and is made once.
 
@@ -57,7 +69,7 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
 **Afterwards**, each with `--folder ~/.local/state/firemud-first-walk`:
 
 | Command | Use |
-|---|---|
+| --- | --- |
 | `status` | Shows each step and World's registration. |
 | `walk` | Repeats the walking proof. |
 | `restart-services` | Stops and starts all services on the same data. |
@@ -66,8 +78,10 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
 
 **Logs.** The tool prints one line per step and one reason when it stops. For a service's own log:
 
-        kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind-firemud-playable-dev \
-            --namespace playable-dev logs deployment/account-service --container account-service
+```bash
+kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind-firemud-playable-dev \
+    --namespace playable-dev logs deployment/account-service --container account-service
+```
 
 Use `get pods` in place of `logs ...` for an overview. Only read this way; don't change anything by hand.
 
@@ -79,7 +93,7 @@ Use `get pods` in place of `logs ...` for an overview. Only read this way; don't
 - **First human.** Account's own registration code creates the account. Its email stays unverified and the tool claims nothing else: only sign-in by emailed code needs a verified address, and this walk signs in with a password.
 - **Coordination binding.** Account trusts one exact Redis process while it creates a tenant. After a Redis restart the tool writes a higher fence, under the database lock that Account holds during such a creation.
 - **Character.** You choose nothing: Account records your order for the preseeded character and Game Session carries it out.
-- **Walk.** Telnet over TLS: LOGIN, WORLDS, REALMS, JOIN, PLAY, LOOK, MOVE EAST, LOOK, MOVE WEST, LOOK, once more to the forest, LOGOUT. Then all services restart and the player must still be in the forest. The public WebSocket is closed until connect tokens exist ([ADR 0029](../../../../design/architecture/decisions/adr-0029-single-use-gameplay-connect-token-carriage.md)), so the proof checks that it is refused.
+- **Walk.** Telnet over TLS: LOGIN, WORLDS, REALMS, JOIN, PLAY, LOOK, MOVE EAST, LOOK, MOVE WEST, LOOK, once more to the forest, LOGOUT. Then all services restart, the tool waits 60 seconds for the stopped Game Session's hold on the region to end, and the player must still be in the forest. The public WebSocket is closed until connect tokens exist ([ADR 0029](../../../../design/architecture/decisions/adr-0029-single-use-gameplay-connect-token-carriage.md)), so the proof checks that it is refused.
 - **Only changer.** One lock per folder. Don't change the namespace by hand while an installation exists.
 - **Revoke first.** Every cluster change first revokes World's current registration and reads that back. If World still serves the old one, nothing is changed. Only a new observation, registered as a new artifact, restores it. Starting Gateway and TCP Proxy counts as a change too.
 - **No blind retries.** Operation IDs are written down before use. A lost reply is read back, or the same operation ID is repeated where its owner defines that as the exact retry. A launch claim that was never used is replaced only after its 30 seconds are over and Game Session shows no attempt for it.
@@ -99,4 +113,4 @@ Run the tests with `python3 dev-tools/hosted/account-bootstrap/test-first-walk-i
 
 **Not proven, needs the real cluster:** Kind creation and the node folder mounts, image import, the migration Pods and V31 itself, service start with these Secrets, network policy and Kubernetes API access, the whole signer sequence, whether World accepts a live artifact, whether the INITIAL signer answers inside its 10 seconds, every operator phase, the launch, the assignment, the player connection and the restart.
 
-**Known gaps:** services connect to PostgreSQL without checking its certificate, because their JDBC settings have no option for it. Each service has its own cache-Redis login, but those logins are not limited to their own keys. The registration records `automation-runtime` and `plugin-store` as unproven gaps with their writer off; that rests on the deployed settings, not on a check of their code.
+**Known gaps:** the `assignment` step can't succeed yet. It assigns the character to the creator before any JOIN, while Account requires a joined member who may play; the creator's own membership doesn't allow play and JOIN doesn't change that. Who plays the character is an open decision. The INITIAL signer answers for one account only, so a second player can't enter. Services connect to PostgreSQL without checking its certificate, because their JDBC settings have no option for it. Each service has its own cache-Redis login, but those logins are not limited to their own keys. The registration records `automation-runtime` and `plugin-store` as unproven gaps with their writer off; that rests on the deployed settings, not on a check of their code.

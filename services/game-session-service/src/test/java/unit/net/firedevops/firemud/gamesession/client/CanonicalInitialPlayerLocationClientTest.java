@@ -527,12 +527,17 @@ class CanonicalInitialPlayerLocationClientTest {
     assertThatThrownBy(() -> client.readInitialPlayerLocationRegion(request))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("request_digest is not prefixed");
+  }
 
-    when(stub.readInitialPlayerLocationRegion(request))
-        .thenReturn(regionResponse(request).toBuilder().setObservedRuntimeRoomKey(9183L).build());
-    assertThatThrownBy(() -> client.readInitialPlayerLocationRegion(request))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessageContaining("changed the retained initial runtime room");
+  @Test
+  void acceptsTheRegionOfTheRoomThatThePlayerHasMovedTo() throws Exception {
+    var request = request();
+    var stub = mockStub();
+    var client = clientWithStub(stub);
+    var moved = regionResponse(request).toBuilder().setObservedRuntimeRoomKey(9183L).build();
+    when(stub.readInitialPlayerLocationRegion(request)).thenReturn(moved);
+
+    assertThat(client.readInitialPlayerLocationRegion(request)).isEqualTo(moved);
   }
 
   @Test

@@ -212,7 +212,7 @@ class InstallKeys:
                 login_acl("account_coord_app", self._hash("coord/account_coord_app")) + " +info",
                 game_session + " +info" + game_session_selectors(
                     initial_account_barrier=True, original_new_provisional=True, original_new_final=True,
-                    admission_ended=True),
+                    admission_ended=True, movement=True),
                 replica_acl_user(self._hash("coord/coord_replica")),
             ]
         if not migration:

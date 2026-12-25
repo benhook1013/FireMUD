@@ -8,10 +8,11 @@ import org.springframework.context.annotation.Profile;
 /**
  * Default-off registration that lets PLAY use the ordinary first-walk owners. When selected,
  * startup fails unless the composed {@link OrdinaryFirstWalkAdmission} is supplied; there is no
- * fallback to an installed fixture.
+ * fallback to an installed fixture. The {@code playable-dev} Pods run with the {@code prod}
+ * profile; the composition itself exists only in that namespace with the first walk switched on.
  */
 @Configuration(proxyBeanMethods = false)
-@Profile("!installed-play-kind & !prod & !production")
+@Profile("!installed-play-kind")
 @ConditionalOnProperty(
     name = {
       "firemud.game-session.authenticated-gameplay.enabled",

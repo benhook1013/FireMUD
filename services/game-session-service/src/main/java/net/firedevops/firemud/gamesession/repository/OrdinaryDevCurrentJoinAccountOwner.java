@@ -11,9 +11,13 @@ import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitleme
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Account's entitlement and INITIAL barrier for the player of one still current JOIN. */
 final class OrdinaryDevCurrentJoinAccountOwner {
+  private static final Logger logger =
+      LoggerFactory.getLogger(OrdinaryDevCurrentJoinAccountOwner.class);
   private static final long OBSERVATION_SECONDS = 15;
 
   private final AccountPlayerAdmissionEntitlementClient entitlements;
@@ -70,6 +74,9 @@ final class OrdinaryDevCurrentJoinAccountOwner {
               target.playableStateNamespaceId());
     }
     if (!(proof instanceof CanonicalGameplayAccountInitialOpenProof.CurrentOpen)) {
+      if (proof instanceof CanonicalGameplayAccountInitialOpenProof.Refused refused) {
+        logger.warn("INITIAL Account barrier refused reason={}", refused.reason());
+      }
       throw new IllegalStateException("The player's INITIAL Account barrier is not OPEN");
     }
   }

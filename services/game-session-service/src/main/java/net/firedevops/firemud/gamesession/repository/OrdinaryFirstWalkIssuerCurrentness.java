@@ -15,12 +15,15 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec.Identity;
 import net.firedevops.firemud.common.world.FirstWalkIssuerCohortSourceCodec;
 import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayAccountInitialBarrierRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribution;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.JsonNode;
 
@@ -37,8 +40,13 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
   private static final String COORDINATION_USER = "gamesession_coord_app";
   private static final int COMMAND_TIMEOUT_MILLIS = 1_000;
 
+  private static final Logger LOG =
+      LoggerFactory.getLogger(OrdinaryFirstWalkIssuerCurrentness.class);
+
   private final CohortSource world;
   private final PinnedRedisClient redis;
+  private final AtomicReference<StatefulRedisConnection<byte[], byte[]>> live =
+      new AtomicReference<>();
   private final Path podUid;
   private final Map<String, Script> packagedScripts;
 
@@ -101,7 +109,7 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
     var result =
         world.read(
             new FirstWalkIssuerCohortSourceCodec.Request(UUID.randomUUID(), expected), deadline);
-    if (!expected.equals(result.request().identity())) throw unavailable();
+    if (!expected.equals(result.request().identity())) throw differs("REGISTRATION");
     JsonNode cohort = result.cohort();
     requireOwnPackageAndPod(cohort);
     requireActive(deadline, budget);
@@ -117,15 +125,17 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
   private void requireOwnPackageAndPod(JsonNode cohort) {
     try (var stream = Files.newInputStream(podUid)) {
       var own = new String(stream.readNBytes(129), StandardCharsets.US_ASCII).strip();
-      if (!own.equals(cohort.get("gameSession").get("podUid").textValue())) throw unavailable();
+      if (!own.equals(cohort.get("gameSession").get("podUid").textValue())) {
+        throw differs("GAME_SESSION_POD");
+      }
     } catch (IOException unreadable) {
-      throw unavailable();
+      throw differs("GAME_SESSION_POD_FILE");
     }
     packagedScripts.forEach((field, script) -> {
       var registered = cohort.get(field);
       if (!script.descriptorSha256().equals(registered.get("descriptorSha256").textValue())
           || !script.scriptSha256().equals(registered.get("scriptSha256").textValue())) {
-        throw unavailable();
+        throw differs(field);
       }
     });
   }
@@ -134,13 +144,12 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
       JsonNode registered,
       Deadline deadline,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    var connection =
-        budget == null
-            ? redis.connect(ByteArrayCodec.INSTANCE)
-            : CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(redis, budget);
+    var connection = live(budget);
     try {
       var commands = connection.async();
-      if (!COORDINATION_USER.equals(await(commands.aclWhoami(), deadline))) throw unavailable();
+      if (!COORDINATION_USER.equals(await(commands.aclWhoami(), deadline))) {
+        throw differs("REDIS_USER");
+      }
       var server =
           await(commands.info("server"), deadline)
               .lines()
@@ -152,20 +161,46 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
       if (!registered.get("runId").textValue().equals(server.get("run_id"))
           || !registered.get("redisBuildId").textValue().equals(server.get("redis_build_id"))
           || !registered.get("redisVersion").textValue().equals(server.get("redis_version"))) {
-        throw unavailable();
+        throw differs("REDIS_RUN_OR_BUILD");
       }
-    } finally {
-      close(connection, budget);
+    } catch (RuntimeException unproven) {
+      // A caller that ran out of its own time says nothing about the shared connection.
+      if (!deadline.isExpired()) discard(connection);
+      throw unproven;
     }
   }
 
-  private static void close(
-      StatefulRedisConnection<byte[], byte[]> connection,
+  /**
+   * One connection answers every check: PLAY makes well over a hundred, and a TLS handshake for
+   * each took most of FINAL's five seconds. It cannot hide a change, because every check still asks
+   * the server for its run ID and this client never reconnects by itself.
+   */
+  private StatefulRedisConnection<byte[], byte[]> live(
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    if (budget == null) connection.close();
-    else
-      budget.awaitAsyncClose(
-          CanonicalGameplayOriginalNewCapacityExecutionBudget.startRedisClose(connection));
+    var known = live.get();
+    if (known != null) {
+      if (known.isOpen()) return known;
+      discard(known);
+    }
+    var opened =
+        budget == null
+            ? redis.connect(ByteArrayCodec.INSTANCE)
+            : CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(redis, budget);
+    while (!live.compareAndSet(null, opened)) {
+      var first = live.get();
+      if (first == null) continue;
+      if (first.isOpen()) {
+        opened.closeAsync();
+        return first;
+      }
+      discard(first);
+    }
+    return opened;
+  }
+
+  private void discard(StatefulRedisConnection<byte[], byte[]> connection) {
+    live.compareAndSet(connection, null);
+    connection.closeAsync();
   }
 
   private static <T> T await(RedisFuture<T> pending, Deadline deadline) {
@@ -177,7 +212,7 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
       Thread.currentThread().interrupt();
       throw unavailable();
     } catch (ExecutionException | TimeoutException failure) {
-      throw unavailable();
+      throw differs("REDIS_UNAVAILABLE");
     }
   }
 
@@ -201,6 +236,12 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
     } catch (IOException unreadable) {
       throw unavailable();
     }
+  }
+
+  /** Names the failed comparison for the operator, without either value. */
+  private static IllegalStateException differs(String what) {
+    LOG.warn("Game Session differs from World's current first-walk registration: {}", what);
+    return unavailable();
   }
 
   private static IllegalStateException unavailable() {

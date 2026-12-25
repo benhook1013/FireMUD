@@ -186,6 +186,7 @@ final class OrdinaryDevProvisionalAdmissionOwner {
     requireCurrent(join, login, current, target, registration, deadline);
     new CanonicalGameplayOriginalNewCandidateRedisOwner(redis, candidateScripts, inventory, tags)
         .installOnce(decision);
+    CanonicalGameplayCapacityEvidenceBudget.establishFirstWalk(sql, identity.tenantId());
     requireCurrent(join, login, current, target, registration, deadline);
     new CanonicalGameplayAccountMemberRepairOwner(sql, redis, accountMemberScripts)
         .repair(decision.bindingDecisionId());

@@ -250,7 +250,12 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
       assertThat(fixture.initialTargetPostimage()).isEqualTo(retained);
       assertThat(physical.connection.sync().exists(key)).isZero();
       org.mockito.Mockito.verify(repository).recordDispatchPossible(any(), any());
-      assertThat(appender.list).hasSize(1);
+      assertThat(appender.list)
+          .extracting(ILoggingEvent::getFormattedMessage)
+          .hasSize(3)
+          .noneMatch(message -> message.contains(sensitiveMessage));
+      assertThat(appender.list.subList(1, 3))
+          .allMatch(refusal -> refusal.getFormattedMessage().contains("REMOTE_OUTCOME_UNCERTAIN"));
       ILoggingEvent event = appender.list.getFirst();
       assertThat(event.getLevel()).isEqualTo(Level.WARN);
       assertThat(event.getFormattedMessage())

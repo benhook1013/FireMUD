@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service.session;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.ManagedChannel;
 import java.util.Arrays;
@@ -14,6 +15,7 @@ import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.DevOperatorTerminal;
 import net.firedevops.firemud.common.authoring.OrdinaryDevPreseededAssignmentWire;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRefusal;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
@@ -24,6 +26,7 @@ import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.FirstWalkLaunchReceiptReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.ReadFirstWalkLaunchReceiptRequest;
 import net.firedevops.firemud.gamesession.v1.ReadFirstWalkLaunchReceiptResponse;
+import net.firedevops.firemud.gamesession.v1.ResolveExpiredFirstWalkLaunchRequest;
 
 /** Only real authenticated target-owner readback can produce a terminal for settlement. */
 final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthority.TargetReadback {
@@ -76,16 +79,46 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
     }
   }
 
-  /** Entity records the decision in its own transaction; the caller still reads it back. */
+  /** The target records the decision in its own transaction; the caller still reads it back. */
   @Override
-  public void resolveExpiredAssignment(
-      DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest) {
-    var original = assignment(grant.action(), canonicalRequest, ownerRequest);
-    OrdinaryDevPreseededAssignmentWire.terminal(
-        grant,
-        canonicalRequest,
-        original,
-        entity.withDeadlineAfter(10, TimeUnit.SECONDS).resolveExpiredAssignment(original));
+  public void resolveExpired(DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest) {
+    var action = grant.action();
+    switch (action.kind()) {
+      case CREATE_DRAFT -> {
+        var original = draft(action, canonicalRequest, ownerRequest);
+        UUID id = UUID.randomUUID();
+        draftOutcome(
+            grant,
+            DevInitialDraftCreationGrpcCodec.verifyOutcome(
+                id,
+                original,
+                gds.withDeadlineAfter(10, TimeUnit.SECONDS)
+                    .resolveExpiredInitialDraft(
+                        DevInitialDraftCreationGrpcCodec.request(id, original))));
+      }
+      case ASSIGN_PRESEEDED -> {
+        var original = assignment(action, canonicalRequest, ownerRequest);
+        OrdinaryDevPreseededAssignmentWire.terminal(
+            grant,
+            canonicalRequest,
+            original,
+            entity.withDeadlineAfter(10, TimeUnit.SECONDS).resolveExpiredAssignment(original));
+      }
+      case LAUNCH_FIRST_WALK -> {
+        var original = launch(action, canonicalRequest, ownerRequest);
+        launchTerminal(
+            grant,
+            original,
+            launches
+                .withDeadlineAfter(10, TimeUnit.SECONDS)
+                .resolveExpiredFirstWalkLaunch(
+                    ResolveExpiredFirstWalkLaunchRequest.newBuilder()
+                        .setSchemaVersion(1)
+                        .setCanonicalRefusal(
+                            ByteString.copyFrom(launchRefusal(grant, original).canonicalBytes()))
+                        .build()));
+      }
+    }
   }
 
   /**
@@ -103,13 +136,8 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
         var response =
             gds.withDeadlineAfter(4, TimeUnit.SECONDS)
                 .readInitialDraftOutcome(DevInitialDraftCreationGrpcCodec.request(id, original));
-        var outcome = DevInitialDraftCreationGrpcCodec.verifyOutcome(id, original, response);
-        if (!grant.digest().equals(outcome.originalGrantDigest())
-            || (outcome instanceof DevInitialDraftOutcome.Refused refused
-                && refused.expiredGrantEpochMillis() != grant.validBeforeEpochMillis())) {
-          throw invalid();
-        }
-        yield new DevOperatorTerminal(action, outcome.outcome(), outcome.canonicalBytes());
+        yield draftOutcome(
+            grant, DevInitialDraftCreationGrpcCodec.verifyOutcome(id, original, response));
       }
       case ASSIGN_PRESEEDED -> {
         var original = assignment(action, canonicalRequest, ownerRequest);
@@ -129,8 +157,7 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
                         .setOperatorOperationId(original.operatorOperationId().toString())
                         .setRequestDigest(original.digest())
                         .build());
-        yield new DevOperatorTerminal(
-            action, DevOperatorCustody.Outcome.COMMITTED, launchReceipt(original, response));
+        yield launchTerminal(grant, original, response);
       }
     };
   }
@@ -147,17 +174,48 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
     return request;
   }
 
-  static byte[] launchReceipt(
-      OrdinaryFirstWalkLaunchRequest original, ReadFirstWalkLaunchReceiptResponse response) {
+  private static DevOperatorTerminal draftOutcome(
+      DevOperatorGrant grant, DevInitialDraftOutcome outcome) {
+    if (!grant.digest().equals(outcome.originalGrantDigest())
+        || (outcome instanceof DevInitialDraftOutcome.Refused refused
+            && refused.expiredGrantEpochMillis() != grant.validBeforeEpochMillis())) {
+      throw invalid();
+    }
+    return new DevOperatorTerminal(grant.action(), outcome.outcome(), outcome.canonicalBytes());
+  }
+
+  private static OrdinaryFirstWalkLaunchRefusal launchRefusal(
+      DevOperatorGrant grant, OrdinaryFirstWalkLaunchRequest original) {
+    return new OrdinaryFirstWalkLaunchRefusal(
+        original.operatorOperationId(),
+        original.digest(),
+        grant.digest(),
+        grant.validBeforeEpochMillis());
+  }
+
+  static DevOperatorTerminal launchTerminal(
+      DevOperatorGrant grant,
+      OrdinaryFirstWalkLaunchRequest original,
+      ReadFirstWalkLaunchReceiptResponse response) {
     String operation = original.operatorOperationId().toString();
     if (response.getSchemaVersion() != 1
         || !response.getUnknownFields().asMap().isEmpty()
-        || !operation.equals(response.getOperatorOperationId())) throw invalid();
+        || !operation.equals(response.getOperatorOperationId())
+        || response.getCanonicalLaunchReceipt().isEmpty()
+            == response.getCanonicalRefusal().isEmpty()) throw invalid();
+    if (!response.getCanonicalRefusal().isEmpty()) {
+      var refusal =
+          OrdinaryFirstWalkLaunchRefusal.decode(response.getCanonicalRefusal().toByteArray());
+      if (!refusal.equals(launchRefusal(grant, original))) throw invalid();
+      return new DevOperatorTerminal(
+          grant.action(), DevOperatorCustody.Outcome.NOT_APPLIED, refusal.canonicalBytes());
+    }
     var receipt =
         OrdinaryFirstWalkLaunchResult.decode(response.getCanonicalLaunchReceipt().toByteArray());
     if (!original.operatorOperationId().equals(receipt.operatorOperationId())
         || !original.digest().equals(receipt.requestDigest())) throw invalid();
-    return receipt.canonicalBytes();
+    return new DevOperatorTerminal(
+        grant.action(), DevOperatorCustody.Outcome.COMMITTED, receipt.canonicalBytes());
   }
 
   private static DevInitialDraftCreationRequest draft(

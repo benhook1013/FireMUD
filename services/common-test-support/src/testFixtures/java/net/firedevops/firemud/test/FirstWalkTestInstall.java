@@ -42,11 +42,17 @@ public final class FirstWalkTestInstall {
     var pki =
         LoopbackMtlsTestPki.createInProcess(
             "first-walk-workload-ca", identities.toArray(LoopbackMtlsTestPki.IdentitySpec[]::new));
+    return create(directory, pki, "server");
+  }
+
+  /** One service of an installation whose workloads share one CA; the alias names its identity. */
+  public static FirstWalkTestInstall create(
+      Path directory, LoopbackMtlsTestPki.Pki pki, String alias) throws Exception {
     var install =
         new FirstWalkTestInstall(Files.createDirectories(directory.resolve("mount")), pki);
     var workload =
         pki.clientProperties(
-            Files.createDirectories(directory.resolve("workload")), pki.identity("server"));
+            Files.createDirectories(directory.resolve("workload")), pki.identity(alias));
     var operator =
         LoopbackMtlsTestPki.createInProcess(
             "FireMUD playable-dev installation operator CA",

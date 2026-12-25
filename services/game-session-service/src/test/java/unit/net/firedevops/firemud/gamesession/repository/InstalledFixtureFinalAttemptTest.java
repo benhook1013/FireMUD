@@ -10,6 +10,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
@@ -87,7 +88,7 @@ class InstalledFixtureFinalAttemptTest {
   void loggedCausesNameTypesAndFramesWithoutMessages() {
     var failure = new IllegalStateException("secret", new IllegalArgumentException("token"));
 
-    assertThat(InstalledFixtureFinalAttempt.causes(failure))
+    assertThat(FailureCauses.of(failure))
         .contains("IllegalStateException@InstalledFixtureFinalAttemptTest:")
         .contains("IllegalArgumentException@InstalledFixtureFinalAttemptTest:")
         .doesNotContain("secret", "token");

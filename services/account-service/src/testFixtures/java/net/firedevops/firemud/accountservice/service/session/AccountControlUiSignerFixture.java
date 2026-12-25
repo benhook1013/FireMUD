@@ -69,30 +69,12 @@ import tools.jackson.databind.json.JsonMapper;
  * stipulated test inputs.
  */
 final class AccountControlUiSignerFixture {
-  private static final Binding BINDING =
-      new Binding(
-          "prod",
-          "prod-cluster-1",
-          "firemud-prod",
-          CustodyMode.INTERIM_ACCOUNT_ONLY_MOUNTED_FALLBACK);
   private static final String CLUSTER_UID = "11111111-1111-4111-8111-111111111111";
   private static final String NAMESPACE_UID = "22222222-2222-4222-8222-222222222222";
   private static final String SECRET_UID = "33333333-3333-4333-8333-333333333333";
   private static final String CONFIG_MAP_UID = "44444444-4444-4444-8444-444444444444";
   private static final String TRUST_REVISION = "trust-r1";
-  private static final String MATERIALIZER_URI =
-      "spiffe://firemud/ns/firemud-prod/sa/jwt-signer-materializer";
   private static final List<String> MATERIALIZER_PINS = List.of("c".repeat(64));
-  private static final String TRUST_DIGEST =
-      AccountJwtSignerMaterializerTrustBinding.computeBindingDigest(
-          TRUST_REVISION,
-          BINDING.environmentId(),
-          BINDING.clusterId(),
-          BINDING.namespace(),
-          CLUSTER_UID,
-          NAMESPACE_UID,
-          MATERIALIZER_URI,
-          MATERIALIZER_PINS);
   private static final String API_DIGEST = "b".repeat(64), API_REVISION = "api-r1";
   private static final JsonMapper JSON = JsonMapper.builder().build();
 
@@ -115,6 +97,8 @@ final class AccountControlUiSignerFixture {
   final AccountJwtSignerMaterializationService materializer;
   final AccountControlUiSignerOwner signer;
   private final Clock clock;
+  private final Binding binding;
+  private final String materializerUri;
 
   AccountControlUiSignerFixture(AccountControlUiOwnerSourcesFixture fixture, Path root)
       throws Exception {
@@ -125,6 +109,13 @@ final class AccountControlUiSignerFixture {
       throws Exception {
     f = fixture;
     this.clock = Objects.requireNonNull(clock, "clock");
+    // A first-walk installation reads this signer from the same namespace as its workloads.
+    var target = fixture.creationEvidence.targetNamespace();
+    var namespace = "playable-dev".equals(target) ? target : "firemud-prod";
+    binding =
+        new Binding(
+            "prod", "prod-cluster-1", namespace, CustodyMode.INTERIM_ACCOUNT_ONLY_MOUNTED_FALLBACK);
+    materializerUri = uri("jwt-signer-materializer");
     privateRoot = Files.createDirectories(root.resolve("private"));
     publicRoot = Files.createDirectories(root.resolve("public"));
     desired = new AccountJwtSignerDesiredStateRepository(f.dsl);
@@ -135,32 +126,32 @@ final class AccountControlUiSignerFixture {
         .thenReturn(
             new AccountJwtJwksApiBinding.ParsedBinding(
                 API_REVISION,
-                BINDING.environmentId(),
-                BINDING.clusterId(),
+                binding.environmentId(),
+                binding.clusterId(),
                 URI.create("https://kubernetes.default.svc:6443/"),
                 "kubernetes.default.svc",
                 root.resolve("test-only-ca"),
                 "d".repeat(64),
                 root.resolve("test-only-bearer"),
-                BINDING.namespace(),
+                binding.namespace(),
                 CLUSTER_UID,
                 NAMESPACE_UID,
-                "system:serviceaccount:firemud-prod:account-service",
+                "system:serviceaccount:" + binding.namespace() + ":account-service",
                 API_DIGEST));
     when(client.identity())
         .thenReturn(
             new AccountJwtJwksConfigMapClient.BindingIdentity(
                 API_DIGEST,
                 API_REVISION,
-                BINDING.environmentId(),
-                BINDING.clusterId(),
-                BINDING.namespace(),
+                binding.environmentId(),
+                binding.clusterId(),
+                binding.namespace(),
                 CLUSTER_UID,
                 NAMESPACE_UID,
                 "https://kubernetes.default.svc:6443/",
                 "kubernetes.default.svc",
                 "d".repeat(64),
-                "system:serviceaccount:firemud-prod:account-service"));
+                "system:serviceaccount:" + binding.namespace() + ":account-service"));
     when(client.observe()).thenAnswer(ignored -> configMap.get());
     when(client.publish(any(), any()))
         .thenAnswer(call -> publish(call.getArgument(0), call.getArgument(1)));
@@ -229,7 +220,7 @@ final class AccountControlUiSignerFixture {
     prepareInitialGeneration();
     assertThatThrownBy(() ->
             f.tx(() ->
-                desired.readCurrentCommittedSigner(BINDING, trust(), API_DIGEST, API_REVISION)))
+                desired.readCurrentCommittedSigner(binding, trust(), API_DIGEST, API_REVISION)))
         .isInstanceOf(AccountJwtSignerDesiredStateRepository.QuarantinedStateException.class)
         .hasMessage("Account durable and published active signer fences disagree");
   }
@@ -248,7 +239,7 @@ final class AccountControlUiSignerFixture {
               materializer.getCurrentGenerationRequest(
                   GetCurrentGenerationRequestRequest.newBuilder().setSchemaVersion(1).build(),
                   out));
-      var request = f.tx(() -> desired.readCurrentGenerationRequest(BINDING, trust()));
+      var request = f.tx(() -> desired.readCurrentGenerationRequest(binding, trust()));
       GetCurrentGenerationRequestResponse observed =
           rpc(out ->
               materializer.recordSecretObservation(
@@ -275,7 +266,7 @@ final class AccountControlUiSignerFixture {
                       .setPublicJwkJson(publicKey.json())
                       .build(),
                   out));
-      var result = f.tx(() -> desired.readCurrentGenerationResult(BINDING, trust()));
+      var result = f.tx(() -> desired.readCurrentGenerationResult(binding, trust()));
       assertThat(recorded.getOperationId()).isEqualTo(result.operationId().toString());
       assertThat(recorded.getOperationDigest()).isEqualTo(result.operationDigest());
       assertThat(recorded.getGenerationRequestDigest()).isEqualTo(result.generationRequestDigest());
@@ -302,20 +293,20 @@ final class AccountControlUiSignerFixture {
       authenticated
           .when(AccountJwtSignerMaterializerTlsInterceptor::authenticatedBinding)
           .thenReturn(materializerBinding());
-      var context = f.tx(() -> readiness.readCurrentInventoryObservationContext(BINDING, trust()));
+      var context = f.tx(() -> readiness.readCurrentInventoryObservationContext(binding, trust()));
       var plannedAt = now().minusSeconds(300);
       var planned = completeInventorySnapshot(plannedAt, context);
-      var plan = f.tx(() -> readiness.planCurrent(BINDING, trust(), plannedAt, planned));
-      var harnessUri = "spiffe://firemud/ns/firemud-prod/sa/account-jwt-readiness-harness";
+      var plan = f.tx(() -> readiness.planCurrent(binding, trust(), plannedAt, planned));
+      var harnessUri = uri("account-jwt-readiness-harness");
       var harnessPin = "e".repeat(64);
       long validUntil = now().plusSeconds(3600).getEpochSecond();
       String readinessDigest =
           net.firedevops.firemud.accountservice.config.AccountJwtReadinessTrustBinding
               .computeBindingDigest(
                   "test-readiness-r1",
-                  BINDING.environmentId(),
-                  BINDING.clusterId(),
-                  BINDING.namespace(),
+                  binding.environmentId(),
+                  binding.clusterId(),
+                  binding.namespace(),
                   CLUSTER_UID,
                   NAMESPACE_UID,
                   harnessUri,
@@ -324,9 +315,9 @@ final class AccountControlUiSignerFixture {
                   validUntil);
       var harness =
           new net.firedevops.firemud.accountservice.config.AccountJwtReadinessTrustBinding.Binding(
-              BINDING.environmentId(),
-              BINDING.clusterId(),
-              BINDING.namespace(),
+              binding.environmentId(),
+              binding.clusterId(),
+              binding.namespace(),
               CLUSTER_UID,
               NAMESPACE_UID,
               harnessUri,
@@ -340,7 +331,7 @@ final class AccountControlUiSignerFixture {
           new net.firedevops.firemud.accountservice.config.AccountJwtReadinessTrustBinding
               .PeerIdentity(harnessUri, harnessPin);
       var claim =
-          f.tx(() -> readiness.claimSingleDelivery(BINDING, trust(), plan, harness, peer, now()));
+          f.tx(() -> readiness.claimSingleDelivery(binding, trust(), plan, harness, peer, now()));
       var producer =
           new AccountJwtReadinessProbeService(
               readiness,
@@ -352,7 +343,7 @@ final class AccountControlUiSignerFixture {
               Path.of("jwks.json"));
       var delivered =
           producer.issueCurrentPlan(
-              BINDING,
+              binding,
               trust(),
               result.operationId(),
               claim,
@@ -360,7 +351,7 @@ final class AccountControlUiSignerFixture {
                 assertThat(compact).isNotEmpty();
                 var issued =
                     f
-                        .tx(() -> readiness.readCurrentPlan(BINDING, trust(), result.operationId()))
+                        .tx(() -> readiness.readCurrentPlan(binding, trust(), result.operationId()))
                         .entries()
                         .stream()
                         .filter(entry -> entry.jti().equals(metadata.jti()))
@@ -369,12 +360,12 @@ final class AccountControlUiSignerFixture {
                 var current = completeInventorySnapshot(now(), context);
                 var pods =
                     f.tx(
-                        () -> readiness.readCurrentExpectedPods(BINDING, trust(), issued, current));
+                        () -> readiness.readCurrentExpectedPods(binding, trust(), issued, current));
                 for (var pod : pods) {
                   var acceptance = testAuthenticatedAcceptance(issued, pod, now().getEpochSecond());
                   f.tx(() ->
                       readiness.recordPodAcceptance(
-                          BINDING, trust(), issued, pod, acceptance, current));
+                          binding, trust(), issued, pod, acceptance, current));
                 }
               });
       assertThat(delivered)
@@ -394,7 +385,7 @@ final class AccountControlUiSignerFixture {
               materializer.getCurrentPromotionRequest(
                   GetCurrentPromotionRequestRequest.newBuilder().setSchemaVersion(1).build(), out));
       var promotion =
-          f.tx(() -> desired.readPreparedGenerationForRecovery(BINDING, trust())).promotion();
+          f.tx(() -> desired.readPreparedGenerationForRecovery(binding, trust())).promotion();
       assertThat(prepared.operationId()).isEqualTo(promotion.operationId());
       assertThat(dispatched.getPromotionOperationId())
           .isEqualTo(promotion.operationId().toString());
@@ -428,7 +419,7 @@ final class AccountControlUiSignerFixture {
                       .build(),
                   out));
       var durableCommit =
-          f.tx(() -> desired.readCurrentCommittedSigner(BINDING, trust(), API_DIGEST, API_REVISION))
+          f.tx(() -> desired.readCurrentCommittedSigner(binding, trust(), API_DIGEST, API_REVISION))
               .orElseThrow();
       assertThat(committed.getPromotionOperationId())
           .isEqualTo(durableCommit.promotion().operationId().toString());
@@ -479,21 +470,37 @@ final class AccountControlUiSignerFixture {
     return Instant.ofEpochSecond(clock.instant().getEpochSecond());
   }
 
-  private static TrustFence trust() {
-    return new TrustFence(CLUSTER_UID, NAMESPACE_UID, TRUST_DIGEST, TRUST_REVISION);
+  private TrustFence trust() {
+    return new TrustFence(CLUSTER_UID, NAMESPACE_UID, trustDigest(), TRUST_REVISION);
   }
 
-  private static AccountJwtSignerMaterializerTrustBinding.Binding materializerBinding() {
-    return new AccountJwtSignerMaterializerTrustBinding.Binding(
-        BINDING.environmentId(),
-        BINDING.clusterId(),
-        BINDING.namespace(),
+  private String trustDigest() {
+    return AccountJwtSignerMaterializerTrustBinding.computeBindingDigest(
+        TRUST_REVISION,
+        binding.environmentId(),
+        binding.clusterId(),
+        binding.namespace(),
         CLUSTER_UID,
         NAMESPACE_UID,
-        MATERIALIZER_URI,
+        materializerUri,
+        MATERIALIZER_PINS);
+  }
+
+  private String uri(String service) {
+    return "spiffe://firemud/ns/" + binding.namespace() + "/sa/" + service;
+  }
+
+  private AccountJwtSignerMaterializerTrustBinding.Binding materializerBinding() {
+    return new AccountJwtSignerMaterializerTrustBinding.Binding(
+        binding.environmentId(),
+        binding.clusterId(),
+        binding.namespace(),
+        CLUSTER_UID,
+        NAMESPACE_UID,
+        materializerUri,
         MATERIALIZER_PINS,
         TRUST_REVISION,
-        TRUST_DIGEST);
+        trustDigest());
   }
 
   private static String privateBundleJson(
@@ -565,18 +572,18 @@ final class AccountControlUiSignerFixture {
   }
 
   /** Stipulated platform input only; Account's real owners derive all private proof from it. */
-  private static InventorySnapshot completeInventorySnapshot(
+  private InventorySnapshot completeInventorySnapshot(
       Instant observedAt, ObservationContext observationContext) {
     return completeInventorySnapshot(observedAt, "10.11.0.11", observationContext);
   }
 
-  private static InventorySnapshot completeInventorySnapshot(
+  private InventorySnapshot completeInventorySnapshot(
       Instant observedAt, String firstAccountPodIp, ObservationContext observationContext) {
     return completeInventorySnapshot(
         observedAt, firstAccountPodIp, observationContext, "77777777-7777-4777-8777-777777777777");
   }
 
-  private static InventorySnapshot completeInventorySnapshot(
+  private InventorySnapshot completeInventorySnapshot(
       Instant observedAt,
       String firstAccountPodIp,
       ObservationContext observationContext,
@@ -585,8 +592,8 @@ final class AccountControlUiSignerFixture {
     String gameSessionImage = "registry.example/game-session-validator@sha256:" + "3".repeat(64);
     String accountConfigDigest = "2".repeat(64);
     String gameSessionConfigDigest = "4".repeat(64);
-    String accountServiceUri = "spiffe://firemud/ns/firemud-prod/sa/account-jwt-validator";
-    String gameSessionServiceUri = "spiffe://firemud/ns/firemud-prod/sa/game-session-jwt-validator";
+    String accountServiceUri = uri("account-jwt-validator");
+    String gameSessionServiceUri = uri("game-session-jwt-validator");
     List<ProfileExpectation> accountProfiles =
         List.of(
             new ProfileExpectation("control-ui", "control-ui"),
@@ -668,10 +675,10 @@ final class AccountControlUiSignerFixture {
             inventoryValidatorMap(validators.get(1), gameSessionServiceUri, 9444));
     Map<String, Object> preimage = new LinkedHashMap<>();
     preimage.put("domain", "firemud-account-validator-inventory/v2");
-    preimage.put("environmentId", BINDING.environmentId());
-    preimage.put("clusterId", BINDING.clusterId());
+    preimage.put("environmentId", binding.environmentId());
+    preimage.put("clusterId", binding.clusterId());
     preimage.put("clusterIncarnationUid", CLUSTER_UID);
-    preimage.put("namespace", BINDING.namespace());
+    preimage.put("namespace", binding.namespace());
     preimage.put("namespaceUid", NAMESPACE_UID);
     preimage.put("apiBindingRevision", API_REVISION);
     preimage.put("apiBindingDigest", API_DIGEST);
@@ -692,10 +699,10 @@ final class AccountControlUiSignerFixture {
     }
     InventorySnapshot snapshot = mock(InventorySnapshot.class);
     when(snapshot.observedAt()).thenReturn(observedAt);
-    when(snapshot.environmentId()).thenReturn(BINDING.environmentId());
-    when(snapshot.clusterId()).thenReturn(BINDING.clusterId());
+    when(snapshot.environmentId()).thenReturn(binding.environmentId());
+    when(snapshot.clusterId()).thenReturn(binding.clusterId());
     when(snapshot.clusterIncarnationUid()).thenReturn(CLUSTER_UID);
-    when(snapshot.namespace()).thenReturn(BINDING.namespace());
+    when(snapshot.namespace()).thenReturn(binding.namespace());
     when(snapshot.namespaceUid()).thenReturn(NAMESPACE_UID);
     when(snapshot.apiBindingRevision()).thenReturn(API_REVISION);
     when(snapshot.apiBindingDigest()).thenReturn(API_DIGEST);

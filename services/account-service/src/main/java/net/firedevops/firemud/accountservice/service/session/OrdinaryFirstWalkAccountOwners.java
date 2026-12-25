@@ -127,7 +127,6 @@ class OrdinaryFirstWalkAccountOwners {
         workload.setting("coordination-binding-id"));
   }
 
-  /** Reads the mounted key afresh each time, so withdrawing it takes effect at once. */
   /** Receivers the first walk needs on 6565; each handler authenticates its calling workload. */
   @Bean
   WorkloadGrpcMethods firstWalkWorkloadMethods() {
@@ -138,7 +137,8 @@ class OrdinaryFirstWalkAccountOwners {
                     AccountIssuerAuthoritySourceServiceGrpc.getServiceDescriptor(),
                     AccountPlayerAdmissionEntitlementReadServiceGrpc.getServiceDescriptor())
                 .fullMethodNames());
-    // AccountService also has player methods, so only its tenant-capacity ones are named.
+    // AccountService also has player methods, so only the ones for Game Session are named.
+    methods.add(AccountServiceGrpc.getRetireInitialGameplayLoginMethod().getFullMethodName());
     methods.add(AccountServiceGrpc.getCommitTenantCapacityAdmissionMethod().getFullMethodName());
     methods.add(
         AccountServiceGrpc.getReadTenantCapacityAdmissionOutcomeMethod().getFullMethodName());
@@ -148,6 +148,7 @@ class OrdinaryFirstWalkAccountOwners {
     return new WorkloadGrpcMethods(methods);
   }
 
+  /** Reads the mounted key afresh each time, so withdrawing it takes effect at once. */
   @Bean
   OwnerKeySource firstWalkStartSessionFingerprintKey(FirstWalkWorkload workload) {
     OwnerKeySource source =

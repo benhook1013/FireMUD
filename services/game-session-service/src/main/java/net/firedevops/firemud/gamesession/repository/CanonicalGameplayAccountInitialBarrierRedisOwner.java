@@ -21,6 +21,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 import net.firedevops.firemud.gamesession.OperationDeadline;
@@ -112,7 +113,8 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       requireNoAmbientTransaction();
       snapshot = repository.beginOrRead(original, accountLogin, tenantId, playableStateNamespaceId);
     } catch (RuntimeException unavailable) {
-      return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
+      return refused(
+          CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
     if (snapshot.state()
         != CanonicalGameplayAccountInitialBarrierInitializerRepository.State.NEVER_DISPATCHED) {
@@ -172,7 +174,8 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
           repository.readInstalledFixtureTarget(accountId, tenantId, playableStateNamespaceId);
       selected = target.orElse(null);
     } catch (RuntimeException unavailable) {
-      return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
+      return refused(
+          CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
     if (selected == null)
       return initializeOnce(original, login, tenantId, playableStateNamespaceId);
@@ -203,7 +206,8 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
         return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
       }
     } catch (RuntimeException unavailable) {
-      return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
+      return refused(
+          CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
     // Retention excludes replacement between read and beginOrRead. NEVER_DISPATCHED can claim
     // once; DISPATCH_POSSIBLE is verified by physical readback only.
@@ -226,7 +230,8 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       checkBudget(budget);
       snapshot = initializer(budget).readCurrent(originalRequestId);
     } catch (RuntimeException unavailable) {
-      return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
+      return refused(
+          CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
     if (budget != null
         && snapshot.state()
@@ -311,7 +316,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       }
       return currentProof(accepted, key, value.fields(), before, after);
     } catch (RuntimeException unavailable) {
-      return refused(classifyRefusal(snapshot));
+      return refused(classifyRefusal(snapshot), unavailable);
     }
   }
 
@@ -361,7 +366,8 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       }
       snapshot = target.orElseThrow();
     } catch (RuntimeException unavailable) {
-      return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
+      return refused(
+          CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
     if (!accountId.equals(snapshot.accountId())
         || !tenantId.equals(snapshot.tenantId())
@@ -612,6 +618,13 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
         observationExpiry,
         observationDeadline,
         fields);
+  }
+
+  private static CanonicalGameplayAccountInitialOpenProof refused(
+      CanonicalGameplayAccountInitialOpenProof.Reason reason, RuntimeException cause) {
+    logger.warn(
+        "INITIAL Account barrier unavailable reason={} causes={}", reason, FailureCauses.of(cause));
+    return refused(reason);
   }
 
   private static CanonicalGameplayAccountInitialOpenProof refused(

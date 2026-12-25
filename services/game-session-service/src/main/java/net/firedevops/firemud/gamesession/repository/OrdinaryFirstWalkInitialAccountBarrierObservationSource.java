@@ -78,7 +78,7 @@ final class OrdinaryFirstWalkInitialAccountBarrierObservationSource {
     this.currentness = Objects.requireNonNull(currentness);
     this.layouts = new OrdinaryFirstWalkIssuerLayoutSource(currentness);
     this.clock = Objects.requireNonNull(clock);
-    this.sql = new CanonicalGameplayAccountInitialBarrierInitializerRepository(dsl, clock);
+    this.sql = CanonicalGameplayAccountInitialBarrierInitializerRepository.forFirstWalk(dsl, clock);
     this.tags = new CanonicalGameplayTenantGameplayTagRepository(dsl, NAMESPACE, 1);
     this.scripts =
         RedisScriptCatalog.fromContributions(

@@ -56,7 +56,6 @@ class OrdinaryFirstWalkWorldConfiguration {
   private static final String ACCOUNT = "account-service";
   private static final String GAME_DESIGN = "game-design-service";
   private static final String GAME_SESSION = "game-session-service";
-  private static final int ORDINARY_PORT = 6565;
 
   @Bean
   FirstWalkWorkload firstWalkWorkload(
@@ -309,7 +308,7 @@ class OrdinaryFirstWalkWorldConfiguration {
       throws IOException {
     var placement = new ServiceEndpointsProperties();
     placement.setEntityManagementService(
-        FirstWalkWorkload.endpoint("entity-management-service", ORDINARY_PORT));
+        FirstWalkWorkload.endpoint("entity-management-service", FirstWalkPorts.ENTITY_ASSIGNMENT));
     placement.setGameSessionService(
         FirstWalkWorkload.endpoint(GAME_SESSION, FirstWalkPorts.GAME_SESSION_LAUNCH_READ));
     var dispatch = new ServiceEndpointsProperties();

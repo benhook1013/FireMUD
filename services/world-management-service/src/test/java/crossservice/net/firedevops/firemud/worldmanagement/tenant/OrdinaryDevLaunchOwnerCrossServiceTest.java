@@ -53,6 +53,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiOriginalOrderFixture;
+import net.firedevops.firemud.accountservice.service.session.AccountFirstWalkApplicationFixture.Player;
 import net.firedevops.firemud.accountservice.service.session.AccountOrdinaryDevLaunchProtectionRegistration;
 import net.firedevops.firemud.accountservice.service.session.AccountOriginalStartSessionAuthorizationProofFixture;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationAcquisitionClient;
@@ -160,20 +161,15 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
   @Container
   static final GenericContainer<?> REDIS =
-      new GenericContainer<>(TestContainerImages.redis())
-          .withNetwork(NETWORK)
-          .withNetworkAliases("ordinary-launch-primary")
-          .withExposedPorts(6379)
-          .withCommand(
-              "redis-server",
-              "--bind",
-              "0.0.0.0",
-              "--protected-mode",
-              "no",
-              "--appendonly",
-              "yes",
-              "--appendfsync",
-              "always");
+      OrdinaryFirstWalkCluster.tls(
+          new GenericContainer<>(TestContainerImages.redis())
+              .withNetwork(NETWORK)
+              .withNetworkAliases("ordinary-launch-primary")
+              .withExposedPorts(6379)
+              .withCommand(
+                  OrdinaryFirstWalkCluster.redisCommand(
+                      "--appendonly", "yes", "--appendfsync", "always")),
+          "redis-coord");
 
   @Container
   static final GenericContainer<?> REPLICA =
@@ -218,6 +214,38 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("different request");
       assertThat(launch.ownerRows()).isEqualTo(before);
+    }
+  }
+
+  /**
+   * Account's own sweep asks Game Session over its private listener. The refusal frees the
+   * creator's hold and stops the authorization that was already redeemed.
+   */
+  @Test
+  void anExpiredUnusedLaunchIsRefusedForGoodAndAFinishedOneIsSettledByItsReceipt()
+      throws Exception {
+    try (var unused = new Composition(temporary, new LossyChannels())) {
+      UUID operation = unused.request.operatorOperationId();
+      // Game Session's clock still finds the grant current, so Account keeps the hold.
+      assertThat(unused.sweepAccount()).isNull();
+      assertThat(count(unused.gameSession, "game_session_refused_first_walk_launch")).isZero();
+
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+      String outcome = null;
+      while (outcome == null && System.nanoTime() < deadline) {
+        Thread.sleep(1_000L);
+        outcome = unused.sweepAccount();
+      }
+      assertThat(outcome).isEqualTo("NOT_APPLIED");
+      assertThatThrownBy(() -> unused.owner().launch(unused.claim, unused.request))
+          .hasStackTraceContaining("A refused launch can never run");
+      assertThat(unused.owner().read(operation)).isEmpty();
+      assertThat(count(unused.gameSession, "game_instances")).isZero();
+      assertThat(count(unused.world, "world_instance")).isZero();
+    }
+    try (var finished = new Composition(temporary.resolve("finished"), new LossyChannels())) {
+      finished.assertCommitted(finished.owner().launch(finished.claim, finished.request));
+      assertThat(finished.sweepAccount()).isEqualTo("COMMITTED");
     }
   }
 
@@ -355,6 +383,113 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           "AcquireOriginalStartSessionActivationProtection",
           "SettleOriginalStartSessionActivationProtection");
 
+  /**
+   * The ordinary walk through the five services' real applications, after the launch above. Each
+   * application is composed by its own production settings and listens under its cluster name.
+   *
+   * <p>Stand-ins:
+   *
+   * <ul>
+   *   <li>Game Design's published answers;
+   *   <li>the Gateway and TCP proxy: the typing client uses their certificate and headers;
+   *   <li>Kubernetes: Account's signer files and rotation, the validator Pods, the Pod identities
+   *       and the mounted public JWKS;
+   *   <li>the install tool: World's registration of each Game Session Pod, the Redis users, the
+   *       fenced result for an empty legacy binding table, the call that opens the issuer, and the
+   *       process that signs the INITIAL observations;
+   *   <li>Account's order for a character assignment; Game Session's source and roster and Entity's
+   *       assignment are the real owners;
+   *   <li>the creator, the legal inputs and the nonpaid entitlement, which are fixtures.
+   * </ul>
+   */
+  @Test
+  void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart() throws Exception {
+    try (var launch = new Composition(temporary, new LossyChannels())) {
+      var launched = launch.owner().launch(launch.claim, launch.request);
+      launch.assertCommitted(launched);
+      launch.restartGameSession();
+      launch.issuer.settleFirstWalkLaunch(launched);
+      var target = launch.currentTarget();
+      try (var cluster = launch.cluster()) {
+        cluster.answerForGameDesign(launch.gameDesignAnswers.services());
+        cluster.start();
+        cluster.openIssuer();
+        var first = cluster.accounts().player(PASSWORD);
+        String world;
+        try (var player = cluster.connect()) {
+          world = signIn(player, first);
+          assertThat(player.type("JOIN " + world)).startsWith("OK");
+          cluster.assign(first, "First Walker", target);
+          assertThat(player.type("PLAY " + world)).startsWith("OK");
+          assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
+          assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
+          assertThat(player.type("LOOK")).contains(SECOND_ROOM);
+          assertThat(cluster.numericTickInstances()).isZero();
+          cluster.restartGameSession();
+        }
+        var second = cluster.accounts().player(PASSWORD);
+        try (var returning = playing(cluster, first, world, null, target)) {
+          assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
+          try (var other = playing(cluster, second, world, "Second Walker", target)) {
+            assertThat(other.type("LOOK")).contains(FIRST_ROOM);
+            assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
+          }
+          assertThat(returning.type("LOGOUT")).startsWith("OK");
+        }
+        try (var returning = playing(cluster, first, world, null, target)) {
+          assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
+        }
+      }
+    }
+  }
+
+  /**
+   * Signs in and plays again until the region has passed from the stopped process to the new one.
+   */
+  private static OrdinaryFirstWalkCluster.Connection playing(
+      OrdinaryFirstWalkCluster cluster,
+      Player account,
+      String world,
+      String newCharacter,
+      CanonicalPlayableTarget target)
+      throws Exception {
+    long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
+    while (true) {
+      String answer;
+      var player = cluster.connect();
+      try {
+        signIn(player, account);
+        assertThat(player.type("JOIN " + world)).startsWith("OK");
+        if (newCharacter != null) {
+          cluster.assign(account, newCharacter, target);
+          newCharacter = null;
+        }
+        answer = player.type("PLAY " + world);
+        if (answer.startsWith("OK")) return player;
+      } catch (Throwable failure) {
+        player.close();
+        throw failure;
+      }
+      player.close();
+      if (System.nanoTime() > end) throw new AssertionError("PLAY stayed refused: " + answer);
+      TimeUnit.SECONDS.sleep(10);
+    }
+  }
+
+  private static final String FIRST_ROOM = "Room: Selected start";
+  private static final String SECOND_ROOM = "Room: Selected destination";
+  private static final String PASSWORD = "Correct-horse-7-battery";
+
+  private static String signIn(OrdinaryFirstWalkCluster.Connection player, Player account)
+      throws Exception {
+    assertThat(player.type("LOGIN " + account.email() + " " + PASSWORD)).startsWith("OK");
+    var worlds = player.type("WORLDS");
+    assertThat(worlds).startsWith("OK");
+    var world = worlds.lines().skip(1).findFirst().orElseThrow().strip();
+    assertThat(player.type("REALMS " + world)).startsWith("OK");
+    return world;
+  }
+
   /** The owners, their listeners and one published world with its redeemed StartSession. */
   private static final class Composition implements AutoCloseable {
     private final Deque<AutoCloseable> opened = new ArrayDeque<>();
@@ -367,7 +502,10 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     private final AccountOriginalStartSessionAuthorizationProofFixture issuer;
     private final OrdinaryFirstWalkLaunchRequest request;
     private final AttemptClaim claim;
+    private final PublishedWorld published;
+    private final ControlledGameDesign gameDesignAnswers;
     private final OrdinaryDevLaunchOwnerManualFactory.Endpoints endpoints;
+    private final ServiceEndpointsProperties gameSessionReads = new ServiceEndpointsProperties();
     private OrdinaryDevLaunchOwnerManualFactory.Components launch;
 
     private Composition(Path directory, LossyChannels channels) throws Exception {
@@ -403,7 +541,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         issuer =
             new AccountOriginalStartSessionAuthorizationProofFixture(
                 account, directory.resolve("issuer"), NAMESPACE);
-        var published = publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY");
+        published = publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY");
         var set = published.publishedSet();
         request =
             new OrdinaryFirstWalkLaunchRequest(
@@ -424,7 +562,6 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         claim = redeem(attempts);
 
         var gameDesign = new ServiceEndpointsProperties();
-        var gameSessionReads = new ServiceEndpointsProperties();
         var accountProtections = new ServiceEndpointsProperties();
         var accountAuthority = new ServiceEndpointsProperties();
         var worldRuntime = new ServiceEndpointsProperties();
@@ -435,14 +572,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         int worldPort = freePort();
         worldRuntime.setWorldManagementService("localhost:" + worldPort);
 
+        gameDesignAnswers = new ControlledGameDesign(published, creation);
         gameDesign.setGameDesignService(
-            "localhost:"
-                + start(
-                        server(
-                            GAME_DESIGN,
-                            0,
-                            new ControlledGameDesign(published, creation).services()))
-                    .getPort());
+            "localhost:" + start(server(GAME_DESIGN, 0, gameDesignAnswers.services())).getPort());
         accountAuthority.setAccountService(
             "localhost:"
                 + start(server(ACCOUNT_SERVICE, 0, List.of(issuer.grpcService().bindService())))
@@ -506,6 +638,32 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       } catch (Exception | Error failure) {
         close();
         throw failure;
+      }
+    }
+
+    /** The five applications on this launch's databases and Redis, not yet started. */
+    private OrdinaryFirstWalkCluster cluster() throws Exception {
+      return new OrdinaryFirstWalkCluster(
+          directory.resolve("c"),
+          world,
+          gameSession,
+          WORLD,
+          GS,
+          ACCOUNT,
+          REDIS,
+          published,
+          account);
+    }
+
+    private String sweepAccount() throws Exception {
+      var channel =
+          new GrpcChannelFactory()
+              .buildChannelWithoutRetries(
+                  gameSessionReads.getGameSessionService(), 6565, client(ACCOUNT_SERVICE), true);
+      try {
+        return issuer.sweepExpiredLaunch(request.operatorOperationId(), channel);
+      } finally {
+        channel.shutdownNow();
       }
     }
 

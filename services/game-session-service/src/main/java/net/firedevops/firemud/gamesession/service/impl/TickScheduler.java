@@ -187,7 +187,7 @@ public final class TickScheduler {
       pausedCounter.increment();
       return;
     }
-    List<GameInstance> running = repository.findByStatus("RUNNING");
+    List<GameInstance> running = repository.findRunningForNumericTick();
     int scheduled = 0;
     int merged = 0;
     int rejected = 0;

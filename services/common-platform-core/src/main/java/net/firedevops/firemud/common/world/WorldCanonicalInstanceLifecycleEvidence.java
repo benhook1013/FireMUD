@@ -19,6 +19,7 @@ import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationE
 import net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -93,6 +94,9 @@ public record WorldCanonicalInstanceLifecycleEvidence(
           .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
           .build();
 
+  private static final RecentlyDecoded<ByteBuffer, WorldCanonicalInstanceLifecycleEvidence> RECENT =
+      new RecentlyDecoded<>();
+
   public WorldCanonicalInstanceLifecycleEvidence {
     Objects.requireNonNull(request, "request");
     Objects.requireNonNull(launchBinding, "launchBinding");
@@ -162,6 +166,10 @@ public record WorldCanonicalInstanceLifecycleEvidence(
   /** Decodes closed retained bytes; this does not authenticate the producing World workload. */
   public static WorldCanonicalInstanceLifecycleEvidence fromStored(byte[] stored) {
     Objects.requireNonNull(stored, "stored");
+    return RecentlyDecoded.bytes(RECENT, stored, () -> decodeStored(stored));
+  }
+
+  private static WorldCanonicalInstanceLifecycleEvidence decodeStored(byte[] stored) {
     try {
       JsonNode root = JSON.readTree(strictUtf8(stored));
       requireFields(root, EVIDENCE_FIELDS, "World canonical lifecycle evidence");

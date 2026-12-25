@@ -17,6 +17,7 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
+import net.firedevops.firemud.common.security.WorkloadGrpcMethods;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec.Identity;
 import net.firedevops.firemud.common.world.GrpcFirstWalkInstanceSourceClient;
 import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
@@ -49,6 +50,7 @@ import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBindi
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayAdmissionDecisionReadGrpcService;
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginalNewCapacityExecutionReadGrpcService;
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcService;
+import net.firedevops.firemud.gamesession.v1.OriginalNewCapacityExecutionReadServiceGrpc;
 import org.jooq.DSLContext;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -320,6 +322,13 @@ class OrdinaryFirstWalkPlayConfiguration {
             NS);
     return () ->
         ServerInterceptors.interceptForward(receiver, new GrpcPeerIdentityInterceptor(), guard);
+  }
+
+  /** Account presents only its certificate, which the receiver's own guard checks. */
+  @Bean
+  WorkloadGrpcMethods firstWalkCapacityExecutionMethods() {
+    return WorkloadGrpcMethods.ofServices(
+        OriginalNewCapacityExecutionReadServiceGrpc.getServiceDescriptor());
   }
 
   private static CanonicalGameplayTenantGameplayTagRepository tags(DSLContext dsl) {

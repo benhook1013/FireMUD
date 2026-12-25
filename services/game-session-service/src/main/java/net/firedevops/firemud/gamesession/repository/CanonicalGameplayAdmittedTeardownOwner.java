@@ -6,6 +6,7 @@ import java.time.Duration;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayAdmittedTeardownRepository.State;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayAdmittedTeardownRepository.Work;
@@ -188,7 +189,9 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
     try {
       account.deliver(receipt);
     } catch (RuntimeException unacknowledged) {
-      LOG.warn("Account has not acknowledged a terminal receipt; it will be redelivered");
+      LOG.warn(
+          "Account has not acknowledged a terminal receipt; it will be redelivered causes={}",
+          FailureCauses.of(unacknowledged));
       return;
     }
     teardowns.retire(work);

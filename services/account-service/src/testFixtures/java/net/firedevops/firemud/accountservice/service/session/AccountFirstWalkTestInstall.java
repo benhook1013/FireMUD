@@ -13,7 +13,11 @@ public final class AccountFirstWalkTestInstall {
 
   /** {@code callers} also get client certificates from the same workload CA. */
   public static FirstWalkTestInstall create(Path directory, String... callers) throws Exception {
-    var install = FirstWalkTestInstall.create(directory, "account-service", callers);
+    return complete(FirstWalkTestInstall.create(directory, "account-service", callers));
+  }
+
+  /** Adds Account's own files and settings to its part of an installation. */
+  public static FirstWalkTestInstall complete(FirstWalkTestInstall install) throws Exception {
     var ca = Files.readString(Path.of(install.tls().getCaCert()));
     install.write("account-coordination/username", "account_coord_app");
     install.write("account-coordination/password", "test-only-password");

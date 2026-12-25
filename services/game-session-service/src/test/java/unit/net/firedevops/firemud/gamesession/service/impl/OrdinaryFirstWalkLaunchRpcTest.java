@@ -2,9 +2,15 @@ package net.firedevops.firemud.gamesession.service.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.protobuf.ByteString;
 import io.grpc.Context;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
@@ -21,7 +27,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Function;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRefusal;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -34,6 +42,7 @@ import net.firedevops.firemud.gamesession.v1.LaunchFirstWalkRealmRequest;
 import net.firedevops.firemud.gamesession.v1.LaunchFirstWalkRealmResponse;
 import net.firedevops.firemud.gamesession.v1.ReadFirstWalkLaunchReceiptRequest;
 import net.firedevops.firemud.gamesession.v1.ReadFirstWalkLaunchReceiptResponse;
+import net.firedevops.firemud.gamesession.v1.ResolveExpiredFirstWalkLaunchRequest;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.Pki;
@@ -164,6 +173,45 @@ class OrdinaryFirstWalkLaunchRpcTest {
         .containsExactly(receipt.canonicalBytes());
   }
 
+  @Test
+  void onlyAccountResolvesAnExpiredLaunchToItsRetainedAnswer() throws Exception {
+    var launches = mock(OrdinaryFirstWalkLaunchRepository.class);
+    var service = new FirstWalkLaunchReceiptReadGrpcService(launches);
+    var refusal =
+        new OrdinaryFirstWalkLaunchRefusal(
+            request.operatorOperationId(), request.digest(), DIGEST, 1L);
+    var wire =
+        ResolveExpiredFirstWalkLaunchRequest.newBuilder()
+            .setSchemaVersion(1)
+            .setCanonicalRefusal(ByteString.copyFrom(refusal.canonicalBytes()))
+            .build();
+    assertThat(resolve(service, "game-session-service", wire))
+        .isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(
+            resolve(
+                service,
+                "account-service",
+                wire.toBuilder().setCanonicalRefusal(ByteString.copyFromUtf8("x")).build()))
+        .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    verify(launches, never()).refuseExpired(any());
+
+    doThrow(new IllegalStateException("started")).when(launches).refuseExpired(refusal);
+    assertThat(resolve(service, "account-service", wire)).isEqualTo(Status.Code.UNAVAILABLE);
+
+    doNothing().when(launches).refuseExpired(refusal);
+    when(launches.readRefusal(request.operatorOperationId())).thenReturn(Optional.of(refusal));
+    var refused = (ReadFirstWalkLaunchReceiptResponse) resolve(service, "account-service", wire);
+    assertThat(refused.getCanonicalRefusal()).isEqualTo(wire.getCanonicalRefusal());
+    assertThat(refused.getCanonicalLaunchReceipt().isEmpty()).isTrue();
+  }
+
+  private static Object resolve(
+      FirstWalkLaunchReceiptReadGrpcService service,
+      String peer,
+      ResolveExpiredFirstWalkLaunchRequest wire) {
+    return answer(peer, observer -> service.resolveExpiredFirstWalkLaunch(wire, observer));
+  }
+
   private OrdinaryFirstWalkLaunchRepository.Launch launch(byte[] terminal) {
     return new OrdinaryFirstWalkLaunchRepository.Launch(
         request,
@@ -178,15 +226,18 @@ class OrdinaryFirstWalkLaunchRpcTest {
   private static Object read(
       FirstWalkLaunchReceiptReadGrpcService service,
       String peer,
-      ReadFirstWalkLaunchReceiptRequest wire)
-      throws Exception {
+      ReadFirstWalkLaunchReceiptRequest wire) {
+    return answer(peer, observer -> service.readFirstWalkLaunchReceipt(wire, observer));
+  }
+
+  private static Object answer(
+      String peer, Consumer<StreamObserver<ReadFirstWalkLaunchReceiptResponse>> call) {
     var outcome = new Object[1];
     Context.current()
         .withValue(
             GrpcPeerIdentity.CONTEXT_KEY, GrpcPeerIdentity.parseUri(WORKLOAD + peer).orElseThrow())
         .run(() ->
-            service.readFirstWalkLaunchReceipt(
-                wire,
+            call.accept(
                 new StreamObserver<>() {
                   @Override
                   public void onNext(ReadFirstWalkLaunchReceiptResponse value) {

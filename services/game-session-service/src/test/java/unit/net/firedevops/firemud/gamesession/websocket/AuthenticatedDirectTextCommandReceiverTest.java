@@ -529,7 +529,8 @@ class AuthenticatedDirectTextCommandReceiverTest {
             null,
             null,
             null,
-            beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class));
+            beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class),
+            beans.getBeanProvider(OrdinaryGameplayCommandOwner.class));
 
     var join =
         receiver.receive(

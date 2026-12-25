@@ -179,7 +179,7 @@ class AccountDevOperatorAssignmentPostgresIntegrationTest {
     }
 
     @Override
-    public void resolveExpiredAssignment(
+    public void resolveExpired(
         DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest) {
       if (!reachable) throw new IllegalStateException("Entity unreachable");
       decisions++;

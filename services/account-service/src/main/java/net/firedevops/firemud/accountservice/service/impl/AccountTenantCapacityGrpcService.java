@@ -27,12 +27,17 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrp
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Explicit private composition only. Other Account RPCs remain UNIMPLEMENTED on this server. */
 public final class AccountTenantCapacityGrpcService
     extends AccountServiceGrpc.AccountServiceImplBase {
+  private static final Logger LOG = LoggerFactory.getLogger(AccountTenantCapacityGrpcService.class);
+
   private final AccountTenantCapacityOwner owner;
   private final AccountTenantCapacityWorkloadGuard guard;
   private final @Nullable AccountFinalizedCapacityRetirementOwner retirements;
@@ -108,6 +113,7 @@ public final class AccountTenantCapacityGrpcService
     try {
       result = TenantCapacityAdmissionGrpcCodec.toResponse(request, owner.commit(request, peer));
     } catch (CapacityException denied) {
+      logRefusal(denied);
       if (!denied.code().isDomainRefusal()) {
         observer.onError(denied.code().toStatusException());
         return;
@@ -123,9 +129,11 @@ public final class AccountTenantCapacityGrpcService
     } catch (org.jooq.exception.DataAccessException
         | org.springframework.dao.DataAccessException
         | org.springframework.transaction.TransactionException unavailable) {
+      logRefusal(unavailable);
       observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
       return;
     } catch (RuntimeException internal) {
+      logRefusal(internal);
       observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }
@@ -136,6 +144,10 @@ public final class AccountTenantCapacityGrpcService
       return;
     }
     observer.onCompleted();
+  }
+
+  private static void logRefusal(RuntimeException refusal) {
+    LOG.warn("Tenant capacity request refused causes={}", FailureCauses.of(refusal));
   }
 
   @Override
@@ -277,6 +289,7 @@ public final class AccountTenantCapacityGrpcService
     try {
       peer = guard.requireFinalizedCapacityRetirer();
     } catch (StatusRuntimeException denied) {
+      logRefusal(denied);
       observer.onError(Failure.AUTH_UNAVAILABLE.toStatusException());
       return;
     }
@@ -296,6 +309,7 @@ public final class AccountTenantCapacityGrpcService
     try {
       retirements.retire(receipt, peer);
     } catch (CapacityException denied) {
+      logRefusal(denied);
       Failure code =
           switch (denied.code()) {
             case INVALID_ARGUMENT, PERMISSION_DENIED, IDEMPOTENCY_CONFLICT -> denied.code();
@@ -307,10 +321,12 @@ public final class AccountTenantCapacityGrpcService
         | org.jooq.exception.DataAccessException
         | org.springframework.dao.DataAccessException
         | org.springframework.transaction.TransactionException unavailable) {
+      logRefusal(unavailable);
       // The exact receipt is redelivered; an unknown outcome never becomes a refusal.
       observer.onError(Failure.ENTITLEMENT_UNAVAILABLE.toStatusException());
       return;
     } catch (RuntimeException internal) {
+      logRefusal(internal);
       observer.onError(Failure.INTERNAL.toStatusException());
       return;
     }

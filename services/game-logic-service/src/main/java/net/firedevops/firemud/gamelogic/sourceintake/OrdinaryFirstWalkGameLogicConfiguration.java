@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamelogic.sourceintake;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
 import java.util.List;
+import java.util.Set;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
@@ -13,10 +14,12 @@ import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
+import net.firedevops.firemud.common.security.WorkloadGrpcMethods;
 import net.firedevops.firemud.gamelogic.client.OrdinaryLookEntityClient;
 import net.firedevops.firemud.gamelogic.client.OrdinaryLookWorldClient;
 import net.firedevops.firemud.gamelogic.service.LookAggregationService;
 import net.firedevops.firemud.gamelogic.service.impl.OrdinaryLookGrpcService;
+import net.firedevops.firemud.gamelogic.v1.GameLogicServiceGrpc;
 import org.jooq.DSLContext;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.health.contributor.Health;
@@ -108,6 +111,16 @@ class OrdinaryFirstWalkGameLogicConfiguration {
             List.of(
                 new OrdinaryLookGrpcService(FirstWalkWorkload.NAMESPACE, world, entity, look)
                     .bindService())));
+  }
+
+  /**
+   * Planning a MOVE admits only Game Session's certificate. Services here share no token key, so a
+   * caller token could only ever be refused.
+   */
+  @Bean
+  WorkloadGrpcMethods firstWalkMovePlanning() {
+    return new WorkloadGrpcMethods(
+        Set.of(GameLogicServiceGrpc.getPlanCanonicalMoveMethod().getFullMethodName()));
   }
 
   @Bean
