@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import time
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from functools import partial
@@ -1331,6 +1332,7 @@ def complete_cleanup(root, *, live_scope=None):
                 "entityProofUnavailable"
             ]:
                 raise PlacementCleanupPending("Installed Entity PostgreSQL exit was not observed again") from None
+            retain_unverified_entity_evidence(root, scope)
         elif live_scope is None:
             # A previous invocation may have published the Entity proof just
             # before interruption. Re-observe the exact live owner before the
@@ -1369,6 +1371,20 @@ ENTITY_PROOF_UNAVAILABLE_MESSAGE = (
     "Installed Entity PostgreSQL exited before its actor cleanup proof; the terminated fixture was disposed "
     "and the actor state was not verified."
 )
+
+
+def retain_unverified_entity_evidence(root, scope):
+    """Copy the only Entity backing out of a local run before its unverified fixture is deleted."""
+    if any(os.environ.get(name, "").lower() in {"1", "true"} for name in ("CI", "GITHUB_ACTIONS")):
+        # A CI runner is thrown away with everything on it, and the copy could hold run credentials.
+        return
+    from kind_smoke_abandon import retain_evidence
+
+    try:
+        directory, _ = retain_evidence(root, {key: scope[key] for key in ("cluster", "node", "containerId")})
+    except (RuntimeError, OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as failure:
+        raise PlacementCleanupPending("Unverified Entity evidence could not be saved") from failure
+    print(f"The unverified run's database files are kept in {directory}.", file=sys.stderr)
 
 
 def read_exited_entity_owner(root, scope, intent):

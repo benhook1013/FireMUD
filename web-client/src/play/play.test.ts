@@ -138,11 +138,12 @@ it('signs in, connects, logs in at once and shows replies as plain text', async 
   expect(document.querySelector('#output img')).toBeNull();
 });
 
-it('neither shows nor remembers a password typed after LOGIN', async () => {
+it('neither shows nor remembers a password typed after LOGIN or LOGON', async () => {
   await play();
   type('LOOK');
   type('login player@example.test secret');
-  expect(lines()).toEqual(['> LOOK', '> LOGIN']);
+  type('logon player@example.test secret');
+  expect(lines()).toEqual(['> LOOK', '> LOGIN', '> LOGON']);
   const command = find<HTMLInputElement>('command');
   command.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }));
   expect(command.value).toBe('LOOK');
@@ -211,16 +212,21 @@ it('reconnects only when asked, with a new token, and keeps the text', async () 
   expect(lines()).toEqual(['A quiet school.']);
 });
 
-it('returns to the sign-in boxes when the sign-in has ended', async () => {
+it.each([
+  ['CONNECT_CONTEXT_INVALID', 'Your sign-in has ended. Sign in again.'],
+  ['AUTH_TOKEN_EXPIRED', 'Session expired. Sign in again.'],
+  [
+    'AUTH_SESSION_REVOKED',
+    'You were signed out because your account security changed.',
+  ],
+])('returns to the sign-in boxes after %s', async (code, message) => {
   const socket = await play();
   socket.close();
   answers['/bootstrap/worlds/small/realms?tenantSlug=t'] = {
-    refuse: 'CONNECT_CONTEXT_INVALID',
+    refuse: code,
   };
   find('reconnect').click();
-  await vi.waitFor(() =>
-    expect(status()).toBe('Your sign-in has ended. Sign in again.')
-  );
+  await vi.waitFor(() => expect(status()).toBe(message));
   expect(find('sign-in').hidden).toBe(false);
   expect(find('game').hidden).toBe(true);
 });
