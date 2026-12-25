@@ -1,5 +1,6 @@
 package net.firedevops.firemud.entitymanagement.runtimecatalog;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.BindableService;
 import io.grpc.ServerInterceptors;
 import java.io.IOException;
@@ -41,9 +42,11 @@ public final class InstalledFixedDemoEntityObserver {
   private static List<BindableService> bind(
       FixedDemoCatalogObserver.Installation installation, String activeTrustRootFingerprint) {
     var source =
-        new DriverManagerDataSource(
-            installation.jdbcUrl(), installation.login(), installation.readPassword());
-    source.setSchema(installation.schema());
+        readPool(
+            installation.jdbcUrl(),
+            installation.login(),
+            installation.readPassword(),
+            installation.schema());
     var transactions = new DataSourceTransactionManager(source);
     var transactionalSource = new TransactionAwareDataSourceProxy(source);
     var sql = DSL.using(transactionalSource, SQLDialect.POSTGRES);
@@ -111,6 +114,25 @@ public final class InstalledFixedDemoEntityObserver {
             requiredEnvironment("FIREMUD_SMOKE_GAME_LOGIC_LEAF_SHA256"),
             receipts);
     return List.of(catalogs, actorService, look);
+  }
+
+  /**
+   * Keeps the read login's connections between reads. A connection that breaks fails its read, and
+   * an unused one is dropped after ten seconds. The writer login stays unpooled: cleanup closes
+   * that login and waits for its last session to end.
+   */
+  static HikariDataSource readPool(String jdbcUrl, String login, String password, String schema) {
+    var pool = new HikariDataSource();
+    pool.setPoolName("installed-fixture-entity-reads");
+    pool.setJdbcUrl(jdbcUrl);
+    pool.setUsername(login);
+    pool.setPassword(password);
+    pool.setSchema(schema);
+    pool.setMinimumIdle(0);
+    pool.setMaximumPoolSize(4);
+    pool.setIdleTimeout(10_000);
+    pool.setConnectionTimeout(5_000);
+    return pool;
   }
 
   private static BindableService fixtureActorWriter(
