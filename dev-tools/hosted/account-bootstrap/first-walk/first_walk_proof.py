@@ -170,10 +170,12 @@ def join_world(cluster, keys, person, *, telnet=telnet_player):
         player.leave()
 
 
-def round_trip(player, person, password, *, expected=None, playing=nullcontext, checked=lambda _person: None):
+def round_trip(player, person, password, *, expected=None, playing=nullcontext, checked=lambda _person: None,
+               arrived=lambda: None):
     """Enter, check where the character is, walk there and back, and stop in the forest.
 
     ``checked`` is told before the first MOVE, because after that the start can never be checked again.
+    ``arrived`` is told after every MOVE.
     """
     player.enter(person, password, playing)
     room = player.look()
@@ -183,6 +185,7 @@ def round_trip(player, person, password, *, expected=None, playing=nullcontext, 
     visited = [room]
     for _ in range(2):
         visited.append(player.walk(visited[-1]))
+        arrived()
     require(visited[0] == visited[2] and visited[1] == _OTHER[room], "The player did not come back")
     if visited[-1] != layout.FAR_ROOM:
         visited.append(player.walk(visited[-1]))
@@ -218,20 +221,24 @@ def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_p
     """
     first, second = layout.PLAYERS
 
-    def start(connected, person):
-        return round_trip(connected, person, keys.password(person), playing=playing, checked=checked,
+    def start(connected, person, **options):
+        return round_trip(connected, person, keys.password(person), playing=playing, checked=checked, **options,
                           expected=layout.START_ROOM if person in unchecked else None)
 
     with telnet(cluster, keys) as player:
         sessions = [start(player, first)]
+
+        def stayed():
+            require(player.look() == layout.FAR_ROOM, "The other player's walk moved the first player")
+
         with telnet(cluster, keys) as other:
-            sessions.append(start(other, second))
+            sessions.append(start(other, second, arrived=stayed))
             other.leave()
         with browser(cluster, keys) as other:
             sessions.append(round_trip(other, second, keys.password(second), expected=layout.FAR_ROOM,
                                        playing=playing))
             other.leave()
-        require(player.look() == layout.FAR_ROOM, "The other player's walk moved the first player")
+        stayed()
         player.leave()
     sessions.append(websocket(cluster, keys))
     restart()
