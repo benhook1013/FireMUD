@@ -5,6 +5,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -140,7 +141,9 @@ class InstalledSmokeQueue(unittest.TestCase):
                 qualify.assert_not_called()
 
     def test_cleanup_modes_and_invalid_checkout_never_enter_queue(self):
+        # These modes lock the run directory first, so it has to exist.
         with (
+            tempfile.TemporaryDirectory() as run,
             patch.dict(os.environ, {"HEAVY_JOB_RUNNER": "fake-heavy --require-limit"}, clear=True),
             patch.object(smoke.Path, "resolve", autospec=True, side_effect=lambda p, **_: p),
             patch.object(smoke.os, "umask"),
@@ -151,11 +154,11 @@ class InstalledSmokeQueue(unittest.TestCase):
             patch.object(smoke, "qualify_installed_smoke") as qualify,
         ):
             for command in ("--resume-cleanup", "--verify-cleanup"):
-                with patch.object(sys, "argv", [str(SCRIPT), command, "/synthetic/run"]):
+                with patch.object(sys, "argv", [str(SCRIPT), command, run]):
                     smoke.main()
             checkout.assert_not_called()
-            resume.assert_called_once_with(Path("/synthetic/run"))
-            verify.assert_called_once_with(Path("/synthetic/run"))
+            resume.assert_called_once_with(Path(run))
+            verify.assert_called_once_with(Path(run))
             with (patch.object(sys, "argv", [str(SCRIPT), *ARGS]),
                   self.assertRaisesRegex(ValueError, "exact CI checkout")):
                 smoke.main()
