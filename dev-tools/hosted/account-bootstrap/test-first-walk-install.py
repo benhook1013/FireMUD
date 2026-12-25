@@ -748,6 +748,35 @@ class AttestorTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "account once"):
             attestor.FirstWalkInitialAccountAttestor(self.cluster, [], None, "k", None, None, None)
 
+    def test_one_play_is_checked_in_full_when_it_starts_and_ends(self):
+        checks = []
+
+        def binding(*_args):
+            checks.append("binding")
+            return self.current
+
+        with self.serving() as serving, patch.object(serving, "read_current_binding", binding):
+            with serving.play():
+                first = len(checks), self.ask(), len(self.statements)
+                for _ in range(4):
+                    self.assertNotEqual(self.ask(), b"")
+                self.assertNotEqual(first[1], b"")
+                self.assertEqual((first[0], len(checks)), (1, 2))  # At the start, then for the first answer only.
+                self.assertEqual(len(self.statements), first[2] + 4)
+            self.assertEqual(len(checks), 4)
+            with self.assertRaisesRegex(RuntimeError, "changed"), serving.play():
+                self.assertNotEqual(self.ask(), b"")
+                self.current = {**self.binding, "coordOpsRoAclDigest": SHA}
+            with self.assertRaisesRegex(RuntimeError, "installation changed"), serving.play():
+                self.fail("played on another installation")
+
+    def test_a_failed_play_is_not_followed_by_another(self):
+        with self.serving() as serving:
+            with self.assertRaisesRegex(ValueError, "refused"), serving.play():
+                raise ValueError("refused")
+            with self.assertRaisesRegex(RuntimeError, "did not close"), serving.play():
+                self.fail("played after a failure")
+
     def test_restarted_signer_keeps_its_trust_and_refuses_another(self):
         with self.serving():
             pass
@@ -1013,7 +1042,7 @@ class InstallOrderTest(unittest.TestCase):
         @contextmanager
         def signer(*_args):
             self.granted = _args[-1]
-            yield
+            yield SimpleNamespace(play=None)
 
         patcher = patch.object(installer, "serve_initial_account", signer)
         patcher.start()
@@ -1028,7 +1057,7 @@ class InstallOrderTest(unittest.TestCase):
         self.events.append("join " + person)
         self.maybe_fail("join " + person)
 
-    def fake_walk(self, _cluster, _keys, _restart, *, first_walk):
+    def fake_walk(self, _cluster, _keys, _restart, *, first_walk, playing):
         self.events.append("walk")
         self.maybe_fail("walk")
         return [first_walk]
@@ -1906,7 +1935,7 @@ class ScriptedWorld:
     def __init__(self, room=layout.START_ROOM):
         self.rooms = dict.fromkeys(layout.PLAYERS, room)
         self.lines, self.stuck, self.members, self.together = [], False, set(), 0
-        self.playing = set()
+        self.playing, self.brackets = set(), 0
 
     @contextmanager
     def player(self, name, person=None):
@@ -1949,8 +1978,15 @@ class WalkingProofTest(unittest.TestCase):
     keys = SimpleNamespace(password=lambda name: f"secret of {name}")
 
     def walk(self, world, restart=lambda: None, first_walk=True):
+        @contextmanager
+        def playing():
+            before = len(world.playing)
+            yield
+            self.assertEqual(len(world.playing), before + 1)
+            world.brackets += 1
+
         return proof.walking_proof(None, self.keys, restart, first_walk=first_walk,
-                                   telnet=world.telnet, browser=world.browser, websocket=world.websocket,
+                                   telnet=world.telnet, browser=world.browser, websocket=world.websocket, playing=playing,
                                    sleep=lambda seconds: world.lines.append(f"WAIT {seconds}"))
 
     def test_joining_never_plays(self):
@@ -1969,7 +2005,7 @@ class WalkingProofTest(unittest.TestCase):
         for row in sessions[:2]:
             self.assertEqual(row["rooms"], [layout.START_ROOM, layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
         self.assertEqual(sessions[2]["rooms"], [layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
-        self.assertEqual((world.together, world.playing), (2, set()))
+        self.assertEqual((world.together, world.playing, world.brackets), (2, set(), 5))
         self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 5)
         self.assertEqual(world.lines[restarts[0]:][:2], ["WAIT 60", "player: LOGIN"])
         self.assertEqual(world.lines[:8], [f"player: {line}" for line in (

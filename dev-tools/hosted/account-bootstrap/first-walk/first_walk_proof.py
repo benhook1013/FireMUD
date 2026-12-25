@@ -4,7 +4,7 @@ import http.client
 import json
 import re
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -52,10 +52,11 @@ class Player:
         goodbye = ["DISCONNECT logout"] if self.transport == "telnet" else []
         self.say("LOGOUT", "OK LOGOUT", "LOGOUT", 30, *goodbye)
 
-    def enter(self, person, password):
+    def enter(self, person, password, playing=nullcontext):
         """JOIN of a member changes nothing, so every visit types the same lines."""
         self.join(person, password)
-        self.say(f"PLAY {layout.WORLD_CHOICE}", "OK PLAY", "PLAY", 110)
+        with playing():
+            self.say(f"PLAY {layout.WORLD_CHOICE}", "OK PLAY", "PLAY", 110)
 
     def look(self):
         return shown_room(self.say("LOOK", "OK LOOK", "LOOK"))
@@ -112,7 +113,7 @@ class BrowserPlayer(Player):
         self.log.append(label)
         return json.loads(raw)["data"], cookies
 
-    def enter(self, person, password):
+    def enter(self, person, password, playing=nullcontext):
         import websocket
 
         signed_in, _ = self._account("sign-in", "/player-bootstrap", {
@@ -128,7 +129,8 @@ class BrowserPlayer(Player):
         self.socket = websocket.create_connection(
             f"ws://127.0.0.1:{self._port}/ws/game", timeout=30, origin=_ORIGIN, cookie=cookie)
         self.say("LOGIN", "OK LOGIN", "LOGIN", 100)
-        self.say(f"PLAY {world['tenantSlug']}/{layout.WORLD_SLUG}", "OK PLAY", "PLAY", 110)
+        with playing():
+            self.say(f"PLAY {world['tenantSlug']}/{layout.WORLD_SLUG}", "OK PLAY", "PLAY", 110)
 
 
 @contextmanager
@@ -166,9 +168,9 @@ def join_world(cluster, keys, person, *, telnet=telnet_player):
         player.leave()
 
 
-def round_trip(player, person, password, *, expected=None):
+def round_trip(player, person, password, *, expected=None, playing=nullcontext):
     """Enter, check where the character is, walk there and back, and stop in the forest."""
-    player.enter(person, password)
+    player.enter(person, password, playing)
     room = player.look()
     require(expected in (None, room), f"The {person} started in {room}, expected {expected}")
     visited = [room]
@@ -181,16 +183,17 @@ def round_trip(player, person, password, *, expected=None):
 
 
 def walking_proof(cluster, keys, restart, *, first_walk, telnet=telnet_player, browser=browser_player,
-                  websocket=require_public_websocket_closed, sleep=time.sleep):
+                  websocket=require_public_websocket_closed, sleep=time.sleep, playing=nullcontext):
     """Two players walk while both are connected, the second also from a browser. A restart moves neither."""
     expected, (first, second) = layout.START_ROOM if first_walk else None, layout.PLAYERS
     with telnet(cluster, keys) as player:
-        sessions = [round_trip(player, first, keys.password(first), expected=expected)]
+        sessions = [round_trip(player, first, keys.password(first), expected=expected, playing=playing)]
         with telnet(cluster, keys) as other:
-            sessions.append(round_trip(other, second, keys.password(second), expected=expected))
+            sessions.append(round_trip(other, second, keys.password(second), expected=expected, playing=playing))
             other.leave()
         with browser(cluster, keys) as other:
-            sessions.append(round_trip(other, second, keys.password(second), expected=layout.FAR_ROOM))
+            sessions.append(round_trip(other, second, keys.password(second), expected=layout.FAR_ROOM,
+                                       playing=playing))
             other.leave()
         require(player.look() == layout.FAR_ROOM, "The other player's walk moved the first player")
         player.leave()
@@ -200,7 +203,7 @@ def walking_proof(cluster, keys, restart, *, first_walk, telnet=telnet_player, b
     sleep(_REGION_LEASE_SECONDS)
     for person, connect in zip(layout.PLAYERS, (telnet, browser), strict=True):
         with connect(cluster, keys) as player:
-            player.enter(person, keys.password(person))
+            player.enter(person, keys.password(person), playing)
             room = player.look()
             require(room == layout.FAR_ROOM, f"The position of the {person} did not survive the restart: {room}")
             player.leave()

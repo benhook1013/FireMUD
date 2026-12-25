@@ -412,8 +412,9 @@ SELECT json_build_object(
         grants = [{"accountId": account, "tenantId": tenant, "playableStateNamespaceId": realm}
                   for account in self.journal.receipt("players").values()]
         (self.folder / "walked").touch(mode=0o600)
-        with serve_initial_account(self.cluster, self.keys, self.operators, self.journal, grants):
-            return {"sessions": walking_proof(self.cluster, self.keys, self.restart_services, first_walk=not done)}
+        with serve_initial_account(self.cluster, self.keys, self.operators, self.journal, grants) as attestor:
+            return {"sessions": walking_proof(
+                self.cluster, self.keys, self.restart_services, first_walk=not done, playing=attestor.play)}
 
     # Operator commands
 

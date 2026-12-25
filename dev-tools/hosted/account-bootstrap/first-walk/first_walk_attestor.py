@@ -18,6 +18,7 @@ from kind_initial_account_barrier_attestor import InstalledInitialAccountAttesto
 from kind_initial_account_barrier_owner import _READ_CURRENT, decode_original_initial_account
 from kind_login_coordination_hold import private_coordination_socket, serve_coordination_during_play
 from kind_native_backing import require, write_private
+from kind_play_check_window import PlayCheckWindow
 
 _PREFIX = "firemud-playable-dev-initial-account-barrier-observation-"
 _KEY_ID = "playable_dev_initial_account"
@@ -80,6 +81,23 @@ class FirstWalkInitialAccountAttestor(InstalledInitialAccountAttestor):
         self._requests[account] = self.original_request_id
         return reply
 
+    @contextmanager
+    def play(self):
+        """Check everything when one PLAY starts and when it ends. Its answers in between reread only their own row.
+
+        PLAY asks about six times within the 15 seconds of Account's lease, and one complete check takes over a second.
+        """
+        self._require_registered()
+        self.window.open()
+        try:
+            yield
+            self.window.close(self._require_registered)
+        finally:
+            self.window.abandon()
+
+    def _require_registered(self):
+        require(self.read_current_binding() == self.binding, "The registered installation changed")
+
     def trust_bytes(self):
         """Only the key is pinned, so a new registration needs no new trust file."""
         der = self.private_key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
@@ -136,6 +154,7 @@ def serve_initial_account(cluster, keys, operators, journal, grants):
             cluster, grants, keys.attestor(), _KEY_ID,
             lambda: current_binding(cluster, keys, operators, journal.registration),
             endpoint.require_current, lambda *_target: None, require_local_current=endpoint.require_current,
+            window=PlayCheckWindow(cluster.folder),
         )
         trust = attestor.trust_bytes()
         path = directory / "trust.json"
