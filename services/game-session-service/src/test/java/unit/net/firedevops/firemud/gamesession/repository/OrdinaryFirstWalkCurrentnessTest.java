@@ -146,7 +146,7 @@ class OrdinaryFirstWalkCurrentnessTest {
   private void refuses(Consumer<Boolean> change) {
     change.accept(true);
     assertThatThrownBy(() -> currentness.requireServing(target))
-        .isInstanceOf(IllegalStateException.class);
+        .isInstanceOf(OrdinaryFirstWalkCurrentness.NotServingException.class);
     change.accept(false);
     assertThat(currentness.requireServing(target)).isNotNull();
   }

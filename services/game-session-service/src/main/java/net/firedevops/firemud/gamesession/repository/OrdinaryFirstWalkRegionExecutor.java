@@ -167,6 +167,8 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
     try {
       requireRegistration.run();
       return false;
+    } catch (OrdinaryFirstWalkCurrentness.NotServingException refused) {
+      return true;
     } catch (StatusRuntimeException answer) {
       if (answer.getStatus().getCode() == Status.Code.FAILED_PRECONDITION) return true;
       throw answer;
