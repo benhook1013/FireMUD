@@ -1926,6 +1926,7 @@ class ScriptedWorld:
                 self.together = max(self.together, len(self.playing))
             elif verb == "LOGOUT":
                 self.playing.discard(who[0])
+                assert expected == ["OK LOGOUT", *(["DISCONNECT logout"] if name == "telnet" else [])]
             elif verb == "MOVE" and not self.stuck:
                 self.rooms[who[0]] = layout.FAR_ROOM if line.endswith("EAST") else layout.START_ROOM
             return (f"{expected[0]}\n\x1b[1mRoom: {self.rooms.get(who[0])} (ID: 7)\x1b[0m\r\n"

@@ -36,8 +36,8 @@ class Player:
     def __init__(self, transport, send):
         self.transport, self._send, self.log = transport, send, []
 
-    def say(self, line, expected, label, timeout=30):
-        response = self._send(line, [expected], label, timeout)
+    def say(self, line, expected, label, timeout=30, *more):
+        response = self._send(line, [expected, *more], label, timeout)
         self.log.append(label)
         return response
 
@@ -48,7 +48,9 @@ class Player:
         self.say(f"JOIN {layout.WORLD_CHOICE}", "OK JOIN", "JOIN", 65)
 
     def leave(self):
-        self.say("LOGOUT", "OK LOGOUT", "LOGOUT")
+        """Telnet also prints why the line then closes. A browser is told by the close itself."""
+        goodbye = ["DISCONNECT logout"] if self.transport == "telnet" else []
+        self.say("LOGOUT", "OK LOGOUT", "LOGOUT", 30, *goodbye)
 
     def enter(self, person, password):
         """JOIN of a member changes nothing, so every visit types the same lines."""
