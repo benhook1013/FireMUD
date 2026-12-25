@@ -107,6 +107,9 @@ public final class CanonicalGameplayLoginResult implements AutoCloseable {
           || !GameSessionAccountDelegationProfile.PROFILE.equals(response.getTokenProfile()))
         throw invalid();
       UUID accountId = uuid(response.getAccountId());
+      if (originalRequest.hasConnectLogin()
+          && !originalRequest.getConnectLogin().getAccountId().equals(response.getAccountId()))
+        throw invalid();
       UUID jti = v4(response.getTokenJti());
       String compact = response.getAuthToken();
       if (compact.isEmpty()

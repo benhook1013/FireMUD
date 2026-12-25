@@ -45,6 +45,7 @@ import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract;
+import net.firedevops.firemud.common.security.GameplayConnectToken;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.ContextClaims;
 import net.firedevops.firemud.springcloudgateway.SpringCloudGatewayApplication;
@@ -194,6 +195,7 @@ class BrowserGameplaySocketIntegrationTest {
 
     // Logging out before connecting: only the page that asked for the token may, and it sticks.
     assertThat(revoke(token, "someone-else").statusCode()).isEqualTo(403);
+    assertThat(tokenMarkers(token)).isZero();
     var revoked = revoke(token, "request-1");
     assertThat(revoked.statusCode()).isEqualTo(204);
     assertThat(revoked.headers().firstValue("Set-Cookie").orElseThrow())
@@ -204,7 +206,31 @@ class BrowserGameplaySocketIntegrationTest {
             "HTTPOnly",
             "Secure",
             "SameSite=Strict");
+    assertThat(tokenMarkers(token)).isOne();
     assertThat(refusal(ORIGIN, token)).isEqualTo("403 CONNECT_TOKEN_REPLAYED");
+  }
+
+  /** How many of the token's two markers, spent and denied, Redis holds. */
+  private static long tokenMarkers(String token) {
+    var jti =
+        UUID.fromString(
+            GameplayConnectToken.verify(
+                    token,
+                    ignored -> (RSAPublicKey) accountKeys.getPublic(),
+                    System.currentTimeMillis(),
+                    0)
+                .source()
+                .connectTokenJti());
+    var administrator = RedisClient.create(uri(null));
+    try (var connection = administrator.connect()) {
+      return connection
+          .sync()
+          .exists(
+              GatewayConnectTokenReplayContract.replayKey(jti),
+              GatewayConnectTokenReplayContract.denyKey(jti));
+    } finally {
+      administrator.shutdown();
+    }
   }
 
   private static HttpResponse<Void> revoke(String token, String csrf) throws Exception {

@@ -82,11 +82,10 @@ public final class ConnectTokenAdmissionMonitor implements AutoCloseable {
       var current = keys;
       if (current == null) {
         current = new AccountPublicJwksCache(source, source.sourceIdentity(), clock, KEY_AGE);
-        current.refresh();
+        // Kept even if the first refresh fails: a rejected cache must stay rejected.
         keys = current;
-      } else {
-        current.refresh();
       }
+      current.refresh();
       keysReported = false;
     } catch (RuntimeException unavailable) {
       if (!keysReported) {

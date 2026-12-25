@@ -17,6 +17,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract.Readiness;
@@ -40,6 +41,9 @@ public final class ConnectTokenReplayOwner {
   private final Connections connections;
   private final Settings settings;
   private final MeterRegistry metrics;
+
+  /** An uncertain write whose quarantine Redis has not accepted yet. Lost with this process. */
+  private final AtomicBoolean quarantineOwed = new AtomicBoolean();
 
   public ConnectTokenReplayOwner(
       Connections connections, Settings settings, MeterRegistry metrics) {
@@ -222,8 +226,10 @@ public final class ConnectTokenReplayOwner {
       return write.get();
     } catch (UncertainWriteException uncertain) {
       // A write that may not survive ends continuity for every token under this fence.
-      try (var fresh = pinned()) {
-        fresh.quarantine(fresh.readiness().map(Readiness::replayAdmissionFence), "write_uncertain");
+      quarantineOwed.set(true);
+      try {
+        // Opening a connection starts the owed quarantine; if this one can't, the next one does.
+        pinned().close();
       } catch (RuntimeException unreachable) {
         uncertain.addSuppressed(unreachable);
       }
@@ -231,11 +237,24 @@ public final class ConnectTokenReplayOwner {
     }
   }
 
+  /** Nothing here reads, spends or reopens anything before an owed quarantine has started. */
+  private void settleOwedQuarantine(Pinned redis) {
+    if (!quarantineOwed.getAndSet(false)) return;
+    try {
+      redis.quarantine(redis.readiness().map(Readiness::replayAdmissionFence), "write_uncertain");
+    } catch (RuntimeException notStarted) {
+      quarantineOwed.set(true);
+      throw notStarted;
+    }
+  }
+
   private Pinned pinned() {
     StatefulRedisConnection<String, String> connection = null;
     try {
       connection = connections.open();
-      return new Pinned(connection);
+      var redis = new Pinned(connection);
+      settleOwedQuarantine(redis);
+      return redis;
     } catch (RuntimeException failure) {
       if (connection != null) connection.close();
       throw failure instanceof ReplayUnavailableException

@@ -95,10 +95,13 @@ public final class FirstPartyConnectAdmission {
     long expiresAt = token.source().sourceExpiresAtEpochSeconds() * 1_000L;
     // The skew only covers clocks disagreeing about a live token; it never extends the context.
     if (now >= expiresAt) throw new RefusedException(Refusal.EXPIRED);
+    // With Account's clock ahead, a full-length token still has more than the longest context left.
+    long contextExpiresAt =
+        Math.min(expiresAt, now + GameplayConnectToken.MAX_LIFETIME_SECONDS * 1_000L);
     return GatewayFirstPartyConnectContextEnvelope.sign(
         token.source(),
         new GatewayContextMetadata(
-            canonicalClientAddress, UUID.randomUUID().toString(), now, now, expiresAt),
+            canonicalClientAddress, UUID.randomUUID().toString(), now, now, contextExpiresAt),
         contextKey);
   }
 
