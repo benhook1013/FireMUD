@@ -119,6 +119,8 @@ public final class AuthenticatedDirectTextSessions {
     private final Map<Thread, CanonicalGameplayLoginResult> borrowed = new ConcurrentHashMap<>();
     private final AtomicReference<InstalledFixtureOriginalNewCandidate.Attempt> fixtureAttempt =
         new AtomicReference<>();
+    // Guarded by the command monitor during borrowed LOGIN; lifecycle resets under write lock.
+    private boolean fixtureAttemptMayHaveEffects;
     private volatile InitialGameplayLoginCredentialPresentation credentials;
     private volatile InitialGameplayLoginOwner.Outcome outcome;
     DirectTextWorldSelectionService.SelectionSnapshot menu;
@@ -179,6 +181,7 @@ public final class AuthenticatedDirectTextSessions {
         ordinaryAttempt = null;
         ordinaryPlaySelector = null;
         fixtureAttempt.set(null);
+        fixtureAttemptMayHaveEffects = false;
         credentials =
             InitialGameplayLoginCredentialPresentation.fromAuthenticatedIngress(
                 ingress, email, ownedSecret);
@@ -222,6 +225,7 @@ public final class AuthenticatedDirectTextSessions {
         joinedFixture = null;
         admittedFixture = null;
         fixtureAttempt.set(null);
+        fixtureAttemptMayHaveEffects = false;
         joinedOrdinary = null;
         ordinaryPlaySelector = null;
         if (owned != null) owned.close();
@@ -355,10 +359,23 @@ public final class AuthenticatedDirectTextSessions {
       });
     }
 
-    /**
-     * Release only the just-created attempt after definitive pre-admission denial under custody.
-     */
-    void releaseFreshDeniedFixtureAttempt(
+    // Mark before invoking INITIAL, even if its response fails or refuses: absence of a
+    // successful response does not prove that the original owner made no effects.
+    void markFixtureAttemptMayHaveEffects(
+        JoinedFixture joined, InstalledFixtureOriginalNewCandidate.Attempt attempt) {
+      requireFixtureAttemptCustody(joined, attempt);
+      fixtureAttemptMayHaveEffects = true;
+    }
+
+    /** Release only after definitive pre-admission denial with no possible earlier effects. */
+    void releasePreDispatchDeniedFixtureAttempt(
+        JoinedFixture joined, InstalledFixtureOriginalNewCandidate.Attempt attempt) {
+      requireFixtureAttemptCustody(joined, attempt);
+      if (!fixtureAttemptMayHaveEffects && !fixtureAttempt.compareAndSet(attempt, null))
+        throw unavailable();
+    }
+
+    private void requireFixtureAttemptCustody(
         JoinedFixture joined, InstalledFixtureOriginalNewCandidate.Attempt attempt) {
       requireLive();
       if (!Thread.holdsLock(this)
@@ -367,7 +384,7 @@ public final class AuthenticatedDirectTextSessions {
           || selectedScope != joined.scope()
           || admittedFixture != null
           || attempt == null
-          || !fixtureAttempt.compareAndSet(attempt, null)) throw unavailable();
+          || fixtureAttempt.get() != attempt) throw unavailable();
     }
 
     private void requireNoUnresolvedFixtureAttempt() {
@@ -417,6 +434,7 @@ public final class AuthenticatedDirectTextSessions {
           ordinaryAttempt = null;
           ordinaryPlaySelector = null;
           fixtureAttempt.set(null);
+          fixtureAttemptMayHaveEffects = false;
         } finally {
           lifetime.writeLock().unlock();
         }
