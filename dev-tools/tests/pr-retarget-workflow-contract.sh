@@ -1540,13 +1540,12 @@ require_contains "$ROOT_DIR/dev-tools/hosted/preview/write-preview-summary.sh" '
 for job in image-meta pr-local-smoke; do
   assert_job_condition runtime-images.yml "$job" "$required_condition"
 done
-assert_job_contains runtime-images.yml pr-local-smoke 'timeout-minutes: 45'
+assert_job_contains runtime-images.yml pr-local-smoke 'timeout-minutes: 60'
 
 for job in build-base-image build-runtime-images smoke-full; do
   assert_job_contains runtime-images.yml "$job" "github.event_name != 'pull_request'"
 done
 
-assert_job_contains runtime-images.yml pr-local-smoke 'SMOKE_IMAGE_LOCAL_ONLY:'
 assert_job_contains runtime-images.yml pr-local-smoke 'build-local-smoke-images.sh'
 assert_job_contains runtime-images.yml pr-local-smoke 'actions/upload-artifact@'
 for forbidden in 'packages: write' 'docker/login-action@' 'push: true' 'type=registry,ref='; do

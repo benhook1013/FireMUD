@@ -34,6 +34,19 @@ WORKLOADS = (
 _POD_BUDGET = 170
 _DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 _FIXTURE_WS_PATH = "/ws/game/run-owned-fixture"
+# Every owner the real LOGIN, PLAY and LOOK proof needs. Local runs and CI select it with --transport.
+_PLAY_SETTINGS = {
+    "FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP": "true",
+    "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT": "true",
+    "FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF": "true",
+    "FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER": "true",
+    "FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL": "true",
+    "FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_BIRTH_ENABLED": "true",
+    "FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK": "true",
+    "FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL": "true",
+    "FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_MAX_REFUSALS": "8",
+    "FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_REQUIRED_HEADROOM": "1",
+}
 
 
 def read_json(path):
@@ -335,7 +348,8 @@ def diagnose_before_first_open(scope, gs):
     return {"world": f"{source['tenantSlug']}/{source['worldSlug']}", "websocketPodUid": gs.uid}
 
 
-def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
+def report_installed_fixture_command(scope, gs, deadline_seconds):
+    """Print the player's step times and any refusal, on success too, so a shrinking margin is visible."""
     from kind_smoke_scope import RetainedPod
 
     signature = re.compile(
@@ -356,7 +370,12 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
         r"|Installed fixture original NEW lease committed elapsed_ms=[0-9]{1,8}"
         r"|Installed fixture original NEW region prepared elapsed_ms=[0-9]{1,8}"
         r"|Installed fixture original NEW final admission verified elapsed_ms=[0-9]{1,8} lease_remaining_ms=-?[0-9]{1,8}"
-        r"|Installed fixture original NEW closing owner checks passed elapsed_ms=[0-9]{1,8})$"
+        r"|Installed fixture original NEW closing owner checks passed elapsed_ms=[0-9]{1,8}"
+        r"|Installed fixture original NEW final step attempt=[12] step=[a-z_]{1,32}"
+        r" step_ms=[0-9]{1,8} elapsed_ms=[0-9]{1,8}"
+        r"|Installed fixture original NEW final attempt=[12] outcome=(?:complete|failed)"
+        r" since_last_step_ms=[0-9]{1,8} elapsed_ms=[0-9]{1,8} cpu_throttled_ms=[0-9]{1,8}"
+        r" load_average=-?[0-9]{1,4}\.[0-9]{1,17} causes=[A-Za-z0-9_$@:,]{1,2048})$"
     )
     create_failure = re.compile(
         r"Initial Account OPEN create attempt did not complete originalRequestId=[0-9a-f-]{36}"
@@ -372,7 +391,7 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
         if read_diagnostic_pod() != gs:
             return
         logs = subprocess.check_output(
-            scope.kubectl("logs", f"pod/{gs.name}", "--since=140s", "--tail=150"),
+            scope.kubectl("logs", f"pod/{gs.name}", "--since=140s", "--tail=2000"),
             text=True, timeout=deadline_seconds(4), stderr=subprocess.DEVNULL,
         )
         if read_diagnostic_pod() != gs:
@@ -383,7 +402,7 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
                 matches.append(match[0])
             elif match := create_failure.search(line):
                 matches.append(f"Installed fixture initial Account OPEN create failureType={match[1]}")
-        for diagnostic in matches[-12:]:
+        for diagnostic in matches[-40:]:
             print(diagnostic, file=sys.stderr)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         print("Installed fixture command diagnostics unavailable.", file=sys.stderr)
@@ -446,7 +465,7 @@ def prove_installed_positive_player(scope, proxy, gs, selector, transport, deadl
                 f" Next expected command: {next(iter(expected_labels[len(completed):]), 'none')}.",
                 file=sys.stderr,
             )
-            report_installed_fixture_command_failure(scope, gs, deadline_seconds)
+            report_installed_fixture_command(scope, gs, deadline_seconds)
         raise
     if [step["label"] for step in rounds] != expected_labels:
         raise ValueError("Installed player command receipt is incomplete")
@@ -461,6 +480,7 @@ def prove_installed_positive_player(scope, proxy, gs, selector, transport, deadl
         "ownerChecks": read_passed_play_window(scope.root),
     })
     print(f"Installed {transport} verified {' → '.join(expected_labels)}.", file=sys.stderr)
+    report_installed_fixture_command(scope, gs, deadline_seconds)
 
 
 def prove_held_clients(scope, gateway, proxy, gs, serve_initial_account=None, serve_final_region=None):
@@ -1729,6 +1749,10 @@ def main():
     parser.add_argument("--node-image", required=True)
     parser.add_argument("--image-tag", required=True)
     parser.add_argument("--checkout-sha", required=True)
+    parser.add_argument(
+        "--transport", choices=("telnet", "websocket"),
+        help="prove LOGIN, PLAY and LOOK on this transport; without it, PLAY stays held",
+    )
     args = parser.parse_args()
     os.umask(0o077)
     repo = args.repo.resolve(strict=True)
@@ -1742,7 +1766,15 @@ def main():
         raise ValueError("Installed Smoke requires the exact CI checkout and local image tag")
     maybe_queue_heavy_job(repo)
     sys.path[:0] = [str(repo / "dev-tools/hosted/account-bootstrap"), str(repo / "dev-tools/smoke")]
+    if args.transport:
+        os.environ.update(_PLAY_SETTINGS, FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT=args.transport)
     qualify_installed_smoke(repo, args.run_directory, args.kind_binary, args.node_image, args.image_tag, actual)
+    output = os.environ.get("GITHUB_OUTPUT")
+    if args.transport and output:
+        # Only a finished run with this transport's player receipt qualifies its images.
+        read_json(args.run_directory / f"positive-{args.transport}-player-receipt.json")
+        with Path(output).open("a", encoding="utf-8") as stream:
+            stream.write("preview_artifact_qualified=true\n")
 
 
 if __name__ == "__main__":

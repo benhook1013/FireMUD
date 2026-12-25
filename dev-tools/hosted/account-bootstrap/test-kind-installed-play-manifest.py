@@ -2571,6 +2571,11 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
             " initializerId=22222222-2222-2222-2222-222222222222 failureType=java.lang.IllegalStateException"
         )
         create_diagnostic = "Installed fixture initial Account OPEN create failureType=java.lang.IllegalStateException"
+        step = "Installed fixture original NEW final step attempt=1 step=capacity_commit step_ms=812 elapsed_ms=3120"
+        finished = (
+            "Installed fixture original NEW final attempt=1 outcome=failed since_last_step_ms=950 elapsed_ms=5003"
+            " cpu_throttled_ms=0 load_average=11.42 causes=IllegalStateException@Owner:1045"
+        )
         with (
             patch.object(scope_module.RetainedPod, "read", return_value=pod) as read,
             patch.object(subprocess, "check_output", return_value=(
@@ -2578,15 +2583,16 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
                 f"WARN {diagnostic} private suffix\n"
                 f"WARN {observation} private suffix\nWARN {refusal}\n"
                 f"WARN {refusal} private suffix\nWARN {create_failure}\n"
+                f"INFO {step}\nINFO {step} private suffix\nINFO {finished}\nINFO {finished} private suffix\n"
             )),
             patch("builtins.print") as output,
         ):
-            runner["report_installed_fixture_command_failure"](scope, pod, lambda value: value)
+            runner["report_installed_fixture_command"](scope, pod, lambda value: value)
 
         self.assertEqual(read.call_count, 2)
         self.assertEqual(
             [record.args[0] for record in output.call_args_list],
-            [diagnostic, observation, refusal, create_diagnostic],
+            [diagnostic, observation, refusal, create_diagnostic, step, finished],
         )
 
 
