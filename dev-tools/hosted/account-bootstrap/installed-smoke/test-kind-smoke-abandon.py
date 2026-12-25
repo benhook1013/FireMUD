@@ -132,6 +132,22 @@ class AbandonRunTest(unittest.TestCase):
             self.abandon()
         self.assert_nothing_deleted()
 
+    def test_unclear_pause_result_still_unpauses_the_kept_cluster(self):
+        def docker(command, **options):
+            result = self.docker(command, **options)
+            if command[3] == "pause":
+                raise abandon.subprocess.TimeoutExpired(command, 60)
+            if command[3] == "unpause":
+                self.assertFalse(options["check"])
+            return result
+
+        with patch.object(abandon.subprocess, "run", side_effect=docker), \
+                self.assertRaises(abandon.subprocess.TimeoutExpired) as caught:
+            self.abandon()
+        self.assertEqual(caught.exception.cmd[3], "pause")
+        self.assertEqual([command[0] for command in self.commands], ["exec", "pause", "unpause"])
+        self.assert_nothing_deleted()
+
     def test_stopped_node_or_exited_postgres_saves_the_data_files(self):
         for running in (False, True):
             with self.subTest(running=running):

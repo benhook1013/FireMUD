@@ -94,10 +94,12 @@ def save_evidence(scope, directory):
             if _DUMP_END not in saved.read():
                 raise RuntimeError("The database dump is incomplete; nothing was deleted")
     # Files copied from a live node can change size mid-read, so hold it still.
-    if running:
-        subprocess.run((*DOCKER_ARGV_PREFIX, "pause", container_id), check=True, timeout=60,
-                       stdout=subprocess.DEVNULL)
+    paused = False
     try:
+        if running:
+            subprocess.run((*DOCKER_ARGV_PREFIX, "pause", container_id), check=True, timeout=60,
+                           stdout=subprocess.DEVNULL)
+            paused = True
         _save_tree(container_id, "/var/log/pods", directory / "pod-logs.tar", may_be_absent=False)
         for name in ("redis-coord-data", "redis-coord-replica-data"):
             _save_tree(container_id, _FIXTURE + name, directory / f"{name}.tar")
@@ -105,7 +107,8 @@ def save_evidence(scope, directory):
             _save_tree(container_id, _FIXTURE + "postgres", directory / "postgres-data.tar")
     finally:
         if running:
-            subprocess.run((*DOCKER_ARGV_PREFIX, "unpause", container_id), check=True, timeout=60,
+            # A pause that timed out may still have taken effect, so try to undo it and keep the first error.
+            subprocess.run((*DOCKER_ARGV_PREFIX, "unpause", container_id), check=paused, timeout=60,
                            stdout=subprocess.DEVNULL)
     return {path.name: _digest(path) for path in sorted(directory.iterdir())}
 
