@@ -322,7 +322,7 @@ class RetainedPod:
         pod = json.loads(result)
         [observed] = pod["status"]["containerStatuses"]
         if (
-            pod["metadata"]["namespace"] != getattr(scope, "namespace", "dev")
+            pod["metadata"]["namespace"] != scope.namespace
             or pod["metadata"]["name"] != name
             or pod["metadata"].get("deletionTimestamp")
             or pod["spec"]["nodeName"] != scope.node

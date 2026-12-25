@@ -15,7 +15,7 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
    ```ini
    [wsl2]
    memory=10GB
-   swap=8GB
+   swap=4GB
    ```
 
 2. **Put the checkout on the commit to run**, with no uncommitted changes. All commands below start in the checkout.
@@ -62,7 +62,7 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
        --folder ~/.local/state/firemud-first-walk --accept-creator-terms
    ```
 
-**Time.** On a cloud machine the installation took about 20 minutes with the images already built. Expect the image build to take well over half an hour on this PC. The step `signer` alone takes about 6 minutes, of which 5 are a fixed wait. Don't stop the tool or the PC during `signer`: its plan works for only 5 minutes and is made once.
+**Time.** On a cloud machine the installation took about 20 minutes with the images already built. The image build took about 11 minutes on the PC. The running cluster used at most 5 GB of memory in the cloud, also during a restart of all services. The step `signer` alone takes about 6 minutes, of which 5 are a fixed wait. Don't stop the tool or the PC during `signer`: its plan works for only 5 minutes and is made once.
 
 **Stop and resume.** Ctrl+C is safe at any other time. Run the same command again: finished steps are skipped. `--until STEP` stops earlier, for example `--until coordination`.
 
