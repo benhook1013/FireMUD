@@ -15,7 +15,7 @@ import java.util.function.Supplier;
  */
 public final class RecentlyDecoded<K, V> {
   private static final int MAX_ENTRIES = 16;
-  private static final int MAX_REMEMBERED_BYTES = 1024 * 1024;
+  static final int MAX_REMEMBERED_BYTES = 1024 * 1024;
 
   private final Map<K, V> values =
       new LinkedHashMap<>(MAX_ENTRIES, 0.75f, true) {
