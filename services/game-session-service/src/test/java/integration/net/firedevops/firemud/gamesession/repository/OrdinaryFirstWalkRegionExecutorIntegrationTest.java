@@ -13,6 +13,7 @@ import static org.mockito.Mockito.when;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.lettuce.core.AclSetuserArgs;
+import io.lettuce.core.SetArgs;
 import io.lettuce.core.protocol.CommandType;
 import java.time.Duration;
 import java.time.Instant;
@@ -430,6 +431,107 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
           .isEqualTo(OrdinaryGameplayCommandOwner.MoveOutcome.APPLIED);
     }
     verify(world, times(2)).commit(any(), any());
+  }
+
+  /** A restarted Redis that lost its last writes may still show the lease of an earlier owner. */
+  @Test
+  void anEarlierOwnerWhoseLeaseReappearsCannotRunAMove() throws Exception {
+    var original = regionBinding.installation();
+    var earlierServing = original.serving();
+    var lease = ascii(original.grant.key());
+    byte[] earlierLease = admin.get(lease);
+    var successor = successor();
+    assertThat(successor.status.executorFence()).isGreaterThan(original.status.executorFence());
+    admin.set(lease, earlierLease, SetArgs.Builder.px(30_000));
+
+    var command = queue("move north");
+    var turns = new java.util.concurrent.atomic.AtomicInteger();
+    try (var earlier = executor(earlierServing, turns::incrementAndGet);
+        var restarted = executor(original, () -> {});
+        var current = executor(successor, () -> {})) {
+      // Redis says that this owner holds the region. Only the fence in PostgreSQL refuses it.
+      earlier.start();
+      Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> turns.get() > 5);
+      assertThat(earlier.running()).isTrue();
+      assertThatThrownBy(restarted::start).isInstanceOf(IllegalStateException.class);
+      // The current owner lost its own lease, so it stops as well.
+      current.start();
+      awaitStopped(current);
+    }
+    assertThat(admin.get(lease)).isEqualTo(earlierLease);
+    assertThat(reread(command).getExecutionOutcome()).isEqualTo("ACCEPTED");
+    assertThat(openBatchState()).isNull();
+    verify(world, times(0)).commit(any(), any());
+  }
+
+  @ParameterizedTest
+  @EnumSource(LostRedisData.class)
+  void aRedisThatLostARegionsTicksIsNotTakenOver(LostRedisData lost) throws Exception {
+    var original = regionBinding.installation();
+    var identity = committed.candidate().bindingIdentity();
+    var meta =
+        ascii(
+            CanonicalGameplayRegionRedisKeys.meta(
+                identity.tenantId(), identity.gameInstanceId(), identity.regionId()));
+    var before = admin.hgetall(meta);
+    try (var executor = executor(original, () -> {})) {
+      executor.start();
+      awaitOutcome(queue("move north"), "APPLIED");
+    }
+    byte[] intact = admin.dump(meta);
+    admin.del(meta);
+    if (lost == LostRedisData.LAST_TICK) admin.hset(meta, before);
+    assertThatThrownBy(this::successor).isInstanceOf(IllegalStateException.class);
+    var status = new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl());
+    assertThat(status.find(original.source).orElseThrow().executorFence())
+        .isEqualTo(original.status.executorFence());
+
+    // The same store with its data intact is taken over again.
+    admin.del(meta);
+    admin.restore(meta, 0, intact);
+    try (var executor = executor(successor(), () -> {})) {
+      executor.start();
+      awaitOutcome(queue("move north"), "APPLIED");
+    }
+    verify(world, times(2)).commit(any(), any());
+  }
+
+  private enum LostRedisData {
+    EVERYTHING,
+    LAST_TICK
+  }
+
+  /** The durable stage outlives a lost marker, so the move is never sent a second time. */
+  @Test
+  void aLostPendingMarkerHoldsTheMoveInsteadOfSendingItAgain() throws Exception {
+    var identity = committed.candidate().bindingIdentity();
+    var meta =
+        ascii(
+            CanonicalGameplayRegionRedisKeys.meta(
+                identity.tenantId(), identity.gameInstanceId(), identity.regionId()));
+    var before = admin.hgetall(meta);
+    var command = queue("move north");
+    loseWorldAnswers.set(true);
+    try (var executor = executor(regionBinding.installation(), () -> {})) {
+      executor.start();
+      Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> !worldReceipts.isEmpty());
+    }
+    loseWorldAnswers.set(false);
+    admin.del(
+        ascii(
+            CanonicalGameplayRegionRedisKeys.pendingMovement(
+                identity.tenantId(), identity.gameInstanceId(), identity.regionId())));
+    admin.del(meta);
+    admin.hset(meta, before);
+    var checks = new java.util.concurrent.atomic.AtomicInteger();
+    try (var executor = executor(successor(), checks::incrementAndGet)) {
+      executor.start();
+      Awaitility.await()
+          .atMost(Duration.ofSeconds(20))
+          .until(() -> !executor.running() || checks.get() > 5);
+    }
+    assertThat(reread(command).getExecutionOutcome()).isEqualTo("STAGED");
+    verify(world, times(1)).commit(any(), any());
   }
 
   @Test
