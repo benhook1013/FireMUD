@@ -323,3 +323,31 @@ it('asks for no cookie when signed out before the world was read', async () => {
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(connectCalls()).toHaveLength(before);
 });
+
+it('lets the player pick another world after one could not be entered', async () => {
+  answers['/bootstrap/worlds'] = [
+    WORLD,
+    { tenantSlug: 't', worldSlug: 'big', displayName: 'Big' },
+  ];
+  answers['/bootstrap/worlds/big/realms?tenantSlug=t'] = [REALM];
+  answers['/connect-token'] = { refuse: 'JOIN_REQUIRED' };
+  signIn();
+  await vi.waitFor(() => expect(status()).toBe('Choose a world.'));
+  const [small, big] = find('realms').querySelectorAll('button');
+  small.click();
+  expect(find('realms').hidden).toBe(true);
+  await vi.waitFor(() => expect(find('reconnect').hidden).toBe(false));
+  expect(find('realms').hidden).toBe(false);
+
+  answers['/connect-token'] = { requestId: 'r' };
+  small.click();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+  FakeSocket.all[0].close();
+  expect(find('realms').hidden).toBe(false);
+
+  big.click();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(2));
+  FakeSocket.all[1].accept();
+  expect(status()).toBe('Connected. Type PLAY t/big');
+  expect(find('realms').hidden).toBe(true);
+});
