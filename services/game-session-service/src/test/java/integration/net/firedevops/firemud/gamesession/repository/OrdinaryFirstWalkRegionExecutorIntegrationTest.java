@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -24,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingProvisionalCasEvidence;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
@@ -40,6 +42,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.BeanUtils;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -259,9 +262,20 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
   /** Without a new player nobody would start an executor, so teardown ends the move itself. */
   @ParameterizedTest
   @EnumSource(Interrupted.class)
-  void teardownEndsTheMoveOfAPlayerWhoseProcessIsGone(Interrupted interrupted) throws Exception {
+  void aMoveEndsWithoutAnExecutorAndTheRegionServesOn(Interrupted interrupted) throws Exception {
+    endMoveWithoutExecutor(interrupted, false);
+  }
+
+  /** Teardown has retained the logout by then, and the takeover must still accept the admission. */
+  @Test
+  void teardownEndsTheMoveOfALoggedOutPlayerWhoseProcessIsGone() throws Exception {
+    endMoveWithoutExecutor(Interrupted.BEFORE_THE_SEND, true);
+  }
+
+  private void endMoveWithoutExecutor(Interrupted interrupted, boolean loggedOut) throws Exception {
     var command = interrupt(interrupted);
     var original = regionBinding.installation();
+    if (loggedOut) retainLogout();
     var region = OrdinaryGameplayRegionCustody.Region.of(committed.candidate().bindingIdentity());
     var owner =
         CanonicalGameplayRegionLeaseOwnerFactory.compose(
@@ -303,11 +317,74 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
       var held = custody.serving(region).orElseThrow();
       moves.settle(fixture.transitionId());
       assertThat(custody.serving(region)).containsSame(held);
+      if (loggedOut) return;
 
       // The next admission serves the same installation.
       serving.admitted(held, target());
       awaitOutcome(queue("move north"), "APPLIED");
     }
+  }
+
+  /** The player installed last may never commit; an earlier player's move still ends. */
+  @Test
+  void anUnfinishedAdmissionDoesNotHoldAnEarlierPlayersMove() throws Exception {
+    var command = interrupt(Interrupted.BEFORE_THE_SEND);
+    var evidence = regionBinding.installation().evidence;
+    var sibling = installedFor(UUID.randomUUID(), evidence, successor());
+    assertThatThrownBy(sibling::serving)
+        .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
+    var custody = mock(OrdinaryGameplayRegionCustody.class);
+    when(custody.recover(any(), eq(fixture.transitionId()), any(), anyLong())).thenReturn(sibling);
+    try (var serving = new OrdinaryFirstWalkRegionServing(asked -> Optional.empty(), executors())) {
+      new OrdinaryFirstWalkMovementSettlement(
+              fixture.dsl(),
+              custody,
+              serving,
+              new CanonicalMovementReceiptRecoveryOwner(batches, world),
+              CLOCK)
+          .settle(fixture.transitionId());
+    }
+    assertThat(reread(command).getExecutionOutcome()).isEqualTo("FAILED");
+    assertThat(commands.hasUnsettledCanonicalMove(fixture.transitionId())).isFalse();
+  }
+
+  /** The held region as another player's provisional installation leaves it. */
+  private static Installation installedFor(
+      UUID transitionId, CanonicalGameplayBindingProvisionalCasEvidence evidence, Installation held)
+      throws Exception {
+    var constructor = Installation.class.getDeclaredConstructors()[0];
+    constructor.setAccessible(true);
+    return (Installation)
+        constructor.newInstance(
+            ReflectionTestUtils.getField(held, "owner"),
+            transitionId,
+            held.worldRequest,
+            evidence,
+            held.source,
+            held.incarnation,
+            held.preparation,
+            held.grant,
+            held.status,
+            ReflectionTestUtils.getField(held, "completedTransfer"));
+  }
+
+  /** The first step of teardown, which the end of the move follows. */
+  private void retainLogout() {
+    var work =
+        new CanonicalGameplayAdmittedTeardownRepository(fixture.dsl()).read(fixture.transitionId());
+    var session =
+        admin.get(
+            ascii(
+                CanonicalGameplaySessionRedisKeys.session(
+                    tags.assignmentForRetainedCapacityExecution(fixture.transitionId()),
+                    work.candidate().bindingIdentity().bindingRef())));
+    new CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository(fixture.dsl())
+        .prepare(
+            UUID.nameUUIDFromBytes(work.execution().canonicalBytes()),
+            work.candidate(),
+            work.finalSessionSha256(),
+            work.execution(),
+            session);
   }
 
   private enum Interrupted {
