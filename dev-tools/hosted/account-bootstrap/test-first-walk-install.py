@@ -12,10 +12,12 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -322,6 +324,9 @@ class OverlayTest(unittest.TestCase):
                          - {f"{layout.MATERIALIZER}-client"})
         flagged = {name for name, row in rows.items() if "FIREMUD_FIRST_WALK_ENABLED" in json.dumps(row)}
         self.assertEqual(flagged, set(layout.SERVICES))
+        (origins,) = (row["value"] for row in rows[layout.GATEWAY]["spec"]["template"]["spec"]["containers"][0]["env"]
+                      if row["name"] == "FIREMUD_FIRST_WALK_BROWSER_ORIGINS")
+        self.assertIn(proof._ORIGIN, origins.split(","))
 
     def test_every_mounted_secret_key_exists(self):
         keys = shared_keys()
@@ -1884,6 +1889,9 @@ class ScriptedWorld:
     def telnet(self, *_args):
         return self.player("telnet")
 
+    def browser(self, *_args):
+        return self.player("websocket")
+
     def websocket(self, *_args):
         self.lines.append("PUBLIC SOCKET")
         return {"transport": "websocket", "refused": "CONNECT_TOKEN_MISSING"}
@@ -1894,7 +1902,7 @@ class WalkingProofTest(unittest.TestCase):
 
     def walk(self, world, restart=lambda: None, first_walk=True):
         return proof.walking_proof(None, self.keys, restart, first_walk=first_walk,
-                                   telnet=world.telnet, websocket=world.websocket,
+                                   telnet=world.telnet, browser=world.browser, websocket=world.websocket,
                                    sleep=lambda seconds: world.lines.append(f"WAIT {seconds}"))
 
     def test_joining_never_plays(self):
@@ -1904,16 +1912,17 @@ class WalkingProofTest(unittest.TestCase):
             "LOGIN", "WORLDS", "REALMS school-and-forest", "JOIN school-and-forest", "LOGOUT")])
         self.assertEqual(world.members, {"second-player"})
 
-    def test_two_players_then_websocket_then_restart(self):
+    def test_two_players_then_a_browser_then_restart(self):
         world, restarts = ScriptedWorld(), []
         sessions = self.walk(world, lambda: restarts.append(len(world.lines)))
         self.assertEqual([(row["transport"], row.get("player")) for row in sessions], [
-            ("telnet", "player"), ("telnet", "second-player"), ("websocket", None),
-            ("telnet", "player"), ("telnet", "second-player")])
+            ("telnet", "player"), ("telnet", "second-player"), ("websocket", "second-player"), ("websocket", None),
+            ("telnet", "player"), ("websocket", "second-player")])
         for row in sessions[:2]:
             self.assertEqual(row["rooms"], [layout.START_ROOM, layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
+        self.assertEqual(sessions[2]["rooms"], [layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
         self.assertEqual((world.together, world.playing), (2, set()))
-        self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 4)
+        self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 5)
         self.assertEqual(world.lines[restarts[0]:][:2], ["WAIT 60", "player: LOGIN"])
         self.assertEqual(world.lines[:8], [f"player: {line}" for line in (
             "LOGIN", "WORLDS", "REALMS school-and-forest", "JOIN school-and-forest", "PLAY school-and-forest", "LOOK",
@@ -1921,6 +1930,51 @@ class WalkingProofTest(unittest.TestCase):
         self.assertFalse(any(line.startswith("creator") for line in world.lines))
         self.assertEqual(len(restarts), 1)
         self.assertNotIn("secret", json.dumps(sessions))
+
+    def test_a_browser_signs_in_through_gateway_and_never_shows_its_token(self):
+        seen = []
+
+        class Gateway(BaseHTTPRequestHandler):
+            def do_GET(self):
+                size = int(self.headers.get("Content-Length") or 0)
+                path = self.path.removeprefix("/api/account/auth")
+                seen.append((self.command, path, self.headers.get("Origin"), self.headers.get("Authorization"),
+                             json.loads(self.rfile.read(size)) if size else None))
+                data = {"/player-bootstrap": {"bootstrapToken": "t0ken"},
+                        "/bootstrap/worlds": [{"tenantSlug": "first-walk", "worldSlug": layout.WORLD_SLUG}],
+                        "/connect-token": {}}.get(path, [{"connectScopeId": A}])
+                self.send_response(200)
+                if path == "/connect-token":
+                    self.send_header("Set-Cookie", "Firemud-Connect-Token=once; Secure; HttpOnly")
+                self.end_headers()
+                self.wfile.write(json.dumps({"data": data}).encode())
+
+            do_POST = do_GET
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        player = proof.BrowserPlayer(server.server_port)
+        opened, typed = [], []
+        fake = SimpleNamespace(create_connection=lambda url, **options: opened.append((url, options)))
+        with (patch.dict(sys.modules, {"websocket": fake}),
+              patch.object(proof, "send_websocket_command_and_expect",
+                           lambda _ws, _seen, line, expected, *_a, **_k: typed.append(line) or expected[0])):
+            player.enter("second-player", "secret")
+        self.assertEqual([(row[0], row[1]) for row in seen], [
+            ("POST", "/player-bootstrap"), ("GET", "/bootstrap/worlds"),
+            ("GET", f"/bootstrap/worlds/{layout.WORLD_SLUG}/realms?tenantSlug=first-walk"), ("POST", "/connect-token")])
+        self.assertEqual({row[2] for row in seen}, {proof._ORIGIN})
+        self.assertEqual([row[3] for row in seen], [None, *["Bearer t0ken"] * 3])
+        self.assertEqual(seen[3][4]["connectScopeId"], A)
+        self.assertEqual(opened, [(f"ws://127.0.0.1:{server.server_port}/ws/game", {
+            "timeout": 30, "origin": proof._ORIGIN, "cookie": "Firemud-Connect-Token=once"})])
+        self.assertEqual(typed, ["LOGIN", f"PLAY first-walk/{layout.WORLD_SLUG}"])
+        self.assertNotRegex(json.dumps(player.log), "t0ken|once|secret")
 
     def test_a_lost_position_of_either_player_fails(self):
         for person in layout.PLAYERS:

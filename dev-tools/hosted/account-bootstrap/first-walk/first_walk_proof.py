@@ -1,18 +1,23 @@
-"""Join and walk between the two rooms as players over Telnet, and find the positions again after a restart."""
+"""Join and walk between the two rooms over Telnet and as a browser does, and find the positions after a restart."""
 
 import http.client
+import json
 import re
 import time
 from contextlib import contextmanager
+from urllib.parse import quote
+from uuid import uuid4
 
 import first_walk_layout as layout
 from kind_native_backing import require
-from smoke_common import open_telnet_socket, send_telnet_command_and_expect
+from smoke_common import open_telnet_socket, send_telnet_command_and_expect, send_websocket_command_and_expect
 
 TELNET_PORT, WEBSOCKET_PORT = 2323, 8080
 _ROOMS = (layout.START_ROOM, layout.FAR_ROOM)
 _DIRECTION = {layout.START_ROOM: "EAST", layout.FAR_ROOM: "WEST"}
 _OTHER = {layout.START_ROOM: layout.FAR_ROOM, layout.FAR_ROOM: layout.START_ROOM}
+_ORIGIN = "http://localhost:8080"  # One of the overlay's allowed origins.
+_COOKIE = "Firemud-Connect-Token"
 _REGION_LEASE_SECONDS = 60
 _COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 _ROOM_LINE = re.compile(r"^Room: (.+?)(?: \(ID: [^)]*\))?$", re.MULTILINE)
@@ -77,8 +82,66 @@ def telnet_player(cluster, keys):
             connection.close()
 
 
+class BrowserPlayer(Player):
+    """Signs in as the /play page does. The socket itself then takes the lines that Telnet takes."""
+
+    def __init__(self, port):
+        super().__init__("websocket", self._line)
+        self._port, self._responses, self._token, self.socket = port, [], None, None
+
+    def _line(self, line, expected, label, timeout):
+        return send_websocket_command_and_expect(
+            self.socket, self._responses, line, expected, label, timeout, retry_upstream_failure=False)
+
+    def _account(self, label, path, body=None):
+        """One Account call through Gateway's public port. Its answer is never printed: it can hold a token."""
+        connection = http.client.HTTPConnection("127.0.0.1", self._port, timeout=30)
+        try:
+            headers = {"Origin": _ORIGIN, "Content-Type": "application/json"}
+            if self._token is not None:
+                headers["Authorization"] = f"Bearer {self._token}"
+            connection.request("GET" if body is None else "POST", f"/api/account/auth{path}",
+                               None if body is None else json.dumps(body), headers)
+            answer = connection.getresponse()
+            raw, cookies = answer.read(), answer.headers.get_all("Set-Cookie") or []
+        finally:
+            connection.close()
+        require(answer.status == 200, f"The browser's {label} was answered with {answer.status}")
+        self.log.append(label)
+        return json.loads(raw)["data"], cookies
+
+    def enter(self, person, password):
+        import websocket
+
+        signed_in, _ = self._account("sign-in", "/player-bootstrap", {
+            "accountIdentifier": layout.PEOPLE[person][1], "secret": password})
+        self._token = signed_in["bootstrapToken"]
+        (world,), _ = self._account("worlds", "/bootstrap/worlds")
+        require(world["worldSlug"] == layout.WORLD_SLUG, "The browser was shown another world")
+        (realm,), _ = self._account(
+            "realms", f"/bootstrap/worlds/{layout.WORLD_SLUG}/realms?tenantSlug={quote(world['tenantSlug'], safe='')}")
+        _, cookies = self._account("connect token", "/connect-token", {
+            "connectScopeId": realm["connectScopeId"], "requestId": str(uuid4())})
+        (cookie,) = (row.split(";", 1)[0] for row in cookies if row.startswith(_COOKIE + "="))
+        self.socket = websocket.create_connection(
+            f"ws://127.0.0.1:{self._port}/ws/game", timeout=30, origin=_ORIGIN, cookie=cookie)
+        self.say("LOGIN", "OK LOGIN", "LOGIN", 100)
+        self.say(f"PLAY {world['tenantSlug']}/{layout.WORLD_SLUG}", "OK PLAY", "PLAY", 110)
+
+
+@contextmanager
+def browser_player(cluster, _keys):
+    with cluster.forward(layout.GATEWAY, WEBSOCKET_PORT) as forward:
+        player = BrowserPlayer(forward.port)
+        try:
+            yield player
+        finally:
+            if player.socket is not None:
+                player.socket.close()
+
+
 def require_public_websocket_closed(cluster, _keys):
-    """ADR 0029: a public socket needs a single-use connect token, and nothing issues one yet."""
+    """ADR 0029: a public socket needs a single-use connect token."""
     with cluster.forward(layout.GATEWAY, WEBSOCKET_PORT) as forward:
         connection = http.client.HTTPConnection("127.0.0.1", forward.port, timeout=20)
         try:
@@ -115,14 +178,17 @@ def round_trip(player, person, password, *, expected=None):
     return {"transport": player.transport, "player": person, "rooms": visited}
 
 
-def walking_proof(cluster, keys, restart, *, first_walk, telnet=telnet_player,
+def walking_proof(cluster, keys, restart, *, first_walk, telnet=telnet_player, browser=browser_player,
                   websocket=require_public_websocket_closed, sleep=time.sleep):
-    """Two players walk while both are connected; after a restart of all services both are still in the forest."""
+    """Two players walk while both are connected, the second also from a browser. A restart moves neither."""
     expected, (first, second) = layout.START_ROOM if first_walk else None, layout.PLAYERS
     with telnet(cluster, keys) as player:
         sessions = [round_trip(player, first, keys.password(first), expected=expected)]
         with telnet(cluster, keys) as other:
             sessions.append(round_trip(other, second, keys.password(second), expected=expected))
+            other.leave()
+        with browser(cluster, keys) as other:
+            sessions.append(round_trip(other, second, keys.password(second), expected=layout.FAR_ROOM))
             other.leave()
         require(player.look() == layout.FAR_ROOM, "The other player's walk moved the first player")
         player.leave()
@@ -130,8 +196,8 @@ def walking_proof(cluster, keys, restart, *, first_walk, telnet=telnet_player,
     restart()
     # The stopped Game Session's hold on the region is never given back early; PLAY is refused until it ends.
     sleep(_REGION_LEASE_SECONDS)
-    for person in layout.PLAYERS:
-        with telnet(cluster, keys) as player:
+    for person, connect in zip(layout.PLAYERS, (telnet, browser), strict=True):
+        with connect(cluster, keys) as player:
             player.enter(person, keys.password(person))
             room = player.look()
             require(room == layout.FAR_ROOM, f"The position of the {person} did not survive the restart: {room}")
