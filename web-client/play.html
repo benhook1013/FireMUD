@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="referrer" content="no-referrer" />
+    <link rel="icon" type="image/svg+xml" href="/firemud.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Play FireMUD</title>
+  </head>
+  <body>
+    <main id="play">
+      <h1>FireMUD</h1>
+      <p id="status" role="status"></p>
+
+      <form id="sign-in">
+        <label for="email">Email</label>
+        <input
+          id="email"
+          type="text"
+          autocomplete="username"
+          maxlength="254"
+          required
+        />
+        <label for="password">Password</label>
+        <input
+          id="password"
+          type="password"
+          autocomplete="current-password"
+          minlength="6"
+          maxlength="100"
+          required
+        />
+        <button type="submit">Sign in</button>
+      </form>
+
+      <section id="realms" aria-label="Worlds" hidden></section>
+
+      <section id="join" hidden>
+        <p>You have not joined this world yet. Join it?</p>
+        <button id="join-yes" type="button">Join</button>
+        <button id="join-no" type="button">Not now</button>
+      </section>
+
+      <section id="game" aria-label="Game" hidden>
+        <div id="output" role="log" aria-label="Game text" tabindex="0"></div>
+        <form id="command-form">
+          <label for="command">Command</label>
+          <input
+            id="command"
+            type="text"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+          />
+          <button type="submit">Send</button>
+        </form>
+      </section>
+
+      <p id="actions">
+        <button id="reconnect" type="button" hidden>Reconnect</button>
+        <button id="sign-out" type="button" hidden>Sign out</button>
+      </p>
+    </main>
+    <script type="module" src="/src/play/main.ts"></script>
+  </body>
+</html>
