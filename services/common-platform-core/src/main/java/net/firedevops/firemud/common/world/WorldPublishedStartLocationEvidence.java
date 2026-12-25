@@ -75,13 +75,30 @@ public record WorldPublishedStartLocationEvidence(
 
   private static final RecentlyDecoded<ByteBuffer, WorldPublishedStartLocationEvidence> RECENT =
       new RecentlyDecoded<>();
+  private static final RecentlyDecoded<Relation, Boolean> RECENT_RELATIONS =
+      new RecentlyDecoded<>();
+  private static final RecentlyDecoded<WorldPublishedStartLocationEvidence, byte[]>
+      RECENT_CANONICAL_BYTES = new RecentlyDecoded<>();
+
+  /** The complete input of the relation check. */
+  private record Relation(
+      Request request, ByteBuffer receipt, ByteBuffer account, ByteBuffer applied) {}
 
   public WorldPublishedStartLocationEvidence {
     Objects.requireNonNull(request, "request");
     selectorReceiptBytes = bytes(selectorReceiptBytes, "selectorReceiptBytes");
     originalAccountBindingBytes = bytes(originalAccountBindingBytes, "originalAccountBindingBytes");
     appliedResultBytes = bytes(appliedResultBytes, "appliedResultBytes");
-    requireRelation(request, selectorReceiptBytes, originalAccountBindingBytes, appliedResultBytes);
+    byte[] receipt = selectorReceiptBytes;
+    byte[] account = originalAccountBindingBytes;
+    byte[] applied = appliedResultBytes;
+    RECENT_RELATIONS.get(
+        new Relation(
+            request, ByteBuffer.wrap(receipt), ByteBuffer.wrap(account), ByteBuffer.wrap(applied)),
+        () -> {
+          requireRelation(request, receipt, account, applied);
+          return true;
+        });
   }
 
   @Override
@@ -120,6 +137,10 @@ public record WorldPublishedStartLocationEvidence(
 
   /** Canonical, closed durable representation; this encoding does not authenticate World. */
   public byte[] canonicalBytes() {
+    return RECENT_CANONICAL_BYTES.get(this, this::encode).clone();
+  }
+
+  private byte[] encode() {
     Map<String, Object> value = new LinkedHashMap<>();
     value.put("schema", SCHEMA);
     value.put("request", requestJson(request));
