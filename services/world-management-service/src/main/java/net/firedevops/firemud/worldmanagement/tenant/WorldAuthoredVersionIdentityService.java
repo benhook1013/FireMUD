@@ -86,6 +86,58 @@ public final class WorldAuthoredVersionIdentityService {
   }
 
   /**
+   * Reads an association World has already committed for this exact source and Version. Never calls
+   * Game Design and never writes, so a caller can check delivery without completing it.
+   *
+   * @throws NotAssociatedException when World holds no association for this Version
+   */
+  public WorldAuthoredVersionIdentityReceipt readRetained(
+      String targetNamespace,
+      UUID canonicalTenantId,
+      String worldSlug,
+      UUID sourceOperationId,
+      String sourceEvidenceDigest,
+      UUID expectedCanonicalVersionId,
+      long gameDesignVersionId,
+      UUID readRequestId) {
+    requireAuthenticatedGameDesignCaller();
+    requireNoAmbientTransaction();
+    validateRequest(
+        targetNamespace,
+        canonicalTenantId,
+        worldSlug,
+        sourceOperationId,
+        sourceEvidenceDigest,
+        expectedCanonicalVersionId,
+        gameDesignVersionId,
+        readRequestId);
+    // Either selector finding a row that names a different Version is a conflict, not an absence.
+    var retained =
+        repository
+            .readByCanonicalVersion(
+                workloadNamespace, canonicalTenantId, worldSlug, expectedCanonicalVersionId)
+            .or(() ->
+                repository.readByGameDesignVersion(
+                    workloadNamespace, canonicalTenantId, worldSlug, gameDesignVersionId))
+            .orElseThrow(NotAssociatedException::new);
+    var sourceReceipt =
+        readExactSourceIntake(
+            canonicalTenantId, worldSlug, sourceOperationId, sourceEvidenceDigest);
+    requireFreshReadRequestId(readRequestId, expectedCanonicalVersionId, sourceReceipt);
+    return requireSameIdentity(
+        retained, sourceReceipt, expectedCanonicalVersionId, gameDesignVersionId, null);
+  }
+
+  /** World has committed no association for the requested Version. */
+  public static final class NotAssociatedException extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    public NotAssociatedException() {
+      super("World holds no authored Version association");
+    }
+  }
+
+  /**
    * Reads and retains the exact canonical Version already committed by the trusted run-owned launch
    * fixture. The typed provider carrier is required; raw selectors cannot use this owner path or
    * bypass the ordinary authenticated Game Design entry point.

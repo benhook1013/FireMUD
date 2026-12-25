@@ -42,7 +42,8 @@ public final class AccountOriginalDraftOrderService {
       throw Status.FAILED_PRECONDITION.asRuntimeException();
     Objects.requireNonNull(original);
     // Workload-authenticated recovery reads the original held authority, never creator currentness.
-    // Only definitive absence enters the existing fresh creator producer; read failures deny.
+    // Only definitive absence, or Account's own unordered reservation, enters the fresh creator
+    // producer; read failures deny.
     if (actors.readHeldOriginalDraft(original)) return;
     // The existing owner performs signed/current creator and complete source validation, then
     // reserves and orders this exact original operation atomically. No input is rewritten.

@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -41,6 +42,17 @@ public final class AutomationAuthoredSourceInventoryDeclaration {
 
   private AutomationAuthoredSourceInventoryDeclaration(byte[] canonicalBytes) {
     this.canonicalBytes = canonicalBytes.clone();
+  }
+
+  /** The only supported authored content: every family declared, and declared empty. */
+  public static AutomationAuthoredSourceInventoryDeclaration explicitEmpty() {
+    return parse(
+        "{\"schema\":\""
+            + SCHEMA
+            + "\",\"families\":"
+            + FAMILY_ORDER.stream()
+                .map(family -> "\"" + family + "\":[]")
+                .collect(Collectors.joining(",", "{", "}}")));
   }
 
   /**
