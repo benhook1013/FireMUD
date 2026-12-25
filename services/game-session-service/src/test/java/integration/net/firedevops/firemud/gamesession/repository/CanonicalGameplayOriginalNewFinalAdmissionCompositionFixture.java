@@ -702,6 +702,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                 new net.firedevops.firemud.gamesession.service
                     .CanonicalGameplayOriginalNewAdmittedLogoutRedisScriptContribution(),
                 new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
                     .CanonicalGameplayIssuerBindingLocalRedisScriptContribution(),
                 new net.firedevops.firemud.gamesession.service
                     .CanonicalGameplayIssuerBindingLocalReleaseRedisScriptContribution(),
