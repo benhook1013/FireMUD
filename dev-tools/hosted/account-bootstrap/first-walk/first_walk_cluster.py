@@ -7,6 +7,7 @@ import select
 import subprocess
 import time
 from contextlib import contextmanager, suppress
+from threading import Timer
 from uuid import uuid4
 
 import first_walk_layout as layout
@@ -20,6 +21,7 @@ _KIND_ENVIRONMENT = ("env", "-u", "DOCKER_CONTEXT", "-u", "DOCKER_TLS_VERIFY", "
 _PSQL = 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"'
 _COPY = layout.NODE_DATA + "-before-update"
 _MARKER = "cluster-marker"  # Written before the cluster exists, in the folder only its node mounts.
+_SESSION_SECONDS = 30  # How long an open database session may take to answer or to end.
 
 
 def create_kind_cluster(folder, kind, node_image, marker, *, runner=run):
@@ -205,17 +207,22 @@ class FirstWalkCluster:
             session.stdin.write(f"{self.administrator()}\nSET lock_timeout='{seconds}s';\n"
                                 f"SELECT pg_advisory_lock(hashtextextended('{lock}', 0));\nSELECT 'held';\n")
             session.stdin.flush()
-            require(any(line.strip() == "held" for line in session.stdout),
-                    "Account is still using Coordination Redis for a tenant; run the same command again")
+            require(_answers(session, "held", seconds + _SESSION_SECONDS),
+                    "Account is still using Coordination Redis for a tenant, or the database does not answer; "
+                    "run the same command again")
             yield
             session.stdin.write("SELECT 'still held';\n")
             session.stdin.flush()
-            require(any(line.strip() == "still held" for line in session.stdout),
+            require(_answers(session, "still held", _SESSION_SECONDS),
                     "The database session ended before the change was finished; run the same command again")
         finally:
             with suppress(OSError):  # It ended first; the checks above already said so.
                 session.stdin.close()
-            session.wait(timeout=30)
+            try:
+                session.wait(timeout=_SESSION_SECONDS)
+            except subprocess.TimeoutExpired:
+                session.kill()
+                session.wait()
             session.stdout.close()
 
     def node_empty(self, *names):
@@ -321,6 +328,16 @@ class FirstWalkCluster:
 def _one_read(database, statement):
     return ("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
             f"SET LOCAL search_path={database}, pg_catalog;\n" + statement + "\nCOMMIT;")
+
+
+def _answers(session, expected, seconds):
+    """Whether the session writes this line in time. One that stays silent is ended, which ends the read too."""
+    silent = Timer(seconds, session.kill)
+    silent.start()
+    try:
+        return any(line.strip() == expected for line in session.stdout)
+    finally:
+        silent.cancel()
 
 
 class _KeptReads:
