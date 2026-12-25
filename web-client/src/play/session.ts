@@ -33,9 +33,10 @@ interface RealmRow {
   connectScopeId: string;
 }
 
-/** Holds the sign-in in memory only. Dropping the object ends it for this page. */
+/** Holds the sign-in in memory only, until `end`. */
 export class PlaySession {
   readonly #token: string;
+  readonly #ended = new AbortController();
 
   private constructor(token: string) {
     this.#token = token;
@@ -50,6 +51,11 @@ export class PlaySession {
       throw new PlayError('UNREACHABLE');
     }
     return new PlaySession(answer.bootstrapToken);
+  }
+
+  /** Stops every open call and refuses new ones, so a late answer cannot replace the cookie. */
+  end(): void {
+    this.#ended.abort();
   }
 
   async realms(): Promise<Realm[]> {
@@ -76,10 +82,6 @@ export class PlaySession {
   /** Has Account set the connect cookie. The page itself never sees the token. */
   async requestConnectCookie(realm: Realm): Promise<void> {
     await this.#onRealm('/connect-token', realm);
-  }
-
-  async join(realm: Realm): Promise<void> {
-    await this.#onRealm('/bootstrap/join', realm);
   }
 
   /** Scopes are short-lived, so every action starts from a fresh one. */
@@ -109,13 +111,19 @@ export class PlaySession {
       method: body === undefined ? 'GET' : 'POST',
       body,
       token: this.#token,
+      ended: this.#ended.signal,
     });
   }
 }
 
 async function call<T>(
   path: string,
-  options: { method: string; body?: unknown; token?: string }
+  options: {
+    method: string;
+    body?: unknown;
+    token?: string;
+    ended?: AbortSignal;
+  }
 ): Promise<T> {
   let response: Response;
   let envelope: { status?: string; data?: T; error?: { code?: string } };
@@ -133,7 +141,10 @@ async function call<T>(
       credentials: 'same-origin',
       cache: 'no-store',
       redirect: 'error',
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.any([
+        AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        ...(options.ended ? [options.ended] : []),
+      ]),
     });
     envelope = await response.json();
   } catch {
