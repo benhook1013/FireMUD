@@ -824,7 +824,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     };
   }
 
-  private SslManagerBundle managers(String service) {
+  static SslManagerBundle managers(GenuineWorldSourceProofPki pki, String service) {
     var identity = pki.server(service);
     return SslManagerBundle.from(
         new PemSslStoreBundle(
@@ -835,28 +835,28 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   }
 
   private KeyManagerFactory keys(String service) {
-    return managers(service).getKeyManagerFactory();
+    return managers(pki, service).getKeyManagerFactory();
   }
 
   private TrustManagerFactory trust(String service) {
-    return managers(service).getTrustManagerFactory();
+    return managers(pki, service).getTrustManagerFactory();
   }
 
-  private static LoggingInterceptor logging() {
+  static LoggingInterceptor logging() {
     return new LoggingInterceptor(
         new RuntimeIdentity(
             "dev-reviewed-draft", "fixture", "localhost", Instant.EPOCH, "test", "test", "test"));
   }
 
-  private static MetricsInterceptor metrics() {
+  static MetricsInterceptor metrics() {
     return new MetricsInterceptor(new SimpleMeterRegistry());
   }
 
-  private static TracingInterceptor tracing() {
+  static TracingInterceptor tracing() {
     return new TracingInterceptor(OpenTelemetry.noop().getTracer("dev-reviewed-draft"));
   }
 
-  private static String freeAddress() throws Exception {
+  static String freeAddress() throws Exception {
     // Below the usual ephemeral range, so no client connection takes the port before the server.
     while (true) {
       int port = NEXT_PORT.getAndIncrement();
@@ -868,7 +868,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     }
   }
 
-  private static GenericContainer<?> redis(String... extra) {
+  static GenericContainer<?> redis(String... extra) {
     var command =
         new ArrayList<>(
             List.of(
@@ -888,7 +888,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
         .withCommand(command.toArray(String[]::new));
   }
 
-  private static Store store(PostgreSQLContainer<?> postgres, String service) {
+  static Store store(PostgreSQLContainer<?> postgres, String service) {
     String schema = service.replace('-', '_') + "_" + UUID.randomUUID().toString().replace("-", "");
     var data =
         new DriverManagerDataSource(
@@ -932,7 +932,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     throw new IllegalStateException("Owner migration directory unavailable");
   }
 
-  private record Store(DSLContext dsl, DataSourceTransactionManager transactions) {
+  record Store(DSLContext dsl, DataSourceTransactionManager transactions) {
     int count(String table) {
       return dsl.fetchCount(DSL.table(table));
     }
@@ -947,6 +947,35 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   /** Actual Game Design owners; only Account's operator grant and the tenant ID are controlled. */
   private static DevInitialDraftCreationReceipt createInitialDraft(
       Store store, UUID canonicalTenant, UUID actor) {
+    return draftOwner(
+            store,
+            action ->
+                new DevOperatorGrant(
+                    action, UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L))
+        .create(authorizedDraftRequest(store, canonicalTenant, actor, DIGEST));
+  }
+
+  static DevInitialDraftCreationService draftOwner(
+      Store store, DevInitialDraftCreationService.ProtectedCurrentOrderReader account) {
+    var games = new GameRepository(store.dsl());
+    var versions = new VersionRepository(store.dsl());
+    return new DevInitialDraftCreationService(
+        true,
+        NAMESPACE,
+        new GameTenantCreationOriginalOutcomeRepository(store.dsl()),
+        new GameTenantCreationRepository(store.dsl(), games),
+        new AccountAuthorizedTenantCreationRepository(store.dsl()),
+        games,
+        versions,
+        new DevInitialDraftCreationRepository(
+            store.dsl(), versions, new GameDesignSourceRepository(store.dsl())),
+        account,
+        store.transactions());
+  }
+
+  /** Creates the genuine tenant, then returns the request for its first Draft. */
+  static DevInitialDraftCreationRequest authorizedDraftRequest(
+      Store store, UUID canonicalTenant, UUID actor, String accountCompletionDigest) {
     // Game Design normally generates this ID before Account learns it. The Account fixture needs a
     // tenant before it has an actor, so pin the generated value to the fixture's.
     store
@@ -954,16 +983,15 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
         .execute(
             """
             CREATE FUNCTION pin_test_tenant() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN NEW.canonical_tenant_id := '%s'; RETURN NEW; END $$;
+            BEGIN NEW.canonical_tenant_id := '$TENANT'; RETURN NEW; END $$;
             CREATE TRIGGER zz_pin_test_tenant BEFORE INSERT ON game
             FOR EACH ROW EXECUTE FUNCTION pin_test_tenant();
             """
-                .formatted(canonicalTenant));
+                .replace("$TENANT", canonicalTenant.toString()));
     var games = new GameRepository(store.dsl());
     var tenants = new GameTenantCreationRepository(store.dsl(), games);
     var originals = new GameTenantCreationOriginalOutcomeRepository(store.dsl());
     var dispatches = new AccountAuthorizedTenantCreationRepository(store.dsl());
-    var versions = new VersionRepository(store.dsl());
     var requestId = UUID.randomUUID();
     var key = "dev-" + UUID.randomUUID().toString().substring(0, 20);
     var binding =
@@ -989,31 +1017,16 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
                   return created;
                 }));
     assertThat(tenant.canonicalTenantId()).isEqualTo(canonicalTenant);
-    return new DevInitialDraftCreationService(
-            true,
-            NAMESPACE,
-            originals,
-            tenants,
-            dispatches,
-            games,
-            versions,
-            new DevInitialDraftCreationRepository(
-                store.dsl(), versions, new GameDesignSourceRepository(store.dsl())),
-            action ->
-                new DevOperatorGrant(
-                    action, UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L),
-            store.transactions())
-        .create(
-            new DevInitialDraftCreationRequest(
-                UUID.randomUUID(),
-                UUID.randomUUID(),
-                binding,
-                tenant,
-                DIGEST,
-                "Initial Draft",
-                UUID.randomUUID(),
-                key,
-                "two-room",
-                "Two Room"));
+    return new DevInitialDraftCreationRequest(
+        UUID.randomUUID(),
+        UUID.randomUUID(),
+        binding,
+        tenant,
+        accountCompletionDigest,
+        "Initial Draft",
+        UUID.randomUUID(),
+        key,
+        "two-room",
+        "Two Room");
   }
 }
