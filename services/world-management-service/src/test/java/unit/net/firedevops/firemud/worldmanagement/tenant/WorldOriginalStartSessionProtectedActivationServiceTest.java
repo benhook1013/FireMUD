@@ -91,15 +91,22 @@ class WorldOriginalStartSessionProtectedActivationServiceTest {
         .thenThrow(new IllegalStateException("response lost"))
         .thenAnswer(call -> {
           AccountStartSessionActivationProtectionSettlementInput exact = call.getArgument(0);
-          assertThat(exact.accountProtectionId()).isEqualTo(id);
-          assertThat(exact.accountProtectionFence()).isEqualTo(7L);
           return new AccountStartSessionActivationProtectionSettlementEvidence(
               exact.settlementRequestId(), terminal, Instant.EPOCH);
         });
     assertThatThrownBy(() -> ordinary.activate(input)).isInstanceOf(IllegalStateException.class);
     assertThat(ordinary.activate(input)).isSameAs(terminal);
     verifyNoInteractions(account, activation);
-    verify(settlement, org.mockito.Mockito.times(2)).settle(any());
+    var settled =
+        org.mockito.ArgumentCaptor.forClass(
+            AccountStartSessionActivationProtectionSettlementInput.class);
+    verify(settlement, org.mockito.Mockito.times(2)).settle(settled.capture());
+    assertThat(settled.getAllValues())
+        .allSatisfy(exact -> {
+          assertThat(exact.targetNamespace()).isEqualTo("world-runtime");
+          assertThat(exact.accountProtectionId()).isEqualTo(id);
+          assertThat(exact.accountProtectionFence()).isEqualTo(7L);
+        });
   }
 
   @Test

@@ -51,6 +51,11 @@ export function startPlayPage(): void {
     signOut.hidden = session === null;
   }
 
+  /** The same world again, or another one when there was a choice. */
+  function offerAgain(): void {
+    show(game, reconnect, ...(realms.childElementCount ? [realms] : []));
+  }
+
   /** The page owns at most one connection. */
   function disconnect(): void {
     const old = socket;
@@ -110,7 +115,7 @@ export function startPlayPage(): void {
         await current.requestConnectCookie(chosen);
         if (session === current) open(chosen);
       },
-      () => show(game, reconnect)
+      offerAgain
     );
   }
 
@@ -141,7 +146,7 @@ export function startPlayPage(): void {
       status.textContent = opened
         ? 'Disconnected.'
         : 'The game refused the connection.';
-      show(game, reconnect);
+      offerAgain();
     });
   }
 
