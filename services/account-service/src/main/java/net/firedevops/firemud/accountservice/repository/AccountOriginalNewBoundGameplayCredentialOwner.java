@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.Optional;
 import java.util.UUID;
 import javax.sql.DataSource;
@@ -73,6 +74,7 @@ import tools.jackson.databind.json.JsonMapper;
  * This owner does not install a Game Session admission, activate a session, or implement REBIND.
  */
 public final class AccountOriginalNewBoundGameplayCredentialOwner {
+  private static final long MAX_LINEAGE_READ_MILLIS = 2_000L;
   private static final String GAME_SESSION_SERVICE = "game-session-service";
   private static final String ENVELOPE_OPERATION = "original-new-bound-gameplay-credential";
   private static final JsonMapper JSON = JsonMapper.builder().build();
@@ -595,6 +597,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     Objects.requireNonNull(lineage, "Original lineage is required");
     Genesis active =
         inWritableSerializableTransaction(dsl -> {
+          stopWithCaller(dsl);
           Genesis exact =
               new AccountOriginalNewBoundGameplayIssuanceRepository(dsl)
                   .readByLease(lineage.originalLeaseId());
@@ -639,8 +642,22 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
   private void requireContinuity(Genesis exact) {
     long nowMillis = clock.millis();
     if (nowMillis <= 0L) throw unavailable();
-    if (nowMillis >= exact.confirmedContinuityExpiresAtMillis())
+    // No refresh replaces the bound token, so its own expiry ends the lineage too. The registry
+    // keeps the record past that expiry only for cleanup.
+    if (nowMillis >= exact.confirmedContinuityExpiresAtMillis()
+        || Math.floorDiv(nowMillis, 1_000L) >= exact.expiresAtEpochSecond())
       throw new LineageNotActiveException();
+  }
+
+  /** A caller that stopped waiting must not leave this read holding a connection on a lock. */
+  private static void stopWithCaller(DSLContext dsl) {
+    var deadline = Context.current().getDeadline();
+    long remainingMillis =
+        deadline == null
+            ? MAX_LINEAGE_READ_MILLIS
+            : Math.min(MAX_LINEAGE_READ_MILLIS, deadline.timeRemaining(TimeUnit.MILLISECONDS));
+    if (remainingMillis <= 0L) throw unavailable();
+    dsl.fetch("SELECT set_config('statement_timeout', ?, true)", remainingMillis + "ms");
   }
 
   private void requireCurrentCaller(VerifiedCaller caller) {
