@@ -13,6 +13,7 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrp
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
+import net.firedevops.firemud.gamesession.logging.FailureCauses;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -87,7 +88,7 @@ class InstalledFixtureFinalAttemptTest {
   void loggedCausesNameTypesAndFramesWithoutMessages() {
     var failure = new IllegalStateException("secret", new IllegalArgumentException("token"));
 
-    assertThat(InstalledFixtureFinalAttempt.causes(failure))
+    assertThat(FailureCauses.of(failure))
         .contains("IllegalStateException@InstalledFixtureFinalAttemptTest:")
         .contains("IllegalArgumentException@InstalledFixtureFinalAttemptTest:")
         .doesNotContain("secret", "token");

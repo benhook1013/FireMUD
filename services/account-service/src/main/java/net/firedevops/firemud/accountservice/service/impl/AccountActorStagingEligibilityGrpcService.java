@@ -22,6 +22,8 @@ import net.firedevops.firemud.common.account.AccountActorStagingEligibilityEvide
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import org.jooq.exception.DataAccessException;
 import org.jooq.exception.TooManyRowsException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DataAccessResourceFailureException;
@@ -37,6 +39,8 @@ import org.springframework.transaction.CannotCreateTransactionException;
 public class AccountActorStagingEligibilityGrpcService
     extends AccountActorStagingEligibilityServiceGrpc
         .AccountActorStagingEligibilityServiceImplBase {
+  private static final Logger LOG =
+      LoggerFactory.getLogger(AccountActorStagingEligibilityGrpcService.class);
   private final AccountActorStagingEligibilityService eligibilityService;
   private final String workloadNamespace;
 
@@ -109,6 +113,8 @@ public class AccountActorStagingEligibilityGrpcService
     } catch (IllegalStateException
         | IllegalArgumentException
         | TooManyRowsException invalidOwnerState) {
+      // The owner's messages name the failed comparison and carry no values.
+      LOG.warn("Actor-staging evidence refused: {}", invalidOwnerState.getMessage());
       fail(
           responseObserver,
           Status.FAILED_PRECONDITION,

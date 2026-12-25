@@ -13,6 +13,7 @@ import java.util.stream.Stream;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.common.EmailCanonicalization;
+import net.firedevops.firemud.gamesession.logging.FailureCauses;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
 import net.firedevops.firemud.gamesession.client.InstalledFixtureLookClient;
@@ -420,6 +421,11 @@ public final class AuthenticatedDirectTextCommandReceiver {
             unavailable.getClass().getSimpleName(),
             origin,
             sqlState);
+      } else {
+        LOG.warn(
+            "Gameplay command unavailable command={} causes={}",
+            command.type(),
+            FailureCauses.of(unavailable));
       }
       return failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
     }
