@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
@@ -237,6 +238,21 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
     assertThat(look("game-logic-service", look).refusal).isEqualTo(Status.Code.FAILED_PRECONDITION);
   }
 
+  @Test
+  void aStalledCharacterReadReleasesLook() {
+    var look = lookRequest(assign(ingress).value.getCharacterUuid());
+    new TransactionTemplate(transactions)
+        .executeWithoutResult(status -> {
+          jdbc.execute(
+              "LOCK TABLE entity_preseeded_actor_assignment_operations IN ACCESS EXCLUSIVE MODE");
+          long started = System.nanoTime();
+          assertThat(look("game-logic-service", look).refusal).isEqualTo(Status.Code.UNAVAILABLE);
+          assertThat(Duration.ofNanos(System.nanoTime() - started))
+              .isLessThan(Duration.ofSeconds(10));
+        });
+    assertThat(look("game-logic-service", look).refusal).isNull();
+  }
+
   private ReadOrdinaryLookGroundRequest lookRequest(String character) {
     return ReadOrdinaryLookGroundRequest.newBuilder()
         .setActor(
@@ -261,7 +277,8 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
     var service =
         new OrdinaryLookEntityGrpcService(
             "playable-dev",
-            PreseededActorAssignmentReceiptService.ordinaryDev(characters, transactions),
+            PreseededActorAssignmentReceiptService.ordinaryDev(
+                characters.withStatementTimeout(1), transactions),
             dsl,
             transactions);
     var recorded = new Recorded<ReadOrdinaryLookGroundResponse>();

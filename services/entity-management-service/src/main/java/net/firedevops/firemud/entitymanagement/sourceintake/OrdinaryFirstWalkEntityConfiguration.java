@@ -92,8 +92,9 @@ class OrdinaryFirstWalkEntityConfiguration {
               List.of(
                   new OrdinaryLookEntityGrpcService(
                           NS,
+                          // LOOK waits briefly, so its reads must not outlast it.
                           PreseededActorAssignmentReceiptService.ordinaryDev(
-                              characters, transactions),
+                              characters.withStatementTimeout(1), transactions),
                           dsl,
                           transactions)
                       .bindService())));
