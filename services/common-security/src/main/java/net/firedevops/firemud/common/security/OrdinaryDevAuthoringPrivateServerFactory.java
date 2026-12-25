@@ -18,6 +18,7 @@ import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftPhaseCredentials;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
+import net.firedevops.firemud.common.grpc.GrpcKeepAlivePolicy;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
@@ -146,10 +147,14 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     List<ServerBuilderCustomizer<NettyServerBuilder>> customizers =
         switch (purpose) {
           case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION ->
-              List.of(builder ->
-                  builder.maxInboundMetadataSize(
-                      DevReviewedDraftPhaseCredentials.MAX_METADATA_BYTES));
-          default -> List.of();
+              List.of(
+                  GrpcKeepAlivePolicy::configureServer,
+                  builder ->
+                      builder.maxInboundMetadataSize(
+                          DevReviewedDraftPhaseCredentials.MAX_METADATA_BYTES));
+          // The shared clients ping idle connections; a listener that does not permit it drops
+          // them.
+          default -> List.of(GrpcKeepAlivePolicy::configureServer);
         };
     policy.requireExactlyRegistered(exactMethods);
     var factory =
