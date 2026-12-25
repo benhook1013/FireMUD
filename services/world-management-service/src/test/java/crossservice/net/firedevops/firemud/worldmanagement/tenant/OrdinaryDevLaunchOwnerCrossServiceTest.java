@@ -1301,14 +1301,12 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
       @Override
       public ManagedChannel shutdown() {
-        actual.shutdown();
-        return this;
+        return actual.shutdown();
       }
 
       @Override
       public ManagedChannel shutdownNow() {
-        actual.shutdownNow();
-        return this;
+        return actual.shutdownNow();
       }
 
       @Override
