@@ -49,6 +49,7 @@ import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
 import net.firedevops.firemud.entitymanagement.EntityManagementServiceApplication;
 import net.firedevops.firemud.entitymanagement.config.PreseededActorAssignmentConfiguration;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
@@ -57,12 +58,12 @@ import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentE
 import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentRequest;
 import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentResult;
 import net.firedevops.firemud.entitymanagement.service.PreseededActorCorePayload;
+import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.gamelogic.GameLogicServiceApplication;
 import net.firedevops.firemud.gamesession.GameSessionServiceApplication;
-import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerBootstrap;
-import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayAccountInitialBarrierRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.FirstWalkPublicJwksMount;
@@ -106,7 +107,9 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
   private static final int REDIS_TLS_PORT = 6380;
   private static final JsonMapper JSON = JsonMapper.builder().build();
 
-  /** One CA for every workload, as the installation has; Redis needs it when its container starts. */
+  /**
+   * One CA for every workload, as the installation has; Redis needs it when its container starts.
+   */
   static final LoopbackMtlsTestPki.Pki PKI = pki();
 
   private final Deque<AutoCloseable> opened = new ArrayDeque<>();
@@ -119,11 +122,14 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
   private final GenericContainer<?> coordination;
   private final PublishedWorld published;
   private final AccountFirstWalkApplicationFixture accounts;
-    private final Map<String, String> passwords =
+  private final Map<String, String> passwords =
       Map.of(
-          "account_coord_app", UUID.randomUUID().toString(),
-          COORDINATION_USER, UUID.randomUUID().toString(),
-          "account_cache_app", UUID.randomUUID().toString());
+          "account_coord_app",
+          UUID.randomUUID().toString(),
+          COORDINATION_USER,
+          UUID.randomUUID().toString(),
+          "account_cache_app",
+          UUID.randomUUID().toString());
   private final String cachePort;
   private ConfigurableApplicationContext account;
   private ConfigurableApplicationContext entity;
@@ -178,8 +184,10 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     try {
       redis
           .withCopyToContainer(pem("CERTIFICATE", PKI.caCertificate().getEncoded()), "/tls/ca.crt")
-          .withCopyToContainer(pem("CERTIFICATE", identity.certificate().getEncoded()), "/tls/tls.crt")
-          .withCopyToContainer(pem("PRIVATE KEY", identity.privateKey().getEncoded()), "/tls/tls.key");
+          .withCopyToContainer(
+              pem("CERTIFICATE", identity.certificate().getEncoded()), "/tls/tls.crt")
+          .withCopyToContainer(
+              pem("PRIVATE KEY", identity.privateKey().getEncoded()), "/tls/tls.key");
     } catch (java.security.cert.CertificateEncodingException impossible) {
       throw new IllegalStateException(impossible);
     }
@@ -190,9 +198,21 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
     var command =
         new ArrayList<>(
             List.of(
-                "redis-server", "--tls-port", "6380", "--tls-cert-file", "/tls/tls.crt",
-                "--tls-key-file", "/tls/tls.key", "--tls-ca-cert-file", "/tls/ca.crt",
-                "--tls-auth-clients", "no", "--bind", "0.0.0.0", "--protected-mode", "no"));
+                "redis-server",
+                "--tls-port",
+                "6380",
+                "--tls-cert-file",
+                "/tls/tls.crt",
+                "--tls-key-file",
+                "/tls/tls.key",
+                "--tls-ca-cert-file",
+                "/tls/ca.crt",
+                "--tls-auth-clients",
+                "no",
+                "--bind",
+                "0.0.0.0",
+                "--protected-mode",
+                "no"));
     command.addAll(List.of(settings));
     return command.toArray(String[]::new);
   }
@@ -215,8 +235,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
                 new InetSocketAddress("127.0.0.1", FirstWalkPorts.GAME_DESIGN_LAUNCH_READ))
             .sslContext(
                 GrpcSslContexts.configure(
-                        SslContextBuilder.forServer(
-                            identity.privateKey(), identity.certificate()))
+                        SslContextBuilder.forServer(identity.privateKey(), identity.certificate()))
                     .trustManager(PKI.caCertificate())
                     .clientAuth(ClientAuth.REQUIRE)
                     .build());
@@ -234,7 +253,12 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
   void start() throws Exception {
     migrateEmptyLegacyBindings();
     register();
-    start(WORLD, WorldManagementServiceApplication.class, worldInstall(), worldPostgres, world.schema());
+    start(
+        WORLD,
+        WorldManagementServiceApplication.class,
+        worldInstall(),
+        worldPostgres,
+        world.schema());
     var install =
         AccountFirstWalkTestInstall.complete(
             FirstWalkTestInstall.create(directory.resolve("account"), PKI, ACCOUNT));
@@ -311,24 +335,26 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
 
   /** What the installation's fenced migration step leaves behind for an empty database. */
   private void migrateEmptyLegacyBindings() {
-    gameSession.dsl().transaction(configuration -> {
-      configuration
-          .dsl()
-          .execute(
-              "UPDATE game_session_canonical_binding_inventory_clock SET inventory_revision = 1"
-                  + " WHERE singleton_id = 1 AND inventory_revision = 0");
-      configuration
-          .dsl()
-          .execute(
-              "UPDATE game_session_canonical_binding_legacy_disposition SET"
-                  + " disposition_state = 'VERIFIED', cohort_id = gen_random_uuid(),"
-                  + " owner_operation_id = gen_random_uuid(),"
-                  + " legacy_writer_fence = gen_random_uuid(), source_snapshot_revision = 1,"
-                  + " canonical_inventory_revision = 1, namespace_index_readback_revision = 1,"
-                  + " evidence_digest = 'sha256:"
-                  + "0".repeat(64)
-                  + "' WHERE singleton_id = 1 AND disposition_state = 'REQUIRED'");
-    });
+    gameSession
+        .dsl()
+        .transaction(configuration -> {
+          configuration
+              .dsl()
+              .execute(
+                  "UPDATE game_session_canonical_binding_inventory_clock SET inventory_revision = 1"
+                      + " WHERE singleton_id = 1 AND inventory_revision = 0");
+          configuration
+              .dsl()
+              .execute(
+                  "UPDATE game_session_canonical_binding_legacy_disposition SET"
+                      + " disposition_state = 'VERIFIED', cohort_id = gen_random_uuid(),"
+                      + " owner_operation_id = gen_random_uuid(),"
+                      + " legacy_writer_fence = gen_random_uuid(), source_snapshot_revision = 1,"
+                      + " canonical_inventory_revision = 1, namespace_index_readback_revision = 1,"
+                      + " evidence_digest = 'sha256:"
+                      + "0".repeat(64)
+                      + "' WHERE singleton_id = 1 AND disposition_state = 'REQUIRED'");
+        });
   }
 
   /** The launch's last step, by the owner that the install tool's launch call runs. */
@@ -342,6 +368,11 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
                 .readCurrent(UUID.randomUUID(), deadline)
                 .request()
                 .identity());
+  }
+
+  /** How many instances the older numeric tick would run; a launched world is not one of them. */
+  int numericTickInstances() {
+    return session.getBean(GameInstanceRepository.class).findRunningForNumericTick().size();
   }
 
   private Path publicJwks() {
@@ -360,7 +391,9 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
   private void register() throws Exception {
     var current = world.firstWalk().readLatest();
     if (current.isPresent() && !current.get().revoked()) {
-      world.firstWalk().revoke(current.get().identity().revision(), current.get().identity().digest());
+      world
+          .firstWalk()
+          .revoke(current.get().identity().revision(), current.get().identity().digest());
     }
     var artifact =
         (ObjectNode)
@@ -469,7 +502,10 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
 
   /** The service's own production settings, plus what its Deployment sets in this overlay. */
   private List<String> arguments(
-      String service, FirstWalkTestInstall install, PostgreSQLContainer<?> postgres, String schema) {
+      String service,
+      FirstWalkTestInstall install,
+      PostgreSQLContainer<?> postgres,
+      String schema) {
     var resources = repositoryRoot().resolve("services/" + service + "/src/main/resources");
     var arguments = new ArrayList<String>();
     install.register((name, value) -> arguments.add("--" + name + "=" + value.get()));
@@ -571,8 +607,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
   }
 
   /** Account's one order for one assignment. */
-  private static final class HeldOrder
-      implements OrdinaryDevPreseededActorAssignmentOwner.Custody {
+  private static final class HeldOrder implements OrdinaryDevPreseededActorAssignmentOwner.Custody {
     private final DevOperatorGrant grant;
 
     private HeldOrder(

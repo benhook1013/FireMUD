@@ -351,15 +351,24 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           "AcquireOriginalStartSessionActivationProtection",
           "SettleOriginalStartSessionActivationProtection");
 
-  /** The owners, their listeners and one published world with its redeemed StartSession. */
   /**
    * The ordinary walk through the five services' real applications, after the launch above. Each
    * application is composed by its own production settings and listens under its cluster name.
    *
-   * <p>Stand-ins: Game Design's answers; the Gateway and TCP proxy, whose certificate and headers
-   * the typing client uses; Kubernetes, which would give Account its signer files and validator
-   * Pods; the install tool's INITIAL signer and World registration; and Account's order for the
-   * character assignment. The creator, legal inputs and nonpaid entitlement are fixtures.
+   * <p>Stand-ins:
+   *
+   * <ul>
+   *   <li>Game Design's published answers;
+   *   <li>the Gateway and TCP proxy: the typing client uses their certificate and headers;
+   *   <li>Kubernetes: Account's signer files and rotation, the validator Pods, the Pod identities
+   *       and the mounted public JWKS;
+   *   <li>the install tool: World's registration of each Game Session Pod, the Redis users, the
+   *       fenced result for an empty legacy binding table, the call that opens the issuer, and the
+   *       process that signs the INITIAL observations;
+   *   <li>Account's order for a character assignment; Game Session's source and roster and Entity's
+   *       assignment are the real owners;
+   *   <li>the creator, the legal inputs and the nonpaid entitlement, which are fixtures.
+   * </ul>
    */
   @Test
   void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart() throws Exception {
@@ -377,76 +386,79 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         String world;
         try (var player = cluster.connect()) {
           world = signIn(player, first);
-          say(player.type("JOIN " + world));
+          assertThat(player.type("JOIN " + world)).startsWith("OK");
           cluster.assign(first, "First Walker", target);
-          say(player.type("PLAY " + world));
-          say(player.type("LOOK"));
-          say(player.type("MOVE EAST"));
-          say(player.type("LOOK"));
-          say("RESTART");
+          assertThat(player.type("PLAY " + world)).startsWith("OK");
+          assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
+          assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
+          assertThat(player.type("LOOK")).contains(SECOND_ROOM);
+          assertThat(cluster.numericTickInstances()).isZero();
           cluster.restartGameSession();
-          say("RESTARTED");
         }
         var second = cluster.accounts().player(PASSWORD);
         try (var returning = playing(cluster, first, world, null, target)) {
-          say(returning.type("LOOK"));
+          assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
           try (var other = playing(cluster, second, world, "Second Walker", target)) {
-            say(other.type("LOOK"));
-            say(returning.type("LOOK"));
+            assertThat(other.type("LOOK")).contains(FIRST_ROOM);
+            assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
           }
-          say("LOGOUT " + returning.type("LOGOUT"));
+          assertThat(returning.type("LOGOUT")).startsWith("OK");
         }
         try (var returning = playing(cluster, first, world, null, target)) {
-          say(returning.type("LOOK"));
+          assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
         }
-        throw new AssertionError("end");
       }
     }
   }
 
-  /** Signs in and plays again until the region has passed from the stopped process to the new one. */
+  /**
+   * Signs in and plays again until the region has passed from the stopped process to the new one.
+   */
   private static OrdinaryFirstWalkCluster.Connection playing(
-      OrdinaryFirstWalkCluster cluster, Player account, String world, String newCharacter,
+      OrdinaryFirstWalkCluster cluster,
+      Player account,
+      String world,
+      String newCharacter,
       CanonicalPlayableTarget target)
       throws Exception {
     long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
     while (true) {
+      String answer;
       var player = cluster.connect();
       try {
         signIn(player, account);
-        say(player.type("JOIN " + world));
+        assertThat(player.type("JOIN " + world)).startsWith("OK");
         if (newCharacter != null) {
           cluster.assign(account, newCharacter, target);
           newCharacter = null;
         }
-        if (say(player.type("PLAY " + world)).startsWith("OK")) return player;
+        answer = player.type("PLAY " + world);
+        if (answer.startsWith("OK")) return player;
       } catch (Throwable failure) {
         player.close();
         throw failure;
       }
       player.close();
-      if (System.nanoTime() > end) throw new AssertionError("PLAY stayed unavailable");
+      if (System.nanoTime() > end) throw new AssertionError("PLAY stayed refused: " + answer);
       TimeUnit.SECONDS.sleep(10);
     }
   }
 
+  private static final String FIRST_ROOM = "Room: Selected start";
+  private static final String SECOND_ROOM = "Room: Selected destination";
   private static final String PASSWORD = "Correct-horse-7-battery";
 
   private static String signIn(OrdinaryFirstWalkCluster.Connection player, Player account)
       throws Exception {
-    say(player.type("LOGIN " + account.email() + " " + PASSWORD));
+    assertThat(player.type("LOGIN " + account.email() + " " + PASSWORD)).startsWith("OK");
     var worlds = player.type("WORLDS");
-    say(worlds);
+    assertThat(worlds).startsWith("OK");
     var world = worlds.lines().skip(1).findFirst().orElseThrow().strip();
-    say(player.type("REALMS " + world));
+    assertThat(player.type("REALMS " + world)).startsWith("OK");
     return world;
   }
 
-  static String say(String x) { // TEMP
-    System.out.println("WALK " + x);
-    return x;
-  }
-
+  /** The owners, their listeners and one published world with its redeemed StartSession. */
   private static final class Composition implements AutoCloseable {
     private final Deque<AutoCloseable> opened = new ArrayDeque<>();
     private final Path directory;
@@ -530,8 +542,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
         gameDesignAnswers = new ControlledGameDesign(published, creation);
         gameDesign.setGameDesignService(
-            "localhost:"
-                + start(server(GAME_DESIGN, 0, gameDesignAnswers.services())).getPort());
+            "localhost:" + start(server(GAME_DESIGN, 0, gameDesignAnswers.services())).getPort());
         accountAuthority.setAccountService(
             "localhost:"
                 + start(server(ACCOUNT_SERVICE, 0, List.of(issuer.grpcService().bindService())))
