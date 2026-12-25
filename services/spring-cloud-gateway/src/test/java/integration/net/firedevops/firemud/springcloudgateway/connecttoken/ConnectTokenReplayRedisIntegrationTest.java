@@ -7,6 +7,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisCommandTimeoutException;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.SslOptions;
@@ -330,11 +331,13 @@ class ConnectTokenReplayRedisIntegrationTest {
                   RedisCommands.class,
                   commands,
                   (name, call) -> {
-                    Object reply = call.call();
-                    if (name.equals(method) && calls.incrementAndGet() == nth) {
-                      throw new RedisCommandTimeoutException("The reply was lost");
+                    if (!name.equals(method) || calls.incrementAndGet() != nth) return call.call();
+                    try {
+                      call.call();
+                    } catch (RedisCommandExecutionException refused) {
+                      // The caller cannot tell this from a write either.
                     }
-                    return reply;
+                    throw new RedisCommandTimeoutException("The reply was lost");
                   });
           return intercepted(
               StatefulRedisConnection.class,
@@ -377,10 +380,7 @@ class ConnectTokenReplayRedisIntegrationTest {
 
   private static GameplayConnectToken.Verified verified(String token) {
     return GameplayConnectToken.verify(
-        token,
-        ignored -> (RSAPublicKey) accountKeys.getPublic(),
-        System.currentTimeMillis(),
-        0);
+        token, ignored -> (RSAPublicKey) accountKeys.getPublic(), System.currentTimeMillis(), 0);
   }
 
   private static String token(long fence, long ageSeconds) throws Exception {

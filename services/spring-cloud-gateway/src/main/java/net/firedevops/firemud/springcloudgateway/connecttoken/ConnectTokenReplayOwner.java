@@ -223,8 +223,7 @@ public final class ConnectTokenReplayOwner {
     } catch (UncertainWriteException uncertain) {
       // A write that may not survive ends continuity for every token under this fence.
       try (var fresh = pinned()) {
-        fresh.quarantine(
-            fresh.readiness().map(Readiness::replayAdmissionFence), "write_uncertain");
+        fresh.quarantine(fresh.readiness().map(Readiness::replayAdmissionFence), "write_uncertain");
       } catch (RuntimeException unreachable) {
         uncertain.addSuppressed(unreachable);
       }

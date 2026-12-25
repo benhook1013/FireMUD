@@ -135,8 +135,7 @@ class OrdinaryFirstWalkBrowserConfiguration {
   }
 
   private static int acknowledgementTimeoutMillis(Environment environment) {
-    return environment.getProperty(
-        GATEWAY + "replay-consume-ack-timeout-ms", Integer.class, 1_000);
+    return environment.getProperty(GATEWAY + "replay-consume-ack-timeout-ms", Integer.class, 1_000);
   }
 
   private static int clockSkewMillis(Environment environment) {
