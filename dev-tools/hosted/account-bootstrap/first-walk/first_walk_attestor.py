@@ -5,6 +5,7 @@ the registration that World serves now) and the refusal of anything run-owned.
 """
 
 import json
+import os
 import time
 from base64 import b64encode
 from contextlib import contextmanager
@@ -24,6 +25,7 @@ from kind_play_check_window import PlayCheckWindow
 
 _PREFIX = "firemud-playable-dev-initial-account-barrier-observation-"
 _KEY_ID = "playable_dev_initial_account"
+_PENDING_TRUST = "trust.pending"  # Left behind only by a run that was cut off.
 _LIVE = "checked-live-against-world-registration"
 _QUIET_SECONDS = 30  # No PLAY pauses this long between two answers: Account's lease lasts 15 seconds.
 _STABLE = ("nodeUid", "pvUid", "pvcUid", "redisBuildId", "redisVersion")
@@ -90,13 +92,17 @@ class FirstWalkInitialAccountAttestor(InstalledInitialAccountAttestor):
             return reply
 
     @contextmanager
-    def play(self):
+    def play(self, *, new_players=False):
         """Check everything when one PLAY starts and when it ends. Its answers in between reread only their own row.
 
         PLAY asks about six times within the 15 seconds of Account's lease, and one complete check takes over a second.
+        With ``new_players`` each player may come with a new request, forgotten before anyone can ask in this window.
         """
         with self._changing:
             self._require_registered()
+            if new_players:
+                self._answered.clear()
+                self._last_answer = time.monotonic()
             self.window.open()
         try:
             yield
@@ -112,9 +118,7 @@ class FirstWalkInitialAccountAttestor(InstalledInitialAccountAttestor):
         check, once nobody has asked for a while. An answer that meets that moment waits for it.
         """
         while True:
-            with self.play():
-                self._answered.clear()
-                self._last_answer = time.monotonic()
+            with self.play(new_players=True):
                 while time.monotonic() - self._last_answer < _QUIET_SECONDS:
                     if stopped(1):
                         return
@@ -161,6 +165,15 @@ def current_binding(cluster, keys, operators, retained):
     return binding_of(cohort)
 
 
+def _publish_trust(path, trust):
+    """The final name only ever holds the whole file."""
+    pending = path.with_name(_PENDING_TRUST)
+    pending.unlink(missing_ok=True)
+    write_private(pending, trust)
+    pending.chmod(0o444)
+    os.replace(pending, path)
+
+
 def observer_folder(folder):
     return folder / "owner" / "initial-account"
 
@@ -187,8 +200,7 @@ def serve_initial_account(cluster, keys, operators, journal, grants):
         if path.exists():
             require(path.read_bytes() == trust, "The retained INITIAL trust belongs to another key")
         else:
-            write_private(path, trust)
-            path.chmod(0o444)
+            _publish_trust(path, trust)
         endpoint.publish_digest(digest(trust))
         with serve_coordination_during_play(endpoint, attestor, exchange_seconds=10):
             yield attestor
@@ -197,7 +209,7 @@ def serve_initial_account(cluster, keys, operators, journal, grants):
 def require_no_fixture_owner(folder):
     """A run-owned key or fence in this folder means somebody mixed Smoke into the installation."""
     directory = observer_folder(Path(folder))
-    allowed = {"coordination.sock", "trust.json", "expected-digest"}
+    allowed = {"coordination.sock", "trust.json", "expected-digest", _PENDING_TRUST}
     require({entry.name for entry in directory.iterdir()} <= allowed, "The INITIAL owner folder holds foreign files")
     trust = directory / "trust.json"
     if trust.exists():

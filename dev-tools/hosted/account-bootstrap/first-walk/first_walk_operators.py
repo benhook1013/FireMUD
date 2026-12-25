@@ -5,6 +5,7 @@ owner back or repeats the *same* operation ID, which each of these owners define
 """
 
 import json
+import time
 from uuid import uuid4
 
 import first_walk_layout as layout
@@ -25,6 +26,7 @@ _STATE = {1: ("present", int), 2: ("registration", _REGISTRATION), 3: ("revoked"
 _TERMS = {2: ("accountId", str), 3: ("creatorPartyId", str), 4: ("termsVersionId", str), 5: ("documentDigest", str),
           6: ("document", bytes), 7: ("operatorLegalIdentity", str), 8: ("operatorIdentityVersion", int),
           9: ("adultStatement", str), 10: ("adultStatementDigest", str)}
+_SAME_SIGN_IN_SECONDS = 60  # Account lets one sign-in be repeated for this long after it was issued.
 _DRAFT_NOT_APPLIED = 1
 _PLAYER_NOT_ELIGIBLE = 1
 
@@ -72,11 +74,11 @@ def call(port, keys, method, request, *, timeout, identity="operator"):
 
 
 class Operators:
-    def __init__(self, cluster, keys, journal, *, send=call):
+    def __init__(self, cluster, keys, journal, *, send=call, sleep=time.sleep, clock=time.time):
         self.cluster = cluster
         self.keys = keys
         self.journal = journal
-        self._send = send
+        self._send, self._sleep, self._clock = send, sleep, clock
 
     def _call(self, service, method, request, *, timeout=60, port=None):
         with self.cluster.forward(service, port or layout.OPERATOR_PORTS[service]) as forward:
@@ -123,13 +125,13 @@ class Operators:
                 "Account answered another registration")
         return exact_uuid(answer["accountId"])
 
-    def _primary(self):
-        """A new sign-in for each call. The owner issues its own short credential and keeps it."""
-        return message((1, str(uuid4())), (2, str(uuid4())), (3, layout.PEOPLE["creator"][1]),
+    def _primary(self, request=None, context=None):
+        """A new sign-in for each call, unless its IDs are given. The owner issues its own short credential."""
+        return message((1, request or str(uuid4())), (2, context or str(uuid4())), (3, layout.PEOPLE["creator"][1]),
                        (4, self.keys.password("creator")))
 
-    def _phase(self, method, *body, reply, timeout=180):
-        raw = self._call(layout.ACCOUNT, f"{_ACCOUNT}/{method}", message((1, 1), (2, self._primary()), *body),
+    def _phase(self, method, *body, reply, timeout=180, sign_in=()):
+        raw = self._call(layout.ACCOUNT, f"{_ACCOUNT}/{method}", message((1, 1), (2, self._primary(*sign_in)), *body),
                          timeout=timeout)
         answer = fields(raw, {1: ("schemaVersion", int), **reply})
         require(answer.pop("schemaVersion", None) == 1, "Account answered in another format")
@@ -215,9 +217,22 @@ class Operators:
         return exact_uuid(self._settled(answer, commit, "COMMITTED"))
 
     def publish(self, receipt):
+        """Account binds each part it authorizes to the sign-in, so only a repeat of the same one continues a
+        publication that stopped halfway. That is possible for a minute. A later sign-in can still finish the last part.
+        """
+        while True:
+            sign_in = self.journal.sign_in("draft-publish", self._clock(), _SAME_SIGN_IN_SECONDS)
+            try:
+                return self._publish_once(receipt, sign_in)
+            except OutcomeUnknown:
+                self._sleep(5)
+                if self.journal.sign_in("draft-publish", self._clock(), _SAME_SIGN_IN_SECONDS) != sign_in:
+                    raise
+
+    def _publish_once(self, receipt, sign_in):
         commit, publish = self.journal.operation("draft-commit"), self.journal.operation("draft-publish")
         answer = self._phase("PublishCommittedDraft", (3, receipt), (4, commit), (5, publish), reply={
-            2: ("operation", str), 3: ("outcome", str), 4: ("id", str)}, timeout=300)
+            2: ("operation", str), 3: ("outcome", str), 4: ("id", str)}, timeout=300, sign_in=sign_in)
         return self._settled(answer, publish, "PUBLISHED")
 
     # Gateway: may browsers connect

@@ -200,27 +200,36 @@ def materializer_objects(cluster, keys, serving_ca, service_account_uid, image):
 
 
 class SignerLifecycle:
-    def __init__(self, cluster, keys, send, *, image, game_session, sleep=time.sleep, clock=time.time, out=print):
+    def __init__(self, cluster, keys, send, *, image, game_session, sleep=time.sleep, clock=time.time, timer=time.monotonic,
+                 out=print):
         self.cluster, self.keys, self._send = cluster, keys, send
         self.image, self.game_session = image, game_session
-        self._sleep, self._clock, self._out = sleep, clock, out
+        self._sleep, self._clock, self._timer, self._out = sleep, clock, timer, out
+        self._deadline = float("inf")
 
     def _until(self, check, seconds, description, pause=5):
-        for _ in range(int(seconds / pause) + 1):
-            value = check()
-            if value:
-                return value
-            self._sleep(pause)
-        raise RuntimeError(f"Timed out waiting for {description}; run the same command again")
+        """The time inside ``check`` counts too, and a wait inside a wait ends with the outer one."""
+        outer = self._deadline
+        self._deadline = min(outer, self._timer() + seconds)
+        try:
+            while True:
+                value = check()
+                if value:
+                    return value
+                left = self._deadline - self._timer()
+                require(left > 0, f"Timed out waiting for {description}; run the same command again")
+                self._sleep(min(pause, left))
+        finally:
+            self._deadline = outer
 
     def establish(self):
         """Every phase can be entered again: Account's own rows say what is already done."""
         if not self.cluster.first_walk_up(layout.ACCOUNT):
             if self.plan() is None:
-                self._until(self._generated, 120, "Account to order its signer key")
+                self._until(self._generated, 240, "Account to order its signer key")
                 self._offer_validators()
             # Account compares its mounted key files only when the materializer asks, so keep asking until it plans.
-            plan = self._until(lambda: self.plan() or (self._materialize() and self.plan()), 240,
+            plan = self._until(lambda: self.plan() or (self._materialize() and self.plan()), 480,
                                "Account's readiness plan", pause=10)
             self._require_same_validators()
             if not self._verified(plan):
@@ -230,7 +239,7 @@ class SignerLifecycle:
                 self._deliver(plan)
             # Account finishes only after Kubernetes has refreshed two of its mounts, over a minute each.
             self._until(lambda: self._materialize() == _PROMOTED or self.cluster.first_walk_up(layout.ACCOUNT),
-                        240, "the signer's promotion")
+                        480, "the signer's promotion")
             self._until(lambda: self.cluster.first_walk_up(layout.ACCOUNT), 300, "Account's private listeners")
         # Back to the ordinary, switched-off Game Session; its place in the order comes later.
         self.cluster.stop(layout.GAME_SESSION)

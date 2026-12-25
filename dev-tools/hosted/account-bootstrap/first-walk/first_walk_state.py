@@ -59,7 +59,8 @@ class Journal:
             self._body = json.loads(self._path.read_bytes())
             require(self._body.get("schema") == _JOURNAL_SCHEMA, "This folder holds another journal format")
         else:
-            self._body = {"schema": _JOURNAL_SCHEMA, "operations": {}, "steps": {}, "registration": None}
+            self._body = {"schema": _JOURNAL_SCHEMA, "operations": {}, "steps": {}, "registration": None,
+                          "signIns": {}}
             self._write()
 
     def _write(self):
@@ -97,6 +98,14 @@ class Journal:
         self._body["operations"].pop(name, None)
         self._write()
         return self.operation(name)
+
+    def sign_in(self, name, now, seconds):
+        """The request and context IDs of one sign-in. For ``seconds`` a repeat is the same sign-in, then a new one."""
+        held = self._body["signIns"].get(name)
+        if held is None or not 0 <= now - held["at"] < seconds:
+            held = self._body["signIns"][name] = {"request": str(uuid4()), "context": str(uuid4()), "at": now}
+            self._write()
+        return held["request"], held["context"]
 
     def state(self, step):
         return self._body["steps"].get(step, {}).get("state")

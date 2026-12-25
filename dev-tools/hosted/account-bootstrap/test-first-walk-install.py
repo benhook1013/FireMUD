@@ -847,6 +847,40 @@ class AttestorTest(unittest.TestCase):
                 self.current = {**self.binding, "coordOpsRoAclDigest": SHA}
                 serving.keep_answering(stopped)
 
+    def test_a_new_request_may_come_as_soon_as_the_next_window_is_open(self):
+        """The first moment another thread can ask is when the window opens; nothing may be reset after that."""
+        with self.serving() as serving:
+            with serving.play(new_players=True):
+                self.assertNotEqual(self.ask(), b"")
+            serving._last_answer -= attestor._QUIET_SECONDS
+            opening = serving.window.open
+
+            def opened_window():
+                opening()
+                self.assertEqual(serving._answered, {})
+                self.assertLess(time.monotonic() - serving._last_answer, attestor._QUIET_SECONDS)
+
+            with patch.object(serving.window, "open", opened_window), serving.play(new_players=True):
+                self.owner = {"originalRequestId": C, "accountId": B}
+                self.assertNotEqual(self.ask(), b"")
+                self.assertNotEqual(self.ask(), b"")
+
+    def test_a_trust_file_that_was_cut_off_is_written_again(self):
+        real, trust = attestor.write_private, self.folder / "owner/initial-account/trust.json"
+
+        def cut_off(path, contents):
+            real(path, contents[:10])
+            raise OSError("disk full")
+
+        with patch.object(attestor, "write_private", cut_off), self.assertRaises(OSError), self.serving():
+            self.fail("served without a trust file")
+        self.assertFalse(trust.exists())
+        attestor.require_no_fixture_owner(self.folder)
+        with self.serving():
+            self.assertEqual(trust.stat().st_mode & 0o777, 0o444)
+        self.assertEqual({entry.name for entry in trust.parent.iterdir()} - {"coordination.sock", "expected-digest"},
+                         {"trust.json"})
+
     def test_restarted_signer_keeps_its_trust_and_refuses_another(self):
         with self.serving():
             pass
@@ -893,6 +927,32 @@ class OpenForPlayersTest(unittest.TestCase):
         self.assertTrue(port._answers())
         port.stop()
         self.assertFalse(port._answers())
+
+    def test_a_port_waits_for_a_replaced_pod_but_not_for_ever(self):
+        port = self.server()
+        self.addCleanup(port.stop)
+        port.start()
+        command = port._command
+
+        def unready():
+            raise RuntimeError("The tcp-proxy-service Pod is not the ready one")
+
+        port._process.kill()
+        port._process.wait()
+        port._command = unready
+        port.keep()
+        port.keep()
+        self.assertFalse(port._answers())
+        port._command = command
+        port.keep()
+        port.keep()
+        self.assertTrue(port._answers())
+        port._process.kill()
+        port._process.wait()
+        port._command = unready
+        port.keep()
+        port._ended -= opened._REOPEN_SECONDS
+        self.assertRaisesRegex(RuntimeError, "not the ready one", port.keep)
 
     def test_a_port_in_use_or_a_program_that_ends_is_named(self):
         with socket.socket() as taken:
@@ -1515,6 +1575,30 @@ class InstallOrderTest(unittest.TestCase):
                          [layout.ACCOUNT, layout.GAME_DESIGN, layout.WORLD, layout.ENTITY, layout.AUTOMATION,
                           layout.GAME_LOGIC, layout.GAME_SESSION, *layout.INGRESS])
 
+    def test_a_restart_that_was_cut_off_is_finished_by_the_next_command(self):
+        self.run_tool()
+        start = self.cluster.start
+
+        def cut_off(*_names):
+            raise KeyboardInterrupt
+
+        for resume in (self.run_tool, lambda: self.tool.play(), lambda: self.tool.reregister()):
+            self.cluster.start = cut_off
+            self.assertRaises(KeyboardInterrupt, self.tool.restart_services)
+            self.cluster.start = start
+            self.events.clear()
+            self.cluster.pod_of = self.cluster.exec = lambda *_: True
+            with patch.object(installer, "keep_open", lambda *_a, **_k: self.events.append("open")):
+                resume()
+            last_start = self.events.index("start " + layout.INGRESS[-1])
+            self.assertLess(self.events.index("stop " + layout.GAME_SESSION), last_start)
+            self.assertLess(last_start, self.events.index("register"))
+            self.assertEqual(self.tool.journal.state("restart"), "DONE")
+            self.events.clear()
+            with patch.object(installer, "keep_open", lambda *_a, **_k: None):
+                self.tool.play()
+            self.assertFalse([row for row in self.events if row.startswith(("start", "stop"))])
+
 
 class InstallRefusalTest(unittest.TestCase):
     def test_only_the_reviewed_world_is_committed(self):
@@ -1724,7 +1808,7 @@ class SignerTest(unittest.TestCase):
 
         return signers.SignerLifecycle(
             self.cluster, self.keys, send, image="m@" + SHA, game_session=game_session_deployment(),
-            sleep=self.cluster.sleep, clock=lambda: self.cluster.now, out=lambda _line: None).establish()
+            sleep=self.cluster.sleep, clock=lambda: self.cluster.now, timer=lambda: self.cluster.now, out=lambda _line: None).establish()
 
     def test_order_waits_for_the_plan_and_restores_game_session(self):
         started = self.cluster.now
@@ -1739,6 +1823,31 @@ class SignerTest(unittest.TestCase):
         self.establish()  # An active signer is never touched again.
         self.assertEqual(self.cluster.events, [f"stop {layout.GAME_SESSION}", session])
         self.assertEqual(len(self.sent), 1)
+
+    def test_a_wait_counts_the_time_its_checks_take(self):
+        read, started = self.cluster.read, self.cluster.now
+
+        def slow(verb, *args, **options):
+            self.cluster.now += 60 if verb == "logs" else 0
+            return read(verb, *args, **options)
+
+        self.cluster.read, self.cluster.sql = slow, lambda *_: ""
+        with patch.object(signers.SignerLifecycle, "_generated", lambda signer: signer._materialize() and False), \
+                self.assertRaisesRegex(RuntimeError, "order its signer key"):
+            self.establish()
+        self.assertLessEqual(self.cluster.now - started, 240 + 60)
+
+    def test_an_inner_wait_ends_with_the_outer_one(self):
+        signer = signers.SignerLifecycle(
+            self.cluster, self.keys, None, image="m", game_session=None, sleep=self.cluster.sleep,
+            timer=lambda: self.cluster.now)
+        started = self.cluster.now
+        with self.assertRaisesRegex(RuntimeError, "the inner"):
+            signer._until(lambda: signer._until(lambda: False, 150, "the inner"), 20, "the outer")
+        self.assertEqual(self.cluster.now - started, 20)
+        with self.assertRaisesRegex(RuntimeError, "the next"):
+            signer._until(lambda: False, 30, "the next")
+        self.assertEqual(self.cluster.now - started, 50)
 
     def test_a_lost_delivery_is_read_back(self):
         self.establish("lost")
@@ -1880,18 +1989,57 @@ class OperatorCallsTest(unittest.TestCase):
         def send(port, _keys, method, request, *, timeout):
             self.calls.append((port, method.rsplit("/", 1)[1], request))
             reply = self.replies.pop(0)
-            if isinstance(reply, Exception):
+            if isinstance(reply, BaseException):
                 raise reply
             return reply
 
+        self.now = 1_800_000_000
         self.operators = owners.Operators(
-            SimpleNamespace(forward=forward), SimpleNamespace(password=lambda name: f"secret of {name}"), self.journal, send=send)
+            SimpleNamespace(forward=forward), SimpleNamespace(password=lambda name: f"secret of {name}"), self.journal,
+            send=send, sleep=self.wait, clock=lambda: self.now)
+
+    def wait(self, seconds):
+        self.now += seconds
 
     def answer(self, outcome):
         return wire.message((1, 1), (2, self.journal.operation("assignment-player")), (3, outcome), (4, b"r"), (5, SHA))
 
     def assign(self):
         return self.operators.assign_character("player", E)
+
+    def sign_ins(self):
+        """The request and context IDs of every phase call."""
+        found = []
+        for _, _, request in self.calls:
+            primary = wire.fields(request, {1: ("v", int), 2: ("primary", bytes), 3: ("a", bytes), 4: ("b", bytes),
+                                            5: ("c", bytes)})["primary"]
+            row = wire.fields(primary, {1: ("request", str), 2: ("context", str), 3: ("email", str), 4: ("secret", str)})
+            found.append((row["request"], row["context"]))
+        return found
+
+    def test_an_interrupted_publication_is_continued_by_the_same_sign_in(self):
+        publish = self.journal.operation("draft-publish")
+        name = f"playable-dev-publish-{publish}"
+        unresolved = wire.message((1, 1), (2, publish), (3, "UNRESOLVED"), (4, name))
+        self.replies = [unresolved, state.OutcomeUnknown("lost"), KeyboardInterrupt()]
+        self.assertRaises(KeyboardInterrupt, self.operators.publish, b"receipt")
+        self.operators.journal = state.Journal(self.journal._path.parent)  # The command is run again.
+        self.replies = [wire.message((1, 1), (2, publish), (3, "PUBLISHED"), (4, name))]
+        self.assertEqual(self.operators.publish(b"receipt"), name)
+        self.assertEqual((len(self.calls), len(set(self.sign_ins()))), (4, 1))
+
+    def test_a_publication_is_not_repeated_after_its_sign_in_and_later_uses_a_new_one(self):
+        publish = self.journal.operation("draft-publish")
+        self.replies = [state.OutcomeUnknown("lost")] * 100
+        started = self.now
+        self.assertRaises(state.OutcomeUnknown, self.operators.publish, b"receipt")
+        self.assertEqual((self.now - started, len(set(self.sign_ins()))), (owners._SAME_SIGN_IN_SECONDS, 1))
+        self.replies = [wire.message((1, 1), (2, publish), (3, "PUBLISHED"), (4, "name"))]
+        self.operators.publish(b"receipt")
+        self.assertEqual(len(set(self.sign_ins())), 2)
+        self.replies = [wire.message((1, 1), (2, publish), (3, "ABORTED"), (4, "name"))]
+        self.assertRaisesRegex(RuntimeError, "ABORTED", self.operators.publish, b"receipt")
+        self.assertEqual(self.replies, [])
 
     def test_a_publication_has_its_own_name_and_a_commit_has_a_uuid(self):
         publish, commit = self.journal.operation("draft-publish"), self.journal.operation("draft-commit")
@@ -1987,7 +2135,12 @@ class OperatorCallsTest(unittest.TestCase):
 class ProtectedFilesTest(unittest.TestCase):
     def test_copies_are_plain_read_only_and_follow_the_projection(self):
         root, script = private_temporary(self), layout.OVERLAY / "protected-files.sh"
-        env = {"PATH": "/usr/bin:/bin", "PROTECTED_FILES_ROOT": str(root)}
+        env = {"PATH": f"{root}:/usr/bin:/bin", "PROTECTED_FILES_ROOT": str(root)}
+        (root / "install").write_text(
+            "#!/bin/bash\n"
+            f"if [[ -e {root}/failing && ${{!#}} == */token ]]; then : >\"${{!#}}\"; touch {root}/failed; exit 1; fi\n"
+            'exec /usr/bin/install "$@"\n')
+        (root / "install").chmod(0o755)
         for folder in ("source/trust", "source/readiness", "source/token", "protected/etc", "protected/token"):
             (root / folder).mkdir(parents=True)
 
@@ -2023,7 +2176,13 @@ class ProtectedFilesTest(unittest.TestCase):
         self.assertEqual(binding.parent.stat().st_mode & 0o777, 0o555)
         self.assertEqual((token.read_text(), token.stat().st_mode & 0o7777), ("one", 0o440))
         self.assertFalse((root / "protected/etc/account-jwt-readiness/binding.properties").exists())
+        # A copy that fails leaves the published token alone, and a later round repairs it.
+        (root / "failing").touch()
         project("token", "2", {"token": "two"})
+        wait((root / "failed").exists)
+        time.sleep(0.5)
+        self.assertEqual(token.read_text(), "one")
+        (root / "failing").unlink()
         project("readiness", "1", {"readiness.properties": "c=d", "validator-inventory.json": "{}"})
         wait(lambda: token.read_text() == "two"
              and (root / "protected/etc/account-jwt-api/validator-inventory.json").exists())

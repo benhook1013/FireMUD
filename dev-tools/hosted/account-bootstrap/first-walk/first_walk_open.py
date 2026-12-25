@@ -15,6 +15,7 @@ from kind_native_backing import require, write_private
 PAGE_PORT = 5173  # One of the overlay's allowed browser origins.
 _WEB_CLIENT = layout.REPO / "web-client"
 _SIGN_INS = "sign-ins.txt"
+_REOPEN_SECONDS = 180  # A replaced Pod is usually ready within a minute.
 
 
 class LocalPort:
@@ -25,7 +26,7 @@ class LocalPort:
 
     def __init__(self, name, port, command, log, *, cwd=None):
         self.name, self.port, self._command, self._log, self._cwd = name, port, command, log, cwd
-        self._process = None
+        self._process = self._ended = None
 
     def _answers(self):
         try:
@@ -52,8 +53,18 @@ class LocalPort:
             time.sleep(0.2)
 
     def keep(self):
-        if self._process.poll() is not None:
+        """One try for each call, so that Ctrl+C is seen between two. Gives up after ``_REOPEN_SECONDS``."""
+        if self._process.poll() is None:
+            self._ended = None
+            return
+        self._ended = self._ended or time.monotonic()
+        try:
             self.start()
+        except (RuntimeError, subprocess.SubprocessError):
+            self.stop()
+            # The Pod behind the port may just have been replaced and not be ready yet.
+            if time.monotonic() - self._ended >= _REOPEN_SECONDS:
+                raise
 
     def stop(self):
         if self._process is None or self._process.poll() is not None:

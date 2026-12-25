@@ -96,6 +96,7 @@ class FirstWalkInstall:
 
     def install(self, last="walk"):
         require(last in STEPS, "Unknown step")
+        self._finish_restart()
         for name in STEPS[:STEPS.index(last) + 1]:
             if name not in _LOCAL and self.cluster is None:
                 self.bind()
@@ -425,22 +426,34 @@ SELECT json_build_object(
     def play(self):
         """Let a person on this machine log in and walk by hand until they stop it."""
         self.bind()
-        self.ensure_registered()
+        if not self._finish_restart():
+            self.ensure_registered()
         with self._answering() as attestor:
             keep_open(self.cluster, self.keys, attestor, out=self._out)
 
     def restart_services(self):
         """Stop and start every service on the same volumes, then register the new processes."""
         self.bind()
+        self.journal.attempt("restart")  # Written first: any later command finishes a restart that was cut off.
         self.cluster.stop(*reversed(layout.INGRESS))
         self.cluster.stop(layout.GAME_SESSION, *_TARGET_OWNERS, *_AUTHORING)
+        self.refresh_coordination()
         self.cluster.start(*_AUTHORING)
         self._require_listeners(layout.ACCOUNT)
         self.cluster.start(*_TARGET_OWNERS)
         self.cluster.start(layout.GAME_SESSION)
         self.cluster.start(*layout.INGRESS)
         self.open_browser()
-        return self.ensure_registered()
+        registered = self.ensure_registered()
+        self.journal.finish("restart", {})
+        return registered
+
+    def _finish_restart(self):
+        """If an earlier restart was cut off, its services may still be stopped. Start it over."""
+        if self.journal.state("restart") != "ATTEMPTED":
+            return None
+        self._out("restart-services: was cut off, running it again")
+        return self.restart_services()
 
     def _require_listeners(self, service):
         wait_until(lambda: self.cluster.first_walk_up(service), 300, f"{service}'s private listeners")
@@ -461,6 +474,11 @@ SELECT json_build_object(
                 self.cluster.read("rollout", "status", f"deployment/{name}", "--timeout=600s", timeout=615)
                 wait_until(lambda name=name: is_up(name), 600, f"{name} to be ready")
 
+        if self.journal.state("restart") == "ATTEMPTED":
+            # World may be one of the stopped services. If it is not, it must revoke before the first change.
+            ready(layout.BACKING)
+            wait_until(lambda: self.registration.revoke_before_change() or True, 600, "World to revoke")
+            return self._finish_restart()
         # The refresh changes Account, and before any change World revokes the old registration.
         ready((*layout.BACKING, layout.WORLD))
         self.refresh_coordination()
