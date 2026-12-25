@@ -15,10 +15,8 @@ import integration.net.firedevops.firemud.gamesession.repository.CanonicalHumanP
 import io.grpc.CallOptions;
 import io.grpc.ClientCall;
 import io.grpc.ClientInterceptor;
-import io.grpc.ClientInterceptors;
 import io.grpc.ForwardingClientCall;
 import io.grpc.ForwardingClientCallListener;
-import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Server;
@@ -26,6 +24,7 @@ import io.grpc.ServerInterceptors;
 import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
@@ -51,7 +50,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
-import javax.net.ssl.SSLException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiOriginalOrderFixture;
 import net.firedevops.firemud.accountservice.service.session.AccountOrdinaryDevLaunchProtectionRegistration;
 import net.firedevops.firemud.accountservice.service.session.AccountOriginalStartSessionAuthorizationProofFixture;
@@ -78,7 +76,6 @@ import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
-import net.firedevops.firemud.common.grpc.ResolvedGrpcTlsMaterial;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.operator.StartSessionAuthorityEvidenceBundle;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
@@ -1292,67 +1289,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     }
 
     @Override
-    public ManagedChannel buildChannel(
-        String target, int defaultPort, CommonGrpcClientProperties properties, boolean keepAlive)
-        throws SSLException {
-      return new LossyChannel(super.buildChannel(target, defaultPort, properties, keepAlive));
-    }
-
-    @Override
-    public ManagedChannel buildChannel(
-        String target,
-        int defaultPort,
-        CommonGrpcClientProperties properties,
-        boolean keepAlive,
-        ResolvedGrpcTlsMaterial material)
-        throws SSLException {
-      return new LossyChannel(
-          super.buildChannel(target, defaultPort, properties, keepAlive, material));
-    }
-
-    private final class LossyChannel extends ManagedChannel {
-      private final ManagedChannel actual;
-      private final io.grpc.Channel intercepted;
-
-      private LossyChannel(ManagedChannel actual) {
-        this.actual = actual;
-        intercepted = ClientInterceptors.intercept(actual, new LoseReply());
-      }
-
-      @Override
-      public <Q, R> ClientCall<Q, R> newCall(MethodDescriptor<Q, R> method, CallOptions options) {
-        return intercepted.newCall(method, options);
-      }
-
-      @Override
-      public String authority() {
-        return actual.authority();
-      }
-
-      @Override
-      public ManagedChannel shutdown() {
-        return actual.shutdown();
-      }
-
-      @Override
-      public ManagedChannel shutdownNow() {
-        return actual.shutdownNow();
-      }
-
-      @Override
-      public boolean isShutdown() {
-        return actual.isShutdown();
-      }
-
-      @Override
-      public boolean isTerminated() {
-        return actual.isTerminated();
-      }
-
-      @Override
-      public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
-        return actual.awaitTermination(timeout, unit);
-      }
+    protected NettyChannelBuilder createTlsBuilder(String resolved, int defaultPort) {
+      return super.createTlsBuilder(resolved, defaultPort).intercept(new LoseReply());
     }
 
     private final class LoseReply implements ClientInterceptor {
