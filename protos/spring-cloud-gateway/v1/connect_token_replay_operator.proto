@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package gateway.v1;
+
+option java_multiple_files = true;
+option java_outer_classname = "ConnectTokenReplayOperatorProto";
+option java_package = "net.firedevops.firemud.gateway.v1";
+
+// Dedicated installer identity only. No user, workload or public route. The installer stands in for
+// the recovery coordinator that decides when browser admission may open again after a Redis reset.
+service ConnectTokenReplayOperatorService {
+  rpc ReadReplayAdmission(ReadReplayAdmissionRequest) returns (ReplayAdmission);
+  rpc ReopenReplayAdmission(ReopenReplayAdmissionRequest) returns (ReplayAdmission);
+}
+
+message ReadReplayAdmissionRequest {
+  uint32 schema_version = 1;
+}
+
+message ReopenReplayAdmissionRequest {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+  // The fence the installer read; any other current fence refuses the request.
+  uint64 expected_fence = 3;
+}
+
+message ReplayAdmission {
+  uint32 schema_version = 1;
+  bool open = 2;
+  uint64 fence = 3;
+  int64 quarantine_until_epoch_millis = 4;
+}

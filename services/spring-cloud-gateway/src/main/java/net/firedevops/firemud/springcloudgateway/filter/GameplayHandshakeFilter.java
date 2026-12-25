@@ -1,18 +1,24 @@
 package net.firedevops.firemud.springcloudgateway.filter;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.runtime.RuntimeLoggingContext;
 import net.firedevops.firemud.common.security.JwtClaims;
+import net.firedevops.firemud.springcloudgateway.connecttoken.FirstPartyConnectAdmission;
+import net.firedevops.firemud.springcloudgateway.connecttoken.FirstPartyConnectAdmission.RefusedException;
 import net.firedevops.firemud.springcloudgateway.websocket.GameplayWebSocketObservability;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.Ordered;
-import org.springframework.http.HttpCookie;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseCookie;
 import org.springframework.http.server.PathContainer;
 import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Component;
@@ -21,10 +27,12 @@ import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.server.WebFilter;
 import org.springframework.web.server.WebFilterChain;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /**
- * Preserves trusted TCP Proxy handshakes and denies first-party admission until canonical authority
- * is ready.
+ * Preserves trusted TCP Proxy handshakes. A browser is admitted only with one unused connect token
+ * (ADR 0029), and only where {@link FirstPartyConnectAdmission} is installed; everywhere else it is
+ * refused.
  */
 @Component
 public final class GameplayHandshakeFilter implements WebFilter, Ordered {
@@ -43,9 +51,24 @@ public final class GameplayHandshakeFilter implements WebFilter, Ordered {
   static final String TENANT_ID_HEADER = "X-Tenant-Id";
   static final String PROXY_CONNECTION_ID_HEADER = "X-Proxy-Connection-Id";
   static final String CONNECTION_MODE_TRUSTED_TCP_PROXY = "trusted_tcp_proxy";
+  static final String CONNECTION_MODE_FIRST_PARTY_WEB = "first_party_web";
+  static final String CSRF_HEADER = "X-CSRF-Token";
+  static final String CONNECT_PATH = "/ws/game";
+
+  /**
+   * A browser can send nothing of its own with a WebSocket except the subprotocols it offers. The
+   * play page offers this one, which Gateway selects, and then the request id of its token.
+   */
+  public static final String PLAY_SUB_PROTOCOL = "firemud.play";
+
+  static final String REVOKE_PATH = "/ws/game/connect-token/revoke";
   static final String CONNECT_TOKEN_REJECTED = "CONNECT_TOKEN_REJECTED";
   static final String HANDSHAKE_ERROR_REASON_HEADER = "X-Firemud-Handshake-Error-Reason";
   static final String CONNECT_TOKEN_UNSUPPORTED_CARRIER_OR_ROUTE = "unsupported_carrier_or_route";
+  static final String CONNECT_TOKEN_INVALID_CONTENT = "invalid_token_content";
+  static final String CONNECT_TOKEN_EXPIRED = "CONNECT_TOKEN_EXPIRED";
+  static final String CONNECT_TOKEN_REPLAYED = "CONNECT_TOKEN_REPLAYED";
+  static final String POLICY_DENY = "POLICY_DENY";
   static final String CONNECT_TOKEN_MISSING = "CONNECT_TOKEN_MISSING";
   static final String CONNECT_SCOPE_MISMATCH = "CONNECT_SCOPE_MISMATCH";
   static final String CONNECT_REPLAY_PROTECTION_UNAVAILABLE =
@@ -53,11 +76,27 @@ public final class GameplayHandshakeFilter implements WebFilter, Ordered {
 
   private final RuntimeIdentity runtimeIdentity;
   private final GameplayWebSocketObservability gameplayWebSocketObservability;
+  private final FirstPartyConnectAdmission firstPartyAdmission;
 
   @Autowired
   public GameplayHandshakeFilter(
       RuntimeIdentity runtimeIdentity,
+      GameplayWebSocketObservability gameplayWebSocketObservability,
+      ObjectProvider<FirstPartyConnectAdmission> firstPartyAdmission) {
+    this(runtimeIdentity, gameplayWebSocketObservability, firstPartyAdmission.getIfAvailable());
+  }
+
+  public GameplayHandshakeFilter(
+      RuntimeIdentity runtimeIdentity,
       GameplayWebSocketObservability gameplayWebSocketObservability) {
+    this(runtimeIdentity, gameplayWebSocketObservability, (FirstPartyConnectAdmission) null);
+  }
+
+  GameplayHandshakeFilter(
+      RuntimeIdentity runtimeIdentity,
+      GameplayWebSocketObservability gameplayWebSocketObservability,
+      @Nullable FirstPartyConnectAdmission firstPartyAdmission) {
+    this.firstPartyAdmission = firstPartyAdmission;
     this.runtimeIdentity =
         Objects.requireNonNull(runtimeIdentity, "runtimeIdentity must not be null");
     this.gameplayWebSocketObservability =
@@ -99,23 +138,177 @@ public final class GameplayHandshakeFilter implements WebFilter, Ordered {
               }));
     }
 
-    String connectTokenHeader = exchange.getRequest().getHeaders().getFirst(CONNECT_TOKEN_HEADER);
-    HttpCookie connectTokenCookie =
-        exchange.getRequest().getCookies().getFirst(CONNECT_TOKEN_COOKIE);
-    if (connectTokenHeader != null) {
-      return reject(
-          exchange,
-          CONNECT_TOKEN_REJECTED,
-          CONNECT_TOKEN_UNSUPPORTED_CARRIER_OR_ROUTE,
-          "connect token rejected");
+    if (exchange.getRequest().getHeaders().getFirst(CONNECT_TOKEN_HEADER) != null) {
+      return rejectCarrier(exchange);
     }
-    String connectToken = connectTokenCookie == null ? null : connectTokenCookie.getValue();
-    if (!StringUtils.hasText(connectToken)) {
+    if (firstPartyAdmission != null
+        && REVOKE_PATH.equals(path.value())
+        && HttpMethod.POST.equals(exchange.getRequest().getMethod())) {
+      return revoke(exchange);
+    }
+    List<String> connectTokens = connectTokenCookies(exchange.getRequest().getHeaders());
+    if (connectTokens.size() > 1) {
+      return rejectCarrier(exchange);
+    }
+    if (connectTokens.isEmpty() || !StringUtils.hasText(connectTokens.get(0))) {
       return reject(exchange, CONNECT_TOKEN_MISSING, "connect token required");
     }
+    if (firstPartyAdmission == null) {
+      return reject(
+          exchange, CONNECT_REPLAY_PROTECTION_UNAVAILABLE, "connect replay protection unavailable");
+    }
+    return admitFirstParty(exchange, chain, path, connectTokens.get(0));
+  }
 
+  /**
+   * Everything that can refuse without the token is checked first, so a bad request spends none.
+   */
+  private Mono<Void> admitFirstParty(
+      ServerWebExchange exchange, WebFilterChain chain, PathContainer path, String connectToken) {
+    if (!CONNECT_PATH.equals(path.value()) || !isWebSocketUpgrade(exchange)) {
+      return rejectCarrier(exchange);
+    }
+    String clientAddress = exchange.getAttribute(HeaderTrustFilter.VERIFIED_CLIENT_IP_ATTRIBUTE);
+    if (!hasAllowedOrigin(exchange) || clientAddress == null) {
+      return reject(exchange, POLICY_DENY, "origin not allowed");
+    }
+    List<String> offered = offeredSubProtocols(exchange.getRequest().getHeaders());
+    if (offered.size() != 2 || !PLAY_SUB_PROTOCOL.equals(offered.get(0))) {
+      return rejectCarrier(exchange);
+    }
+    return Mono.fromCallable(
+            () -> firstPartyAdmission.admit(connectToken, offered.get(1), clientAddress))
+        .subscribeOn(Schedulers.boundedElastic())
+        .map(context -> Optional.of(firstPartyExchange(exchange, context)))
+        .onErrorResume(
+            RefusedException.class,
+            refused -> reject(exchange, refused.refusal()).thenReturn(Optional.empty()))
+        .flatMap(admitted -> admitted.map(chain::filter).orElseGet(Mono::empty));
+  }
+
+  private ServerWebExchange firstPartyExchange(ServerWebExchange exchange, String context) {
+    return mutate(
+        exchange,
+        headers -> {
+          removeConnectTokenCookie(headers);
+          for (String owned :
+              List.of(
+                  WORLD_SLUG_HEADER,
+                  REALM_SLUG_HEADER,
+                  POINTER_VERSION_HEADER,
+                  GAME_INSTANCE_ID_HEADER,
+                  TENANT_ID_HEADER,
+                  TRANSPORT_SESSION_HEADER,
+                  HANDSHAKE_ERROR_CLASS_HEADER,
+                  HANDSHAKE_ERROR_REASON_HEADER)) {
+            headers.remove(owned);
+          }
+          headers.set(CONNECTION_MODE_HEADER, CONNECTION_MODE_FIRST_PARTY_WEB);
+          headers.set(CONNECT_CONTEXT_HEADER, context);
+        });
+  }
+
+  private Mono<Void> reject(ServerWebExchange exchange, FirstPartyConnectAdmission.Refusal why) {
+    return switch (why) {
+      case INVALID_TOKEN ->
+          reject(
+              exchange,
+              CONNECT_TOKEN_REJECTED,
+              CONNECT_TOKEN_INVALID_CONTENT,
+              "connect token rejected");
+      case OTHER_PAGE ->
+          reject(
+              exchange,
+              CONNECT_TOKEN_REJECTED,
+              CONNECT_TOKEN_INVALID_CONTENT,
+              "connect token belongs to another page");
+      case EXPIRED -> reject(exchange, CONNECT_TOKEN_EXPIRED, "connect token expired");
+      case REPLAYED -> reject(exchange, CONNECT_TOKEN_REPLAYED, "connect token already used");
+      case RETRY_LATER ->
+          reject(
+              exchange,
+              CONNECT_REPLAY_PROTECTION_UNAVAILABLE,
+              "connect replay protection unavailable");
+    };
+  }
+
+  private Mono<Void> rejectCarrier(ServerWebExchange exchange) {
     return reject(
-        exchange, CONNECT_REPLAY_PROTECTION_UNAVAILABLE, "connect replay protection unavailable");
+        exchange,
+        CONNECT_TOKEN_REJECTED,
+        CONNECT_TOKEN_UNSUPPORTED_CARRIER_OR_ROUTE,
+        "connect token rejected");
+  }
+
+  /** Browser logout before connecting. Safe to repeat, and to call without a cookie. */
+  private Mono<Void> revoke(ServerWebExchange exchange) {
+    List<String> csrf = exchange.getRequest().getHeaders().getOrEmpty(CSRF_HEADER);
+    if (!hasAllowedOrigin(exchange) || csrf.size() != 1 || !StringUtils.hasText(csrf.get(0))) {
+      return reject(exchange, POLICY_DENY, "origin or anti-CSRF proof not allowed");
+    }
+    List<String> connectTokens = connectTokenCookies(exchange.getRequest().getHeaders());
+    if (connectTokens.size() > 1) {
+      return rejectCarrier(exchange);
+    }
+    if (connectTokens.isEmpty() || !StringUtils.hasText(connectTokens.get(0))) {
+      return revoked(exchange);
+    }
+    return Mono.fromCallable(() -> firstPartyAdmission.revoke(connectTokens.get(0), csrf.get(0)))
+        .subscribeOn(Schedulers.boundedElastic())
+        .flatMap(proved ->
+            proved
+                ? revoked(exchange)
+                : reject(exchange, POLICY_DENY, "origin or anti-CSRF proof not allowed"))
+        .onErrorResume(RefusedException.class, refused -> reject(exchange, refused.refusal()));
+  }
+
+  private static Mono<Void> revoked(ServerWebExchange exchange) {
+    var response = exchange.getResponse();
+    response.setStatusCode(HttpStatus.NO_CONTENT);
+    response.getHeaders().setCacheControl("no-store");
+    response.addCookie(
+        ResponseCookie.from(CONNECT_TOKEN_COOKIE, "")
+            .httpOnly(true)
+            .secure(true)
+            .sameSite("Strict")
+            .path(CONNECT_PATH)
+            .maxAge(0)
+            .build());
+    return response.setComplete();
+  }
+
+  private boolean hasAllowedOrigin(ServerWebExchange exchange) {
+    List<String> origins = exchange.getRequest().getHeaders().getOrEmpty(HttpHeaders.ORIGIN);
+    return origins.size() == 1 && firstPartyAdmission.allowsOrigin(origins.get(0));
+  }
+
+  private static boolean isWebSocketUpgrade(ServerWebExchange exchange) {
+    HttpHeaders headers = exchange.getRequest().getHeaders();
+    return HttpMethod.GET.equals(exchange.getRequest().getMethod())
+        && "websocket".equalsIgnoreCase(headers.getUpgrade())
+        && headers.getConnection().stream().anyMatch("upgrade"::equalsIgnoreCase)
+        && "13".equals(headers.getFirst("Sec-WebSocket-Version"))
+        && StringUtils.hasText(headers.getFirst("Sec-WebSocket-Key"));
+  }
+
+  private static List<String> offeredSubProtocols(HttpHeaders headers) {
+    return headers.getOrEmpty("Sec-WebSocket-Protocol").stream()
+        .flatMap(header -> Arrays.stream(header.split(",", -1)))
+        .map(String::trim)
+        .toList();
+  }
+
+  /** Every value sent under the exact cookie name, including duplicates a parser would drop. */
+  private static List<String> connectTokenCookies(HttpHeaders headers) {
+    return headers.getOrEmpty(HttpHeaders.COOKIE).stream()
+        .flatMap(header -> Arrays.stream(header.split(";")))
+        .map(String::trim)
+        .filter(pair -> {
+          int equals = pair.indexOf('=');
+          return CONNECT_TOKEN_COOKIE.equals(equals < 0 ? pair : pair.substring(0, equals).trim());
+        })
+        .map(pair -> pair.indexOf('=') < 0 ? "" : pair.substring(pair.indexOf('=') + 1).trim())
+        .toList();
   }
 
   private boolean isTrustedTcpProxy(ServerWebExchange exchange) {

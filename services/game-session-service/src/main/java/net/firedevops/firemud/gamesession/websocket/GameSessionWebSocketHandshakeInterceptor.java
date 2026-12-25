@@ -8,12 +8,16 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
+import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.VerifiedContext;
 import net.firedevops.firemud.common.smoke.RunOwnedFixtureImmutableFileReader;
 import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
 import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec.Capability;
 import net.firedevops.firemud.gamesession.data.RunOwnedCanonicalLaunchPreparationOwner;
+import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextService;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -55,6 +59,15 @@ public class GameSessionWebSocketHandshakeInterceptor implements HandshakeInterc
   private final String namespace;
   private final String fixtureWebSocketCertificateSha256;
   private final Runnable verifyFixture;
+  private Function<String, Optional<VerifiedContext>> connectContexts = token -> Optional.empty();
+
+  /** Without it, every browser connection is refused. */
+  @Autowired
+  void firstPartyConnectContexts(ObjectProvider<FirstPartyConnectContextService> contexts) {
+    connectContexts =
+        token ->
+            Optional.ofNullable(contexts.getIfAvailable()).flatMap(owner -> owner.verify(token));
+  }
 
   public GameSessionWebSocketHandshakeInterceptor() {
     this(false, 8444, "");
@@ -193,6 +206,9 @@ public class GameSessionWebSocketHandshakeInterceptor implements HandshakeInterc
     if (AuthenticatedDirectTextIngress.FIXTURE_WEBSOCKET_PATH.equals(request.getURI().getPath())) {
       return authenticateFixtureWebSocket(request, response, attributes);
     }
+    if (AuthenticatedDirectTextIngress.WEB_PATH.equals(request.getURI().getPath())) {
+      return authenticateFirstPartyWeb(request, response, attributes);
+    }
     String bootstrapGameInstanceId = request.getHeaders().getFirst(GAME_INSTANCE_HEADER);
     String sessionId =
         deriveTransportSessionId(
@@ -243,6 +259,25 @@ public class GameSessionWebSocketHandshakeInterceptor implements HandshakeInterc
             request.getHeaders().getFirst(LOCALE_HEADER),
             request.getHeaders().getFirst(ACCEPT_LANGUAGE_HEADER)));
     return true;
+  }
+
+  private boolean authenticateFirstPartyWeb(
+      ServerHttpRequest request, ServerHttpResponse response, Map<String, Object> attributes) {
+    try {
+      if (!authenticatedListenerEnabled) throw new IllegalArgumentException("Listener unavailable");
+      UUID connectionId = UUID.randomUUID();
+      String sessionId = Long.toString(stablePositiveLong(connectionId.toString()));
+      var ingress =
+          AuthenticatedDirectTextIngress.authenticateFirstPartyWeb(
+              request, authenticatedPort, namespace, sessionId, connectionId, connectContexts);
+      attributes.put(SESSION_ID_ATTR, sessionId);
+      attributes.put(AuthenticatedDirectTextIngress.ATTRIBUTE, ingress);
+      attributes.put(OBSERVED_DIRECT_TEXT_TRANSPORT_ATTR, ingress.transport());
+      return true;
+    } catch (RuntimeException refused) {
+      response.setStatusCode(HttpStatus.FORBIDDEN);
+      return false;
+    }
   }
 
   private boolean authenticateFixtureWebSocket(
