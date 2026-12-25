@@ -54,19 +54,15 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
   private final io.lettuce.core.RedisClient redisClient;
   private final RedisScriptCatalog catalog;
   private final ProjectionRepository repository;
-  private final CurrentIssuerStateSource currentStateSource;
 
   CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
       io.lettuce.core.RedisClient redisClient,
       RedisScriptCatalog catalog,
-      ProjectionRepository repository,
-      CurrentIssuerStateSource currentStateSource) {
+      ProjectionRepository repository) {
     this.redisClient = Objects.requireNonNull(redisClient, "Configured Redis client is required");
     this.catalog = Objects.requireNonNull(catalog, "Manual Redis script catalog is required");
     this.repository =
         Objects.requireNonNull(repository, "Actual SQL projection repository is required");
-    this.currentStateSource =
-        Objects.requireNonNull(currentStateSource, "Fresh issuer source is required");
   }
 
   /** Writes and independently reads back one exact original initializer's OPEN payload. */
@@ -84,9 +80,7 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
       UUID operationId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     Objects.requireNonNull(operationId, "operationId");
     ProjectionRepository projection = repository;
-    CurrentIssuerStateSource source = currentStateSource;
     if (budget != null) {
-      source = bindSourceToBudget(source, budget);
       if (!(repository instanceof CanonicalGameplayIssuerAdmissionBarrierRepository stored)) {
         throw new IllegalStateException("Budgeted issuer OPEN requires the scoped SQL owner");
       }
@@ -95,11 +89,9 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
     try {
       requireNoAmbientTransaction();
       checkBudget(budget);
+      // Ends with a fresh issuer read. The claim before the write below repeats it.
       PreparedInitializer prepared = projection.readPreparedInitializer(operationId);
       checkBudget(budget);
-      requireCurrentState(prepared.value().initializer(), source);
-      checkBudget(budget);
-      projection.requireStillCurrent(prepared);
       RedisScriptDescriptor descriptor =
           requireDescriptor(
               CanonicalGameplayIssuerAdmissionBarrierRedisScriptContribution.OPEN_SCRIPT_ID,
@@ -163,12 +155,9 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
       }
       if (result < 1 || result > 2) throw unavailable();
       byte[] observed = readExactPhysicalState(prepared.key(), value, budget);
-      checkBudget(budget);
-      requireCurrentState(value.initializer(), source);
-      checkBudget(budget);
-      projection.requireStillCurrent(prepared);
       Readback readback = new Readback(value, result, observed);
       checkBudget(budget);
+      // Reads the issuer again after the physical readback, before anything is recorded.
       projection.recordOpenReadback(prepared, readback);
       return readback;
     } catch (RuntimeException failure) {
@@ -245,19 +234,6 @@ final class CanonicalGameplayIssuerAdmissionBarrierRedisOwner {
       if (isUnavailable(failure)) throw failure;
       throw unavailable(failure);
     }
-  }
-
-  private static void requireCurrentState(
-      CanonicalGameplayIssuerAdmissionBarrierValue.Initializer initializer,
-      CurrentIssuerStateSource source) {
-    requireNoAmbientTransaction();
-    CurrentIssuerState current;
-    try {
-      current = source.readFreshCurrentState();
-    } catch (RuntimeException failure) {
-      throw unavailable(failure);
-    }
-    if (current == null || !initializer.matchesCurrentIssuerState(current)) throw unavailable();
   }
 
   static CurrentIssuerStateSource bindSourceToBudget(

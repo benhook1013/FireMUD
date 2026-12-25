@@ -97,9 +97,6 @@ final class OrdinaryDevFinalAdmissionOwners implements OrdinaryGameplayAdmission
   private CanonicalGameplayIssuerAdmissionBarrierRedisOwner issuerBarrier(Identity registration) {
     var issuer = issuers.currentSource(registration);
     return new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
-        redis,
-        scripts,
-        new CanonicalGameplayIssuerAdmissionBarrierRepository(sql, tags, issuer),
-        issuer);
+        redis, scripts, new CanonicalGameplayIssuerAdmissionBarrierRepository(sql, tags, issuer));
   }
 }
