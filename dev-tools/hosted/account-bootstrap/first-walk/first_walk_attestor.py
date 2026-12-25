@@ -66,10 +66,10 @@ class FirstWalkInitialAccountAttestor(InstalledInitialAccountAttestor):
     request_schema = _PREFIX + "request/v1"
     response_schema = _PREFIX + "response/v1"
 
-    def __init__(self, scope, grants, *args, **options):
+    def __init__(self, scope, grants, reads, *args, **options):
         self._grants = {exact_uuid(grant["accountId"]): grant for grant in grants}
         require(grants and len(self._grants) == len(grants), "INITIAL needs each player's account once")
-        self._requests = {}
+        self._requests, self._reads = {}, reads
         super().__init__(scope, None, *args, **options)
 
     def _reply(self, challenge, stop_admission, mark):
@@ -111,8 +111,7 @@ class FirstWalkInitialAccountAttestor(InstalledInitialAccountAttestor):
         variables = {"request": request_id, "account": grant["accountId"], "tenant": grant["tenantId"],
                      "namespace": grant["playableStateNamespaceId"]}
         lines = [f"\\set {name} '{exact_uuid(value)}'" for name, value in variables.items()]
-        raw = self.scope.sql("game_session_service", "\n".join(
-            [*lines, f"\\set workload '{layout.NAMESPACE}'", _READ_CURRENT]), timeout=seconds)
+        raw = self._reads("\n".join([*lines, f"\\set workload '{layout.NAMESPACE}'", _READ_CURRENT]), timeout=seconds)
         owner, target, _ = decode_original_initial_account(raw)
         require(target["workloadNamespace"] == layout.NAMESPACE, "INITIAL belongs to another namespace")
         return owner, target
@@ -149,9 +148,12 @@ def serve_initial_account(cluster, keys, operators, journal, grants):
     # This process holds the install lock, so a leftover socket or pin belongs to a dead run.
     for name in ("coordination.sock", "expected-digest"):
         (directory / name).unlink(missing_ok=True)
-    with private_coordination_socket(directory / "coordination.sock") as endpoint:
+    with (
+        cluster.kept_reads("game_session_service") as reads,
+        private_coordination_socket(directory / "coordination.sock") as endpoint,
+    ):
         attestor = FirstWalkInitialAccountAttestor(
-            cluster, grants, keys.attestor(), _KEY_ID,
+            cluster, grants, reads, keys.attestor(), _KEY_ID,
             lambda: current_binding(cluster, keys, operators, journal.registration),
             endpoint.require_current, lambda *_target: None, require_local_current=endpoint.require_current,
             window=PlayCheckWindow(cluster.folder),

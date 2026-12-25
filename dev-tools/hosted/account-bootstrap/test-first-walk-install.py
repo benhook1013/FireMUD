@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -477,6 +477,45 @@ class LockedSessionTest(unittest.TestCase):
             time.sleep(0.3)
 
 
+class KeptReadsTest(unittest.TestCase):
+    """The program stands in for kubectl and psql: it answers every read, and repeats the marker that ends it."""
+
+    def cluster(self, read):
+        folder = private_temporary(self)
+        program = folder / "kubectl"
+        program.write_text(f"#!/bin/sh\necho opened >> {folder}/log\nread -r password\nwhile read -r line; do\n"
+                           f"echo \"$line\" >> {folder}/log\ncase \"$line\" in\n"
+                           f"'\\echo '*) echo \"${{line#??????}}\";;\n{read}\nesac; done\n")
+        program.chmod(0o700)
+        cluster = object.__new__(clusters.FirstWalkCluster)
+        cluster.kube, cluster.administrator = [str(program)], lambda: "admin-password"
+        return cluster, folder / "log"
+
+    def test_every_read_is_its_own_transaction_in_one_session(self):
+        cluster, log = self.cluster("'SELECT 1;') echo one;; 'SELECT 2;') echo two; echo more;;")
+        with cluster.kept_reads("game_session_service") as sql:
+            self.assertEqual([sql("SELECT 1;"), sql("SELECT 2;"), sql("SELECT 3;")], ["one", "two\nmore", ""])
+        written = log.read_text()
+        self.assertEqual([written.count(line) for line in ("opened", "BEGIN ISOLATION", "READ ONLY;", "COMMIT;")],
+                         [1, 3, 3, 3])
+        self.assertNotIn("admin-password", written)
+
+    def test_a_failed_read_gives_no_answer_and_the_next_one_starts_again(self):
+        cluster, log = self.cluster("'SELECT 1;') echo one;; 'SELECT 0;') echo partial; exit 3;;")
+        with cluster.kept_reads("game_session_service") as sql:
+            with self.assertRaisesRegex(RuntimeError, "ended before it answered"):
+                sql("SELECT 0;")
+            self.assertEqual(sql("SELECT 1;"), "one")
+        self.assertEqual(log.read_text().count("opened"), 2)
+
+    def test_a_late_answer_is_never_used_for_the_next_read(self):
+        cluster, _ = self.cluster("'SELECT 1;') echo one;; 'SELECT 9;') sleep 1; echo late;;")
+        with cluster.kept_reads("game_session_service") as sql:
+            with self.assertRaisesRegex(RuntimeError, "did not answer in time"):
+                sql("SELECT 9;", timeout=0.2)
+            self.assertEqual(sql("SELECT 1;"), "one")
+
+
 class FakeOperators:
     """World's registration owner in memory."""
 
@@ -676,10 +715,10 @@ class AttestorTest(unittest.TestCase):
         self.binding = attestor.binding_of(self.cohort)
         self.owner = {"originalRequestId": A, "accountId": B}
         self.target = {"workloadNamespace": layout.NAMESPACE, "tenantGameplayTag": "t", "playableStateNamespaceId": D}
-        self.cluster = SimpleNamespace(folder=self.folder, sql=None)
+        self.cluster = SimpleNamespace(folder=self.folder, kept_reads=lambda _database: nullcontext(self.sql))
         self.current, self.statements = dict(self.binding), []
 
-    def sql(self, _database, statement, **_options):
+    def sql(self, statement, **_options):
         self.statements.append(statement)
         return "row"
 
@@ -690,7 +729,6 @@ class AttestorTest(unittest.TestCase):
         with (
             patch.object(attestor, "current_binding", lambda *_: self.current),
             patch.object(attestor, "decode_original_initial_account", lambda _raw: (self.owner, self.target, {})),
-            patch.object(self.cluster, "sql", self.sql),
             redirect_stdout(io.StringIO()),
             attestor.serve_initial_account(self.cluster, self.keys, None, journal, grants) as serving,
         ):

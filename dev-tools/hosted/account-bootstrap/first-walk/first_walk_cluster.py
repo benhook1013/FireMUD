@@ -3,9 +3,11 @@
 import json
 import os
 import re
+import select
 import subprocess
 import time
 from contextlib import contextmanager, suppress
+from uuid import uuid4
 
 import first_walk_layout as layout
 from kind_native_backing import require, run, uid, write_private
@@ -169,20 +171,30 @@ class FirstWalkCluster:
         ).strip()
 
     def sql(self, database, statement, timeout=30):
-        return self._psql(self.read, database,
-                          "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
-                          f"SET LOCAL search_path={database}, pg_catalog;\n" + statement + "\nCOMMIT;", timeout)
+        return self._psql(self.read, database, _one_read(database, statement), timeout)
 
     def admin_sql(self, database, statement, timeout=60):
         return self._psql(self.change, database, statement, timeout)
 
-    @contextmanager
-    def locked_session(self, database, lock, *, seconds=60):
-        """Hold one exclusive advisory lock in an open database session."""
-        session = subprocess.Popen(
+    def _open_session(self, database):
+        return subprocess.Popen(
             [*self.kube, "exec", "-i", "deployment/postgres", "--", "sh", "-ceu", _PSQL, "psql",
              "-XqAt", "-U", "postgres", "-d", database, "-v", "ON_ERROR_STOP=1"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+    @contextmanager
+    def kept_reads(self, database):
+        """``sql`` for many small reads: one database session stays open, and every read is its own transaction."""
+        reads = _KeptReads(lambda: self._open_session(database), self.administrator, database)
+        try:
+            yield reads.sql
+        finally:
+            reads.close()
+
+    @contextmanager
+    def locked_session(self, database, lock, *, seconds=60):
+        """Hold one exclusive advisory lock in an open database session."""
+        session = self._open_session(database)
         try:
             require(re.fullmatch(r"[A-Za-z0-9:/_-]+", lock) is not None, "Invalid lock name")
             session.stdin.write(f"{self.administrator()}\nSET lock_timeout='{seconds}s';\n"
@@ -256,6 +268,58 @@ class FirstWalkCluster:
 
         raw = self._run(["kubectl", "kustomize", str(layout.OVERLAY)], None, timeout=60)
         return [row for row in yaml.safe_load_all(raw) if row]
+
+
+def _one_read(database, statement):
+    return ("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+            f"SET LOCAL search_path={database}, pg_catalog;\n" + statement + "\nCOMMIT;")
+
+
+class _KeptReads:
+    """Starting kubectl and psql takes over 0.1 seconds, and one PLAY asks about 14 times within its 15 seconds."""
+
+    def __init__(self, open_session, administrator, database):
+        self._open, self._administrator, self._database, self._session = open_session, administrator, database, None
+
+    def sql(self, statement, timeout=30):
+        """Fails like ``FirstWalkCluster.sql`` does. A session that failed or ran late is never asked again."""
+        end = f"end-{uuid4()}"
+        try:
+            if self._session is None:
+                self._session = self._open()
+                self._session.stdin.write(self._administrator() + "\n")
+            self._session.stdin.write(f"{_one_read(self._database, statement)}\n\\echo {end}\n")
+            self._session.stdin.flush()
+            return self._answer(f"{end}\n", time.monotonic() + timeout)
+        except OSError:
+            self.close()
+            raise RuntimeError("The database session ended before it answered") from None
+        except BaseException:
+            self.close()
+            raise
+
+    def _answer(self, end, deadline):
+        output, answer = self._session.stdout.fileno(), b""
+        while not answer.endswith(end.encode()):
+            ready, _, _ = select.select([output], [], [], max(0, deadline - time.monotonic()))
+            require(ready, "The database did not answer in time")
+            part = os.read(output, 65536)
+            require(part, "The database session ended before it answered")
+            answer += part
+        return answer[:-len(end)].decode().strip()
+
+    def close(self):
+        session, self._session = self._session, None
+        if session is None:
+            return
+        with suppress(OSError):
+            session.stdin.close()
+        try:
+            session.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            session.kill()
+            session.wait(timeout=5)
+        session.stdout.close()
 
 
 def wait_until(check, seconds, description, *, pause=2):
