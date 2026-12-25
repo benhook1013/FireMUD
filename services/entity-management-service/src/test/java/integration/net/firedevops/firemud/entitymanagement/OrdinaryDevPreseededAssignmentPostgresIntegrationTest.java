@@ -21,6 +21,7 @@ import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.OrdinaryDevPreseededAssignmentWire;
+import net.firedevops.firemud.common.entity.PreseededActorAssignmentReceiptShape;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
 import net.firedevops.firemud.entitymanagement.service.OrdinaryDevPreseededActorAssignmentOwner;
@@ -32,6 +33,7 @@ import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentR
 import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentResult;
 import net.firedevops.firemud.entitymanagement.service.PreseededActorCorePayload;
 import net.firedevops.firemud.entitymanagement.service.impl.OrdinaryDevPreseededActorAssignmentIngress;
+import net.firedevops.firemud.entitymanagement.service.impl.OrdinaryLookEntityGrpcService;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorRequest;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorResponse;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
@@ -39,7 +41,12 @@ import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssig
 import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentReceipt;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePayload;
+import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentOutcome;
+import net.firedevops.firemud.entitymanagement.v1.ReadOrdinaryLookGroundRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadOrdinaryLookGroundResponse;
+import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorAssignmentReceiptRequest;
+import net.firedevops.firemud.shared.v1.RoomInstanceRef;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
@@ -185,6 +192,86 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
             intent.expectedTarget());
     assertThat(reads.read(selector)).isPresent();
     assertThat(reads.readRuntimeReference(selector)).isPresent();
+  }
+
+  /** Entity's part of LOOK: the assigned character on proven-empty ground, or a refusal. */
+  @Test
+  void looksOnlyForTheAssignedCharacterWhileItsInstanceHoldsNoItems() {
+    var character = assign(ingress).value.getCharacterUuid();
+    var look = lookRequest(character);
+
+    var seen = look("game-logic-service", look);
+    assertThat(seen.refusal).isNull();
+    assertThat(seen.value.getEmptyGroundVerified()).isTrue();
+    assertThat(seen.value.getRoom()).isEqualTo(look.getRoom());
+    assertThat(seen.value.getEntitySnapshotId()).isEqualTo(tenant + ":" + instance + ":R-7");
+    assertThat(PreseededActorAssignmentReceiptShape.matches(look.getActor(), seen.value.getActor()))
+        .isTrue();
+
+    assertThat(look("game-session-service", look).refusal).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(look("game-logic-service", lookRequest(UUID.randomUUID().toString())).refusal)
+        .as("a character nobody assigned")
+        .isEqualTo(Status.Code.FAILED_PRECONDITION);
+    var anotherInstance = look.toBuilder();
+    anotherInstance.getRoomBuilder().setGameInstanceId(UUID.randomUUID().toString());
+    assertThat(look("game-logic-service", anotherInstance.build()).refusal)
+        .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    var fixture = look.toBuilder();
+    fixture
+        .getActorBuilder()
+        .getExpectedTargetBuilder()
+        .setFixturePolicySeal(PreseededActorAssignmentFixturePolicySeal.getDefaultInstance());
+    assertThat(look("game-logic-service", fixture.build()).refusal)
+        .isEqualTo(Status.Code.INVALID_ARGUMENT);
+
+    // One item anywhere in the instance makes "nothing here" unprovable; its catalog row is moot.
+    new TransactionTemplate(transactions)
+        .executeWithoutResult(status -> {
+          jdbc.execute("SET LOCAL session_replication_role = replica");
+          jdbc.update(
+              "INSERT INTO room_ground_inventory"
+                  + " (tenant_id, game_instance_id, room_instance_id, item_id, quantity)"
+                  + " VALUES (1, ?, 'R-9', 1, 1)",
+              instance.toString());
+        });
+    assertThat(look("game-logic-service", look).refusal).isEqualTo(Status.Code.FAILED_PRECONDITION);
+  }
+
+  private ReadOrdinaryLookGroundRequest lookRequest(String character) {
+    return ReadOrdinaryLookGroundRequest.newBuilder()
+        .setActor(
+            ReadPreseededActorAssignmentReceiptRequest.newBuilder()
+                .setSchemaVersion(1)
+                .setPlacementOperationUuid(UUID.randomUUID().toString())
+                .setAssignmentUuid(assignment.toString())
+                .setCanonicalAccountUuid(account.toString())
+                .setCharacterUuid(character)
+                .setIntentDigest(intent.mutationIntentDigest())
+                .setExpectedTarget(wire.getExpectedTarget()))
+        .setRoom(
+            RoomInstanceRef.newBuilder()
+                .setTenantId(tenant.toString())
+                .setGameInstanceId(instance.toString())
+                .setRoomInstanceId("R-7"))
+        .build();
+  }
+
+  private Recorded<ReadOrdinaryLookGroundResponse> look(
+      String caller, ReadOrdinaryLookGroundRequest request) {
+    var service =
+        new OrdinaryLookEntityGrpcService(
+            "playable-dev",
+            PreseededActorAssignmentReceiptService.ordinaryDev(characters, transactions),
+            dsl,
+            transactions);
+    var recorded = new Recorded<ReadOrdinaryLookGroundResponse>();
+    Context.current()
+        .withValue(
+            GrpcPeerIdentity.CONTEXT_KEY,
+            new GrpcPeerIdentity(
+                "spiffe://firemud/ns/playable-dev/sa/" + caller, "playable-dev", caller))
+        .run(() -> service.readOrdinaryLookGround(request, recorded));
+    return recorded;
   }
 
   @Test

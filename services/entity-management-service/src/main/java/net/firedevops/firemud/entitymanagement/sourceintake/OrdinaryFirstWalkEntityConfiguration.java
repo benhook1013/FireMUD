@@ -2,6 +2,7 @@ package net.firedevops.firemud.entitymanagement.sourceintake;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
+import java.util.List;
 import net.firedevops.firemud.common.authoring.GrpcDevOperatorCustodyClient;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
@@ -11,12 +12,15 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
+import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.entitymanagement.client.AccountPreseededActorStagingEligibilityClient;
 import net.firedevops.firemud.entitymanagement.client.AccountRuntimeIdentityClient;
 import net.firedevops.firemud.entitymanagement.client.GameSessionCanonicalGameplayRosterOwnerReadClient;
 import net.firedevops.firemud.entitymanagement.client.GameSessionPreseededActorAssignmentOwnerReadClient;
 import net.firedevops.firemud.entitymanagement.config.OrdinaryDevPreseededAssignmentRegistration;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
+import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentReceiptService;
+import net.firedevops.firemud.entitymanagement.service.impl.OrdinaryLookEntityGrpcService;
 import org.jooq.DSLContext;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.health.contributor.Health;
@@ -28,7 +32,7 @@ import org.springframework.core.env.Environment;
 import org.springframework.transaction.PlatformTransactionManager;
 
 /**
- * Starts Entity Management's private publication and assigned-character listeners in {@code
+ * Starts Entity Management's private publication, assigned-character and LOOK listeners in {@code
  * playable-dev}. Default off.
  */
 @Configuration(proxyBeanMethods = false)
@@ -74,6 +78,25 @@ class OrdinaryFirstWalkEntityConfiguration {
               FirstWalkWorkload.endpoint(
                   "world-management-service", FirstWalkPorts.WORLD_AUTHORING),
               workload.tls()));
+      listeners.add(
+          OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
+              true,
+              NS,
+              workload.address(FirstWalkPorts.ENTITY_LOOK),
+              OrdinaryDevAuthoringPrivateServerFactory.Purpose.ENTITY_FIRST_WALK_LOOK,
+              workload.keys(),
+              workload.trust(),
+              workload.logging(),
+              workload.metrics(),
+              workload.tracing(),
+              List.of(
+                  new OrdinaryLookEntityGrpcService(
+                          NS,
+                          PreseededActorAssignmentReceiptService.ordinaryDev(
+                              characters, transactions),
+                          dsl,
+                          transactions)
+                      .bindService())));
       assignment(listeners, workload, characters, transactions, meters);
     });
   }

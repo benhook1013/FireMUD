@@ -51,13 +51,14 @@ import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginal
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcService;
 import net.firedevops.firemud.gamesession.v1.OriginalNewCapacityExecutionReadServiceGrpc;
 import org.jooq.DSLContext;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * Composes LOGIN, JOIN and PLAY for the launched {@code playable-dev} world from the same
+ * Composes LOGIN, JOIN, PLAY and MOVE for the launched {@code playable-dev} world from the same
  * first-walk owners that launched it. Default off, and only together with every setting that {@link
  * OrdinaryFirstWalkPlaySwitches} names. Nothing here substitutes a missing owner.
  */
@@ -72,6 +73,8 @@ import org.springframework.context.annotation.Configuration;
 class OrdinaryFirstWalkPlayConfiguration {
   private static final String NS = FirstWalkWorkload.NAMESPACE;
   private static final Duration REGION_LEASE = Duration.ofSeconds(60);
+  // One movement operation is bounded to five seconds; a slower one is reported as pending.
+  private static final Duration MOVE_WAIT = Duration.ofSeconds(5);
   private static final long REGISTRATION_READ_SECONDS = 5L;
 
   /** One local AOF sync and at least one replica, as agreed for playable-dev. */
@@ -148,6 +151,7 @@ class OrdinaryFirstWalkPlayConfiguration {
       OrdinaryFirstWalkIssuerBootstrap issuers,
       OrdinaryFirstWalkInitialAccountBarrierObservationSource initialBarriers,
       OrdinaryDevRegionIncarnationSource incarnations,
+      OrdinaryFirstWalkRegionExecutors executors,
       ExpiredGameplayAdmissionSettlementOwner firstWalkExpiredAdmissions,
       ReusingPinnedRedisClient firstWalkCoordinationRedis) {
     return new OrdinaryFirstWalkAdmission(
@@ -166,8 +170,19 @@ class OrdinaryFirstWalkPlayConfiguration {
                 placements, new CanonicalRegionBootstrapAssignmentResolver(lifecycle))),
         new OrdinaryFirstWalkAdmission.RegistrationSources(
             serving, issuers, initialBarriers, incarnations),
+        executors,
         firstWalkExpiredAdmissions,
         Clock.systemUTC());
+  }
+
+  /** LOOK stays unavailable until its owner is composed; MOVE needs this process's executor. */
+  @Bean
+  OrdinaryGameplayCommandOwner firstWalkGameplayCommands(
+      GameplayCommandRepository commands,
+      OrdinaryFirstWalkAdmission admission,
+      ObjectProvider<OrdinaryGameplayCommandOwner.Look> look) {
+    return new OrdinaryGameplayCommandOwner(
+        commands, admission::serves, look.getIfAvailable(), MOVE_WAIT, Clock.systemUTC());
   }
 
   @Bean

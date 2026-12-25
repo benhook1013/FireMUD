@@ -157,8 +157,32 @@ class GameLogicGrpcServiceTest {
     Mockito.verifyNoInteractions(world);
   }
 
+  /** First-walk services share no token key, so the exact certificate decides without a token. */
+  @Test
+  void canonicalMoveInTheFirstWalkNeedsOnlyGameSessionsCertificate() {
+    var planner = Mockito.mock(MoveAggregationService.class);
+    var service = newMovePlanner(planner, new SimpleMeterRegistry(), true);
+    var request = canonicalMoveRequest();
+    SessionContext.clear();
+    assertMovePlanningFailure(service, request, null, Status.Code.UNAUTHENTICATED);
+    assertMovePlanningFailure(service, request, WRONG_PEER, Status.Code.PERMISSION_DENIED);
+    assertMovePlanningFailure(
+        service, request, gameSessionPeer("another"), Status.Code.PERMISSION_DENIED);
+    Mockito.verifyNoInteractions(planner);
+
+    withPeer(
+        gameSessionPeer(TEST_NAMESPACE),
+        () -> service.planCanonicalMove(request, Mockito.mock(StreamObserver.class)));
+    Mockito.verify(planner).planCanonical(request);
+  }
+
   private GameLogicGrpcService newMovePlanner(
       MoveAggregationService planner, SimpleMeterRegistry meters) {
+    return newMovePlanner(planner, meters, false);
+  }
+
+  private GameLogicGrpcService newMovePlanner(
+      MoveAggregationService planner, SimpleMeterRegistry meters, boolean firstWalk) {
     return new GameLogicGrpcService(
         Mockito.mock(PingService.class),
         Mockito.mock(CommandServiceImpl.class),
@@ -169,7 +193,8 @@ class GameLogicGrpcServiceTest {
         Mockito.mock(GameLogicDraftDesignDigestService.class),
         mockAttestationService(),
         meters,
-        TEST_NAMESPACE);
+        TEST_NAMESPACE,
+        firstWalk);
   }
 
   private static PlanCanonicalMoveRequest canonicalMoveRequest() {
@@ -801,7 +826,8 @@ class GameLogicGrpcServiceTest {
         digestService,
         mockAttestationService(),
         meters,
-        workloadNamespace);
+        workloadNamespace,
+        false);
   }
 
   @Test

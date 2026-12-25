@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import net.firedevops.firemud.common.entity.CanonicalPlayerCreatedRuntimeReferenceEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
@@ -193,8 +194,8 @@ public final class CanonicalInitialPlayerLocationService {
   }
 
   /**
-   * Reads a fresh initial-room region consequence after revalidating the immutable Entity receipt.
-   * The repository performs the retained placement, current location, topology, and ACTIVE
+   * Reads the fresh region of the actor's current room after revalidating the immutable Entity
+   * receipt. The repository performs the retained placement, current location, topology, and ACTIVE
    * lifecycle checks together in one read-only owner snapshot.
    */
   public Optional<WorldCanonicalInitialPlayerLocationRepository.RegionResult> readRegion(
@@ -221,6 +222,24 @@ public final class CanonicalInitialPlayerLocationService {
       requireExactEntityReceipt(selection);
     }
     return locationRepository.readInitialPlayerLocationRegion(selector, fixtureSeal(selection));
+  }
+
+  /**
+   * Reads the current room of one admitted ordinary player. Like MOVE, it relies on the Entity
+   * receipt already checked by the retained placement; Game Logic reads Entity itself.
+   */
+  public Optional<WorldCanonicalInitialPlayerLocationRepository.OrdinaryLookRoom>
+      readOrdinaryLookRoom(
+          CanonicalInitialPlayerLocationRequest placement,
+          UUID expectedRegion,
+          String preferredLocale,
+          RoomService rooms) {
+    var selection = CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(placement);
+    if (selection.runOwnedFixture() || selection.playerCreatedOrigin() != null) {
+      throw new IllegalArgumentException("Ordinary LOOK requires a published assigned character");
+    }
+    return locationRepository.readOrdinaryLookRoom(
+        requestSelector(selection), trustedNamespace, expectedRegion, preferredLocale, rooms);
   }
 
   /** Reads the starter room for the one current actor in an installed fixture. */

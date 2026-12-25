@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package entity_management.v1;
+
+import "entity-management/v1/preseeded_actor_assignment.proto";
+import "shared/v1/instance_refs.proto";
+
+option java_package = "net.firedevops.firemud.entitymanagement.v1";
+option java_multiple_files = true;
+option java_outer_classname = "OrdinaryLookEntityProto";
+
+// Private Game Logic read of Entity's part of an ordinary first-walk LOOK.
+service OrdinaryLookEntityService {
+  rpc ReadOrdinaryLookGround(ReadOrdinaryLookGroundRequest)
+      returns (ReadOrdinaryLookGroundResponse);
+}
+
+message ReadOrdinaryLookGroundRequest {
+  // Exact schema 1 receipt of the looking player.
+  ReadPreseededActorAssignmentReceiptRequest actor = 1;
+  shared.v1.RoomInstanceRef room = 2;
+}
+
+message ReadOrdinaryLookGroundResponse {
+  ReadPreseededActorAssignmentReceiptResponse actor = 1;
+  shared.v1.RoomInstanceRef room = 2;
+  string entity_snapshot_id = 3;
+  // No item or container exists in this game instance. A populated instance is refused, never
+  // reported as empty.
+  bool empty_ground_verified = 4;
+}

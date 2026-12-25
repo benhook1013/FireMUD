@@ -44,14 +44,16 @@ final class OrdinaryFirstWalkPlaySwitches implements BeanFactoryPostProcessor {
   public void postProcessBeanFactory(ConfigurableListableBeanFactory beanFactory) {
     if (!on(ADMISSION) && !on(LOGIN) && !on(TEARDOWN)) return;
     var wrong = new ArrayList<String>();
-    SWITCHES.stream().filter(key -> !on(key)).map(key -> key + "=true").forEach(wrong::add);
+    SWITCHES.stream().filter(name -> !on(name)).map(name -> name + "=true").forEach(wrong::add);
     if (!DIGEST.matcher(environment.getProperty(BINDING_ID, "")).matches()) {
       wrong.add(BINDING_ID + "=<the Coordination storage digest>");
     }
-    var name = "firemud.services.account-service";
-    var endpoint = FirstWalkWorkload.endpoint("account-service", 6565);
-    if (!endpoint.equals(environment.getProperty(name))) wrong.add(name + "=" + endpoint);
-    OTHER_OWNERS.stream().filter(this::on).map(key -> key + "=false").forEach(wrong::add);
+    for (var service : List.of("account-service", "game-logic-service")) {
+      var name = "firemud.services." + service;
+      var endpoint = FirstWalkWorkload.endpoint(service, 6565);
+      if (!endpoint.equals(environment.getProperty(name))) wrong.add(name + "=" + endpoint);
+    }
+    OTHER_OWNERS.stream().filter(this::on).map(name -> name + "=false").forEach(wrong::add);
     if (!wrong.isEmpty()) {
       throw FirstWalkWorkload.refused(
           "letting players in needs all its settings together; set " + String.join(", ", wrong));

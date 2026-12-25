@@ -30,11 +30,16 @@ import net.firedevops.firemud.common.publication.WorldPublicationTerminalComplet
 import net.firedevops.firemud.common.world.CanonicalGameplayRosterRetirementEvidence;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignmentServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.OrdinaryLookEntityServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
+import net.firedevops.firemud.gamelogic.v1.OrdinaryLookServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalGameplayRosterOwnerReadServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatchReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalPlayerMovementServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.OrdinaryLookWorldServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredSourceIntakeServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredVersionIdentityServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldDraftTerminalReadServiceGrpc;
@@ -285,10 +290,43 @@ public final class GrpcRequestBytePolicy {
   private static final int INITIAL_ADMISSION_HOLD_REQUEST_BYTES =
       2 * 64 * 1024 + AUTHORING_SELECTOR_BYTES;
 
-  /** World's player placement for Game Session in the first walk. */
+  /** World's player placement and movement owners for Game Session in the first walk. */
   public static GrpcRequestBytePolicy ordinaryFirstWalkWorldPlayer() {
+    var bounds = new ArrayList<MethodBound>();
+    for (var service :
+        List.of(
+            CanonicalInitialPlayerLocationServiceGrpc.getServiceDescriptor(),
+            CanonicalPlayerMovementServiceGrpc.getServiceDescriptor())) {
+      for (var method : service.getMethods()) {
+        bounds.add(new MethodBound(method, ORDINARY_MAXIMUM_BYTES));
+      }
+    }
+    return new GrpcRequestBytePolicy(bounds);
+  }
+
+  /** World's current room of one admitted first-walk player, asked for by Game Logic. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkWorldLook() {
+    return ordinaryFirstWalkLook(OrdinaryLookWorldServiceGrpc.getReadOrdinaryLookRoomMethod());
+  }
+
+  /** Entity's part of one first-walk LOOK, asked for by Game Logic. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkEntityLook() {
+    return ordinaryFirstWalkLook(OrdinaryLookEntityServiceGrpc.getReadOrdinaryLookGroundMethod());
+  }
+
+  /** Game Logic's first-walk LOOK, asked for by Game Session. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkGameLogicLook() {
+    return ordinaryFirstWalkLook(OrdinaryLookServiceGrpc.getResolveOrdinaryLookMethod());
+  }
+
+  private static GrpcRequestBytePolicy ordinaryFirstWalkLook(MethodDescriptor<?, ?> method) {
+    return new GrpcRequestBytePolicy(List.of(new MethodBound(method, 32 * 1024)));
+  }
+
+  /** Game Session's read of the original movement dispatch, asked for by World before a move. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkGameSessionMovementDispatch() {
     return new GrpcRequestBytePolicy(
-        CanonicalInitialPlayerLocationServiceGrpc.getServiceDescriptor().getMethods().stream()
+        CanonicalMovementDispatchReadServiceGrpc.getServiceDescriptor().getMethods().stream()
             .map(method -> new MethodBound(method, ORDINARY_MAXIMUM_BYTES))
             .toList());
   }

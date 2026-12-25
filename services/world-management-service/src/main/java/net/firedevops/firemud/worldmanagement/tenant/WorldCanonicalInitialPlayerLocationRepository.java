@@ -24,6 +24,8 @@ import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEviden
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.entitymanagement.v1.PlayerCreatedActorOrigin;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal;
+import net.firedevops.firemud.worldmanagement.dto.RoomSnapshotDto;
+import net.firedevops.firemud.worldmanagement.service.RoomService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository.FixturePlacementTopology;
 import org.jooq.DSLContext;
 import org.jooq.Record;
@@ -360,6 +362,70 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
               .orElse(null);
         }));
   }
+
+  /**
+   * Reads the room an ordinary first-walk player is in now, in one read-only World snapshot of the
+   * retained placement, the instance's current registration, the live location and the room text.
+   */
+  Optional<OrdinaryLookRoom> readOrdinaryLookRoom(
+      RequestSelector selector,
+      String targetNamespace,
+      UUID expectedRegion,
+      String preferredLocale,
+      RoomService rooms) {
+    Objects.requireNonNull(selector, "selector");
+    Objects.requireNonNull(expectedRegion, "expectedRegion");
+    if (firstWalk == null) {
+      throw new IllegalStateException("Ordinary LOOK requires the first-walk World composition");
+    }
+    requireNoActiveTransaction("World ordinary LOOK read");
+    return Optional.ofNullable(
+        readTransaction.execute(status -> {
+          requireReadOnlyRepeatableReadTransaction();
+          dsl.execute("SET LOCAL statement_timeout = '2000ms'");
+          Record operation = readOperation(selector.operationId());
+          if (operation == null) return null;
+          Request retainedRequest = retainedRequest(operation, selector.operationId());
+          ParsedRequest parsed = parseRequest(retainedRequest);
+          selector.requireMatches(parsed);
+          requireSameFixtureSeal(parsed, null);
+          if (!parsed.lifecycleRequest().targetNamespace().equals(targetNamespace)) {
+            throw invalidReadback("World LOOK placement differs from the workload namespace");
+          }
+          Result placement = readInOwnerTransaction(retainedRequest).orElse(null);
+          if (placement == null || placement.outcome() != Outcome.APPLIED) return null;
+          // Refuses an instance whose first-walk registration is missing, revoked or another's.
+          firstWalk.boundIdentityInOwnerSnapshot(selector.canonicalGameInstanceId());
+          var current =
+              readCurrentPlacedLocation(selector)
+                  .filter(location -> location.operationalRegionId().equals(expectedRegion))
+                  .orElse(null);
+          if (current == null) return null;
+          Record world =
+              dsl.fetchOne(
+                  "SELECT tenant_id, game_instance_id FROM world_instance"
+                      + " WHERE canonical_game_instance_id = ? AND status = 'ACTIVE'"
+                      + " AND lifecycle_epoch = ?",
+                  selector.canonicalGameInstanceId(),
+                  current.lifecycleEpoch());
+          if (world == null) return null;
+          Long tenantKey = world.get("tenant_id", Long.class);
+          Long gameKey = world.get("game_instance_id", Long.class);
+          Long roomKey = current.location().roomInstanceId();
+          var snapshot = rooms.getRoomSnapshot(tenantKey, gameKey, roomKey, preferredLocale);
+          if (snapshot == null
+              || !roomKey.equals(snapshot.roomInstanceRowId())
+              || !tenantKey.equals(snapshot.tenantId())
+              || !gameKey.equals(snapshot.gameInstanceId())) {
+            throw invalidReadback("World LOOK room differs from the player's current location");
+          }
+          return new OrdinaryLookRoom(current, snapshot);
+        }));
+  }
+
+  /** The current location and its room, read together. */
+  public record OrdinaryLookRoom(
+      WorldPlayerMovementRepository.CurrentLocation current, RoomSnapshotDto snapshot) {}
 
   /**
    * Stores an exact APPLIED operation and location atomically, then performs an independent

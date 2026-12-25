@@ -69,6 +69,7 @@ import net.firedevops.firemud.entitymanagement.v1.EntityManagementServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.EntitySelectedSourceIntakeCommandServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.EntitySelectedSourceIntakeTerminalReadServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.OrdinaryLookEntityServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldVersionStateServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftSourceDeliveryServiceGrpc;
@@ -89,14 +90,18 @@ import net.firedevops.firemud.gamedesign.v1.TenantIdentityServiceGrpc;
 import net.firedevops.firemud.gamelogic.v1.GameLogicGameplayRuleIntakeServiceGrpc;
 import net.firedevops.firemud.gamelogic.v1.GameLogicGameplayRuleIntakeTerminalReadServiceGrpc;
 import net.firedevops.firemud.gamelogic.v1.GameLogicServiceGrpc;
+import net.firedevops.firemud.gamelogic.v1.OrdinaryLookServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.AccountInitialAdmissionSettlementReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalGameplayAdmissionDecisionReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalGameplayRosterOwnerReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalInitialAdmissionOwnerProofReadServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatchReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.HistoricalOriginalStartSessionOwnerEvidenceReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.OriginalStartSessionCurrentAttemptReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalPlayerMovementServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.OrdinaryLookWorldServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredSourceIntakeServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredVersionIdentityServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
@@ -146,6 +151,10 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                           DevInitialDraftSourceDeliveryGrpcCodec.MAX_REQUEST_WIRE_BYTES;
                       case WORLD_FIRST_WALK_READ,
                           WORLD_FIRST_WALK_PLAYER,
+                          GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH,
+                          WORLD_FIRST_WALK_LOOK,
+                          ENTITY_FIRST_WALK_LOOK,
+                          GAME_LOGIC_FIRST_WALK_LOOK,
                           GDS_FIRST_WALK_LAUNCH_READ ->
                           GrpcRequestBytePolicy.ORDINARY_MAXIMUM_BYTES;
                       case GAME_SESSION_FIRST_WALK_LAUNCH_READ ->
@@ -253,7 +262,19 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               CanonicalInitialPlayerLocationServiceGrpc.getPlaceInitialPlayerMethod(),
               CanonicalInitialPlayerLocationServiceGrpc.getReadInitialPlayerLocationMethod(),
               CanonicalInitialPlayerLocationServiceGrpc.getReadInitialPlayerLocationRegionMethod(),
-              CanonicalInitialPlayerLocationServiceGrpc.getReadCurrentPlacedPlayerLocationMethod());
+              CanonicalInitialPlayerLocationServiceGrpc.getReadCurrentPlacedPlayerLocationMethod(),
+              CanonicalPlayerMovementServiceGrpc.getReadMovementRouteMethod(),
+              CanonicalPlayerMovementServiceGrpc.getReadMovementReceiptMethod(),
+              CanonicalPlayerMovementServiceGrpc.getCommitMovementMethod());
+      case GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH ->
+          List.of(
+              CanonicalMovementDispatchReadServiceGrpc.getVerifyPendingMovementDispatchMethod());
+      case WORLD_FIRST_WALK_LOOK ->
+          List.of(OrdinaryLookWorldServiceGrpc.getReadOrdinaryLookRoomMethod());
+      case ENTITY_FIRST_WALK_LOOK ->
+          List.of(OrdinaryLookEntityServiceGrpc.getReadOrdinaryLookGroundMethod());
+      case GAME_LOGIC_FIRST_WALK_LOOK ->
+          List.of(OrdinaryLookServiceGrpc.getResolveOrdinaryLookMethod());
       case WORLD_FIRST_WALK_LAUNCH ->
           List.of(
               WorldCanonicalInstancePreparationServiceGrpc.getPrepareCanonicalWorldInstanceMethod(),

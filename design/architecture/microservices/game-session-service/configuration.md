@@ -119,7 +119,7 @@ The client requires existing non-plaintext workload certificate/key/CA settings,
 
 ## Ordinary First Walk
 
-The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) also needs the mounted `game-session-coordination/` Redis user, `issuer-observer/` and `pod/uid`. It serves the launch reads and the install tool's launch call.
+The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) also needs the mounted `game-session-coordination/` Redis user, `issuer-observer/` and `pod/uid`. It serves the launch and movement-dispatch reads and the install tool's launch call.
 
 It also serves Entity's roster reads, Account's published realm source and, on `127.0.0.1` for the install tool, the one assignment command. These need no extra setting. The operator CA must have the subject `CN=FireMUD playable-dev installation operator CA` and path length zero.
 
@@ -134,7 +134,7 @@ Letting players in needs its own settings, all together; startup refuses and nam
 | `firemud.canonical-gameplay-roster-owner-read.enabled` | `true` |
 | `firemud.canonical-game-instance-launch-association-owner-read.enabled` | `true` |
 | `firemud.first-walk.coordination-binding-id` | The storage digest of the registered Coordination Redis, `sha256:` and 64 hex digits |
-| `firemud.services.account-service` | Its `playable-dev` cluster DNS name on port 6565 |
+| `firemud.services.account-service`, `firemud.services.game-logic-service` | Their `playable-dev` cluster DNS names on port 6565 |
 
 The generic LOGIN Coordination sources and the pre-v1 gate waivers must stay off, because this mode supplies its own. In first-walk mode the canonical route, roster and decision reads come from the private listeners instead of the generic clients.
 

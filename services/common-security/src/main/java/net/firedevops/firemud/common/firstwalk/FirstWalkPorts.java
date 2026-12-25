@@ -8,6 +8,7 @@ public final class FirstWalkPorts {
   public static final int WORLD_LAUNCH = 17611;
   public static final int WORLD_READ = 17612;
   public static final int WORLD_PLAYER = 17613;
+  public static final int WORLD_LOOK = 17614;
   public static final int WORLD_OPERATOR = 17619;
   public static final int GAME_DESIGN_TENANT_CREATION = 17620;
   public static final int GAME_DESIGN_INITIAL_DRAFT = 17621;
@@ -18,8 +19,10 @@ public final class FirstWalkPorts {
   public static final int GAME_DESIGN_LAUNCH_READ = 17626;
   public static final int ENTITY_PUBLICATION = 17630;
   public static final int ENTITY_ASSIGNMENT = 17631;
+  public static final int ENTITY_LOOK = 17632;
   public static final int AUTOMATION_PUBLICATION = 17640;
   public static final int GAME_LOGIC_PUBLICATION = 17650;
+  public static final int GAME_LOGIC_LOOK = 17651;
   public static final int ACCOUNT_DRAFT_ORDER = 17660;
   public static final int ACCOUNT_PUBLICATION = 17661;
   public static final int ACCOUNT_LAUNCH_PROTECTION = 17662;
@@ -27,6 +30,7 @@ public final class FirstWalkPorts {
   public static final int ACCOUNT_OPERATOR_CUSTODY = 17665;
   public static final int ACCOUNT_OPERATOR = 17669;
   public static final int GAME_SESSION_LAUNCH_READ = 17670;
+  public static final int GAME_SESSION_MOVEMENT_DISPATCH = 17671;
   public static final int GAME_SESSION_ROSTER_READ = 17672;
   public static final int GAME_SESSION_ASSIGNMENT_SOURCE = 17673;
 

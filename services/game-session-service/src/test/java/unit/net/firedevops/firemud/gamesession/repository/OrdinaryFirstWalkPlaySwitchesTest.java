@@ -64,7 +64,9 @@ class OrdinaryFirstWalkPlaySwitchesTest {
             Stream.of(
                 BINDING,
                 "firemud.services.account-service="
-                    + FirstWalkWorkload.endpoint("account-service", 6565)))
+                    + FirstWalkWorkload.endpoint("account-service", 6565),
+                "firemud.services.game-logic-service="
+                    + FirstWalkWorkload.endpoint("game-logic-service", 6565)))
         .toArray(String[]::new);
   }
 

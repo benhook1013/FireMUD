@@ -151,6 +151,11 @@ final class CanonicalMovementReceivingOwner {
         (batch, move) -> dispatchOrdinary(batch, move, installation, batches, deadline));
   }
 
+  /** Whether this process staged this exact batch and has not yet tried to send it to World. */
+  boolean unsent(Batch batch) {
+    return executor.unsent(batch);
+  }
+
   private WorldReceipt dispatchOrdinary(
       Batch batch,
       RetainedMove move,
@@ -164,6 +169,7 @@ final class CanonicalMovementReceivingOwner {
     }
     try {
       requireOrdinaryDispatch(move);
+      executor.claimSend(batch);
       return world.commit(move, deadline);
     } finally {
       ordinaryDispatches.remove(key, active);

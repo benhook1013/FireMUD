@@ -2,6 +2,9 @@ package net.firedevops.firemud.gamelogic.sourceintake;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
+import java.util.List;
+import java.util.Set;
+import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
@@ -9,6 +12,13 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
+import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
+import net.firedevops.firemud.common.security.WorkloadGrpcMethods;
+import net.firedevops.firemud.gamelogic.client.OrdinaryLookEntityClient;
+import net.firedevops.firemud.gamelogic.client.OrdinaryLookWorldClient;
+import net.firedevops.firemud.gamelogic.service.LookAggregationService;
+import net.firedevops.firemud.gamelogic.service.impl.OrdinaryLookGrpcService;
+import net.firedevops.firemud.gamelogic.v1.GameLogicServiceGrpc;
 import org.jooq.DSLContext;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.health.contributor.Health;
@@ -43,7 +53,8 @@ class OrdinaryFirstWalkGameLogicConfiguration {
       FirstWalkWorkload workload,
       DSLContext dsl,
       PlatformTransactionManager transactions,
-      MeterRegistry meters)
+      MeterRegistry meters,
+      LookAggregationService look)
       throws IOException {
     return FirstWalkListeners.start(listeners -> {
       listeners.add(
@@ -63,7 +74,52 @@ class OrdinaryFirstWalkGameLogicConfiguration {
               FirstWalkWorkload.endpoint(
                   "game-design-service", FirstWalkPorts.GAME_DESIGN_PUBLICATION),
               workload.tls()));
+      look(listeners, workload, look);
     });
+  }
+
+  /** LOOK for Game Session; World and Entity are the only two owners it reads. */
+  private static void look(
+      FirstWalkListeners listeners, FirstWalkWorkload workload, LookAggregationService look)
+      throws IOException {
+    var sources = new ServiceEndpointsProperties();
+    sources.setWorldManagementService(
+        FirstWalkWorkload.endpoint("world-management-service", FirstWalkPorts.WORLD_LOOK));
+    sources.setEntityManagementService(
+        FirstWalkWorkload.endpoint("entity-management-service", FirstWalkPorts.ENTITY_LOOK));
+    var channels = workload.channels();
+    var world =
+        listeners.open(
+            new OrdinaryLookWorldClient(sources, workload.tls(), channels),
+            OrdinaryLookWorldClient::init);
+    var entity =
+        listeners.open(
+            new OrdinaryLookEntityClient(sources, workload.tls(), channels),
+            OrdinaryLookEntityClient::init);
+    listeners.add(
+        OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
+            true,
+            FirstWalkWorkload.NAMESPACE,
+            workload.address(FirstWalkPorts.GAME_LOGIC_LOOK),
+            OrdinaryDevAuthoringPrivateServerFactory.Purpose.GAME_LOGIC_FIRST_WALK_LOOK,
+            workload.keys(),
+            workload.trust(),
+            workload.logging(),
+            workload.metrics(),
+            workload.tracing(),
+            List.of(
+                new OrdinaryLookGrpcService(FirstWalkWorkload.NAMESPACE, world, entity, look)
+                    .bindService())));
+  }
+
+  /**
+   * Planning a MOVE admits only Game Session's certificate. Services here share no token key, so a
+   * caller token could only ever be refused.
+   */
+  @Bean
+  WorkloadGrpcMethods firstWalkMovePlanning() {
+    return new WorkloadGrpcMethods(
+        Set.of(GameLogicServiceGrpc.getPlanCanonicalMoveMethod().getFullMethodName()));
   }
 
   @Bean

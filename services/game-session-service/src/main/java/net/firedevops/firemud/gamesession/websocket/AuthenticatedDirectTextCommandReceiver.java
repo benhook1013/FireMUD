@@ -29,6 +29,7 @@ import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmiss
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
+import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayCommandOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.InstalledFixtureActorPlacement;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
@@ -55,6 +56,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
   private final ObjectProvider<InstalledFixtureFinalAdmission> fixtureFinalAdmission;
   private final ObjectProvider<InstalledFixtureLookClient> fixtureLook;
   private final ObjectProvider<OrdinaryGameplayAdmissionOwner> ordinaryAdmissions;
+  private final ObjectProvider<OrdinaryGameplayCommandOwner> ordinaryCommands;
 
   public AuthenticatedDirectTextCommandReceiver(
       AuthenticatedDirectTextSessions sessions,
@@ -111,7 +113,6 @@ public final class AuthenticatedDirectTextCommandReceiver {
         null);
   }
 
-  @Autowired
   public AuthenticatedDirectTextCommandReceiver(
       AuthenticatedDirectTextSessions sessions,
       ObjectProvider<InitialGameplayLoginOwner> logins,
@@ -124,6 +125,35 @@ public final class AuthenticatedDirectTextCommandReceiver {
       ObjectProvider<InstalledFixtureFinalAdmission> fixtureFinalAdmission,
       ObjectProvider<InstalledFixtureLookClient> fixtureLook,
       ObjectProvider<OrdinaryGameplayAdmissionOwner> ordinaryAdmissions) {
+    this(
+        sessions,
+        logins,
+        selections,
+        lobbies,
+        fixturePlacements,
+        fixtureEntitlements,
+        fixtureInitialAccount,
+        fixtureOriginalNew,
+        fixtureFinalAdmission,
+        fixtureLook,
+        ordinaryAdmissions,
+        null);
+  }
+
+  @Autowired
+  public AuthenticatedDirectTextCommandReceiver(
+      AuthenticatedDirectTextSessions sessions,
+      ObjectProvider<InitialGameplayLoginOwner> logins,
+      ObjectProvider<DirectTextWorldSelectionService> selections,
+      ObjectProvider<DirectTextAuthenticatedLobbyOwner> lobbies,
+      ObjectProvider<InstalledFixtureActorPlacement> fixturePlacements,
+      ObjectProvider<AccountPlayerAdmissionEntitlementClient> fixtureEntitlements,
+      ObjectProvider<InstalledFixtureInitialAccountBarrier> fixtureInitialAccount,
+      ObjectProvider<InstalledFixtureOriginalNewCandidate> fixtureOriginalNew,
+      ObjectProvider<InstalledFixtureFinalAdmission> fixtureFinalAdmission,
+      ObjectProvider<InstalledFixtureLookClient> fixtureLook,
+      ObjectProvider<OrdinaryGameplayAdmissionOwner> ordinaryAdmissions,
+      ObjectProvider<OrdinaryGameplayCommandOwner> ordinaryCommands) {
     this.sessions = sessions;
     this.logins = logins;
     this.selections = selections;
@@ -135,6 +165,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
     this.fixtureFinalAdmission = fixtureFinalAdmission;
     this.fixtureLook = fixtureLook;
     this.ordinaryAdmissions = ordinaryAdmissions;
+    this.ordinaryCommands = ordinaryCommands;
   }
 
   public TextCommandInterpretationResult receive(WebSocketSession socket, TextCommand command) {
@@ -297,8 +328,12 @@ public final class AuthenticatedDirectTextCommandReceiver {
           }
           case LOOK ->
               ordinary != null || connection.joinedOrdinary != null
-                  ? failure("FEATURE_UNAVAILABLE", "Canonical gameplay command owner unavailable")
+                  ? lookOrdinary(connection, command, ordinary)
                   : lookInstalledFixture(connection, command);
+          case MOVE ->
+              ordinary != null || connection.joinedOrdinary != null
+                  ? moveOrdinary(connection, command, ordinary)
+                  : failure("FEATURE_UNAVAILABLE", "Command unavailable");
           case LOGOUT -> {
             if ((connection.ordinaryAttempt != null || connection.admittedOrdinary != null)
                 && !connection.endOrdinaryAdmission()) {
@@ -634,6 +669,55 @@ public final class AuthenticatedDirectTextCommandReceiver {
                 "Canonical admission pending after verified Account entitlement");
           });
     });
+  }
+
+  private TextCommandInterpretationResult lookOrdinary(
+      AuthenticatedDirectTextSessions.Connection connection,
+      TextCommand command,
+      OrdinaryGameplayAdmissionOwner owner) {
+    if (!command.args().isEmpty()) return failure("INVALID_ARGUMENT", "Usage: LOOK");
+    if (connection.admittedOrdinary == null) {
+      return failure("ADMISSION_UNAVAILABLE", "Complete PLAY before LOOK");
+    }
+    var gameplay = ordinaryCommands == null ? null : ordinaryCommands.getIfAvailable();
+    if (owner == null || gameplay == null) return ordinaryCommandUnavailable();
+    var output = gameplay.look(connection.requireOrdinaryAdmission(owner));
+    if (output.isEmpty()) return ordinaryCommandUnavailable();
+    // The room was read outside the admission check, so its answer needs a still current admission.
+    connection.requireOrdinaryAdmission(owner);
+    return new TextCommandInterpretationResult(
+        CommandEnqueueResult.success(), List.of(output.orElseThrow()));
+  }
+
+  private TextCommandInterpretationResult moveOrdinary(
+      AuthenticatedDirectTextSessions.Connection connection,
+      TextCommand command,
+      OrdinaryGameplayAdmissionOwner owner) {
+    if (command.args().size() != 1 || command.directionalPayload().isEmpty()) {
+      return failure("INVALID_ARGUMENT", "Usage: MOVE <direction>");
+    }
+    if (connection.admittedOrdinary == null) {
+      return failure("ADMISSION_UNAVAILABLE", "Complete PLAY before MOVE");
+    }
+    var gameplay = ordinaryCommands == null ? null : ordinaryCommands.getIfAvailable();
+    if (owner == null || gameplay == null) return ordinaryCommandUnavailable();
+    var admission = connection.requireOrdinaryAdmission(owner);
+    return switch (gameplay.move(
+        admission,
+        connection.joinedOrdinary.scope().publicTarget(),
+        command,
+        connection::isCurrent)) {
+      case APPLIED -> success("You move " + command.args().getFirst() + ".");
+      case NOT_APPLIED -> failure("MOVE_NOT_APPLIED", "You can't move that way right now");
+      case PENDING -> success("Your move is still being carried out");
+      case EARLIER_MOVE_PENDING ->
+          failure("MOVE_PENDING", "Your previous move is still being carried out");
+      case REGION_UNAVAILABLE -> failure("REGION_UNAVAILABLE", "This area is not running yet");
+    };
+  }
+
+  private static TextCommandInterpretationResult ordinaryCommandUnavailable() {
+    return failure("FEATURE_UNAVAILABLE", "Canonical gameplay command owner unavailable");
   }
 
   private TextCommandInterpretationResult lookInstalledFixture(

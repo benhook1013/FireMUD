@@ -10,6 +10,7 @@ import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
+import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayCommandOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupSweep;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
@@ -80,6 +81,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
     assertThat(listeners.ports())
         .containsExactlyInAnyOrder(
             FirstWalkPorts.GAME_SESSION_LAUNCH_READ,
+            FirstWalkPorts.GAME_SESSION_MOVEMENT_DISPATCH,
             FirstWalkPorts.GAME_SESSION_OPERATOR,
             FirstWalkPorts.GAME_SESSION_ROSTER_READ,
             FirstWalkPorts.GAME_SESSION_ASSIGNMENT_SOURCE,
@@ -88,8 +90,8 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
 
   /**
    * Nested so that the two applications never hold the fixed private ports together. The same real
-   * application with LOGIN and PLAY switched on. Only Account's public keys are controlled: Game
-   * Session reads them while it starts, and no Account runs here.
+   * application with LOGIN, PLAY and MOVE switched on. Only Account's public keys are controlled:
+   * Game Session reads them while it starts, and no Account runs here.
    */
   @Nested
   @TestPropertySource(
@@ -103,7 +105,8 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
         "firemud.canonical-game-instance-launch-association-owner-read.enabled=true",
         "firemud.first-walk.coordination-binding-id="
             + "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "firemud.services.account-service=account-service.playable-dev.svc.cluster.local:6565"
+        "firemud.services.account-service=account-service.playable-dev.svc.cluster.local:6565",
+        "firemud.services.game-logic-service=game-logic-service.playable-dev.svc.cluster.local:6565"
       })
   class WithPlaySwitchedOn {
     @MockitoBean private AccountPublicJwksCache accountKeys;
@@ -117,6 +120,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
             InitialGameplayLoginCleanupSweep.class,
             DirectTextAuthenticatedLobbyOwner.class,
             OrdinaryGameplayAdmissionOwner.class,
+            OrdinaryGameplayCommandOwner.class,
             AdmittedGameplayTeardown.class
           }) {
         assertThat(context.getBeanNamesForType(owner)).as(owner.getSimpleName()).hasSize(1);
