@@ -46,6 +46,7 @@ import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpc
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitRequest;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftPhaseCredentials;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
@@ -455,7 +456,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   }
 
   @Test
-  void aCompetingCommitIsRefusedBeforeItHoldsAnything() throws Exception {
+  void anExactRetryReusesTheWinnersReservationAndACompetingCommitHoldsNothing() throws Exception {
     deliverSource();
     var winner = UUID.randomUUID();
     var loser = UUID.randomUUID();
@@ -468,6 +469,20 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
           assertThatThrownBy(() -> phase.commit(creator, initial, loser, other.digest()))
               .isInstanceOf(IllegalStateException.class)
               .hasMessageContaining("already holds this Version");
+          // A retry that looked before the winner reserved asks for its own reservation too.
+          var retry =
+              actors()
+                  .reserveReviewedDraft(
+                      creator,
+                      new ProposalRequest(winner, initial),
+                      reviewed,
+                      account
+                          .preparedOriginalCreator()
+                          .sources()
+                          .terms
+                          .captureCurrentEnvironmentBoundary());
+          assertThat(retry.original().canonicalBytes())
+              .isEqualTo(retained(winner).canonicalBytes());
           competed.set(true);
         };
     beforePhase.set(compete);
