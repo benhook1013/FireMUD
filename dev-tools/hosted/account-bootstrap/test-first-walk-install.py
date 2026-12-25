@@ -1238,9 +1238,12 @@ class InstallOrderTest(unittest.TestCase):
         with self.assertRaises(state.OutcomeUnknown):
             self.run_tool()
         self.tool.options.kind = Path("/kind")
-        with patch.object(installer, "delete_own_cluster", return_value=True) as delete:
+        with (
+            patch.object(self.tool.journal, "receipt", return_value={"containerId": "own"}),
+            patch.object(installer, "delete_own_cluster", return_value=True) as delete,
+        ):
             self.tool.discard()
-        delete.assert_called_once()
+        self.assertEqual(delete.call_args.kwargs["created"], "own")
 
     def test_unused_claim_lapses_before_a_new_operation(self):
         original = self.bind
