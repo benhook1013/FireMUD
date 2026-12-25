@@ -467,10 +467,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                   afterConfirmation = readSameSource(source, originalDecision, false, operation);
               Currentness afterConfirmationCurrentness =
                   currentness(
-                      afterConfirmation,
-                      privateRegionInstallation,
-                      beforeConfirmation,
-                      operation);
+                      afterConfirmation, privateRegionInstallation, beforeConfirmation, operation);
               requireSameCurrentness(beforeConfirmation, afterConfirmationCurrentness);
               source = afterConfirmation;
               if (recoveredConfirmation != null) {

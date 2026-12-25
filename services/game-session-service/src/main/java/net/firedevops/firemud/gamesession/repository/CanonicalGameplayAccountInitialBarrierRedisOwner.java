@@ -176,8 +176,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot selected;
     try {
       requireNoAmbientTransaction();
-      var target =
-          repository.readTargetWithPending(accountId, tenantId, playableStateNamespaceId);
+      var target = repository.readTargetWithPending(accountId, tenantId, playableStateNamespaceId);
       selected = target.orElse(null);
     } catch (RuntimeException unavailable) {
       return refused(

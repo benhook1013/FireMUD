@@ -267,7 +267,9 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     return readTarget(accountId, tenantId, playableStateNamespaceId, false);
   }
 
-  /** Looks up the unique actual target, including a pending one, for a composition that births it. */
+  /**
+   * Looks up the unique actual target, including a pending one, for a composition that births it.
+   */
   Optional<InitializerSnapshot> readTargetWithPending(
       UUID accountId, UUID tenantId, UUID playableStateNamespaceId) {
     if (birth == AccountControlBirth.NONE) throw conflict("Pending target read is unavailable");

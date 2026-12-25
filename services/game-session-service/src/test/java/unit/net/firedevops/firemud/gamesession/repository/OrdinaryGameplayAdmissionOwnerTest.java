@@ -1034,7 +1034,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
       assertThatThrownBy(use::execute).isSameAs(closed);
       assertThatThrownBy(p::recover).isSameAs(closed);
 
-      var own = p.f.identity;
+      var own = p.candidate;
       for (boolean otherTenant : new boolean[] {true, false}) {
         var tenantId = otherTenant ? UUID.randomUUID() : own.tenantId();
         var namespaceId = otherTenant ? own.playableStateNamespaceId() : UUID.randomUUID();

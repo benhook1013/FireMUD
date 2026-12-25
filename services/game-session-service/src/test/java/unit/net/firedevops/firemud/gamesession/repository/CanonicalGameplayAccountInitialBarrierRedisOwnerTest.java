@@ -307,9 +307,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var owner =
         new CanonicalGameplayAccountInitialBarrierRedisOwner(
             redis, catalog, repository, tenantTags, receiver);
-    var proof =
-        owner.verifyOrInitialize(
-            original, fixtureLogin(accountId), tenantId, namespaceId);
+    var proof = owner.verifyOrInitialize(original, fixtureLogin(accountId), tenantId, namespaceId);
 
     assertThat(proof)
         .isEqualTo(
@@ -323,8 +321,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
   @ParameterizedTest
   @ValueSource(strings = {"absent", "own pending", "earlier LOGIN pending"})
   @SuppressWarnings({"unchecked", "rawtypes"})
-  void possibleDispatchIsPersistedBeforeEvalAndMissingAfterwardNeverGetsAFreshCreate(
-      String target) throws Exception {
+  void possibleDispatchIsPersistedBeforeEvalAndMissingAfterwardNeverGetsAFreshCreate(String target)
+      throws Exception {
     UUID requestId = UUID.randomUUID();
     UUID callerContextId = UUID.randomUUID();
     UUID initializerId = UUID.randomUUID();
@@ -976,9 +974,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
         new CanonicalGameplayAccountInitialBarrierRedisOwner(
             redis, catalog, repository, tenantTags, receiver);
 
-    var proof =
-        owner.verifyOrInitialize(
-            original, fixtureLogin(accountId), tenantId, namespaceId);
+    var proof = owner.verifyOrInitialize(original, fixtureLogin(accountId), tenantId, namespaceId);
 
     if (attestationChanged) {
       assertThat(proof)
@@ -1047,9 +1043,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var owner =
         new CanonicalGameplayAccountInitialBarrierRedisOwner(
             redis, catalog, repository, tenantTags, receiver);
-    assertThat(
-            owner.verifyOrInitialize(
-                original, fixtureLogin(accountId), tenantId, namespaceId))
+    assertThat(owner.verifyOrInitialize(original, fixtureLogin(accountId), tenantId, namespaceId))
         .isEqualTo(
             new CanonicalGameplayAccountInitialOpenProof.Refused(
                 CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE));
@@ -1140,9 +1134,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var owner =
         new CanonicalGameplayAccountInitialBarrierRedisOwner(
             redis, catalog, repository, tenantTags, receiver);
-    assertThat(
-            owner.verifyOrInitialize(
-                original, fixtureLogin(accountId), tenantId, namespaceId))
+    assertThat(owner.verifyOrInitialize(original, fixtureLogin(accountId), tenantId, namespaceId))
         .isEqualTo(
             new CanonicalGameplayAccountInitialOpenProof.Refused(
                 CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE));

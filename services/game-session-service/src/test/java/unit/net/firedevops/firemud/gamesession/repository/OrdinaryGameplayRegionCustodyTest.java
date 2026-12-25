@@ -147,13 +147,14 @@ class OrdinaryGameplayRegionCustodyTest {
       var transition = UUID.randomUUID();
       var installed = installation(transition, grant(), true);
       installations.add(installed);
-      org.mockito.Mockito.doAnswer(ignored -> {
-            mostTogether.accumulateAndGet(running.incrementAndGet(), Math::max);
-            Thread.sleep(30);
-            running.decrementAndGet();
-            renewed.add(installed);
-            return null;
-          })
+      org.mockito.Mockito.doAnswer(
+              ignored -> {
+                mostTogether.accumulateAndGet(running.incrementAndGet(), Math::max);
+                Thread.sleep(30);
+                running.decrementAndGet();
+                renewed.add(installed);
+                return null;
+              })
           .when(owner)
           .renewRegionGrant(installed);
       when(owner.installForTransition(null, transition, request, null, deadline))

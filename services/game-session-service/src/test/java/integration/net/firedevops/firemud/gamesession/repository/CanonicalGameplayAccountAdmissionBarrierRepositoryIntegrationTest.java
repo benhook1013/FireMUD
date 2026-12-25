@@ -492,8 +492,7 @@ class CanonicalGameplayAccountAdmissionBarrierRepositoryIntegrationTest {
       var fixture =
           CanonicalGameplayAccountInitialBarrierInitializerRepository.forInstalledFixture(
               dsl, Clock.systemUTC());
-      assertThatThrownBy(
-              () -> fixture.readTargetWithPending(ACCOUNT_ID, TENANT_ID, NAMESPACE_ID))
+      assertThatThrownBy(() -> fixture.readTargetWithPending(ACCOUNT_ID, TENANT_ID, NAMESPACE_ID))
           .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
     } finally {
       dropSchema(testSchema.schema());
