@@ -95,7 +95,7 @@ public final class AccountPublicationAuthorizationRepository {
   Optional<String> readSettledWorldOutcome(DraftCommitBinding committed, String publishRequestId) {
     return dsl.fetchOptional(
             "SELECT s.world_outcome, a.binding FROM account_selected_publication_authorizations a"
-                + " JOIN account_selected_publication_settlements s"
+                + " LEFT JOIN account_selected_publication_settlements s"
                 + " ON s.operation_id = a.operation_id AND s.account_binding = a.binding"
                 + " WHERE a.tenant_uuid = ? AND a.publish_request_id = ?",
             committed.target().canonicalTenantId(),
