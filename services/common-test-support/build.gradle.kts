@@ -17,5 +17,7 @@ dependencies {
     testFixturesImplementation(libs.testcontainers.postgresql)
     testFixturesCompileOnly(libs.spotbugs.annotations)
     testFixturesCompileOnly(libs.grpc.spring.boot.starter)
+    testFixturesCompileOnly(libs.junit.platform.launcher)
+    testImplementation(libs.junit.platform.launcher)
     testFixturesImplementation("io.grpc:grpc-netty-shaded:${libs.versions.grpc.get()}")
 }
