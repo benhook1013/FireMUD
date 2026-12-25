@@ -1597,6 +1597,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var successorRegion = new CanonicalGameplayRegionBindingBridgeOwner(successor, sources.entity);
     regionInstallation = installed;
     region = successorRegion;
+    regionLeases = successor;
   }
 
   public Candidate candidate() {
@@ -1624,6 +1625,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         successor.installForTransition(
             null, original.transitionId, original.worldRequest, transfer, deadline);
     region = new CanonicalGameplayRegionBindingBridgeOwner(successor, sources.entity);
+    regionLeases = successor;
   }
 
   private CanonicalGameplayRegionLeaseOwner composeRegionLeaseOwner(String instanceId) {

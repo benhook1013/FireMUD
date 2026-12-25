@@ -34,6 +34,7 @@ import tools.jackson.databind.JsonNode;
  */
 final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegionIncarnationSource {
   static final String PROFILE = "firemud-first-walk-region/v1";
+  private static final int READ_SECONDS = 5;
   private static final String PROCESS = "checked-live-against-world-registration";
   private static final String SCRIPTS = "first-walk-issuer-scripts/v1";
   private static final List<String> MEMBERS = List.of("redis-coord", "redis-coord-replica");
@@ -57,7 +58,7 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
     Objects.requireNonNull(scope, "scope");
     try {
       requireNoEarlierWork(scope);
-      return evidence(scope, world.apply(Deadline.after(5, TimeUnit.SECONDS)));
+      return evidence(scope, world.apply(Deadline.after(READ_SECONDS, TimeUnit.SECONDS)));
     } catch (IOException | RuntimeException unavailable) {
       throw new IllegalStateException(
           "Current first-walk region incarnation is unavailable", unavailable);
@@ -75,11 +76,13 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
         List.of(
             "game_session_movement_root WHERE applied_at IS NULL",
             "game_session_canonical_movement_batch WHERE cleared_at IS NULL")) {
-      if (dsl.fetchOne(
-              "SELECT 1 FROM "
-                  + unfinished
-                  + " AND tenant_id=? AND game_instance_id=? AND region_id=? LIMIT 1",
-              region)
+      if (dsl.resultQuery(
+                  "SELECT 1 FROM "
+                      + unfinished
+                      + " AND tenant_id=? AND game_instance_id=? AND region_id=? LIMIT 1",
+                  region)
+              .queryTimeout(READ_SECONDS)
+              .fetchOne()
           != null) {
         throw new IllegalStateException("Region has unfinished work from an earlier process");
       }

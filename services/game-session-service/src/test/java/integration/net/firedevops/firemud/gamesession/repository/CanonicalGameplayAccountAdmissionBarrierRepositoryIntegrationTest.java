@@ -343,7 +343,7 @@ class CanonicalGameplayAccountAdmissionBarrierRepositoryIntegrationTest {
           CanonicalGameplayAccountInitialBarrierInitializerRepository.forInstalledFixture(
               nonzeroEpochSchema.dsl(), Clock.systemUTC());
       assertThat(
-              fixtureRepository.readInstalledFixtureTarget(
+              fixtureRepository.readTargetWithPending(
                   ACCOUNT_ID, OTHER_TENANT_ID, OTHER_NAMESPACE_ID))
           .isEmpty();
       var initializer =
@@ -351,7 +351,7 @@ class CanonicalGameplayAccountAdmissionBarrierRepositoryIntegrationTest {
               .beginOrRead(original, login, OTHER_TENANT_ID, OTHER_NAMESPACE_ID);
 
       assertThat(
-              fixtureRepository.readInstalledFixtureTarget(
+              fixtureRepository.readTargetWithPending(
                   ACCOUNT_ID, OTHER_TENANT_ID, OTHER_NAMESPACE_ID))
           .contains(initializer);
       assertThatThrownBy(() ->
@@ -371,7 +371,7 @@ class CanonicalGameplayAccountAdmissionBarrierRepositoryIntegrationTest {
                   + " SET last_operation_fence = 9 WHERE account_id = ?",
               ACCOUNT_ID);
       assertThatThrownBy(() ->
-              fixtureRepository.readInstalledFixtureTarget(
+              fixtureRepository.readTargetWithPending(
                   ACCOUNT_ID, OTHER_TENANT_ID, OTHER_NAMESPACE_ID))
           .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
           .hasMessageContaining("source-control tuple is no longer");
@@ -460,6 +460,41 @@ class CanonicalGameplayAccountAdmissionBarrierRepositoryIntegrationTest {
                       "SELECT count(*) FROM game_session_canonical_initial_account_barrier_target")
                   .get(0, Long.class))
           .isEqualTo(1L);
+    } finally {
+      dropSchema(testSchema.schema());
+    }
+  }
+
+  @Test
+  void aLaterFirstWalkLoginFindsTheTargetThatAnAbandonedOneLeftPending() {
+    TestSchema testSchema = newTestSchema("gs_first_walk_pending_");
+    try {
+      var dsl = testSchema.dsl();
+      establishActualLegacyDisposition(dsl);
+      var original =
+          new net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates(
+              UUID.randomUUID(), UUID.randomUUID(), 17L);
+      var login = mockLoginResult(original, ACCOUNT_ID, UUID.randomUUID());
+      insertCommittedOriginalLogin(dsl, original, login.evidence());
+      var firstWalk =
+          CanonicalGameplayAccountInitialBarrierInitializerRepository.forFirstWalk(
+              dsl, Clock.systemUTC());
+      var pending = firstWalk.beginOrRead(original, login, TENANT_ID, NAMESPACE_ID);
+      dsl.execute(
+          "UPDATE game_session_initial_gameplay_login_journal"
+              + " SET abandoned = TRUE, abandoned_at = CURRENT_TIMESTAMP WHERE request_id = ?",
+          original.requestId());
+
+      assertThat(firstWalk.readTargetWithPending(ACCOUNT_ID, TENANT_ID, NAMESPACE_ID))
+          .contains(pending);
+      assertThat(firstWalk.readCurrent(original.requestId())).isEqualTo(pending);
+      // The fixture still belongs to its one LOGIN only.
+      var fixture =
+          CanonicalGameplayAccountInitialBarrierInitializerRepository.forInstalledFixture(
+              dsl, Clock.systemUTC());
+      assertThatThrownBy(
+              () -> fixture.readTargetWithPending(ACCOUNT_ID, TENANT_ID, NAMESPACE_ID))
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
     } finally {
       dropSchema(testSchema.schema());
     }

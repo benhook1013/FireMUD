@@ -133,6 +133,40 @@ class OrdinaryGameplayRegionCustodyTest {
   }
 
   @Test
+  void heldRegionsTakeTurnsToRenew() throws Exception {
+    var held = custody(null, Duration.ofMillis(20));
+    var renewed = java.util.concurrent.ConcurrentHashMap.<Installation>newKeySet();
+    var running = new java.util.concurrent.atomic.AtomicInteger();
+    var mostTogether = new java.util.concurrent.atomic.AtomicInteger();
+    var installations = new java.util.ArrayList<Installation>();
+    for (int region = 0; region < 4; region++) {
+      var other = mock(CanonicalGameplayBindingIdentity.class);
+      when(other.tenantId()).thenReturn(UUID.randomUUID());
+      when(other.gameInstanceId()).thenReturn(UUID.randomUUID());
+      when(other.regionId()).thenReturn(UUID.randomUUID());
+      var transition = UUID.randomUUID();
+      var installed = installation(transition, grant(), true);
+      installations.add(installed);
+      org.mockito.Mockito.doAnswer(ignored -> {
+            mostTogether.accumulateAndGet(running.incrementAndGet(), Math::max);
+            Thread.sleep(30);
+            running.decrementAndGet();
+            renewed.add(installed);
+            return null;
+          })
+          .when(owner)
+          .renewRegionGrant(installed);
+      when(owner.installForTransition(null, transition, request, null, deadline))
+          .thenReturn(installed);
+      held.install(other, transition, request, deadline);
+    }
+    org.awaitility.Awaitility.await()
+        .atMost(Duration.ofSeconds(5))
+        .until(() -> renewed.containsAll(installations));
+    assertThat(mostTogether).hasValue(1);
+  }
+
+  @Test
   void lapsedGrantIsRefusedWithoutATransferOwnerAndNeverRecreated() throws Exception {
     var held = custody(null, Duration.ofHours(1));
     var installed = installation(first, grant(), true);

@@ -267,12 +267,19 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     return readTarget(accountId, tenantId, playableStateNamespaceId, false);
   }
 
-  /** Fixture-only lookup of the unique actual target, including a current original pending row. */
-  Optional<InitializerSnapshot> readInstalledFixtureTarget(
+  /** Looks up the unique actual target, including a pending one, for a composition that births it. */
+  Optional<InitializerSnapshot> readTargetWithPending(
       UUID accountId, UUID tenantId, UUID playableStateNamespaceId) {
-    if (birth != AccountControlBirth.PRISTINE_FIXTURE)
-      throw conflict("Installed fixture target read is unavailable");
+    if (birth == AccountControlBirth.NONE) throw conflict("Pending target read is unavailable");
     return readTarget(accountId, tenantId, playableStateNamespaceId, true);
+  }
+
+  /**
+   * An account has one target per realm for good. In the first walk any later LOGIN of the account
+   * may therefore finish what an ended one left pending. The one-time dispatch claim still holds.
+   */
+  boolean laterLoginMayFinishPending() {
+    return birth == AccountControlBirth.FIRST_ENTRY;
   }
 
   private Optional<InitializerSnapshot> readTarget(
@@ -650,12 +657,12 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
     }
   }
 
-  private static void requireOriginalJournalStillCurrent(
+  private void requireOriginalJournalStillCurrent(
       DSLContext transaction, InitializerSnapshot snapshot) {
     requireOriginalJournalStillCurrent(transaction, snapshot, false);
   }
 
-  private static void requireOriginalJournalStillCurrent(
+  private void requireOriginalJournalStillCurrent(
       DSLContext transaction, InitializerSnapshot snapshot, boolean lockThroughAcknowledgement) {
     Record row =
         transaction.fetchOne(
@@ -669,7 +676,8 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
         || !snapshot.originalCallerContextId().equals(row.get("caller_context_id", UUID.class))
         || !Long.valueOf(snapshot.originalAttemptFence())
             .equals(row.get("expected_attempt_fence", Long.class))
-        || !Boolean.FALSE.equals(row.get("abandoned", Boolean.class))) {
+        || (!laterLoginMayFinishPending()
+            && !Boolean.FALSE.equals(row.get("abandoned", Boolean.class)))) {
       throw conflict("Original INITIAL LOGIN was abandoned or its coordinates changed");
     }
   }

@@ -1443,8 +1443,9 @@ final class CanonicalGameplayRegionLeaseOwner {
   /**
    * Extends the exact live private grant between player operations. The durable owner, epoch, fence
    * and storage incarnation must still match; a lapsed or replaced grant is refused. A paused
-   * region keeps its grant so that resuming needs no owner transfer. This is custody only: every
-   * later install, bridge, FINAL and movement repeats its own checks, including the pause.
+   * region keeps its grant so that resuming needs no owner transfer, unless it was itself taken over
+   * by a transfer: that successor is only proven while it runs. This is custody only: every later
+   * install, bridge, FINAL and movement repeats its own checks, including the pause.
    */
   void renewRegionGrant(Installation installation) {
     requireNoAmbientTransaction();
