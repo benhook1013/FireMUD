@@ -65,6 +65,21 @@ class FirstWalkInitialAccountAttestor(InstalledInitialAccountAttestor):
     request_schema = _PREFIX + "request/v1"
     response_schema = _PREFIX + "response/v1"
 
+    def __init__(self, scope, grants, *args, **options):
+        self._grants = {exact_uuid(grant["accountId"]): grant for grant in grants}
+        require(grants and len(self._grants) == len(grants), "INITIAL needs each player's account once")
+        self._requests = {}
+        super().__init__(scope, None, *args, **options)
+
+    def _reply(self, challenge, stop_admission, mark):
+        """Answer for the exact registered players only, and for one INITIAL request of each. Reads are serial."""
+        account = challenge["owner"]["accountId"]
+        require(account in self._grants, "INITIAL asks for an account that is not a registered player")
+        self.actor_grant, self.original_request_id = self._grants[account], self._requests.get(account)
+        reply = super()._reply(challenge, stop_admission, mark)
+        self._requests[account] = self.original_request_id
+        return reply
+
     def trust_bytes(self):
         """Only the key is pinned, so a new registration needs no new trust file."""
         der = self.private_key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
@@ -110,15 +125,15 @@ def observer_folder(folder):
 
 
 @contextmanager
-def serve_initial_account(cluster, keys, operators, journal, grant):
-    """Answer until the caller's first login is confirmed. The key and the trust file never change."""
+def serve_initial_account(cluster, keys, operators, journal, grants):
+    """Answer for the granted players while the caller plays. The key and the trust file never change."""
     directory = observer_folder(cluster.folder)
     # This process holds the install lock, so a leftover socket or pin belongs to a dead run.
     for name in ("coordination.sock", "expected-digest"):
         (directory / name).unlink(missing_ok=True)
     with private_coordination_socket(directory / "coordination.sock") as endpoint:
         attestor = FirstWalkInitialAccountAttestor(
-            cluster, grant, keys.attestor(), _KEY_ID,
+            cluster, grants, keys.attestor(), _KEY_ID,
             lambda: current_binding(cluster, keys, operators, journal.registration),
             endpoint.require_current, lambda *_target: None, require_local_current=endpoint.require_current,
         )

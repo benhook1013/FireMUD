@@ -159,7 +159,7 @@ class InstallKeys:
             "abuse-hmac": secrets.token_hex(32),
             "abuse-cache": secrets.token_hex(32),
             "start-session-fingerprint": secrets.token_hex(32),
-            "creator": secrets.token_urlsafe(24) + "aA1!",
+            **{person: secrets.token_urlsafe(24) + "aA1!" for person in layout.PEOPLE},
             **{f"database/{name}": secrets.token_hex(32) for name in layout.DATABASES},
             **{f"cache/{name}": secrets.token_hex(32) for name in (*layout.DATABASES, layout.GATEWAY)},
             **{f"coord/{name}": secrets.token_hex(32) for name in (

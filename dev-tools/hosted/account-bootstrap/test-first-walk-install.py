@@ -188,7 +188,7 @@ class KeysTest(unittest.TestCase):
         for name in ("workload-ca/ca.key", "operator-ca/ca.key", "operator/tls.key", "harness/tls.key",
                      "attestor/private.pem"):
             self.assertNotIn(keys.read(name), values)
-        for password in ("postgres", "creator", "migration-redis", "migration-postgres"):
+        for password in ("postgres", *layout.PEOPLE, "migration-redis", "migration-postgres"):
             self.assertNotIn(keys.password(password).encode(), values)
         # Account orders its signer and the materializer writes it; this tool has no signing key to apply.
         self.assertFalse({"jwt-signing-keys", "jwt-jwks"} & {row["metadata"]["name"] for row in rows})
@@ -643,18 +643,23 @@ class AttestorTest(unittest.TestCase):
         self.binding = attestor.binding_of(self.cohort)
         self.owner = {"originalRequestId": A, "accountId": B}
         self.target = {"workloadNamespace": layout.NAMESPACE, "tenantGameplayTag": "t", "playableStateNamespaceId": D}
-        self.cluster = SimpleNamespace(folder=self.folder, sql=lambda *_args, **_kw: "row")
-        self.current = dict(self.binding)
+        self.cluster = SimpleNamespace(folder=self.folder, sql=None)
+        self.current, self.statements = dict(self.binding), []
+
+    def sql(self, _database, statement, **_options):
+        self.statements.append(statement)
+        return "row"
 
     @contextmanager
     def serving(self):
         journal = SimpleNamespace(registration={"digest": SHA})
-        grant = {"accountId": B, "tenantId": C, "playableStateNamespaceId": D}
+        grants = [{"accountId": account, "tenantId": C, "playableStateNamespaceId": D} for account in (B, E)]
         with (
             patch.object(attestor, "current_binding", lambda *_: self.current),
             patch.object(attestor, "decode_original_initial_account", lambda _raw: (self.owner, self.target, {})),
+            patch.object(self.cluster, "sql", self.sql),
             redirect_stdout(io.StringIO()),
-            attestor.serve_initial_account(self.cluster, self.keys, None, journal, grant) as serving,
+            attestor.serve_initial_account(self.cluster, self.keys, None, journal, grants) as serving,
         ):
             yield serving
 
@@ -691,6 +696,24 @@ class AttestorTest(unittest.TestCase):
             self.assertEqual(self.ask(owner={**self.owner, "accountId": C}), b"")
             self.current = {**self.binding, "coordOpsRoAclDigest": SHA}
             self.assertEqual(self.ask(), b"")
+
+    def test_each_registered_player_has_one_request_of_its_own_and_nobody_else_any(self):
+        with self.serving(), patch("sys.stderr", io.StringIO()):
+            self.assertNotEqual(self.ask(), b"")
+            self.owner = {"originalRequestId": C, "accountId": B}
+            self.assertEqual(self.ask(), b"")  # Another request of the first player.
+            self.statements.clear()
+            self.owner = {"originalRequestId": D, "accountId": E}
+            self.assertNotEqual(self.ask(), b"")
+            self.assertTrue(self.statements and all(f"\\set account '{E}'" in row for row in self.statements))
+            self.owner = {"originalRequestId": A, "accountId": B}
+            self.assertNotEqual(self.ask(), b"")
+            self.statements.clear()
+            self.owner = {"originalRequestId": A, "accountId": A}
+            self.assertEqual(self.ask(), b"")
+            self.assertEqual(self.statements, [])
+        with self.assertRaisesRegex(RuntimeError, "account once"):
+            attestor.FirstWalkInitialAccountAttestor(self.cluster, [], None, "k", None, None, None)
 
     def test_restarted_signer_keeps_its_trust_and_refuses_another(self):
         with self.serving():
@@ -806,7 +829,7 @@ class FakeInstallCluster:
 class FakeServiceOperators(FakeOperators):
     def __init__(self, events, cluster):
         super().__init__(events)
-        self.cluster, self.fail_after = cluster, None
+        self.cluster, self.fail_after, self.refuse_players = cluster, None, False
 
     def _event(self, name, value):
         self.events.append(name)
@@ -815,8 +838,8 @@ class FakeServiceOperators(FakeOperators):
             raise state.OutcomeUnknown(name)
         return value
 
-    def create_creator(self):
-        return self._event("creator", B)
+    def register_person(self, person):
+        return self._event(person, {"creator": B, "player": E, "second-player": A}[person])
 
     def read_creator_terms(self, _creator):
         return self._event("read terms", {**TERMS, "document": b"Your terms.", "documentDigest": SHA,
@@ -853,8 +876,13 @@ class FakeServiceOperators(FakeOperators):
         self.launched = operation
         return self._event("launch", {"operation": operation})
 
-    def assign_character(self):
-        return self._event("assignment", {"character": "x"})
+    def assign_character(self, person, account):
+        assert account == {"player": E, "second-player": A}[person]
+        if self.refuse_players:
+            self.refuse_players = False
+            raise owners.PlayerNotEligible("not joined")
+        self.journal.operation(f"assignment-{person}")
+        return self._event(f"assign {person}", {"character": "x"})
 
 
 def reviewed_draft(**changes):
@@ -877,11 +905,12 @@ FULL_ORDER = [
     "keys", "create cluster", "images", "apply ConfigMap,Secret", "apply ConfigMap,Secret", "apply Overlay", "patch",
     "migrate", "start postgres", "create databases", *(f"start {name}" for name in layout.REDIS), "coordination",
     f"start {layout.ACCOUNT}", f"start {layout.GAME_DESIGN}", "signer", "creator", "read terms", "accept terms",
-    "coordination", "tenant", "draft", "apply ConfigMap",
+    "player", "second-player", "coordination", "tenant", "draft", "apply ConfigMap",
     f"start {layout.WORLD}", f"start {layout.ENTITY}", f"start {layout.AUTOMATION}", f"start {layout.GAME_LOGIC}",
     "deliver", "prepare", "commit", "publish", f"start {layout.GAME_SESSION}", "coordination", "register",
-    "coordination", "claim", "launch", "coordination", "assignment", "revoke", f"start {layout.GATEWAY}",
-    f"start {layout.TCP_PROXY}", "coordination", "register", "coordination", "walk",
+    "coordination", "claim", "launch", "revoke", f"start {layout.GATEWAY}", f"start {layout.TCP_PROXY}",
+    "coordination", "register", "coordination", "join player", "join second-player",
+    "coordination", "assign player", "assign second-player", "coordination", "walk",
 ]
 
 
@@ -930,7 +959,7 @@ class InstallOrderTest(unittest.TestCase):
                 "templateId": 3, "publishWorkflowId": "w", "releaseDigest": SHA}),
             (installer, "observe", lambda *_a, installation_id, artifact_id: (
                 artifact_id.encode(), wire.digest(artifact_id.encode()))),
-            (installer, "walking_proof", self.fake_walk),
+            (installer, "walking_proof", self.fake_walk), (installer, "join_world", self.fake_join),
         ):
             patcher = patch.object(target, name, value)
             patcher.start()
@@ -938,6 +967,7 @@ class InstallOrderTest(unittest.TestCase):
 
         @contextmanager
         def signer(*_args):
+            self.granted = _args[-1]
             yield
 
         patcher = patch.object(installer, "serve_initial_account", signer)
@@ -948,6 +978,10 @@ class InstallOrderTest(unittest.TestCase):
         if self.failing == name:
             self.failing = None
             raise state.OutcomeUnknown(name)
+
+    def fake_join(self, _cluster, _keys, person):
+        self.events.append("join " + person)
+        self.maybe_fail("join " + person)
 
     def fake_walk(self, _cluster, _keys, _restart, *, first_walk):
         self.events.append("walk")
@@ -962,6 +996,7 @@ class InstallOrderTest(unittest.TestCase):
                 self.cluster.items = lambda *_: [{"metadata": {}}]
                 self.operators = FakeServiceOperators(self.events, self.cluster)
             tool.cluster, tool.operators = self.cluster, self.operators
+            tool.operators.journal = tool.journal
             tool.registration = registrations.Registration(self.cluster, self.operators, tool.journal)
         return tool.cluster
 
@@ -980,6 +1015,35 @@ class InstallOrderTest(unittest.TestCase):
     def test_exact_order(self):
         self.run_tool()
         self.assertEqual(self.events, FULL_ORDER)
+        # The INITIAL signer answers for the two players, never for the creator.
+        self.assertEqual([grant["accountId"] for grant in self.granted], [E, A])
+
+    def test_players_join_again_after_account_refuses_one(self):
+        original = self.bind
+
+        def refusing(tool=None):
+            fresh = self.operators is None
+            result = original(tool)
+            if fresh:
+                self.operators.refuse_players = True
+            return result
+
+        self.bind = refusing
+        with self.assertRaisesRegex(RuntimeError, "Nothing was ordered"):
+            self.run_tool()
+        self.assertEqual(self.events[-1], "coordination")
+        self.events.clear()
+        self.run_tool()
+        self.assertEqual(self.events, FULL_ORDER[FULL_ORDER.index("join player") - 1:])
+
+    def test_a_lost_join_is_made_again_before_anything_is_assigned(self):
+        self.failing = "join second-player"
+        with self.assertRaises(state.OutcomeUnknown):
+            self.run_tool()
+        self.assertEqual(self.events, FULL_ORDER[:FULL_ORDER.index("join second-player") + 1])
+        self.events.clear()
+        self.run_tool()
+        self.assertEqual(self.events, FULL_ORDER[FULL_ORDER.index("join player") - 1:])
 
     def test_a_finished_installation_only_walks_again(self):
         self.run_tool()
@@ -990,7 +1054,8 @@ class InstallOrderTest(unittest.TestCase):
 
     def test_resume_after_a_lost_reply_at_each_phase(self):
         """The same operation IDs are repeated; nothing that finished earlier runs again."""
-        for name in ("creator", "accept terms", "tenant", "draft", "deliver", "prepare", "commit", "publish", "launch", "assignment", "register"):
+        for name in ("creator", "accept terms", "player", "second-player", "tenant", "draft", "deliver", "prepare",
+                     "commit", "publish", "launch", "assign player", "assign second-player", "register"):
             with self.subTest(lost=name):
                 self.setUp()
                 original = self.bind
@@ -1015,10 +1080,11 @@ class InstallOrderTest(unittest.TestCase):
                 self.assertEqual(self.events, FULL_ORDER[:split])
                 self.events.clear()
                 self.run_tool()
-                resumed = {"commit": "prepare", "accept terms": "read terms"}.get(name, name)
+                resumed = {"commit": "prepare", "accept terms": "read terms", "second-player": "player",
+                           "assign second-player": "assign player"}.get(name, name)
                 start = FULL_ORDER.index(resumed)
                 # These three look at Coordination Redis again before they repeat anything.
-                self.assertEqual(self.events, FULL_ORDER[start - (1 if name in ("tenant", "assignment") else 0):]
+                self.assertEqual(self.events, FULL_ORDER[start - (1 if name in ("tenant", "assign player", "assign second-player") else 0):]
                                  if name != "launch" else ["coordination", *FULL_ORDER[start:]])
                 self.assertEqual({**self.tool.journal._body["operations"], **before, "artifact": None},
                                  {**self.tool.journal._body["operations"], "artifact": None})
@@ -1512,38 +1578,68 @@ class OperatorCallsTest(unittest.TestCase):
             return reply
 
         self.operators = owners.Operators(
-            SimpleNamespace(forward=forward), SimpleNamespace(password=lambda _name: "secret"), self.journal, send=send)
+            SimpleNamespace(forward=forward), SimpleNamespace(password=lambda name: f"secret of {name}"), self.journal, send=send)
 
     def answer(self, outcome):
-        return wire.message((1, 1), (2, self.journal.operation("assignment")), (3, outcome), (4, b"r"), (5, SHA))
+        return wire.message((1, 1), (2, self.journal.operation("assignment-player")), (3, outcome), (4, b"r"), (5, SHA))
 
-    def test_first_human_repeats_the_same_operation(self):
-        operation = self.journal.operation("creator")
-        self.replies = [state.OutcomeUnknown("lost"), wire.message((1, 1), (2, operation), (3, B))]
-        self.assertRaises(state.OutcomeUnknown, self.operators.create_creator)
-        self.assertEqual(self.operators.create_creator(), B)
-        self.assertEqual(self.calls[0], self.calls[1])
+    def assign(self):
+        return self.operators.assign_character("player", E)
+
+    def test_each_person_repeats_only_their_own_operation(self):
+        sent = {}
+        for person, account in zip(layout.PEOPLE, (B, E, A), strict=True):
+            operation = self.journal.operation(person)
+            self.calls[:] = []
+            self.replies = [state.OutcomeUnknown("lost"), wire.message((1, 1), (2, operation), (3, account))]
+            self.assertRaises(state.OutcomeUnknown, self.operators.register_person, person)
+            self.assertEqual(self.operators.register_person(person), account)
+            self.assertEqual(self.calls[0], self.calls[1])
+            sent[person] = wire.fields(self.calls[0][2], {1: ("v", int), **{n: (n, str) for n in (2, 3, 4, 5)}})
+            self.assertEqual((sent[person][2], sent[person][5]), (operation, f"secret of {person}"))
+        for field in (2, 3, 4, 5):
+            self.assertEqual(len({row[field] for row in sent.values()}), 3)
         self.assertNotIn("secret", json.dumps(self.journal._body))
+        self.replies = [owners.NotApplied("full")]
+        with self.assertRaisesRegex(RuntimeError, "eight accounts") as refused:
+            self.operators.register_person("player")
+        self.assertNotIsInstance(refused.exception, state.OutcomeUnknown)
 
     def test_assignment_is_ordered_executed_and_read_back(self):
-        done = wire.message((1, 1), (2, self.journal.operation("assignment")), (3, b"r"), (4, SHA))
+        done = wire.message((1, 1), (2, self.journal.operation("assignment-player")), (3, b"r"), (4, SHA))
         self.replies = [state.OutcomeUnknown("unsettled"), self.answer("HELD"), done, self.answer("COMMITTED")]
-        self.assertEqual(self.operators.assign_character()["receiptDigest"], SHA)
+        self.assertEqual(self.assign()["receiptDigest"], SHA)
         self.assertEqual([row[:2] for row in self.calls], [
             (17669, "ReadPreseededReceipt"), (17669, "AssignPreseeded"), (17678, "AssignPreseededOperation"),
             (17669, "ReadPreseededReceipt")])
+        # The creator signs in; the player is only named.
+        order = wire.fields(self.calls[1][2], {1: ("v", int), **{n: (n, str) for n in (2, 3, 4, 5, 6)}})
+        self.assertEqual((order[4], order[5], order[6]), (layout.PEOPLE["creator"][1], "secret of creator", E))
         self.replies, self.calls[:] = [self.answer("COMMITTED")], []
-        self.operators.assign_character()
+        self.assign()
         self.assertEqual([row[1] for row in self.calls], ["ReadPreseededReceipt"])
 
     def test_only_a_final_refusal_of_the_order_retires_its_operation(self):
-        first = self.journal.operation("assignment")
+        first, other = (self.journal.operation(f"assignment-{person}") for person in layout.PLAYERS)
         self.replies = [owners.NotApplied("not settled"), state.OutcomeUnknown("lost")]
-        self.assertRaises(state.OutcomeUnknown, self.operators.assign_character)
-        self.assertEqual(self.journal.operation("assignment"), first)
+        self.assertRaises(state.OutcomeUnknown, self.assign)
+        self.assertEqual(self.journal.operation("assignment-player"), first)
         self.replies = [owners.NotApplied("not settled"), owners.NotApplied("final")]
-        self.assertRaisesRegex(RuntimeError, "uses a new operation", self.operators.assign_character)
-        self.assertNotEqual(self.journal.operation("assignment"), first)
+        self.assertRaisesRegex(RuntimeError, "uses a new operation", self.assign)
+        self.assertNotEqual(self.journal.operation("assignment-player"), first)
+        self.assertEqual(self.journal.operation("assignment-second-player"), other)
+
+    def test_a_player_who_has_not_joined_is_told_apart_from_an_unknown_result(self):
+        operation = self.journal.operation("assignment-player")
+        refusal = (1, 1), (2, operation), (6, 1)
+        self.replies = [state.OutcomeUnknown("unsettled"), wire.message(*refusal)]
+        self.assertRaises(owners.PlayerNotEligible, self.assign)
+        self.assertEqual(self.journal.operation("assignment-player"), operation)
+        for unclear in (wire.message((1, 1), (2, operation)), wire.message(*refusal, (3, "HELD")),
+                        wire.message((1, 1), (2, operation), (6, 2))):
+            self.replies = [state.OutcomeUnknown("unsettled"), unclear]
+            self.assertRaises(state.OutcomeUnknown, self.assign)
+        self.assertEqual({row[1] for row in self.calls}, {"ReadPreseededReceipt", "AssignPreseeded"})
 
     def test_a_draft_reply_is_a_receipt_a_final_refusal_or_unknown(self):
         self.replies = [wire.message((1, 1), (2, b"receipt")), wire.message((1, 1), (3, 1))]
@@ -1682,16 +1778,34 @@ class OverlayAgainstSourcesTest(unittest.TestCase):
 
 
 class ScriptedWorld:
+    """Members and positions of each account, as typed over one connection per player."""
+
     def __init__(self, room=layout.START_ROOM):
-        self.room, self.lines, self.stuck = room, [], False
+        self.rooms = dict.fromkeys(layout.PLAYERS, room)
+        self.lines, self.stuck, self.members, self.together = [], False, set(), 0
+        self.playing = set()
 
     @contextmanager
-    def player(self, name):
+    def player(self, name, person=None):
+        who = [person]
+
         def send(line, expected, _label, _timeout):
-            self.lines.append(line.split()[0] if line.startswith("LOGIN") else line)
-            if line.startswith("MOVE") and not self.stuck:
-                self.room = layout.FAR_ROOM if line.endswith("EAST") else layout.START_ROOM
-            return (f"{expected[0]}\n\x1b[1mRoom: {self.room} (ID: 7)\x1b[0m\r\n"
+            verb = line.split()[0]
+            if verb == "LOGIN":
+                (who[0],) = (row for row, (_, email) in layout.PEOPLE.items()
+                             if line == f"LOGIN {email} secret of {row}")
+            self.lines.append(f"{who[0]}: {verb if verb == 'LOGIN' else line}")
+            if verb == "JOIN":
+                self.members.add(who[0])
+            elif verb == "PLAY":
+                assert who[0] in self.members
+                self.playing.add(who[0])
+                self.together = max(self.together, len(self.playing))
+            elif verb == "LOGOUT":
+                self.playing.discard(who[0])
+            elif verb == "MOVE" and not self.stuck:
+                self.rooms[who[0]] = layout.FAR_ROOM if line.endswith("EAST") else layout.START_ROOM
+            return (f"{expected[0]}\n\x1b[1mRoom: {self.rooms.get(who[0])} (ID: 7)\x1b[0m\r\n"
                     f"Long: Between the {layout.START_ROOM} and the {layout.FAR_ROOM}.\r\n")
 
         yield proof.Player(name, send)
@@ -1705,39 +1819,53 @@ class ScriptedWorld:
 
 
 class WalkingProofTest(unittest.TestCase):
+    keys = SimpleNamespace(password=lambda name: f"secret of {name}")
+
     def walk(self, world, restart=lambda: None, first_walk=True):
-        return proof.walking_proof(None, SimpleNamespace(password=lambda _n: "secret"), restart, first_walk=first_walk,
+        return proof.walking_proof(None, self.keys, restart, first_walk=first_walk,
                                    telnet=world.telnet, websocket=world.websocket,
                                    sleep=lambda seconds: world.lines.append(f"WAIT {seconds}"))
 
-    def test_telnet_then_websocket_then_restart(self):
+    def test_joining_never_plays(self):
+        world = ScriptedWorld()
+        proof.join_world(None, self.keys, "second-player", telnet=world.telnet)
+        self.assertEqual(world.lines, [f"second-player: {line}" for line in (
+            "LOGIN", "WORLDS", "REALMS school-and-forest", "JOIN school-and-forest", "LOGOUT")])
+        self.assertEqual(world.members, {"second-player"})
+
+    def test_two_players_then_websocket_then_restart(self):
         world, restarts = ScriptedWorld(), []
         sessions = self.walk(world, lambda: restarts.append(len(world.lines)))
-        self.assertEqual([row["transport"] for row in sessions], ["telnet", "websocket", "telnet"])
-        self.assertEqual(sessions[0]["rooms"], [layout.START_ROOM, layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
-        self.assertEqual(world.lines.count("LOGIN"), 2)
-        self.assertEqual(world.lines[-1], "LOGOUT")
-        self.assertEqual(world.lines[restarts[0]:][:2], ["WAIT 60", "LOGIN"])
-        self.assertEqual(world.lines[:8], [
+        self.assertEqual([(row["transport"], row.get("player")) for row in sessions], [
+            ("telnet", "player"), ("telnet", "second-player"), ("websocket", None),
+            ("telnet", "player"), ("telnet", "second-player")])
+        for row in sessions[:2]:
+            self.assertEqual(row["rooms"], [layout.START_ROOM, layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
+        self.assertEqual((world.together, world.playing), (2, set()))
+        self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 4)
+        self.assertEqual(world.lines[restarts[0]:][:2], ["WAIT 60", "player: LOGIN"])
+        self.assertEqual(world.lines[:8], [f"player: {line}" for line in (
             "LOGIN", "WORLDS", "REALMS school-and-forest", "JOIN school-and-forest", "PLAY school-and-forest", "LOOK",
-            "MOVE EAST", "LOOK"])
+            "MOVE EAST", "LOOK")])
+        self.assertFalse(any(line.startswith("creator") for line in world.lines))
         self.assertEqual(len(restarts), 1)
         self.assertNotIn("secret", json.dumps(sessions))
 
-    def test_a_lost_position_fails(self):
-        world = ScriptedWorld()
-        with self.assertRaisesRegex(RuntimeError, "did not survive"):
-            self.walk(world, lambda: setattr(world, "room", layout.START_ROOM))
+    def test_a_lost_position_of_either_player_fails(self):
+        for person in layout.PLAYERS:
+            world = ScriptedWorld()
+            with self.assertRaisesRegex(RuntimeError, f"of the {person} did not survive"):
+                self.walk(world, lambda world=world, person=person: world.rooms.update({person: layout.START_ROOM}))
 
     def test_wrong_first_room_and_a_stuck_move_fail(self):
         with self.assertRaisesRegex(RuntimeError, "started in"):
             self.walk(ScriptedWorld(layout.FAR_ROOM))
         world = ScriptedWorld()
         world.stuck = True
-        with world.player("telnet") as player, self.assertRaisesRegex(RuntimeError, "did not leave"):
+        with world.player("telnet", "player") as player, self.assertRaisesRegex(RuntimeError, "did not leave"):
             clock = iter(range(0, 1000, 5))
             player.walk(layout.START_ROOM, clock=lambda: next(clock), sleep=lambda _s: None)
-        self.assertEqual(world.lines.count("MOVE EAST"), 1)
+        self.assertEqual(world.lines.count("player: MOVE EAST"), 1)
 
 
 if __name__ == "__main__":

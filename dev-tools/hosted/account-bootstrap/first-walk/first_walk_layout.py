@@ -58,6 +58,14 @@ REALM_SLUG = "main"
 CHARACTER_CHOICE = "FIRST_WALK_ACTOR"
 START_ROOM, FAR_ROOM = "Schoolroom", "Forest Clearing"
 
+# Every account this tool registers: the world's creator, who never plays, and the players. Account allows eight.
+PEOPLE = {
+    "creator": ("firstwalkcreator", "creator@playable-dev.invalid"),
+    "player": ("firstwalkplayer", "player@playable-dev.invalid"),
+    "second-player": ("secondwalkplayer", "second-player@playable-dev.invalid"),
+}
+PLAYERS = ("player", "second-player")
+
 
 def workload_uri(service):
     return f"spiffe://firemud/ns/{NAMESPACE}/sa/{service}"

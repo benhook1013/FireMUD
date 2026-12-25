@@ -24,7 +24,7 @@ from first_walk_cluster import (
     wait_until,
 )
 from first_walk_keys import InstallKeys, lifecycle_objects
-from first_walk_proof import walking_proof
+from first_walk_proof import join_world, walking_proof
 from first_walk_registration import Registration, observe
 from first_walk_signer import SignerLifecycle, trust_config
 from first_walk_state import Journal, OutcomeUnknown, install_lock, private_folder
@@ -43,9 +43,9 @@ _TARGET_OWNERS = (layout.WORLD, layout.ENTITY, layout.AUTOMATION, layout.GAME_LO
 _HOLD_SECONDS = 35  # Account's 30-second hold plus the two clocks' difference.
 STEPS = (
     "keys", "terms", "cluster", "images", "manifests", "backing", "migration", "databases", "coordination",
-    "account-and-design", "signer", "creator", "creator-terms", "tenant", "draft", "target", "owners", "deliver",
-    "commit", "publish",
-    "game-session", "register", "launch", "issuer", "assignment", "ingress", "walk",
+    "account-and-design", "signer", "creator", "creator-terms", "players", "tenant", "draft", "target", "owners",
+    "deliver", "commit", "publish",
+    "game-session", "register", "launch", "issuer", "ingress", "join", "assignment", "walk",
 )
 # A started step of these cannot be repeated. Its own read-back decides, or the tool stops.
 _ONCE = {"keys", "cluster", "migration", "databases"}
@@ -235,7 +235,7 @@ class FirstWalkInstall:
             game_session=game_session, sleep=self._sleep, out=self._out).establish()
 
     def step_creator(self):
-        return {"accountId": self.operators.create_creator()}
+        return {"accountId": self.operators.register_person("creator")}
 
     def _creator(self):
         return self.journal.receipt("creator")["accountId"]
@@ -249,6 +249,10 @@ class FirstWalkInstall:
         require(self.options.accept_creator_terms,
                 "Read the terms above. If you accept them and the statement is true, repeat with --accept-creator-terms")
         return self.operators.accept_creator_terms(terms)
+
+    def step_players(self):
+        """People who play. A creator's own membership never allows play (ADR 0025), so each is a separate account."""
+        return {person: self.operators.register_person(person) for person in layout.PLAYERS}
 
     def step_tenant(self):
         self.refresh_coordination()
@@ -350,23 +354,39 @@ SELECT json_build_object(
         require(found["realm"] is not None and len(found["realm"]) == 1, "Expected exactly one launched realm")
         return {"playableStateNamespaceId": found["realm"][0]}
 
-    def step_assignment(self):
-        self.ensure_registered()
-        return self.operators.assign_character()
-
     def step_ingress(self):
         """Starting anything revokes, so the installation is observed and registered again afterwards."""
         self.cluster.start(*layout.INGRESS)
         return self.ensure_registered()
 
+    def step_join(self):
+        """Each player joins as any player would. A second JOIN returns the membership unchanged."""
+        self.ensure_registered()
+        for person in layout.PLAYERS:
+            join_world(self.cluster, self.keys, person)
+        return {"joined": list(layout.PLAYERS)}
+
+    def step_assignment(self):
+        """The creator orders one character for each player; only a joined player can receive one."""
+        self.ensure_registered()
+        players = self.journal.receipt("players")
+        try:
+            return {person: self.operators.assign_character(person, players[person]) for person in layout.PLAYERS}
+        except owners.PlayerNotEligible as refused:
+            # Nothing was ordered, so the retained operation stays usable after another JOIN.
+            self.journal.attempt("join")
+            raise RuntimeError(f"{refused}. Nothing was ordered. "
+                               "Run the same command again: the players join first") from None
+
     def step_walk(self):
         self.ensure_registered()
         done = (self.folder / "walked").exists()
         tenant = decode_initial_draft_receipt(self._receipt())["tenantId"]
-        grant = {"accountId": self._creator(), "tenantId": tenant,
-                 "playableStateNamespaceId": self.journal.receipt("issuer")["playableStateNamespaceId"]}
+        realm = self.journal.receipt("issuer")["playableStateNamespaceId"]
+        grants = [{"accountId": account, "tenantId": tenant, "playableStateNamespaceId": realm}
+                  for account in self.journal.receipt("players").values()]
         (self.folder / "walked").touch(mode=0o600)
-        with serve_initial_account(self.cluster, self.keys, self.operators, self.journal, grant):
+        with serve_initial_account(self.cluster, self.keys, self.operators, self.journal, grants):
             return {"sessions": walking_proof(self.cluster, self.keys, self.restart_services, first_walk=not done)}
 
     # Operator commands
@@ -491,7 +511,7 @@ def main(argv=None):
                 require(tool.journal.state("cluster") == "DONE" or options.kind, "The first run needs --kind")
                 tool.install(options.until)
             elif options.command == "walk":
-                require(tool.journal.state("ingress") == "DONE", "Finish the installation first")
+                require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
                 tool.install()
             elif options.command == "restart-services":
                 require(tool.journal.state("ingress") == "DONE", "Finish the installation first")

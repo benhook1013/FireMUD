@@ -24,13 +24,16 @@ _STATE = {1: ("present", int), 2: ("registration", _REGISTRATION), 3: ("revoked"
 _TERMS = {2: ("accountId", str), 3: ("creatorPartyId", str), 4: ("termsVersionId", str), 5: ("documentDigest", str),
           6: ("document", bytes), 7: ("operatorLegalIdentity", str), 8: ("operatorIdentityVersion", int),
           9: ("adultStatement", str), 10: ("adultStatementDigest", str)}
-CREATOR_EMAIL = "creator@playable-dev.invalid"
-CREATOR_NAME = "firstwalkcreator"
 _DRAFT_NOT_APPLIED = 1
+_PLAYER_NOT_ELIGIBLE = 1
 
 
 class NotApplied(OutcomeUnknown):
     """FAILED_PRECONDITION. Only a method that defines it as a final refusal may treat it as one."""
+
+
+class PlayerNotEligible(RuntimeError):
+    """Account ordered nothing: this player has not joined the world or may not play in it."""
 
 
 class Refused(RuntimeError):
@@ -102,21 +105,27 @@ class Operators:
     def revoke(self, revision, artifact_digest):
         return self._world("RevokeFirstWalkInstallation", message((1, revision), (2, artifact_digest)))
 
-    # Account: the human creator's phases
+    # Account: the people of this installation, then the human creator's phases
 
-    def create_creator(self):
+    def register_person(self, person):
         """Account's own registration. The same operation ID with the same details is its exact retry."""
-        operation = self.journal.operation("creator")
-        answer = fields(self._call(layout.ACCOUNT, f"{_ACCOUNT}/RegisterFirstHuman", message(
-            (1, 1), (2, operation), (3, CREATOR_NAME), (4, CREATOR_EMAIL), (5, self.keys.password("creator")))),
-            {1: ("schemaVersion", int), 2: ("operation", str), 3: ("accountId", str)})
+        operation = self.journal.operation(person)
+        name, email = layout.PEOPLE[person]
+        try:
+            answer = fields(self._call(layout.ACCOUNT, f"{_ACCOUNT}/RegisterHuman", message(
+                (1, 1), (2, operation), (3, name), (4, email), (5, self.keys.password(person)))),
+                {1: ("schemaVersion", int), 2: ("operation", str), 3: ("accountId", str)})
+        except NotApplied:
+            raise RuntimeError(f"Account did not register the {person}: the name or address is taken, or the "
+                               "installation already has its eight accounts") from None
         require(answer["schemaVersion"] == 1 and answer["operation"] == operation,
                 "Account answered another registration")
         return exact_uuid(answer["accountId"])
 
     def _primary(self):
         """A new sign-in for each call. The owner issues its own short credential and keeps it."""
-        return message((1, str(uuid4())), (2, str(uuid4())), (3, CREATOR_EMAIL), (4, self.keys.password("creator")))
+        return message((1, str(uuid4())), (2, str(uuid4())), (3, layout.PEOPLE["creator"][1]),
+                       (4, self.keys.password("creator")))
 
     def _phase(self, method, *body, reply, timeout=180):
         raw = self._call(layout.ACCOUNT, f"{_ACCOUNT}/{method}", message((1, 1), (2, self._primary()), *body),
@@ -230,41 +239,49 @@ class Operators:
         return {"operation": operation, "receiptDigest": answer["receiptDigest"],
                 "issuerAnchorDigest": answer["issuerAnchorDigest"], "issuerLiveEpoch": answer["issuerLiveEpoch"]}
 
-    # The preseeded character: Account holds the human's order, Game Session carries it out
+    # The preseeded character: Account holds the creator's order for a player, Game Session carries it out
 
-    def assign_character(self):
-        operation = self.journal.operation("assignment")
+    def assign_character(self, person, player_account_id):
+        """The creator signs in and orders; the named player, who has joined, receives."""
+        retained = f"assignment-{person}"
+        operation = self.journal.operation(retained)
         try:
-            found = self._assignment("ReadPreseededReceipt", message((1, 1), (2, operation)))
+            found = self._assignment(retained, "ReadPreseededReceipt", message((1, 1), (2, operation)))
         except OutcomeUnknown:
             # Nothing is settled yet. Repeating the order never renews or duplicates it.
-            found = self._assignment("AssignPreseeded", message(
-                (1, 1), (2, operation), (3, layout.CHARACTER_CHOICE), (4, CREATOR_EMAIL),
-                (5, self.keys.password("creator"))))
+            found = self._assignment(retained, "AssignPreseeded", message(
+                (1, 1), (2, operation), (3, layout.CHARACTER_CHOICE), (4, layout.PEOPLE["creator"][1]),
+                (5, self.keys.password("creator")), (6, exact_uuid(player_account_id))))
         if found["outcome"] != "COMMITTED":
             require(found["outcome"] == "HELD", f"Account ended the assignment as {found['outcome']}")
             done = fields(self._call(
                 layout.GAME_SESSION, f"{_ASSIGNMENT}/AssignPreseededOperation", message((1, 1), (2, operation)),
                 timeout=120, port=layout.ASSIGNMENT_OPERATOR_PORT,
             ), {1: ("schemaVersion", int), 2: ("operation", str), 3: ("receipt", bytes), 4: ("receiptDigest", str)})
-            found = self._assignment("ReadPreseededReceipt", message((1, 1), (2, operation)))
+            found = self._assignment(retained, "ReadPreseededReceipt", message((1, 1), (2, operation)))
             require(done["operation"] == operation and done["receiptDigest"] == found.get("receiptDigest")
                     and found["outcome"] == "COMMITTED", "Account and Game Session disagree about the assignment")
         return {"operation": operation, "receiptDigest": found["receiptDigest"]}
 
-    def _assignment(self, method, request):
+    def _assignment(self, retained, method, request):
         try:
             answer = fields(self._call(layout.ACCOUNT, f"{_ACCOUNT}/{method}", request, timeout=120), {
                 1: ("schemaVersion", int), 2: ("operation", str), 3: ("outcome", str), 4: ("receipt", bytes),
-                5: ("receiptDigest", str)})
+                5: ("receiptDigest", str), 6: ("refusal", int)})
         except NotApplied:
             if method != "AssignPreseeded":
                 raise
-            self.journal.replace_operation("assignment")
+            self.journal.replace_operation(retained)
             raise RuntimeError("The character was not assigned, and that order never will be. "
                                "Run the same command again: it uses a new operation") from None
-        require(answer["schemaVersion"] == 1 and answer["operation"] == self.journal.operation("assignment"),
+        require(answer.get("schemaVersion") == 1 and answer.get("operation") == self.journal.operation(retained),
                 "Account answered another assignment")
+        if method == "AssignPreseeded" and answer.get("refusal") == _PLAYER_NOT_ELIGIBLE and set(answer) == {
+                "schemaVersion", "operation", "refusal"}:
+            raise PlayerNotEligible("The player has not joined the world or may not play in it")
+        # A reply with neither an outcome nor that refusal, or with both, proves nothing about the order.
+        if "refusal" in answer or "outcome" not in answer:
+            raise OutcomeUnknown("Account did not say what became of the assignment; run the same command again")
         return answer
 
 
