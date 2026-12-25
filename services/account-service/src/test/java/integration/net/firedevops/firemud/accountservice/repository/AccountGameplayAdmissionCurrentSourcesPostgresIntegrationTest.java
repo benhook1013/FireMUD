@@ -3703,7 +3703,8 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               generations,
               authorityOutbox,
               sourceEvidence,
-              operations);
+              operations,
+              tenantAuthorityEvents);
       var providers = new org.springframework.beans.factory.support.StaticListableBeanFactory();
       providers.addBean(
           "controlledCreatorSource",
