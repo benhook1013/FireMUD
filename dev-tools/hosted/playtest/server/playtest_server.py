@@ -38,6 +38,7 @@ _IMAGE = re.compile(re.escape(REGISTRY) + r"/([a-z0-9-]+)@sha256:[0-9a-f]{64}")
 _FREE_BYTES = 8 * 1024 ** 3
 _BACKUP_SECONDS = 24 * 3600
 _RETRY_SECONDS = 3600
+_BUSY_SECONDS = 24 * 3600
 _KEEP_LOCAL, _KEEP_REMOTE = 1, 14
 
 # What the install tool's exit codes mean for `update`.
@@ -146,7 +147,23 @@ class Server:
                    user=self.uid, group=self.gid, extra_groups=[self.docker_gid]).returncode
 
     def playing(self):
-        """Connections that the front holds open to the game."""
+        """Whether to wait for the people connected now.
+
+        A connection needs no sign-in, so a stranger could hold one open for ever. After a day in which
+        somebody was connected at every look, updates and backups go ahead anyway.
+        """
+        connected, since = self.connections(), self.state.get("busySince")
+        if not connected:
+            if since is not None:
+                self.save(busySince=None)
+            return False
+        if since is None:
+            since = self.now()
+            self.save(busySince=since)
+        return self.now() - since < _BUSY_SECONDS
+
+    @staticmethod
+    def connections():
         connections = output(["ss", "-Htn", "state", "established",
                               f"( sport = :{TELNET_PORT} or sport = :{GATEWAY_PORT} )"])
         return len(connections.splitlines())

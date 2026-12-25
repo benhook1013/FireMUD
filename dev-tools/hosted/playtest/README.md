@@ -7,7 +7,7 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 ## How it works
 
 1. GitHub: after a `develop` commit's images pass Smoke, [`publish-release.sh`](publish-release.sh) publishes `firemud-playable-release:develop`, which names the exact image digests for that commit.
-2. Server: every ten minutes a timer runs [`playtest_server.py tick`](server/playtest_server.py). It takes the daily backup, hands over a renewed certificate and installs a newer release. Each closes the game for some minutes, so each waits until nobody is connected.
+2. Server: every ten minutes a timer runs [`playtest_server.py tick`](server/playtest_server.py). It takes the daily backup, hands over a renewed certificate and installs a newer release. Each closes the game for some minutes, so each waits until nobody is connected, for at most a day: a connection needs no sign-in, so a stranger could otherwise hold one open for ever.
 3. Entrance: [HAProxy](server/haproxy.cfg) is the only way in. It lets through Telnet over TLS on port 32016 and, for browsers, the `/play` page and the few paths that page uses. Registration, password reset, every other API path and everything private are refused.
 
 | What happens during an update | Result |
@@ -26,6 +26,11 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 - Each version's checkout belongs to root, so the game can't change the code that runs next. A release is accepted only if its commit is on `develop` and newer than the installed one.
 - Only the accounts that the install tool made can sign in.
 - Kubernetes hides browser visitors' addresses on this server, so the limit on sign-ins (60 a minute) counts all browsers together. Someone hammering it can keep others from signing in on the page, but not on Telnet, where limits count per address.
+
+**Before anyone but the owner gets an account**, two things in the game need fixing:
+
+- The page's sign-in (`player-bootstrap`) has no limit on wrong passwords of its own and answers faster for an unknown name. The install tool's accounts have long random passwords, so this doesn't let anyone in today. It would matter for passwords that people choose.
+- TCP Proxy sees every Telnet player as this server, and Account counts wrong passwords in fixed 15-minute windows. Twenty from anyone stop all Telnet sign-ins until the window ends, and five on one name stop that name; the install tool's names are in this repository. A stranger can't get in this way, but can keep Telnet sign-ins closed for as long as they keep trying. The page still works then, and people already playing aren't affected.
 
 ## Backups
 
@@ -65,4 +70,5 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only after the se
    `dockerGid` is the number from `getent group docker`. Make the backup key with `age-keygen` on another computer and keep it in two places.
 6. Run `playtest_server.py prepare` with the two variables from `firemud-playtest-tick.service`. It prints the release's folder. As `firemud`, install the game from its `checkout` with that `release.json`, the creator terms and the folder `/var/lib/firemud-playtest/world`.
 7. Run `playtest_server.py adopt <commit>`, then `systemctl enable --now firemud-playtest firemud-playtest-web`. Sign in and walk through an SSH tunnel.
-8. **Opens it to the internet:** `kubectl apply -f front.yaml`, wait for the certificate, start HAProxy, then `systemctl enable --now firemud-playtest-tick.timer`. The first run hands the certificate to the game.
+8. Check that `sshd -T` shows `passwordauthentication no`, and from another machine that only ports 22, 80, 443 and 32016 answer.
+9. **Opens it to the internet:** `kubectl apply -f front.yaml`, wait for the certificate, start HAProxy, then `systemctl enable --now firemud-playtest-tick.timer`. The first run hands the certificate to the game.

@@ -153,6 +153,18 @@ class Tick(unittest.TestCase):
         self.server.tick()
         self.assertEqual([], self.calls)
 
+    def test_a_stranger_who_stays_connected_cannot_hold_up_updates_for_ever(self):
+        self.publish(self.commits[1])
+        self.players = 1
+        for _ in range(2):
+            self.server.tick()
+            self.clock += 12 * 3600
+            self.server = self.new_server()
+        self.assertNotIn(self.stop, self.calls)
+        with mock.patch.object(playtest.Server, "send_backup"):
+            self.server.tick()
+        self.assertEqual((self.commits[1],) * 2, self.installed())
+
     def test_a_version_that_needs_a_new_world_leaves_the_old_one_open_and_backed_up(self):
         self.publish(self.commits[1])
         self.codes["update"] = 10
