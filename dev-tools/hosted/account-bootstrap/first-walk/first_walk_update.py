@@ -70,8 +70,7 @@ def update(tool, release):
         tool.open_browser()
         tool.ensure_registered()
         tool.out("update: logging both players in, without moving them")
-        with tool.answering() as attestor:
-            still_there(tool.cluster, tool.keys, playing=attestor.play)
+        still_there(tool.cluster, tool.keys, tool.answering, out=tool.out)
         require(positions(tool.cluster) == where, "A character is not where it was before the update")
     except Exception as failure:  # noqa: BLE001 -- every failure puts the old version back
         # The command inside a failed call may hold private input, so only this tool's own words are shown.

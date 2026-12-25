@@ -189,17 +189,21 @@ def round_trip(player, person, password, *, expected=None, playing=nullcontext, 
     return {"transport": player.transport, "player": person, "rooms": visited}
 
 
-def still_there(cluster, keys, *, telnet=telnet_player, playing=nullcontext, tries=4, sleep=time.sleep):
-    """Every player can log in, play and look around. Nobody moves."""
+def still_there(cluster, keys, answering, *, out=print, telnet=telnet_player, tries=4, sleep=time.sleep):
+    """Every player can log in, play and look around. Nobody moves.
+
+    A refused PLAY ends its check window for good, so each try gets an INITIAL signer of its own.
+    """
     for person in layout.PLAYERS:
         for left in reversed(range(tries)):
             try:
-                with telnet(cluster, keys) as player:
-                    player.enter(person, keys.password(person), playing)
+                with answering() as attestor, telnet(cluster, keys) as player:
+                    player.enter(person, keys.password(person), attestor.play)
                     player.look()
                     player.leave()
                 break
-            except (RuntimeError, OSError):
+            except (RuntimeError, OSError) as failure:
+                out(f"The {person} could not play yet: {failure}")
                 # The stopped Game Session's hold on the region ends by itself, and PLAY is refused until then.
                 if not left:
                     raise
