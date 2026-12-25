@@ -72,26 +72,26 @@ final class AccountDevHumanOperatorRpcRegistration {
             TlsServerCredentials.ClientAuth.REQUIRE,
             policy,
             MAX_REQUEST_BYTES);
-    var gate =
-        new AccountDevOperatorInvocation(
-            Set.of(
-                DevHumanAuthoringOperatorServiceGrpc.getReadCreatorTermsMethod()
-                    .getFullMethodName(),
-                DevHumanAuthoringOperatorServiceGrpc.getAcceptCreatorTermsMethod()
-                    .getFullMethodName(),
-                DevHumanAuthoringOperatorServiceGrpc.getCreateTenantMethod().getFullMethodName(),
-                DevHumanAuthoringOperatorServiceGrpc.getCreateInitialDraftMethod()
-                    .getFullMethodName(),
-                DevHumanAuthoringOperatorServiceGrpc.getDeliverInitialDraftSourceMethod()
-                    .getFullMethodName(),
-                DevHumanAuthoringOperatorServiceGrpc.getPrepareReviewedDraftMethod()
-                    .getFullMethodName(),
-                DevHumanAuthoringOperatorServiceGrpc.getCommitReviewedDraftMethod()
-                    .getFullMethodName(),
-                DevHumanAuthoringOperatorServiceGrpc.getPublishCommittedDraftMethod()
-                    .getFullMethodName()));
+    var gate = gate();
     factory.addService(ServerInterceptors.interceptForward(service, gate));
     return factory.createServer();
+  }
+
+  /** Admits only the exact operator, and only to these methods. */
+  static AccountDevOperatorInvocation gate() {
+    return new AccountDevOperatorInvocation(
+        Set.of(
+            DevHumanAuthoringOperatorServiceGrpc.getReadCreatorTermsMethod().getFullMethodName(),
+            DevHumanAuthoringOperatorServiceGrpc.getAcceptCreatorTermsMethod().getFullMethodName(),
+            DevHumanAuthoringOperatorServiceGrpc.getCreateTenantMethod().getFullMethodName(),
+            DevHumanAuthoringOperatorServiceGrpc.getCreateInitialDraftMethod().getFullMethodName(),
+            DevHumanAuthoringOperatorServiceGrpc.getDeliverInitialDraftSourceMethod()
+                .getFullMethodName(),
+            DevHumanAuthoringOperatorServiceGrpc.getPrepareReviewedDraftMethod()
+                .getFullMethodName(),
+            DevHumanAuthoringOperatorServiceGrpc.getCommitReviewedDraftMethod().getFullMethodName(),
+            DevHumanAuthoringOperatorServiceGrpc.getPublishCommittedDraftMethod()
+                .getFullMethodName()));
   }
 
   static final class OperatorService
