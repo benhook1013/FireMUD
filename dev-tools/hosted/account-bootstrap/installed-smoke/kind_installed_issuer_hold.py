@@ -267,7 +267,7 @@ def seal_issuer_hold(endpoint, *, read_current, run, namespace, capability, layo
     require_current()
     hold = KindInstallationHold(
         contents, digest, require_current, diagnostic_scope="issuer", window=window,
-        require_local_current=None if window is None else endpoint.require_current,
+        require_local_current=None if window is None else bind_post_open_owner_read(endpoint.require_current),
     )
     if witness_path is None:
         return hold

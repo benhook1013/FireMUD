@@ -30,9 +30,13 @@ images=$scratch/images.db
 cat > "$scratch/docker" <<'EOF'
 #!/usr/bin/env bash
 # fake: "image inspect REF --format ..." prints "ID SOURCE" from images.db
-[[ $1 == --host && $2 == unix:///var/run/docker.sock &&
-   ${DOCKER_HOST:-} == unix:///var/run/docker.sock && ! -v DOCKER_CONTEXT ]] || exit 25
-shift 2
+[[ ${DOCKER_HOST:-} == unix:///var/run/docker.sock && ! -v DOCKER_CONTEXT ]] || exit 25
+if [[ ${FAKE_KIND_DOCKER:-} == 1 ]]; then
+    [[ $1 == ps ]] || exit 25
+else
+    [[ $1 == --host && $2 == unix:///var/run/docker.sock ]] || exit 25
+    shift 2
+fi
 if [[ $1 == ps ]]; then
     [[ ${FAKE_DOCKER_PS_FAIL:-} != 1 ]] || exit 42
     if [[ -n ${FAKE_DOCKER_PS_NAMES:-} ]]; then printf '%s\n' "$FAKE_DOCKER_PS_NAMES"; fi
@@ -130,6 +134,13 @@ cat > "$FIREMUD_PLAY_TOOLS/python-3.15.3/bin/python" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 shift # Python script path
+if [[ -n ${FAKE_DOCKER_CHILD_LOG:-} ]]; then
+    # The native Python caller passes the fixed option; Kind uses the fixed
+    # environment and resolves "docker" from PATH.
+    docker --host unix:///var/run/docker.sock ps >/dev/null || exit 26
+    FAKE_KIND_DOCKER=1 docker ps >/dev/null || exit 27
+    printf '%s\n' "$1" >> "$FAKE_DOCKER_CHILD_LOG"
+fi
 if [[ -n ${FAKE_RUNTIME_SESSION_LOG:-} ]]; then
     python3 dev-tools/validation/gradle-run-supervisor.py --verify-resource-session
     printf '%s %s\n' "$1" "$FIREMUD_LOCAL_RESOURCE_SESSION_OWNER" >> "$FAKE_RUNTIME_SESSION_LOG"
@@ -377,5 +388,29 @@ build_dir "$scratch/owned-run"
     [[ -s $boundary/telnet/positive-telnet-player-receipt.json ]]
     grep -Fxq "$boundary/telnet" "$FAKE_CLEANUPS"
 )
+
+# The selected executable need not be named docker or be on PATH. Prevent
+# accidental use of any real daemon even when testing the old implementation.
+cp "$scratch/docker" "$scratch/selected-docker"
+mkdir -p "$scratch/unselected-bin"
+cat > "$scratch/unselected-bin/docker" <<'EOF'
+#!/usr/bin/env bash
+exit 29
+EOF
+chmod +x "$scratch/unselected-bin/docker"
+build_dir "$scratch/docker-child"
+mkdir -m 700 "$scratch/docker-child/telnet"
+touch "$scratch/docker-child/telnet/disposed"
+(
+    cd "$repo"
+    PATH="$scratch/unselected-bin:$PATH" \
+        FIREMUD_PLAY_DOCKER="$scratch/selected-docker --host unix:///var/run/docker.sock" \
+        DOCKER_HOST=tcp://remote.invalid:2375 DOCKER_CONTEXT=remote \
+        FAKE_DOCKER_CHILD_LOG="$scratch/docker-child-calls" \
+        bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh run "$scratch/docker-child" websocket
+)
+[[ $(paste -sd ' ' "$scratch/docker-child-calls") == "--verify-cleanup --repo --verify-cleanup" ]]
+[[ -s $scratch/docker-child/websocket/positive-websocket-player-receipt.json ]]
+[[ -z $(find "$scratch/docker-child" -maxdepth 1 -name ".docker-path.*" -print) ]]
 
 echo "play-proof checks passed"
