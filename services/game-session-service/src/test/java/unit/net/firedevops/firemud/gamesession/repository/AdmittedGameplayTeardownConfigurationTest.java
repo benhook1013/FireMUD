@@ -1,8 +1,8 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -10,6 +10,7 @@ import io.lettuce.core.RedisClient;
 import java.time.Clock;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import org.jooq.DSLContext;
@@ -69,16 +70,22 @@ class AdmittedGameplayTeardownConfigurationTest {
   @Test
   void aSlowSweepNeverBlocksItsSchedulerNorOverlapsItself() throws Exception {
     var owner = mock(CanonicalGameplayAdmittedTeardownOwner.class);
+    var entered = new CountDownLatch(1);
     var release = new CountDownLatch(1);
     when(owner.resumeUnfinished())
         .thenAnswer(call -> {
+          entered.countDown();
           release.await();
           return 0;
         });
     var sweep = new AdmittedGameplayTeardownConfiguration.Sweep(owner);
-    sweep.start();
-    sweep.start();
-    verify(owner, timeout(5_000).times(1)).resumeUnfinished();
-    release.countDown();
+    try {
+      sweep.start();
+      assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+      sweep.start();
+      verify(owner, after(200).times(1)).resumeUnfinished();
+    } finally {
+      release.countDown();
+    }
   }
 }

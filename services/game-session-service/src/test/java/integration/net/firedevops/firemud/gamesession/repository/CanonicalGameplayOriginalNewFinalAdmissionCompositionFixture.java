@@ -804,6 +804,16 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         != null;
   }
 
+  /** Whether a region handoff can still read this settled attempt as retained topology. */
+  public boolean isSettledRegionTopologyReadable(UUID transitionId) {
+    var inventory = new CanonicalGameplayBindingInventoryRepository(binding.dsl());
+    var pinned = inventory.readRegionTransferOriginal(transitionId, null).topologyCandidate();
+    return inventory
+        .readRegionTransferAbortedSource(pinned.candidate())
+        .candidate()
+        .equals(pinned.candidate());
+  }
+
   /** The current Account members and region bindings, for exact index assertions. */
   public Set<String> servingIndexImage() {
     var commands = administration.sync();
