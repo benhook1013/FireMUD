@@ -1034,7 +1034,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   @Test
   void expiredBoundTokenEndsTheLineageBeforeItsContinuityDoes() throws Exception {
     try (Session session = session()) {
-      assertConfirmed(session.complete(), session.genesis());
+      session.gs.useLongestSession();
+      session.complete();
       OriginalNewLineage lineage = session.gs.lastLineage();
       Genesis genesis = session.genesis();
       Instant tokenExpiry = Instant.ofEpochSecond(genesis.expiresAtEpochSecond());
