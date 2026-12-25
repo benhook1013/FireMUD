@@ -283,6 +283,23 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
     }
   }
 
+  @Test
+  void aConfiguredShorterLifetimeIsUsedAndOneOverTheLimitIsRefused() throws Exception {
+    try (var stack = new Stack(Clock.systemUTC())) {
+      stack.readiness("OPEN", FENCE);
+
+      var token = stack.issuer(Clock.systemUTC(), 10_000L).issue(stack.scope, "short");
+
+      assertThat(
+              Duration.between(Instant.parse(token.issuedAt()), Instant.parse(token.expiresAt())))
+          .isEqualTo(Duration.ofSeconds(10));
+      for (long refused : new long[] {0L, 999L, 30_001L}) {
+        assertThatThrownBy(() -> stack.issuer(Clock.systemUTC(), refused))
+            .isInstanceOf(IllegalArgumentException.class);
+      }
+    }
+  }
+
   private static void assertRefused(Stack stack, String requestId, String code) {
     assertThatThrownBy(() -> stack.issuer.issue(stack.scope, requestId))
         .isInstanceOfSatisfying(
@@ -383,6 +400,10 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
     }
 
     private AccountConnectTokenIssuanceOwner issuer(Clock clock) {
+      return issuer(clock, 30_000L);
+    }
+
+    private AccountConnectTokenIssuanceOwner issuer(Clock clock, long lifetimeMs) {
       return new AccountConnectTokenIssuanceOwner(
           sources.accounts,
           tokens,
@@ -393,6 +414,7 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
           cryptography,
           new AccountConnectTokenReplayReadiness(() -> client.connect(ByteArrayCodec.INSTANCE)),
           sources.manager,
+          lifetimeMs,
           clock);
     }
 

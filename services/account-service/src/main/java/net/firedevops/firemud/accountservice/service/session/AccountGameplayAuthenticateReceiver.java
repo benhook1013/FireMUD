@@ -303,6 +303,10 @@ public final class AccountGameplayAuthenticateReceiver {
           "INVALID_ARGUMENT",
           "Canonical LOGIN request and source context are required");
       return;
+    } catch (RuntimeException failure) {
+      // The browser LOGIN has already read its Account by now.
+      failStorage(responseObserver, failure);
+      return;
     }
 
     AuthenticateResponse response;
@@ -367,12 +371,7 @@ public final class AccountGameplayAuthenticateReceiver {
           "Canonical LOGIN authority is unavailable");
       return;
     } catch (DataAccessException failure) {
-      boolean connectionFailure = hasConnectionFailure(failure);
-      fail(
-          responseObserver,
-          connectionFailure ? Status.UNAVAILABLE : Status.INTERNAL,
-          connectionFailure ? AuthenticationErrorCodes.UNAVAILABLE : "INTERNAL",
-          "Canonical LOGIN owner evidence could not be produced");
+      failStorage(responseObserver, failure);
       return;
     } catch (RuntimeException failure) {
       fail(responseObserver, Status.INTERNAL, "INTERNAL", "Canonical LOGIN failed");
@@ -439,6 +438,15 @@ public final class AccountGameplayAuthenticateReceiver {
                 .addDetails(
                     Any.pack(ErrorDetail.newBuilder().setCode(code).setMessage(message).build()))
                 .build()));
+  }
+
+  private static void failStorage(StreamObserver<?> responseObserver, RuntimeException failure) {
+    boolean connectionFailure = hasConnectionFailure(failure);
+    fail(
+        responseObserver,
+        connectionFailure ? Status.UNAVAILABLE : Status.INTERNAL,
+        connectionFailure ? AuthenticationErrorCodes.UNAVAILABLE : "INTERNAL",
+        "Canonical LOGIN owner evidence could not be produced");
   }
 
   private static boolean hasConnectionFailure(Throwable failure) {

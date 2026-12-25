@@ -21,6 +21,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
@@ -61,7 +62,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.core.annotation.AnnotatedElementUtils;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.CannotCreateTransactionException;
 
 /** Controlled peer/owner fixture proof; no authenticated transport or issuer-custody claim. */
 class AccountGameplayAuthenticateReceiverTest {
@@ -336,6 +339,67 @@ class AccountGameplayAuthenticateReceiverTest {
         Status.Code.PERMISSION_DENIED,
         "PERMISSION_DENIED");
     verifyNoInteractions(owner, verifier, logins);
+  }
+
+  @Test
+  void browserLoginUsesItsConnectTokenInsteadOfThePassword() {
+    var logins = mock(AccountConnectTokenLoginVerifier.class);
+    var connect = mock(AccountGameplayCanonicalLoginOwner.CredentialVerifier.class);
+    var result = result();
+    when(logins.email(ACCOUNT_ID)).thenReturn(Optional.of("player@example.com"));
+    when(logins.forLogin(REQUEST_ID, ACCOUNT_ID, TOKEN_JTI)).thenReturn(connect);
+    when(owner.authenticate(any(), eq(WORKLOAD), eq(connect))).thenReturn(result);
+
+    var observed = call(browser(logins), WORKLOAD, browserLogin());
+
+    assertThat(observed.failure).isNull();
+    assertThat(observed.completed).isTrue();
+    assertThat(observed.responses).hasSize(1);
+    assertThat(observed.responses.getFirst().hasError()).isFalse();
+    assertThat(observed.responses.getFirst().getAccountId()).isEqualTo(ACCOUNT_ID.toString());
+    var captured = ArgumentCaptor.forClass(CanonicalGameplayLoginRequest.class);
+    verify(owner).authenticate(captured.capture(), eq(WORKLOAD), eq(connect));
+    assertThat(captured.getValue().sourceContext().transportClass()).isEqualTo("first_party_web");
+    assertThat(captured.getValue().credential().equals(TOKEN_JTI.toString())).isTrue();
+    verifyNoInteractions(verifier);
+  }
+
+  @Test
+  void browserLoginReportsAFailedAccountReadLikeAnyOtherStorageFailure() {
+    var logins = mock(AccountConnectTokenLoginVerifier.class);
+    var disconnected = new SQLException("private-secret", "08006");
+    when(logins.email(ACCOUNT_ID))
+        .thenThrow(new DataAccessResourceFailureException("private-secret", disconnected))
+        .thenThrow(new CannotCreateTransactionException("private-secret", disconnected))
+        .thenThrow(new IllegalStateException("private-secret"));
+    for (int attempt = 0; attempt < 2; attempt++) {
+      assertFailure(
+          call(browser(logins), WORKLOAD, browserLogin()),
+          Status.Code.UNAVAILABLE,
+          AuthenticationErrorCodes.UNAVAILABLE);
+    }
+    assertFailure(
+        call(browser(logins), WORKLOAD, browserLogin()), Status.Code.INTERNAL, "INTERNAL");
+    verifyNoInteractions(owner, verifier);
+  }
+
+  private AccountGameplayAuthenticateReceiver browser(AccountConnectTokenLoginVerifier logins) {
+    return new AccountGameplayAuthenticateReceiver(owner, verifier, "test", null, null, logins);
+  }
+
+  private static AuthenticateRequest browserLogin() {
+    return request()
+        .clearEmail()
+        .clearPassword()
+        .setSourceContext(
+            source()
+                .setTransportClass(
+                    GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_FIRST_PARTY_WEB))
+        .setConnectLogin(
+            FirstPartyConnectLogin.newBuilder()
+                .setAccountId(ACCOUNT_ID.toString())
+                .setConnectTokenJti(TOKEN_JTI.toString()))
+        .build();
   }
 
   @Test
