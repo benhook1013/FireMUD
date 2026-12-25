@@ -17,6 +17,7 @@ import java.util.function.Function;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.runtime.RuntimeLoggingContext;
 import net.firedevops.firemud.springcloudgateway.config.GameplayWebSocketBridgeProperties;
+import net.firedevops.firemud.springcloudgateway.filter.GameplayHandshakeFilter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
@@ -100,6 +101,12 @@ public class GameplayWebSocketBridgeHandler implements WebSocketHandler, SmartLi
       GameplayWebSocketBridgeProperties properties,
       RuntimeIdentity runtimeIdentity) {
     this(client, properties, runtimeIdentity, GameplayWebSocketObservability.disabled());
+  }
+
+  /** A browser drops the connection when nothing it offered is selected. */
+  @Override
+  public List<String> getSubProtocols() {
+    return List.of(GameplayHandshakeFilter.PLAY_SUB_PROTOCOL);
   }
 
   @Override
