@@ -370,7 +370,8 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
         ascii(
             CanonicalGameplayRegionRedisKeys.pendingMovement(
                 identity.tenantId(), identity.gameInstanceId(), identity.regionId()));
-    assertThat(admin.exists(marker)).isEqualTo(point == Interrupted.BEFORE_THE_MARKER ? 0 : 1);
+    assertThat(admin.exists(new byte[][] {marker}))
+        .isEqualTo(point == Interrupted.BEFORE_THE_MARKER ? 0 : 1);
     return command;
   }
 
@@ -479,7 +480,7 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
       awaitOutcome(queue("move north"), "APPLIED");
     }
     byte[] intact = admin.dump(meta);
-    admin.del(meta);
+    admin.del(new byte[][] {meta});
     if (lost == LostRedisData.LAST_TICK) admin.hset(meta, before);
     assertThatThrownBy(this::successor).isInstanceOf(IllegalStateException.class);
     var status = new CanonicalGameplayRegionRuntimeStatusRepository(fixture.dsl());
@@ -487,7 +488,7 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
         .isEqualTo(original.status.executorFence());
 
     // The same store with its data intact is taken over again.
-    admin.del(meta);
+    admin.del(new byte[][] {meta});
     admin.restore(meta, 0, intact);
     try (var executor = executor(successor(), () -> {})) {
       executor.start();
@@ -517,11 +518,11 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
       Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> !worldReceipts.isEmpty());
     }
     loseWorldAnswers.set(false);
-    admin.del(
+    var marker =
         ascii(
             CanonicalGameplayRegionRedisKeys.pendingMovement(
-                identity.tenantId(), identity.gameInstanceId(), identity.regionId())));
-    admin.del(meta);
+                identity.tenantId(), identity.gameInstanceId(), identity.regionId()));
+    assertThat(admin.del(new byte[][] {marker, meta})).isEqualTo(2);
     admin.hset(meta, before);
     var checks = new java.util.concurrent.atomic.AtomicInteger();
     try (var executor = executor(successor(), checks::incrementAndGet)) {
