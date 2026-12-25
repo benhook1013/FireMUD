@@ -30,6 +30,7 @@ final class OrdinaryFirstWalkBrowser implements AutoCloseable {
   private static final JsonMapper JSON = JsonMapper.builder().build();
   private final HttpClient client = HttpClient.newHttpClient();
   private final int port;
+
   /** Of the newest cookie; the page shows it with the cookie. */
   private String requestId;
 

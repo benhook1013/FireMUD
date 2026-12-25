@@ -126,6 +126,11 @@ class ConnectTokenReplayRedisIntegrationTest {
         new SimpleMeterRegistry());
   }
 
+  /** Every later test uses the readiness that the first one opened. */
+  private static void keepOpen(Readiness opened) {
+    open = opened;
+  }
+
   @Test
   @Order(1)
   void anEmptyRedisStartsQuarantinedAndOpensOnlyWhenItsWindowHasPassed() throws Exception {
@@ -140,7 +145,7 @@ class ConnectTokenReplayRedisIntegrationTest {
     Thread.sleep(Math.max(0L, started.quarantineUntilMillis() - System.currentTimeMillis()) + 500L);
     assertThatThrownBy(() -> owner.reopen(started.replayAdmissionFence() + 1, UUID.randomUUID()))
         .isInstanceOf(ReopenRefusedException.class);
-    open = owner.reopen(started.replayAdmissionFence(), UUID.randomUUID());
+    keepOpen(owner.reopen(started.replayAdmissionFence(), UUID.randomUUID()));
 
     assertThat(open.state()).isEqualTo(State.OPEN);
     assertThat(open.replayAdmissionFence()).isEqualTo(started.replayAdmissionFence());
