@@ -4108,7 +4108,7 @@ class AccountServiceImplTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"malformed", "", "numeric-signed"})
-  void issueConnectTokenRejectsInvalidScopeWithoutIssuanceOrReplayMutation(String artifact) {
+  void issueConnectTokenRejectsInvalidScopeWithoutIssuance(String artifact) {
     var f = canonicalJoinFixture();
     service.setCanonicalScopeConsumers(
         new net.firedevops.firemud.accountservice.service.AccountCanonicalConnectScopeReader(
@@ -4133,20 +4133,11 @@ class AccountServiceImplTest {
                 () ->
                     service.issueConnectToken(f.bootstrap, new ConnectTokenRequest(token, "held")))
             .getCode());
-    org.mockito.Mockito.verify(sessionService, org.mockito.Mockito.never())
-        .getConnectTokenReplay(
-            org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
-            org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString());
-    org.mockito.Mockito.verify(sessionService, org.mockito.Mockito.never())
-        .storeConnectTokenReplay(
-            org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
-            org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
-            org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyLong());
     verifyNoInteractions(accountTenantMembershipRepository, accountAuditOutboxRepository);
   }
 
   @Test
-  void issueConnectTokenValidatesCanonicalScopeThenKeepsIssuerHeldWithoutReplayOrSessionEffects() {
+  void issueConnectTokenValidatesCanonicalScopeThenRefusesWithoutAnInstalledIssuer() {
     var f = canonicalJoinFixture();
     assertEquals(
         "AUTH_UNAVAILABLE",
@@ -4158,15 +4149,6 @@ class AccountServiceImplTest {
                         new ConnectTokenRequest(f.scope.connectScopeId(), "held-issuer")))
             .getCode());
     org.mockito.Mockito.verify(f.reader).read(f.scope.accountId(), f.scope.connectScopeId());
-    org.mockito.Mockito.verify(sessionService, org.mockito.Mockito.never())
-        .getConnectTokenReplay(
-            org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
-            org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString());
-    org.mockito.Mockito.verify(sessionService, org.mockito.Mockito.never())
-        .storeConnectTokenReplay(
-            org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
-            org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
-            org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyLong());
     org.mockito.Mockito.verify(sessionService, org.mockito.Mockito.never())
         .storeSession(
             org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),

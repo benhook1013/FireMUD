@@ -36,7 +36,7 @@ public final class AccountPublicJwksReadGrpcService
     } catch (AccountPublicJwksReadWorkloadGuard.ReadDeniedException denied) {
       observer.onError(
           Status.PERMISSION_DENIED
-              .withDescription("Authorized Game Session workload required")
+              .withDescription("Authorized public JWKS reader workload required")
               .asRuntimeException());
     } catch (AccountPublicJwksReadCodec.InvalidFrameException invalid) {
       observer.onError(
