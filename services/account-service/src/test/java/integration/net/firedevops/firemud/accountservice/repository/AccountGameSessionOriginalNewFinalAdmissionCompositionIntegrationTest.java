@@ -1036,6 +1036,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               () -> session.gs.teardown(unreachable, CLOCK, false).end(first.transitionId()))
           .hasMessage("Redis script is not registered");
       assertThat(session.teardownState(first.transitionId())).isEqualTo("SETTLING");
+      assertThat(session.gs.isRegionTopologyReadable(first.transitionId())).isTrue();
       assertThat(receipts).isEmpty();
       assertThat(session.gs.physicalSession()).isNotNull().isNotEqualTo(served);
       assertThatThrownBy(session::complete).isInstanceOf(RuntimeException.class);
@@ -1049,6 +1050,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .isEqualTo(
               net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown.Outcome.ENDED);
       assertThat(session.teardownState(first.transitionId())).isEqualTo("TERMINAL");
+      // Players still in the region can be handed over while this ended admission is retained.
+      assertThat(session.gs.isRegionTopologyReadable(first.transitionId())).isTrue();
       assertThat(session.gs.servingIndexImage()).isEmpty();
       assertThat(resumed.resumeUnfinished()).isOne();
       assertThat(receipts).hasSize(2);

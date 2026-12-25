@@ -795,6 +795,14 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     }
   }
 
+  /** Whether a region handoff can still read this committed admission as retained topology. */
+  public boolean isRegionTopologyReadable(UUID transitionId) {
+    return new CanonicalGameplayBindingInventoryRepository(binding.dsl())
+            .readRegionTransferOriginal(transitionId, null)
+            .committedSource()
+        != null;
+  }
+
   /** The current Account members and region bindings, for exact index assertions. */
   public Set<String> servingIndexImage() {
     var commands = administration.sync();

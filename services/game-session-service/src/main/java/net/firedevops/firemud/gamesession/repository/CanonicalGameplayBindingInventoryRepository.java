@@ -1309,6 +1309,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
             entry,
             obligations.getFirst(),
             topologyOnly,
+            ended,
             accountControl,
             revision);
         CanonicalGameplayIssuerBindingLocalAcknowledgement issuerAcknowledgement =
@@ -3123,7 +3124,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
             loadAccountIndexObligations(transaction, transitionId, true).getFirst();
         boolean completed = "ACKNOWLEDGED".equals(existing.get("status", String.class));
         requireMemberRepairObligationCurrent(
-            operation, evidence.candidate(), currentObligation, completed);
+            operation, evidence.candidate(), currentObligation, completed, false);
         if (completed) {
           toMemberAcknowledgement(existing);
         }
@@ -3207,7 +3208,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
           loadAccountIndexObligations(transaction, expected.transitionId(), true).getFirst();
       boolean completed = "ACKNOWLEDGED".equals(operationRow.get("status", String.class));
       requireMemberRepairObligationCurrent(
-          stored, current.candidate(), currentObligation, completed);
+          stored, current.candidate(), currentObligation, completed, false);
       if (!current.transition().accountCoverageEvidence().equals(control.evidence())) {
         throw conflict("Transition account-wide state no longer matches the pinned control row");
       }
@@ -4555,6 +4556,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
           candidate,
           accountObligations.getFirst(),
           true,
+          false,
           topologyAccountControl,
           readCurrentInventoryRevision(transaction));
     } else if (!accountObligations.isEmpty()
@@ -4760,7 +4762,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
       var acknowledgement = toMemberAcknowledgement(repair);
       var operation = acknowledgement.operation();
       var obligation = loadAccountIndexObligations(transaction, transitionId, false).getFirst();
-      requireMemberRepairObligationCurrent(operation, retainedCandidate, obligation, true);
+      requireMemberRepairObligationCurrent(operation, retainedCandidate, obligation, true, false);
       BigInteger completedRevision = readBigInteger(repair, "completed_inventory_revision");
       if (!CanonicalGameplayAccountIndexMember.of(retainedCandidate)
               .value()
@@ -5047,7 +5049,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
       CanonicalGameplayBindingInventoryEntry candidate,
       CanonicalGameplayBindingAccountIndexObligation obligation) {
     requireCompletedMemberRepairAcknowledgement(
-        transaction, transition, candidate, obligation, false, null, null);
+        transaction, transition, candidate, obligation, false, false, null, null);
   }
 
   private static void requireCompletedMemberRepairAcknowledgement(
@@ -5056,6 +5058,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
       CanonicalGameplayBindingInventoryEntry candidate,
       CanonicalGameplayBindingAccountIndexObligation obligation,
       boolean regionTopologyOnly,
+      boolean ended,
       Record currentAccountControl,
       BigInteger currentInventoryRevision) {
     if (!obligation.transitionId().equals(transition.transitionId())
@@ -5081,7 +5084,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
     if (!"ACKNOWLEDGED".equals(operationRow.get("status", String.class))) {
       throw conflict("Account-index obligation was acknowledged before its operation completed");
     }
-    requireMemberRepairObligationCurrent(operation, candidate, obligation, true);
+    requireMemberRepairObligationCurrent(operation, candidate, obligation, true, ended);
     var acknowledgement = toMemberAcknowledgement(operationRow);
     BigInteger completedRevision = readBigInteger(operationRow, "completed_inventory_revision");
     if (!CanonicalGameplayAccountIndexMember.of(candidate)
@@ -5912,7 +5915,8 @@ public final class CanonicalGameplayBindingInventoryRepository {
       CanonicalGameplayAccountMemberRepairOperation operation,
       CanonicalGameplayBindingInventoryEntry candidate,
       CanonicalGameplayBindingAccountIndexObligation current,
-      boolean completed) {
+      boolean completed,
+      boolean ended) {
     CanonicalGameplayBindingAccountIndexObligation original = operation.originalObligation();
     if (!current.transitionId().equals(operation.transitionId())
         || current.ordinal() != original.ordinal()
@@ -5924,7 +5928,10 @@ public final class CanonicalGameplayBindingInventoryRepository {
         || !Objects.equals(current.expectedPriorGeneration(), original.expectedPriorGeneration())
         || !current.accountIndexFence().equals(operation.accountIndexFence())
         || current.executionPhase() != original.executionPhase()
-        || !current.inventoryRevision().equals(candidate.inventoryRevision())) {
+        // Ending an admission advances its inventory and leaves completed obligations as they were.
+        || (ended
+            ? current.inventoryRevision().compareTo(candidate.inventoryRevision()) > 0
+            : !current.inventoryRevision().equals(candidate.inventoryRevision()))) {
       throw conflict("Current account-index obligation differs from its immutable original tuple");
     }
     if (completed) {
