@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -18,6 +19,8 @@ import org.jooq.impl.DSL;
 import org.jooq.tools.jdbc.MockConnection;
 import org.jooq.tools.jdbc.MockResult;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 
@@ -25,7 +28,7 @@ class OrdinaryDevRegionIncarnationSourceTest {
   private static final JsonMapper JSON = JsonMapper.builder().build();
 
   @Test
-  void aNewRegistrationOfTheSameRedisPairKeepsTheIncarnation() throws Exception {
+  void aRestartedRedisWithItsStorageIntactKeepsTheIncarnation() throws Exception {
     var scope = scope();
     var first = OrdinaryDevRegionIncarnationSource.evidence(scope, registered(1, root -> {}));
     var again =
@@ -35,29 +38,52 @@ class OrdinaryDevRegionIncarnationSourceTest {
                 2,
                 root -> {
                   root.withObject("/gameSession").put("podUid", UUID.randomUUID().toString());
-                  root.withObject("/redis/redis-coord")
-                      .put("aofDigest", "sha256:" + "9".repeat(64));
+                  for (String member : List.of("redis-coord", "redis-coord-replica")) {
+                    root.withObject("/redis/" + member)
+                        .put("runId", (member.equals("redis-coord") ? "e" : "f").repeat(40))
+                        .put(
+                            "containerId",
+                            "containerd://" + (member.equals("redis-coord") ? "e" : "f").repeat(64))
+                        .put("podUid", UUID.randomUUID().toString())
+                        .put("aofDigest", "sha256:" + "9".repeat(64));
+                  }
                 }));
     assertThat(again.canonicalBytes()).isEqualTo(first.canonicalBytes());
     assertThat(first.timelineInitializationQualification().matches(scope, first.digest())).isTrue();
-    for (String field : new String[] {"runId", "pvcUid", "podUid", "aofDirectoryIdentity"}) {
-      var changed =
-          OrdinaryDevRegionIncarnationSource.evidence(
-              scope,
-              registered(
-                  3,
-                  root -> {
-                    var member = root.withObject("/redis/redis-coord");
-                    member.put(
-                        field,
-                        switch (field) {
-                          case "runId" -> "f".repeat(40);
-                          case "aofDirectoryIdentity" -> "9:999";
-                          default -> UUID.randomUUID().toString();
-                        });
-                  }));
-      assertThat(changed.digest()).as(field).isNotEqualTo(first.digest());
-    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "pvUid",
+        "pvcUid",
+        "storageDirectoryIdentity",
+        "aofDirectoryIdentity",
+        "configDigest",
+        "aclDigest",
+        "coordOpsRoAclDigest",
+        "imageDigest",
+        "deploymentUid",
+        "nodeUid"
+      })
+  void anotherStoreOrSetupChangesTheIncarnation(String field) throws Exception {
+    var scope = scope();
+    var first = OrdinaryDevRegionIncarnationSource.evidence(scope, registered(1, root -> {}));
+    var changed =
+        OrdinaryDevRegionIncarnationSource.evidence(
+            scope,
+            registered(
+                2,
+                root ->
+                    root.withObject("/redis/redis-coord")
+                        .put(
+                            field,
+                            field.endsWith("Digest")
+                                ? "sha256:" + "9".repeat(64)
+                                : field.endsWith("Identity")
+                                    ? "9:999"
+                                    : UUID.randomUUID().toString())));
+    assertThat(changed.digest()).isNotEqualTo(first.digest());
   }
 
   @Test
