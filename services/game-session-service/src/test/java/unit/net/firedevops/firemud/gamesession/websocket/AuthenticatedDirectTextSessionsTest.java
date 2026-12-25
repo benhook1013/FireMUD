@@ -794,6 +794,42 @@ class AuthenticatedDirectTextSessionsTest {
   }
 
   @Test
+  void stopWaitsForAnAdmissionWhoseConnectionIsAlreadyClosing() throws Exception {
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    var beans = new StaticListableBeanFactory(Map.of("teardown", teardown));
+    var ending =
+        new AuthenticatedDirectTextSessions(beans.getBeanProvider(AdmittedGameplayTeardown.class));
+    var socket = socket();
+    ending.open(socket);
+    var transition = UUID.randomUUID();
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(transition));
+    ending.require(socket).ordinaryAttempt = attempt;
+    var closing = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    org.mockito.Mockito.doAnswer(ignored -> {
+          closing.countDown();
+          assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+          return null;
+        })
+        .when(socket)
+        .close(CloseStatus.GOING_AWAY);
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      var closer = executor.submit(() -> ending.close(socket, CloseStatus.GOING_AWAY));
+      assertThat(closing.await(5, TimeUnit.SECONDS)).isTrue();
+      var stop = executor.submit(ending::stop);
+      assertThatThrownBy(() -> stop.get(200, TimeUnit.MILLISECONDS))
+          .isInstanceOf(java.util.concurrent.TimeoutException.class);
+      release.countDown();
+      stop.get(5, TimeUnit.SECONDS);
+      verify(teardown).end(transition);
+      closer.get(5, TimeUnit.SECONDS);
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
   void selectionFailuresPropagateThroughCustodyWithoutDiscardingExactLogin() throws Exception {
     var socket = socket();
     sessions.open(socket);
