@@ -1139,6 +1139,28 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
     }
   }
 
+  @Test
+  void aRevocationBetweenLaunchEntryAndTheOwnerWriteRefusesThatWrite() {
+    try (Fixture f = fixture(null)) {
+      var registry = f.firstWalk(FIRST_WALK_WORLD);
+      var first = registry.register(firstWalkArtifact(root -> {}));
+      UUID instance = UUID.randomUUID();
+      String receiver = f.createLaunchReceiver();
+      assertThatThrownBy(() ->
+              registry.withFirstWalkLaunch(
+                  instance,
+                  () -> {
+                    registry.revoke(first.revision(), first.identity().digest());
+                    return f.dsl.execute(
+                        "INSERT INTO " + receiver + " VALUES (?,?,'PREPARING')",
+                        instance,
+                        "playable-dev");
+                  }))
+          .hasMessageContaining("requires its current registration");
+      assertThat(f.dsl.fetchCount(DSL.table(receiver))).isZero();
+    }
+  }
+
   /**
    * A hold locks the instance row and then the registration. Activation enters with the
    * registration but releases it before it asks for the instance row, so the two cannot wait on

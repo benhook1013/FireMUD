@@ -45,6 +45,7 @@ class AbandonRunTest(unittest.TestCase):
             "io.kubernetes.container.name": "postgres"}}]
         self.dump = DUMP
         self.failing = None
+        self.missing = None
         self.commands = []
         self.enterContext(patch.dict(os.environ))
         for name in ("CI", "GITHUB_ACTIONS"):
@@ -64,6 +65,8 @@ class AbandonRunTest(unittest.TestCase):
         self.commands.append(command[3:])
         if self.failing and self.failing in " ".join(command[3:]):
             return SimpleNamespace(returncode=1, stderr=b"private detail")
+        if self.missing and self.missing in " ".join(command[3:]):
+            return SimpleNamespace(returncode=1, stderr=b"Could not find the file")
         if command[3] in ("cp", "exec"):
             stdout.write(self.dump if command[3] == "exec" else tar_bytes())
         return SimpleNamespace(returncode=0, stderr=b"")
@@ -132,6 +135,19 @@ class AbandonRunTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "incomplete"):
             self.abandon()
         self.assert_nothing_deleted()
+
+    def test_a_missing_store_is_only_accepted_before_owner_work(self):
+        for missing in ("dev/postgres", "redis-coord-data", "redis-coord-replica-data"):
+            with self.subTest(missing=missing):
+                self.missing, self.postgres = missing, []
+                with self.assertRaisesRegex(RuntimeError, "nothing was deleted"):
+                    self.abandon()
+                self.assert_nothing_deleted()
+        for name in ("first-open-terminal-receipt.json", "entity-actor-state-intent.json"):
+            (self.root / name).unlink()
+        self.abandon()
+        saved = runner.read_cleanup_record(self.root / abandon.ABANDONED_INTENT)["evidence"]["files"]
+        self.assertEqual(set(saved), {"pod-logs.tar", "redis-coord-data.tar", "postgres-data.tar"})
 
     def test_unclear_pause_result_still_unpauses_the_kept_cluster(self):
         def docker(command, **options):

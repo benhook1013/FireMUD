@@ -57,13 +57,10 @@ export class Terminal {
   }
 
   #sent(line: string): void {
-    // A Telnet habit could put a password after LOGIN; it is neither shown nor kept.
-    if (/^login\b/i.test(line)) {
-      this.print('> LOGIN');
-      return;
-    }
-    this.print(`> ${line}`);
-    if (this.#history.at(-1) !== line) this.#history.push(line);
+    // A Telnet habit could put a password after LOGIN or LOGON; it is neither shown nor kept.
+    const login = /^log[io]n\b/i.exec(line);
+    this.print(`> ${login ? login[0].toUpperCase() : line}`);
+    if (!login && this.#history.at(-1) !== line) this.#history.push(line);
     if (this.#history.length > MAX_HISTORY) this.#history.shift();
     this.#historyAt = this.#history.length;
   }
