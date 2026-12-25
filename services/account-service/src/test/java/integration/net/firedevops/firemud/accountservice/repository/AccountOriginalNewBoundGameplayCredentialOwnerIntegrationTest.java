@@ -604,7 +604,7 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
         assertThat(finalReadCalls.get()).isOne();
         assertThat(windowAdvances.get()).isOne();
         // The post-activation check refuses before Account obtains another paid observation.
-        assertPaidObservationReadsSince(paidReadsBeforeConfirmation, 4);
+        assertPaidObservationReadsSince(paidReadsBeforeConfirmation, 3);
         Genesis unconfirmed = assertUnconfirmed(dsl, serializable, originalLease);
         var active = tokenRegistry.requireExactOriginalNewActiveRecord(unconfirmed);
         assertThat(active.absoluteExpiryMillis()).isEqualTo(exactRedisExpiryMillis);
@@ -743,7 +743,7 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
       int paidReadsBeforeChangedFinal = paidObservationReads();
       assertFinalConfirmationUnavailable(owner, peer, loginJwt, originalLease);
       // Refusal happens after the same single frozen-credential open, before another paid read.
-      assertPaidObservationReadsSince(paidReadsBeforeChangedFinal, 3);
+      assertPaidObservationReadsSince(paidReadsBeforeChangedFinal, 2);
       Genesis afterChangedRead = assertUnconfirmed(dsl, serializable, originalLease);
       assertSameActiveRegistryReadback(
           activeAfterLostConfirmation,
@@ -761,8 +761,8 @@ class AccountOriginalNewBoundGameplayCredentialOwnerIntegrationTest {
       finalReadMode.set(FinalReadMode.EXACT);
       int paidReadsBeforeExactFinal = paidObservationReads();
       var confirmed = confirm(owner, peer, loginJwt, originalLease);
-      // Early source, genesis, frozen-credential open, preactivation, and final confirmation.
-      assertPaidObservationReadsSince(paidReadsBeforeExactFinal, 5);
+      // Early source, frozen-credential open, preactivation, and final confirmation.
+      assertPaidObservationReadsSince(paidReadsBeforeExactFinal, 4);
       assertThat(confirmed.lineageId()).isEqualTo(first.lineageId());
       assertThat(confirmed.originalLeaseId())
           .isEqualTo(UUID.fromString((String) originalLease.carrier().get("leaseId")));
