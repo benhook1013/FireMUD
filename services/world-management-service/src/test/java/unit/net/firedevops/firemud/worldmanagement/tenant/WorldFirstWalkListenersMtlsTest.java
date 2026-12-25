@@ -166,22 +166,7 @@ class WorldFirstWalkListenersMtlsTest {
     when(registry.current()).thenReturn(registration);
     var lifecycle = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
     String address = address();
-    Server server =
-        WorldFirstWalkReadRpcRegistration.createUnstarted(
-                true,
-                "playable-dev",
-                address,
-                keys(pki),
-                pki.trustManagerFactory(),
-                new LoggingInterceptor(
-                    mock(net.firedevops.firemud.common.runtime.RuntimeIdentity.class)),
-                new MetricsInterceptor(
-                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
-                new TracingInterceptor(
-                    io.opentelemetry.api.OpenTelemetry.noop().getTracer("first-walk-test")),
-                lifecycle,
-                registry)
-            .start();
+    Server server = readServer(pki, "playable-dev", address, lifecycle).start();
     try {
       var request =
           ReadCurrentFirstWalkIssuerCohortRequest.newBuilder()
@@ -232,16 +217,40 @@ class WorldFirstWalkListenersMtlsTest {
     }
   }
 
+  private Server readServer(
+      Pki pki,
+      String namespace,
+      String address,
+      WorldCanonicalInstanceLifecycleReadRepository lifecycle)
+      throws Exception {
+    return WorldFirstWalkReadRpcRegistration.createUnstarted(
+        true,
+        namespace,
+        address,
+        keys(pki),
+        pki.trustManagerFactory(),
+        new LoggingInterceptor(mock(net.firedevops.firemud.common.runtime.RuntimeIdentity.class)),
+        new MetricsInterceptor(new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
+        new TracingInterceptor(
+            io.opentelemetry.api.OpenTelemetry.noop().getTracer("first-walk-test")),
+        lifecycle,
+        registry);
+  }
+
   @Test
   void bothListenersRefusePublicAddressesAndOtherNamespaces() throws Exception {
     var pki = pki();
+    var lifecycle = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
     for (var binding :
         new String[][] {{"playable-dev", "0.0.0.0:6570"}, {"dev", "127.0.0.1:6570"}}) {
       assertThatThrownBy(() ->
               WorldFirstWalkInstallationOperatorRpcRegistration.createUnstarted(
                   true, binding[0], binding[1], keys(pki), pki.trustManagerFactory(), registry))
           .isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(() -> readServer(pki, binding[0], binding[1], lifecycle))
+          .isInstanceOf(IllegalArgumentException.class);
     }
+    verifyNoInteractions(lifecycle);
     verifyNoInteractions(registry);
   }
 
