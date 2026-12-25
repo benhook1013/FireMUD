@@ -1,4 +1,4 @@
-package net.firedevops.firemud.gamesession.service;
+package net.firedevops.firemud.common.security;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -24,7 +24,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.InvalidJwksException;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.PublicJwksSnapshot;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceCustodyRejectedException;
@@ -38,7 +37,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /** Controlled Account snapshots exercise custody checks, not Account producer or deployed PKI. */
-class GameSessionAccountPublicJwksSourceTest {
+class MountedAccountPublicJwksSourceTest {
   private static final byte[] BYTES = "{\"keys\":[]}".getBytes(StandardCharsets.US_ASCII);
   @TempDir Path temporaryDirectory;
 
@@ -643,12 +642,12 @@ class GameSessionAccountPublicJwksSourceTest {
         new AtomicReference<>(Instant.parse("2026-11-10T00:00:00Z"));
     private final ProtectedAccountPublicJwksProjection projection =
         mock(ProtectedAccountPublicJwksProjection.class);
-    private final GameSessionAccountPublicJwksSource source;
+    private final MountedAccountPublicJwksSource source;
 
     private PublicationFixture() throws Exception {
       when(projection.read()).thenAnswer(invocation -> mounted.get().clone());
       source =
-          new GameSessionAccountPublicJwksSource(
+          new MountedAccountPublicJwksSource(
               () -> {
                 accountReads.incrementAndGet();
                 Runnable before = beforeAccountRead.getAndSet(null);
@@ -688,9 +687,9 @@ class GameSessionAccountPublicJwksSourceTest {
     }
   }
 
-  private static GameSessionAccountPublicJwksSource source(
+  private static MountedAccountPublicJwksSource source(
       TrustedPublicJwksSource account, ProtectedAccountPublicJwksProjection projection) {
-    return new GameSessionAccountPublicJwksSource(
+    return new MountedAccountPublicJwksSource(
         () -> {
           PublicJwksSnapshot snapshot = account.load();
           return snapshot == null
@@ -731,7 +730,7 @@ class GameSessionAccountPublicJwksSourceTest {
         "a".repeat(64));
   }
 
-  private static void assertInvalid(GameSessionAccountPublicJwksSource source) {
+  private static void assertInvalid(MountedAccountPublicJwksSource source) {
     assertThatThrownBy(source::load)
         .isInstanceOf(SourceCustodyRejectedException.class)
         .hasNoCause();
