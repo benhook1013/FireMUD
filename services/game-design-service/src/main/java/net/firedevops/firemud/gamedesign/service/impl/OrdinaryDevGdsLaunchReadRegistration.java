@@ -161,6 +161,8 @@ public final class OrdinaryDevGdsLaunchReadRegistration {
       tenantId = UUID.fromString(request.getCanonicalTenantId());
       if (!readId.toString().equals(request.getRequestId())
           || !tenantId.toString().equals(request.getCanonicalTenantId())
+          || readId.equals(new UUID(0L, 0L))
+          || tenantId.equals(new UUID(0L, 0L))
           || request.hasWorldPendingOperation()
           || !request.getControlPlaneRequestId().startsWith(LAUNCH_PREFIX)
           || !request.getUnknownFields().asMap().isEmpty()) {
