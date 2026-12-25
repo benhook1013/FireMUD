@@ -40,7 +40,7 @@ A launch can also end partway, after Account took its World participation or act
 
 One case stays held: World's instance is `ACTIVE`, but the original attempt ended before Account protected the first admission. The launch did take effect in World, so nobody may call it not applied, and an ended attempt cannot open it to players. Repeating the launch call finishes it only while the original attempt is live. After that the hold needs manual reconciliation.
 
-These holds make the first walk roll-forward-only. An older version has neither the sweep nor the targets' permanent answers, and before v1 old and new versions never share a database ([ADR 0185](../../decisions/adr-0185-no-data-carry-over-before-v1.md)). Fix a bad version by deploying a newer one, whose sweep settles what is still held; going back means a reset behind that decision's safety gate. The sweep also stops when the first walk is switched off, so check first that this returns 0:
+These holds make the first walk roll-forward-only. An older version has neither the sweep nor the targets' permanent answers, and before v1 old and new versions never share a database ([ADR 0185](../../decisions/adr-0185-no-data-carry-over-before-v1.md)). Fix a bad version by deploying a newer one, whose sweep settles what is still held; going back means a reset behind that decision's safety gate. The sweep also stops when the first walk is switched off. Before that, end creator access while the first walk stays on, and wait until this returns 0. Run it again after switching off: a request that was still in flight can have added a hold, and then the first walk must go back on until the sweep has settled it.
 
 ```sql
 SELECT count(*) FROM account_dev_operator_operations held

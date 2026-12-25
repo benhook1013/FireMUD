@@ -9,7 +9,6 @@ import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationClient;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
-import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
@@ -57,7 +56,7 @@ class OrdinaryFirstWalkGameDesignConfiguration {
     var endpoints = new ServiceEndpointsProperties();
     endpoints.setAccountService(FirstWalkWorkload.endpoint(ACCOUNT, 6565));
     return new StartSessionRedeemedOperationProjectionClient(
-        endpoints, workload.tls(), new GrpcChannelFactory(), NS);
+        endpoints, workload.tls(), workload.channels(), NS);
   }
 
   @Bean(initMethod = "init", destroyMethod = "close")
@@ -68,7 +67,7 @@ class OrdinaryFirstWalkGameDesignConfiguration {
         FirstWalkWorkload.endpoint(
             "game-session-service", FirstWalkPorts.GAME_SESSION_LAUNCH_READ));
     return new CanonicalGameInstanceLaunchAssociationClient(
-        endpoints, workload.tls(), new GrpcChannelFactory(), NS);
+        endpoints, workload.tls(), workload.channels(), NS);
   }
 
   /** Without it Game Design denies World's read of a pending launch. */
@@ -126,7 +125,8 @@ class OrdinaryFirstWalkGameDesignConfiguration {
                   tls));
       listeners.add(tenants.server());
       ManagedChannel custody =
-          new GrpcChannelFactory()
+          workload
+              .channels()
               .buildChannelWithoutRetries(
                   FirstWalkWorkload.endpoint(ACCOUNT, FirstWalkPorts.ACCOUNT_OPERATOR_CUSTODY),
                   FirstWalkPorts.ACCOUNT_OPERATOR_CUSTODY,

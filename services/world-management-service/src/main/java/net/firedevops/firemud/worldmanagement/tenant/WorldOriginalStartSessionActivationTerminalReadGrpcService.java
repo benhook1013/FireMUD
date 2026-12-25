@@ -87,7 +87,9 @@ public final class WorldOriginalStartSessionActivationTerminalReadGrpcService
       fail(observer, Status.UNAVAILABLE, "World activation terminal storage is unavailable");
       return;
     } catch (DataAccessException | org.springframework.dao.DataAccessException failure) {
-      Status status = Status.fromCode(WorldPreparationStorageFailureStatus.from(failure));
+      Status.Code code = WorldPreparationStorageFailureStatus.from(failure);
+      // Account repeats this call only when World is unavailable, also after a rolled-back race.
+      Status status = Status.fromCode(code == Status.Code.ABORTED ? Status.Code.UNAVAILABLE : code);
       fail(
           observer,
           status,
