@@ -1,6 +1,7 @@
 """Run the normal held-LOGIN Smoke checks using a fresh credential-free Kind scope."""
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -11,7 +12,7 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from functools import partial
 from io import StringIO
 from pathlib import Path
@@ -665,6 +666,21 @@ STOPPED_CLEANUP_INTENT = "stopped-cleanup-intent.json"
 STOPPED_CLEANUP_VOLUME = "stopped-cleanup-volume.json"
 WORLD_TERMINATION_DISPATCH = "first-open-termination-dispatch.json"
 ENTITY_PROOF_UNAVAILABLE = "entity-actor-proof-unavailable.json"
+ABANDONED_INTENT = "abandoned-run-intent.json"
+
+
+@contextmanager
+def run_directory_lock(root):
+    """Hold a run directory for its live runner, so recovery cannot act beneath it."""
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("This play run is still in use by another process") from None
+        yield
+    finally:
+        os.close(directory)
 
 
 class StartedOwnerWorkPending(ValueError):
@@ -679,7 +695,8 @@ def require_no_started_owner_work(root):
     if started and not os.path.lexists(root / "first-open-termination-receipt.json"):
         raise StartedOwnerWorkPending(
             "Disposal refused: owner work started (" + ", ".join(started)
-            + ") but first-open-termination-receipt.json is missing. The cluster, volume and evidence are kept."
+            + ") but first-open-termination-receipt.json is missing. The cluster, volume and evidence are kept. "
+            "For a local run, --abandon-run RUN_DIR RUN_ID saves the evidence and removes them."
         )
 
 
@@ -837,7 +854,7 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
 
         installed_account_capacity_policy(os.environ)
     scope = create_installed_smoke_scope(root, kind, node_image)
-    with PreOpenCleanup(scope) as cleanup:
+    with run_directory_lock(scope.root), PreOpenCleanup(scope) as cleanup:
         anchor = subprocess.check_output(scope.kubectl("get", "namespace", "kube-system", "-o", "json"), timeout=12)
         backing = KindBacking(
             repo,
@@ -1553,6 +1570,8 @@ def complete_stopped_cleanup(root):
 
 
 def resume_cleanup(root):
+    if os.path.lexists(root / ABANDONED_INTENT):
+        raise ValueError("This run was abandoned; only --abandon-run RUN_DIR RUN_ID can finish removing it")
     if os.path.lexists(root / PRE_OPEN_CLEANUP_INTENT):
         complete_pre_open_cleanup(root)
     elif os.path.lexists(root / STOPPED_CLEANUP_INTENT):
@@ -1594,6 +1613,16 @@ def verify_cleanup(root):
     """Verify retained physical disposal, never infer missing legacy placement proof."""
     from kind_smoke_scope import verify_smoke_scope_disposed
 
+    if os.path.lexists(root / ABANDONED_INTENT):
+        from kind_smoke_abandon import verify_abandoned
+
+        abandoned = verify_abandoned(root)
+        print(
+            f"Installed Smoke run {abandoned['scope']['cluster']} was abandoned with an unknown outcome; "
+            "its fixture was removed and that is verified.",
+            file=sys.stderr,
+        )
+        return
     if os.path.lexists(root / PRE_OPEN_CLEANUP_INTENT):
         owner, volume = read_pre_open_cleanup_intent(root)
         if read_cleanup_record(root / PRE_OPEN_CLEANUP_RECEIPT) != {
@@ -1673,12 +1702,21 @@ def maybe_queue_heavy_job(repo):
 
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--abandon-run":
+        from kind_smoke_abandon import abandon_run
+
+        os.umask(0o077)
+        root = Path(sys.argv[2]).resolve(strict=True)
+        with run_directory_lock(root):
+            abandon_run(root, sys.argv[3])
+        return
     if len(sys.argv) == 3 and sys.argv[1] in {"--verify-cleanup", "--resume-cleanup"}:
         root = Path(sys.argv[2]).resolve(strict=True)
         if sys.argv[1] == "--resume-cleanup":
             # The same source-local owner modules as normal installed Smoke.
             sys.path[:0] = [str(HERE.parent), str(HERE.parents[2] / "smoke")]
-            resume_cleanup(root)
+            with run_directory_lock(root):
+                resume_cleanup(root)
         else:
             verify_cleanup(root)
         return
