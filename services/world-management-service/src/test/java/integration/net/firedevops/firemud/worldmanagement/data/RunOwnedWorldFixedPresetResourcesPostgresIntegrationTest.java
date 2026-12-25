@@ -41,6 +41,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import java.util.stream.LongStream;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateEvidence;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
@@ -98,6 +99,7 @@ import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
+import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -391,6 +393,20 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .containsExactly("1003", "1004", "1005", "1006", "1007", "1007.1");
     assertThat(versions(dsl).subList(40, resolvedVersionedCount))
         .containsExactlyElementsOf(remainingVersions());
+    assertThat(
+            dsl.fetch(
+                    "SELECT catalog_epoch FROM world_runtime_family_catalog_epoch"
+                        + " ORDER BY catalog_epoch")
+                .getValues(0, Long.class))
+        .containsExactlyElementsOf(LongStream.rangeClosed(1, 24).boxed().toList());
+    // Other tests commit immutable movement receipts into the shared application schema.
+    // Prove the empty migration result against independently migrated storage instead.
+    String freshSchema = "world_movement_fresh_" + UUID.randomUUID().toString().replace("-", "");
+    var freshSource = dataSource(freshSchema);
+    migration(freshSource, freshSchema, null).migrate();
+    var fresh = DSL.using(freshSource, SQLDialect.POSTGRES);
+    assertThat(fresh.fetchCount(DSL.table(DSL.name(freshSchema, "world_player_movement_receipt"))))
+        .isZero();
   }
 
   @Test
@@ -2268,6 +2284,91 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(placements.read(other)).isEmpty();
     assertThat(placements.store(original).resultBytes()).containsExactly(applied.resultBytes());
     assertThat(allRows(dsl)).isEqualTo(retainedRows);
+
+    var selector =
+        new WorldCanonicalInitialPlayerLocationRepository.RequestSelector(
+            original.operationId(),
+            request.canonicalTenantId(),
+            request.playableStateNamespaceId(),
+            request.canonicalGameInstanceId(),
+            UUID.fromString(json.get("canonicalAccountId").asText()),
+            UUID.fromString(json.get("characterId").asText()),
+            UUID.fromString(json.get("entityAssignmentOperationId").asText()),
+            json.get("entityAssignmentDigest").asText(),
+            request.realmId(),
+            request.worldSlug(),
+            request.playableStateScope(),
+            request.canonicalVersionId(),
+            hold.holdId(),
+            hold.holdFence(),
+            request.initialAdmissionRequestId(),
+            request.initialAdmissionRequestDigest(),
+            request.activeLifecycleEpoch(),
+            request.expectedCatalogRevision(),
+            request.initialAdmissionRequestId(),
+            terminal.proofDigest().substring("sha256:".length()),
+            Long.toString(terminal.auditEventId()),
+            terminal.committedPointerVersion(),
+            null);
+    var seal =
+        net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal
+            .newBuilder()
+            .setOperationUuid(json.get("fixturePolicySeal").get("operationUuid").asText())
+            .setEvidenceDigest(json.get("fixturePolicySeal").get("evidenceDigest").asText())
+            .build();
+    Optional<WorldCanonicalInitialPlayerLocationRepository.RegionResult> region =
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+            placements, "readInitialPlayerLocationRegion", selector, seal);
+    assertThat(region.orElseThrow().runtimeRoomInstanceKey())
+        .isEqualTo(applied.runtimeRoomInstanceId());
+
+    // Simulate the committed World-local movement postimage through the real receipt and
+    // location guards. This isolates the region read, not Game Session movement authority.
+    long destination =
+        dsl.fetchSingle(
+                "SELECT r.room_instance_row_id FROM room_instance r "
+                    + "JOIN zone_instance z ON z.id=r.zone_instance_id "
+                    + "JOIN region_instance ri ON ri.id=z.region_instance_id "
+                    + "WHERE ri.world_instance_id=? AND r.name=?",
+                fixture.association().worldInstanceId(),
+                "Smith's Annex")
+            .get(0, Long.class);
+    assertThat(destination).isNotEqualTo(applied.runtimeRoomInstanceId());
+    ownerTransaction()
+        .executeWithoutResult(status -> {
+          dsl.execute(
+              "INSERT INTO world_player_movement_receipt (canonical_tenant_id,"
+                  + "canonical_game_instance_id,effect_id,playable_state_namespace_id,"
+                  + "character_id,request_digest,operational_region_id,region_epoch,"
+                  + "executor_fence,from_room_instance_id,to_room_instance_id,"
+                  + "from_location_version,to_location_version) VALUES (?,?,?,?,?,?,?,1,1,?,?,0,1)",
+              selector.canonicalTenantId(),
+              selector.canonicalGameInstanceId(),
+              UUID.fromString("01800000-0000-7000-8000-000000000001"),
+              selector.playableStateNamespaceId(),
+              selector.characterId(),
+              "sha256:" + "f".repeat(64),
+              region.orElseThrow().operationalRegionId(),
+              applied.runtimeRoomInstanceId(),
+              destination);
+          assertThat(
+                  dsl.execute(
+                      "UPDATE character_location SET runtime_room_instance_id=?,row_version=1 "
+                          + "WHERE initial_location_operation_id=?",
+                      destination,
+                      original.operationId()))
+              .isOne();
+        });
+    assertThat(placements.read(original).orElseThrow().resultBytes())
+        .containsExactly(applied.resultBytes());
+    assertThat(placements.store(original).resultBytes()).containsExactly(applied.resultBytes());
+    assertThatThrownBy(() ->
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                placements, "readInitialPlayerLocationRegion", selector, seal))
+        .isInstanceOf(
+            WorldCanonicalInitialPlayerLocationRepository.InvalidInitialLocationReadbackException
+                .class)
+        .hasMessage("Current fixture actor is no longer in its initial room");
   }
 
   private record FixturePlacement(
@@ -3543,6 +3644,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     versions.add("1075");
     versions.add("1076");
     versions.add("1077");
+    versions.add("1078");
     return List.copyOf(versions);
   }
 

@@ -613,7 +613,11 @@ public final class CanonicalGameplayMigrationDriverMain {
         Map.entry("1072", "V1072__run_owned_fixture_region_world_source_kind.sql"),
         Map.entry("1073", "V1073__run_owned_fixture_binding_runtime_fence.sql"),
         Map.entry("1074", "V1074__run_owned_fixture_completion_version_floor.sql"),
-        Map.entry("1074.1", "V1074.1__index_gameplay_admission_pointer_event_tenant_lookup.sql"));
+        Map.entry("1074.1", "V1074.1__index_gameplay_admission_pointer_event_tenant_lookup.sql"),
+        Map.entry("1075", "V1075__canonical_movement_root.sql"),
+        Map.entry("1076", "V1076__retain_movement_placement_selector.sql"),
+        Map.entry("1077", "V1077__canonical_spatial_effect_barrier.sql"),
+        Map.entry("1078", "V1078__retain_canonical_move_admission.sql"));
   }
 
   private static List<MigrationSourceIdentity> migrationSourceInventory(Flyway flyway) {

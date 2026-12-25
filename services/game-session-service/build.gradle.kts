@@ -400,6 +400,8 @@ val gameSessionClassesProofJar by tasks.registering(Jar::class) {
         include("redis/scripts/game-session-region-lease-read.json")
         include("redis/lua/game-session-region-timeline-initialize.lua")
         include("redis/scripts/game-session-region-timeline-initialize.json")
+        include("redis/lua/game-session-region-movement-pending.lua")
+        include("redis/scripts/game-session-region-movement-pending.json")
         include("redis/lua/game-session-region-session-binding-bridge.lua")
         include("redis/scripts/game-session-region-session-binding-bridge.json")
     }

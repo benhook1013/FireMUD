@@ -105,15 +105,15 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
           .isEqualTo(functionOid(dsl, schema, OPERATION_TRUNCATE_FUNCTION));
       assertThat(operationTruncate.definition()).contains("BEFORE TRUNCATE");
       exerciseOperationTruncateProbe(source, schema);
+      assertSqlState(source, "TRUNCATE TABLE character_location", "0A000");
       assertSqlState(
           source,
-          "TRUNCATE TABLE \""
-              + schema
-              + "\".world_canonical_initial_player_location_operation, \""
-              + schema
-              + "\".character_location",
+          "TRUNCATE TABLE world_canonical_initial_player_location_operation,"
+              + " character_location, world_player_movement_receipt",
           "55000");
-      assertSqlState(source, "TRUNCATE TABLE \"" + schema + "\".character_location", "55000");
+      assertSqlState(
+          source, "TRUNCATE TABLE character_location, world_player_movement_receipt", "55000");
+      assertSqlState(source, "TRUNCATE TABLE world_player_movement_receipt", "23514");
       exerciseCharacterLocationDeleteProbe(source, schema);
       assertThat(productionTerminalRows(dsl, schema)).isEmpty();
       assertThat(productionLocationRows(dsl, schema)).isEmpty();

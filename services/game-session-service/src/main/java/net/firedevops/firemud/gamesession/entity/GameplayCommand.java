@@ -15,6 +15,8 @@ public class GameplayCommand {
   private Long accountId;
   // Canonical Account identity supplied by a verified producer, not a numeric-key migration.
   private UUID accountUuid;
+  private UUID originalMoveTransitionId;
+  private String originalMoveFinalSessionSha256;
   private Long characterId;
   private String commandName;
   private String commandText;
