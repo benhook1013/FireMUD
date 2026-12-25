@@ -930,7 +930,7 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
     if result_steps[0].get("continue-on-error", "false") != "false":
         raise SystemExit(f"{workflow} {gate_name} result step cannot ignore failures")
     if workflow == "runtime-images.yml":
-        if result_steps[0].get("if") != "${{ steps.smoke_follower.outcome == 'skipped' && !(github.event.action == 'labeled' && needs.changes.result == 'skipped') && (!(github.event.action == 'edited' && github.event.changes.base.ref == null) || (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) }}" or result_steps[0]["env"].get("SMOKE_GATE_REQUIRED") != (
+        if result_steps[0].get("if") != "${{ steps.smoke_follower.outcome == 'skipped' && !(github.event.action == 'labeled' && needs.changes.result == 'skipped') && (!(github.event.action == 'edited' && github.event.changes.base.ref == null) || github.event.pull_request.base.ref == 'main') }}" or result_steps[0]["env"].get("SMOKE_GATE_REQUIRED") != (
             "${{ github.event.action != 'edited' || github.event.changes.base.ref != null }}"
         ):
             raise SystemExit("Smoke classification must distinguish metadata edits from substantive proof")
