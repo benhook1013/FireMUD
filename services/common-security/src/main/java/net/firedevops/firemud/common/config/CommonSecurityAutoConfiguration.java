@@ -21,6 +21,7 @@ import net.firedevops.firemud.common.security.JwtAuthProperties;
 import net.firedevops.firemud.common.security.JwtSecretWatcher;
 import net.firedevops.firemud.common.security.JwtUtil;
 import net.firedevops.firemud.common.security.ReloadableJwtUtil;
+import net.firedevops.firemud.common.security.WorkloadGrpcMethods;
 import org.slf4j.Logger;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -36,7 +37,7 @@ import org.springframework.grpc.server.GlobalServerInterceptor;
 @AutoConfiguration
 public class CommonSecurityAutoConfiguration {
   private static final Logger logger = LoggingUtil.getLogger(CommonSecurityAutoConfiguration.class);
-  private static final SecureRandom FIXTURE_KEY_RANDOM = new SecureRandom();
+  private static final SecureRandom PROCESS_KEY_RANDOM = new SecureRandom();
   private static final String FIRST_OPEN_ONLY = "installed-play-first-open-only";
   private static final Set<String> INSTALLED_SIGNER_PROFILES =
       Set.of(
@@ -137,8 +138,10 @@ public class CommonSecurityAutoConfiguration {
       matchIfMissing = true)
   @ConditionalOnMissingBean(AuthTokenInterceptor.class)
   AuthTokenInterceptor authTokenInterceptor(
-      @Qualifier("jwtUtil") JwtUtil jwtUtil, GrpcAuthProperties props) {
-    return new AuthTokenInterceptor(jwtUtil, java.util.Set.copyOf(props.getPublicMethods()));
+      @Qualifier("jwtUtil") JwtUtil jwtUtil,
+      GrpcAuthProperties props,
+      ObjectProvider<WorkloadGrpcMethods> workloadMethods) {
+    return new AuthTokenInterceptor(jwtUtil, WorkloadGrpcMethods.tokenless(props, workloadMethods));
   }
 
   private String initialSecret(JwtAuthProperties props, Environment environment) {
@@ -151,9 +154,14 @@ public class CommonSecurityAutoConfiguration {
       }
       // Legacy beans still start in these Pods. Their process-local key cannot authenticate
       // another Pod or satisfy an Account signer readiness receipt.
-      byte[] key = new byte[48];
-      FIXTURE_KEY_RANDOM.nextBytes(key);
-      return Base64.getEncoder().encodeToString(key);
+      return processLocalKey();
+    }
+    if (environment.getProperty("firemud.auth.jwt-process-local", Boolean.class, false)) {
+      if ((secret != null && !secret.isBlank()) || (secretPath != null && !secretPath.isBlank())) {
+        throw new IllegalStateException(
+            "firemud.auth.jwt-process-local does not accept a shared JWT secret");
+      }
+      return processLocalKey();
     }
     if (secret != null && !secret.isBlank()) {
       return secret;
@@ -180,6 +188,12 @@ public class CommonSecurityAutoConfiguration {
     logger.info("Generated random JWT secret for test profile");
     props.setJwtSecret(generated);
     return generated;
+  }
+
+  private static String processLocalKey() {
+    byte[] key = new byte[48];
+    PROCESS_KEY_RANDOM.nextBytes(key);
+    return Base64.getEncoder().encodeToString(key);
   }
 
   /** The installed Account receiver must use the same eligibility as isolated key selection. */

@@ -50,6 +50,10 @@ public final class AccountJwtValidatorInventorySource {
   private static final String RUNTIME_CONFIG_ENV = "FIREMUD_JWT_VERIFIER_CONFIG";
   private static final String ACCOUNT_SERVICE = "account-service";
   private static final String FIXTURE_SIGNER_CLAIM = "pre-v1-jwt-secret";
+  private static final String SIGNER_SECRET = "jwt-signing-keys";
+  private static final int SIGNER_SECRET_MODE = 0440;
+  private static final String FIRST_WALK = "playable-dev";
+  private static final String FIRST_WALK_CLUSTER = "firemud-playable-dev";
   private static final String SIGNER_MOUNT = "/var/run/secrets/firemud/jwt";
   private static final Pattern UID =
       Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}");
@@ -131,16 +135,13 @@ public final class AccountJwtValidatorInventorySource {
             new ReadPolicy(
                 requireOrdinaryReady,
                 allowKindAccountSigner
-                    && "dev".equals(expected.environmentId())
-                    && "dev".equals(expected.namespace())
-                    && expected.clusterId().matches("firemud-play-[a-z0-9]{8}")
-                    && ACCOUNT_SERVICE.equals(validator.validatorId())
-                    && ACCOUNT_SERVICE.equals(validator.deploymentName())
-                    && ACCOUNT_SERVICE.equals(validator.containerName())
-                    && "spiffe://firemud/ns/dev/sa/account-service"
-                        .equals(validator.receiverServiceUri())
-                    && "system:serviceaccount:dev:account-service"
-                        .equals(api.expectedApiUsername()));
+                        && isAccount("dev", expected, validator, api)
+                        && expected.clusterId().matches("firemud-play-[a-z0-9]{8}")
+                    ? OwnedSigner.FIXTURE_CLAIM
+                    : isAccount(FIRST_WALK, expected, validator, api)
+                            && FIRST_WALK_CLUSTER.equals(expected.clusterId())
+                        ? OwnedSigner.SIGNER_SECRET
+                        : OwnedSigner.NONE);
         DeploymentObservation beforeDeployment =
             readDeployment(operation, expected, validator, policy);
         List<PodObservation> beforePods =
@@ -191,6 +192,25 @@ public final class AccountJwtValidatorInventorySource {
       // Do not expose tokens, API bodies, file paths, parser details, or exception causes.
       throw new InventoryUnavailableException();
     }
+  }
+
+  /**
+   * Account's own Pod in one exact environment; no other validator may ever hold signing material.
+   */
+  private static boolean isAccount(
+      String environment,
+      ProtectedInventory expected,
+      ValidatorExpectation validator,
+      ParsedBinding api) {
+    return environment.equals(expected.environmentId())
+        && environment.equals(expected.namespace())
+        && ACCOUNT_SERVICE.equals(validator.validatorId())
+        && ACCOUNT_SERVICE.equals(validator.deploymentName())
+        && ACCOUNT_SERVICE.equals(validator.containerName())
+        && ("spiffe://firemud/ns/" + environment + "/sa/account-service")
+            .equals(validator.receiverServiceUri())
+        && ("system:serviceaccount:" + environment + ":account-service")
+            .equals(api.expectedApiUsername());
   }
 
   private static void verifyApiIdentity(ApiOperation operation, ProtectedInventory expected) {
@@ -688,10 +708,19 @@ public final class AccountJwtValidatorInventorySource {
         sha256(expected.canonicalRuntimeConfig().getBytes(StandardCharsets.UTF_8)));
   }
 
-  private record ReadPolicy(boolean requireOrdinaryReady, boolean allowOwnedSigner) {}
+  private record ReadPolicy(boolean requireOrdinaryReady, OwnedSigner allowOwnedSigner) {}
 
-  /** Verify that the known fixture signer claim is confined to its exact Account owner. */
-  static void rejectSigningMaterialPodSpec(JsonNode podSpec, boolean allowOwnedSigner) {
+  /** The one signer volume that Account's own Pod may mount, by environment. */
+  enum OwnedSigner {
+    NONE,
+    /** The run-owned fixture's claim. */
+    FIXTURE_CLAIM,
+    /** The ordinary first walk's Secret, which only the materializer writes. */
+    SIGNER_SECRET
+  }
+
+  /** Verify that the permitted signer volume is confined to its exact Account owner. */
+  static void rejectSigningMaterialPodSpec(JsonNode podSpec, OwnedSigner allowOwnedSigner) {
     if (podSpec == null || !podSpec.isObject()) {
       throw new InventoryUnavailableException();
     }
@@ -814,7 +843,7 @@ public final class AccountJwtValidatorInventorySource {
     }
   }
 
-  private static String verifySigningSecretVolumes(JsonNode volumes, boolean allowOwnedSigner) {
+  private static String verifySigningSecretVolumes(JsonNode volumes, OwnedSigner allowOwnedSigner) {
     if (volumes == null || volumes.isNull()) {
       return null;
     }
@@ -829,7 +858,7 @@ public final class AccountJwtValidatorInventorySource {
       String name = text(volume.get("name"));
       JsonNode claim = volume.get("persistentVolumeClaim");
       if (claim != null && FIXTURE_SIGNER_CLAIM.equals(text(claim.get("claimName")))) {
-        if (!allowOwnedSigner
+        if (allowOwnedSigner != OwnedSigner.FIXTURE_CLAIM
             || ownedSigner != null
             || !Boolean.TRUE.equals(booleanValue(claim.get("readOnly")))
             || volume.size() != 2
@@ -840,11 +869,22 @@ public final class AccountJwtValidatorInventorySource {
         ownedSigner = name;
       }
       JsonNode secret = volume.get("secret");
-      if ("jwt-signing-keys".equals(name)
-          || (secret != null
+      boolean signerSecret =
+          secret != null
               && !secret.isNull()
-              && "jwt-signing-keys".equals(text(secret.get("secretName"))))) {
-        throw new InventoryUnavailableException();
+              && SIGNER_SECRET.equals(text(secret.get("secretName")));
+      if (signerSecret || SIGNER_SECRET.equals(name)) {
+        // Exactly {name, secret: {secretName, defaultMode}}: no other source, item or mode.
+        if (allowOwnedSigner != OwnedSigner.SIGNER_SECRET
+            || ownedSigner != null
+            || !signerSecret
+            || !SIGNER_SECRET.equals(name)
+            || volume.size() != 2
+            || secret.size() != 2
+            || exactInt(secret.get("defaultMode"), 0, 0777) != SIGNER_SECRET_MODE) {
+          throw new InventoryUnavailableException();
+        }
+        ownedSigner = name;
       }
       JsonNode projected = volume.get("projected");
       if (projected != null && !projected.isNull()) {

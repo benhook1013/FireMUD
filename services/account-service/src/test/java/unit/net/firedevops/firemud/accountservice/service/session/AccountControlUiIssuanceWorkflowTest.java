@@ -1414,6 +1414,136 @@ class AccountControlUiIssuanceWorkflowTest {
   }
 
   @Test
+  void operatorTenantDenialSpendsTheSharedBudgetFromItsOwnConnectionAddress() {
+    var f = new Fixture(NOW.plusSeconds(30));
+    var admission = f.allowReservedAttempt();
+    var tenantSource = f.tenantSource();
+    when(f.authority.captureInitial(f.tenant, f.environment)).thenReturn(tenantSource);
+    when(f.primary.authenticateControlUiPrimaryIdentity(
+            anyString(), anyString(), any(Runnable.class)))
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          throw new AuthenticationException("AUTH_INVALID_CREDENTIALS", "Invalid credentials");
+        });
+
+    assertThatThrownBy(f::issueOperatorTenant).isInstanceOf(AuthenticationException.class);
+
+    var source =
+        org.mockito.ArgumentCaptor.forClass(
+            AccountCredentialAbuseService.CredentialSourceContext.class);
+    var order =
+        inOrder(f.operations, f.transactions, f.subjectCustody, f.authority, f.fences, f.primary);
+    order.verify(f.operations).findRequest(f.requestId);
+    order.verify(f.transactions).commit(any());
+    order.verify(f.subjectCustody).admit(source.capture(), eq("creator@example.test"));
+    order.verify(f.subjectCustody).lockVerification(admission);
+    order.verify(f.operations).lockReplayRequest(f.requestId);
+    order.verify(f.authority).captureInitial(f.tenant, f.environment);
+    order.verify(f.fences).lockProducerSourcesNowait(any());
+    order
+        .verify(f.primary)
+        .authenticateControlUiPrimaryIdentity(
+            eq("creator@example.test"), eq("test-only-secret"), any(Runnable.class));
+    order.verify(f.transactions).commit(any());
+    order.verify(f.subjectCustody).recordFailure(admission);
+    assertThat(source.getValue())
+        .isEqualTo(
+            new AccountCredentialAbuseService.CredentialSourceContext(
+                DevOperatorInvocationFixture.ADDRESS,
+                AccountCredentialAbuseService.Transport.HTTP));
+    verify(f.subjectCustody, never()).completeVerificationWithoutFailure(any());
+    verify(f.primary, never()).authenticateControlUiPrimaryIdentity(anyString(), anyString());
+    verifyNoInteractions(f.signers, f.registry);
+  }
+
+  @Test
+  void throttledOperatorTenantSignInNeverReachesTheTenantOrTheCredential() {
+    var f = new Fixture(NOW.plusSeconds(30));
+    f.allowReservedAttempt();
+    Mockito.doThrow(AccountCredentialAbuseRefusal.unavailable())
+        .when(f.subjectCustody)
+        .admit(any(), anyString());
+    assertThatThrownBy(f::issueOperatorTenant).isInstanceOf(AccountCredentialAbuseRefusal.class);
+    verifyNoInteractions(f.primary, f.authority, f.signers, f.registry);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void operatorTenantReleasesItsReservationWhenNoWrongCredentialWasPresented(boolean otherCreator) {
+    var f = new Fixture(NOW.plusSeconds(30));
+    var admission = f.allowReservedAttempt();
+    var tenantSource = f.tenantSource();
+    var busy = new IllegalStateException("tenant source is busy");
+    if (otherCreator) {
+      when(f.authority.captureInitial(f.tenant, f.environment)).thenReturn(tenantSource);
+      var other = mock(AccountServiceImpl.ControlUiPrimaryIdentity.class);
+      when(other.accountId()).thenReturn(UUID.randomUUID());
+      when(f.primary.authenticateControlUiPrimaryIdentity(
+              anyString(), anyString(), any(Runnable.class)))
+          .thenReturn(other);
+    } else {
+      when(f.authority.captureInitial(f.tenant, f.environment)).thenThrow(busy);
+    }
+
+    assertThatThrownBy(f::issueOperatorTenant)
+        .satisfies(failure -> {
+          if (!otherCreator) assertThat(failure).isSameAs(busy);
+        });
+
+    var order = inOrder(f.transactions, f.subjectCustody);
+    order.verify(f.subjectCustody).lockVerification(admission);
+    order.verify(f.transactions).rollback(any());
+    order.verify(f.subjectCustody).completeVerificationWithoutFailure(admission);
+    verify(f.subjectCustody, never()).recordFailure(any());
+    if (!otherCreator) verifyNoInteractions(f.primary);
+    verifyNoInteractions(f.signers, f.registry);
+  }
+
+  @Test
+  void exactOperatorTenantReplayNeedsNoAdmissionAndNoCredentialCheck() {
+    var f = new Fixture(NOW.plusSeconds(30));
+    f.allowReservedAttempt();
+    f.issuedTo = AccountDevOperatorInvocation.URI;
+    byte[] credential = "test-only-original-compact-jwt".getBytes(StandardCharsets.US_ASCII);
+    String tokenHash = AccountControlUiIssuanceRepository.hash(credential);
+    var original = f.useOwnerRepository(tokenHash);
+    f.recoveryInputs();
+    var envelope =
+        new AccountControlUiIssuanceRepository.Envelope(
+            new byte[] {9}, f.envelopeBinding(original, tokenHash));
+    doAnswer(call -> envelope).when(f.operations).envelope(any());
+    when(f.cryptography.open(any(byte[].class), any(byte[].class), any(Instant.class)))
+        .thenReturn(credential.clone());
+    var actor = mock(AccountControlUiActorService.AuthenticatedActor.class);
+    when(actor.accountId()).thenReturn(f.account);
+    when(actor.issuanceOperationId()).thenReturn(f.operationId);
+    when(f.actors.authenticate("test-only-original-compact-jwt", f.tenant, f.environment))
+        .thenReturn(actor);
+
+    try (var issued = f.issueOperatorTenant()) {
+      assertThat(issued.compactBytes()).containsExactly(credential);
+    }
+    verifyNoInteractions(f.primary, f.subjectCustody);
+    verify(f.abuse, never()).admit(any(), anyString());
+  }
+
+  @Test
+  void ordinaryGatewayTenantSignInStillUsesNoSharedBudget() {
+    var f = new Fixture(NOW.plusSeconds(30));
+    f.allowReservedAttempt();
+    var tenantSource = f.tenantSource();
+    when(f.authority.captureInitial(f.tenant, f.environment)).thenReturn(tenantSource);
+    when(f.primary.authenticateControlUiPrimaryIdentity("creator@example.test", "test-only-secret"))
+        .thenThrow(new AuthenticationException("AUTH_INVALID_CREDENTIALS", "Invalid credentials"));
+    try (var ignored = f.withPeer(ISSUER)) {
+      assertThatThrownBy(() ->
+              f.service().issue(f.request(f.tenant, f.context, "test-only-secret"), f.environment))
+          .isInstanceOf(AuthenticationException.class);
+    }
+    verifyNoInteractions(f.subjectCustody, f.abuse);
+  }
+
+  @Test
   void releasesVerifiedPrimaryReservationWhenCurrentSignerIsUnavailable() {
     var f = new Fixture(NOW.plusSeconds(30));
     f.allowControlledAttempt();
@@ -1510,6 +1640,8 @@ class AccountControlUiIssuanceWorkflowTest {
     AccountControlUiIssuanceService service;
     AccountCredentialAbuseService abuse;
     AccountCredentialAdmissionCoordinator subjectCustody;
+    String issuedTo = ISSUER;
+    String protectedCaller = ISSUER;
 
     void allowControlledAttempt() {
       abuse = mock(AccountCredentialAbuseService.class);
@@ -1528,6 +1660,35 @@ class AccountControlUiIssuanceWorkflowTest {
             return new AccountCredentialAbuseService.Decision(
                 AccountCredentialAbuseService.Outcome.FAILURE_RECORDED, null, null);
           });
+    }
+
+    AccountCredentialAdmissionCoordinator.Admission allowReservedAttempt() {
+      abuse = mock(AccountCredentialAbuseService.class);
+      subjectCustody = mock(AccountCredentialAdmissionCoordinator.class);
+      var admission = mock(AccountCredentialAdmissionCoordinator.Admission.class);
+      var permit = mock(AccountCredentialAbuseService.Permit.class);
+      when(admission.permit()).thenReturn(permit);
+      when(abuse.isUsable(permit)).thenReturn(true);
+      when(subjectCustody.admit(any(), anyString()))
+          .thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return admission;
+          });
+      doAnswer(
+              call -> {
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+                return null;
+              })
+          .when(subjectCustody)
+          .recordFailure(any());
+      return admission;
+    }
+
+    AccountControlUiIssuanceService.IssuedCredential issueOperatorTenant() {
+      protectedCaller = "spiffe://firemud/ns/playable-dev/sa/spring-cloud-gateway";
+      return DevOperatorInvocationFixture.asOperator(() ->
+          service()
+              .issueDevOperatorTenant(request(tenant, context, "test-only-secret"), environment));
     }
 
     Record ownerRow;
@@ -1579,7 +1740,7 @@ class AccountControlUiIssuanceWorkflowTest {
                 transactions,
                 clock,
                 300_000L,
-                ISSUER,
+                protectedCaller,
                 subjectCustody);
       }
       return service;
@@ -1617,7 +1778,7 @@ class AccountControlUiIssuanceWorkflowTest {
 
     private AccountControlUiIssuanceRepository.Stored useOwnerRepository(
         String tokenHash, AccountControlUiAuthority.ScopeKind scopeKind, UUID tenantId) {
-      var stored = stored("COMMITTED", recoveryExpiry, tokenHash, ISSUER, scopeKind, tenantId);
+      var stored = stored("COMMITTED", recoveryExpiry, tokenHash, issuedTo, scopeKind, tenantId);
       var dsl = mock(DSLContext.class);
       ownerDsl = dsl;
       var connection = mock(java.sql.Connection.class);

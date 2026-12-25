@@ -36,6 +36,11 @@ public final class InitialGameplayLoginOwner {
     this.account = Objects.requireNonNull(account, "Canonical Account client required");
   }
 
+  /** Repeats cleanup that LOGOUT or a lost connection left unfinished; returns how much is left. */
+  public int resumeUnfinishedCleanup() {
+    return cleanup.resumeUnfinished();
+  }
+
   /**
    * Runs only from the current credential presentation. It reserves and independently reads back
    * the original journal coordinates before create-only PENDING, invokes Account as one bounded

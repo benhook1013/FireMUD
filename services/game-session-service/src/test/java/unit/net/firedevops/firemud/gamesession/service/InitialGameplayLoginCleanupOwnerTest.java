@@ -188,12 +188,13 @@ class InitialGameplayLoginCleanupOwnerTest {
       assertThat(appender.list).hasSize(1);
       ILoggingEvent event = appender.list.getFirst();
       assertThat(event.getFormattedMessage())
-          .isEqualTo("Initial LOGIN cleanup operation=ABANDON_AND_RETIRE reason=" + reason)
+          .startsWith(
+              "Initial LOGIN cleanup operation=ABANDON_AND_RETIRE reason=" + reason + " causes=")
           .doesNotContain(
               sensitiveMessage,
               ORIGINAL.requestId().toString(),
               ORIGINAL.callerContextId().toString());
-      assertThat(event.getArgumentArray()).containsExactly(reason);
+      assertThat(event.getArgumentArray()).hasSize(2).startsWith(reason);
       assertThat(event.getThrowableProxy()).isNull();
       verify(fixture.journal).abandon(ORIGINAL);
       verifyNoInteractions(fixture.closure, fixture.account);
@@ -334,6 +335,44 @@ class InitialGameplayLoginCleanupOwnerTest {
     assertThatThrownBy(() -> fixture.owner.reserve(ORIGINAL))
         .isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(fixture.journal, fixture.closure, fixture.account);
+  }
+
+  @Test
+  void aHeldRetirementIsResumedFromTheJournalUntilAccountIsTerminal() {
+    Fixture fixture = new Fixture();
+    when(fixture.journal.readUnfinishedAbandonments(Optional.empty(), 64))
+        .thenReturn(List.of(ORIGINAL));
+    doReturn(Optional.empty())
+        .doAnswer(invocation -> {
+          Function<AcknowledgedClosure, CleanupObservation> continuation =
+              invocation.getArgument(1);
+          return Optional.of(continuation.apply(new AcknowledgedClosure(ORIGINAL)));
+        })
+        .when(fixture.closure)
+        .withAcknowledgedClosure(any(), any());
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
+
+    assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1); // Account still answers PENDING.
+    fixture.response = receipt(Disposition.RETIRED);
+    assertThat(fixture.owner.resumeUnfinished()).isZero();
+    assertThat(fixture.snapshot.retainedReceipt()).contains(fixture.response);
+  }
+
+  @Test
+  void anAbandonmentTheJournalCouldNotRecordIsRetriedByThisProcess() {
+    Fixture fixture = new Fixture();
+    fixture.response = receipt(Disposition.RETIRED);
+    fixture.transactions.failCommit = true;
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
+    assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1);
+    verifyNoInteractions(fixture.account);
+
+    fixture.transactions.failCommit = false;
+    assertThat(fixture.owner.resumeUnfinished()).isZero();
+    assertThat(fixture.snapshot.retainedReceipt()).contains(fixture.response);
+    fixture.events.clear();
+    assertThat(fixture.owner.resumeUnfinished()).isZero();
+    assertThat(fixture.events).isEmpty();
   }
 
   private static InitialGameplayLoginJournalSnapshot snapshot(

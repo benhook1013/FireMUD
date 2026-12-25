@@ -52,7 +52,10 @@ import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Installed one-shot fixture delivery through the actual Account and Game Session listeners. */
+/**
+ * One-shot signer-readiness delivery through the actual Account and Game Session listeners. The
+ * supplied scope decides whether it serves an ordinary deployment or the installed fixture.
+ */
 public final class AccountInstalledFixtureReadiness {
   public static final String ENABLED = "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED";
   public static final String PROFILE =
@@ -83,7 +86,7 @@ public final class AccountInstalledFixtureReadiness {
   private final TransactionTemplate transaction;
   private final LocalPod pod;
   private final BooleanSupplier serving;
-  private final AccountInstalledFixtureScope scope;
+  private final AccountSignerReadinessScope scope;
   private final Path certificate;
   private final Clock clock = Clock.systemUTC();
   private final AccountJwtReadinessProbeOwnerProtoMapper mapper =
@@ -92,7 +95,7 @@ public final class AccountInstalledFixtureReadiness {
   private final AccountFixtureJwtReadinessReceiverGrpcService.ObservationVerifier verifier;
 
   public AccountInstalledFixtureReadiness(
-      AccountInstalledFixtureScope scope,
+      AccountSignerReadinessScope scope,
       AccountJwtReadinessProbeService probes,
       AccountJwtReadinessProbeRepository repository,
       AccountJwtValidatorInventorySource inventory,

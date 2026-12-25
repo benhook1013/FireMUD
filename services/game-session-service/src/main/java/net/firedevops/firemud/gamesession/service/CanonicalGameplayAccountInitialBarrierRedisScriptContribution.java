@@ -11,7 +11,7 @@ public final class CanonicalGameplayAccountInitialBarrierRedisScriptContribution
   public static final String SCRIPT_ID = "game-session.account-admission-barrier-initial-open.v1";
   public static final String RESOURCE_PATH =
       "redis/lua/game-session-account-admission-barrier-initial-open.lua";
-  private static final String DESCRIPTOR_PATH =
+  public static final String DESCRIPTOR_PATH =
       "/redis/scripts/game-session-account-admission-barrier-initial-open.json";
 
   @Override
