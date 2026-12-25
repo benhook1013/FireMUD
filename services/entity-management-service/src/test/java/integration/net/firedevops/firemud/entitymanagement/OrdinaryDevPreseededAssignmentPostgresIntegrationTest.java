@@ -219,8 +219,11 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
                     return committed;
                   }
                 }));
+    // A retry that still cannot read the stored assignment is retryable as well.
+    var unread = assign(ingress);
     jdbc.execute("ALTER TABLE characters_unreadable RENAME TO characters");
     assertThat(interrupted.refusal).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(unread.refusal).isEqualTo(Status.Code.UNAVAILABLE);
     assertThat(custody.settlements).isZero();
 
     var finished = assign(ingress);
