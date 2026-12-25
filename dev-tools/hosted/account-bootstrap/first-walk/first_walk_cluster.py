@@ -49,6 +49,14 @@ def create_kind_cluster(folder, kind, node_image, marker, *, runner=run):
     (folder / "kubeconfig").chmod(0o600)
 
 
+def start_own_node(created, *, runner=run, container=_container):
+    """After a machine or Docker restart the node may be stopped. Only this folder's own node is ever started."""
+    node = container(layout.NODE)
+    require(node["Id"] == created, "The dedicated Kind node is not the one this folder created")
+    if not node["State"]["Running"]:
+        runner([*DOCKER_ARGV_PREFIX, "start", created], None)
+
+
 def delete_own_cluster(folder, kind, marker, *, created=None, runner=run, container=_container):
     """Delete the one cluster this folder created. Every other cluster and kubectl context stays untouched."""
     label = f"label=io.x-k8s.kind.cluster={layout.CLUSTER}"
@@ -288,6 +296,22 @@ class FirstWalkCluster:
             live = f"{layout.NODE_DATA}/{name}"
             self.change_node("sh", "-ceu", f"find {live} -mindepth 1 -delete; cp -a {_COPY}/{name}/. {live}/; sync",
                              timeout=600)
+
+    def save_copy(self, path):
+        """Write the copy to a new private file on this machine."""
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as target:
+            subprocess.run([*self.dock, "tar", "-C", _COPY, "-czf", "-", "."], stdin=subprocess.DEVNULL, stdout=target,
+                           stderr=subprocess.DEVNULL, check=True, timeout=1800)
+            target.flush()
+            os.fsync(target.fileno())
+
+    def load_copy(self, path):
+        """Make such a file the copy. It gets its final name only when it is complete."""
+        self.forget_copy()
+        pending = _COPY + ".pending"
+        with open(path, "rb") as source:
+            subprocess.run([*self.dock, "sh", "-ceu", f"mkdir {pending}; tar -C {pending} -xzpf -; sync; mv {pending} {_COPY}"],
+                           stdin=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=1800)
 
     def forget_copy(self):
         """No revocation first: the copy is not part of what World registered."""

@@ -70,10 +70,13 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
 
 | Command | Use |
 | --- | --- |
-| `status` | Shows each step and World's registration. |
+| `status` | Shows the installed version, each step and World's registration, also while the game is open. |
 | `walk` | Repeats the walking proof. |
 | `play` | Keeps the game open so that you can log in and walk by hand; see below. |
 | `update` | Moves the installation to another version and keeps the world; see [Update](#update). |
+| `play --service` | Keeps the game open for a service manager; see [Always on](#always-on). |
+| `public` | Gives the game a public name and certificate. |
+| `backup`, `restore` | Saves the world to a folder and puts it back; see [Backup](#backup). |
 | `restart-services` | Stops and starts all services on the same data. |
 | `reregister` | Run it after a machine, WSL or Docker restart. Every process is new then, so World and Account refuse until they are observed again. If Docker didn't start the node, first run `docker start firemud-playable-dev-control-plane`. |
 | `discard --kind ...` | Gives up an installation that has no tenant yet. |
@@ -124,6 +127,49 @@ First it checks everything that can be known beforehand and changes nothing. The
 
 **Which checkout.** `play`, `walk`, `restart-services`, `reregister` and `install` run only from the installed version's checkout, because they describe that version to Account and World. `status` shows which one that is. After exit 0 it is the new checkout, otherwise still the old one. After exit 20, the old checkout's next `play`, `walk` or `reregister` registers the old version again; until then nobody can log in.
 
+## Always on
+
+`play --service` is `play` for a service manager. It has no page and writes no password file. It listens only on 127.0.0.1, by default on 2323 for Telnet and 8080 for Gateway; `--telnet-port` and `--gateway-port` change that. At each start it starts the stopped Kind node, waits for every service and registers the installation again, so it also recovers from a restart of the machine. It ends with an error when a service restarted by itself, because World and Account refuse until the new process is registered; the service manager then starts it again. A systemd unit:
+
+```ini
+[Unit]
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=notify
+User=<UID 1000>
+WorkingDirectory=<checkout of the installed version>
+ExecStart=<python3> dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py play --service --folder <folder>
+TimeoutStartSec=30min
+Restart=always
+RestartSec=10
+```
+
+Stop the unit before any other command except `status`: only one command at a time holds the folder.
+
+**Public name.** By default the game accepts only a page on this machine, and Telnet shows a certificate of the installation's own CA. To let a proxy on this machine publish the game:
+
+```bash
+python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py public --folder ~/.local/state/firemud-first-walk \
+    --origin https://play.example.org --telnet-certificate fullchain.pem --telnet-key privkey.pem
+```
+
+The certificate must cover the name in `--origin` and be one that players' programs trust, because the tool's own check then trusts exactly the same ones. All services restart once. Later versions keep both settings; run it again when the certificate is renewed. This tool opens nothing to the outside. What the proxy must do:
+
+- Telnet: pass the TCP connection on without ending TLS. TCP Proxy ends TLS itself ([ADR 0033](../../../../design/architecture/decisions/adr-0033-public-player-facing-telnet-requires-tls.md), direct mode) and sees every player under the address 127.0.0.1, so limits for each address belong in the proxy.
+- Browsers: end TLS, send only `/ws/game` and the `/api/account/auth` paths that `/play` uses to Gateway, and replace `X-Forwarded-For` with the real address. Gateway believes that header from 127.0.0.1.
+
+**Certificates between the services** are valid for one year, and nothing renews them. `status` shows until when. An installation that should live longer needs that work first.
+
+## Backup
+
+`backup --to DIR` writes the world, the accounts, the characters and the positions to a new or empty folder with mode 0700. The game stops for a few minutes, because PostgreSQL and Redis must be copied at the same moment. A folder without `backup.json` is not a complete backup. It holds password hashes and keys, so encrypt it before it leaves the machine.
+
+`restore --from DIR` replaces the installed data with a backup and starts the game on it. Everything that happened after the backup is lost, so make a new backup first if the current data may still be needed. The installed version stays; it may be newer than the backup as long as it only added migrations.
+
+A backup returns only to the installation it came from. World's launch is tied to this exact cluster and namespace, and the keys are in the install folder. If the cluster or the folder is lost, a backup alone can't bring the world back.
+
 ## Steps
 
 `keys`, `terms`, `cluster`, `images`, `manifests`, `backing`, `migration`, `databases`, `coordination`, `account-and-design`, `signer`, `creator`, `creator-terms`, `players`, `tenant`, `draft`, `target`, `owners`, `deliver`, `commit`, `publish`, `game-session`, `register`, `launch`, `issuer`, `ingress`, `browser`, `join`, `assignment`, `walk`.
@@ -160,7 +206,7 @@ First it checks everything that can be known beforehand and changes nothing. The
 
 ## Proof
 
-Run the tests with `python3 dev-tools/hosted/account-bootstrap/test-first-walk-install.py` and `test-first-walk-update.py` beside it. They cover the exact order, resume, refusals, key custody, the signer's order and its lost or expired plan, terms, assignment, the rendered overlay and its settings, mounts and ports against the Java sources (needs `kubectl`), real mutual TLS on loopback (needs `grpcio`) and the INITIAL signer's socket. The trust files that the tool writes are also read by the real Java parsers in `AccountFirstWalkSignerTrustFilesTest` and `FirstWalkBindingTest`.
+Run the tests with `python3 dev-tools/hosted/account-bootstrap/test-first-walk-install.py` and `test-first-walk-update.py` and `test-first-walk-service.py` beside it. They cover the exact order, resume, refusals, key custody, the signer's order and its lost or expired plan, terms, assignment, the rendered overlay and its settings, mounts and ports against the Java sources (needs `kubectl`), real mutual TLS on loopback (needs `grpcio`) and the INITIAL signer's socket. The trust files that the tool writes are also read by the real Java parsers in `AccountFirstWalkSignerTrustFilesTest` and `FirstWalkBindingTest`.
 
 On a cloud machine, an installation went through every step without help in about 20 minutes, with the images already built. The whole walk passed on Telnet and from a browser connection, with all services restarted in the middle. After a restart of the machine `reregister` brought it back in about three minutes. When Game Session was killed in the middle of a MOVE, the move was finished once and the player could go on after about 90 seconds. The same held for two players, both when both were moving and when one was moving while the other was in PLAY. `play` was used by hand over Telnet and on the `/play` page in Chromium.
 

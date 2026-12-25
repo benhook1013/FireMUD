@@ -193,6 +193,10 @@ class InstallKeys:
     def started(self):
         return self.root.exists()
 
+    def valid_until(self):
+        """Every certificate here was made at the same moment for the same time."""
+        return x509.load_pem_x509_certificate(self.read("workload-ca/ca.crt")).not_valid_after_utc
+
     def password(self, name):
         return json.loads(self.read("passwords.json"))[name]
 

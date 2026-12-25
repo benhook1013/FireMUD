@@ -11,11 +11,14 @@ from threading import Event
 
 import first_walk_layout as layout
 from first_walk_proof import TELNET_PORT, WEBSOCKET_PORT
+from first_walk_public import PublicAddress
 from kind_native_backing import require, write_private
 
 PAGE_PORT = 5173  # One of the overlay's allowed browser origins.
 _WEB_CLIENT = layout.REPO / "web-client"
 _SIGN_INS = "sign-ins.txt"
+_LOOK_SECONDS, _LOOKS = 15, 4
+_RESTARTED = "A service restarted, so World must register it again"
 _REOPEN_SECONDS = 180  # A replaced Pod is usually ready within a minute.
 
 
@@ -78,12 +81,14 @@ class LocalPort:
             self._process.wait(timeout=5)
 
 
-def pod_port(cluster, deployment, name, port):
+def pod_port(cluster, deployment, name, port, local=None):
+    local = local or port
+
     def command():
         _, pod = cluster.pod_of(deployment)
         return [*cluster.kube, "port-forward", "--address", "127.0.0.1", f"pod/{pod['metadata']['name']}",
-                f"{port}:{port}"]
-    return LocalPort(name, port, command, cluster.folder / f"port-{port}.log")
+                f"{local}:{port}"]
+    return LocalPort(name, local, command, cluster.folder / f"port-{port}.log")
 
 
 def play_page(folder, web_client=_WEB_CLIENT):
@@ -105,8 +110,9 @@ def write_sign_ins(folder, keys):
     return path
 
 
-def instructions(keys, sign_ins, page):
-    host = layout.service_dns(layout.TCP_PROXY)
+def instructions(keys, sign_ins, page, public=None):
+    host = public or layout.service_dns(layout.TCP_PROXY)
+    trust = "" if public else " \\\n      -CAfile " + shlex.quote(str(keys.root / "workload-ca/ca.crt"))
     browser = (
         f"Browser: open http://localhost:{PAGE_PORT}/play, sign in with an email address and password from that\n"
         f"file and choose the world. Then type PLAY {layout.WORLD_CHOICE}, LOOK, MOVE EAST." if page else
@@ -120,8 +126,7 @@ The two players' LOGIN lines, with their passwords:
 
 Telnet, in a second terminal on this machine:
   openssl s_client -quiet -crlf -connect localhost:{TELNET_PORT} -servername {host} \\
-      -verify_hostname {host} -verify_return_error \\
-      -CAfile {shlex.quote(str(keys.root / "workload-ca/ca.crt"))}
+      -verify_hostname {host} -verify_return_error{trust}
 Then type, one line at a time:
   one LOGIN line from that file
   WORLDS
@@ -151,6 +156,56 @@ def stop_signals():
             signal.signal(number, handler)
 
 
+def _tell_systemd(state):
+    """For a unit with Type=notify. Without one this does nothing."""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if address:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+            sender.sendto(state.encode("ascii"), "\0" + address[1:] if address[0] == "@" else address)
+
+
+def serve(cluster, attestor, *, telnet_port, gateway_port, processes, out=print, signals=stop_signals,
+          clock=time.monotonic):
+    """The same as ``keep_open`` for a service manager: no page, no passwords and nothing to read.
+
+    It ends with an error once a covered service runs as another process, because World and Account refuse until
+    that process is registered. The service manager starts it again, and the start registers.
+    """
+    ports = [pod_port(cluster, layout.TCP_PROXY, "Telnet", TELNET_PORT, telnet_port),
+             pod_port(cluster, layout.GATEWAY, "The Gateway", WEBSOCKET_PORT, gateway_port)]
+    registered, looked, missed = processes(), clock(), 0
+
+    with signals() as stop:
+        def stopped(seconds):
+            nonlocal looked, missed
+            for port in ports:
+                port.keep()
+            if clock() - looked >= _LOOK_SECONDS:
+                looked = clock()
+                try:
+                    require(processes() == registered, _RESTARTED)
+                    missed = 0
+                except (RuntimeError, subprocess.SubprocessError) as failure:
+                    # A busy Kubernetes may miss an answer or two. Another process is no such thing.
+                    missed += 1
+                    if str(failure) == _RESTARTED or missed == _LOOKS:
+                        raise
+            return stop.wait(seconds)
+
+        try:
+            for port in ports:
+                port.start()
+            out(f"play: open on 127.0.0.1, Telnet on port {telnet_port} and the Gateway on port {gateway_port}")
+            _tell_systemd("READY=1")
+            with open(os.devnull, "w", encoding="utf-8") as nowhere, redirect_stdout(nowhere):
+                attestor.keep_answering(stopped)
+            _tell_systemd("STOPPING=1")
+        finally:
+            for port in reversed(ports):
+                port.stop()
+    out("play: closed")
+
+
 def keep_open(cluster, keys, attestor, *, out=print, signals=stop_signals, page=play_page):
     ports = [pod_port(cluster, layout.TCP_PROXY, "Telnet", TELNET_PORT),
              pod_port(cluster, layout.GATEWAY, "The Gateway", WEBSOCKET_PORT)]
@@ -167,7 +222,7 @@ def keep_open(cluster, keys, attestor, *, out=print, signals=stop_signals, page=
         try:
             for port in ports:
                 port.start()
-            out(instructions(keys, write_sign_ins(cluster.folder, keys), web))
+            out(instructions(keys, write_sign_ins(cluster.folder, keys), web, PublicAddress(cluster.folder).host))
             # Every answer writes a line, which would soon push the instructions off the screen. Refusals still show.
             log = os.open(cluster.folder / "play.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with open(log, "w", encoding="utf-8") as answers, redirect_stdout(answers):

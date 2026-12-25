@@ -1347,7 +1347,7 @@ class InstallOrderTest(unittest.TestCase):
     def run_tool(self, **options):
         for name, content in (("operator-terms.json", json.dumps(TERMS)), ("operator-terms.txt", "Your terms.")):
             (self.folder / name).write_text(content)
-        chosen = argparse.Namespace(**{
+        chosen = argparse.Namespace(service=False, **{
             "accept_creator_terms": True, "new_launch": False, "creator_terms": self.folder / "operator-terms.json",
             "creator_terms_document": self.folder / "operator-terms.txt", **options})
         self.tool = installer.FirstWalkInstall(self.folder, chosen, sleep=self.sleeps.append, out=lambda _line: None)
