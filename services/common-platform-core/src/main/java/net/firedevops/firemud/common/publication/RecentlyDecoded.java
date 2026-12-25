@@ -15,19 +15,14 @@ import java.util.function.Supplier;
  */
 public final class RecentlyDecoded<K, V> {
   private static final int MAX_ENTRIES = 16;
-  private static final int MAX_REMEMBERED_BYTES = 1024 * 1024;
 
-  private final Map<K, V> values =
-      new LinkedHashMap<>(MAX_ENTRIES, 0.75f, true) {
-        private static final long serialVersionUID = 1L;
+  /** All inputs one decoder holds together. A small published world is already two megabytes. */
+  static final int MAX_REMEMBERED_BYTES = 16 * 1024 * 1024;
 
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
-          return size() > MAX_ENTRIES;
-        }
-      };
+  private final Map<K, V> values = new LinkedHashMap<>(MAX_ENTRIES, 0.75f, true);
+  private long rememberedBytes;
 
-  /** Decodes bytes, compared in full; large inputs are decoded every time. */
+  /** Decodes bytes, compared in full; an input beyond the whole budget is decoded every time. */
   public static <V> V bytes(RecentlyDecoded<Bytes, V> recent, byte[] input, Supplier<V> decoder) {
     if (input == null || input.length > MAX_REMEMBERED_BYTES) return decoder.get();
     return recent.get(new Bytes(input.clone()), decoder);
@@ -41,12 +36,21 @@ public final class RecentlyDecoded<K, V> {
     }
     V decoded = Objects.requireNonNull(decoder.get(), "decoded");
     synchronized (values) {
-      values.put(input, decoded);
+      if (values.put(input, decoded) == null) rememberedBytes += size(input);
+      var eldest = values.keySet().iterator();
+      while (values.size() > MAX_ENTRIES || rememberedBytes > MAX_REMEMBERED_BYTES) {
+        rememberedBytes -= size(eldest.next());
+        eldest.remove();
+      }
     }
     return decoded;
   }
 
-  /** Exact bytes. The hash is computed once because inputs run to hundreds of kilobytes. */
+  private static long size(Object input) {
+    return input instanceof Bytes bytes ? bytes.value.length : 0;
+  }
+
+  /** Exact bytes. The hash is computed once because inputs run to megabytes. */
   public static final class Bytes {
     private final byte[] value;
     private final int hash;
