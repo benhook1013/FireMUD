@@ -252,7 +252,8 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               CanonicalInitialPlayerLocationServiceGrpc.getReadCurrentPlacedPlayerLocationMethod(),
               CanonicalPlayerMovementServiceGrpc.getReadMovementRouteMethod(),
               CanonicalPlayerMovementServiceGrpc.getReadMovementReceiptMethod(),
-              CanonicalPlayerMovementServiceGrpc.getCommitMovementMethod());
+              CanonicalPlayerMovementServiceGrpc.getCommitMovementMethod(),
+              CanonicalPlayerMovementServiceGrpc.getSettleMovementMethod());
       case GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH ->
           List.of(
               CanonicalMovementDispatchReadServiceGrpc.getVerifyPendingMovementDispatchMethod());

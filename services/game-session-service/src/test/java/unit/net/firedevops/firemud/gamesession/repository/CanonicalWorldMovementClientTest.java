@@ -34,6 +34,7 @@ import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationR
 import net.firedevops.firemud.worldmanagement.v1.CanonicalPlayerMovementServiceGrpc.CanonicalPlayerMovementServiceBlockingStub;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementReceipt;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementSettlement;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -48,7 +49,8 @@ class CanonicalWorldMovementClientTest {
   private enum Rpc {
     ROUTE,
     RECEIPT,
-    COMMIT
+    COMMIT,
+    SETTLE
   }
 
   @ParameterizedTest
@@ -67,12 +69,15 @@ class CanonicalWorldMovementClientTest {
       when(f.stub.readMovementRoute(any())).thenReturn(f.route);
       when(f.stub.readMovementReceipt(any())).thenReturn(f.response);
       when(f.stub.commitMovement(any())).thenReturn(f.response);
+      when(f.stub.settleMovement(any())).thenReturn(f.settlement().setApplied(f.response).build());
+      var deadline = OperationDeadline.start(Clock.systemUTC(), Long.MAX_VALUE);
       var pending =
           executor.submit(() ->
               switch (rpc) {
                 case ROUTE -> f.client.readRoute(f.placement, f.plan.regionId(), "north");
                 case RECEIPT -> f.client.readReceipt(f.move);
                 case COMMIT -> f.client.commit(f.move);
+                case SETTLE -> f.client.settle(f.move, deadline);
               });
       try {
         assertThat(selected.await(5L, TimeUnit.SECONDS)).isTrue();
@@ -89,13 +94,14 @@ class CanonicalWorldMovementClientTest {
             case ROUTE -> Optional.of(f.route);
             case RECEIPT -> Optional.of(f.receipt);
             case COMMIT -> f.receipt;
+            case SETTLE -> Optional.of(f.receipt);
           };
       assertThat(pending.get(5L, TimeUnit.SECONDS)).isEqualTo(expected);
       verify(f.original).shutdown();
       verify(f.replacement, never()).shutdown();
       verify(f.stub).withMaxOutboundMessageSize(2048);
       verify(f.stub).withMaxInboundMessageSize(1024);
-      verify(f.stub).withDeadlineAfter(10L, TimeUnit.SECONDS);
+      if (rpc != Rpc.SETTLE) verify(f.stub).withDeadlineAfter(10L, TimeUnit.SECONDS);
       switch (rpc) {
         case ROUTE -> {
           verify(f.stub).withMaxOutboundMessageSize(16 * 1024);
@@ -103,6 +109,7 @@ class CanonicalWorldMovementClientTest {
         }
         case RECEIPT -> verify(f.stub).readMovementReceipt(any());
         case COMMIT -> verify(f.stub).commitMovement(any());
+        case SETTLE -> verify(f.stub).settleMovement(any());
       }
     }
   }
@@ -125,6 +132,30 @@ class CanonicalWorldMovementClientTest {
       var actual = ArgumentCaptor.forClass(Deadline.class);
       verify(f.stub).withDeadline(actual.capture());
       assertThat(actual.getValue().compareTo(deadline.toGrpcDeadline())).isLessThanOrEqualTo(0);
+    }
+  }
+
+  @Test
+  void onlyWorldsOwnExclusionOfThisExactMoveSettlesItAsNotApplied() throws Exception {
+    try (var f = new Fixture()) {
+      var deadline = OperationDeadline.start(Clock.systemUTC(), Long.MAX_VALUE);
+      when(f.stub.settleMovement(any())).thenReturn(f.settlement().setExcluded(true).build());
+      assertThat(f.client.settle(f.move, deadline)).isEmpty();
+      for (var wrong :
+          java.util.List.of(
+              f.settlement(),
+              f.settlement().setExcluded(false),
+              f.settlement().setExcluded(true).setSchemaVersion(2),
+              f.settlement().setExcluded(true).setEffectUuid(UUID.randomUUID().toString()),
+              f.settlement().setExcluded(true).setRequestDigest("sha256:" + "a".repeat(64)))) {
+        when(f.stub.settleMovement(any())).thenReturn(wrong.build());
+        assertThatThrownBy(() -> f.client.settle(f.move, deadline))
+            .isInstanceOf(IllegalStateException.class);
+      }
+      // "Not found" is not World's exclusion.
+      var missing = Status.NOT_FOUND.asRuntimeException();
+      when(f.stub.settleMovement(any())).thenThrow(missing);
+      assertThatThrownBy(() -> f.client.settle(f.move, deadline)).isSameAs(missing);
     }
   }
 
@@ -218,6 +249,13 @@ class CanonicalWorldMovementClientTest {
               new ServiceEndpointsProperties(), tls, channels, "world-test");
       client.init();
       ReflectionTestUtils.setField(client, "stub", stub);
+    }
+
+    CanonicalWorldMovementSettlement.Builder settlement() {
+      return CanonicalWorldMovementSettlement.newBuilder()
+          .setSchemaVersion(1)
+          .setEffectUuid(effect.toString())
+          .setRequestDigest(plan.digest());
     }
 
     @Override

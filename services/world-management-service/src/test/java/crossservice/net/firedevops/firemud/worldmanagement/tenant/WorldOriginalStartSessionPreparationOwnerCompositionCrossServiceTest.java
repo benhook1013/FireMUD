@@ -4017,6 +4017,37 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     assertThatThrownBy(() -> movement.commit(conflictingReplay))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("World movement effect differs");
+    assertThat(movement.settle(move)).contains(movement.commit(move));
+    assertThatThrownBy(() -> movement.settle(conflictingReplay))
+        .isInstanceOf(DataAccessException.class);
+    // A move that World never had is excluded for good, even when its send arrives afterwards.
+    var neverSent =
+        new WorldPlayerMovementRepository.Move(
+            actor,
+            UUID.randomUUID(),
+            "sha256:" + "c".repeat(64),
+            regionId,
+            regionEpoch,
+            executorFence,
+            current,
+            from.roomInstanceId());
+    assertThat(movement.settle(neverSent)).isEmpty();
+    assertThat(movement.settle(neverSent)).isEmpty();
+    assertThatThrownBy(() -> movement.commit(neverSent))
+        .isInstanceOf(DataAccessException.class)
+        .hasMessageContaining("World movement effect was settled as not applied");
+    assertThatThrownBy(() ->
+            movement.settle(
+                new WorldPlayerMovementRepository.Move(
+                    actor,
+                    neverSent.effectId(),
+                    "sha256:" + "d".repeat(64),
+                    regionId,
+                    regionEpoch,
+                    executorFence,
+                    current,
+                    from.roomInstanceId())))
+        .isInstanceOf(DataAccessException.class);
     assertThat(movement.read(actor)).contains(current);
     var movedLook = ordinaryLook(world, worldLocationOwner, placement, regionId);
     if (world.firstWalk() != null) {

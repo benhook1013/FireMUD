@@ -723,6 +723,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         tags,
         binding.currentIssuerSource(),
         account,
+        transitionId -> {},
         clock);
   }
 

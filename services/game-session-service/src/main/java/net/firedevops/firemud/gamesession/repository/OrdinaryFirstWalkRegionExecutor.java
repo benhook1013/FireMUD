@@ -30,7 +30,7 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(OrdinaryFirstWalkRegionExecutor.class);
   private static final String NAMESPACE = "playable-dev";
   // A command that keeps failing before anything selected it must not block the whole region.
-  private static final int MAX_UNSELECTED_ATTEMPTS = 3;
+  private static final int MAX_ATTEMPTS = 3;
   // One movement operation is bounded to five seconds; allow it to finish before interrupting it.
   private static final Duration CLOSE_WAIT = Duration.ofSeconds(10);
 
@@ -179,18 +179,21 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
     Batch active = ledger.snapshot().active();
     if (active != null) {
       boolean ours = active.matches(owner);
-      if (active.state() != State.PREPARED && !(ours && receiving.unsent(active))) {
-        recovery.recoverCurrent(serving, serving.movementDeadline());
-      } else if (ours) {
+      if (ours && (active.state() == State.PREPARED || receiving.unsent(active))) {
         var selected = active.command();
-        execute(
-            commands
-                .findCanonicalMove(
-                    selected.rowId(), selected.transitionId(), selected.finalSessionSha256())
-                .orElseThrow(() -> new IllegalStateException("Selected MOVE is unavailable")));
-      } else {
-        throw new IllegalStateException("An undispatched MOVE of an earlier lease owner is held");
+        try {
+          execute(
+              commands
+                  .findCanonicalMove(
+                      selected.rowId(), selected.transitionId(), selected.finalSessionSha256())
+                  .orElseThrow(() -> new IllegalStateException("Selected MOVE is unavailable")));
+          return true;
+        } catch (RuntimeException failure) {
+          if (attemptsAt(selected.rowId()) < MAX_ATTEMPTS) throw failure;
+          LOG.warn("Selected MOVE cannot run; asking World to end it", failure);
+        }
       }
+      recovery.recoverCurrent(serving, serving.movementDeadline());
       return true;
     }
     var next =
@@ -215,9 +218,7 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
   private boolean refuseUnselected(Owner owner, GameplayCommand command) {
     var ledger = observe();
     if (!owner.equals(ledger.owner()) || ledger.snapshot().active() != null) return false;
-    failedAttempts = failingCommand == command.getId() ? failedAttempts + 1 : 1;
-    failingCommand = command.getId();
-    if (failedAttempts < MAX_UNSELECTED_ATTEMPTS) return false;
+    if (attemptsAt(command.getId()) < MAX_ATTEMPTS) return false;
     return commands.markAcceptedCommandFailed(
         command.getTenantId(),
         command.getGameInstanceId(),
@@ -225,6 +226,12 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
         "CANONICAL_MOVE_UNAVAILABLE",
         "The move could not be planned",
         clock.instant());
+  }
+
+  private int attemptsAt(long command) {
+    failedAttempts = failingCommand == command ? failedAttempts + 1 : 1;
+    failingCommand = command;
+    return failedAttempts;
   }
 
   private CanonicalGameplayRegionExecutionCurrentness.Ledger observe() {

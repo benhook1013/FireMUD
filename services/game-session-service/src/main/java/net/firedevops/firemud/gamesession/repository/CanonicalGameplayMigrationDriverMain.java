@@ -620,7 +620,8 @@ public final class CanonicalGameplayMigrationDriverMain {
         Map.entry("1078", "V1078__retain_canonical_move_admission.sql"),
         Map.entry("1079", "V1079__original_new_admitted_teardown.sql"),
         Map.entry("1090", "V1090__retain_ordinary_first_walk_launch.sql"),
-        Map.entry("1091", "V1091__settle_expired_gameplay_admission.sql"));
+        Map.entry("1091", "V1091__settle_expired_gameplay_admission.sql"),
+        Map.entry("1092", "V1092__abandon_interrupted_canonical_move.sql"));
   }
 
   private static List<MigrationSourceIdentity> migrationSourceInventory(Flyway flyway) {

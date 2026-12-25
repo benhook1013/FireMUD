@@ -642,7 +642,7 @@ class CanonicalHumanRuntimeCompletionRepositoryPostgresIntegrationTest {
           prepareStarting(
               harness,
               "human-runtime-expired-original-after-reservation",
-              1091,
+              1092,
               Duration.ofSeconds(10));
       var admission = admissionRepository(harness);
       var completion =

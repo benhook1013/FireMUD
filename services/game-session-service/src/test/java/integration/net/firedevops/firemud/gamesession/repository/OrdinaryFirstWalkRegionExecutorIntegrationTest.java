@@ -21,6 +21,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
@@ -35,6 +36,8 @@ import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.BeanUtils;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -85,15 +88,15 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
                     .build()));
     when(world.readRoute(any(), any(), eq("south"), any())).thenReturn(Optional.empty());
     when(planner.planCanonicalMove(any(), any(), any())).thenReturn(TO_ROOM);
-    when(world.commit(any(), any()))
-        .thenAnswer(call -> {
-          RetainedMove move = call.getArgument(0);
-          worldReceipts.put(
-              move.root().effectId(),
-              new WorldReceipt(move.root().effectId(), move.root().requestDigest(), TO_ROOM, 5));
-          if (loseWorldAnswers.get()) throw new IllegalStateException("World answer was lost");
-          return worldReceipts.get(move.root().effectId());
-        });
+    worldCommits();
+    doAnswer(
+            call -> {
+              RetainedMove move = call.getArgument(0);
+              if (loseWorldAnswers.get()) throw new IllegalStateException("World is unavailable");
+              return Optional.ofNullable(worldReceipts.get(move.root().effectId()));
+            })
+        .when(world)
+        .settle(any(), any());
     when(world.readReceipt(any(), any()))
         .thenAnswer(call -> {
           RetainedMove move = call.getArgument(0);
@@ -102,6 +105,23 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
           }
           return Optional.ofNullable(worldReceipts.get(move.root().effectId()));
         });
+  }
+
+  private void worldCommits() {
+    doAnswer(
+            call -> {
+              RetainedMove move = call.getArgument(0);
+              worldReceipts.put(
+                  move.root().effectId(),
+                  new WorldReceipt(
+                      move.root().effectId(), move.root().requestDigest(), TO_ROOM, 5));
+              if (loseWorldAnswers.get()) {
+                throw new IllegalStateException("World answer was lost");
+              }
+              return worldReceipts.get(move.root().effectId());
+            })
+        .when(world)
+        .commit(any(), any());
   }
 
   @Test
@@ -218,6 +238,153 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
       awaitOutcome(command, "APPLIED");
     }
     verify(world, times(1)).commit(any(), any());
+  }
+
+  /** The process stopped before World had the move, at each point where that can happen. */
+  @ParameterizedTest
+  @EnumSource(Interrupted.class)
+  void aMoveThatNeverReachedWorldEndsAfterARestartAndTheNextOneRuns(Interrupted interrupted)
+      throws Exception {
+    var command = interrupt(interrupted);
+    try (var executor = executor(successor(), () -> {})) {
+      executor.start();
+      awaitOutcome(command, "FAILED");
+      assertThat(reread(command).getGameplayResult()).isEqualTo("NOT_APPLIED");
+      awaitOutcome(queue("move north"), "APPLIED");
+    }
+    assertThat(worldReceipts).hasSize(1);
+  }
+
+  /** Without a new player nobody would start an executor, so teardown ends the move itself. */
+  @ParameterizedTest
+  @EnumSource(Interrupted.class)
+  void teardownEndsTheMoveOfAPlayerWhoseProcessIsGone(Interrupted interrupted) throws Exception {
+    var command = interrupt(interrupted);
+    var original = regionBinding.installation();
+    var region = OrdinaryGameplayRegionCustody.Region.of(committed.candidate().bindingIdentity());
+    var owner =
+        CanonicalGameplayRegionLeaseOwnerFactory.compose(
+            fixture.dsl(),
+            ownerClient,
+            ownerUri,
+            catalog,
+            scope -> original.incarnation,
+            sources.resolver,
+            new RuntimeIdentity(
+                "game-session-service",
+                "teardown-successor",
+                "localhost",
+                CLOCK.instant(),
+                "test",
+                "test",
+                "controlled-image"),
+            Duration.ofSeconds(30),
+            CLOCK);
+    var transfer =
+        OrdinaryFirstWalkAdmission.restartTransfer(fixture.dsl(), ownerClient, tags, CLOCK);
+    try (var custody = new OrdinaryGameplayRegionCustody(owner, transfer, CLOCK);
+        var serving = new OrdinaryFirstWalkRegionServing(custody::serving, executors())) {
+      var moves =
+          new OrdinaryFirstWalkMovementSettlement(
+              fixture.dsl(),
+              custody,
+              serving,
+              new CanonicalMovementReceiptRecoveryOwner(batches, world),
+              CLOCK);
+      // The earlier process may still be alive while its grant is.
+      assertThatThrownBy(() -> moves.settle(fixture.transitionId()))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(custody.serving(region)).isEmpty();
+      admin.pexpire(ascii(original.grant.key()), 0);
+      moves.settle(fixture.transitionId());
+      assertThat(reread(command).getExecutionOutcome()).isEqualTo("FAILED");
+      assertThat(commands.hasUnsettledCanonicalMove(fixture.transitionId())).isFalse();
+      var held = custody.serving(region).orElseThrow();
+      moves.settle(fixture.transitionId());
+      assertThat(custody.serving(region)).containsSame(held);
+
+      // The next admission serves the same installation.
+      serving.admitted(held, target());
+      awaitOutcome(queue("move north"), "APPLIED");
+    }
+  }
+
+  private enum Interrupted {
+    BEFORE_THE_MARKER,
+    BEFORE_STAGED,
+    BEFORE_THE_SEND
+  }
+
+  /** Runs one move until its process is gone at that point, with nothing in World. */
+  private GameplayCommand interrupt(Interrupted point) {
+    var command = queue("move north");
+    var reached = new java.util.concurrent.atomic.AtomicInteger();
+    boolean staged = point == Interrupted.BEFORE_THE_SEND;
+    if (staged) {
+      doAnswer(
+              call -> {
+                reached.incrementAndGet();
+                throw new IllegalStateException("The process stops here");
+              })
+          .when(world)
+          .commit(any(), any());
+    } else if (point == Interrupted.BEFORE_THE_MARKER) {
+      admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().removeCommand(CommandType.HSET));
+    } else {
+      fixture
+          .dsl()
+          .execute(
+              """
+              CREATE FUNCTION fixture_refuse_staging() RETURNS trigger LANGUAGE plpgsql AS $$
+              BEGIN RAISE EXCEPTION 'The process stops here'; END; $$;
+              CREATE TRIGGER aaa_fixture_refuse_staging
+              BEFORE UPDATE ON game_session_canonical_movement_batch
+              FOR EACH ROW WHEN (NEW.state = 'STAGED')
+              EXECUTE FUNCTION fixture_refuse_staging()
+              """);
+    }
+    loseWorldAnswers.set(true);
+    try (var executor = executor(regionBinding.installation(), () -> {})) {
+      executor.start();
+      Awaitility.await()
+          .atMost(Duration.ofSeconds(20))
+          .until(() -> staged ? reached.get() > 0 : openBatchState() != null);
+      executor.close();
+    }
+    assertThat(openBatchState()).isEqualTo(staged ? "STAGED" : "PREPARED");
+    loseWorldAnswers.set(false);
+    if (staged) {
+      worldCommits();
+    } else if (point == Interrupted.BEFORE_THE_MARKER) {
+      admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().addCommand(CommandType.HSET));
+    } else {
+      fixture
+          .dsl()
+          .execute(
+              "DROP TRIGGER aaa_fixture_refuse_staging ON game_session_canonical_movement_batch;"
+                  + " DROP FUNCTION fixture_refuse_staging()");
+    }
+    var identity = committed.candidate().bindingIdentity();
+    var marker =
+        ascii(
+            CanonicalGameplayRegionRedisKeys.pendingMovement(
+                identity.tenantId(), identity.gameInstanceId(), identity.regionId()));
+    assertThat(admin.exists(marker)).isEqualTo(point == Interrupted.BEFORE_THE_MARKER ? 0 : 1);
+    return command;
+  }
+
+  private String openBatchState() {
+    return fixture
+        .dsl()
+        .fetchOptional(
+            "SELECT state FROM game_session_canonical_movement_batch WHERE cleared_at IS NULL")
+        .map(row -> row.get("state", String.class))
+        .orElse(null);
+  }
+
+  private Installation successor() throws Exception {
+    admin.pexpire(ascii(regionBinding.installation().grant.key()), 0);
+    return actualTransferHandoff();
   }
 
   /** The production restart transfer: no attested observation, a newer fence, and MOVE goes on. */

@@ -102,6 +102,38 @@ final class CanonicalMovementCommandLifecycle {
     }
   }
 
+  /** Called only after the batch owner abandoned the root that World excluded, in this tx. */
+  static void markInterrupted(DSLContext tx, Owner owner, Batch batch) {
+    if (batch.cleared()
+        || batch.state() != State.COMMITTED
+        || owner.executorFence() < batch.originalFence()
+        || owner.executorFence() == batch.originalFence() && !batch.matches(owner)) {
+      throw inconsistent();
+    }
+    LocalDateTime committed =
+        requireCommand(tx, owner, batch).get("batch_committed_at", LocalDateTime.class);
+    if (committed == null
+        || tx.execute(
+                """
+                UPDATE gameplay_command SET execution_outcome = 'FAILED',
+                    gameplay_result = 'NOT_APPLIED', failure_code = 'CANONICAL_MOVE_INTERRUPTED',
+                    failure_message = 'The move was interrupted and did not happen',
+                    completed_at = ?, last_attempt_at = ?
+                WHERE id = ? AND original_move_transition_id = ?
+                    AND original_move_final_session_sha256 = ?
+                    AND execution_outcome IN ('ACCEPTED', 'STAGED') AND gameplay_result = 'PENDING'
+                    AND completed_at IS NULL
+                """,
+                committed,
+                committed,
+                batch.command().rowId(),
+                batch.command().transitionId(),
+                batch.command().finalSessionSha256())
+            != 1) {
+      throw inconsistent();
+    }
+  }
+
   private static Record requireCommand(DSLContext tx, Owner owner, Batch batch) {
     // Scope comes from the retained canonical batch and root. The numeric command
     // row is the exact original locator checked at selection, never a UUID cast

@@ -38,6 +38,7 @@ class AdmittedGameplayTeardownConfiguration {
       CanonicalGameplayTenantGameplayTagRepository tags,
       CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource issuerSource,
       AccountTenantCapacityClient account,
+      CanonicalGameplayAdmittedTeardownOwner.OpenMoves moves,
       Clock clock) {}
 
   @Bean
@@ -55,6 +56,7 @@ class AdmittedGameplayTeardownConfiguration {
                     receipt,
                     OperationDeadline.start(
                         sources.clock(), sources.clock().millis() + ACCOUNT_LIMIT.toMillis())),
+        sources.moves(),
         sources.clock());
   }
 
