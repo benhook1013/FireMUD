@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -144,7 +145,7 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
       JsonNode registered,
       Deadline deadline,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    var connection = live(budget);
+    var connection = live(deadline, budget);
     try {
       var commands = connection.async();
       if (!COORDINATION_USER.equals(await(commands.aclWhoami(), deadline))) {
@@ -176,7 +177,7 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
    * the server for its run ID and this client never reconnects by itself.
    */
   private StatefulRedisConnection<byte[], byte[]> live(
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+      Deadline deadline, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     var known = live.get();
     if (known != null) {
       if (known.isOpen()) return known;
@@ -184,7 +185,7 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
     }
     var opened =
         budget == null
-            ? redis.connect(ByteArrayCodec.INSTANCE)
+            ? connect(deadline)
             : CanonicalGameplayOriginalNewCapacityExecutionOwner.connectForRead(redis, budget);
     while (!live.compareAndSet(null, opened)) {
       var first = live.get();
@@ -196,6 +197,37 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
       discard(first);
     }
     return opened;
+  }
+
+  /** Ends with the caller's time; a connection that arrives later is closed, never kept. */
+  private StatefulRedisConnection<byte[], byte[]> connect(Deadline deadline) {
+    var opening = new CompletableFuture<StatefulRedisConnection<byte[], byte[]>>();
+    Thread.ofVirtual()
+        .name("first-walk-currentness-connect")
+        .start(() -> {
+          try {
+            var opened = redis.connect(ByteArrayCodec.INSTANCE);
+            if (!opening.complete(opened)) opened.closeAsync();
+          } catch (RuntimeException | Error failure) {
+            opening.completeExceptionally(failure);
+          }
+        });
+    try {
+      return opening.get(
+          Math.max(0, deadline.timeRemaining(TimeUnit.MILLISECONDS)), TimeUnit.MILLISECONDS);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      abandon(opening);
+      throw unavailable();
+    } catch (ExecutionException | TimeoutException failure) {
+      abandon(opening);
+      throw differs("REDIS_UNAVAILABLE");
+    }
+  }
+
+  private static void abandon(CompletableFuture<StatefulRedisConnection<byte[], byte[]>> opening) {
+    if (opening.cancel(false) || opening.isCompletedExceptionally()) return;
+    opening.join().closeAsync();
   }
 
   private void discard(StatefulRedisConnection<byte[], byte[]> connection) {

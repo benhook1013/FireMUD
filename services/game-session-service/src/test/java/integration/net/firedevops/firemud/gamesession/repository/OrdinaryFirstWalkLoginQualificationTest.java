@@ -2,9 +2,14 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import io.grpc.Deadline;
+import io.lettuce.core.RedisURI;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec.Identity;
@@ -54,6 +59,29 @@ class OrdinaryFirstWalkLoginQualificationTest {
     var other = "sha256:" + "0".repeat(64);
     assertThat(qualification(binding()).acquire(SCOPE, other)).isEmpty();
     assertThat(qualification(other).acquire(SCOPE, other)).isEmpty();
+  }
+
+  @Test
+  void aRedisThatNeverAnswersTheHandshakeCannotOutlastTheCaller() throws Exception {
+    try (var silent = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+      var uri =
+          RedisURI.Builder.redis(silent.getInetAddress().getHostAddress(), silent.getLocalPort())
+              .withTimeout(Duration.ofSeconds(30))
+              .build();
+      var redis = PinnedRedisClient.create(uri);
+      try {
+        var currentness = new OrdinaryFirstWalkIssuerCurrentness(world, redis, world.podUid);
+        assertTimeoutPreemptively(
+            Duration.ofSeconds(10),
+            () ->
+                assertThatThrownBy(
+                        () -> currentness.read(current, Deadline.after(1, TimeUnit.SECONDS), null))
+                    .isInstanceOf(IllegalStateException.class));
+        assertThat(silent.accept().isConnected()).isTrue();
+      } finally {
+        redis.shutdown(Duration.ZERO, Duration.ofSeconds(2));
+      }
+    }
   }
 
   private String binding() {
