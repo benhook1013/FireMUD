@@ -24,6 +24,7 @@ import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOper
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerBootstrap.Open;
 import net.firedevops.firemud.gamesession.service.GameSessionStartSessionOperatorAuthorizationCoordinator.AuthorizationResult;
 import net.firedevops.firemud.gamesession.service.GameSessionStartSessionOperatorAuthorizationCoordinator.Progress;
+import net.firedevops.firemud.gamesession.service.OrdinaryFirstWalkLaunchCoordinator.Launched;
 import net.firedevops.firemud.gamesession.service.OrdinaryFirstWalkLaunchCoordinator.Steps;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -77,7 +78,9 @@ class OrdinaryFirstWalkLaunchCoordinatorTest {
     when(steps.settle(operation)).thenReturn(receipt.digest());
     when(steps.openIssuer(request, receipt)).thenReturn(issuer);
 
-    assertThat(coordinator.launch(operation)).isEqualTo(coordinator.launch(operation));
+    var launched = new Launched(receipt, issuer);
+    assertThat(coordinator.launch(operation)).isEqualTo(launched);
+    assertThat(coordinator.launch(operation)).isEqualTo(launched);
 
     verify(steps, never()).authorize(any());
     verify(steps, never()).redeem(any());
