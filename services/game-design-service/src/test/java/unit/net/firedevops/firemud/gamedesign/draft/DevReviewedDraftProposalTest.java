@@ -9,6 +9,7 @@ import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Proposa
 import net.firedevops.firemud.common.authoring.DraftBaseReference;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
 import net.firedevops.firemud.common.testing.DevInitialDraftReceiptFixture;
+import net.firedevops.firemud.gamedesign.publication.TemplateConfigSource;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
 
@@ -40,6 +41,7 @@ class DevReviewedDraftProposalTest {
             Owner.GAME_DESIGN_CONTROL_PLANE,
             Owner.GAME_DESIGN_CONTROL_PLANE,
             Owner.GAME_DESIGN_CONTROL_PLANE,
+            Owner.GAME_DESIGN_CONTROL_PLANE,
             Owner.WORLD_MANAGEMENT,
             Owner.WORLD_MANAGEMENT,
             Owner.WORLD_MANAGEMENT,
@@ -49,6 +51,13 @@ class DevReviewedDraftProposalTest {
     assertThat(proposal.revisions())
         .extracting(revision -> revision.revisionId())
         .doesNotHaveDuplicates();
+    assertThat(TemplateConfigSource.mutations(proposal))
+        .filteredOn(TemplateConfigSource.Mutation::changesTemplateRow)
+        .singleElement()
+        .satisfies(template -> {
+          assertThat(template.operation()).isEqualTo(TemplateConfigSource.OperationKind.CREATE);
+          template.config().requireAvailableOwnerReads();
+        });
     var policy =
         new ObjectMapper().readTree(proposal.revisions().getFirst().payload()).get("policy");
     assertThat(policy.get("worldSlug").asString()).isEqualTo(initial.source().worldSlug());
