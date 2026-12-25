@@ -84,6 +84,17 @@ final class AccountDevCreatorTermsInstallation {
       return HostedTermsEncoding.digest(adultStatement.getBytes(StandardCharsets.UTF_8));
     }
 
+    /** Every adult-statement input, so the retained environment binding refuses a change. */
+    private String adultPolicyDigest() {
+      var policy =
+          adultStatementDigest()
+              + "/"
+              + adultStatementPolicyVersion
+              + "/"
+              + adultStatementPolicyReference;
+      return HostedTermsEncoding.digest(policy.getBytes(StandardCharsets.UTF_8));
+    }
+
     private PublicationEvidence evidence() {
       return evidence(
           hostedScopeId,
@@ -254,6 +265,12 @@ final class AccountDevCreatorTermsInstallation {
         || !shown.adultStatementDigest().equals(answer.adultStatementDigest())) {
       throw unavailable();
     }
+    return record(authenticatedAccount, signInRequestId, answer, shown);
+  }
+
+  /** One at a time, so an overlapping repeat waits and then reads the original result. */
+  private synchronized IndividualHostedTermsAcceptance record(
+      UUID authenticatedAccount, UUID signInRequestId, Answer answer, Shown shown) {
     var recorded = recorded(answer.acceptanceRequestId());
     if (recorded != null) {
       if (!authenticatedAccount.equals(recorded.accountId())
@@ -335,7 +352,7 @@ final class AccountDevCreatorTermsInstallation {
         current.versionId(),
         current.sourceVersion(),
         AccountDevOperatorInvocation.URI,
-        "playable-dev-terms-binding/" + request,
+        "playable-dev-terms-binding/" + request + "/" + installed.adultPolicyDigest(),
         null,
         null);
   }

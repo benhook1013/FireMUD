@@ -205,6 +205,7 @@ public final class AccountControlUiActorService {
                   .withRequiredOwners();
           var dispatch = new DevReviewedDraftGrpcCodec.CommitRequest(proposal.initial(), original);
           fences.lockProducerSourcesNowait(current.source.sources());
+          fences.requireOnlyOperationForVersion(original);
           fences.reserve(original);
           return dispatch;
         });

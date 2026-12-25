@@ -341,7 +341,7 @@ final class AccountDevHumanOperatorRpcRegistration {
       try {
         envelope(wire, wire.getSchemaVersionList());
         initial = initialReceipt(single(wire.getInitialDraftReceiptList()));
-        operation = commitOperation(single(wire.getCommitOperationIdList()), initial);
+        operation = reviewedOperation(single(wire.getCommitOperationIdList()), initial);
         login = selected(primary(single(wire.getPrimaryList())), initial.request());
       } catch (RuntimeException malformed) {
         invalid(out);
@@ -374,7 +374,7 @@ final class AccountDevHumanOperatorRpcRegistration {
       try {
         envelope(wire, wire.getSchemaVersionList());
         initial = initialReceipt(single(wire.getInitialDraftReceiptList()));
-        operation = commitOperation(single(wire.getCommitOperationIdList()), initial);
+        operation = reviewedOperation(single(wire.getCommitOperationIdList()), initial);
         reviewedDigest = single(wire.getReviewedDraftDigestList());
         if (!GameTenantCreationDigest.isDigest(reviewedDigest)) throw invalid();
         login = selected(primary(single(wire.getPrimaryList())), initial.request());
@@ -409,8 +409,8 @@ final class AccountDevHumanOperatorRpcRegistration {
       try {
         envelope(wire, wire.getSchemaVersionList());
         initial = initialReceipt(single(wire.getInitialDraftReceiptList()));
-        commit = commitOperation(single(wire.getCommitOperationIdList()), initial);
-        publish = uuid(single(wire.getPublishOperationIdList()));
+        commit = reviewedOperation(single(wire.getCommitOperationIdList()), initial);
+        publish = reviewedOperation(single(wire.getPublishOperationIdList()), initial);
         if (publish.equals(commit)) throw invalid();
         login = selected(primary(single(wire.getPrimaryList())), initial.request());
       } catch (RuntimeException malformed) {
@@ -432,7 +432,8 @@ final class AccountDevHumanOperatorRpcRegistration {
       }
     }
 
-    private static UUID commitOperation(String text, DevInitialDraftCreationReceipt initial) {
+    /** Refuses an ID that the initial Draft already uses, for a commit or a publication. */
+    private static UUID reviewedOperation(String text, DevInitialDraftCreationReceipt initial) {
       return new DevReviewedDraftGrpcCodec.ProposalRequest(uuid(text), initial).commitOperationId();
     }
 

@@ -7,10 +7,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorPartyRepository;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.hostedterms.HostedTermsEnvironmentBinding.CurrentEnvironmentBoundary;
+import net.firedevops.firemud.accountservice.hostedterms.IndividualHostedTermsAcceptance;
 import net.firedevops.firemud.accountservice.repository.AccountTenantCreationBootstrapOperationRepository;
 import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
 import net.firedevops.firemud.accountservice.service.session.AccountDevCreatorTermsInstallation.Answer;
@@ -86,6 +91,27 @@ class AccountDevCreatorTermsInstallationPostgresIntegrationTest {
   }
 
   @Test
+  void overlappingRepeatsOfOneAnswerAllReturnTheSameAcceptance() throws Exception {
+    var installation = installation(terms("Test terms"));
+    var answer = answer(installation.show(creator), true, true);
+    var start = new CountDownLatch(1);
+    try (var callers = Executors.newFixedThreadPool(4)) {
+      var results = new ArrayList<Future<IndividualHostedTermsAcceptance>>();
+      for (int caller = 0; caller < 4; caller++) {
+        results.add(
+            callers.submit(() -> {
+              start.await();
+              return installation.accept(creator, UUID.randomUUID(), answer);
+            }));
+      }
+      start.countDown();
+      var first = results.getFirst().get();
+      for (var result : results) assertThat(result.get()).isEqualTo(first);
+    }
+    assertThat(count("account_individual_hosted_terms_acceptances", creator)).isEqualTo(1);
+  }
+
+  @Test
   void aMissingAnswerAStaleScreenOrAnotherAccountRecordsNothing() {
     var installation = installation(terms("Test terms"));
     var shown = installation.show(creator);
@@ -154,11 +180,31 @@ class AccountDevCreatorTermsInstallationPostgresIntegrationTest {
             original.adultStatementPolicyReference(),
             original.adultStatementPolicyVersion());
     assertThatThrownBy(() -> installation(changed).install()).isInstanceOf(RuntimeException.class);
+    assertThatThrownBy(() -> installation(adult(original, "Changed statement", 1L)).install())
+        .isInstanceOf(RuntimeException.class);
+    assertThatThrownBy(() -> installation(adult(original, original.adultStatement(), 2L)).install())
+        .isInstanceOf(RuntimeException.class);
     assertThat(installation(original).install()).isEqualTo(installed);
     assertThatThrownBy(() -> installation(false, "playable-dev", original))
         .isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> installation(true, "production", original))
         .isInstanceOf(IllegalStateException.class);
+  }
+
+  private static Terms adult(Terms terms, String statement, long policyVersion) {
+    return new Terms(
+        terms.publicationRequestId(),
+        terms.bindingRequestId(),
+        terms.hostedScopeId(),
+        terms.operatorLegalIdentity(),
+        terms.operatorIdentityVersion(),
+        terms.document(),
+        terms.publicationEvidenceReference(),
+        terms.noticeEvidenceReference(),
+        terms.effectiveAt(),
+        statement,
+        terms.adultStatementPolicyReference(),
+        policyVersion);
   }
 
   private static Answer answer(Shown shown, boolean adult, boolean accepts) {

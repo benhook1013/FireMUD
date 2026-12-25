@@ -148,8 +148,7 @@ class AccountDevReviewedDraftPhaseTest {
         .doNothing()
         .when(gameDesign)
         .publish(publish, CREATOR);
-    when(publications.readSettledWorldOutcome(
-            initial.target().canonicalTenantId(), publish.publishRequestId()))
+    when(publications.readSettledWorldOutcome(reviewed, publish.publishRequestId()))
         .thenReturn(Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty())
         .thenReturn(Optional.of("PUBLISHED"));
 

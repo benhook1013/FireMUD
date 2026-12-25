@@ -24,7 +24,7 @@ The private [`playable-dev` operator path](../../architecture/microservices/acco
 - `AccountDevCreatorTermsInstallationPostgresIntegrationTest` covers installing, showing and accepting the terms against real PostgreSQL.
 - `DevInitialDraftCreationPostgresIntegrationTest` and `AccountDevOperatorAuthorityPostgresIntegrationTest` each cover one side of an expired initial-Draft request: Game Design's permanent refusal that blocks a late write, and Account keeping its hold until that refusal is read. No test drives both sides together.
 
-The sign-in and operator calls are not proven end to end. An interrupted publication can't be finished after its original sign-in ends.
+The sign-in and operator calls are not proven end to end. A publication interrupted before Game Design records its result can't be finished after its original sign-in ends.
 
 ### Selected Entity and Automation intake prerequisite
 

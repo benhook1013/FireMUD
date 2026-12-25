@@ -455,6 +455,29 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   }
 
   @Test
+  void aCompetingCommitIsRefusedBeforeItHoldsAnything() throws Exception {
+    deliverSource();
+    var winner = UUID.randomUUID();
+    var loser = UUID.randomUUID();
+    var reviewed = phase.prepare(initial, winner);
+    // The winner has reserved at Account but Game Design has not selected it yet.
+    Runnable compete =
+        () -> {
+          var other = phase.prepare(initial, loser);
+          assertThatThrownBy(() -> phase.commit(creator, initial, loser, other.digest()))
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessageContaining("already holds this Version");
+        };
+    beforePhase.set(() -> beforePhase.set(compete));
+
+    assertThat(phase.commit(creator, initial, winner, reviewed.digest()).outcome())
+        .isEqualTo(Outcome.COMMITTED);
+
+    assertThat(actors().readRetainedOriginalDraft(loser)).isEmpty();
+    assertCommitted(reviewed);
+  }
+
+  @Test
   void aLostCommitReplyIsSettledFromTheOwnersInTheSameCall() throws Exception {
     deliverSource();
     var operation = UUID.randomUUID();

@@ -13,6 +13,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.google.protobuf.ByteString;
 import io.grpc.Attributes;
 import io.grpc.Context;
 import io.grpc.Grpc;
@@ -34,6 +35,8 @@ import net.firedevops.firemud.account.v1.DevHumanAcceptCreatorTermsRequest;
 import net.firedevops.firemud.account.v1.DevHumanAcceptCreatorTermsResponse;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
 import net.firedevops.firemud.account.v1.DevHumanPrimary;
+import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftRequest;
+import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsRequest;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsResponse;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
@@ -43,6 +46,7 @@ import net.firedevops.firemud.accountservice.hostedterms.IndividualHostedTermsAc
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.testing.DevInitialDraftReceiptFixture;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
@@ -380,6 +384,46 @@ class AccountDevOperatorInvocationTest {
     verify(denied).onError(error.capture());
     assertThat(Status.fromThrowable(error.getValue()).getCode())
         .isEqualTo(Status.Code.UNAUTHENTICATED);
+  }
+
+  @Test
+  void aPublicationCannotReuseAnIdentityOfItsInitialDraft() throws Exception {
+    var runner = mock(AccountDevHumanAuthoringPhaseRunner.class);
+    var service = new AccountDevHumanOperatorRpcRegistration.OperatorService(runner);
+    var initial = DevInitialDraftReceiptFixture.create();
+    var commit = UUID.randomUUID();
+    var fresh = UUID.randomUUID();
+    var request =
+        DevHumanPublishCommittedDraftRequest.newBuilder()
+            .addSchemaVersion(1)
+            .addPrimary(
+                DevHumanPrimary.newBuilder()
+                    .addRequestId(UUID.randomUUID().toString())
+                    .addCallerContextId(UUID.randomUUID().toString())
+                    .addEmail("fixture@example.invalid")
+                    .addSecret("test-primary"))
+            .addInitialDraftReceipt(ByteString.copyFrom(initial.canonicalBytes()))
+            .addCommitOperationId(commit.toString())
+            .addPublishOperationId(fresh.toString())
+            .build();
+    for (var used : List.of(commit, initial.target().canonicalVersionId())) {
+      StreamObserver<DevHumanPublishCommittedDraftResponse> out = observer();
+      asOperator(
+          DevHumanAuthoringOperatorServiceGrpc.getPublishCommittedDraftMethod(),
+          () ->
+              service.publishCommittedDraft(
+                  request.toBuilder().setPublishOperationId(0, used.toString()).build(), out));
+      var error = ArgumentCaptor.forClass(Throwable.class);
+      verify(out).onError(error.capture());
+      assertThat(Status.fromThrowable(error.getValue()).getCode())
+          .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+    verifyNoInteractions(runner);
+
+    asOperator(
+        DevHumanAuthoringOperatorServiceGrpc.getPublishCommittedDraftMethod(),
+        () -> service.publishCommittedDraft(request, observer()));
+    verify(runner).publishCommittedDraft(any(), eq(initial), eq(commit), eq(fresh));
   }
 
   @SuppressWarnings("unchecked")

@@ -56,19 +56,19 @@ public final class GrpcSelectedOwnerIntakeAuthorizationProducerClient
     Objects.requireNonNull(request);
     if (!namespace.equals(request.targetNamespace()))
       throw new IllegalArgumentException("Account selected-owner intake namespace mismatch");
-    var current =
-        requireInitializedStub("Account selected-owner intake authorization client unavailable");
     try {
       var response =
-          current
-              .withCallCredentials(
-                  new CompositeCallCredentials(
-                      new GrpcServerPeerIdentityCallCredentials(peer()),
-                      SelectedOwnerIntakeAuthorizationProducerCredentials.forAuthorize(
-                          originalCreatorCredential)))
-              .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-              .authorizeSelectedOwnerIntake(
-                  SelectedOwnerIntakeAuthorizationProducerProtoCodec.toRequest(request));
+          withPublishedInitializedStub(
+              "Account selected-owner intake authorization client unavailable",
+              stub ->
+                  stub.withCallCredentials(
+                          new CompositeCallCredentials(
+                              new GrpcServerPeerIdentityCallCredentials(peer()),
+                              SelectedOwnerIntakeAuthorizationProducerCredentials.forAuthorize(
+                                  originalCreatorCredential)))
+                      .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                      .authorizeSelectedOwnerIntake(
+                          SelectedOwnerIntakeAuthorizationProducerProtoCodec.toRequest(request)));
       return SelectedOwnerIntakeAuthorizationProducerProtoCodec.fromResponse(request, response);
     } catch (StatusRuntimeException unavailable) {
       // Remote diagnostics are not trusted to exclude credential-bearing request data.
