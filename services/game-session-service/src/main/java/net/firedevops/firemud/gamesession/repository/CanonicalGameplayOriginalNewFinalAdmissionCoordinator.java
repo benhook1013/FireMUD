@@ -665,8 +665,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     steps.accept("current_account");
     var currentOpen = openDeadline(accountOpen, operation);
     var issuerOpen = readIssuerOpen(source, currentOpen);
-    return withRegion(
-        source, privateRegionInstallation, accountOpen, issuerOpen, currentOpen);
+    return withRegion(source, privateRegionInstallation, accountOpen, issuerOpen, currentOpen);
   }
 
   /**
