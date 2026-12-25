@@ -52,8 +52,8 @@ class OrdinaryFirstWalkGameplayConfiguration {
 
   /** Connects only when an owner first needs it. */
   @Bean(destroyMethod = "shutdown")
-  PinnedRedisClient firstWalkCoordinationRedis(FirstWalkWorkload workload) {
-    return PinnedRedisClient.create(
+  ReusingPinnedRedisClient firstWalkCoordinationRedis(FirstWalkWorkload workload) {
+    return new ReusingPinnedRedisClient(
         coordinationUri(workload),
         SslOptions.builder().trustManager(workload.path(REDIS_MOUNT, "ca.crt").toFile()).build());
   }
