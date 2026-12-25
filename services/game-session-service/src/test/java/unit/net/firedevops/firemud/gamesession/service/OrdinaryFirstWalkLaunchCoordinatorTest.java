@@ -99,15 +99,20 @@ class OrdinaryFirstWalkLaunchCoordinatorTest {
     var launched = new Launched(receipt, issuer);
     assertThatThrownBy(() -> coordinator.launch(operation)).hasMessage("template read failed");
 
+    // Another operation that runs in between must not take the original claim away.
+    var other = new UUID(0, 99);
+    when(steps.retained(other)).thenReturn(request);
+    when(steps.continueRetained(request)).thenReturn(receipt);
+    assertThatThrownBy(() -> coordinator.launch(other)).hasMessageContaining("another operation");
+
     when(steps.retained(operation)).thenReturn(request);
     assertThat(coordinator.launch(operation)).isEqualTo(launched);
     verify(steps, times(2)).launch(claim, request);
     verify(steps, times(1)).redeem(any());
-    verify(steps, never()).continueRetained(any());
+    verify(steps, times(1)).continueRetained(any());
 
-    when(steps.continueRetained(request)).thenReturn(receipt);
     assertThat(coordinator.launch(operation)).isEqualTo(launched);
-    verify(steps).continueRetained(request);
+    verify(steps, times(2)).continueRetained(request);
   }
 
   @Test

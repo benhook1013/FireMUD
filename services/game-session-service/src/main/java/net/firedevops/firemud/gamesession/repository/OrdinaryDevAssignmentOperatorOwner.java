@@ -46,9 +46,10 @@ public final class OrdinaryDevAssignmentOperatorOwner {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) throw unavailable();
     var before = account.read(operation);
-    var source = source(before);
+    // A settled receipt is final, so later changes to the realm or its instance don't matter.
     if (before.outcome() == DevOperatorCustody.Outcome.COMMITTED) return before;
     if (before.outcome() != DevOperatorCustody.Outcome.HELD) throw unavailable();
+    var source = source(before);
     var assigned = entity.assign(before.request());
     var settled = account.read(operation);
     if (settled.outcome() != DevOperatorCustody.Outcome.COMMITTED

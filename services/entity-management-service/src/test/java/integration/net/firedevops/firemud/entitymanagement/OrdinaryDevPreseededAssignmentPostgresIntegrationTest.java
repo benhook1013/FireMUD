@@ -10,6 +10,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -55,6 +56,8 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionOperations;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -202,6 +205,31 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
   }
 
   @Test
+  void aCommittedCharacterThatCannotBeReadBackIsRetryableAndSettlesOnTheNextCall() {
+    var transaction = new TransactionTemplate(transactions);
+    var interrupted =
+        assign(
+            ingress(
+                custody,
+                new TransactionOperations() {
+                  @Override
+                  public <T> T execute(TransactionCallback<T> action) {
+                    T committed = transaction.execute(action);
+                    jdbc.execute("ALTER TABLE characters RENAME TO characters_unreadable");
+                    return committed;
+                  }
+                }));
+    jdbc.execute("ALTER TABLE characters_unreadable RENAME TO characters");
+    assertThat(interrupted.refusal).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(custody.settlements).isZero();
+
+    var finished = assign(ingress);
+    assertThat(finished.refusal).isNull();
+    assertThat(custody.settlements).isEqualTo(1);
+    assertOneCharacter(finished.value.getCharacterUuid());
+  }
+
+  @Test
   void anOrderThatStopsBeingCurrentDuringTheOwnerReadsWritesNothing() {
     custody.currentReads = 1;
     var refused = assign(ingress);
@@ -344,6 +372,18 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
 
   @Test
   void anAssignmentThatWaitedForTheRefusalIsBlockedOnceItCommits() throws Exception {
+    // A current order, so that only the refusal, not expiry, can stop this write.
+    refusalBlocks(() -> write(grant(System.currentTimeMillis() + 60_000L)));
+  }
+
+  @Test
+  void anAssignmentWithoutAnOrderAlsoWaitsForTheRefusalAndIsBlocked() throws Exception {
+    refusalBlocks(() ->
+        characters.assignPreseededActor(
+            intent, evidence(), identity(), intent.mutationIntentDigest()));
+  }
+
+  private void refusalBlocks(Callable<PreseededActorAssignmentResult> assignment) throws Exception {
     custody = new AccountStandIn(grant(System.currentTimeMillis() - 1L));
     var refused = new CountDownLatch(1);
     var commit = new CountDownLatch(1);
@@ -358,8 +398,7 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
                   }));
       try {
         await(refused);
-        // A current order, so that only the refusal, not expiry, can stop this write.
-        var writer = workers.submit(() -> write(grant(System.currentTimeMillis() + 60_000L)));
+        var writer = workers.submit(assignment);
         awaitAdvisoryWaiter();
         assertThat(writer.isDone()).isFalse();
         commit.countDown();
@@ -461,6 +500,11 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
   }
 
   private OrdinaryDevPreseededActorAssignmentIngress ingress(AccountStandIn standIn) {
+    return ingress(standIn, new TransactionTemplate(transactions));
+  }
+
+  private OrdinaryDevPreseededActorAssignmentIngress ingress(
+      AccountStandIn standIn, TransactionOperations transaction) {
     return new OrdinaryDevPreseededActorAssignmentIngress(
         new OrdinaryDevPreseededActorAssignmentOwner(
             true,
@@ -470,7 +514,7 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
             (accountUuid, tenantUuid, requestUuid) -> staging,
             (request, accountIdentity, eligibility) -> evidence(),
             characters,
-            new TransactionTemplate(transactions)));
+            transaction));
   }
 
   private Recorded<AssignPreseededActorResponse> assign(
