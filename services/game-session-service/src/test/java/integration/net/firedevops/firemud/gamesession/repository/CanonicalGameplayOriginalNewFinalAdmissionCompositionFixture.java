@@ -1166,6 +1166,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     return new IssuerCutoff();
   }
 
+  @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The fixture that opened it owns this inner view.")
   public final class IssuerCutoff {
     private final CanonicalGameplayIssuerAdmissionBarrierRepository repository =
         new CanonicalGameplayIssuerAdmissionBarrierRepository(

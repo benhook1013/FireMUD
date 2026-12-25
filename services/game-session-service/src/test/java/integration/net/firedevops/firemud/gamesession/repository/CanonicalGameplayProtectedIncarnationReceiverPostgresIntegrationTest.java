@@ -805,10 +805,16 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
     }
 
     private void answer(SocketChannel channel, KeyPair key) throws Exception {
-      var reader =
+      try (var reader =
           new BufferedReader(
-              new InputStreamReader(Channels.newInputStream(channel), StandardCharsets.US_ASCII));
-      var payload = (ObjectNode) JSON.readTree(reader.readLine());
+              new InputStreamReader(Channels.newInputStream(channel), StandardCharsets.US_ASCII))) {
+        channel.write(ByteBuffer.wrap(sign(reader.readLine(), key)));
+        answered.incrementAndGet();
+      }
+    }
+
+    private static byte[] sign(String challenge, KeyPair key) throws Exception {
+      var payload = (ObjectNode) JSON.readTree(challenge);
       String prefix = OrdinaryFirstWalkInitialAccountBarrierObservationSource.SCHEMA_PREFIX;
       assertThat(payload.get("schema").textValue()).isEqualTo(prefix + "request/v1");
       String keyId = OrdinaryFirstWalkInitialAccountBarrierObservationSource.KEY_ID;
@@ -830,8 +836,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
                   Base64.getEncoder().encodeToString(canonical),
                   "signatureBase64",
                   Base64.getEncoder().encodeToString(signature.sign())));
-      channel.write(ByteBuffer.wrap((response + "\n").getBytes(StandardCharsets.US_ASCII)));
-      answered.incrementAndGet();
+      return (response + "\n").getBytes(StandardCharsets.US_ASCII);
     }
 
     @Override

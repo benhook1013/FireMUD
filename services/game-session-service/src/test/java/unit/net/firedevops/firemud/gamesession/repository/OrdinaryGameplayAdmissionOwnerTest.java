@@ -719,46 +719,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
   @Test
   void ordinaryPreseededPlacementRequiresExactSchemaOneAssignmentAndSelectedTarget() {
     var f = new Fixture();
-    UUID tenant = UUID.randomUUID(),
-        realm = UUID.randomUUID(),
-        game = UUID.randomUUID(),
-        version = UUID.randomUUID(),
-        namespace = UUID.randomUUID(),
-        assignment = UUID.randomUUID();
-    when(f.target.canonicalTenantId()).thenReturn(tenant);
-    when(f.target.realmId()).thenReturn(realm);
-    when(f.target.worldSlug()).thenReturn("two-room");
-    when(f.target.realmSlug()).thenReturn("public");
-    when(f.target.canonicalGameInstanceId()).thenReturn(game);
-    when(f.target.catalogRevision()).thenReturn(4L);
-    when(f.target.canonicalVersionId()).thenReturn(version);
-    when(f.target.playableStateNamespaceId()).thenReturn(namespace);
-    when(f.target.activeWorldEpoch()).thenReturn(7L);
-    var expected =
-        PreseededActorAssignmentExpectedTarget.newBuilder()
-            .setCanonicalTenantUuid(tenant.toString())
-            .setRealmUuid(realm.toString())
-            .setWorldSlug("two-room")
-            .setRealmSlug("public")
-            .setGameInstanceId(game.toString())
-            .setCatalogRevision(4L)
-            .setCanonicalVersionUuid(version.toString())
-            .setFrozenPolicyDigest("a".repeat(64))
-            .setPlayableStateNamespaceUuid(namespace.toString())
-            .setPublishedReleaseBundleRef("retained-release")
-            .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
-            .build();
-    var placement =
-        CanonicalInitialPlayerLocationRequest.newBuilder()
-            .setSchemaVersion(1)
-            .setPlacementOperationUuid(UUID.randomUUID().toString())
-            .setCanonicalAccountUuid(f.account.toString())
-            .setCharacterUuid(UUID.randomUUID().toString())
-            .setAssignmentUuid(assignment.toString())
-            .setAssignmentIntentDigest("b".repeat(64))
-            .setExpectedTarget(expected)
-            .setActiveLifecycleEpoch(7L)
-            .build();
+    var placement = preseededPlacement(f, UUID.randomUUID());
+    var expected = placement.getExpectedTarget();
     assertThatCode(() ->
             OrdinaryGameplayAdmissionOwner.requireOrdinaryPreseededPlacement(f.target, placement))
         .doesNotThrowAnyException();
@@ -846,6 +808,50 @@ class OrdinaryGameplayAdmissionOwnerTest {
     verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader, f.issuer);
   }
 
+  /** The exact published target and the placement of its already assigned character. */
+  private static CanonicalInitialPlayerLocationRequest preseededPlacement(
+      Fixture f, UUID character) {
+    UUID tenant = UUID.randomUUID(),
+        realm = UUID.randomUUID(),
+        game = UUID.randomUUID(),
+        version = UUID.randomUUID(),
+        namespace = UUID.randomUUID(),
+        assignment = UUID.randomUUID();
+    when(f.target.canonicalTenantId()).thenReturn(tenant);
+    when(f.target.realmId()).thenReturn(realm);
+    when(f.target.worldSlug()).thenReturn("two-room");
+    when(f.target.realmSlug()).thenReturn("public");
+    when(f.target.canonicalGameInstanceId()).thenReturn(game);
+    when(f.target.catalogRevision()).thenReturn(4L);
+    when(f.target.canonicalVersionId()).thenReturn(version);
+    when(f.target.playableStateNamespaceId()).thenReturn(namespace);
+    when(f.target.activeWorldEpoch()).thenReturn(7L);
+    var expected =
+        PreseededActorAssignmentExpectedTarget.newBuilder()
+            .setCanonicalTenantUuid(tenant.toString())
+            .setRealmUuid(realm.toString())
+            .setWorldSlug("two-room")
+            .setRealmSlug("public")
+            .setGameInstanceId(game.toString())
+            .setCatalogRevision(4L)
+            .setCanonicalVersionUuid(version.toString())
+            .setFrozenPolicyDigest("a".repeat(64))
+            .setPlayableStateNamespaceUuid(namespace.toString())
+            .setPublishedReleaseBundleRef("retained-release")
+            .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+            .build();
+    return CanonicalInitialPlayerLocationRequest.newBuilder()
+            .setSchemaVersion(1)
+            .setPlacementOperationUuid(UUID.randomUUID().toString())
+            .setCanonicalAccountUuid(f.account.toString())
+            .setCharacterUuid(character.toString())
+            .setAssignmentUuid(assignment.toString())
+            .setAssignmentIntentDigest("b".repeat(64))
+            .setExpectedTarget(expected)
+            .setActiveLifecycleEpoch(7L)
+            .build();
+  }
+
   /** One prepared original whose upstream steps succeed; only the final coordinator is scripted. */
   private static final class PreparedFixture implements AutoCloseable {
     static final long LEASE_EXPIRY = 10_000L;
@@ -883,13 +889,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
               (installation, target) -> {});
       attempt = owner.begin(f.join);
       var character = UUID.randomUUID();
-      var placement =
-          CanonicalInitialPlayerLocationRequest.newBuilder()
-              .setSchemaVersion(2)
-              .setCanonicalAccountUuid(f.account.toString())
-              .setCharacterUuid(character.toString());
-      placement.getPlayerCreatedOriginBuilder();
-      placement.getExpectedTargetBuilder().setPublishedReleaseBundleRef("controlled-release");
+      var placement = preseededPlacement(f, character);
       var source = mock(CanonicalGameplayRegionRuntimeStatusRepository.Source.class);
       var status = mock(CanonicalGameplayRegionRuntimeStatus.class);
       when(candidate.tenantId()).thenReturn(UUID.randomUUID());
@@ -915,7 +915,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
               constructor.newInstance(
                   mock(CanonicalGameplayRegionLeaseOwner.class),
                   attempt.transitionId(),
-                  placement.build(),
+                  placement,
                   null,
                   source,
                   null,

@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -96,8 +98,9 @@ class OrdinaryDevRegionIncarnationSourceTest {
   private static FirstWalkIssuerCohortSourceCodec.Result registered(
       long revision, Consumer<ObjectNode> change) {
     try (var input =
-        OrdinaryDevRegionIncarnationSourceTest.class.getResourceAsStream(
-            "/controlled-first-walk-issuer-cohort.json")) {
+        Files.newInputStream(
+            Path.of(
+                "../common-platform-core/src/test/resources/controlled-first-walk-issuer-cohort.json"))) {
       var root = (ObjectNode) JSON.readTree(input);
       change.accept(root);
       byte[] bytes =
