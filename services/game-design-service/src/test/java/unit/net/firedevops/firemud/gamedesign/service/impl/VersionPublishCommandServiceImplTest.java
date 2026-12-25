@@ -2084,12 +2084,21 @@ class VersionPublishCommandServiceImplTest {
         () -> service.reconcileFullVersionPublishMechanics(fixture.request()));
     when(publishAttemptRepository.requirePublicationPending(fixture.attempt()))
         .thenThrow(new IllegalStateException("PUBLICATION_OPERATION_SEALED_OR_CHANGED"));
-    assertThrows(
-        RuntimeException.class,
-        () -> service.reconcileFullVersionPublishMechanics(fixture.request()));
+    var sealed =
+        assertThrows(
+            PublishAttemptService.FullVersionTransactionException.class,
+            () -> service.reconcileFullVersionPublishMechanics(fixture.request()));
+    assertEquals("PUBLICATION_OPERATION_SEALED_OR_CHANGED", sealed.getCause().getMessage());
 
     org.mockito.Mockito.verifyNoInteractions(
-        publishGateService, assetExportService, publishedReleaseBundleService);
+        publishGateService,
+        assetExportService,
+        publishedReleaseBundleService,
+        versionAssetArtifactService,
+        recordedParticipantDigestService,
+        worldProducer);
+    verify(versionRepository, never()).save(any(Version.class));
+    verify(publishAttemptRepository, never()).sealPublication(any(), any(Boolean.class));
     verify(publishAttemptService, never()).markFullVersionFailed(any(), any(), any());
   }
 

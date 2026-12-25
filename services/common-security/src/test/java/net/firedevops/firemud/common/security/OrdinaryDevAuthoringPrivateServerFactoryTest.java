@@ -4,12 +4,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.grpc.MethodDescriptor;
 import io.grpc.Server;
 import io.grpc.ServerCall;
 import io.grpc.ServerServiceDefinition;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -35,6 +37,7 @@ import net.firedevops.firemud.automationscripting.v1.AutomationSelectedSourceInt
 import net.firedevops.firemud.automationscripting.v1.AutomationSelectedSourceIntakeTerminalReadServiceGrpc;
 import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftPhaseCredentials;
 import net.firedevops.firemud.common.authoring.DraftTerminalReadGrpcLimits;
 import net.firedevops.firemud.common.automation.sourceintake.AutomationSelectedSourceIntakeCommandGrpcCodec;
 import net.firedevops.firemud.common.entity.sourceintake.EntitySelectedSourceIntakeCommandGrpcCodec;
@@ -77,6 +80,7 @@ import net.firedevops.firemud.worldmanagement.v1.WorldPublishedStartLocationRead
 import net.firedevops.firemud.worldmanagement.v1.WorldSelectedDraftPublicationFreezeServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldSelectedOwnerInventoryReadServiceGrpc;
 import org.junit.jupiter.api.Test;
+import org.springframework.grpc.server.ServerBuilderCustomizer;
 
 class OrdinaryDevAuthoringPrivateServerFactoryTest {
   @Test
@@ -122,12 +126,21 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                 assertThat(actual.transportMaximumBytes()).isEqualTo(maximum);
                 assertThat(arguments.get(6)).isEqualTo(maximum);
                 // Only the creator-credential listeners widen the transport's metadata bound.
-                assertThat((List<?>) arguments.get(1))
+                @SuppressWarnings("unchecked")
+                var customizers =
+                    (List<ServerBuilderCustomizer<NettyServerBuilder>>) arguments.get(1);
+                assertThat(customizers)
                     .hasSize(
                         switch (purpose) {
                           case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION -> 1;
                           default -> 0;
                         });
+                for (var customizer : customizers) {
+                  var builder = mock(NettyServerBuilder.class);
+                  customizer.customize(builder);
+                  verify(builder)
+                      .maxInboundMetadataSize(DevReviewedDraftPhaseCredentials.MAX_METADATA_BYTES);
+                }
                 when(factory.createServer()).thenReturn(server);
               })) {
         assertThat(create(purpose, definitions(exact))).isSameAs(server);

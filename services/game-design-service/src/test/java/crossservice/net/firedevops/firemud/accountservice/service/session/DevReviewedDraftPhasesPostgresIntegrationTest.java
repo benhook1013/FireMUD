@@ -460,6 +460,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     var winner = UUID.randomUUID();
     var loser = UUID.randomUUID();
     var reviewed = phase.prepare(initial, winner);
+    var competed = new java.util.concurrent.atomic.AtomicBoolean();
     // The winner has reserved at Account but Game Design has not selected it yet.
     Runnable compete =
         () -> {
@@ -467,12 +468,14 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
           assertThatThrownBy(() -> phase.commit(creator, initial, loser, other.digest()))
               .isInstanceOf(IllegalStateException.class)
               .hasMessageContaining("already holds this Version");
+          competed.set(true);
         };
-    beforePhase.set(() -> beforePhase.set(compete));
+    beforePhase.set(compete);
 
     assertThat(phase.commit(creator, initial, winner, reviewed.digest()).outcome())
         .isEqualTo(Outcome.COMMITTED);
 
+    assertThat(competed).isTrue();
     assertThat(actors().readRetainedOriginalDraft(loser)).isEmpty();
     assertCommitted(reviewed);
   }
