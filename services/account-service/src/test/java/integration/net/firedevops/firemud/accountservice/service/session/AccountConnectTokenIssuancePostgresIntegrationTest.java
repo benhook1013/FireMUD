@@ -22,7 +22,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
 import net.firedevops.firemud.account.v1.AuthenticateResponse;
 import net.firedevops.firemud.account.v1.FirstPartyConnectLogin;
@@ -155,6 +157,39 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
                   .getError()
                   .getCode())
           .isEqualTo("AUTH_INVALID_CREDENTIALS");
+    }
+  }
+
+  @Test
+  void onlyOneOfTwoSimultaneousLoginsSpendsTheToken() throws Exception {
+    try (var stack = new Stack(Clock.systemUTC());
+        var threads = Executors.newFixedThreadPool(2)) {
+      stack.readiness("OPEN", FENCE);
+      UUID player = stack.account.getAccountUuid();
+      var token = stack.issuer.issue(stack.scope, "two-logins").connectToken();
+      UUID jti = UUID.fromString(stack.verify(token).source().connectTokenJti());
+      var requests = List.of(UUID.randomUUID(), UUID.randomUUID());
+      var contexts = List.of(UUID.randomUUID(), UUID.randomUUID());
+      var together = new CyclicBarrier(2);
+      var logins =
+          List.of(0, 1).stream()
+              .map(i ->
+                  threads.submit(() -> {
+                    together.await(20, TimeUnit.SECONDS);
+                    return stack.login(requests.get(i), contexts.get(i), player, jti);
+                  }))
+              .toList();
+      var answers =
+          List.of(logins.get(0).get(60, TimeUnit.SECONDS), logins.get(1).get(60, TimeUnit.SECONDS));
+
+      assertThat(answers)
+          .extracting(answer -> answer.getError().getCode())
+          .containsExactlyInAnyOrder("", "AUTH_INVALID_CREDENTIALS");
+      int winner = answers.get(0).getError().getCode().isEmpty() ? 0 : 1;
+      assertThat(answers.get(winner).getAuthToken()).isNotEmpty();
+      assertThat(
+              stack.login(requests.get(winner), contexts.get(winner), player, jti).getAuthToken())
+          .isEqualTo(answers.get(winner).getAuthToken());
     }
   }
 
