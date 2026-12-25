@@ -47,7 +47,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  * Drives the region executor over the real admission, movement ledger, PostgreSQL and Redis owners.
  * World's movement answers and Game Logic's plan are controlled inputs.
  */
-@Testcontainers
+@Testcontainers(disabledWithoutDocker = true)
 class OrdinaryFirstWalkRegionExecutorIntegrationTest
     extends CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTestSupport {
   private static final long FROM_ROOM = 101;
