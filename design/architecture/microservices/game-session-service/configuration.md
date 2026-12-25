@@ -136,6 +136,8 @@ Letting players in needs its own settings, all together; startup refuses and nam
 | `firemud.first-walk.coordination-binding-id` | The storage digest of the registered Coordination Redis, `sha256:` and 64 hex digits |
 | `firemud.services.account-service`, `firemud.services.game-logic-service` | Their `playable-dev` cluster DNS names on port 6565 |
 
+The [browser connection](../spring-cloud-gateway/configuration.md#browser-connection) additionally needs `firemud.first-walk.browser.enabled=true`, `firemud.gameplay.authenticated-listener.enabled=true` with its port and TLS bundle, and Gateway's public key mounted at `connect-context-verification/public.pem`. Game Session trusts only that key for browser connect contexts.
+
 The generic LOGIN Coordination sources and the pre-v1 gate waivers must stay off, because this mode supplies its own. In first-walk mode the canonical route, roster and decision reads come from the private listeners instead of the generic clients.
 
 LOGIN's Coordination qualification is World's current registration: the fence is the registration revision, and each check reads World, this Pod and the live Redis again. It detects a Redis reset, restore or promotion but cannot hold one off. The install tool must therefore revoke the registration before it touches Coordination Redis.

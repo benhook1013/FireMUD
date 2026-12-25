@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -283,7 +284,10 @@ class CanonicalInitialPlayerLocationClientTest {
     assertThat(client.placeInitialPlayer(request)).isEqualTo(applied);
     assertThat(client.readInitialPlayerLocation(request)).isEqualTo(applied);
     assertThat(client.readInitialPlayerLocationRegion(request)).isEqualTo(region);
-    verify(stub, times(3)).withDeadlineAfter(20L, TimeUnit.SECONDS);
+    // Placement and its readback carry the caller's deadline, capped at the same 20 seconds.
+    verify(stub, times(2))
+        .withDeadline(argThat(deadline -> deadline.timeRemaining(TimeUnit.SECONDS) <= 20L));
+    verify(stub).withDeadlineAfter(20L, TimeUnit.SECONDS);
     verify(stub).withMaxInboundMessageSize(8 * 1024);
     verify(stub).withMaxOutboundMessageSize(16 * 1024);
 

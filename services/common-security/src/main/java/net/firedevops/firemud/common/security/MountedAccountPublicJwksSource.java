@@ -173,8 +173,8 @@ public final class MountedAccountPublicJwksSource implements TrustedPublicJwksSo
 
   private void requireBytes(ReadResult snapshot, byte[] expected) {
     byte[] actual = snapshot.jwksBytes();
+    if (actual == null) throw new InvalidJwksException();
     try {
-      if (actual == null) throw new InvalidJwksException();
       if (!Arrays.equals(actual, expected)) {
         if (pinned != null
             && lastAcceptedBytes != null
@@ -187,7 +187,7 @@ public final class MountedAccountPublicJwksSource implements TrustedPublicJwksSo
         throw new InvalidJwksException();
       }
     } finally {
-      if (actual != null) Arrays.fill(actual, (byte) 0);
+      Arrays.fill(actual, (byte) 0);
     }
   }
 }

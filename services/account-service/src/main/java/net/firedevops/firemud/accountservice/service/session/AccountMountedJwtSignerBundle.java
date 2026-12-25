@@ -579,7 +579,7 @@ public final class AccountMountedJwtSignerBundle {
         throw invalid();
       }
       return GameplayConnectToken.compact(signingInput, signature);
-    } catch (Exception failure) {
+    } catch (GeneralSecurityException | RuntimeException failure) {
       throw invalid();
     } finally {
       wipe(signature);

@@ -284,7 +284,14 @@ public final class AccountGameplayAuthenticateReceiver {
         UUID accountId = AccountUuidText.parseOrNull(request.getConnectLogin().getAccountId());
         if (accountId == null) throw new IllegalArgumentException("Canonical Account required");
         UUID tokenJti = requireV4(request.getConnectLogin().getConnectTokenJti());
-        email = connectLogins.email(accountId).orElse("");
+        var retained = connectLogins.email(accountId);
+        if (retained.isEmpty()) {
+          responseObserver.onNext(
+              rejection(AuthenticationErrorCodes.INVALID_CREDENTIALS, "Invalid credentials"));
+          responseObserver.onCompleted();
+          return;
+        }
+        email = retained.get();
         credential = tokenJti.toString();
         credentials = connectLogins.forLogin(requestId, accountId, tokenJti);
       }
