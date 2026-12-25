@@ -826,7 +826,8 @@ class GameLogicGrpcServiceTest {
         digestService,
         mockAttestationService(),
         meters,
-        workloadNamespace);
+        workloadNamespace,
+        false);
   }
 
   @Test

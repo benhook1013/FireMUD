@@ -179,12 +179,13 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                     };
                 assertThat(actual.transportMaximumBytes()).isEqualTo(maximum);
                 assertThat(arguments.get(6)).isEqualTo(maximum);
-                // Only the creator-credential listeners widen the transport's metadata bound.
+                // Every listener permits the clients' pings; only the creator-credential ones also
+                // widen the transport's metadata bound.
                 assertThat((List<?>) arguments.get(1))
                     .hasSize(
                         switch (purpose) {
-                          case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION -> 1;
-                          default -> 0;
+                          case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION -> 2;
+                          default -> 1;
                         });
                 when(factory.createServer()).thenReturn(server);
               })) {
