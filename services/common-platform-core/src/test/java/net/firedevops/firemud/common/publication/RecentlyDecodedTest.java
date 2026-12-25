@@ -3,13 +3,12 @@ package net.firedevops.firemud.common.publication;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class RecentlyDecodedTest {
-  private final RecentlyDecoded<ByteBuffer, String> recent = new RecentlyDecoded<>();
+  private final RecentlyDecoded<RecentlyDecoded.Bytes, String> recent = new RecentlyDecoded<>();
   private final AtomicInteger decoded = new AtomicInteger();
 
   @Test

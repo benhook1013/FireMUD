@@ -34,6 +34,7 @@ import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServi
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalGameplayRosterOwnerReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredSourceIntakeServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredVersionIdentityServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldDraftTerminalReadServiceGrpc;
@@ -287,7 +288,7 @@ public final class GrpcRequestBytePolicy {
   /** World's player placement for Game Session in the first walk. */
   public static GrpcRequestBytePolicy ordinaryFirstWalkWorldPlayer() {
     return new GrpcRequestBytePolicy(
-        net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc
+        CanonicalInitialPlayerLocationServiceGrpc
             .getServiceDescriptor()
             .getMethods()
             .stream()

@@ -88,8 +88,8 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
 
   /**
    * Nested so that the two applications never hold the fixed private ports together. The same real
-   * application with LOGIN and PLAY switched on. Only Account's public keys are controlled:
-   * Game Session reads them while it starts, and no Account runs here.
+   * application with LOGIN and PLAY switched on. Only Account's public keys are controlled: Game
+   * Session reads them while it starts, and no Account runs here.
    */
   @Nested
   @TestPropertySource(

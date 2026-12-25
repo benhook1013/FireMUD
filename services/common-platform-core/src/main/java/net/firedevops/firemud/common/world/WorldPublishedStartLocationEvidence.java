@@ -73,8 +73,8 @@ public record WorldPublishedStartLocationEvidence(
           .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
           .build();
 
-  private static final RecentlyDecoded<ByteBuffer, WorldPublishedStartLocationEvidence> RECENT =
-      new RecentlyDecoded<>();
+  private static final RecentlyDecoded<RecentlyDecoded.Bytes, WorldPublishedStartLocationEvidence>
+      RECENT = new RecentlyDecoded<>();
   private static final RecentlyDecoded<Relation, Boolean> RECENT_RELATIONS =
       new RecentlyDecoded<>();
   private static final RecentlyDecoded<WorldPublishedStartLocationEvidence, byte[]>

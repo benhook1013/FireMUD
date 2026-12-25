@@ -255,10 +255,26 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
                       "UPDATE accounts SET role = 'admin' WHERE id = ?", f.account.getId())))
           .isInstanceOf(org.jooq.exception.DataAccessException.class);
 
+      var committed = proof.selection().selectedCommit();
+      String publishRequestId = proof.selection().intent().publishRequestId();
+      var otherCommit =
+          DraftCommitBinding.create(
+              committed.target(),
+              UUID.randomUUID(),
+              UUID.randomUUID(),
+              committed.baseCommitId(),
+              committed.revisions(),
+              committed.affectedUnits());
+      assertThat(repository.readSettledWorldOutcome(committed, publishRequestId)).isEmpty();
+      assertThatThrownBy(() -> repository.readSettledWorldOutcome(otherCommit, publishRequestId))
+          .hasMessageContaining("another committed Draft");
+
       byte[] receipt =
           f.tx(() ->
               repository.settle(
                   operation, noPublication, "ABORTED", noPublication.canonicalBytes()));
+      assertThat(repository.readSettledWorldOutcome(committed, publishRequestId))
+          .contains("ABORTED");
       assertThatThrownBy(() ->
               f.tx(() ->
                   repository.settle(operation, published, "PUBLISHED", published.canonicalBytes())))

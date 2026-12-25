@@ -128,7 +128,8 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
                 dsl, redis, tags, namespace, clock),
             clock,
             SESSION_MILLIS,
-            // No region runs commands yet, so an admitted player needs nothing more from its region.
+            // No region runs commands yet, so an admitted player needs nothing more from its
+            // region.
             (installation, target) -> {});
   }
 
