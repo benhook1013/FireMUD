@@ -444,10 +444,8 @@ class CanonicalInitialPlayerLocationClientTest {
                 () -> client.placeInitialPlayer(request, Deadline.after(5L, TimeUnit.SECONDS)));
         assertThat(placed.get(5L, TimeUnit.SECONDS)).isEqualTo(applied);
         var read =
-            executor.submit(
-                () ->
-                    client.readInitialPlayerLocation(
-                        request, Deadline.after(5L, TimeUnit.SECONDS)));
+            executor.submit(() ->
+                client.readInitialPlayerLocation(request, Deadline.after(5L, TimeUnit.SECONDS)));
         assertThat(read.get(5L, TimeUnit.SECONDS)).isEqualTo(applied);
       }
     }
