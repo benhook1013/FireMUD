@@ -1665,6 +1665,22 @@ class OperatorCallsTest(unittest.TestCase):
     def assign(self):
         return self.operators.assign_character("player", E)
 
+    def test_a_publication_has_its_own_name_and_a_commit_has_a_uuid(self):
+        publish, commit = self.journal.operation("draft-publish"), self.journal.operation("draft-commit")
+        name = f"playable-dev-publish-{publish}"
+        self.replies = [wire.message((1, 1), (2, publish), (3, "PUBLISHED"), (4, name)),
+                        wire.message((1, 1), (2, commit), (3, "COMMITTED"), (4, B)),
+                        wire.message((1, 1), (2, commit), (3, "COMMITTED"), (4, name))]
+        self.assertEqual(self.operators.publish(b"receipt"), name)
+        self.assertEqual(self.operators.commit(b"receipt", SHA), B)
+        self.assertRaises(RuntimeError, self.operators.commit, b"receipt", SHA)
+
+    def test_the_release_is_read_by_the_commit_the_owner_named(self):
+        asked = []
+        cluster = SimpleNamespace(sql=lambda _service, sql: asked.append(sql) or '{"templateId": 1}')
+        self.assertEqual(owners.read_published_release(cluster, {"tenantId": A, "versionId": E}, B), {"templateId": 1})
+        self.assertIn(f"p.source_commit_id='{B}'", asked[0])
+
     def test_each_person_repeats_only_their_own_operation(self):
         sent = {}
         for person, account in zip(layout.PEOPLE, (B, E, A), strict=True):
