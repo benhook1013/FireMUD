@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -18,6 +19,7 @@ import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 class OrdinaryFirstWalkRegionExecutorsTest {
   private final Identity registered =
@@ -51,8 +53,15 @@ class OrdinaryFirstWalkRegionExecutorsTest {
     var order = inOrder(registration, issuer, factory, executor);
     order.verify(registration).requireServing(target);
     order.verify(issuer).requireOpen(registered);
-    order.verify(factory).apply(any(), any());
+    var registrationCheck = ArgumentCaptor.forClass(Runnable.class);
+    order.verify(factory).apply(eq(installation), registrationCheck.capture());
     order.verify(executor).start();
+
+    // The running executor keeps asking the same registration.
+    registrationCheck.getValue().run();
+    var revoked = new IllegalStateException("revoked");
+    when(registration.requireServing(target)).thenThrow(revoked);
+    assertThatThrownBy(registrationCheck.getValue()::run).isSameAs(revoked);
   }
 
   @Test

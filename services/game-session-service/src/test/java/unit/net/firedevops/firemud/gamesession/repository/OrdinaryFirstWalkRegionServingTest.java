@@ -96,6 +96,20 @@ class OrdinaryFirstWalkRegionServingTest {
   }
 
   @Test
+  void aLateReportOfAReplacedGrantLeavesTheNewExecutorRunning() {
+    var earlier = installation(region, mock(LeaseGrant.class));
+    var replacement = installation(region, mock(LeaseGrant.class));
+    held.set(replacement);
+    serving.admitted(replacement, target);
+
+    serving.admitted(earlier, target);
+    assertThat(running).isTrue();
+    assertThat(serving.serves(region)).isTrue();
+    verify(executors, times(1)).start(any(), any());
+    verify(executors, never()).start(earlier, target);
+  }
+
+  @Test
   void anExecutorThatCannotStartRefusesMovesAndIsTriedAgain() {
     var first = installation(region, mock(LeaseGrant.class));
     held.set(first);
