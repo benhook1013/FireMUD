@@ -143,4 +143,4 @@ Account's public JWKS read is Gateway's only source of verification keys. Any un
 | `connect-context-signing/private.pem` mount | RSA key that signs the connect context. Only Gateway may read it; [Game Session](../game-session-service/configuration.md#ordinary-first-walk) mounts the public half |
 | Operator listener | `127.0.0.1` on `FirstWalkPorts.GATEWAY_OPERATOR`, operator CA only: read the admission state, and reopen it after a fresh probe |
 
-The first-walk install tool does not supply these inputs yet, so the switch cannot be turned on in an installed `playable-dev`.
+The [first-walk install tool](../../../../dev-tools/hosted/account-bootstrap/first-walk/README.md) supplies all of these in an installed `playable-dev` and reopens browser admission after every new Coordination Redis.

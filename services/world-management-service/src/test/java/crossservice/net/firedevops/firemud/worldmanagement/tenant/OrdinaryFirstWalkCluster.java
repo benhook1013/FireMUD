@@ -261,29 +261,13 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
   }
 
   /**
-   * Also opens the browser connection: its switch on all three services, Gateway's own user on
-   * Coordination, and the key that signs Gateway's connect context. Call it before {@link #start}.
+   * Also opens the browser connection: its switch on all three services and the key that signs
+   * Gateway's connect context. Call it before {@link #start}.
    */
   OrdinaryFirstWalkCluster withBrowser() throws Exception {
     var generator = KeyPairGenerator.getInstance("RSA");
     generator.initialize(3072);
     connectContextKeys = generator.generateKeyPair();
-    user(
-        coordination,
-        "user "
-            + GATEWAY_USER
-            + " reset on #PASSWORD_SHA256 resetchannels ~"
-            + GatewayConnectTokenReplayContract.PREFIX
-            + "* +hello +ping +client|setinfo +acl|whoami +info +eval +waitaof +time +get +set"
-            + " +del +exists +pexpiretime +hget +hmget +hgetall +hset");
-    var readiness =
-        coordination.execInContainer(
-            "redis-cli",
-            "ACL",
-            "SETUSER",
-            "account_coord_app",
-            "(~" + GatewayConnectTokenReplayContract.READINESS_KEY + " +hgetall)");
-    assertThat(readiness.getStdout().strip()).isEqualTo("OK");
     return this;
   }
 
