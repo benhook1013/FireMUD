@@ -6,6 +6,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
@@ -99,6 +100,12 @@ final class CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository {
     var retained = read(dsl, executionDigest);
     if (retained == null || !retained.logoutId().equals(logoutId)) throw conflict();
     return retained;
+  }
+
+  /** Finds the closing marker of one committed execution, whoever retained it. */
+  Optional<Intent> find(String executionDigest) {
+    requireNoAmbientTransaction();
+    return Optional.ofNullable(read(dsl, executionDigest));
   }
 
   private static @Nullable Intent read(DSLContext db, String executionDigest) {

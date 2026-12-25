@@ -1296,6 +1296,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       session.gs.expiredSettlement(session.client).sweep();
       assertThat(session.expirySettlements()).isOne();
       assertThat(session.gs.servingIndexImage()).isEmpty();
+      // The region is still handed over although this attempt ended inside it.
+      assertThat(session.gs.isSettledRegionTopologyReadable(attempt)).isTrue();
       byte[] closed = session.gs.physicalSession();
       session.gs.expiredSettlement(session.client).settle(attempt);
       assertThat(session.expirySettlements()).isOne();

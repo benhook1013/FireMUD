@@ -2257,13 +2257,21 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         var candidate =
             CanonicalGameplayOriginalNewCandidate.parseCanonical(
                 receipt.get("original_new_candidate_bytes", byte[].class));
+        String finalDigest = receipt.get("original_new_final_session_sha256", String.class);
+        // Ending the admission replaces its session and indexes. Its closing marker, retained
+        // first, keeps the exact digest that the physical execution must still carry.
+        var closing =
+            new CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository(sql())
+                .find(execution.digest())
+                .orElse(null);
+        if (closing != null
+            && (!execution.transitionId().equals(closing.transitionId())
+                || !closing.originalFinalSessionSha256().equals(finalDigest))) throw unavailable();
         String sessionSha1 =
-            requireCandidateAndIndexes(
-                retained,
-                candidate,
-                receipt.get("original_new_final_session_sha256", String.class),
-                execution,
-                item.assignment());
+            closing != null
+                ? closing.originalSessionSha1()
+                : requireCandidateAndIndexes(
+                    retained, candidate, finalDigest, execution, item.assignment());
         String admissionAt = Long.toString(receipt.get("original_new_admission_at_ms", Long.class));
         String continuityExpiresAt =
             Long.toString(receipt.get("original_new_continuity_expires_at_ms", Long.class));

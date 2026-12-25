@@ -7,8 +7,14 @@ local function positive(value)
   return type(value) == 'string' and #value <= 128 and string.match(value, '^[1-9][0-9]*$') ~= nil
 end
 
+local function uuid(value)
+  return type(value) == 'string'
+    and string.match(value, '^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$')
+      ~= nil
+end
+
 if not string.match(bindingKey, '^tick:{r1%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+}:session%-binding:[1-9][0-9]*$')
-    or #sessionId ~= 36 or not positive(generation) then return -1 end
+    or not uuid(sessionId) or not positive(generation) then return -1 end
 
 local kind = redis.call('TYPE', bindingKey).ok
 if kind == 'none' then return 2 end
@@ -21,7 +27,7 @@ if currentSession == sessionId and currentGeneration == generation then
   return 1
 end
 -- A later generation of the same actor proves that this one is already gone.
-if currentSession and currentSession ~= sessionId and positive(currentGeneration)
+if uuid(currentSession) and currentSession ~= sessionId and positive(currentGeneration)
     and (#currentGeneration > #generation
       or (#currentGeneration == #generation and currentGeneration > generation)) then return 2 end
 return 0

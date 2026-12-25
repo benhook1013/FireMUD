@@ -1652,21 +1652,32 @@ public final class CanonicalGameplayBindingInventoryRepository {
     return dsl.transactionResult(configuration -> {
       var transaction = DSL.using(configuration);
       beginReadOnlySnapshot(transaction);
-      var abort =
-          readRetainedDefinitiveFirstNewAccountAbortSourceInTransaction(
-              transaction, transitionId, false);
+      UUID orphanCleanupId =
+          (UUID) transaction.fetchValue("SELECT gs_settled_admission_id(?)", transitionId);
+      if (orphanCleanupId != null) {
+        requireRetainedRegionTransferAbort(transaction, transitionId, expectedOriginal);
+      } else {
+        var abort =
+            readRetainedDefinitiveFirstNewAccountAbortSourceInTransaction(
+                transaction, transitionId, false);
+        if (!expectedOriginal.matchesOriginalDecision(abort.originalDecision())
+            || !expectedOriginal
+                .transition()
+                .candidateAccountIndexFence()
+                .equals(abort.transition().candidateAccountIndexFence())
+            || !expectedOriginal
+                .reservation()
+                .equals(
+                    CanonicalGameplayOriginalNewCandidateCodec.reservationSource(
+                        abort.reservation()))) {
+          throw conflict("Region transfer abort differs from the exact retained original");
+        }
+        orphanCleanupId = abort.orphanCleanupId();
+      }
       var row = readTransition(transaction, transitionId);
       var retained = readRetainedRegionTransferCandidate(row, transitionId);
       String readbackDigest = row.get("original_new_candidate_readback_digest", String.class);
-      var reservation =
-          CanonicalGameplayOriginalNewCandidateCodec.reservationSource(abort.reservation());
-      if (!expectedOriginal.matchesOriginalDecision(abort.originalDecision())
-          || !expectedOriginal
-              .transition()
-              .candidateAccountIndexFence()
-              .equals(abort.transition().candidateAccountIndexFence())
-          || !expectedOriginal.reservation().equals(reservation)
-          || !"READBACK_CONFIRMED".equals(row.get("original_new_candidate_state", String.class))
+      if (!"READBACK_CONFIRMED".equals(row.get("original_new_candidate_state", String.class))
           || !expectedOriginal.equals(retained)
           || row.get("original_new_capacity_execution_digest", String.class) != null
           || readbackDigest == null
@@ -1681,7 +1692,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
       if (mapping == null) throw conflict("Retained capacity execution mapping is unavailable");
       return new AbortedRegionTransferSource(
           expectedOriginal,
-          abort.orphanCleanupId(),
+          orphanCleanupId,
           readbackDigest,
           mapping.get("tenant_gameplay_tag", String.class));
     });
