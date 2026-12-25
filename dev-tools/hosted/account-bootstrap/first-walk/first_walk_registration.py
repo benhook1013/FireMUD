@@ -9,8 +9,10 @@ import re
 from hashlib import sha256
 
 import first_walk_layout as layout
+from first_walk_cluster import wait_until
 from first_walk_keys import OBSERVER
 from first_walk_migration import disposition, storage_pins
+from first_walk_operators import NotApplied
 from first_walk_state import OutcomeUnknown
 from first_walk_wire import canonical, digest
 from kind_coordination_live_readback import expected_installed_configuration
@@ -233,19 +235,37 @@ class Registration:
             "state": "REVOKED" if found["revoked"] else "ACTIVE",
         }
 
+    def _world_pods(self, *, deleted=True):
+        return [pod for pod in self.cluster.items("pods", f"app={layout.WORLD}")
+                if deleted or not pod["metadata"].get("deletionTimestamp")]
+
+    def _settle(self, sent_digest):
+        """A registration without a reply may still be on its way. World runs registrations and revocations one at a
+        time, so its answer to this revocation comes after that registration has ended."""
+        try:
+            self.operators.revoke(1, sent_digest)
+        except NotApplied:
+            pass  # World's final answer: there is no such registration with that revision.
+        return self.operators.read_registration(sent_digest) or self.operators.read_registration()
+
     def revoke_before_change(self):
         """Runs before every cluster change. Cheap when World says nothing is registered."""
         known = self.journal.registration
         if self._revoking or known is None or known["state"] == "REVOKED":
             return
-        world = [pod for pod in self.cluster.items("pods", f"app={layout.WORLD}")
-                 if not pod["metadata"].get("deletionTimestamp")]
-        if not world:
+        # A Pod that is being deleted may still serve, so it counts until it is gone.
+        wait_until(lambda: not self._world_pods() or self._world_pods(deleted=False), 120, "the old World Pod to end")
+        if not self._world_pods():
             # The registration names a World process that no longer exists, so World serves nothing under it.
             return
         self._revoking = True
         try:
             latest = self.operators.read_registration()
+            if known["state"] == "SENT" and (latest is None or latest["digest"] != known["digest"]):
+                latest = self._settle(known["digest"])
+                if latest is None:
+                    self._keep(None)
+                    return
             require(latest is not None, "World lost its registration history")
             if not latest["revoked"]:
                 try:

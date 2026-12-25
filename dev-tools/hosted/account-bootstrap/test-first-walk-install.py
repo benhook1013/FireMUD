@@ -540,6 +540,7 @@ class FakeOperators:
 
     def __init__(self, events):
         self.events, self.rows, self.lose_reply, self.keep_active = events, [], False, False
+        self.arriving = []  # Registrations World has received and not yet committed.
 
     def read_registration(self, wanted=""):
         rows = [row for row in self.rows if wanted in ("", row["digest"])]
@@ -552,8 +553,14 @@ class FakeOperators:
         if self.lose_reply:
             raise state.OutcomeUnknown("lost")
 
-    def revoke(self, revision, _digest):
+    def revoke(self, revision, wanted):
         self.events.append("revoke")
+        self.arriving, arrived = [], self.arriving
+        for artifact in arrived:
+            self.rows.append({"revision": len(self.rows) + 1, "digest": wire.digest(artifact), "revoked": False,
+                              "artifact": artifact})
+        if not any((row["revision"], row["digest"]) == (revision, wanted) for row in self.rows):
+            raise owners.NotApplied("no such registration")
         if not self.keep_active:
             self.rows[revision - 1]["revoked"] = True
         if self.lose_reply:
@@ -601,6 +608,31 @@ class RegistrationTest(unittest.TestCase):
         self.journal.registration = {"revision": 0, "digest": wire.digest(b"one"), "state": "SENT"}
         self.registration.revoke_before_change()
         self.assertEqual(self.events, ["register", "revoke"])
+
+    def test_a_registration_that_arrives_late_is_revoked_too(self):
+        self.register(b"one")
+        self.registration.revoke_before_change()
+        self.journal.registration = {"revision": 0, "digest": wire.digest(b"two"), "state": "SENT"}
+        self.operators.arriving = [b"two"]
+        self.registration.revoke_before_change()
+        self.assertEqual([row["revoked"] for row in self.operators.rows], [True, True])
+        self.assertEqual((self.journal.registration["revision"], self.journal.registration["state"]), (2, "REVOKED"))
+
+    def test_a_first_registration_that_never_arrived_leaves_nothing_to_revoke(self):
+        self.journal.registration = {"revision": 0, "digest": wire.digest(b"one"), "state": "SENT"}
+        self.registration.revoke_before_change()
+        self.assertIsNone(self.journal.registration)
+
+    def test_a_world_pod_that_is_ending_still_counts(self):
+        self.register(b"one")
+        self.world = [{"metadata": {"deletionTimestamp": "now"}}]
+        with (patch.object(registrations, "wait_until", side_effect=RuntimeError("the old World Pod")) as waits,
+              self.assertRaisesRegex(RuntimeError, "old World Pod")):
+            self.registration.revoke_before_change()
+        ended = waits.call_args.args[0]
+        self.assertFalse(ended())
+        self.world = []
+        self.assertTrue(ended())
 
     def test_no_world_process_means_nothing_is_served(self):
         self.register(b"one")

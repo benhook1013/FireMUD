@@ -4,9 +4,9 @@ Installs FireMUD's ordinary first walk in its own Kind cluster (`firemud-playabl
 
 The manifests are in [`k8s/overlays/playable-dev`](../../../../k8s/overlays/playable-dev). Everything there is off (zero replicas) until this tool starts it.
 
-**It has run on a cloud machine, not yet on the PC.** See [Proof](#proof) for what is and isn't tested.
+**It has only run on a cloud machine.** See [Proof](#proof) for what is and isn't tested.
 
-## Run it on the PC
+## Run it
 
 Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Game Session runs as that UID and must own its private folder. You need Docker, `kubectl`, `kind-0.33.0` and Python 3.11 or newer with `grpcio`, `cryptography`, `PyYAML` and `websocket-client`. The Python used for the installed PLAY proof (`FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON`) works if it has all four; write its path wherever `python3` stands below.
 
@@ -74,7 +74,7 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
 | `walk` | Repeats the walking proof. |
 | `play` | Keeps the game open so that you can log in and walk by hand; see below. |
 | `restart-services` | Stops and starts all services on the same data. |
-| `reregister` | Run it after a PC, WSL or Docker restart. Every process is new then, so World and Account refuse until they are observed again. If Docker didn't start the node, first run `docker start firemud-playable-dev-control-plane`. |
+| `reregister` | Run it after a machine, WSL or Docker restart. Every process is new then, so World and Account refuse until they are observed again. If Docker didn't start the node, first run `docker start firemud-playable-dev-control-plane`. |
 | `discard --kind ...` | Gives up an installation that has no tenant yet. |
 
 **Walk by hand.** `play` prints exactly what to type for Telnet and which page to open in a browser, and keeps the game open until you press Ctrl+C. It listens on this machine only, on ports 2323, 8080 and 5173. The page is the web client's own `/play`; run `npm ci` in `web-client` once before the first time. The two players' passwords go into a private file that is deleted when you stop. If a service behind one of these ports restarts, the first connection after that fails and the next one works. Nobody can PLAY while neither `play` nor `walk` runs, because only this tool answers the check that PLAY makes.
@@ -104,7 +104,7 @@ Use `get pods` in place of `logs ...` for an overview. Only read this way; don't
 - **Revoke first.** Every cluster change first revokes World's current registration and reads that back. If World still serves the old one, nothing is changed. Only a new observation, registered as a new artifact, restores it. Starting Gateway and TCP Proxy counts as a change too.
 - **No blind retries.** Operation IDs are written down before use. A lost reply is read back, or the same operation ID is repeated where its owner defines that as the exact retry. `publish` also keeps its sign-in and repeats it for a minute, because Account lets only that sign-in continue a publication that stopped halfway. A launch claim that was never used is replaced only after its 30 seconds are over and Game Session shows no attempt for it.
 - **Keys.** A private key is mounted only in its own service's Pods; the tool refuses a manifest that says otherwise. The two CA keys, the operator key and the INITIAL signing key stay in the folder. Secrets reach `kubectl`, `psql` and `redis-cli` through standard input.
-- **INITIAL barrier.** The tool signs Game Session's INITIAL reads with this installation's own RSA key while `walk` or `play` runs. It answers for the exact accounts of its two players and for nobody else. A complete check of the installation runs when a PLAY starts and when it ends; the answers in between reread only their own row. `play` can't know when you type PLAY, so there one such check window follows another, each ending 30 seconds after the last answer. It refuses run-owned fixture trust, the fixture request format and a Redis that restarted after the registration.
+- **INITIAL barrier.** The tool signs Game Session's INITIAL reads with this installation's own RSA key while `walk` or `play` runs. It answers for the exact accounts of its two players and for nobody else. When a PLAY starts and when it ends, the tool checks that World's registration is unchanged and that both Coordination Redis processes are still the registered ones. It doesn't compare the other services' Pods; the answers in between reread only their own row. `play` can't know when you type PLAY, so there one such check window follows another, each ending 30 seconds after the last answer. It refuses run-owned fixture trust, the fixture request format and a Redis that restarted after the registration.
 - **Content.** [`school-and-forest.json`](school-and-forest.json) is the reviewed world. The Draft that Game Design prepares must match it exactly before the tool commits it.
 
 ## When a step was cut off
@@ -113,7 +113,13 @@ Use `get pods` in place of `logs ...` for an overview. Only read this way; don't
 - **`LAUNCH_AUTHORIZATION_LOST`** means that Game Session recorded a launch, but Account's one-time permission for it never arrived in time. That launch can never run, and nothing was started. Run `install` once with `--new-launch`.
 - **`LAUNCH_ENDED`** means that the launch ran out of time before World started the game. Account settles that by itself. Wait a few minutes and run `install` again.
 - **`LAUNCH_HELD`** means that World's game is running, but the launch ran out of time before players were let in. Run `install` once more in case a service was briefly unavailable. If it appears again, no retry can finish the launch, and it needs [manual reconciliation](../../../../design/architecture/microservices/account-service/runtime-and-data.md). Keep the cluster.
-- **`publish`** that still has no result after a second run can't be continued ([why](../../../../design/architecture/microservices/account-service/runtime-and-data.md)). Nobody can have played yet, but `discard` refuses because the tenant exists. Delete the cluster with `kind delete cluster --name firemud-playable-dev` and use a new, empty folder.
+- **`publish`** that still has no result after a second run can't be continued ([why](../../../../design/architecture/microservices/account-service/runtime-and-data.md)). Nobody can have played yet, but `discard` refuses because the tenant exists. Delete the cluster with the command below, which names the Docker that the tool uses, and use a new, empty folder.
+
+  ```bash
+  env -u DOCKER_CONTEXT -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH DOCKER_HOST=unix:///var/run/docker.sock \
+      KIND_EXPERIMENTAL_PROVIDER=docker /path/to/kind-0.33.0 delete cluster --name firemud-playable-dev
+  ```
+
 - **After `publish`**, never delete the cluster by hand: it holds the world.
 
 ## Proof
@@ -122,6 +128,6 @@ Run the tests with `python3 dev-tools/hosted/account-bootstrap/test-first-walk-i
 
 On a cloud machine, an installation went through every step without help in about 20 minutes, with the images already built. The whole walk passed on Telnet and from a browser connection, with all services restarted in the middle. After a restart of the machine `reregister` brought it back in about three minutes. When Game Session was killed in the middle of a MOVE, the move was finished once and the player could go on after about 90 seconds. The same held for two players, both when both were moving and when one was moving while the other was in PLAY. `play` was used by hand over Telnet and on the `/play` page in Chromium.
 
-**Not proven:** anything on the PC, and an installation with less memory or a slower processor. The first PLAY after a restart is the slowest: 16 to 20 seconds on the cloud machine, with its last step at 3.4 to 4.4 of 8 seconds, and let in after 6 of 6 restarts. With two of the four processors kept busy it took 24 seconds and was about 13 seconds into Account's 15-second lease, so a much slower machine would be refused. Logging in again and repeating PLAY then works, because the services have warmed up.
+**Not proven:** any other machine, and an installation with less memory or a slower processor. The first PLAY after a restart is the slowest: 16 to 20 seconds on the cloud machine, with its last step at 3.4 to 4.4 of 8 seconds, and let in after 6 of 6 restarts. With two of the four processors kept busy it took 24 seconds and was about 13 seconds into Account's 15-second lease, so a much slower machine would be refused. Logging in again and repeating PLAY then works, because the services have warmed up.
 
 **Known gaps:** only the two players this tool registered can enter, because the INITIAL signer answers for nobody else and only while `walk` or `play` runs. Services connect to PostgreSQL without checking its certificate, because their JDBC settings have no option for it. Each service has its own cache-Redis login, but those logins are not limited to their own keys. The registration records `automation-runtime` and `plugin-store` as unproven gaps with their writer off; that rests on the deployed settings, not on a check of their code.

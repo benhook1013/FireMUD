@@ -401,9 +401,9 @@ SELECT json_build_object(
         try:
             return {person: self.operators.assign_character(person, players[person]) for person in layout.PLAYERS}
         except owners.PlayerNotEligible as refused:
-            # Nothing was ordered, so the retained operation stays usable after another JOIN.
+            # Nothing was ordered for this player, so the retained operation stays usable after another JOIN.
             self.journal.attempt("join")
-            raise RuntimeError(f"{refused}. Nothing was ordered. "
+            raise RuntimeError(f"{refused}. Nothing was ordered for them, and any earlier order stands. "
                                "Run the same command again: the players join first") from None
 
     def step_walk(self):
