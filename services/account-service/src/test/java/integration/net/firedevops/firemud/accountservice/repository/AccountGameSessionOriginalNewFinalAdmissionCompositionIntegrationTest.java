@@ -1525,6 +1525,44 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
+  void anAdmissionMayTakeLongerThanItsNestedOperations() throws Exception {
+    try (Session session = playableDevSession()) {
+      long resumed =
+          CLOCK.millis() + net.firedevops.firemud.gamesession.OperationDeadline.MAX_MILLIS;
+      session.completeObserving(step -> {
+        if (step.equals("original_source")) sleepUntil(resumed);
+      });
+      assertThat(CLOCK.millis()).isGreaterThan(resumed);
+      assertThat(session.transitionStatus()).isEqualTo("COMMITTED");
+      assertThat(session.capacityUnits()).containsExactly(1L, 0L);
+    }
+  }
+
+  @Test
+  void theLeaseEndsAnAdmissionBeforeItsOwnLimit() throws Exception {
+    try (Session session = playableDevSession()) {
+      // Less of the lease is left than the admission may take by itself.
+      long expiry = Long.parseLong((String) session.lease.carrier().get("expiresAt"));
+      sleepUntil(expiry - 6_500);
+      long started = System.nanoTime();
+      var held = new java.util.concurrent.atomic.AtomicBoolean();
+      assertThatThrownBy(() ->
+              session.completeObserving(step -> {
+                if (!step.equals("capacity_commit")) return;
+                held.set(true);
+                sleepUntil(expiry + 50);
+              }))
+          .isInstanceOf(RuntimeException.class);
+      assertThat(held).isTrue();
+      assertThat(System.nanoTime() - started)
+          .isLessThan(
+              TimeUnit.MILLISECONDS.toNanos(
+                  net.firedevops.firemud.gamesession.OperationDeadline.FINAL_ADMISSION_MAX_MILLIS));
+      assertThat(session.transitionStatus()).isEqualTo("PROVISIONAL");
+    }
+  }
+
+  @Test
   void aFinalThatAppliedFirstIsNeverSettled() throws Exception {
     try (Session session = playableDevSession();
         var caller = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -1561,6 +1599,15 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(session.gs.physicalSession()).containsExactly(admitted);
       assertThatThrownBy(() -> session.gs.prepareReturningAdmission("still-admitted"))
           .isInstanceOf(RuntimeException.class);
+    }
+  }
+
+  private static void sleepUntil(long epochMillis) {
+    try {
+      Thread.sleep(Math.max(0, epochMillis - CLOCK.millis()));
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(interrupted);
     }
   }
 

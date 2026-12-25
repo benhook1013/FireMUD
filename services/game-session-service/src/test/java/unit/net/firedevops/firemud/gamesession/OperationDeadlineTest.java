@@ -40,6 +40,33 @@ class OperationDeadlineTest {
   }
 
   @ParameterizedTest
+  @CsvSource({"8000,8000", "15000,8000", "7999,7999", "6500,6500", "3000,3000"})
+  void theLeaseEndsAFinalAdmissionThatHasLessThanItsOwnCapLeft(long leaseMillis, long expected) {
+    var time = new ManualTicker();
+    var operation =
+        OperationDeadline.testing(time, OperationDeadline.FINAL_ADMISSION_MAX_MILLIS)
+            .withWallLimit(WALL_CLOCK, WALL_MILLIS + leaseMillis);
+
+    assertThat(operation.toSqlStatementTimeout()).isEqualTo(expected);
+    time.advance(expected - 1);
+    assertThat(operation.isExpired()).isFalse();
+    time.advance(1);
+    assertThat(operation.isExpired()).isTrue();
+  }
+
+  @Test
+  void onlyFinalAdmissionStartsWithTheLongerCap() {
+    assertThat(OperationDeadline.start(WALL_CLOCK, Long.MAX_VALUE).remainingNanos())
+        .isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(5));
+    assertThat(OperationDeadline.startFinalAdmission(WALL_CLOCK, Long.MAX_VALUE).remainingNanos())
+        .isBetween(TimeUnit.SECONDS.toNanos(6), TimeUnit.SECONDS.toNanos(8));
+    assertThat(
+            OperationDeadline.startFinalAdmission(WALL_CLOCK, WALL_MILLIS + 6_000L)
+                .remainingNanos())
+        .isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(6));
+  }
+
+  @ParameterizedTest
   @CsvSource({"100,60,40,40", "4000,1600,0,500"})
   void wallSamplingConsumesOnlyItsOwnProjection(
       long incomingMillis, long sampleMillis, long conservativeMillis, long comparisonMillis) {

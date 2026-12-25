@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.lettuce.core.KillArgs;
+import io.lettuce.core.RedisChannelHandler;
+import io.lettuce.core.RedisConnectionStateListener;
 import io.lettuce.core.RedisException;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.SslOptions;
@@ -13,9 +15,10 @@ import io.lettuce.core.codec.ByteArrayCodec;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.test.TestContainerImages;
-import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -104,19 +107,38 @@ class ReusingPinnedRedisClientIntegrationTest {
   }
 
   @Test
-  void aConnectionTheServerDroppedIsNotHandedOn() {
+  void aConnectionTheServerDroppedIsNotHandedOn() throws Exception {
     var watcher = client.connect(ByteArrayCodec.INSTANCE);
     client.connect(ByteArrayCodec.INSTANCE).close();
     long received = received(watcher);
-    watcher.sync().clientKill(KillArgs.Builder.typeNormal().skipme());
-    Awaitility.await()
-        .atMost(Duration.ofSeconds(5))
-        .ignoreExceptions()
-        .untilAsserted(() -> {
-          try (var next = client.connect(ByteArrayCodec.INSTANCE)) {
-            assertThat(received(next)).isGreaterThan(received);
+    var noticed = new CountDownLatch(1);
+    client.addListener(
+        new RedisConnectionStateListener() {
+          @Override
+          public void onRedisDisconnected(RedisChannelHandler<?, ?> connection) {
+            noticed.countDown();
           }
         });
+    watcher.sync().clientKill(KillArgs.Builder.typeNormal().skipme());
+    assertThat(noticed.await(5, TimeUnit.SECONDS)).isTrue();
+    // The very first caller afterwards gets a working connection.
+    assertThat(received(client.connect(ByteArrayCodec.INSTANCE))).isEqualTo(received + 1);
+  }
+
+  @Test
+  void aConnectionToAnotherDatabaseIsNotKeptEvenWhileThereIsRoom() {
+    var watcher = client.connect(ByteArrayCodec.INSTANCE);
+    var otherDatabase = RedisURI.builder(uri).withDatabase(1).build();
+    var other = client.connect(ByteArrayCodec.INSTANCE, otherDatabase);
+    other.sync().set(KEY, KEY);
+    long received = received(watcher);
+    other.close();
+    var next = client.connect(ByteArrayCodec.INSTANCE);
+    assertThat(received(watcher)).isEqualTo(received + 1);
+    assertThat(next.sync().get(KEY)).isNull();
+    try (var cleanup = client.connect(ByteArrayCodec.INSTANCE, otherDatabase)) {
+      assertThat(cleanup.sync().del(KEY)).isEqualTo(1);
+    }
   }
 
   @Test

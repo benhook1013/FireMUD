@@ -197,11 +197,15 @@ public final class CanonicalInitialPlayerLocationClient
             : net.firedevops.firemud.gamesession.OperationDeadline.capGrpcDeadline(
                 operationDeadline, CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
     if (deadline.isExpired()) throw io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException();
-    var stub =
-        requireInitializedStub("World initial player location client is unavailable")
-            .withDeadline(deadline);
     var response =
-        place ? stub.placeInitialPlayer(request) : stub.readInitialPlayerLocation(request);
+        withPublishedInitializedStub(
+            "World initial player location client is unavailable",
+            stub -> {
+              var bounded = stub.withDeadline(deadline);
+              return place
+                  ? bounded.placeInitialPlayer(request)
+                  : bounded.readInitialPlayerLocation(request);
+            });
     requireResponse(request, response);
     if (deadline.isExpired()) throw io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException();
     return response;
