@@ -3123,7 +3123,7 @@ class CanonicalGameplayRosterRetentionPostgresIntegrationTest {
       case "characters" ->
           "to_jsonb(t) - ARRAY['creation_target_namespace', 'creation_operation_id', 'actor_entry_policy', 'authored_initial_core_json', 'creation_descriptor_json', 'creation_descriptor_digest']::TEXT[]";
       case "entity_preseeded_actor_assignment_operations" ->
-          "to_jsonb(t) - ARRAY['fixture_source_bytes', 'fixture_owner_proof_digest']::TEXT[]";
+          "to_jsonb(t) - ARRAY['fixture_source_bytes', 'fixture_owner_proof_digest', 'original_grant_digest', 'original_grant_valid_before_epoch_millis']::TEXT[]";
       case "entity_canonical_gameplay_roster_snapshots" ->
           "to_jsonb(t) - 'canonical_player_created_source_identity'";
       default -> "to_jsonb(t)";
@@ -3146,7 +3146,9 @@ class CanonicalGameplayRosterRetentionPostgresIntegrationTest {
     assertThat(
             dsl.fetchSingle(
                     "SELECT count(*) FROM entity_preseeded_actor_assignment_operations"
-                        + " WHERE fixture_source_bytes IS NOT NULL OR fixture_owner_proof_digest IS NOT NULL")
+                        + " WHERE fixture_source_bytes IS NOT NULL OR fixture_owner_proof_digest IS NOT NULL"
+                        + " OR original_grant_digest IS NOT NULL"
+                        + " OR original_grant_valid_before_epoch_millis IS NOT NULL")
                 .get(0, Long.class))
         .isZero();
   }

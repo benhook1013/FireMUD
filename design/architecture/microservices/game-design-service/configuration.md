@@ -35,3 +35,7 @@ Published assets are uploaded to an S3-compatible bucket. Configure the client w
 | `ASSET_STORE_ACCESS_KEY` | Access key for the bucket | *(none)* |
 | `ASSET_STORE_SECRET_KEY` | Secret key for the bucket | *(none)* |
 | `ASSET_STORE_FROZEN_SNAPSHOT_CACHE_MAX_ENTRIES` | Maximum process-local frozen export snapshots retained; a new uncached scope fails closed at capacity rather than evicting retry evidence | `256` |
+
+## Ordinary First Walk
+
+The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) also needs `firemud.first-walk.public-asset-origin`, the public HTTPS `/assets` base URL that a release records. It replaces, and refuses to run beside, `firemud.game-design.pending-world-launch-read.enabled`.
