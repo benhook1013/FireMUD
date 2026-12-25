@@ -224,6 +224,12 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
         };
   }
 
+  /** Both tests start on fresh or reused Redis, so neither depends on running second. */
+  @BeforeEach
+  void redisUsers() {
+    users();
+  }
+
   @AfterEach
   void stop() throws Exception {
     if (running != null) running.close();
@@ -271,7 +277,6 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
 
   @Test
   void signInLimitsAndTenantCreationUseTheRealRedisFacts() throws Exception {
-    users();
     start();
     var limits = running.getBean(AccountCredentialAbuseService.class);
     var source = new CredentialSourceContext("192.0.2.7", Transport.HTTP);
@@ -290,6 +295,9 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
     var binding = AccountFirstWalkTestInstall.BINDING_ID;
     assertThatThrownBy(() -> qualification.acquire(scope, binding))
         .hasMessageContaining("Coordination primary is unavailable");
+    install.write("coordination-binding/binding.json", "{}");
+    assertThatThrownBy(() -> qualification.acquire(scope, binding)).isNotNull();
+    assertThat(installerCanReset()).isTrue();
     AccountFirstWalkTestInstall.binding(install, 7, runId());
     assertThat(qualification.acquire(scope, "another-binding")).isEmpty();
     try (var held = qualification.acquire(scope, binding).orElseThrow()) {

@@ -51,7 +51,9 @@ final class AccountFirstWalkCoordinationQualification
       if (!query(session, "SELECT pg_try_advisory_lock_shared(hashtextextended(?, 0))")) {
         return Optional.empty();
       }
-      held = new Held(session, binding());
+      // Owns the lock before the file is read, so an unreadable binding releases it too.
+      held = new Held(session);
+      held.original = binding();
       held.requireCurrent();
       var acquired = held;
       held = null;
@@ -135,12 +137,11 @@ final class AccountFirstWalkCoordinationQualification
 
   private final class Held implements Lease {
     private final Connection session;
-    private final Binding original;
+    private Binding original;
     private final AtomicBoolean closed = new AtomicBoolean();
 
-    private Held(Connection session, Binding original) {
+    private Held(Connection session) {
       this.session = session;
-      this.original = original;
     }
 
     @Override

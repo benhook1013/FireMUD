@@ -160,6 +160,11 @@ class WorldOriginalStartSessionActivationTerminalReadGrpcServiceTest {
                 "World activation terminal storage is unavailable"),
             new FailureCase(
                 new DataAccessException(
+                    "private serialization detail", new SQLException("private", "40001")),
+                Status.Code.UNAVAILABLE,
+                "World activation terminal storage is unavailable"),
+            new FailureCase(
+                new DataAccessException(
                     "private jOOQ storage detail", new SQLException("private", "42P01")),
                 Status.Code.INTERNAL,
                 "World activation terminal storage failed"),
