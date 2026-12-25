@@ -88,7 +88,8 @@ class AbandonRunTest(unittest.TestCase):
             intent = runner.read_cleanup_record(self.root / abandon.ABANDONED_INTENT)
             evidence = self.root / intent["evidence"]["directory"]
             self.assertEqual({path.name for path in evidence.iterdir()}, {
-                "postgres.sql", "pod-logs.tar", "redis-coord-data.tar", "redis-coord-replica-data.tar"})
+                "postgres.sql", "postgres-data.tar", "pod-logs.tar", "redis-coord-data.tar",
+                "redis-coord-replica-data.tar"})
             self.assertEqual({path.stat().st_mode & 0o777 for path in evidence.iterdir()}, {0o600})
 
         self.delete.side_effect = delete
@@ -104,6 +105,8 @@ class AbandonRunTest(unittest.TestCase):
             self.assertFalse((self.root / name).exists())
         actions = [command[0] for command in self.commands]
         self.assertLess(actions.index("exec"), actions.index("pause"))
+        self.assertLess(actions.index("pause"), self.commands.index(
+            ("cp", "b" * 64 + ":/var/lib/firemud-fixture/dev/postgres", "-")))
         self.assertEqual(actions[-1], "unpause")
         with redirect_stderr(io.StringIO()) as output:
             runner.verify_cleanup(self.root)
