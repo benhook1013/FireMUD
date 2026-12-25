@@ -44,7 +44,7 @@ public final class ConnectTokenReplayScripts implements RedisScriptContribution 
           List.of("browserDenyMarker"),
           List.of("markerExpiresAtMillis"),
           success("DENIED"),
-          new OutcomeSpec("REASSERTED", OutcomeCategory.REPLAY, MutationEffect.MUTATING),
+          success("REASSERTED"),
           unchanged("CONFLICT", OutcomeCategory.VALIDATION_FAILURE));
   static final RedisScriptDescriptor QUARANTINE =
       descriptor(
