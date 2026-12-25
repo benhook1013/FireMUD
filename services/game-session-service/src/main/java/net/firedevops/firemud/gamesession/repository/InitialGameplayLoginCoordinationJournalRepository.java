@@ -322,6 +322,8 @@ public final class InitialGameplayLoginCoordinationJournalRepository {
       requireConnection(connection, true);
       return null;
     });
+    // One held row must fail its own attempt, not stop the cleanup sweep behind it.
+    dsl.execute("SET LOCAL lock_timeout = '5s'");
   }
 
   private static void requireConnection(Connection connection, boolean mutation)
