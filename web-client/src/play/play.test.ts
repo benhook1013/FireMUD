@@ -140,13 +140,19 @@ it('signs in, connects, logs in at once and shows replies as plain text', async 
 
 it('neither shows nor remembers a password typed after LOGIN or LOGON', async () => {
   await play();
+  const command = find<HTMLInputElement>('command');
+  const up = () =>
+    command.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }));
   type('LOOK');
+  type('WHO');
+  up();
+  up();
+  expect(command.value).toBe('LOOK');
   type('login player@example.test secret');
   type('logon player@example.test secret');
-  expect(lines()).toEqual(['> LOOK', '> LOGIN', '> LOGON']);
-  const command = find<HTMLInputElement>('command');
-  command.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }));
-  expect(command.value).toBe('LOOK');
+  expect(lines()).toEqual(['> LOOK', '> WHO', '> LOGIN', '> LOGON']);
+  up();
+  expect(command.value).toBe('WHO');
 });
 
 it('stays on the sign-in boxes after a wrong password', async () => {

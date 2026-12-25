@@ -2139,7 +2139,8 @@ jobs:
       # One leg exports: the publisher takes the archive only when the whole run,
       # so both transports, succeeded.
       # A recomputed retarget merge differs from the run title's merge, so the
-      # publisher could never select its archive; the typed refresh publishes it.
+      # publisher could never select its archive. The typed refresh publishes it,
+      # or adding run-smoke again does for a develop PR whose refresh is held.
       - name: Export fixed-tag preview image artifact
         if: ${{ success() && matrix.transport != 'telnet' && (needs.image-meta.outputs.runtime_smoke_required == 'false' || (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
         run: |

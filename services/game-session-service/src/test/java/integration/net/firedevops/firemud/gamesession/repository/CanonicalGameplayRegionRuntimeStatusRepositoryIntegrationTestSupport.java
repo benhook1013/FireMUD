@@ -1355,8 +1355,7 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
       var repository =
           new CanonicalGameplayIssuerAdmissionBarrierRepository(
               sql, tags, fixture.currentIssuerSource());
-      return new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
-              redis, scripts, repository, fixture.currentIssuerSource())
+      return new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(redis, scripts, repository)
           .initializeAndRead(operationId);
     }
 
