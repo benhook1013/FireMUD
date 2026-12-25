@@ -429,6 +429,31 @@ class CanonicalInitialPlayerLocationClientTest {
   }
 
   @Test
+  void deadlineBoundPlacementAndItsReadDoNotWaitForStalledTlsReload() throws Exception {
+    var request = request();
+    var applied = appliedResponse(request);
+    var stub = mockStub();
+    when(stub.placeInitialPlayer(request)).thenReturn(applied);
+    when(stub.readInitialPlayerLocation(request)).thenReturn(applied);
+    var client = clientWithStub(stub);
+
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      synchronized (client) {
+        var placed =
+            executor.submit(
+                () -> client.placeInitialPlayer(request, Deadline.after(5L, TimeUnit.SECONDS)));
+        assertThat(placed.get(5L, TimeUnit.SECONDS)).isEqualTo(applied);
+        var read =
+            executor.submit(
+                () ->
+                    client.readInitialPlayerLocation(
+                        request, Deadline.after(5L, TimeUnit.SECONDS)));
+        assertThat(read.get(5L, TimeUnit.SECONDS)).isEqualTo(applied);
+      }
+    }
+  }
+
+  @Test
   void deadlineBoundRegionReadDoesNotWaitForStalledTlsReload() throws Exception {
     var request = request();
     var stub = mockStub();
