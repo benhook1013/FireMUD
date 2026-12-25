@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 
 class InitialAccountBarrierAttestorTest(unittest.TestCase):
-    def test_initial_account_owner_reads_overlap_between_custody_and_sql_rereads(self):
+    def test_initial_account_owner_reads_overlap_between_local_check_and_sql_rereads(self):
         installed_smoke = Path(__file__).with_name("installed-smoke")
         with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
             module = importlib.import_module("kind_initial_account_barrier_attestor")
@@ -18,19 +18,21 @@ class InitialAccountBarrierAttestorTest(unittest.TestCase):
         exact_binding = {name: name for name in module._BINDING_FIELDS}
         private_key = Mock()
         private_key.sign.return_value = b"fixed test signature"
+        local = Mock()
         attestor = module.InstalledInitialAccountAttestor(
             Mock(), {}, private_key, "key", lambda: exact_binding, lambda: None, Mock(),
+            require_local_current=local,
         )
         owner_reads = Barrier(3)
-        custody_calls = iter((None, owner_reads))
+        custody_calls = iter((owner_reads,))
         owner = {"originalRequestId": "request", "accountId": "account"}
         target = {"tenantGameplayTag": "tenant", "playableStateNamespaceId": "namespace"}
         original_owner = Mock(return_value=(owner, target))
 
         def custody():
-            concurrent_read = next(custody_calls)
-            if concurrent_read is not None:
-                concurrent_read.wait(2)
+            local.assert_called_once()
+            original_owner.assert_called_once()
+            next(custody_calls).wait(2)
 
         def deployment():
             original_owner.assert_called_once()

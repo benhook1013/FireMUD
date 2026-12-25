@@ -40,17 +40,43 @@ class RecentlyDecodedTest {
   }
 
   @Test
-  void onlyTheLastFewInputsAndNoLargeOnesAreKept() {
+  void onlyTheLastFewInputsAreKept() {
     for (int index = 0; index < 17; index++) decode(new byte[] {(byte) (65 + index)});
     decode(new byte[] {81});
     assertThat(decoded).hasValue(17);
     decode(new byte[] {65});
     assertThat(decoded).hasValue(18);
+  }
 
-    byte[] large = new byte[1024 * 1024 + 1];
-    decode(large);
-    decode(large);
-    assertThat(decoded).hasValue(20);
+  @Test
+  void largeInputsShareOneBudgetAndTheOldestIsDroppedFirst() {
+    int half = RecentlyDecoded.MAX_REMEMBERED_BYTES / 2;
+    byte[] first = filled(half, 'a');
+    byte[] second = filled(half, 'b');
+    for (int round = 0; round < 2; round++) {
+      decode(first);
+      decode(second);
+    }
+    assertThat(decoded).hasValue(2);
+
+    decode(new byte[] {'c'});
+    decode(second);
+    assertThat(decoded).hasValue(3);
+    decode(first);
+    assertThat(decoded).hasValue(4);
+
+    byte[] beyond = filled(RecentlyDecoded.MAX_REMEMBERED_BYTES + 1, 'd');
+    decode(beyond);
+    decode(beyond);
+    assertThat(decoded).hasValue(6);
+    decode(first);
+    assertThat(decoded).hasValue(6);
+  }
+
+  private static byte[] filled(int length, char value) {
+    byte[] input = new byte[length];
+    java.util.Arrays.fill(input, (byte) value);
+    return input;
   }
 
   private String decode(byte[] input) {
