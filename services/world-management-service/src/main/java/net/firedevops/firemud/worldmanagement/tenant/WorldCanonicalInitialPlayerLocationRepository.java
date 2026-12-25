@@ -18,6 +18,7 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.entity.CanonicalPlayerCreatedRuntimeReferenceEvidence;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import net.firedevops.firemud.common.world.RoomTemplateRef;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
@@ -48,6 +49,9 @@ import tools.jackson.databind.node.ObjectNode;
 public final class WorldCanonicalInitialPlayerLocationRepository {
   private static final String REQUEST_SCHEMA = "world-canonical-initial-player-location-request/v1";
   private static final String RESULT_SCHEMA = "world-canonical-initial-player-location-result/v1";
+  private static final int MAX_REMEMBERED_REQUEST_BYTES = 1024 * 1024;
+  private static final RecentlyDecoded<Request, ParsedRequest> RECENT_REQUESTS =
+      new RecentlyDecoded<>();
   private static final Pattern SHA256 = Pattern.compile("[0-9a-f]{64}");
   private static final Pattern MACHINE_CODE = Pattern.compile("[A-Z][A-Z0-9_]{0,63}");
   private static final Set<String> REQUEST_FIELDS =
@@ -229,7 +233,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
           + "ON room_map.world_instance_id=w.id AND room_map.canonical_game_instance_id=w.canonical_game_instance_id "
           + "AND room_map.family='ROOM' AND room_map.runtime_row_id=rmi.id "
           + "AND room_map.runtime_room_instance_id=rmi.room_instance_row_id "
-          + "AND room_map.template_id=? AND room_map.template_private_row_key=rmi.template_room_id "
+          + "AND room_map.template_private_row_key=rmi.template_room_id "
           + "JOIN world_canonical_instance_topology_identity zone_map "
           + "ON zone_map.world_instance_id=w.id AND zone_map.canonical_game_instance_id=w.canonical_game_instance_id "
           + "AND zone_map.family='ZONE' AND zone_map.runtime_row_id=zi.id "
@@ -245,7 +249,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
           + "AND l.canonical_account_id=? AND l.character_id=? "
           + "AND l.entity_assignment_operation_id IS NOT DISTINCT FROM ? AND l.entity_assignment_digest IS NOT DISTINCT FROM ? "
           + "AND l.canonical_version_id=? AND l.active_lifecycle_epoch=? "
-          + "AND l.initial_room_template_id=? AND l.initial_runtime_room_instance_id=l.runtime_room_instance_id "
+          + "AND l.initial_room_template_id=? "
           + "AND l.initial_runtime_room_instance_id=? AND w.status='ACTIVE' AND w.lifecycle_epoch=?";
 
   private final DSLContext dsl;
@@ -253,11 +257,34 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
   private final TransactionTemplate writeTransaction;
   private final WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository;
   private final WorldPlayerMovementRepository movementRepository;
+  private final WorldFirstWalkConsumerGuard firstWalk;
 
   public WorldCanonicalInitialPlayerLocationRepository(
       DSLContext dsl,
       PlatformTransactionManager transactionManager,
       WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository) {
+    this(dsl, transactionManager, lifecycleRepository, null);
+  }
+
+  /** First-walk composition: a new placement also requires the current registration. */
+  static WorldCanonicalInitialPlayerLocationRepository forFirstWalk(
+      DSLContext dsl,
+      PlatformTransactionManager transactionManager,
+      WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository,
+      WorldFirstWalkConsumerGuard firstWalk) {
+    return new WorldCanonicalInitialPlayerLocationRepository(
+        dsl,
+        transactionManager,
+        lifecycleRepository,
+        Objects.requireNonNull(firstWalk, "firstWalk"));
+  }
+
+  private WorldCanonicalInitialPlayerLocationRepository(
+      DSLContext dsl,
+      PlatformTransactionManager transactionManager,
+      WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository,
+      WorldFirstWalkConsumerGuard firstWalk) {
+    this.firstWalk = firstWalk;
     this.dsl = Objects.requireNonNull(dsl, "dsl");
     this.lifecycleRepository = Objects.requireNonNull(lifecycleRepository, "lifecycleRepository");
     PlatformTransactionManager manager =
@@ -401,7 +428,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
   }
 
   /**
-   * Reads the retained initial placement and its current same-room region consequence in one
+   * Reads the retained initial placement and the region of the actor's current room in one
    * read-only repeatable-read World owner snapshot. The Entity receipt remains a caller-side
    * authenticated read and must be completed before invoking this method.
    */
@@ -535,10 +562,13 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
       Result placement,
       ParsedRequest parsed,
       WorldCanonicalInstanceLifecycleEvidence currentLifecycle) {
+    // The query names its unique keys in join order. Searching every order of its twelve tables
+    // took
+    // up to 200 ms for each of the first ten reads of every pooled connection.
+    dsl.fetch("SELECT set_config('join_collapse_limit', '1', true)");
     var rows =
         dsl.fetch(
             INITIAL_REGION_MAPPING_SQL,
-            placement.startLocation().roomTemplateId(),
             parsed.operationId(),
             parsed.canonicalTenantId(),
             parsed.realmId(),
@@ -554,8 +584,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
             placement.runtimeRoomInstanceId(),
             currentLifecycle.lifecycleEpoch());
     if (rows.size() != 1) {
-      throw invalidReadback(
-          "Current initial room has no unique exact ROOM-to-ZONE-to-REGION mapping");
+      throw invalidReadback("Current room has no unique exact ROOM-to-ZONE-to-REGION mapping");
     }
     Record row = rows.getFirst();
     long worldInstanceId = required(row, "current_world_instance_id", Long.class);
@@ -587,7 +616,8 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
         || required(row, "active_lifecycle_epoch", Long.class) != currentLifecycle.lifecycleEpoch()
         || !required(row, "initial_room_template_id", UUID.class)
             .equals(placement.startLocation().roomTemplateId())
-        || required(row, "initial_runtime_room_instance_id", Long.class) != runtimeRoomKey
+        || !required(row, "initial_runtime_room_instance_id", Long.class)
+            .equals(placement.runtimeRoomInstanceId())
         || required(row, "runtime_room_instance_id", Long.class) != runtimeRoomKey
         || !required(row, "initial_location_operation_id", UUID.class).equals(parsed.operationId())
         || !required(row, "initial_location_request_digest", String.class)
@@ -615,8 +645,9 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
             .equals(parsed.canonicalGameInstanceId())
         || !required(row, "region_mapping_game_instance_id", UUID.class)
             .equals(parsed.canonicalGameInstanceId())
-        || !required(row, "room_mapping_template_id", UUID.class)
-            .equals(placement.startLocation().roomTemplateId())
+        || (placement.runtimeRoomInstanceId() == runtimeRoomKey
+            && !required(row, "room_mapping_template_id", UUID.class)
+                .equals(placement.startLocation().roomTemplateId()))
         || !sameLong(row, "room_mapping_template_private_key", "room_template_private_key")
         || !sameLong(row, "room_mapping_runtime_row_id", "room_row_id")
         || required(row, "room_mapping_runtime_room_key", Long.class) != runtimeRoomKey
@@ -634,7 +665,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
         || !operationalRegionId.equals(
             currentLifecycle.operationalRegionAssignments().get(canonicalRegionId))) {
       throw invalidReadback(
-          "Current initial room, runtime topology, and canonical region assignment disagree");
+          "Current room, runtime topology, and canonical region assignment disagree");
     }
     if (required(row, "room_mapping_id", Long.class) <= 0
         || required(row, "zone_mapping_id", Long.class) <= 0
@@ -678,6 +709,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
       requireSameOperationBinding(prior, request);
       return true;
     }
+    if (firstWalk != null) firstWalk.requireCurrentForWrite(parsed.canonicalGameInstanceId());
     if (parsed.fixturePlacement() != null
         && dsl.fetchOne(
                 "SELECT 1 FROM world_canonical_initial_player_location_operation "
@@ -1130,7 +1162,16 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
         operationId);
   }
 
-  private ParsedRequest parseRequest(Request request) {
+  /** Every step of one PLAY sends the same retained request; its strict decode is kept. */
+  private static ParsedRequest parseRequest(Request request) {
+    if (request.requestBytes.length + request.originalLifecycleEvidenceBytes.length
+        > MAX_REMEMBERED_REQUEST_BYTES) {
+      return decodeRequest(request);
+    }
+    return RECENT_REQUESTS.get(request, () -> decodeRequest(request));
+  }
+
+  private static ParsedRequest decodeRequest(Request request) {
     if (!request.requestDigest().equals(prefixedDigest(request.requestBytes()))) {
       throw invalidEvidence("World initial-location request digest differs from its exact bytes");
     }
@@ -1566,7 +1607,8 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
           || privateWorldInstanceKey <= 0
           || runtimeRoomInstanceKey <= 0
           || placementResult.runtimeRoomInstanceId() == null
-          || placementResult.runtimeRoomInstanceId() != runtimeRoomInstanceKey
+          || (fixtureLifecycleEvidence != null
+              && placementResult.runtimeRoomInstanceId() != runtimeRoomInstanceKey)
           || canonicalRegionInstanceId.equals(operationalRegionId)
           || (lifecycleEvidence != null
               && !operationalRegionId.equals(

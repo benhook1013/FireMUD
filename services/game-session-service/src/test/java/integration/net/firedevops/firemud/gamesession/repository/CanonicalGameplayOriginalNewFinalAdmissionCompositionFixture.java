@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Candidate;
@@ -106,6 +107,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private CanonicalGameplayRegionLeaseOwner.Installation regionInstallation;
   private CanonicalGameplayOriginalNewCandidateRedisOwner.Installation candidateInstallation;
   private CanonicalGameplayAdmissionDecision decision;
+  private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult lastResult;
   private String initialBarrierKey;
   private Server server;
   private volatile boolean originReceivingEnabled;
@@ -702,6 +704,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                 new net.firedevops.firemud.gamesession.service
                     .CanonicalGameplayOriginalNewAdmittedLogoutRedisScriptContribution(),
                 new net.firedevops.firemud.gamesession.service
+                    .CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution(),
+                new net.firedevops.firemud.gamesession.service
                     .CanonicalGameplayIssuerBindingLocalRedisScriptContribution(),
                 new net.firedevops.firemud.gamesession.service
                     .CanonicalGameplayIssuerBindingLocalReleaseRedisScriptContribution(),
@@ -724,8 +728,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
 
   /** The region executor outlives a lost PLAY attempt, as ordinary region custody keeps it. */
   public void renewRegion() {
-    new CanonicalGameplayRegionLeaseRedisOwner(coordination, scripts)
-        .renew(regionInstallation.grant, Duration.ofSeconds(30));
+    regionLeases.renewRegionGrant(regionInstallation);
   }
 
   /** The owner of expired attempts, composed as a restarted process composes it. */
@@ -909,6 +912,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         CLOCK);
   }
 
+  /** Lineage retained by Game Session from the latest actual coordinator result. */
+  public OriginalNewLineage lastLineage() {
+    return lastResult.lineage();
+  }
+
   public Receipt completeWithCoordinatorClock(
       AccountGameplayAdmissionLeaseClient account,
       AccountPublicJwksCache jwks,
@@ -992,6 +1000,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         coordinator(account, jwks, capacityClient, coordinatorClock)
             .completeOriginalNew(
                 admission, originalLoginJwt, installation, 120_000L, deadline, capacityRequest);
+    lastResult = result;
     return new Receipt(
         result.transitionId(),
         result.admissionAtMillis(),
@@ -1058,8 +1067,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
             coordination,
             scripts,
             new CanonicalGameplayIssuerAdmissionBarrierRepository(
-                binding.dsl(), tags, issuerSource),
-            issuerSource);
+                binding.dsl(), tags, issuerSource));
     return new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
         new CanonicalGameplayBindingInventoryRepository(inventoryDsl),
         account,
@@ -1151,6 +1159,74 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         .reportingSteps(steps)
         .completeOriginalNew(
             decision, originalLoginJwt, regionInstallation, 120_000L, deadline, capacityRequest);
+  }
+
+  /** The issuer owners as ordinary admission composes them, for this admission's own barrier. */
+  public IssuerCutoff issuerCutoff() {
+    return new IssuerCutoff();
+  }
+
+  public final class IssuerCutoff {
+    private final CanonicalGameplayIssuerAdmissionBarrierRepository repository =
+        new CanonicalGameplayIssuerAdmissionBarrierRepository(
+            binding.dsl(), tags, binding.currentIssuerSource());
+    private final UUID admissionOperationId =
+        binding
+            .dsl()
+            .fetchSingle(
+                "SELECT operation_id FROM game_session_canonical_issuer_binding_local_acknowledgement WHERE transition_id = ?",
+                decisionId())
+            .get(0, UUID.class);
+    private final UUID cutoffOperationId = UUID.randomUUID();
+
+    private CanonicalGameplayIssuerAdmissionBarrierRedisOwner owner(RedisClient client) {
+      return new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(client, scripts, repository);
+    }
+
+    /** The exact read that every ordinary command repeats. */
+    public String readExistingOpen() {
+      return readExistingOpen(coordination);
+    }
+
+    private String readExistingOpen(RedisClient client) {
+      return owner(client)
+          .readExistingOpen(
+              admissionOperationId,
+              CLOCK,
+              net.firedevops.firemud.gamesession.OperationDeadline.start(
+                  CLOCK, CLOCK.millis() + 2_000L))
+          .exactDigest();
+    }
+
+    public String readExistingOpenWithoutRedis() {
+      var unreachable =
+          PinnedRedisClient.create(
+              RedisURI.builder()
+                  .withHost("127.0.0.1")
+                  .withPort(1)
+                  .withTimeout(java.time.Duration.ofMillis(500))
+                  .build());
+      try {
+        return readExistingOpen(unreachable);
+      } finally {
+        unreachable.shutdown();
+      }
+    }
+
+    public void begin() {
+      repository.beginCutoff(cutoffOperationId, UUID.randomUUID());
+    }
+
+    public void closeEveryTarget() {
+      for (var target : repository.readPreparedCutoffTargets(cutoffOperationId)) {
+        owner(coordination)
+            .closeAndRead(
+                cutoffOperationId,
+                target.closedValue().tenantId(),
+                target.closedValue().playableStateNamespaceId());
+      }
+      repository.completeCutoff(cutoffOperationId);
+    }
   }
 
   /** Performs the real Account fence acquisition, retaining any exact physical pre-intent FINAL. */

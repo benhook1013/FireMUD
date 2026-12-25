@@ -1,5 +1,7 @@
 package net.firedevops.firemud.accountservice.repository;
 
+import java.io.IOException;
+import java.security.MessageDigest;
 import java.sql.Connection;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -14,6 +16,7 @@ import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementEventV1Codec;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionPaidSource.CommitDeadline;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository.CommittedCandidateVerificationData;
+import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayIssuanceRepository.Genesis;
 import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository.SourceKind;
 import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository.SourceSelection;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
@@ -23,11 +26,13 @@ import net.firedevops.firemud.common.account.authority.MembershipAuthorityEventV
 import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorityEvidenceValidator.Snapshot;
 import net.firedevops.firemud.common.account.authority.TenantAuthorityEventV1Codec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile.AccountSecurityCutoff;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Unregistered Account-local current-source composition for canonical public-production NEW
@@ -56,6 +61,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  */
 public final class AccountGameplayAdmissionCurrentSources {
   private static final String ACCOUNT_ISSUER = GameSessionAccountDelegationProfile.ISSUER;
+  private static final JsonMapper JSON = JsonMapper.builder().build();
   private static final UUID NIL_UUID = new UUID(0L, 0L);
   private static final Set<String> LEASE_SOURCE_FIELDS =
       Set.of(
@@ -412,6 +418,43 @@ public final class AccountGameplayAdmissionCurrentSources {
   }
 
   /**
+   * Requires the current issuer, Account, tenant and membership authority to equal what an already
+   * confirmed original admission was bound to.
+   *
+   * <p>No caller token or paid-provider observation is involved: the initial LOGIN may have expired
+   * and this read admits nothing new. A changed generation, cutoff, fence or membership, an
+   * inactive membership, or a pending Account-wide security intent refuses.
+   *
+   * @return false for a definite difference; unreadable or contradictory sources throw instead
+   */
+  boolean currentAuthorityMatches(Genesis admitted, UUID tenantId) {
+    UUID accountId = admitted.accountId();
+    requireNonNilUuid(accountId, "Admitted Account UUID");
+    requireNonNilUuid(tenantId, "Admitted tenant UUID");
+    requireWritableSerializableAccountTransaction();
+    lockExactAccountFirst(accountId);
+    if (AccountGlobalPendingIntentReader.hasPending(dsl, accountId)) return false;
+    Snapshot current = membershipSnapshots.readCurrent(accountId, tenantId);
+    return current.membershipExists()
+        && "ACTIVE".equals(current.membershipLifecycleState())
+        && current.gameplayAdmissionAllowed()
+        && Long.toString(admitted.issuanceFence()).equals(current.issuanceFence())
+        && sameCanonicalJson(
+            admitted.authorityTupleCanonicalBytes(), currentAuthorityTuple(current))
+        && sameCanonicalJson(
+            admitted.membershipBaselineCanonicalBytes(), currentMembershipBaseline(current));
+  }
+
+  private static boolean sameCanonicalJson(byte[] admitted, Object current) {
+    try {
+      return MessageDigest.isEqual(
+          admitted, Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(current)));
+    } catch (IOException malformed) {
+      throw unavailable();
+    }
+  }
+
+  /**
    * Revalidates only the current authenticated Account caller for non-admitting exact recovery.
    *
    * <p>This intentionally omits tenant membership and entitlement reads: a retained lease read or
@@ -481,11 +524,6 @@ public final class AccountGameplayAdmissionCurrentSources {
 
   private static Map<String, Object> currentLeaseSourceFields(
       Snapshot snapshot, CommittedCandidateVerificationData currentCommittedCandidate) {
-    Map<String, Object> membershipBaseline =
-        Map.of(
-            "membershipLifecycleState", snapshot.membershipLifecycleState(),
-            "membershipVersion", snapshot.membershipVersion(),
-            "membershipAuthorityGeneration", snapshot.membershipAuthorityGeneration());
     List<Map<String, String>> outboxCheckpoints =
         snapshot.checkpoints().stream()
             .map(checkpoint ->
@@ -499,9 +537,16 @@ public final class AccountGameplayAdmissionCurrentSources {
     return Map.of(
         "authorityTuple", currentAuthorityTuple(snapshot),
         "issuanceFence", snapshot.issuanceFence(),
-        "membershipBaseline", membershipBaseline,
+        "membershipBaseline", currentMembershipBaseline(snapshot),
         "outboxCheckpoints", outboxCheckpoints,
         "tokenIdentityEvidence", currentTokenIdentityEvidence(snapshot, currentCommittedCandidate));
+  }
+
+  private static Map<String, Object> currentMembershipBaseline(Snapshot snapshot) {
+    return Map.of(
+        "membershipLifecycleState", snapshot.membershipLifecycleState(),
+        "membershipVersion", snapshot.membershipVersion(),
+        "membershipAuthorityGeneration", snapshot.membershipAuthorityGeneration());
   }
 
   static Map<String, Object> currentAuthorityTuple(Snapshot snapshot) {

@@ -13,6 +13,7 @@ import java.util.stream.Stream;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.common.EmailCanonicalization;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
 import net.firedevops.firemud.gamesession.client.InstalledFixtureLookClient;
@@ -313,10 +314,18 @@ public final class AuthenticatedDirectTextCommandReceiver {
         if (serialize) connection.endCommand();
       }
     } catch (OrdinaryGameplayAdmissionOwner.DurableCapacityDeniedException denied) {
+      LOG.warn(
+          "Gameplay admission unresolved command={} causes={}",
+          command.type(),
+          FailureCauses.of(denied));
       return failure(
           "ADMISSION_UNAVAILABLE",
           "Account denied the original gameplay admission; its owner must resolve retained work");
     } catch (OrdinaryGameplayAdmissionOwner.RecoveryRequiredException pending) {
+      LOG.warn(
+          "Gameplay admission unresolved command={} causes={}",
+          command.type(),
+          FailureCauses.of(pending));
       return failure(
           "ADMISSION_RECOVERY_REQUIRED",
           "Original gameplay admission is unresolved; its owner must recover it");
@@ -385,6 +394,11 @@ public final class AuthenticatedDirectTextCommandReceiver {
             unavailable.getClass().getSimpleName(),
             origin,
             sqlState);
+      } else {
+        LOG.warn(
+            "Gameplay command unavailable command={} causes={}",
+            command.type(),
+            FailureCauses.of(unavailable));
       }
       return failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
     }
@@ -428,8 +442,9 @@ public final class AuthenticatedDirectTextCommandReceiver {
                   && connection.selectedScope == joined.scope();
       var pending = connection.ordinaryAttempt;
       // A retained final result uses final-session continuity, not an expiring lobby
-      // menu or second JOIN. An uncertain final dispatch instead requires exact owner
-      // recovery; never use an expired menu/new JOIN to recreate that original.
+      // menu or second JOIN. An uncertain final dispatch is finished here by its exact
+      // original owner while that lease lives; never use an expired menu/new JOIN to
+      // recreate that original.
       if (pending != null) {
         if (!request.worldSelector().equals(connection.ordinaryPlaySelector)) {
           return failure("INVALID_ARGUMENT", "Use the original joined world for PLAY");

@@ -90,6 +90,8 @@ The [Security Architecture](../../system-architecture-security.md#authenticated-
 
 The admitted teardown owner is a further default-off opt-in. With both that selector and `firemud.game-session.admitted-teardown.enabled=true`, `AdmittedGameplayTeardownConfiguration` registers the [owner](./runtime-and-data.md) that LOGOUT and connection close use, together with its durable sweep, every `firemud.game-session.admitted-teardown.sweep-ms` milliseconds (default `15000`). The ordinary admission composition must supply its SQL, Coordination, script, tenant-tag, issuer and Account sources; without them startup fails. No deployment enables it.
 
+Ordinary PLAY is another default-off opt-in. With the authenticated runtime selected and `firemud.game-session.ordinary-first-walk-admission.enabled=true`, `OrdinaryFirstWalkAdmissionConfiguration` registers the ordinary admission owner outside the `prod`, `production` and `installed-play-kind` profiles. Startup fails unless the composed `OrdinaryFirstWalkAdmission` is supplied. Only the [ordinary first walk](#ordinary-first-walk) supplies it. That composition accepts only `playable-dev`. It selects the character that Entity already assigned to the player, asks World to place it at the published start room, and takes the issuer, INITIAL barrier and region incarnation from the current first-walk registration. The same composition [settles expired attempts](./runtime-and-data.md#expired-attempts-that-never-reached-final) without a further switch. One instance serves the process, because its region custody holds the only grant of each region.
+
 ### Initial LOGIN protected sources
 
 `InitialGameplayLoginProtectedSourcesConfiguration` is disabled unless `firemud.game-session.initial-gameplay-login.protected-sources.enabled=true` is explicitly delivered. It composes only the dedicated initial-context Coordination connection provider and binding over independently delivered inputs. It does not register a public-key source, JWT cache or verifier.
@@ -117,6 +119,23 @@ The client requires existing non-plaintext workload certificate/key/CA settings,
 
 ## Ordinary First Walk
 
-The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) also needs the mounted `game-session-coordination/` Redis user and `pod/uid`. It serves the launch reads and the install tool's launch call.
+The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) also needs the mounted `game-session-coordination/` Redis user, `issuer-observer/` and `pod/uid`. It serves the launch reads and the install tool's launch call.
 
 It also serves Entity's roster reads, Account's published realm source and, on `127.0.0.1` for the install tool, the one assignment command. These need no extra setting. The operator CA must have the subject `CN=FireMUD playable-dev installation operator CA` and path length zero.
+
+Letting players in needs its own settings, all together; startup refuses and names what is missing or wrong. With none of the first three switches on, Game Session only launches.
+
+| Setting | Value |
+| --- | --- |
+| `firemud.game-session.ordinary-first-walk-admission.enabled` | `true` |
+| `firemud.game-session.authenticated-gameplay.enabled` | `true` |
+| `firemud.game-session.admitted-teardown.enabled` | `true` |
+| `firemud.game-session.account-public-jwks.enabled`, with its cache age | `true` |
+| `firemud.canonical-gameplay-roster-owner-read.enabled` | `true` |
+| `firemud.canonical-game-instance-launch-association-owner-read.enabled` | `true` |
+| `firemud.first-walk.coordination-binding-id` | The storage digest of the registered Coordination Redis, `sha256:` and 64 hex digits |
+| `firemud.services.account-service` | Its `playable-dev` cluster DNS name on port 6565 |
+
+The generic LOGIN Coordination sources and the pre-v1 gate waivers must stay off, because this mode supplies its own. In first-walk mode the canonical route, roster and decision reads come from the private listeners instead of the generic clients.
+
+LOGIN's Coordination qualification is World's current registration: the fence is the registration revision, and each check reads World, this Pod and the live Redis again. It detects a Redis reset, restore or promotion but cannot hold one off. The install tool must therefore revoke the registration before it touches Coordination Redis.

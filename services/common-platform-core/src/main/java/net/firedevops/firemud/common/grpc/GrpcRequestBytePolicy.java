@@ -284,6 +284,17 @@ public final class GrpcRequestBytePolicy {
   private static final int INITIAL_ADMISSION_HOLD_REQUEST_BYTES =
       2 * 64 * 1024 + AUTHORING_SELECTOR_BYTES;
 
+  /** World's player placement for Game Session in the first walk. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkWorldPlayer() {
+    return new GrpcRequestBytePolicy(
+        net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc
+            .getServiceDescriptor()
+            .getMethods()
+            .stream()
+            .map(method -> new MethodBound(method, ORDINARY_MAXIMUM_BYTES))
+            .toList());
+  }
+
   /** World's preparation, protected activation and first-admission hold for one ordinary launch. */
   public static GrpcRequestBytePolicy ordinaryFirstWalkWorldLaunch() {
     return new GrpcRequestBytePolicy(

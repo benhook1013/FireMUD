@@ -15,6 +15,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.google.protobuf.ByteString;
+import io.grpc.Deadline;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
@@ -23,9 +24,20 @@ import io.lettuce.core.api.async.RedisAsyncCommands;
 import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.protocol.CommandKeyword;
 import io.lettuce.core.protocol.CommandType;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
 import java.math.BigInteger;
+import java.net.StandardProtocolFamily;
+import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
@@ -33,18 +45,21 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
+import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionRequest;
 import net.firedevops.firemud.gamesession.binding.CanonicalIssuerReservationFenceEvidence;
@@ -56,6 +71,7 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
@@ -65,6 +81,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 /**
  * Uses actual SQL intent/target reads with a controlled local signer.
@@ -233,7 +250,12 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
       assertThat(fixture.initialTargetPostimage()).isEqualTo(retained);
       assertThat(physical.connection.sync().exists(key)).isZero();
       org.mockito.Mockito.verify(repository).recordDispatchPossible(any(), any());
-      assertThat(appender.list).hasSize(1);
+      assertThat(appender.list)
+          .extracting(ILoggingEvent::getFormattedMessage)
+          .hasSize(3)
+          .noneMatch(message -> message.contains(sensitiveMessage));
+      assertThat(appender.list.subList(1, 3))
+          .allMatch(refusal -> refusal.getFormattedMessage().contains("REMOTE_OUTCOME_UNCERTAIN"));
       ILoggingEvent event = appender.list.getFirst();
       assertThat(event.getLevel()).isEqualTo(Level.WARN);
       assertThat(event.getFormattedMessage())
@@ -645,10 +667,184 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
     }
   }
 
+  @Test
+  void ordinaryFirstWalkInitialOwnerAcceptsOnlyTheInstallToolsPinnedKey(@TempDir Path directory)
+      throws Exception {
+    var world = new OrdinaryFirstWalkCohortTestFixture(directory);
+    try (Fixture.InitialFixture fixture =
+            Fixture.InitialFixture.open(BigInteger.ZERO, false, "playable-dev");
+        InitialRedisFixture physical = InitialRedisFixture.open();
+        CanonicalGameplayLoginResult login = fixture.originalLogin()) {
+      var registration = world.register(physical.connection().sync().info("server"));
+      Path socketDirectory =
+          Files.createTempDirectory(
+              "fw",
+              PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+      KeyPair fixtureKey = KeyPairGenerator.getInstance("RSA").generateKeyPair();
+      writeTrust(socketDirectory, fixture.keyPair(), true);
+      var currentness =
+          new OrdinaryFirstWalkIssuerCurrentness(world, physical.ownerClient(), world.podUid);
+      var source = firstWalkSource("playable-dev", fixture, currentness, socketDirectory);
+      assertThatThrownBy(() -> firstWalkSource("dev", fixture, currentness, socketDirectory))
+          .isInstanceOf(
+              CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException.class);
+
+      var signerKey = new AtomicReference<>(fixtureKey);
+      try (var signer = new SocketSigner(socketDirectory.resolve("coordination.sock"), signerKey)) {
+        // Trust is loaded once, before any bounded call; an owner without it refuses.
+        assertThatThrownBy(() -> firstWalkOwner(source, registration, fixture))
+            .isInstanceOf(
+                CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException
+                    .class);
+        source.loadTrust();
+        assertThat(
+                firstWalkOwner(source, registration, fixture)
+                    .initializeOnce(fixture.original, login, fixture.tenantId, fixture.namespaceId))
+            .isInstanceOf(CanonicalGameplayAccountInitialOpenProof.Refused.class);
+        assertThat(
+                physical
+                    .connection()
+                    .sync()
+                    .keys("session:game:account-admission:*:" + fixture.accountId + ":*"))
+            .isEmpty();
+        assertThat(signer.answered).hasPositiveValue();
+
+        signerKey.set(fixture.keyPair());
+        var opened =
+            firstWalkOwner(source, registration, fixture)
+                .initializeOnce(fixture.original, login, fixture.tenantId, fixture.namespaceId);
+        assertThat(opened).isInstanceOf(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class);
+
+        // The same barrier stays valid under a newer registration of the same storage.
+        var newer = world.register(physical.connection().sync().info("server"));
+        assertThat(
+                firstWalkOwner(source, newer, fixture)
+                    .verifyCurrentOpenForTarget(
+                        fixture.accountId, fixture.tenantId, fixture.namespaceId))
+            .isInstanceOf(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class);
+        assertThatThrownBy(() -> firstWalkOwner(source, registration, fixture))
+            .hasMessageContaining("not current");
+      }
+
+      // The Kind fixture's trust file is not an ordinary pin, whatever key it names.
+      Path fixtureTrust = Files.createDirectory(directory.resolve("fixture-trust"));
+      writeTrust(fixtureTrust, fixtureKey, false);
+      assertThatThrownBy(() ->
+              OrdinaryFirstWalkInitialAccountBarrierObservationSource.readPinnedKey(
+                  fixtureTrust.resolve("trust.json")))
+          .isInstanceOf(
+              CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException.class);
+    }
+  }
+
+  private static OrdinaryFirstWalkInitialAccountBarrierObservationSource firstWalkSource(
+      String namespace,
+      Fixture.InitialFixture fixture,
+      OrdinaryFirstWalkIssuerCurrentness currentness,
+      Path directory) {
+    return new OrdinaryFirstWalkInitialAccountBarrierObservationSource(
+        namespace, fixture.dsl(), currentness, directory, Clock.systemUTC());
+  }
+
+  private static CanonicalGameplayAccountInitialBarrierRedisOwner firstWalkOwner(
+      OrdinaryFirstWalkInitialAccountBarrierObservationSource source,
+      FirstWalkInstanceSourceCodec.Identity registration,
+      Fixture.InitialFixture fixture) {
+    return source.owner(
+        registration,
+        fixture.tenantId,
+        fixture.namespaceId,
+        Deadline.after(5, TimeUnit.SECONDS),
+        null);
+  }
+
+  private static void writeTrust(Path directory, KeyPair key, boolean ordinary) throws Exception {
+    String prefix =
+        ordinary
+            ? OrdinaryFirstWalkInitialAccountBarrierObservationSource.SCHEMA_PREFIX
+            : "firemud-kind-initial-account-barrier-observation-";
+    byte[] trust =
+        JSON.writeValueAsBytes(
+            Map.of(
+                "schema",
+                prefix + "trust/v1",
+                "attestorKeyId",
+                OrdinaryFirstWalkInitialAccountBarrierObservationSource.KEY_ID,
+                "attestorPublicKeySpkiBase64",
+                Base64.getEncoder().encodeToString(key.getPublic().getEncoded())));
+    Path manifest = Files.write(directory.resolve("trust.json"), trust);
+    Path pin =
+        Files.writeString(
+            directory.resolve("expected-digest"),
+            CanonicalGameplayIssuerMemberV2Codec.sha256(trust) + "\n");
+    for (Path file : List.of(manifest, pin)) {
+      Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("r--------"));
+    }
+  }
+
+  /** Answers the real private socket the way the install tool does, from the challenge alone. */
+  private static final class SocketSigner implements AutoCloseable {
+    private final ServerSocketChannel server;
+    private final Thread worker;
+    private final AtomicInteger answered = new AtomicInteger();
+
+    private SocketSigner(Path socket, AtomicReference<KeyPair> key) throws IOException {
+      server = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
+      server.bind(UnixDomainSocketAddress.of(socket));
+      worker =
+          Thread.ofVirtual()
+              .start(() -> {
+                while (server.isOpen()) {
+                  try (var channel = server.accept()) {
+                    answer(channel, key.get());
+                  } catch (Exception closed) {
+                    // The refusing client or the closing test ends this exchange.
+                  }
+                }
+              });
+    }
+
+    private void answer(SocketChannel channel, KeyPair key) throws Exception {
+      var reader =
+          new BufferedReader(
+              new InputStreamReader(Channels.newInputStream(channel), StandardCharsets.US_ASCII));
+      var payload = (ObjectNode) JSON.readTree(reader.readLine());
+      String prefix = OrdinaryFirstWalkInitialAccountBarrierObservationSource.SCHEMA_PREFIX;
+      assertThat(payload.get("schema").textValue()).isEqualTo(prefix + "request/v1");
+      String keyId = OrdinaryFirstWalkInitialAccountBarrierObservationSource.KEY_ID;
+      payload.put("schema", "firemud.gs.protected-initial-account-barrier-read/v1");
+      payload.put("attestorKeyId", keyId);
+      payload.put("observationObservedAtEpochMillis", System.currentTimeMillis());
+      byte[] canonical = Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(payload));
+      Signature signature = Signature.getInstance("SHA256withRSA");
+      signature.initSign(key.getPrivate());
+      signature.update(canonical);
+      String response =
+          JSON.writeValueAsString(
+              Map.of(
+                  "schema",
+                  prefix + "response/v1",
+                  "keyId",
+                  keyId,
+                  "payloadBase64",
+                  Base64.getEncoder().encodeToString(canonical),
+                  "signatureBase64",
+                  Base64.getEncoder().encodeToString(signature.sign())));
+      channel.write(ByteBuffer.wrap((response + "\n").getBytes(StandardCharsets.US_ASCII)));
+      answered.incrementAndGet();
+    }
+
+    @Override
+    public void close() throws Exception {
+      server.close();
+      worker.join();
+    }
+  }
+
   private record InitialRedisFixture(
       RedisClient administrator,
       StatefulRedisConnection<String, String> connection,
-      RedisClient ownerClient)
+      PinnedRedisClient ownerClient)
       implements AutoCloseable {
     static InitialRedisFixture open() {
       String principal = "gamesession_coord_app";
@@ -668,6 +864,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
                   .keyPattern("session:game:*")
                   .addCommand(CommandType.HELLO)
                   .addCommand(CommandType.PING)
+                  .addCommand(CommandType.INFO)
                   .addCommand(CommandType.CLIENT, CommandKeyword.SETINFO)
                   .addCommand(CommandType.ACL, CommandKeyword.WHOAMI)
                   .addCommand(CommandType.SCRIPT, CommandKeyword.LOAD)
@@ -677,8 +874,8 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
                   .addCommand(CommandType.HLEN)
                   .addCommand(CommandType.HGETALL)
                   .addCommand(CommandType.HSET));
-      RedisClient owner =
-          RedisClient.create(
+      PinnedRedisClient owner =
+          PinnedRedisClient.create(
               RedisURI.Builder.redis(redis.getHost(), redis.getMappedPort(6379))
                   .withAuthentication(principal, password)
                   .build());
@@ -1343,6 +1540,12 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
 
       private static InitialFixture open(BigInteger sourceControlEpoch, boolean createInitialTarget)
           throws Exception {
+        return open(sourceControlEpoch, createInitialTarget, null);
+      }
+
+      private static InitialFixture open(
+          BigInteger sourceControlEpoch, boolean createInitialTarget, String fixedNamespace)
+          throws Exception {
         String schema = "gs_initial_incarnation_" + UUID.randomUUID().toString().replace("-", "");
         DriverManagerDataSource dataSource = Fixture.dataSource(schema);
         CanonicalGameplayIssuerTestFixtures.migrateSchema(
@@ -1350,7 +1553,8 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
         DSLContext dsl = DSL.using(dataSource, SQLDialect.POSTGRES);
         UUID tenantId = UUID.randomUUID();
         var runtime =
-            CanonicalGameplayBindingRuntimeTestFixtures.seedRunningLaunch(dataSource, tenantId);
+            CanonicalGameplayBindingRuntimeTestFixtures.seedRunningLaunch(
+                dataSource, tenantId, fixedNamespace);
         CanonicalGameplayBindingInventoryRepositoryIntegrationTest
             .seedSyntheticVerifiedLegacyDisposition(dsl);
 

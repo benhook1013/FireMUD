@@ -33,7 +33,7 @@ public class PinnedRedisClient extends RedisClient {
     this(resources, uri, SslOptions.builder().build());
   }
 
-  private PinnedRedisClient(ClientResources resources, RedisURI uri, SslOptions sslOptions) {
+  PinnedRedisClient(ClientResources resources, RedisURI uri, SslOptions sslOptions) {
     super(resources, uri);
     setOptions(ClientOptions.builder().autoReconnect(false).sslOptions(sslOptions).build());
   }
@@ -82,9 +82,9 @@ public class PinnedRedisClient extends RedisClient {
             .thenApply(ignored -> handler));
   }
 
-  private static final class ActivationAwareConnection<K, V>
-      extends StatefulRedisConnectionImpl<K, V> {
+  static final class ActivationAwareConnection<K, V> extends StatefulRedisConnectionImpl<K, V> {
     private final CompletableFuture<Void> activation = new CompletableFuture<>();
+    private final PushHandler pushHandler;
 
     ActivationAwareConnection(
         RedisChannelWriter writer,
@@ -92,6 +92,11 @@ public class PinnedRedisClient extends RedisClient {
         RedisCodec<K, V> codec,
         Duration timeout) {
       super(writer, pushHandler, codec, timeout);
+      this.pushHandler = pushHandler;
+    }
+
+    PushHandler pushHandler() {
+      return pushHandler;
     }
 
     @Override

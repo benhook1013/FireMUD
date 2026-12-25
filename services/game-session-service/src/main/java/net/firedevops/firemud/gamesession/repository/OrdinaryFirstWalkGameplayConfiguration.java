@@ -6,6 +6,7 @@ import io.lettuce.core.RedisURI;
 import io.lettuce.core.SslOptions;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.Arrays;
 import net.firedevops.firemud.common.account.authority.AccountIssuerAuthoritySourceClient;
@@ -20,12 +21,13 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.transaction.PlatformTransactionManager;
 
 /**
- * Game Session's issuer, currentness and player-reading owners for an ordinary {@code playable-dev}
- * first walk. Default off. Nothing here opens the issuer: the launch owner does that through these
- * beans.
+ * Game Session's issuer, currentness, region evidence and player-reading owners for an ordinary
+ * {@code playable-dev} first walk. Default off. Nothing here opens the issuer or starts a region:
+ * the launch and login owners do that through these beans.
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = FirstWalkWorkload.ENABLED, havingValue = "true")
@@ -38,10 +40,15 @@ class OrdinaryFirstWalkGameplayConfiguration {
   private static final String REDIS_MOUNT = "game-session-coordination";
   private static final Duration REDIS_TIMEOUT = Duration.ofSeconds(1);
 
+  @Bean
+  static OrdinaryFirstWalkPlaySwitches firstWalkPlaySwitches(Environment environment) {
+    return new OrdinaryFirstWalkPlaySwitches(environment);
+  }
+
   /** Connects only when an owner first needs it. */
   @Bean(destroyMethod = "shutdown")
-  PinnedRedisClient firstWalkCoordinationRedis(FirstWalkWorkload workload) {
-    return PinnedRedisClient.create(
+  ReusingPinnedRedisClient firstWalkCoordinationRedis(FirstWalkWorkload workload) {
+    return new ReusingPinnedRedisClient(
         coordinationUri(workload),
         SslOptions.builder().trustManager(workload.path(REDIS_MOUNT, "ca.crt").toFile()).build());
   }
@@ -133,6 +140,19 @@ class OrdinaryFirstWalkGameplayConfiguration {
   GameSessionCanonicalAdmissionPointerRepository firstWalkAdmissionPointers(
       OrdinaryFirstWalkPlayerSources players) {
     return players.pointers();
+  }
+
+  @Bean
+  OrdinaryDevRegionIncarnationSource firstWalkRegionIncarnations(
+      GrpcFirstWalkIssuerCohortSourceClient firstWalkIssuerCohorts, DSLContext dsl) {
+    return new OrdinaryDevRegionIncarnationSource(firstWalkIssuerCohorts, dsl);
+  }
+
+  @Bean
+  OrdinaryFirstWalkInitialAccountBarrierObservationSource firstWalkInitialAccountBarrier(
+      FirstWalkWorkload workload, DSLContext dsl, OrdinaryFirstWalkIssuerCurrentness currentness) {
+    return new OrdinaryFirstWalkInitialAccountBarrierObservationSource(
+        NS, dsl, currentness, workload.directory("issuer-observer"), Clock.systemUTC());
   }
 
   static ServiceEndpointsProperties world(int port) {

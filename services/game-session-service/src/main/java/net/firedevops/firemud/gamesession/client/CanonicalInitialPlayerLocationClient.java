@@ -94,7 +94,7 @@ public final class CanonicalInitialPlayerLocationClient
   /** Places one assigned actor once and returns retained placement evidence, not live occupancy. */
   public CanonicalInitialPlayerLocationResponse placeInitialPlayer(
       CanonicalInitialPlayerLocationRequest request) {
-    return invoke(request, true);
+    return invoke(request, true, null);
   }
 
   /**
@@ -102,7 +102,19 @@ public final class CanonicalInitialPlayerLocationClient
    */
   public CanonicalInitialPlayerLocationResponse readInitialPlayerLocation(
       CanonicalInitialPlayerLocationRequest request) {
-    return invoke(request, false);
+    return invoke(request, false, null);
+  }
+
+  /** Exact placement under the original receiving operation's remaining budget. */
+  public CanonicalInitialPlayerLocationResponse placeInitialPlayer(
+      CanonicalInitialPlayerLocationRequest request, Deadline deadline) {
+    return invoke(request, true, Objects.requireNonNull(deadline));
+  }
+
+  /** Exact retained result under the same receiving operation's remaining budget. */
+  public CanonicalInitialPlayerLocationResponse readInitialPlayerLocation(
+      CanonicalInitialPlayerLocationRequest request, Deadline deadline) {
+    return invoke(request, false, Objects.requireNonNull(deadline));
   }
 
   /** Reads the fresh current-room region consequence for an exact retained APPLIED placement. */
@@ -176,15 +188,22 @@ public final class CanonicalInitialPlayerLocationClient
   }
 
   private CanonicalInitialPlayerLocationResponse invoke(
-      CanonicalInitialPlayerLocationRequest request, boolean place) {
+      CanonicalInitialPlayerLocationRequest request, boolean place, Deadline operationDeadline) {
     requireNoAmbientSql("Initial player location RPC requires no ambient SQL");
     requireRequest(request);
+    var deadline =
+        operationDeadline == null
+            ? Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+            : net.firedevops.firemud.gamesession.OperationDeadline.capGrpcDeadline(
+                operationDeadline, CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
+    if (deadline.isExpired()) throw io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException();
     var stub =
         requireInitializedStub("World initial player location client is unavailable")
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
+            .withDeadline(deadline);
     var response =
         place ? stub.placeInitialPlayer(request) : stub.readInitialPlayerLocation(request);
     requireResponse(request, response);
+    if (deadline.isExpired()) throw io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException();
     return response;
   }
 
@@ -373,8 +392,10 @@ public final class CanonicalInitialPlayerLocationClient
       throw invalidResponse("Region response has an invalid World or runtime room identity");
     }
     requirePositivePrivateRuntimeRoomKey(placement.getPrivateRuntimeRoomKey());
-    if (Long.parseLong(placement.getPrivateRuntimeRoomKey())
-        != response.getObservedRuntimeRoomKey()) {
+    // Only a character of an authored world can have moved since its placement.
+    if (fixture
+        && Long.parseLong(placement.getPrivateRuntimeRoomKey())
+            != response.getObservedRuntimeRoomKey()) {
       throw invalidResponse("Region response changed the retained initial runtime room");
     }
 
