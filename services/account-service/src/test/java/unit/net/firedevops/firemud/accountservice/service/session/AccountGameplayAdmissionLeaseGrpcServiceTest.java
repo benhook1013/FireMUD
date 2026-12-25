@@ -356,6 +356,8 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
     var active = readLineage(request, gameSession);
     assertThat(active.responses).isEqualTo(1);
     assertThat(active.completed).isTrue();
+    AccountGameplayAdmissionLeaseGrpcCodec.requireActiveOriginalNewLineageResponse(
+        lineage, active.response);
     verify(credentialOwner).requireActiveLineage(lineage);
 
     // Unknown state is UNAVAILABLE, a definite inactive lineage FAILED_PRECONDITION; neither
@@ -800,11 +802,13 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
     private boolean failureHadCause;
     private int errors;
     private int responses;
+    private T response;
     private boolean completed;
 
     @Override
     public void onNext(T value) {
       responses++;
+      response = value;
     }
 
     @Override

@@ -1034,11 +1034,17 @@ class OrdinaryGameplayAdmissionOwnerTest {
       assertThatThrownBy(use::execute).isSameAs(closed);
       assertThatThrownBy(p::recover).isSameAs(closed);
 
-      var other = mock(CanonicalGameplayBindingIdentity.class);
-      when(other.tenantId()).thenReturn(UUID.randomUUID());
-      when(other.playableStateNamespaceId()).thenReturn(UUID.randomUUID());
-      p.f.issuerOpenFor(other);
-      assertThatThrownBy(use::execute).isInstanceOf(IllegalStateException.class);
+      var own = p.candidate;
+      for (boolean otherTenant : new boolean[] {true, false}) {
+        var tenantId = otherTenant ? UUID.randomUUID() : own.tenantId();
+        var namespaceId = otherTenant ? own.playableStateNamespaceId() : UUID.randomUUID();
+        var other = mock(CanonicalGameplayBindingIdentity.class);
+        when(other.tenantId()).thenReturn(tenantId);
+        when(other.playableStateNamespaceId()).thenReturn(namespaceId);
+        p.f.issuerOpenFor(other);
+        assertThatThrownBy(use::execute).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(p::recover).isInstanceOf(IllegalStateException.class);
+      }
       p.verifyFinalDispatches(1);
     }
   }

@@ -804,6 +804,16 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         != null;
   }
 
+  /** Whether a region handoff can still read this settled attempt as retained topology. */
+  public boolean isSettledRegionTopologyReadable(UUID transitionId) {
+    var inventory = new CanonicalGameplayBindingInventoryRepository(binding.dsl());
+    var pinned = inventory.readRegionTransferOriginal(transitionId, null).topologyCandidate();
+    return inventory
+        .readRegionTransferAbortedSource(pinned.candidate())
+        .candidate()
+        .equals(pinned.candidate());
+  }
+
   /** The current Account members and region bindings, for exact index assertions. */
   public Set<String> servingIndexImage() {
     var commands = administration.sync();
@@ -1597,6 +1607,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var successorRegion = new CanonicalGameplayRegionBindingBridgeOwner(successor, sources.entity);
     regionInstallation = installed;
     region = successorRegion;
+    regionLeases = successor;
   }
 
   public Candidate candidate() {
@@ -1624,6 +1635,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         successor.installForTransition(
             null, original.transitionId, original.worldRequest, transfer, deadline);
     region = new CanonicalGameplayRegionBindingBridgeOwner(successor, sources.entity);
+    regionLeases = successor;
   }
 
   private CanonicalGameplayRegionLeaseOwner composeRegionLeaseOwner(String instanceId) {

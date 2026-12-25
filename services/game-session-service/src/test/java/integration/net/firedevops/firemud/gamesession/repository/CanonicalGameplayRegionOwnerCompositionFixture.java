@@ -1331,7 +1331,9 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
           secondBinding == null
               ? null
               : redis.closeWithClients(
-                  new OrdinaryGameplayRegionCustody(leaseOwner, null, Clock.systemUTC()));
+                  // The proofs below compare exact state, so renewal runs only when they ask.
+                  new OrdinaryGameplayRegionCustody(
+                      leaseOwner, null, Clock.systemUTC(), Duration.ofDays(1)));
       var installation =
           custody == null
               ? bridgeOwner.installForTransition(transitionId, worldRequest)

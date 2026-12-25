@@ -6,7 +6,6 @@ import java.time.Clock;
 import java.util.Objects;
 import net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker.Disposition;
 import net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker.ExecutionReadClient;
-import net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker.NoCommitAction;
 import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation;
 import net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State;
@@ -40,9 +39,9 @@ public final class AccountFinalizedCapacityRetirementOwner {
       // observations, because exhausting them quarantines the hold.
       var deadline =
           clock.instant().plusSeconds(AccountCapacityOriginContinuation.OBSERVATION_SECONDS);
-      if (finalReads.readExact(request, retained, deadline).disposition() != Disposition.COMMITTED)
-        throw unavailable();
-      retained = recovery.reconcile(request, NoCommitAction.RETAIN_FOR_REARM);
+      var answer = finalReads.readExact(request, retained, deadline);
+      if (answer == null || answer.disposition() != Disposition.COMMITTED) throw unavailable();
+      retained = recovery.reconcileCommitted(request, answer);
     }
     if (retained.state() != State.FINALIZED) throw unavailable();
     capacity.retireFinalized(receipt, authenticatedCaller);

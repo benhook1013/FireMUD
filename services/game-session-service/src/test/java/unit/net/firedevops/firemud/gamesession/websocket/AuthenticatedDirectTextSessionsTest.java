@@ -815,6 +815,16 @@ class AuthenticatedDirectTextSessionsTest {
             })
         .when(socket)
         .close(CloseStatus.GOING_AWAY);
+    var tearingDown = new CountDownLatch(1);
+    var releaseTeardown = new CountDownLatch(1);
+    org.mockito.Mockito.doAnswer(
+            ignored -> {
+              tearingDown.countDown();
+              assertThat(releaseTeardown.await(5, TimeUnit.SECONDS)).isTrue();
+              return null;
+            })
+        .when(teardown)
+        .end(transition);
     try (var executor = Executors.newFixedThreadPool(2)) {
       var closer = executor.submit(() -> ending.close(socket, CloseStatus.GOING_AWAY));
       assertThat(closing.await(5, TimeUnit.SECONDS)).isTrue();
@@ -822,11 +832,16 @@ class AuthenticatedDirectTextSessionsTest {
       assertThatThrownBy(() -> stop.get(200, TimeUnit.MILLISECONDS))
           .isInstanceOf(java.util.concurrent.TimeoutException.class);
       release.countDown();
+      assertThat(tearingDown.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThatThrownBy(() -> stop.get(200, TimeUnit.MILLISECONDS))
+          .isInstanceOf(java.util.concurrent.TimeoutException.class);
+      releaseTeardown.countDown();
       stop.get(5, TimeUnit.SECONDS);
       verify(teardown).end(transition);
       closer.get(5, TimeUnit.SECONDS);
     } finally {
       release.countDown();
+      releaseTeardown.countDown();
     }
   }
 

@@ -75,7 +75,7 @@ public final class InstalledFixtureInitialAccountBarrier {
     }
     var owner = currentOwner();
     var current =
-        owner.verifyOrInitializeInstalledFixture(
+        owner.verifyOrInitialize(
             original, login, target.canonicalTenantId(), target.playableStateNamespaceId());
     if (current instanceof CanonicalGameplayAccountInitialOpenProof.CurrentOpen confirmed) {
       LOG.info(
