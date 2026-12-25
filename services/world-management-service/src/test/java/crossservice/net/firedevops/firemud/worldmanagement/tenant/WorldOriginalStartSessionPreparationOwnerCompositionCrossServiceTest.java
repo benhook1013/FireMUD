@@ -453,6 +453,21 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         false);
   }
 
+  /** Placement under the same registration: accepted while current, refused after revocation. */
+  @Test
+  void initialPlacementRequiresTheCurrentFirstWalkRegistration() throws Exception {
+    firstWalk = true;
+    compose(
+        Refusal.NONE,
+        9_007_199_254_740_993L,
+        temporary,
+        ActivationFailure.NONE,
+        false,
+        true,
+        false,
+        true);
+  }
+
   @Test
   void actualWorldOwnersRecoverLostActivationCommitAndRetainCreatedOriginPlacement()
       throws Exception {
@@ -3654,9 +3669,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               new WorldCanonicalInstanceLifecycleReadRepository(
                   world.dsl(), world.manager(), associationRepository);
           var holdRepository = world.holds(associationRepository, lifecycleRepository);
-          var locationRepository =
-              new WorldCanonicalInitialPlayerLocationRepository(
-                  world.dsl(), world.manager(), lifecycleRepository);
+          var locationRepository = world.locations(lifecycleRepository);
           var entityReceiptClient =
               new EntityPreseededActorAssignmentReceiptClient(
                   entityEndpoints,
@@ -4372,9 +4385,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       var lifecycleRepository =
           new WorldCanonicalInstanceLifecycleReadRepository(
               world.dsl(), world.manager(), associationRepository);
-      var locationRepository =
-          new WorldCanonicalInitialPlayerLocationRepository(
-              world.dsl(), world.manager(), lifecycleRepository);
+      var locationRepository = world.locations(lifecycleRepository);
       try (var createdClient =
               new EntityPlayerCreatedActorPlacementReceiptClient(
                   endpoints,
@@ -4511,6 +4522,27 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 .containsExactly(placed.toByteArray());
             assertThat(createdPlacementSnapshot(world.dsl(), placementId)).isEqualTo(beforeRetry);
             assertThat(reads.get()).isEqualTo(4);
+            if (world.firstWalk() != null) {
+              var registered = world.firstWalk().current().identity();
+              world.firstWalk().revoke(registered.revision(), registered.digest());
+              assertThat(client.placeInitialPlayer(request).toByteArray())
+                  .as("a retained placement still answers its exact replay")
+                  .containsExactly(placed.toByteArray());
+              UUID refusedId = UUID.randomUUID();
+              var another =
+                  request.toBuilder().setPlacementOperationUuid(refusedId.toString()).build();
+              assertThatThrownBy(() -> client.placeInitialPlayer(another))
+                  .isInstanceOf(StatusRuntimeException.class);
+              assertThat(placementOperations(world.dsl(), refusedId)).isZero();
+              world.firstWalk().register(firstWalkArtifact(UUID.randomUUID()));
+              // The same request is judged again once a registration is current.
+              assertThat(client.placeInitialPlayer(another).getOutcome())
+                  .isEqualTo(
+                      net.firedevops.firemud.worldmanagement.v1
+                          .CanonicalInitialPlayerLocationOutcome
+                          .CANONICAL_INITIAL_PLAYER_LOCATION_OUTCOME_CONFLICT);
+              assertThat(placementOperations(world.dsl(), refusedId)).isOne();
+            }
           }
         } finally {
           shutdown(worldServer);
@@ -5691,6 +5723,16 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           "registry/world-management-service@sha256:" + "a".repeat(64),
           UUID.fromString("00000000-0000-0000-0000-0000000001f4"));
 
+  private static long placementOperations(DSLContext world, UUID operationId) {
+    return Objects.requireNonNull(
+        world
+            .fetchSingle(
+                "SELECT count(*) FROM world_canonical_initial_player_location_operation"
+                    + " WHERE operation_id = ?",
+                operationId)
+            .get(0, Long.class));
+  }
+
   static byte[] firstWalkArtifact(UUID artifactId) {
     try (var input =
         WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.class
@@ -5723,6 +5765,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           ? new WorldCanonicalInitialAdmissionHoldRepository(dsl, manager, associations, lifecycle)
           : WorldCanonicalInitialAdmissionHoldRepository.forFirstWalk(
               dsl, manager, associations, lifecycle, guard());
+    }
+
+    WorldCanonicalInitialPlayerLocationRepository locations(
+        WorldCanonicalInstanceLifecycleReadRepository lifecycle) {
+      return firstWalk == null
+          ? new WorldCanonicalInitialPlayerLocationRepository(dsl, manager, lifecycle)
+          : WorldCanonicalInitialPlayerLocationRepository.forFirstWalk(
+              dsl, manager, lifecycle, guard());
     }
 
     @Override
