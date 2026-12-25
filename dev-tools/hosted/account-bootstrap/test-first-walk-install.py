@@ -213,13 +213,13 @@ class KeysTest(unittest.TestCase):
         self.assertNotIn("coord_migration_observer", final)
 
     @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"), "Redis is not installed")
-    def test_game_session_may_end_a_session_or_an_expired_attempt(self):
+    def test_each_service_may_run_what_the_walk_needs_and_no_more(self):
         folder = private_temporary(self)
         users = shared_keys().redis_files("redis-coord", base_config())["users.acl"].decode()
-        line = next(row for row in users.splitlines() if row.startswith("user gamesession_coord_app "))
+        lines = "\n".join(row for row in users.splitlines() if row.split()[1].endswith("_coord_app"))
         # Redis before 7.2 knows neither command, and no step under test uses them.
-        line = line.replace(" +client|setinfo", "").replace(" +waitaof", "")
-        (folder / "users.acl").write_text("user default on nopass ~* &* +@all\n" + line + "\n")
+        lines = lines.replace(" +client|setinfo", "").replace(" +waitaof", "")
+        (folder / "users.acl").write_text("user default on nopass ~* &* +@all\n" + lines + "\n")
         endpoint = str(folder / "redis.sock")
         server = subprocess.Popen(
             ["redis-server", "--port", "0", "--unixsocket", endpoint, "--save", "",
@@ -236,8 +236,19 @@ class KeysTest(unittest.TestCase):
                 break
             time.sleep(0.05)
 
-        def dry_run(*command):
-            return redis("ACL", "DRYRUN", "gamesession_coord_app", *command)
+        def dry_run(*command, user="gamesession_coord_app"):
+            return redis("ACL", "DRYRUN", user, *command)
+
+        # Account signs a person in, and keeps the receipt of the creator's new tenant.
+        token = "session:auth:token:" + "a" * 64
+        receipt = f"session:auth:creation-admission:{{{token}}}:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        for command in (("TIME",), ("EVALSHA", "x", "1", token), ("EVALSHA", "x", "2", token, receipt),
+                        ("SET", receipt, "x"), ("PEXPIRETIME", receipt), ("INFO", "server")):
+            with self.subTest(account=command):
+                self.assertEqual(dry_run(*command, user="account_coord_app"), "OK")
+        for command in (("DEL", token), ("SET", "session:auth:creation-admission:other", "x")):
+            with self.subTest(account_refused=command):
+                self.assertIn("no permissions", dry_run(*command, user="account_coord_app"))
 
         tag, one = "{g1-" + "a" * 32 + "}", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
         session, character = f"session:game:{tag}:{one}:{one}", f"session:game:index:character:{tag}:{one}:{one}"

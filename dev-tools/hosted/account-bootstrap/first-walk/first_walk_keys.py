@@ -209,7 +209,10 @@ class InstallKeys:
         elif member == "redis-coord":
             game_session = login_acl("gamesession_coord_app", self._hash("coord/gamesession_coord_app"))
             users += [
-                login_acl("account_coord_app", self._hash("coord/account_coord_app")) + " +info",
+                # Creating the tenant keeps a receipt beside the creator's token; the token script
+                # refuses late writes by the server clock.
+                login_acl("account_coord_app", self._hash("coord/account_coord_app"))
+                + " ~session:auth:creation-admission:{session:auth:token:*}:* +info +time",
                 game_session + " +info" + game_session_selectors(
                     initial_account_barrier=True, original_new_provisional=True, original_new_final=True,
                     admission_ended=True, movement=True),
