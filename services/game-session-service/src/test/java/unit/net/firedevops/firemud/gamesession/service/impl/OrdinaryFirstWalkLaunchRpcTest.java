@@ -165,6 +165,12 @@ class OrdinaryFirstWalkLaunchRpcTest {
     assertThat(read(service, "account-service", wire)).isEqualTo(Status.Code.FAILED_PRECONDITION);
     when(launches.read(request.operatorOperationId())).thenReturn(Optional.of(launch(null)));
     assertThat(read(service, "account-service", wire)).isEqualTo(Status.Code.FAILED_PRECONDITION);
+    assertThat(
+            read(
+                service,
+                "account-service",
+                wire.toBuilder().setOperatorOperationId(new UUID(0, 0).toString()).build()))
+        .isEqualTo(Status.Code.INVALID_ARGUMENT);
     when(launches.read(request.operatorOperationId()))
         .thenReturn(Optional.of(launch(receipt.canonicalBytes())));
     assertThat(read(service, "account-service", wire.toBuilder().setRequestDigest(DIGEST).build()))
