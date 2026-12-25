@@ -27,17 +27,17 @@ const event = (action, base, label, sameRepo = true, retarget = null) => ({
       head: { sha: 'head', repo: { full_name: sameRepo ? repo : 'example/fork' } } } },
 });
 
-test('only stacked priority and develop full-ci labels open runtime build mode', () => {
+test('only stacked priority and develop run-smoke labels open runtime build mode', () => {
   for (const [input, builds, requiredName] of [
     [event('labeled', 'stack', 'preview:priority'), true, false],
     [event('labeled', 'stack', 'other'), false, false],
     [event('labeled', 'stack', 'preview:priority', false), false, false],
     [event('labeled', 'main', 'preview:priority'), false, false],
     [event('labeled', 'develop', 'preview:priority'), false, false],
-    [event('labeled', 'develop', 'full-ci'), true, true],
-    [event('labeled', 'develop', 'full-ci', false), false, false],
-    [event('labeled', 'main', 'full-ci'), false, false],
-    [event('labeled', 'stack', 'full-ci'), false, false],
+    [event('labeled', 'develop', 'run-smoke'), true, true],
+    [event('labeled', 'develop', 'run-smoke', false), false, false],
+    [event('labeled', 'main', 'run-smoke'), false, false],
+    [event('labeled', 'stack', 'run-smoke'), false, false],
     [event('edited', 'main'), false, true],
     [event('edited', 'develop'), false, false],
     [event('edited', 'develop', undefined, true, { from: 'stack', to: 'develop' }), true, true],
@@ -70,7 +70,7 @@ test('priority label starts full exact-merge scope for an otherwise unchanged st
   assert.deepEqual(await run('synchronize', []), { run_smoke_full: 'false' });
 });
 
-test('a develop PR holds Smoke until its event carries full-ci', async () => {
+test('a develop PR holds Smoke until its event carries run-smoke', async () => {
   const script = changes.split('id: compute\n')[1].split('          script: |\n')[1]
     .split(/\n(?=      - |  [a-z])/)[0];
   const fn = new (Object.getPrototypeOf(async function () {}).constructor)('context', 'core', 'github', script);
@@ -88,16 +88,32 @@ test('a develop PR holds Smoke until its event carries full-ci', async () => {
   assert.equal(await run('develop', 'synchronize', []), 'held');
   assert.equal(await run('develop', 'edited', []), 'held');
   assert.equal(await run('develop', 'synchronize', [], null), 'held');
-  assert.equal(await run('develop', 'labeled', ['full-ci']), 'true');
-  assert.equal(await run('develop', 'synchronize', ['full-ci']), 'true');
+  assert.equal(await run('develop', 'labeled', ['run-smoke']), 'true');
+  assert.equal(await run('develop', 'synchronize', ['run-smoke']), 'true');
   assert.equal(await run('develop', 'synchronize', ['preview:priority']), 'true');
   assert.equal(await run('develop', 'synchronize', [], 'design/a.md'), 'false');
-  assert.equal(await run('develop', 'labeled', ['full-ci'], 'design/a.md'), 'false');
+  assert.equal(await run('develop', 'labeled', ['run-smoke'], 'design/a.md'), 'false');
   assert.equal(await run('main', 'synchronize', []), 'true');
 
   // A held head has no Smoke Gate, so a required gate waits instead of passing.
   const heldNeeds = { ...needs, changes: { result: 'success', outputs: { run_smoke_full: 'held' } } };
   assert.equal(evaluate(gateName, event('synchronize', 'develop'), heldNeeds), 'Smoke waiting for review close');
+});
+
+test('a held run never replaces a newer Smoke result', async () => {
+  const script = gate.split('- name: Report Smoke waiting for review close\n')[1].split('          script: |\n')[1]
+    .split('\n      - ')[0];
+  const fn = new (Object.getPrototypeOf(async function () {}).constructor)('context', 'github', script);
+  const run = async (statuses) => {
+    const posted = [];
+    await fn({ repo: {}, payload: { pull_request: { head: { sha: 'head' }, updated_at: '2026-01-01T10:00:00Z' } } },
+      { rest: { repos: { listCommitStatusesForRef: async () => ({ data: statuses }),
+        createCommitStatus: async (status) => posted.push(status.state) } } });
+    return posted;
+  };
+  const status = (created_at, context = 'PR Smoke') => ({ context, created_at });
+  assert.deepEqual(await run([status('2026-01-01T10:40:00Z')]), []);
+  assert.deepEqual(await run([status('2026-01-01T09:00:00Z'), status('2026-01-01T10:40:00Z', 'Other')]), ['pending']);
 });
 
 test('a develop refresh is held without preview:priority', () => {

@@ -48,7 +48,7 @@ SIGKILL, WSL shutdown, unresponsive Docker, and cleanup exceeding the cancellati
 
 ## PR Smoke
 
-PR Smoke runs the real `LOGIN`, `PLAY` and `LOOK` through the installed services, once over Telnet and once over WebSocket. Each transport is its own job: it builds the PR's images, installs them in a temporary Kind cluster, plays through the public edge and then proves its cleanup. Both must pass. Preview images are published only after that. The jobs run `run_installed_smoke.py --transport <telnet|websocket>`; [`play-proof.sh`](../../dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh) runs the same proof locally.
+PR Smoke runs the real `LOGIN`, `PLAY` and `LOOK` through the installed services, once over Telnet and once over WebSocket. Each transport is its own job: it builds the PR's images, installs them in a temporary Kind cluster, plays, and then proves its cleanup. Telnet enters through the public Telnet listener. WebSocket connects straight to Game Session as the run's fixture, so it does not cover the browser's public route through Gateway. Both must pass. Preview images are published only after that. The jobs run `run_installed_smoke.py --transport <telnet|websocket>`; [`play-proof.sh`](../../dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh) runs the same proof locally.
 
 When it runs, for a change that affects the running services:
 
@@ -58,7 +58,7 @@ When it runs, for a change that affects the running services:
 | Into `develop` | Once, when its reviews close |
 | Stacked on another PR | Not until it targets `develop` or `main` |
 
-A `develop` PR shows a pending `PR Smoke` status and no `Smoke Gate` until then, so it counts as waiting, not passed. FireController adds the `full-ci` label once the reviews close, and that label starts the run. Add the label yourself to run it sooner. While the label is on, every push runs Smoke; FireController takes off a label it added when the run reports. Any later push waits again and needs its own run.
+A `develop` PR shows a pending `PR Smoke` status and no `Smoke Gate` until then, so it counts as waiting, not passed. FireController adds the `run-smoke` label once the reviews close, and that label starts the run. Add the label yourself to run it sooner, or take it off and add it again for a fresh run and images of the current merge. While the label is on, every push runs Smoke; FireController takes off a label it added when the run reports. Any later push waits again and needs its own run.
 
 ## Develop Push Reuse
 
