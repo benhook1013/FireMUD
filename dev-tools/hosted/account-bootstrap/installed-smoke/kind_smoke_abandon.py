@@ -58,7 +58,7 @@ def _save(command, path, *, may_be_absent=False):
     return True
 
 
-def _save_tree(container_id, source, path, *, may_be_absent=True):
+def _save_tree(container_id, source, path, *, may_be_absent=False):
     if not _save(("cp", f"{container_id}:{source}", "-"), path, may_be_absent=may_be_absent):
         return
     with tarfile.open(path) as archive:
@@ -81,8 +81,11 @@ def _running_postgres(container_id):
     return matches[0] if matches else None
 
 
-def save_evidence(scope, directory):
-    """Read the exact original node. Any failure leaves the cluster in place."""
+def save_evidence(scope, directory, *, installed):
+    """Read the exact original node. Any failure leaves the cluster in place.
+
+    An installed run must have every store. Before that, a store may not exist yet.
+    """
     node = _cleanup_node(scope)
     if node is None:
         raise RuntimeError("The run's cluster node is absent, so its evidence cannot be saved")
@@ -103,17 +106,35 @@ def save_evidence(scope, directory):
             subprocess.run((*DOCKER_ARGV_PREFIX, "pause", container_id), check=True, timeout=60,
                            stdout=subprocess.DEVNULL)
             paused = True
-        _save_tree(container_id, "/var/log/pods", directory / "pod-logs.tar", may_be_absent=False)
+        _save_tree(container_id, "/var/log/pods", directory / "pod-logs.tar")
         for name in ("redis-coord-data", "redis-coord-replica-data"):
-            _save_tree(container_id, _FIXTURE + name, directory / f"{name}.tar")
+            _save_tree(container_id, _FIXTURE + name, directory / f"{name}.tar", may_be_absent=not installed)
         if postgres is None:
-            _save_tree(container_id, _FIXTURE + "postgres", directory / "postgres-data.tar")
+            _save_tree(container_id, _FIXTURE + "postgres", directory / "postgres-data.tar",
+                       may_be_absent=not installed)
     finally:
         if running:
             # A pause that timed out may still have taken effect, so try to undo it and keep the first error.
             subprocess.run((*DOCKER_ARGV_PREFIX, "unpause", container_id), check=paused, timeout=60,
                            stdout=subprocess.DEVNULL)
     return {path.name: _digest(path) for path in sorted(directory.iterdir())}
+
+
+def retain_evidence(root, owner):
+    """Save one complete evidence folder inside the run directory, or leave no folder at all."""
+    directory = Path(tempfile.mkdtemp(prefix="abandoned-evidence-", dir=root))
+    try:
+        files = save_evidence(owner, directory, installed=any(
+            os.path.lexists(root / name) for name in _OWNER_RECORDS))
+    except BaseException:
+        shutil.rmtree(directory)
+        raise
+    saved = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(saved)
+    finally:
+        os.close(saved)
+    return directory, files
 
 
 def _read_intent(root, scope):
@@ -155,17 +176,7 @@ def abandon_run(root, run_id):
         raise ValueError("This run has an ordinary disposal; use --resume-cleanup or --verify-cleanup")
     if not os.path.lexists(root / ABANDONED_INTENT):
         volume = capture_cleanup_volume(owner)
-        directory = Path(tempfile.mkdtemp(prefix="abandoned-evidence-", dir=root))
-        try:
-            files = save_evidence(owner, directory)
-        except BaseException:
-            shutil.rmtree(directory)
-            raise
-        saved = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(saved)
-        finally:
-            os.close(saved)
+        directory, files = retain_evidence(root, owner)
         publish_cleanup_record(root / ABANDONED_INTENT, {
             "scope": scope, "volume": volume, "disposition": "ABANDONED", "outcome": "UNKNOWN",
             "ownerRecords": {name: _digest(root / name) for name in _OWNER_RECORDS if (root / name).is_file()},
