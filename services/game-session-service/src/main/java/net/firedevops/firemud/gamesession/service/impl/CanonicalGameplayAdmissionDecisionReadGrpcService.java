@@ -340,8 +340,7 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcService
                 descriptor.resultDigest(),
                 association.launchBindingEvidence().releaseAttestation().evidenceDigest());
         requireOutsideSourceSql();
-        var firstWalk =
-            firstWalkWorld == null ? null : firstWalkWorld.read(lifecycleRequest).requireActive();
+        var firstWalk = firstWalkWorld == null ? null : firstWalkWorld.read(lifecycleRequest);
         var lifecycle = firstWalk == null ? readWorld(lifecycleRequest) : firstWalk.lifecycle();
         if (lifecycle == null
             || !lifecycleRequest.equals(lifecycle.request())
@@ -362,8 +361,7 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcService
           fail(observer, Status.FAILED_PRECONDITION);
           return;
         }
-        if (firstWalk != null
-            && !firstWalk.equals(firstWalkWorld.read(lifecycleRequest).requireActive())) {
+        if (firstWalk != null && !firstWalk.equals(firstWalkWorld.read(lifecycleRequest))) {
           fail(observer, Status.FAILED_PRECONDITION);
           return;
         }

@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.service;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -131,18 +132,33 @@ public final class InitialGameplayLoginCleanupOwner {
    */
   public int resumeUnfinished() {
     requireNoTransaction();
-    int remaining = 0;
+    var remaining = new HashSet<InitialGameplayLoginAttemptCoordinates>();
     for (var coordinates : List.copyOf(unrecorded)) {
-      if (!terminal(abandonAndRetire(coordinates))) remaining++;
+      if (neverReserved(coordinates)) {
+        unrecorded.remove(coordinates);
+      } else if (!terminal(abandonAndRetire(coordinates))) {
+        remaining.add(coordinates);
+      }
     }
     Optional<UUID> after = Optional.empty();
     while (true) {
       var page = journal.readUnfinishedAbandonments(after, PAGE);
       for (var coordinates : page) {
-        if (!terminal(abandonAndRetire(coordinates))) remaining++;
+        if (!remaining.contains(coordinates) && !terminal(abandonAndRetire(coordinates))) {
+          remaining.add(coordinates);
+        }
       }
-      if (page.size() < PAGE) return remaining;
+      if (page.size() < PAGE) return remaining.size();
       after = Optional.of(page.getLast().requestId());
+    }
+  }
+
+  /** Account is asked only after a reservation was read back, so without one nothing is left. */
+  private boolean neverReserved(InitialGameplayLoginAttemptCoordinates coordinates) {
+    try {
+      return journal.readCommitted(coordinates).isEmpty();
+    } catch (RuntimeException unavailable) {
+      return false;
     }
   }
 
