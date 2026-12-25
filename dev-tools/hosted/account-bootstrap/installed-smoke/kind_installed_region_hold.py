@@ -160,6 +160,29 @@ class _RegionWindowQualification:
             self.window.require_open(generation=generation)
 
 
+class _ReadinessCheck:
+    """Check fully around the first readiness answer, then only this owner's private socket.
+
+    TCP Proxy asks again a second after every answer for as long as the player is
+    connected. Readiness admits no one, PLAY's own owners check custody again, and the
+    complete check runs once more when the hold ends. Repeating it per poll only takes
+    CPU from the PLAY being timed.
+    """
+
+    def __init__(self, complete_check, local_check):
+        self.complete_check = complete_check
+        self.local_check = local_check
+        self.complete_checks = 0
+
+    def __call__(self):
+        # One exchange asks twice: before its answer and on CLOSE.
+        if self.complete_checks < 2:
+            self.complete_check()
+            self.complete_checks += 1
+        else:
+            self.local_check()
+
+
 @contextmanager
 def _serve_tcp_readiness(scope, backing, owner, directory, require_custody):
     from kind_serial_hold import bind_post_open_owner_read
@@ -192,13 +215,15 @@ def _serve_tcp_readiness(scope, backing, owner, directory, require_custody):
         require_current()
         endpoint.publish_digest(pin)
         hold = KindInstallationHold(
-            record, pin, bind_post_open_owner_read(require_current), diagnostic_scope="tcp-readiness",
+            record, pin,
+            _ReadinessCheck(bind_post_open_owner_read(require_current), endpoint.require_current),
+            diagnostic_scope="tcp-readiness",
         )
-        # ACQUIRE and CLOSE both recheck custody around the Game Session directory read.
         with serve_coordination_during_play(
             endpoint, hold, exchange_seconds=20, wait_for_owner_completion=True,
         ):
             yield
+        require_current()
 
 
 def _await_placed_actor(scope, actor_grant, stop):
