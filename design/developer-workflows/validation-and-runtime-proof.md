@@ -60,6 +60,8 @@ When it runs, for a change that affects the running services:
 
 A `develop` PR shows a pending `PR Smoke` status and no `Smoke Gate` until then, so it counts as waiting, not passed. FireController adds the `run-smoke` label once the reviews close, and that label starts the run. Add the label yourself to run it sooner, or take it off and add it again for a fresh run and images of the current merge. While the label is on, every push runs Smoke; FireController takes off a label it added when the run reports. Any later push waits again and needs its own run.
 
+After a push to `develop` or `main`, [`smoke-full.yml`](../../.github/workflows/smoke-full.yml) runs the same proof on the exact image digests just built. The commit and branch tags are assigned only if both transports pass.
+
 ## Develop Push Reuse
 
 Develop pushes currently run their own validation checks. The merge-push reuse helper ([develop-push-reuse.cjs](../../.github/scripts/develop-push-reuse.cjs)) declines reuse until an immutable source-run proof binds both the actual tested tree and all validation required for that push. A successful PR Validation Gate can cover only selected modules; matching merge parents, PR association, and a run creation time after a retarget do not establish the missing evidence.
