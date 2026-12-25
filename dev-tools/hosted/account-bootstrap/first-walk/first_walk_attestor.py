@@ -5,9 +5,11 @@ the registration that World serves now) and the refusal of anything run-owned.
 """
 
 import json
+import time
 from base64 import b64encode
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 
 import first_walk_layout as layout
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -23,6 +25,7 @@ from kind_play_check_window import PlayCheckWindow
 _PREFIX = "firemud-playable-dev-initial-account-barrier-observation-"
 _KEY_ID = "playable_dev_initial_account"
 _LIVE = "checked-live-against-world-registration"
+_QUIET_SECONDS = 30  # No PLAY pauses this long between two answers: Account's lease lasts 15 seconds.
 _STABLE = ("nodeUid", "pvUid", "pvcUid", "redisBuildId", "redisVersion")
 
 
@@ -69,17 +72,22 @@ class FirstWalkInitialAccountAttestor(InstalledInitialAccountAttestor):
     def __init__(self, scope, grants, reads, *args, **options):
         self._grants = {exact_uuid(grant["accountId"]): grant for grant in grants}
         require(grants and len(self._grants) == len(grants), "INITIAL needs each player's account once")
-        self._requests, self._reads = {}, reads
+        self._answered, self._reads = {}, reads
+        self._changing, self._last_answer = Lock(), 0.0
         super().__init__(scope, None, *args, **options)
 
     def _reply(self, challenge, stop_admission, mark):
         """Answer for the exact registered players only, and for one INITIAL request of each. Reads are serial."""
         account = challenge["owner"]["accountId"]
         require(account in self._grants, "INITIAL asks for an account that is not a registered player")
-        self.actor_grant, self.original_request_id = self._grants[account], self._requests.get(account)
-        reply = super()._reply(challenge, stop_admission, mark)
-        self._requests[account] = self.original_request_id
-        return reply
+        with self._changing:
+            self.actor_grant = self._grants[account]
+            self.original_request_id, self.answered_context, self.answered_generation = self._answered.get(
+                account, (None, None, None))
+            reply = super()._reply(challenge, stop_admission, mark)
+            self._answered[account] = self.original_request_id, self.answered_context, self.answered_generation
+            self._last_answer = time.monotonic()
+            return reply
 
     @contextmanager
     def play(self):
@@ -87,13 +95,29 @@ class FirstWalkInitialAccountAttestor(InstalledInitialAccountAttestor):
 
         PLAY asks about six times within the 15 seconds of Account's lease, and one complete check takes over a second.
         """
-        self._require_registered()
-        self.window.open()
+        with self._changing:
+            self._require_registered()
+            self.window.open()
         try:
             yield
-            self.window.close(self._require_registered)
+            with self._changing:
+                self.window.close(self._require_registered)
         finally:
             self.window.abandon()
+
+    def keep_answering(self, stopped):
+        """Answer whenever a player types PLAY, until ``stopped(seconds)``.
+
+        Nobody announces a PLAY typed by hand, so one check window follows another. Each ends, with its complete
+        check, once nobody has asked for a while. An answer that meets that moment waits for it.
+        """
+        while True:
+            with self.play():
+                self._answered.clear()
+                self._last_answer = time.monotonic()
+                while time.monotonic() - self._last_answer < _QUIET_SECONDS:
+                    if stopped(1):
+                        return
 
     def _require_registered(self):
         require(self.read_current_binding() == self.binding, "The registered installation changed")

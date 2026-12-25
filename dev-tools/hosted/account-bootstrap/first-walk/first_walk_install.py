@@ -24,6 +24,7 @@ from first_walk_cluster import (
     wait_until,
 )
 from first_walk_keys import InstallKeys, lifecycle_objects
+from first_walk_open import keep_open
 from first_walk_proof import join_world, walking_proof
 from first_walk_registration import Registration, observe
 from first_walk_signer import SignerLifecycle, trust_config
@@ -407,16 +408,26 @@ SELECT json_build_object(
     def step_walk(self):
         self.ensure_registered()
         done = (self.folder / "walked").exists()
+        (self.folder / "walked").touch(mode=0o600)
+        with self._answering() as attestor:
+            return {"sessions": walking_proof(
+                self.cluster, self.keys, self.restart_services, first_walk=not done, playing=attestor.play)}
+
+    def _answering(self):
         tenant = decode_initial_draft_receipt(self._receipt())["tenantId"]
         realm = self.journal.receipt("issuer")["playableStateNamespaceId"]
         grants = [{"accountId": account, "tenantId": tenant, "playableStateNamespaceId": realm}
                   for account in self.journal.receipt("players").values()]
-        (self.folder / "walked").touch(mode=0o600)
-        with serve_initial_account(self.cluster, self.keys, self.operators, self.journal, grants) as attestor:
-            return {"sessions": walking_proof(
-                self.cluster, self.keys, self.restart_services, first_walk=not done, playing=attestor.play)}
+        return serve_initial_account(self.cluster, self.keys, self.operators, self.journal, grants)
 
     # Operator commands
+
+    def play(self):
+        """Let a person on this machine log in and walk by hand until they stop it."""
+        self.bind()
+        self.ensure_registered()
+        with self._answering() as attestor:
+            keep_open(self.cluster, self.keys, attestor, out=self._out)
 
     def restart_services(self):
         """Stop and start every service on the same volumes, then register the new processes."""
@@ -523,7 +534,7 @@ def pinned_node_image():
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=(
-        "install", "walk", "restart-services", "reregister", "status", "discard"))
+        "install", "walk", "play", "restart-services", "reregister", "status", "discard"))
     parser.add_argument("--folder", type=Path, required=True, help="owner-only folder outside every checkout")
     parser.add_argument("--kind", type=Path, help="absolute path of the kind program (first run, discard)")
     parser.add_argument("--creator-terms", type=Path, help="your creator terms facts, a JSON file (first run)")
@@ -548,6 +559,9 @@ def main(argv=None):
             elif options.command == "walk":
                 require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
                 tool.install()
+            elif options.command == "play":
+                require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
+                tool.play()
             elif options.command == "restart-services":
                 require(tool.journal.state("ingress") == "DONE", "Finish the installation first")
                 tool.restart_services()

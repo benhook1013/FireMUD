@@ -4,7 +4,7 @@ Installs FireMUD's ordinary first walk in its own Kind cluster (`firemud-playabl
 
 The manifests are in [`k8s/overlays/playable-dev`](../../../../k8s/overlays/playable-dev). Everything there is off (zero replicas) until this tool starts it.
 
-**Nothing here has run on a real cluster yet.** See [Proof](#proof) for what is and isn't tested.
+**It has run on a cloud machine, not yet on the PC.** See [Proof](#proof) for what is and isn't tested.
 
 ## Run it on the PC
 
@@ -62,7 +62,7 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
        --folder ~/.local/state/firemud-first-walk --accept-creator-terms
    ```
 
-**Time.** Nobody has measured it. Expect the image build to take well over half an hour on this PC, and the installation another half hour or so. The step `signer` alone takes about 6 minutes, of which 5 are a fixed wait. Don't stop the tool or the PC during `signer`: its plan works for only 5 minutes and is made once.
+**Time.** On a cloud machine the installation took about 20 minutes with the images already built. Expect the image build to take well over half an hour on this PC. The step `signer` alone takes about 6 minutes, of which 5 are a fixed wait. Don't stop the tool or the PC during `signer`: its plan works for only 5 minutes and is made once.
 
 **Stop and resume.** Ctrl+C is safe at any other time. Run the same command again: finished steps are skipped. `--until STEP` stops earlier, for example `--until coordination`.
 
@@ -72,9 +72,12 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
 | --- | --- |
 | `status` | Shows each step and World's registration. |
 | `walk` | Repeats the walking proof. |
+| `play` | Keeps the game open so that you can log in and walk by hand; see below. |
 | `restart-services` | Stops and starts all services on the same data. |
 | `reregister` | Run it after a PC, WSL or Docker restart. Every process is new then, so World and Account refuse until they are observed again. If Docker didn't start the node, first run `docker start firemud-playable-dev-control-plane`. |
 | `discard --kind ...` | Gives up an installation that has no tenant yet. |
+
+**Walk by hand.** `play` prints exactly what to type for Telnet and which page to open in a browser, and keeps the game open until you press Ctrl+C. It listens on this machine only, on ports 2323, 8080 and 5173. The page is the web client's own `/play`; run `npm ci` in `web-client` once before the first time. The two players' passwords go into a private file that is deleted when you stop. Nobody can PLAY while neither `play` nor `walk` runs, because only this tool answers the check that PLAY makes.
 
 **Logs.** The tool prints one line per step and one reason when it stops. For a service's own log:
 
@@ -101,7 +104,7 @@ Use `get pods` in place of `logs ...` for an overview. Only read this way; don't
 - **Revoke first.** Every cluster change first revokes World's current registration and reads that back. If World still serves the old one, nothing is changed. Only a new observation, registered as a new artifact, restores it. Starting Gateway and TCP Proxy counts as a change too.
 - **No blind retries.** Operation IDs are written down before use. A lost reply is read back, or the same operation ID is repeated where its owner defines that as the exact retry. A launch claim that was never used is replaced only after its 30 seconds are over and Game Session shows no attempt for it.
 - **Keys.** A private key is mounted only in its own service's Pods; the tool refuses a manifest that says otherwise. The two CA keys, the operator key and the INITIAL signing key stay in the folder. Secrets reach `kubectl`, `psql` and `redis-cli` through standard input.
-- **INITIAL barrier.** The tool signs Game Session's INITIAL reads with this installation's own RSA key while a walk runs. It answers for the exact accounts of its two players, one original request each, and for nobody else. It refuses run-owned fixture trust, the fixture request format and a Redis that restarted after the registration.
+- **INITIAL barrier.** The tool signs Game Session's INITIAL reads with this installation's own RSA key while `walk` or `play` runs. It answers for the exact accounts of its two players and for nobody else. A complete check of the installation runs when a PLAY starts and when it ends; the answers in between reread only their own row. `play` can't know when you type PLAY, so there one such check window follows another, each ending 30 seconds after the last answer. It refuses run-owned fixture trust, the fixture request format and a Redis that restarted after the registration.
 - **Content.** [`school-and-forest.json`](school-and-forest.json) is the reviewed world. The Draft that Game Design prepares must match it exactly before the tool commits it.
 
 ## When a step was cut off
@@ -116,6 +119,8 @@ Use `get pods` in place of `logs ...` for an overview. Only read this way; don't
 
 Run the tests with `python3 dev-tools/hosted/account-bootstrap/test-first-walk-install.py`. They cover the exact order, resume, refusals, key custody, the signer's order and its lost or expired plan, terms, assignment, the rendered overlay and its settings, mounts and ports against the Java sources (needs `kubectl`), real mutual TLS on loopback (needs `grpcio`) and the INITIAL signer's socket. The trust files that the tool writes are also read by the real Java parsers in `AccountFirstWalkSignerTrustFilesTest` and `FirstWalkBindingTest`.
 
-**Not proven, needs the real cluster:** Kind creation and the node folder mounts, image import, the migration Pods and V31 itself, service start with these Secrets, network policy and Kubernetes API access, the whole signer sequence, whether World accepts a live artifact, whether the INITIAL signer answers inside its 10 seconds, every operator phase, the launch, the joins, the assignments, the player and browser connections, two players at once and the restart.
+On a cloud machine, one installation went through every step without help. The whole walk passed on Telnet and from a browser connection, with all services restarted in the middle. After a restart of the machine `reregister` brought it back in about three minutes. When Game Session was killed in the middle of a MOVE, the move was finished once and the player could go on after about 90 seconds. `play` was used by hand over Telnet and on the `/play` page in Chromium.
 
-**Known gaps:** only the two players this tool registered can enter, because the INITIAL signer answers for nobody else and only while a walk runs. Services connect to PostgreSQL without checking its certificate, because their JDBC settings have no option for it. Each service has its own cache-Redis login, but those logins are not limited to their own keys. The registration records `automation-runtime` and `plugin-store` as unproven gaps with their writer off; that rests on the deployed settings, not on a check of their code.
+**Not proven:** anything on the PC, and an installation with less memory or a slower processor. PLAY must finish its last step within 5 seconds. Just after a restart that took up to 4.6 seconds on the cloud machine.
+
+**Known gaps:** only the two players this tool registered can enter, because the INITIAL signer answers for nobody else and only while `walk` or `play` runs. Services connect to PostgreSQL without checking its certificate, because their JDBC settings have no option for it. Each service has its own cache-Redis login, but those logins are not limited to their own keys. The registration records `automation-runtime` and `plugin-store` as unproven gaps with their writer off; that rests on the deployed settings, not on a check of their code.

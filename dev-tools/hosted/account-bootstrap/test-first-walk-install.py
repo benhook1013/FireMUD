@@ -33,6 +33,7 @@ import first_walk_keys as keyring
 import first_walk_layout as layout
 import first_walk_manifests as manifests
 import first_walk_migration as migration
+import first_walk_open as opened
 import first_walk_operators as owners
 import first_walk_proof as proof
 import first_walk_registration as registrations
@@ -815,6 +816,37 @@ class AttestorTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "did not close"), serving.play():
                 self.fail("played after a failure")
 
+    def test_a_play_typed_by_hand_is_checked_in_full_and_may_come_at_any_time(self):
+        checks, asked = [], []
+
+        def binding(*_args):
+            checks.append("binding")
+            return self.current
+
+        def stopped(_seconds):
+            """Two players play in one check window; later the first one comes back with a new request."""
+            before, step = len(checks), len(asked)
+            if step == 3:
+                return True
+            if step == 1:
+                self.owner = {"originalRequestId": D, "accountId": E}
+            if step == 2:
+                self.owner = {"originalRequestId": C, "accountId": B}
+            self.assertNotEqual(self.ask(), b"")
+            self.assertNotEqual(self.ask(), b"")
+            asked.append(len(checks) - before)
+            if step == 1:
+                serving._last_answer -= attestor._QUIET_SECONDS
+            return False
+
+        with self.serving() as serving, patch.object(serving, "read_current_binding", binding):
+            serving.keep_answering(stopped)
+            self.assertEqual(asked, [1, 1, 1])  # One complete check for each player's first answer.
+            self.assertEqual(len(checks), 3 + 2 * 3)  # And one at each start; each end checks the answers too.
+            with self.assertRaisesRegex(RuntimeError, "installation changed"):
+                self.current = {**self.binding, "coordOpsRoAclDigest": SHA}
+                serving.keep_answering(stopped)
+
     def test_restarted_signer_keeps_its_trust_and_refuses_another(self):
         with self.serving():
             pass
@@ -832,6 +864,84 @@ class AttestorTest(unittest.TestCase):
         (trust.parent / "issuer-private.pem").write_bytes(b"x")
         with self.assertRaisesRegex(RuntimeError, "foreign files"):
             attestor.require_no_fixture_owner(self.folder)
+
+
+class OpenForPlayersTest(unittest.TestCase):
+    def setUp(self):
+        self.folder, self.ports = private_temporary(self), []
+        self.keys = SimpleNamespace(root=self.folder / "keys", password=lambda person: f"secret-of-{person}")
+        self.cluster = SimpleNamespace(folder=self.folder)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.free = probe.getsockname()[1]
+
+    def server(self, port=None):
+        port = port or self.free
+        return opened.LocalPort("The page", port, lambda: [
+            sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"], self.folder / "log", cwd=self.folder)
+
+    def test_a_port_that_ended_is_opened_again_and_stops_with_the_tool(self):
+        port = self.server()
+        self.addCleanup(port.stop)
+        port.start()
+        first = port._process
+        port.keep()
+        self.assertIs(port._process, first)
+        first.kill()
+        first.wait()
+        port.keep()
+        self.assertTrue(port._answers())
+        port.stop()
+        self.assertFalse(port._answers())
+
+    def test_a_port_in_use_or_a_program_that_ends_is_named(self):
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            with self.assertRaisesRegex(RuntimeError, "is in use.*The page"):
+                self.server(taken.getsockname()[1]).start()
+        broken = opened.LocalPort("The page", self.free, lambda: [sys.executable, "-c", ""], self.folder / "log")
+        with self.assertRaisesRegex(RuntimeError, "did not open port"):
+            broken.start()
+
+    def open(self, answering, page=lambda _folder: None):
+        shown = []
+
+        def pod_port(_cluster, _deployment, name, _port):
+            port = SimpleNamespace(start=lambda: self.ports.append(f"start {name}"), keep=lambda: None,
+                                   stop=lambda: self.ports.append(f"stop {name}"))
+            return port
+
+        with patch.object(opened, "pod_port", pod_port):
+            opened.keep_open(self.cluster, self.keys, SimpleNamespace(keep_answering=answering),
+                             out=shown.append, page=page)
+        return "\n".join(shown)
+
+    def test_the_screen_never_shows_a_password_and_ctrl_c_closes_everything(self):
+        def answering(stopped):
+            self.assertFalse(stopped(0))
+            lines = (self.folder / "sign-ins.txt").read_text()
+            self.assertEqual(lines, "LOGIN player@playable-dev.invalid secret-of-player\n"
+                                    "LOGIN second-player@playable-dev.invalid secret-of-second-player\n")
+            self.assertEqual((self.folder / "sign-ins.txt").stat().st_mode & 0o777, 0o600)
+            os.kill(os.getpid(), signal.SIGINT)
+            self.assertTrue(stopped(5))
+
+        shown = self.open(answering)
+        self.assertNotIn("secret-of", shown)
+        self.assertIn("npm ci", shown)
+        self.assertEqual(self.ports, ["start Telnet", "start The Gateway", "stop The Gateway", "stop Telnet"])
+        self.assertFalse((self.folder / "sign-ins.txt").exists())
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_a_failed_check_closes_everything_too(self):
+        def answering(_stopped):
+            raise RuntimeError("Coordination Redis restarted")
+
+        with self.assertRaisesRegex(RuntimeError, "Redis restarted"):
+            self.open(answering)
+        self.assertEqual(self.ports[-1], "stop Telnet")
+        self.assertFalse((self.folder / "sign-ins.txt").exists())
 
 
 class LoopbackOperatorTest(unittest.TestCase):
