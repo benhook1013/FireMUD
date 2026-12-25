@@ -118,8 +118,8 @@ public final class InstalledFixedDemoEntityObserver {
 
   /**
    * Keeps the read login's connections between reads. A connection that breaks fails its read, and
-   * an unused one is dropped after ten seconds. The writer login stays unpooled: cleanup closes
-   * that login and waits for its last session to end.
+   * an unused one is dropped within about 40 seconds, because the pool looks every 30. The writer
+   * login stays unpooled: cleanup closes that login and waits for its last session to end.
    */
   static HikariDataSource readPool(String jdbcUrl, String login, String password, String schema) {
     var pool = new HikariDataSource();
