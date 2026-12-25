@@ -67,7 +67,7 @@ final class FirstWalkLaunchReceiptReadGrpcService
     answer(
         refusal.operatorOperationId(),
         refusal.requestDigest(),
-        () -> launches.refuseExpired(refusal),
+        () -> launches.refuseExpired(refusal, wire.getActivationExcluded()),
         observer);
   }
 

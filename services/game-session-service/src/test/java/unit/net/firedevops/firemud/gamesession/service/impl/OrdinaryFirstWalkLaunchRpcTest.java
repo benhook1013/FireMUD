@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.service.impl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -193,14 +194,17 @@ class OrdinaryFirstWalkLaunchRpcTest {
                 "account-service",
                 wire.toBuilder().setCanonicalRefusal(ByteString.copyFromUtf8("x")).build()))
         .isEqualTo(Status.Code.INVALID_ARGUMENT);
-    verify(launches, never()).refuseExpired(any());
+    verify(launches, never()).refuseExpired(any(), anyBoolean());
 
-    doThrow(new IllegalStateException("started")).when(launches).refuseExpired(refusal);
+    doThrow(new IllegalStateException("started")).when(launches).refuseExpired(refusal, false);
     assertThat(resolve(service, "account-service", wire)).isEqualTo(Status.Code.UNAVAILABLE);
 
-    doNothing().when(launches).refuseExpired(refusal);
+    doNothing().when(launches).refuseExpired(refusal, true);
     when(launches.readRefusal(request.operatorOperationId())).thenReturn(Optional.of(refusal));
-    var refused = (ReadFirstWalkLaunchReceiptResponse) resolve(service, "account-service", wire);
+    var refused =
+        (ReadFirstWalkLaunchReceiptResponse)
+            resolve(
+                service, "account-service", wire.toBuilder().setActivationExcluded(true).build());
     assertThat(refused.getCanonicalRefusal()).isEqualTo(wire.getCanonicalRefusal());
     assertThat(refused.getCanonicalLaunchReceipt().isEmpty()).isTrue();
   }

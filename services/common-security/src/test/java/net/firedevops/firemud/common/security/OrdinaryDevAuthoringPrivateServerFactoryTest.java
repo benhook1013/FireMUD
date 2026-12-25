@@ -266,10 +266,14 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               WorldCanonicalInstancePreparationServiceGrpc.getPrepareCanonicalWorldInstanceMethod(),
               WorldStartSessionExecutionTerminalReadServiceGrpc
                   .getReadWorldStartSessionExecutionTerminalMethod(),
+              WorldStartSessionExecutionTerminalReadServiceGrpc
+                  .getResolveExpiredWorldStartSessionExecutionMethod(),
               WorldOriginalStartSessionProtectedActivationServiceGrpc
                   .getActivateOriginalStartSessionProtectedMethod(),
               WorldOriginalStartSessionActivationTerminalReadServiceGrpc
                   .getReadOriginalStartSessionActivationTerminalEvidenceMethod(),
+              WorldOriginalStartSessionActivationTerminalReadServiceGrpc
+                  .getResolveExpiredOriginalStartSessionActivationMethod(),
               WorldCanonicalInstanceLifecycleReadServiceGrpc
                   .getReadWorldCanonicalInstanceLifecycleMethod(),
               WorldCanonicalInitialAdmissionHoldServiceGrpc

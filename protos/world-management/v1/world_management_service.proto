@@ -77,6 +77,17 @@ service WorldStartSessionExecutionTerminalReadService {
   rpc ReadWorldStartSessionExecutionTerminal(
       ReadWorldStartSessionExecutionTerminalRequest)
       returns (ReadWorldStartSessionExecutionTerminalResponse);
+  // After the original Game Session lease ended: returns the committed terminal, or durably aborts
+  // the execution so that it can never prepare an instance.
+  rpc ResolveExpiredWorldStartSessionExecution(
+      ResolveExpiredWorldStartSessionExecutionRequest)
+      returns (ReadWorldStartSessionExecutionTerminalResponse);
+}
+
+message ResolveExpiredWorldStartSessionExecutionRequest {
+  ReadWorldStartSessionExecutionTerminalRequest original = 1;
+  // The exact ReadOriginalStartSessionCurrentAttemptResponse that Account first retained.
+  bytes original_attempt_evidence = 2;
 }
 
 message ReadWorldStartSessionExecutionTerminalRequest {

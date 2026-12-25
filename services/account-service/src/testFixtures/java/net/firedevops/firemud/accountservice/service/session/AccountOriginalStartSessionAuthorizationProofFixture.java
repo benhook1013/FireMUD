@@ -92,11 +92,24 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
   private final AccountStartSessionAuthorityCaptureRepository captureRepository;
   private final AccountStartSessionOperatorAuthorizationService authorizationService;
   private final StartSessionOperatorAuthorizationGrpcService grpcService;
+  // One tenant is created once, however many launches it asks for.
+  private UUID completedCreation;
+  private String completedCreationReceipt;
 
   public AccountOriginalStartSessionAuthorizationProofFixture(
       AccountControlUiOriginalOrderFixture controlUi, Path temporary, String namespace)
       throws Exception {
-    this(controlUi, temporary, namespace, stipulatedLoggingClaimClient());
+    this(controlUi, temporary, namespace, REFERENCE_LIFETIME);
+  }
+
+  /** The same stipulated Logging claim with a chosen lifetime of Account's authorization. */
+  public AccountOriginalStartSessionAuthorizationProofFixture(
+      AccountControlUiOriginalOrderFixture controlUi,
+      Path temporary,
+      String namespace,
+      Duration referenceLifetime)
+      throws Exception {
+    this(controlUi, temporary, namespace, stipulatedLoggingClaimClient(), referenceLifetime);
   }
 
   /**
@@ -108,6 +121,16 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
       Path temporary,
       String namespace,
       StartSessionReservationEvidenceClient claimClient)
+      throws Exception {
+    this(controlUi, temporary, namespace, claimClient, REFERENCE_LIFETIME);
+  }
+
+  private AccountOriginalStartSessionAuthorizationProofFixture(
+      AccountControlUiOriginalOrderFixture controlUi,
+      Path temporary,
+      String namespace,
+      StartSessionReservationEvidenceClient claimClient,
+      Duration referenceLifetime)
       throws Exception {
     Objects.requireNonNull(controlUi, "Account control-ui fixture is required");
     Objects.requireNonNull(temporary, "temporary test directory is required");
@@ -135,7 +158,7 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
             new SecureRandom(),
             loggingPeerUri,
             gameSessionPeerUri,
-            REFERENCE_LIFETIME,
+            referenceLifetime,
             RESPONSE_RECOVERY_WINDOW);
     grpcService = new StartSessionOperatorAuthorizationGrpcService(authorizationService, namespace);
   }
@@ -315,14 +338,17 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
    */
   public synchronized StartSessionPostAuthorizationExecutionTuple issueAndRedeemFirstWalkLaunch(
       OrdinaryFirstWalkLaunchRequest launch, OwnerAttemptLifecycle ownerAttemptLifecycle) {
-    UUID creation = UUID.randomUUID();
+    if (completedCreation == null) {
+      completedCreation = UUID.randomUUID();
+      completedCreationReceipt = seedCompletedTenant(completedCreation);
+    }
     byte[] request = launch.canonicalBytes();
     var custody =
         launchAuthority(30_000L, () -> null)
             .claim(
                 creator.compact(),
                 creator.environment(),
-                launch.operatorAction(creation, seedCompletedTenant(creation)),
+                launch.operatorAction(completedCreation, completedCreationReceipt),
                 request,
                 request);
     assertThat(custody.outcome()).isEqualTo(DevOperatorCustody.Outcome.HELD);
@@ -427,10 +453,20 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
    * listener. Its clock is past the grace period. Returns the settled outcome, or null while held.
    */
   @org.springframework.lang.Nullable
-  public synchronized String sweepExpiredLaunch(UUID operation, ManagedChannel gameSession) {
+  public synchronized String sweepExpiredLaunch(
+      UUID operation,
+      ManagedChannel gameSession,
+      AccountOrdinaryDevLaunchProtectionRegistration.OwnerClients clients) {
+    var expired =
+        new AccountExpiredLaunchProtections(
+            accountSources.dsl,
+            accountSources.manager,
+            clients.preparationTerminals(),
+            clients.activationTerminals());
     launchAuthority(
             30_000L,
-            new AccountDevOperatorTargetReadback(gameSession, gameSession, gameSession),
+            new AccountDevOperatorTargetReadback(
+                gameSession, gameSession, gameSession, expired::settleAndExcludeActivation),
             Clock.offset(Clock.systemUTC(), Duration.ofSeconds(90)))
         .settleExpired(new UUID(0L, 0L), 32);
     var settled =
@@ -453,7 +489,7 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
     // Only the static exact-request codec of the real readback runs; no channel is ever used.
     ManagedChannel unused = NettyChannelBuilder.forAddress("127.0.0.1", 1).usePlaintext().build();
     unused.shutdownNow();
-    var codec = new AccountDevOperatorTargetReadback(unused, unused, unused);
+    var codec = new AccountDevOperatorTargetReadback(unused, unused, unused, request -> false);
     return launchAuthority(
         lifetimeMillis,
         new AccountDevOperatorAuthority.TargetReadback() {

@@ -85,6 +85,7 @@ class AccountDevOperatorCustodyGrpcServiceTest {
                 null,
                 null,
                 null,
+                null,
                 null))
         .isInstanceOf(IllegalArgumentException.class);
   }

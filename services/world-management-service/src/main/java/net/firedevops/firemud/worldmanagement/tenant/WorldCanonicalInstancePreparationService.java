@@ -337,6 +337,25 @@ public final class WorldCanonicalInstancePreparationService {
                     : WorldStartSessionExecutionTerminal.Outcome.ABORTED));
   }
 
+  /**
+   * Ends an execution whose original Game Session lease is over: returns its terminal, or durably
+   * aborts it so that it can never prepare an instance. World can admit the execution only while
+   * that lease is current, so nothing that could still commit is cut off.
+   */
+  public WorldStartSessionExecutionTerminal resolveExpired(
+      WorldCanonicalInstanceExecutionIdentity originalIdentity) {
+    var retained = recoverExactTerminal(originalIdentity);
+    if (retained.isPresent()) return retained.orElseThrow();
+    if (!originalIdentity.hasOriginalAttemptEvidence()
+        || !repository.databaseTimeReached(originalIdentity.originalGameSessionLeaseExpiresAt())) {
+      throw new PreparationDeniedException("The original Game Session lease has not ended");
+    }
+    repository.recordDurableAbort(originalIdentity);
+    return recoverExactTerminal(originalIdentity)
+        .orElseThrow(
+            () -> new PreparationDeniedException("World execution abort has no exact terminal"));
+  }
+
   private static void denyRecoveryByDefault(WorldCanonicalInstanceExecutionIdentity identity) {
     throw new PreparationDeniedException(
         "Canonical World execution recovery has no authenticated original-operation verifier");

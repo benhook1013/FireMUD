@@ -49,6 +49,8 @@ message ResolveExpiredFirstWalkLaunchRequest {
   uint32 schema_version = 1;
   // Canonical ordinary-first-walk-launch-refusal/v1 naming the request and its expired grant.
   bytes canonical_refusal = 2;
+  // Account has established that World never activated this launch's instance and never can.
+  bool activation_excluded = 3;
 }
 
 // Exactly one of the two canonical results is present.

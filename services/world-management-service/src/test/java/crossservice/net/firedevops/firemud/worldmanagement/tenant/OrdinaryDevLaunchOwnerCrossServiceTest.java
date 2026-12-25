@@ -120,6 +120,8 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPr
 import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.PublishedWorld;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -228,21 +230,16 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
   @Test
   void anExpiredUnusedLaunchIsRefusedForGoodAndAFinishedOneIsSettledByItsReceipt()
       throws Exception {
-    try (var unused = new Composition(temporary, new LossyChannels())) {
+    try (var unused = new Composition(temporary, new LossyChannels(), SHORT_ATTEMPT)) {
       UUID operation = unused.request.operatorOperationId();
       // Game Session's clock still finds the grant current, so Account keeps the hold.
       assertThat(unused.sweepAccount()).isNull();
       assertThat(count(unused.gameSession, "game_session_refused_first_walk_launch")).isZero();
 
-      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-      String outcome = null;
-      while (outcome == null && System.nanoTime() < deadline) {
-        Thread.sleep(1_000L);
-        outcome = unused.sweepAccount();
-      }
-      assertThat(outcome).isEqualTo("NOT_APPLIED");
+      assertThat(unused.sweepAccountUntilSettled()).isEqualTo("NOT_APPLIED");
+      assertThat(count(unused.gameSession, "game_session_refused_first_walk_launch")).isOne();
       assertThatThrownBy(() -> unused.owner().launch(unused.claim, unused.request))
-          .hasStackTraceContaining("A refused launch can never run");
+          .isInstanceOf(RuntimeException.class);
       assertThat(unused.owner().read(operation)).isEmpty();
       assertThat(count(unused.gameSession, "game_instances")).isZero();
       assertThat(count(unused.world, "world_instance")).isZero();
@@ -250,6 +247,103 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     try (var finished = new Composition(temporary.resolve("finished"), new LossyChannels())) {
       finished.assertCommitted(finished.owner().launch(finished.claim, finished.request));
       assertThat(finished.sweepAccount()).isEqualTo("COMMITTED");
+    }
+  }
+
+  /**
+   * The original attempt ends while the launch is partway through World's steps. Account's sweep
+   * has World exclude the unfinished step, Game Session refuses the launch, and nothing stays held,
+   * so the creator can launch the same world again.
+   */
+  @ParameterizedTest
+  @EnumSource(StuckStep.class)
+  void aLaunchThatEndedPartwayIsRefusedForGoodAndTheWorldCanBeLaunchedAgain(StuckStep stuck)
+      throws Exception {
+    var channels = new LossyChannels();
+    try (var launch = new Composition(temporary, channels, SHORT_ATTEMPT)) {
+      if (stuck.reaches) channels.loseFirstReplyOf(stuck.method);
+      else channels.refuseCallsOf(stuck.method);
+      assertThatThrownBy(() -> launch.owner().launch(launch.claim, launch.request))
+          .isInstanceOf(RuntimeException.class);
+      assertThat(channels.interrupted).contains(stuck.method);
+      channels.restore();
+      var stopped = launch.request;
+      assertThat(
+              launch
+                  .gameSession
+                  .dsl()
+                  .fetchSingle(
+                      "SELECT activation_input_bytes IS NOT NULL"
+                          + " FROM game_session_ordinary_first_walk_launch")
+                  .get(0, Boolean.class))
+          .isEqualTo(stuck.activationRetained);
+
+      assertThat(launch.sweepAccount()).as("the attempt is still live").isNull();
+      assertThat(count(launch.gameSession, "game_session_refused_first_walk_launch")).isZero();
+
+      assertThat(launch.sweepAccountUntilSettled()).isEqualTo("NOT_APPLIED");
+      launch.assertNothingProtected();
+      assertThat(launch.activeWorldInstances()).isZero();
+      launch.restartGameSession();
+      assertThatThrownBy(() -> launch.owner().continueRetained(stopped))
+          .isInstanceOf(RuntimeException.class);
+      assertThat(launch.activeWorldInstances()).isZero();
+      assertThat(count(launch.gameSession, "gameplay_admission_pointer")).isZero();
+
+      launch.authorizeAgain();
+      var result = launch.owner().launch(launch.claim, launch.request);
+      assertThat(result.operatorOperationId()).isNotEqualTo(stopped.operatorOperationId());
+      assertThat(launch.activeWorldInstances()).isEqualTo(1L);
+      assertThat(launch.currentTarget().canonicalGameInstanceId())
+          .isEqualTo(result.gameInstanceId());
+      launch.assertNothingProtected();
+      assertThat(launch.sweepAccount()).isEqualTo("COMMITTED");
+    }
+  }
+
+  /**
+   * World's ACTIVE instance outlives the original attempt. Nobody may then call the launch not
+   * applied, so the creator's hold stays.
+   */
+  @Test
+  void aLaunchWhoseWorldIsActiveIsNeverRefused() throws Exception {
+    var channels = new LossyChannels();
+    try (var launch = new Composition(temporary, channels, SHORT_ATTEMPT)) {
+      channels.loseFirstReplyOf("ActivateOriginalStartSessionProtected");
+      assertThatThrownBy(() -> launch.owner().launch(launch.claim, launch.request))
+          .isInstanceOf(RuntimeException.class);
+      channels.restore();
+      assertThat(launch.activeWorldInstances()).isEqualTo(1L);
+
+      Thread.sleep(SHORT_ATTEMPT);
+      assertThat(launch.sweepAccount()).isNull();
+      launch.assertNothingProtected();
+      assertThat(count(launch.gameSession, "game_session_refused_first_walk_launch")).isZero();
+      assertThat(launch.activeWorldInstances()).isEqualTo(1L);
+      assertThatThrownBy(() -> launch.owner().continueRetained(launch.request))
+          .isInstanceOf(RuntimeException.class);
+    }
+  }
+
+  private static final Duration SHORT_ATTEMPT = Duration.ofSeconds(45);
+
+  private enum StuckStep {
+    PARTICIPATION_TAKEN_BUT_WORLD_NEVER_PREPARED(
+        "AcquireStartSessionWorldParticipation", true, false),
+    WORLD_PREPARED_BUT_ACTIVATION_NEVER_RETAINED("PrepareCanonicalWorldInstance", true, false),
+    ACTIVATION_RETAINED_BUT_NEVER_PROTECTED(
+        "AcquireOriginalStartSessionActivationProtection", false, true),
+    ACTIVATION_PROTECTED_BUT_WORLD_NEVER_FINISHED(
+        "AcquireOriginalStartSessionActivationProtection", true, true);
+
+    private final String method;
+    private final boolean reaches;
+    private final boolean activationRetained;
+
+    StuckStep(String method, boolean reaches, boolean activationRetained) {
+      this.method = method;
+      this.reaches = reaches;
+      this.activationRetained = activationRetained;
     }
   }
 
@@ -397,13 +491,22 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     private final Database gameSession;
     private final AccountControlUiOriginalOrderFixture account;
     private final AccountOriginalStartSessionAuthorizationProofFixture issuer;
-    private final OrdinaryFirstWalkLaunchRequest request;
-    private final AttemptClaim claim;
+    private final Duration attemptLifetime;
+    private OrdinaryFirstWalkLaunchRequest request;
+    private AttemptClaim claim;
     private final OrdinaryDevLaunchOwnerManualFactory.Endpoints endpoints;
     private final ServiceEndpointsProperties gameSessionReads = new ServiceEndpointsProperties();
+    private AccountOrdinaryDevLaunchProtectionRegistration.OwnerClients accountClients;
     private OrdinaryDevLaunchOwnerManualFactory.Components launch;
 
     private Composition(Path directory, LossyChannels channels) throws Exception {
+      this(directory, channels, Duration.ofMinutes(5));
+    }
+
+    /** {@code attemptLifetime} bounds Account's authorization and Game Session's original lease. */
+    private Composition(Path directory, LossyChannels channels, Duration attemptLifetime)
+        throws Exception {
+      this.attemptLifetime = attemptLifetime;
       this.directory = directory;
       this.channels = channels;
       try {
@@ -435,7 +538,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         gameSession = open(database(GS, GAME_SESSION, true));
         issuer =
             new AccountOriginalStartSessionAuthorizationProofFixture(
-                account, directory.resolve("issuer"), NAMESPACE);
+                account, directory.resolve("issuer"), NAMESPACE, attemptLifetime);
         var published = publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY");
         var set = published.publishedSet();
         request =
@@ -495,6 +598,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                             gameSession.manager(),
                             attempts))
                     .getPort());
+        accountClients = accountClients(gameSessionReads, worldRuntime);
         accountProtections.setAccountService(
             "localhost:"
                 + start(
@@ -505,7 +609,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                             logging(ACCOUNT_SERVICE),
                             metrics(),
                             tracing(),
-                            accountClients(gameSessionReads, worldRuntime)))
+                            accountClients))
                     .getPort());
         var lifecycle =
             new WorldCanonicalInstanceLifecycleReadRepository(
@@ -547,9 +651,57 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
               .buildChannelWithoutRetries(
                   gameSessionReads.getGameSessionService(), 6565, client(ACCOUNT_SERVICE), true);
       try {
-        return issuer.sweepExpiredLaunch(request.operatorOperationId(), channel);
+        return issuer.sweepExpiredLaunch(request.operatorOperationId(), channel, accountClients);
       } finally {
         channel.shutdownNow();
+      }
+    }
+
+    private String sweepAccountUntilSettled() throws Exception {
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+      String outcome = null;
+      while (outcome == null && System.nanoTime() < deadline) {
+        Thread.sleep(1_000L);
+        outcome = sweepAccount();
+      }
+      return outcome;
+    }
+
+    /** The creator asks for the same published world again, under a new operation. */
+    private void authorizeAgain() {
+      request =
+          new OrdinaryFirstWalkLaunchRequest(
+              UUID.randomUUID(),
+              request.canonicalTenantId(),
+              request.creatorAccountId(),
+              request.canonicalVersionId(),
+              request.gameTemplateId(),
+              request.sourceOperationId(),
+              request.worldIntakeRequestId(),
+              request.tenantCreationRequestId(),
+              request.tenantCreationRequestDigest(),
+              request.worldSlug(),
+              request.realmSlug(),
+              request.publishWorkflowId(),
+              request.publishedReleaseDigest());
+      claim = redeem(attempts());
+    }
+
+    private long activeWorldInstances() {
+      return world
+          .dsl()
+          .fetchSingle("SELECT count(*) FROM world_instance WHERE status = 'ACTIVE'")
+          .get(0, Long.class);
+    }
+
+    private void assertNothingProtected() {
+      for (var kind :
+          List.of("world_participation", "activation_protection", "admission_protection")) {
+        var parent = "account_start_session_" + kind;
+        assertThat(issuer.sourceDsl().fetchCount(org.jooq.impl.DSL.table(parent + "s")))
+            .as(kind)
+            .isEqualTo(
+                issuer.sourceDsl().fetchCount(org.jooq.impl.DSL.table(parent + "_settlements")));
       }
     }
 
@@ -595,7 +747,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
 
     private GameSessionStartSessionOperatorAttemptRepository attempts() {
       return new GameSessionStartSessionOperatorAttemptRepository(
-          gameSession.dsl(), Duration.ofMinutes(5));
+          gameSession.dsl(), attemptLifetime);
     }
 
     private AttemptClaim redeem(GameSessionStartSessionOperatorAttemptRepository attempts) {
@@ -1117,7 +1269,19 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    */
   private static final class LossyChannels extends GrpcChannelFactory {
     private final Set<String> lost = ConcurrentHashMap.newKeySet();
+    private final Set<String> interrupted = ConcurrentHashMap.newKeySet();
     private volatile Predicate<String> losing = method -> false;
+    private volatile Predicate<String> refusing = method -> false;
+
+    /** The called owner never sees these calls. */
+    private void refuseCallsOf(String chosen) {
+      refusing = chosen::equals;
+    }
+
+    private void restore() {
+      losing = method -> false;
+      refusing = method -> false;
+    }
 
     private void loseFirstReplies() {
       losing = method -> true;
@@ -1201,6 +1365,10 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             next.newCall(method, options)) {
           @Override
           public void start(Listener<R> listener, Metadata headers) {
+            if (refusing.test(method.getBareMethodName())) {
+              interrupted.add(method.getBareMethodName());
+              throw Status.UNAVAILABLE.withDescription("call refused").asRuntimeException();
+            }
             super.start(
                 new ForwardingClientCallListener.SimpleForwardingClientCallListener<>(listener) {
                   private R reply;
@@ -1216,6 +1384,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                         && status.isOk()
                         && losing.test(method.getBareMethodName())
                         && lost.add(method.getBareMethodName())) {
+                      interrupted.add(method.getBareMethodName());
                       super.onClose(
                           Status.UNAVAILABLE.withDescription("reply lost"), new Metadata());
                       return;
