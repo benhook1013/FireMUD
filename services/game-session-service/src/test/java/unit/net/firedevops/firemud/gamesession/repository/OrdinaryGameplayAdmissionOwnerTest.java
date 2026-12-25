@@ -841,15 +841,15 @@ class OrdinaryGameplayAdmissionOwnerTest {
             .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
             .build();
     return CanonicalInitialPlayerLocationRequest.newBuilder()
-            .setSchemaVersion(1)
-            .setPlacementOperationUuid(UUID.randomUUID().toString())
-            .setCanonicalAccountUuid(f.account.toString())
-            .setCharacterUuid(character.toString())
-            .setAssignmentUuid(assignment.toString())
-            .setAssignmentIntentDigest("b".repeat(64))
-            .setExpectedTarget(expected)
-            .setActiveLifecycleEpoch(7L)
-            .build();
+        .setSchemaVersion(1)
+        .setPlacementOperationUuid(UUID.randomUUID().toString())
+        .setCanonicalAccountUuid(f.account.toString())
+        .setCharacterUuid(character.toString())
+        .setAssignmentUuid(assignment.toString())
+        .setAssignmentIntentDigest("b".repeat(64))
+        .setExpectedTarget(expected)
+        .setActiveLifecycleEpoch(7L)
+        .build();
   }
 
   /** One prepared original whose upstream steps succeed; only the final coordinator is scripted. */
