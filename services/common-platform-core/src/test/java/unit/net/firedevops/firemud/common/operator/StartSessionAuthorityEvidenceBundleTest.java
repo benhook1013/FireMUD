@@ -147,6 +147,34 @@ class StartSessionAuthorityEvidenceBundleTest {
   }
 
   @Test
+  void acceptsAnAccountSecurityCutoffOnlyWithTheDecimalTextOfItsSourceEvent() throws Exception {
+    StartSessionPreAuthorizationReservationTuple tuple = tuple("bundle-cutoff");
+    Map<String, Object> afterPasswordReset = mutableValue(tuple);
+    Map<String, Object> cutoff =
+        new LinkedHashMap<>(
+            Map.of(
+                "accountAuthorityGeneration", "3",
+                "outboxStreamKey", "account:auth-authority:v1:account/" + ACTOR_ID,
+                "outboxSequence", "2"));
+    object(afterPasswordReset.get("authorityTuple")).put("accountSecurityCutoff", cutoff);
+
+    byte[] bytes = canonical(afterPasswordReset);
+    assertThat(StartSessionAuthorityEvidenceBundle.decode(bytes).canonicalBytes())
+        .containsExactly(bytes);
+
+    for (String counter : List.of("accountAuthorityGeneration", "outboxSequence")) {
+      Object exact = cutoff.get(counter);
+      for (Object invalid : List.of(3L, "0", "03", "-1", "")) {
+        cutoff.put(counter, invalid);
+        assertThatThrownBy(
+                () -> StartSessionAuthorityEvidenceBundle.decode(canonical(afterPasswordReset)))
+            .isInstanceOf(IllegalArgumentException.class);
+      }
+      cutoff.put(counter, exact);
+    }
+  }
+
+  @Test
   void rejectsMalformedUtf8DuplicateKeysTrailingTokensAndNoncanonicalBytes() throws Exception {
     byte[] valid = canonical(validValue(tuple("bundle-json")));
     byte[] malformedUtf8 = Arrays.copyOf(valid, valid.length + 1);

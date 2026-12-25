@@ -1,8 +1,12 @@
 package net.firedevops.firemud.gamedesign.service.impl;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -1190,6 +1194,10 @@ public class VersionPublishCommandServiceImpl {
         .orElse(null);
   }
 
+  /**
+   * Names the frozen generation inputs. Game Session and World store at most 128 characters, and a
+   * release has two digests, so the name is a hash of the release identity.
+   */
   private String generationConfigRevision(
       VersionDto version, ExportedAssetManifest exportedManifest) {
     String manifestHash = exportedManifest == null ? "manifest" : exportedManifest.manifestHash();
@@ -1197,14 +1205,19 @@ public class VersionPublishCommandServiceImpl {
         controlPlaneDigestService.getDigestForVersion(version).contentDigest() == null
             ? "world"
             : controlPlaneDigestService.getDigestForVersion(version).contentDigest();
-    return "genrev:"
-        + version.tenantId()
-        + ":"
-        + version.id()
-        + ":"
-        + manifestHash
-        + ":"
-        + worldDigest;
+    String releaseIdentity =
+        version.tenantId() + "\n" + version.id() + "\n" + manifestHash + "\n" + worldDigest;
+    return "genrev:" + sha256Hex(releaseIdentity);
+  }
+
+  private static String sha256Hex(String value) {
+    try {
+      return HexFormat.of()
+          .formatHex(
+              MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+    } catch (NoSuchAlgorithmException impossible) {
+      throw new AssertionError("SHA-256 is required by the Java platform", impossible);
+    }
   }
 
   private String publishFailureCode(RuntimeException ex) {
