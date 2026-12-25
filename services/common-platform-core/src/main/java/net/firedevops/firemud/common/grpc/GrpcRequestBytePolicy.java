@@ -12,13 +12,32 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import net.firedevops.firemud.account.v1.AccountStartSessionActivationProtectionAcquisitionServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountStartSessionActivationProtectionSettlementServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountStartSessionAdmissionProtectionServiceGrpc;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionGrpcCodec;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementGrpcCodec;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdmissionProtectionAcquisitionGrpcCodec;
+import net.firedevops.firemud.common.authoring.DraftTerminalReadGrpcLimits;
+import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityGrpcCodec;
+import net.firedevops.firemud.common.authoring.WorldOriginalDraftGraphApplyGrpcCodec;
+import net.firedevops.firemud.common.publication.SelectedOwnerWorldInventoryReadEvidence;
+import net.firedevops.firemud.common.publication.WorldPublicationTerminalCompletionGrpcCodec;
 import net.firedevops.firemud.common.world.CanonicalGameplayRosterRetirementEvidence;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignmentServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalGameplayRosterOwnerReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredSourceIntakeServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredVersionIdentityServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldDraftTerminalReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldOriginalDraftGraphApplyServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldPublicationTerminalCompletionServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldPublicationTerminalReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldPublishedStartLocationReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldSelectedDraftPublicationFreezeServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldSelectedOwnerInventoryReadServiceGrpc;
 
 /** Closed, server-owned generated-descriptor exceptions to ordinary raw request admission. */
 public final class GrpcRequestBytePolicy {
@@ -61,6 +80,17 @@ public final class GrpcRequestBytePolicy {
     return new GrpcRequestBytePolicy(List.of());
   }
 
+  /** Dedicated Account tenant creation original authorization read, no mutation. */
+  public static GrpcRequestBytePolicy ordinaryDevAccountTenantCurrentAuthorization() {
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.account.v1.TenantCreationCurrentAuthorizationReadServiceGrpc
+                    .getResolveCurrentTenantCreationAuthorizationMethod(),
+                net.firedevops.firemud.common.tenant.CurrentTenantCreationAuthorizationGrpcCodec
+                    .MAX_WIRE_BYTES)));
+  }
+
   public static GrpcRequestBytePolicy createdRosterRetirement() {
     return new GrpcRequestBytePolicy(
         List.of(
@@ -81,6 +111,147 @@ public final class GrpcRequestBytePolicy {
                 AccountStartSessionAdmissionProtectionServiceGrpc
                     .getAcquireStartSessionAdmissionProtectionMethod(),
                 AccountStartSessionAdmissionProtectionAcquisitionGrpcCodec
+                    .MAX_REQUEST_WIRE_BYTES)));
+  }
+
+  // Source identity and published-start selectors contain only bounded UUIDs, slugs,
+  // digests and request framing. The legacy publication digest request has bounded 256-byte
+  // text fields. Freeze/inventory include at most a 1MiB Account binding and acknowledgement.
+  private static final int AUTHORING_SELECTOR_BYTES = 16 * 1024;
+
+  /** Every World authoring method is enumerated; no unrelated ordinary descriptor is registered. */
+  public static GrpcRequestBytePolicy ordinaryDevWorldAuthoring() {
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1.WorldMountedAuthoringTargetServiceGrpc
+                    .getVerifyMountedAuthoringTargetMethod(),
+                net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec
+                    .MAX_MOUNT_WIRE_BYTES),
+            new MethodBound(
+                WorldAuthoredSourceIntakeServiceGrpc.getIntakeAuthoredWorldSourceMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeByIdMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                WorldAuthoredVersionIdentityServiceGrpc.getAssociateAuthoredWorldVersionMethod(),
+                WorldAuthoredVersionIdentityGrpcCodec.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                WorldOriginalDraftGraphApplyServiceGrpc.getApplyOriginalDraftGraphMethod(),
+                WorldOriginalDraftGraphApplyGrpcCodec.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                WorldDraftTerminalReadServiceGrpc.getReadWorldDraftTerminalOutcomeMethod(),
+                DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                WorldSelectedDraftPublicationFreezeServiceGrpc
+                    .getBeginVersionPublicationFreezeMethod(),
+                ORDINARY_MAXIMUM_BYTES),
+            new MethodBound(
+                WorldSelectedDraftPublicationFreezeServiceGrpc
+                    .getReadSelectedPublicationArtifactInventoryMethod(),
+                ORDINARY_MAXIMUM_BYTES),
+            new MethodBound(
+                WorldSelectedOwnerInventoryReadServiceGrpc
+                    .getReadSelectedOwnerWorldInventoryMethod(),
+                SelectedOwnerWorldInventoryReadEvidence.MAX_WIRE_BYTES),
+            new MethodBound(
+                WorldPublishedStartLocationReadServiceGrpc
+                    .getReadWorldPublishedStartLocationMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                WorldPublicationTerminalCompletionServiceGrpc.getCompleteVersionPublicationMethod(),
+                WorldPublicationTerminalCompletionGrpcCodec.MAX_MESSAGE_BYTES),
+            new MethodBound(
+                WorldPublicationTerminalReadServiceGrpc.getReadPublicationTerminalMethod(),
+                WorldPublicationTerminalCompletionGrpcCodec.MAX_MESSAGE_BYTES),
+            new MethodBound(
+                WorldManagementServiceGrpc.getGetDraftDesignDigestMethod(),
+                AUTHORING_SELECTOR_BYTES)));
+  }
+
+  /** Exact Account-authorized tenant creation and explicit original close. */
+  public static GrpcRequestBytePolicy ordinaryDevGdsTenantCreation() {
+    return new GrpcRequestBytePolicy(
+        4096,
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.TenantCreationServiceGrpc
+                    .getCreateAuthorizedTenantMethod(),
+                4096),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.TenantCreationServiceGrpc
+                    .getCloseOriginalTenantCreationMethod(),
+                4096)));
+  }
+
+  /** Explicit private Account-only initial Draft source delivery. */
+  public static GrpcRequestBytePolicy ordinaryDevGdsDraftSourceDelivery() {
+    int maximum =
+        net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec
+            .MAX_REQUEST_WIRE_BYTES;
+    return new GrpcRequestBytePolicy(
+        maximum,
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.DevInitialDraftSourceDeliveryServiceGrpc
+                    .getDeliverInitialDraftSourceMethod(),
+                maximum)));
+  }
+
+  /** Exact private Game Design source and immutable original owner readbacks. */
+  public static GrpcRequestBytePolicy ordinaryDevGdsSourceReads() {
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc
+                    .getResolveAuthoredWorldSourceMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.AuthoredWorldVersionStateServiceGrpc
+                    .getGetAuthoredWorldVersionStateMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.OriginalTenantCreationOutcomeReadServiceGrpc
+                    .getResolveOriginalTenantCreationOutcomeMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.GameDesignDraftTerminalReadServiceGrpc
+                    .getReadGameDesignDraftTerminalOutcomeMethod(),
+                DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES)));
+  }
+
+  public void requireExactlyRegistered(List<ServerServiceDefinition> services) {
+    Set<MethodDescriptor<?, ?>> found =
+        java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+    int count = 0;
+    for (ServerServiceDefinition service : services) {
+      for (ServerMethodDefinition<?, ?> method : service.getMethods()) {
+        count++;
+        found.add(method.getMethodDescriptor());
+      }
+    }
+    if (count != exceptions.size() || !found.equals(exceptions.keySet())) {
+      throw new IllegalArgumentException(
+          "Exact closed private authoring method descriptors required");
+    }
+  }
+
+  /** Closed, purpose-specific preparse bounds for the paired original activation receivers. */
+  public static GrpcRequestBytePolicy accountStartSessionActivationProtection() {
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                AccountStartSessionActivationProtectionAcquisitionServiceGrpc
+                    .getAcquireOriginalStartSessionActivationProtectionMethod(),
+                AccountStartSessionActivationProtectionAcquisitionGrpcCodec.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                AccountStartSessionActivationProtectionSettlementServiceGrpc
+                    .getSettleOriginalStartSessionActivationProtectionMethod(),
+                AccountStartSessionActivationProtectionSettlementGrpcCodec
                     .MAX_REQUEST_WIRE_BYTES)));
   }
 

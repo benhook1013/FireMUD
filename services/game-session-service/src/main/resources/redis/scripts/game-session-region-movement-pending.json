@@ -1,0 +1,158 @@
+{
+  "scriptId": "game-session.region-movement-pending.v1",
+  "resourcePath": "redis/lua/game-session-region-movement-pending.lua",
+  "sha256": "65f565213d9ea848b7ec9e8d8fe90db997ab69a3b22d99b8acae47d4643c89d9",
+  "owner": "game-session-service",
+  "principal": "gamesession_coord_app",
+  "role": "COORDINATION",
+  "keys": [
+    {
+      "name": "regionLease",
+      "ownedPrefix": "tick-executor-lease:",
+      "hashTagDeclaration": "REQUIRED"
+    },
+    {
+      "name": "regionMeta",
+      "ownedPrefix": "tick:",
+      "hashTagDeclaration": "REQUIRED"
+    },
+    {
+      "name": "regionPendingMovement",
+      "ownedPrefix": "tick:",
+      "hashTagDeclaration": "REQUIRED"
+    }
+  ],
+  "arguments": [
+    {
+      "name": "schema"
+    },
+    {
+      "name": "action"
+    },
+    {
+      "name": "token"
+    },
+    {
+      "name": "expectedRegionEpoch"
+    },
+    {
+      "name": "currentFence"
+    },
+    {
+      "name": "currentTokenCorrelation"
+    },
+    {
+      "name": "initializationOperationId"
+    },
+    {
+      "name": "preparationDigest"
+    },
+    {
+      "name": "lastCommittedTickId"
+    },
+    {
+      "name": "lastCommittedBatchId"
+    },
+    {
+      "name": "durablePhase"
+    },
+    {
+      "name": "batchId"
+    },
+    {
+      "name": "tickId"
+    },
+    {
+      "name": "originalFence"
+    },
+    {
+      "name": "originalTokenCorrelation"
+    },
+    {
+      "name": "effectId"
+    },
+    {
+      "name": "requestDigest"
+    },
+    {
+      "name": "effectCount"
+    },
+    {
+      "name": "lastCommittedOriginalFence"
+    },
+    {
+      "name": "lastCommittedOriginalTokenCorrelation"
+    },
+    {
+      "name": "lastCommittedEffectId"
+    },
+    {
+      "name": "lastCommittedRequestDigest"
+    },
+    {
+      "name": "lastCommittedEffectCount"
+    },
+    {
+      "name": "absoluteDeadlineMillis"
+    }
+  ],
+  "category": "TICK_LOCK",
+  "outcomes": [
+    {
+      "code": "ABSENT",
+      "category": "SUCCESS",
+      "effect": "NON_MUTATING"
+    },
+    {
+      "code": "EXACT_STAGED",
+      "category": "SUCCESS",
+      "effect": "NON_MUTATING"
+    },
+    {
+      "code": "EXACT_APPLIED",
+      "category": "SUCCESS",
+      "effect": "NON_MUTATING"
+    },
+    {
+      "code": "STAGED",
+      "category": "SUCCESS",
+      "effect": "MUTATING"
+    },
+    {
+      "code": "CLEANED",
+      "category": "SUCCESS",
+      "effect": "MUTATING"
+    },
+    {
+      "code": "CONFLICTING_STATE",
+      "category": "STALE",
+      "effect": "NON_MUTATING"
+    },
+    {
+      "code": "INVALID_ARGS",
+      "category": "VALIDATION_FAILURE",
+      "effect": "NON_MUTATING"
+    },
+    {
+      "code": "DEADLINE_EXPIRED",
+      "category": "STALE",
+      "effect": "NON_MUTATING"
+    },
+    {
+      "code": "ACL_REFUSED",
+      "category": "VALIDATION_FAILURE",
+      "effect": "NON_MUTATING"
+    }
+  ],
+  "resetSensitivity": "REGION",
+  "lossClass": "STAGED_EFFECT_OR_RETRY",
+  "tailLossBehavior": "Only exact durable PREPARED may stage under the original live private lease; snapshot admits absence only for an exact APPLIED SQL floor including the retained batch's original fence, token correlation, effect ID and digest and valid installed timeline. A COMMITTED active batch may be cleaned under the matching current lease, including a strictly newer successor fence, comparing the original singleton tuple and tick metadata; exact applied postimage is replay safe. Missing staged state, malformed or mismatched marker, unavailable lease, wrong floor or incomplete meta refuse. No World dispatch, no fake empty and no repair from Redis alone.",
+  "compatibilityLevel": "COMPATIBLE",
+  "supportedCoexistence": [
+    {
+      "callerVersion": "v1",
+      "payloadVersion": "none"
+    }
+  ],
+  "legacyPayloadShape": null
+}

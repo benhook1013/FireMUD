@@ -106,6 +106,32 @@ class AccountTenantCreationDispatchRepositoryTest {
   }
 
   @Test
+  void absenceAllowsOrdinaryHistoricalInspectionButNeverDevClaimInference() {
+    var f = new Fixture();
+    var original = f.repository.readOriginal(f.operation);
+    f.repository.requireCompletionMode(original, null);
+    var policy =
+        new AccountDevNonpaidCompletionPolicy(
+                true,
+                "playable-dev",
+                new net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest.Quotas(
+                    4L, 1L, 8192L),
+                16,
+                mock(
+                    net.firedevops.firemud.accountservice.repository
+                        .AccountDemoTenantEntitlementRepository.class),
+                mock(
+                    net.firedevops.firemud.accountservice.repository
+                        .AccountCapacityRefusalBudgetRepository.class))
+            .operation(UUID.randomUUID(), f.operation);
+    assertThatThrownBy(() -> f.repository.requireCompletionMode(original, policy))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(f.row).isNull();
+    verify(f.dsl, org.mockito.Mockito.never()).execute(anyString(), any(Object[].class));
+    org.mockito.Mockito.verifyNoInteractions(f.actors, f.capture);
+  }
+
+  @Test
   void unknownOutOfBoundsOrContradictoryClaimNeverEstablishesClosure() {
     for (Long deadline : new Long[] {null, 0L, -1L, 1900000000000L, Long.MAX_VALUE}) {
       assertClaimRefused("valid_before_epoch_millis", deadline);

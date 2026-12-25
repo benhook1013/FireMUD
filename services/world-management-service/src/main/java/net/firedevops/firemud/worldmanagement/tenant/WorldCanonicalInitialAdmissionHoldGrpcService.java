@@ -84,6 +84,23 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     this(owner, trustedNamespace, ignored -> true, Objects.requireNonNull(fixtureSources));
   }
 
+  /** Selects only the immutable authored association; never promotes fixture holds. */
+  public static WorldCanonicalInitialAdmissionHoldGrpcService forAuthored(
+      WorldCanonicalInitialAdmissionHoldOwner owner,
+      WorldCanonicalInstanceAssociationRepository associations,
+      String trustedNamespace) {
+    Objects.requireNonNull(associations, "associations");
+    return new WorldCanonicalInitialAdmissionHoldGrpcService(
+        owner,
+        trustedNamespace,
+        id ->
+            associations
+                .readOwnerAssociation(id)
+                .filter(association -> !association.isRunOwnedFixture())
+                .isPresent(),
+        null);
+  }
+
   private WorldCanonicalInitialAdmissionHoldGrpcService(
       WorldCanonicalInitialAdmissionHoldOwner owner,
       String trustedNamespace,

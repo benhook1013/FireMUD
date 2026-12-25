@@ -5,10 +5,14 @@ import io.grpc.StatusRuntimeException;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import net.firedevops.firemud.common.grpc.GrpcAppErrors;
+import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.gamelogic.v1.MoveRequest;
 import net.firedevops.firemud.gamelogic.v1.MoveResult;
+import net.firedevops.firemud.gamelogic.v1.PlanCanonicalMoveRequest;
+import net.firedevops.firemud.gamelogic.v1.PlanCanonicalMoveResponse;
 import net.firedevops.firemud.shared.v1.ErrorDetail;
 import net.firedevops.firemud.shared.v1.RoomInstanceRef;
 import net.firedevops.firemud.worldmanagement.v1.GetRoomSnapshotRequest;
@@ -28,6 +32,50 @@ public class MoveAggregationService {
 
   private final WorldManagementServiceGrpc.WorldManagementServiceBlockingStub worldStub;
   private final MeterRegistry meterRegistry;
+
+  /** Plans a directional step with the current route read by the Game Session owner. */
+  public PlanCanonicalMoveResponse planCanonical(PlanCanonicalMoveRequest request) {
+    var route = request.getRoute();
+    var scope = request.getPlayableStateScope();
+    if (request.getSchemaVersion() != 1
+        || !request.hasRoute()
+        || !request.getUnknownFields().asMap().isEmpty()
+        || request.getSerializedSize() > 2048
+        || route.getSchemaVersion() != 1
+        || !route.getUnknownFields().asMap().isEmpty()
+        || (scope != PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED
+            && scope != PlayableStateScope.PLAYABLE_STATE_SCOPE_ISOLATED)
+        || request.getDirection().length() > 32
+        || request.getDirection().isBlank()
+        || !request.getDirection().equals(route.getDirection())
+        || !request.getCharacterUuid().equals(route.getCharacterUuid())
+        || !request.getOperationalRegionUuid().equals(route.getOperationalRegionUuid())
+        || route.getLifecycleEpoch() <= 0
+        || route.getFromRoomInstanceId() <= 0
+        || route.getFromLocationVersion() < 0
+        || route.getFromLocationVersion() == Long.MAX_VALUE
+        || route.getToRoomInstanceId() <= 0
+        || route.getFromRoomInstanceId() == route.getToRoomInstanceId()) {
+      throw new IllegalArgumentException("An exact canonical movement route is required");
+    }
+    requireCanonicalUuid(request.getCanonicalTenantUuid());
+    requireCanonicalUuid(request.getCanonicalGameInstanceUuid());
+    requireCanonicalUuid(request.getPlayableStateNamespaceUuid());
+    requireCanonicalUuid(request.getCharacterUuid());
+    requireCanonicalUuid(request.getOperationalRegionUuid());
+    requireCanonicalUuid(route.getPlacementOperationUuid());
+    return PlanCanonicalMoveResponse.newBuilder()
+        .setSchemaVersion(1)
+        .setToRoomInstanceId(route.getToRoomInstanceId())
+        .build();
+  }
+
+  private static void requireCanonicalUuid(String value) {
+    UUID uuid = UUID.fromString(value);
+    if (!uuid.toString().equals(value) || uuid.equals(new UUID(0, 0))) {
+      throw new IllegalArgumentException("Expected a non-nil canonical UUID");
+    }
+  }
 
   public MoveResult resolve(MoveRequest request) {
     try (GameplayLoggingContext ignored = GameplayLoggingContext.from(request)) {

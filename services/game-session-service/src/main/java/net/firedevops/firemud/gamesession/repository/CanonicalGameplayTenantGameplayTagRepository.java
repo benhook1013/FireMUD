@@ -62,10 +62,24 @@ public final class CanonicalGameplayTenantGameplayTagRepository {
     return assignmentForTransition(transitionId, false);
   }
 
+  /** Exact existing mapping, under the caller's already-admitted resource budget. */
+  Assignment existingAssignmentForTransition(
+      UUID transitionId, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return forCapacityExecution(budget).assignmentForTransition(transitionId, false, budget);
+  }
+
   private Assignment assignmentForTransition(UUID transitionId, boolean allowAllocation) {
+    return assignmentForTransition(transitionId, allowAllocation, null);
+  }
+
+  private Assignment assignmentForTransition(
+      UUID transitionId,
+      boolean allowAllocation,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
     requireNonNil(transitionId, "transitionId");
     return dsl.transactionResult(configuration -> {
       DSLContext transaction = DSL.using(configuration);
+      if (budget != null) budget.boundPostgresReadTransaction(transaction);
       // Issuer barrier claims take this clock before locking the mapping and source rows.
       // Keep the same order so a retained claim cannot deadlock with tag resolution.
       CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);

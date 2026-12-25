@@ -93,18 +93,48 @@ final class AccountTenantCreationDispatchRepository {
         }));
   }
 
+  void requireCompletionMode(
+      Original original, AccountDevNonpaidCompletionPolicy.Operation devPolicy) {
+    outsideSql();
+    transactions.executeWithoutResult(status -> {
+      Stored current = read(original.intent().creationOperationId());
+      if (!Arrays.equals(
+          original.holder().canonicalBytes(), current.original().holder().canonicalBytes()))
+        throw denied();
+      boolean claimed = existing(current.original());
+      if (devPolicy != null && !claimed) throw denied();
+      // Ordinary historical reconciliation must still observe the original
+      // outcome/window when no dispatch claim exists. This branch does not
+      // create a claim or send a creation request. An explicit dev mode never
+      // infers its authority from an absent claim.
+      AccountDevNonpaidCompletionPolicy.requireMode(dsl, current.original().intent(), devPolicy);
+    });
+  }
+
   Optional<InitialDispatch> claim(
       PreparedResult prepared,
       CapturedEnvironmentBoundary environment,
       AccountRecentReauthenticationEvidence recent) {
+    return claim(prepared, environment, recent, null);
+  }
+
+  Optional<InitialDispatch> claim(
+      PreparedResult prepared,
+      CapturedEnvironmentBoundary environment,
+      AccountRecentReauthenticationEvidence recent,
+      AccountDevNonpaidCompletionPolicy.Operation devPolicy) {
     outsideSql();
     Objects.requireNonNull(prepared);
     UUID operation = prepared.admission().creationOperationId();
     Stored first = Objects.requireNonNull(transactions.execute(status -> read(operation)));
     requirePrepared(prepared, first.original);
     // Existing claims, including claims whose delivery is unknown, never acquire another send.
-    if (Boolean.TRUE.equals(transactions.execute(status -> existing(first.original))))
-      return Optional.empty();
+    if (Boolean.TRUE.equals(
+        transactions.execute(status -> {
+          if (!existing(first.original)) return false;
+          AccountDevNonpaidCompletionPolicy.requireMode(dsl, first.original.intent(), devPolicy);
+          return true;
+        }))) return Optional.empty();
     String kid =
         AccountTenantCreationOwnerChecks.originalKid(
             first.issuance.signerReceipt, AccountTenantCreationDispatchRepository::denied);
@@ -127,7 +157,13 @@ final class AccountTenantCreationDispatchRepository {
                   recent,
                   accepted,
                   AccountTenantCreationDispatchRepository::denied);
-          if (existing(current.original)) return null;
+          if (existing(current.original)) {
+            AccountDevNonpaidCompletionPolicy.requireMode(
+                dsl, current.original.intent(), devPolicy);
+            return null;
+          }
+          AccountDevNonpaidCompletionPolicy.captureMode(
+              dsl, current.original.intent(), devPolicy, callId);
           long validBefore =
               AccountTenantCreationOwnerChecks.currentValidBefore(
                       current.original.admitted.binding(), checked.captured())
@@ -144,7 +180,7 @@ final class AccountTenantCreationDispatchRepository {
                   checked.lockedHolder().authorizationDigest(),
                   validBefore);
           if (inserted == 0) {
-            if (!existing(current.original)) throw denied();
+            if (devPolicy != null || !existing(current.original)) throw denied();
             return null;
           }
           if (inserted != 1) throw denied();
@@ -159,6 +195,8 @@ final class AccountTenantCreationDispatchRepository {
               same(first, committed);
               Record row = row(operation);
               requireRow(committed.original, row);
+              AccountDevNonpaidCompletionPolicy.requireMode(
+                  dsl, committed.original.intent(), devPolicy);
               if (!callId.equals(row.get("dispatch_call_id", UUID.class))
                   || !deadline.equals(row.get("valid_before_epoch_millis", Long.class))
                   || orders.readSettlement(operation).isPresent()) throw denied();

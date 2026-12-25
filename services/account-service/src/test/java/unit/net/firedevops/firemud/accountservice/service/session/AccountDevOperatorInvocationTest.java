@@ -1,0 +1,230 @@
+package net.firedevops.firemud.accountservice.service.session;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+import io.grpc.Attributes;
+import io.grpc.Context;
+import io.grpc.Grpc;
+import io.grpc.Metadata;
+import io.grpc.ServerCall;
+import io.grpc.Status;
+import io.grpc.stub.StreamObserver;
+import java.net.InetSocketAddress;
+import java.security.cert.X509Certificate;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import javax.net.ssl.SSLSession;
+import net.firedevops.firemud.account.AuthenticationErrorCodes;
+import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
+import net.firedevops.firemud.account.v1.DevHumanPrimary;
+import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
+import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
+import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+
+class AccountDevOperatorInvocationTest {
+  @Test
+  void exactDedicatedCertificateNeverBecomesGenericWorkloadIdentity() throws Exception {
+    var certificate = mock(X509Certificate.class);
+    String uri = AccountDevOperatorInvocation.URI;
+    when(certificate.getSubjectAlternativeNames()).thenReturn(List.<List<?>>of(List.of(6, uri)));
+    assertThat(AccountDevOperatorInvocation.exactOperator(certificate)).isTrue();
+    assertThat(GrpcPeerIdentity.parseUri(uri)).isEmpty();
+    for (var unexpected :
+        List.of(
+            List.<List<?>>of(List.of(6, uri.replace("playable-dev/", "prod/"))),
+            List.<List<?>>of(List.of(6, uri), List.of(6, uri)),
+            List.<List<?>>of(
+                List.of(
+                    6, uri.replace("playable-dev-installation-operator", "spring-cloud-gateway"))),
+            List.<List<?>>of(List.of(2, uri)))) {
+      when(certificate.getSubjectAlternativeNames()).thenReturn(unexpected);
+      assertThat(AccountDevOperatorInvocation.exactOperator(certificate)).isFalse();
+    }
+  }
+
+  @Test
+  void fabricatedGatewayContextCannotAuthorizeOperatorPhaseOrTouchIssuer() {
+    var issuer = mock(AccountControlUiIssuanceService.class);
+    var recent = mock(AccountRecentReauthenticationService.class);
+    var terms = mock(AccountHostedTermsService.class);
+    var phases = mock(AccountDevAuthoringPhaseDriver.class);
+    var runner =
+        new AccountDevHumanAuthoringPhaseRunner(
+            true, "playable-dev", issuer, recent, terms, phases);
+    assertThatThrownBy(() -> runner.createTenant(null, null, null))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> runner.deliverInitialDraftSource(null, null))
+        .isInstanceOf(IllegalStateException.class);
+    var gateway =
+        GrpcPeerIdentity.parseUri("spiffe://firemud/ns/playable-dev/sa/spring-cloud-gateway")
+            .orElseThrow();
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, gateway)
+        .run(() -> {
+          assertThatThrownBy(AccountDevOperatorInvocation::requireCurrent)
+              .isInstanceOf(IllegalStateException.class);
+          assertThatThrownBy(() -> runner.createTenant(null, null, null))
+              .isInstanceOf(IllegalStateException.class);
+          assertThatThrownBy(() -> runner.deliverInitialDraftSource(null, null))
+              .isInstanceOf(IllegalStateException.class);
+        });
+    verifyNoInteractions(issuer, recent, terms, phases);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void tenantPreflightRejectsUnframeableDraftInputsBeforeAnyTenantCreation() throws Exception {
+    var runner = mock(AccountDevHumanAuthoringPhaseRunner.class);
+    var service = new AccountDevHumanOperatorRpcRegistration.OperatorService(runner);
+    var descriptor = DevHumanAuthoringOperatorServiceGrpc.getCreateTenantMethod();
+    var interceptor = new AccountDevOperatorInvocation(Set.of(descriptor.getFullMethodName()));
+    var certificate = mock(X509Certificate.class);
+    when(certificate.getSubjectAlternativeNames())
+        .thenReturn(List.<List<?>>of(List.of(6, AccountDevOperatorInvocation.URI)));
+    var session = mock(SSLSession.class);
+    when(session.getPeerCertificates()).thenReturn(new X509Certificate[] {certificate});
+    ServerCall<DevHumanTenantRequest, DevHumanTenantResponse> call = mock(ServerCall.class);
+    when(call.getMethodDescriptor()).thenReturn(descriptor);
+    when(call.getAttributes())
+        .thenReturn(
+            Attributes.newBuilder()
+                .set(Grpc.TRANSPORT_ATTR_SSL_SESSION, session)
+                .set(Grpc.TRANSPORT_ATTR_REMOTE_ADDR, new InetSocketAddress("127.0.0.1", 12345))
+                .build());
+    var valid =
+        DevHumanTenantRequest.newBuilder()
+            .addSchemaVersion(1)
+            .addPrimary(
+                DevHumanPrimary.newBuilder()
+                    .addRequestId(UUID.randomUUID().toString())
+                    .addCallerContextId(UUID.randomUUID().toString())
+                    .addEmail("fixture@example.invalid")
+                    .addSecret("test-primary")
+                    .build())
+            .addReauthenticationSecret("test-recent")
+            .addRequestId(UUID.randomUUID().toString())
+            .addCreationOperationId(UUID.randomUUID().toString())
+            .addGameDesignCreationRequestId(UUID.randomUUID().toString())
+            .addPolicyOperationId(UUID.randomUUID().toString())
+            .addReauthenticationRequestId(UUID.randomUUID().toString())
+            .addExpectedCreatorAccountId(UUID.randomUUID().toString())
+            .addSourceGameTenantKey("dev-tenant")
+            .addName("Dev Tenant")
+            .addCreatorPartyId(UUID.randomUUID().toString())
+            .addConsentOperationId(UUID.randomUUID().toString())
+            .addConsentStatementVersion(1)
+            .addAffirmativeConsent(true)
+            .addDraftOperatorOperationId(UUID.randomUUID().toString())
+            .addDraftTargetOperationId(UUID.randomUUID().toString())
+            .addDraftNotes("Draft")
+            .addSourceRegistrationRequestId(UUID.randomUUID().toString())
+            .addTenantSlug("dev-tenant")
+            .addWorldSlug("two-room")
+            .addWorldDisplayName("Two Room")
+            .build();
+    for (var invalid :
+        List.of(
+            valid.toBuilder()
+                .setReauthenticationRequestId(0, valid.getCreationOperationId(0))
+                .build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "").build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "k".repeat(37)).build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "界".repeat(13)).build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "é".repeat(19)).build(),
+            valid.toBuilder().setSourceGameTenantKey(0, " padded ").build(),
+            valid.toBuilder().setSourceGameTenantKey(0, "key\0with-nul").build(),
+            valid.toBuilder().setName(0, "n".repeat(101)).build(),
+            valid.toBuilder().addDescription("d".repeat(256)).build(),
+            valid.toBuilder().setDraftNotes(0, "  ").build(),
+            valid.toBuilder().setWorldDisplayName(0, "Two\0Room").build())) {
+      StreamObserver<DevHumanTenantResponse> out = mock(StreamObserver.class);
+      interceptor.interceptCall(
+          call,
+          new Metadata(),
+          (ignored, headers) -> {
+            service.createTenant(invalid, out);
+            return new ServerCall.Listener<>() {};
+          });
+      var error = ArgumentCaptor.forClass(Throwable.class);
+      verify(out).onError(error.capture());
+      assertThat(Status.fromThrowable(error.getValue()).getCode())
+          .isEqualTo(Status.Code.INVALID_ARGUMENT);
+      verifyNoInteractions(runner);
+    }
+
+    when(runner.createTenant(any(), any(), eq("test-recent")))
+        .thenReturn(
+            new AccountDevAuthoringPhaseDriver.TenantPhase(
+                AccountTenantCreationCoordinator.State.PENDING, null));
+    for (var key : List.of("dev-tenant", "界".repeat(12), "é".repeat(18))) {
+      StreamObserver<DevHumanTenantResponse> validOut = mock(StreamObserver.class);
+      interceptor.interceptCall(
+          call,
+          new Metadata(),
+          (ignored, headers) -> {
+            service.createTenant(
+                valid.toBuilder().setSourceGameTenantKey(0, key).build(), validOut);
+            return new ServerCall.Listener<>() {};
+          });
+      verify(runner)
+          .createTenant(
+              any(),
+              argThat(original -> key.equals(original.sourceGameTenantKey())),
+              eq("test-recent"));
+      var response = ArgumentCaptor.forClass(DevHumanTenantResponse.class);
+      verify(validOut).onNext(response.capture());
+      assertThat(response.getValue().getStateList()).containsExactly("PENDING");
+      verify(validOut).onCompleted();
+    }
+
+    for (var failure :
+        List.of(
+            new AuthenticationException(
+                AuthenticationErrorCodes.INVALID_CREDENTIALS, "private owner detail"),
+            new AuthenticationException(
+                AuthenticationErrorCodes.ACCOUNT_LOCKED, "private owner detail"),
+            new AuthenticationException(
+                AuthenticationErrorCodes.UNAVAILABLE, "private owner detail"),
+            new IllegalStateException("private owner detail"))) {
+      doThrow(failure).when(runner).createTenant(any(), any(), eq("test-recent"));
+      StreamObserver<DevHumanTenantResponse> deniedOut = mock(StreamObserver.class);
+      interceptor.interceptCall(
+          call,
+          new Metadata(),
+          (ignored, headers) -> {
+            service.createTenant(valid, deniedOut);
+            return new ServerCall.Listener<>() {};
+          });
+      var error = ArgumentCaptor.forClass(Throwable.class);
+      verify(deniedOut).onError(error.capture());
+      var status = Status.fromThrowable(error.getValue());
+      boolean denied =
+          failure instanceof AuthenticationException auth
+              && !AuthenticationErrorCodes.UNAVAILABLE.equals(auth.getCode());
+      assertThat(status.getCode())
+          .isEqualTo(denied ? Status.Code.UNAUTHENTICATED : Status.Code.UNAVAILABLE);
+      assertThat(status.getDescription())
+          .isEqualTo(
+              denied
+                  ? "Developer authoring authentication failed"
+                  : "Exact developer authoring phase unavailable");
+      verify(deniedOut, never()).onNext(any());
+      verify(deniedOut, never()).onCompleted();
+    }
+  }
+}

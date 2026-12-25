@@ -35,6 +35,10 @@ class CanonicalGameplayOriginalNewFinalAdmissionReadRepositoryTest {
         .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
         .hasMessage("Original NEW read namespace differs from the configured workload");
 
+    assertThatThrownBy(() -> repository.readOrdinaryAdmission(selector(), "other"))
+        .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+        .hasMessage("Original NEW read namespace differs from the configured workload");
+
     verifyNoInteractions(dsl, redis, tags);
   }
 

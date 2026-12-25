@@ -171,6 +171,27 @@ public final class CanonicalInitialPlayerLocationService {
     return retained;
   }
 
+  public Optional<WorldPlayerMovementRepository.CurrentLocation> readCurrentPlacedLocation(
+      CanonicalInitialPlayerLocationGrpcCodec.Selection selection) {
+    return read(selection)
+        .filter(retained -> retained.outcome() == Outcome.APPLIED)
+        .flatMap(
+            retained -> locationRepository.readCurrentPlacedLocation(requestSelector(selection)));
+  }
+
+  /**
+   * MOVE uses the immutable World placement locator produced after the original authenticated
+   * Entity receipt check, not a fresh Entity read. The Game Session caller owns the current full
+   * admission target; fields not retained in V1019 (for example the historical realm slug or frozen
+   * policy digest) do not authorize or appear in the World movement route.
+   */
+  Optional<WorldPlayerMovementRepository.MovementRoute> readMovementRoute(
+      CanonicalInitialPlayerLocationGrpcCodec.Selection selection, String direction) {
+    Objects.requireNonNull(selection, "selection");
+    return locationRepository.readMovementRoute(
+        requestSelector(selection), fixtureSeal(selection), trustedNamespace, direction);
+  }
+
   /**
    * Reads a fresh initial-room region consequence after revalidating the immutable Entity receipt.
    * The repository performs the retained placement, current location, topology, and ACTIVE

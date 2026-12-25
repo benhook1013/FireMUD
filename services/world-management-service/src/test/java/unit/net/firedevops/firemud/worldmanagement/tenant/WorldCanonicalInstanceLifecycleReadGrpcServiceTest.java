@@ -168,6 +168,29 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
   }
 
   @Test
+  void authoredOnlyCompositionDoesNotReadFixtureLifecycleOrStartRoom() {
+    var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
+    var service = WorldCanonicalInstanceLifecycleReadGrpcService.authoredOnly(repository, "test");
+    var read = request("test");
+    when(repository.read(read)).thenReturn(Optional.empty());
+    var result =
+        call(
+            service,
+            WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(read),
+            peer("game-session-service", "test"));
+    assertThat(result.error).isEqualTo(Status.Code.NOT_FOUND);
+    var room = new Collector<ReadRunOwnedFixtureStartRoomResponse>();
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer("game-session-service", "test"))
+        .run(() ->
+            service.readRunOwnedFixtureStartRoom(
+                ReadRunOwnedFixtureStartRoomRequest.getDefaultInstance(), room));
+    assertThat(room.error).isEqualTo(Status.Code.UNIMPLEMENTED);
+    verify(repository).read(read);
+    verifyNoMoreInteractions(repository);
+  }
+
+  @Test
   void fixtureOnlyCompositionReadsTheFixtureOwnerOnce() {
     var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
     var service = WorldCanonicalInstanceLifecycleReadGrpcService.fixtureOnly(repository, "test");

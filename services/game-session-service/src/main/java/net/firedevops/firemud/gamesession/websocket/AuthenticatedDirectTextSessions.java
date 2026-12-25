@@ -4,19 +4,23 @@ import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
+import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCredentialPresentation;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyCustody;
@@ -100,11 +104,14 @@ public final class AuthenticatedDirectTextSessions {
   record JoinedFixture(
       DirectTextAuthenticatedLobbyScope scope, CanonicalInitialPlayerLocationRequest placement) {}
 
+  record JoinedOrdinary(DirectTextAuthenticatedLobbyScope scope, UUID joinRequestId) {}
+
   public final class Connection implements DirectTextAuthenticatedLobbyCustody {
     private final WebSocketSession socket;
     private final AuthenticatedDirectTextIngress ingress;
     private volatile Connection predecessor;
     private final ReentrantReadWriteLock lifetime = new ReentrantReadWriteLock(true);
+    private final ReentrantLock command = new ReentrantLock();
     private final AtomicBoolean live = new AtomicBoolean();
     private final AtomicBoolean closing = new AtomicBoolean();
     private final CountDownLatch drained = new CountDownLatch(1);
@@ -121,6 +128,10 @@ public final class AuthenticatedDirectTextSessions {
     DirectTextAuthenticatedLobbyScope selectedScope;
     JoinedFixture joinedFixture;
     volatile InstalledFixtureFinalAdmission.Admitted admittedFixture;
+    JoinedOrdinary joinedOrdinary;
+    OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
+    OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
+    String ordinaryPlaySelector;
 
     private Connection(
         WebSocketSession socket, AuthenticatedDirectTextIngress ingress, Connection predecessor) {
@@ -131,6 +142,14 @@ public final class AuthenticatedDirectTextSessions {
 
     /** Each original outcome is installed only on the exact still-live receiving connection. */
     public void login(InitialGameplayLoginOwner owner, String email, char[] ownedSecret) {
+      login(owner, null, email, ownedSecret);
+    }
+
+    void login(
+        InitialGameplayLoginOwner owner,
+        OrdinaryGameplayAdmissionOwner ordinary,
+        String email,
+        char[] ownedSecret) {
       if (!lifetime.writeLock().tryLock()) {
         java.util.Arrays.fill(ownedSecret, '\0');
         throw unavailable();
@@ -140,6 +159,16 @@ public final class AuthenticatedDirectTextSessions {
         // Reauthentication cannot discard an admitted binding without its termination owner.
         if (admittedFixture != null) throw new GameplayReloginUnavailableException();
         requireNoUnresolvedFixtureAttempt();
+        if (ordinaryAttempt != null || admittedOrdinary != null) {
+          if (!command.isHeldByCurrentThread()
+              || ordinary == null
+              || ordinaryAttempt == null
+              || !ordinary.mayReplaceExpiredLocalAttempt(ordinaryAttempt)) {
+            throw unavailable();
+          }
+          // This is only local expiry: the fresh login is non-admitting and the fresh
+          // gameplay owner must reconcile any older durable operation before admission.
+        }
         if (outcome != null) {
           outcome.close();
           outcome = null;
@@ -148,6 +177,10 @@ public final class AuthenticatedDirectTextSessions {
         selectedScope = null;
         joinedFixture = null;
         admittedFixture = null;
+        joinedOrdinary = null;
+        admittedOrdinary = null;
+        ordinaryAttempt = null;
+        ordinaryPlaySelector = null;
         fixtureAttempt.set(null);
         fixtureAttemptMayHaveEffects = false;
         credentials =
@@ -178,6 +211,7 @@ public final class AuthenticatedDirectTextSessions {
     /** Revokes this live connection's LOGIN custody, not a durable gameplay binding. */
     public void logout() {
       requireExternalLifecycle();
+      requireNoOrdinaryAttempt();
       if (!lifetime.writeLock().tryLock()) throw unavailable();
       try {
         requireLive();
@@ -193,6 +227,8 @@ public final class AuthenticatedDirectTextSessions {
         admittedFixture = null;
         fixtureAttempt.set(null);
         fixtureAttemptMayHaveEffects = false;
+        joinedOrdinary = null;
+        ordinaryPlaySelector = null;
         if (owned != null) owned.close();
         requireLive();
       } finally {
@@ -257,6 +293,71 @@ public final class AuthenticatedDirectTextSessions {
               existing == null ? InstalledFixtureOriginalNewCandidate.Attempt.create() : existing);
       attempt.requireOriginalScope(joined.scope().publicTarget(), joined.placement());
       return attempt;
+    }
+
+    boolean isOrdinaryTransport() {
+      return ingress.loginTransport()
+          == GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_TRUSTED_TCP_PROXY;
+    }
+
+    boolean beginCommand() {
+      if (!command.tryLock()) return false;
+      if (!isCurrent()) {
+        command.unlock();
+        throw unavailable();
+      }
+      return true;
+    }
+
+    void endCommand() {
+      command.unlock();
+    }
+
+    void cancelExpiredUnstartedOrdinary(OrdinaryGameplayAdmissionOwner owner) {
+      if (ordinaryAttempt == null
+          || admittedOrdinary != null
+          || joinedOrdinary == null
+          || selectedScope != joinedOrdinary.scope()) return;
+      if (!command.isHeldByCurrentThread() || !lifetime.writeLock().tryLock()) throw unavailable();
+      try {
+        requireLive();
+        if (owner.cancelExpiredUnstartedAttempt(
+            ordinaryAttempt, joinedOrdinary.scope(), joinedOrdinary.joinRequestId())) {
+          ordinaryAttempt = null;
+          ordinaryPlaySelector = null;
+          joinedOrdinary = null;
+          selectedScope = null;
+        }
+      } finally {
+        lifetime.writeLock().unlock();
+      }
+    }
+
+    void requireNoOrdinaryAttempt() {
+      if (ordinaryAttempt != null || admittedOrdinary != null) throw unavailable();
+    }
+
+    /** The next canonical command owner must borrow a fresh verified admission, never a field. */
+    OrdinaryGameplayAdmissionOwner.VerifiedAdmission requireOrdinaryAdmission(
+        OrdinaryGameplayAdmissionOwner owner) {
+      if (!command.isHeldByCurrentThread()) throw unavailable();
+      return withLogin((original, login) -> {
+        var joined = joinedOrdinary;
+        var admitted = admittedOrdinary;
+        if (joined == null || admitted == null || selectedScope != joined.scope()) {
+          throw unavailable();
+        }
+        return owner.requireAdmitted(
+            admitted,
+            joined.scope(),
+            joined.joinRequestId(),
+            login,
+            () ->
+                isCurrent()
+                    && joinedOrdinary == joined
+                    && selectedScope == joined.scope()
+                    && admittedOrdinary == admitted);
+      });
     }
 
     // Mark before invoking INITIAL, even if its response fails or refuses: absence of a
@@ -327,6 +428,12 @@ public final class AuthenticatedDirectTextSessions {
           selectedScope = null;
           joinedFixture = null;
           admittedFixture = null;
+          // Closing revokes this connection's authority, not the durable owner's committed
+          // admission or an unresolved attempt. Never manufacture a durable logout receipt.
+          joinedOrdinary = null;
+          admittedOrdinary = null;
+          ordinaryAttempt = null;
+          ordinaryPlaySelector = null;
           fixtureAttempt.set(null);
           fixtureAttemptMayHaveEffects = false;
         } finally {

@@ -5,6 +5,7 @@ package game_logic.v1;
 import "entity-management/v1/entity_management_service.proto";
 import "shared/v1/errors.proto";
 import "shared/v1/instance_refs.proto";
+import "world-management/v1/canonical_player_movement.proto";
 import "world-management/v1/world_management_service.proto";
 
 option java_package = "net.firedevops.firemud.gamelogic.v1";
@@ -30,6 +31,7 @@ service GameLogicService {
   rpc ResolveLook(LookRequest) returns (LookResult);
   rpc SendCommunication(SendCommunicationRequest) returns (SendCommunicationResponse);
   rpc ResolveMove(MoveRequest) returns (MoveResult);
+  rpc PlanCanonicalMove(PlanCanonicalMoveRequest) returns (PlanCanonicalMoveResponse);
   rpc QueryInventory(entity_management.v1.QueryInventoryRequest)
       returns (entity_management.v1.QueryInventoryResponse);
   rpc QueryActorState(entity_management.v1.QueryActorStateRequest)
@@ -147,6 +149,25 @@ message MoveResult {
   reserved "destination_look";
   shared.v1.ErrorDetail error = 3;
   shared.v1.RoomInstanceRef destination_room_instance = 4;
+}
+
+// Game Session supplies the route it read from the authenticated World owner for the admitted
+// actor. Game Session freezes the exact source and destination and owns dispatch and recovery.
+message PlanCanonicalMoveRequest {
+  uint32 schema_version = 1;
+  string canonical_tenant_uuid = 2;
+  string canonical_game_instance_uuid = 3;
+  string playable_state_namespace_uuid = 4;
+  entity_management.v1.PlayableStateScope playable_state_scope = 5;
+  string character_uuid = 6;
+  string operational_region_uuid = 7;
+  string direction = 8;
+  world_management.v1.CanonicalWorldMovementRoute route = 9;
+}
+
+message PlanCanonicalMoveResponse {
+  uint32 schema_version = 1;
+  int64 to_room_instance_id = 2;
 }
 
 message PickupVisibleRoomItemRequest {

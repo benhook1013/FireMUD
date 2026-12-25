@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import de.mkammerer.argon2.Argon2Factory;
@@ -16,6 +17,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +38,8 @@ import net.firedevops.firemud.accountservice.client.GameDesignOriginalTenantCrea
 import net.firedevops.firemud.accountservice.creatorparty.CreatorPartyEncoding;
 import net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorPartyRepository;
 import net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorPartySource;
+import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
+import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementSnapshot;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.entity.AccountLifecycleState;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
@@ -44,6 +48,8 @@ import net.firedevops.firemud.accountservice.repository.AccountAuditOutboxReposi
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
+import net.firedevops.firemud.accountservice.repository.AccountCapacityRefusalBudgetRepository;
+import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.repository.AccountEmailLoginChallengeRepository;
 import net.firedevops.firemud.accountservice.repository.AccountInitialTenantBillingOwnerRepository;
 import net.firedevops.firemud.accountservice.repository.AccountJoinOperationRepository;
@@ -52,7 +58,9 @@ import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAut
 import net.firedevops.firemud.accountservice.repository.AccountPasswordResetOperationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.repository.AccountSecurityStateOperationRepository;
+import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantCreationBootstrapOperationRepository;
+import net.firedevops.firemud.accountservice.repository.AccountTenantEntitlementOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRoleSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
@@ -66,6 +74,9 @@ import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.session.AccountTenantCreationAdmissionRepository.Admitted;
 import net.firedevops.firemud.accountservice.service.session.AccountTenantCreationIntentRepository.OriginalIntent;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
+import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
@@ -300,6 +311,298 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                 DSL.table("account_authority_generations"), DSL.field("tenant_uuid").eq(tenant)))
         .isZero();
     assertThat(actual.fetchCount(DSL.table("account_tenant_creation_completions"))).isZero();
+  }
+
+  @Test
+  void devNonpaidCompletionRejectsMismatchedSnapshotAndRollsBackAllOwnerWrites() {
+    StorageContext c = storageContext();
+    var fixture = storageFixture(c, c.account(), UUID.randomUUID(), "playable-dev");
+    var assembled = assembleStoredOwner(c, fixture, new AccountAuditOutboxRepository(c.dsl));
+    UUID operationId = fixture.intent.creationOperationId();
+    var identities = new FreshTenantIdentityAssociationRepository(c.dsl, "playable-dev");
+    var generations = new AccountAuthorityGenerationRepository(c.dsl);
+    var authorityOutbox = new AccountAuthorityOutboxRepository(c.dsl);
+    var entitlementOutbox = new AccountTenantEntitlementOutboxRepository(c.dsl);
+    var authorityEvents =
+        new AccountTenantAuthorityEventRepository(
+            c.dsl, authorityOutbox, entitlementOutbox, identities, generations);
+    var demos =
+        new AccountDemoTenantEntitlementRepository(
+            c.dsl, identities, generations, entitlementOutbox, authorityEvents);
+    var policy =
+        new AccountDevNonpaidCompletionPolicy(
+                true,
+                "playable-dev",
+                new DemoTenantEntitlementRequest.Quotas(2, 1, 1024),
+                2,
+                demos,
+                new AccountCapacityRefusalBudgetRepository(c.dsl))
+            .operation(UUID.randomUUID(), operationId);
+    assertThat(
+            assembled.dispatches.claim(
+                assembled.prepared, assembled.environment, assembled.recent, policy))
+        .isPresent();
+    String policyQuery =
+        "SELECT * FROM account_dev_nonpaid_tenant_creation_policies WHERE creation_operation_id = ?";
+    String dispatchQuery =
+        "SELECT * FROM account_tenant_creation_dispatch_intents WHERE creation_operation_id = ?";
+    var retainedPolicy = c.dsl.fetchSingle(policyQuery, operationId);
+    var retainedDispatch = c.dsl.fetchSingle(dispatchQuery, operationId);
+    int auditCount = c.dsl.fetchCount(DSL.table("account_audit_outbox"));
+
+    // The real policy provisions and validates its own durable entitlement and receipts.
+    // Inject only a bad returned snapshot identity; the real completion owner computes
+    // consistent result/audit bytes and digests from that field.
+    var mismatched = spy(policy);
+    doAnswer(
+            invocation -> {
+              var actual = (DemoTenantEntitlementSnapshot) invocation.callRealMethod();
+              assertThat(actual.snapshotIdentity()).isEqualTo(actual.eventDigest());
+              var changed = spy(actual);
+              String other = "sha256:" + "a".repeat(64);
+              if (other.equals(actual.eventDigest())) other = "sha256:" + "b".repeat(64);
+              when(changed.snapshotIdentity()).thenReturn(other);
+              return changed;
+            })
+        .when(mismatched)
+        .provision(any(), any(), any());
+    assertThatThrownBy(() ->
+            assembled.owner.completeDevNonpaid(
+                operationId,
+                assembled.terminal,
+                assembled.environment,
+                assembled.recent,
+                mismatched))
+        .satisfies(failure -> {
+          Throwable root = failure;
+          while (root.getCause() != null) root = root.getCause();
+          assertThat(root).isInstanceOf(java.sql.SQLException.class);
+          assertThat(((java.sql.SQLException) root).getSQLState()).isEqualTo("23514");
+          assertThat(root)
+              .hasMessageContaining(
+                  "Dev nonpaid completion lacks exact atomic original and policy receipts");
+        });
+    assertAtomicRows(c, 0);
+    for (String table :
+        List.of(
+            "account_dev_nonpaid_tenant_creation_completions",
+            "account_demo_tenant_entitlement_operations",
+            "account_demo_tenant_entitlements",
+            "account_capacity_origin_refusal_budget",
+            "account_recent_reauthentication_consumptions",
+            "account_tenant_creation_source_order_settlements")) {
+      assertThat(c.dsl.fetchCount(DSL.table(table))).as(table).isZero();
+    }
+    assertThat(c.dsl.fetchCount(DSL.table("account_audit_outbox"))).isEqualTo(auditCount);
+    assertThat(c.dsl.fetchSingle(policyQuery, operationId)).isEqualTo(retainedPolicy);
+    assertThat(c.dsl.fetchSingle(dispatchQuery, operationId)).isEqualTo(retainedDispatch);
+
+    // Positive control: the same original claim and unmodified owner-produced identity,
+    // without another send or a different policy.
+    var completed =
+        assembled.owner.completeDevNonpaid(
+            operationId, assembled.terminal, assembled.environment, assembled.recent, policy);
+    assertThat(completed.state()).isEqualTo(AccountTenantCreationCompletionOwner.State.COMPLETED);
+    var row =
+        c.dsl.fetchSingle(
+            """
+            SELECT completion.result_payload, completion.result_digest,
+              demo.event_digest,
+              convert_from(completion.result_payload, 'UTF8')::jsonb->>'entitlementEventDigest' AS event,
+              convert_from(completion.result_payload, 'UTF8')::jsonb->>'entitlementSnapshotIdentity' AS snapshot
+            FROM account_dev_nonpaid_tenant_creation_completions completion
+            JOIN account_demo_tenant_entitlements demo USING (tenant_uuid)
+            WHERE completion.creation_operation_id = ?
+            """,
+            operationId);
+    assertThat(row.get("result_payload", byte[].class)).isEqualTo(completed.payload());
+    assertThat(row.get("result_digest", String.class)).isEqualTo(completed.digest());
+    assertThat(row.get("event", String.class)).isEqualTo(row.get("event_digest", String.class));
+    assertThat(row.get("snapshot", String.class)).isEqualTo(row.get("event_digest", String.class));
+    assertThat(c.dsl.fetchCount(DSL.table("account_tenant_capacity_usage"))).isEqualTo(2);
+    assertThat(c.dsl.fetchCount(DSL.table("account_initial_tenant_billing_owner_operations")))
+        .isZero();
+    assertThat(c.dsl.fetchCount(DSL.table("account_recent_reauthentication_consumptions")))
+        .isEqualTo(1);
+    assertThat(c.dsl.fetchCount(DSL.table("account_tenant_creation_source_order_settlements")))
+        .isEqualTo(1);
+    assertThat(c.dsl.fetchCount(DSL.table("account_dev_nonpaid_tenant_creation_completions")))
+        .isEqualTo(1);
+    verifyDraftOperatorStorage(c, assembled.terminal.evidence(), completed.digest());
+  }
+
+  // Exercise the folded V1054 guard against the actual completed tenant above. Only the
+  // selected issuance/source observations are controlled, as in the surrounding storage fixture.
+  private static void verifyDraftOperatorStorage(
+      StorageContext c, GameTenantCreationOriginalOutcomeEvidence birth, String completionDigest) {
+    var original =
+        new DevInitialDraftCreationRequest(
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            birth.binding(),
+            birth.receipt().orElseThrow(),
+            completionDigest,
+            "Initial Draft",
+            UUID.randomUUID(),
+            "dev-tenant",
+            "two-room",
+            "Two Room");
+    var action = original.action();
+    var source =
+        controlled(
+            SourceKind.ACCOUNT, action.actorAccountId().toString(), "test controlled source");
+    seedSerializationRows(c, List.of(source));
+    byte[] authority =
+        AccountControlUiAuthority.canonical(
+            Map.of(
+                "schemaVersion", 1,
+                "accountId", action.actorAccountId().toString(),
+                "tenantId", action.tenantId().toString(),
+                "sources", List.of(Base64.getEncoder().encodeToString(source.canonicalBytes()))));
+    UUID issuance = UUID.randomUUID(), jti = UUID.randomUUID();
+    long issued = Instant.now().getEpochSecond();
+    byte[] retained = "test-only selected issuance".getBytes(StandardCharsets.UTF_8);
+    c.tx(() -> {
+      c.dsl.execute(
+          """
+          INSERT INTO account_control_ui_issuance_operations
+              (request_id, operation_id, token_jti, account_uuid, tenant_uuid, authorization_scope,
+               caller_workload, caller_context_id, request_mac_key_id, request_digest, claims_payload,
+               source_payload, bundle_payload, signer_receipt, issued_at_epoch_second,
+               expires_at_epoch_second, registry_cleanup_deadline_epoch_millis, recovery_expires_at, status)
+          VALUES (?, ?, ?, ?, ?, 'TENANT', 'spiffe://test-only/control-ui', ?, 'test-mac', ?,
+                  ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, 'PREPARED')
+          """,
+          UUID.randomUUID(),
+          issuance,
+          jti,
+          action.actorAccountId(),
+          action.tenantId(),
+          UUID.randomUUID(),
+          "c".repeat(64),
+          retained,
+          authority,
+          retained,
+          retained,
+          issued,
+          issued + 300,
+          (issued + 600) * 1000,
+          OffsetDateTime.ofInstant(Instant.ofEpochSecond(issued + 60), ZoneOffset.UTC));
+      c.dsl.execute(
+          "UPDATE account_control_ui_issuance_operations SET status = 'CANDIDATE', token_hash = ?,"
+              + " pending_registry = ?, active_registry = ? WHERE operation_id = ?",
+          AccountControlUiCoordination.digest(
+              "SHA-256", issuance.toString().getBytes(StandardCharsets.UTF_8)),
+          retained,
+          retained,
+          issuance);
+      c.dsl.execute(
+          "INSERT INTO account_control_ui_response_envelopes"
+              + " (operation_id, encrypted_response, owner_binding, recovery_expires_at)"
+              + " SELECT operation_id, ?, ?, recovery_expires_at"
+              + " FROM account_control_ui_issuance_operations WHERE operation_id = ?",
+          retained,
+          retained,
+          issuance);
+      c.dsl.execute(
+          "UPDATE account_control_ui_issuance_operations SET status = 'COMMITTED',"
+              + " pending_receipt = ?, committed_at = CURRENT_TIMESTAMP WHERE operation_id = ?",
+          retained,
+          issuance);
+      return null;
+    });
+
+    byte[] canonical = original.canonicalBytes();
+    byte[] obsolete = canonical.clone();
+    // Change only the final ASCII byte of the exact length-framed request domain.
+    assertThat(obsolete[40]).isEqualTo((byte) '2');
+    obsolete[40] = (byte) '1';
+    var obsoleteAction =
+        new DevOperatorAction(
+            action.kind(),
+            action.operatorOperationId(),
+            action.targetOperationId(),
+            action.tenantCreationOperationId(),
+            action.tenantId(),
+            action.actorAccountId(),
+            null,
+            null,
+            action.tenantCreationReceiptDigest(),
+            DevOperatorAction.sha256(obsolete));
+    assertThatThrownBy(
+            () -> insertDraftOperatorStorage(c, obsoleteAction, obsolete, jti, authority, source))
+        .satisfies(failure -> {
+          Throwable root = failure;
+          while (root.getCause() != null) root = root.getCause();
+          assertThat(root).isInstanceOf(java.sql.SQLException.class);
+          assertThat(((java.sql.SQLException) root).getSQLState()).isEqualTo("23514");
+          assertThat(root).hasMessageContaining("Developer operation lacks exact current source");
+        });
+    assertThat(c.dsl.fetchCount(DSL.table("account_dev_operator_operations"))).isZero();
+    assertThat(c.dsl.fetchCount(DSL.table("account_dev_operator_sources"))).isZero();
+
+    // Same committed tenant, issuance and original IDs, with genuine current request/action/grant
+    // bytes. The full source vector has to commit in the same SQL transaction.
+    insertDraftOperatorStorage(c, action, canonical, jti, authority, source);
+    assertThat(c.dsl.fetchCount(DSL.table("account_dev_operator_operations"))).isEqualTo(1);
+    assertThat(c.dsl.fetchCount(DSL.table("account_dev_operator_sources"))).isEqualTo(1);
+  }
+
+  private static void insertDraftOperatorStorage(
+      StorageContext c,
+      DevOperatorAction action,
+      byte[] request,
+      UUID jti,
+      byte[] authority,
+      SourceEvidence source) {
+    c.tx(() -> {
+      var grant =
+          new DevOperatorGrant(
+              action,
+              jti,
+              DevOperatorAction.sha256(authority),
+              System.currentTimeMillis() + 20_000L);
+      assertThat(
+              c.dsl.execute(
+                  """
+                  INSERT INTO account_dev_operator_operations
+                      (operator_operation_id, kind, target_operation_id, tenant_creation_operation_id,
+                       tenant_uuid, actor_account_uuid, target_account_uuid, target_version_uuid,
+                       tenant_creation_receipt_digest, request_digest, action_bytes, action_digest,
+                       canonical_request, owner_request, token_jti, authority_payload, authority_digest,
+                       valid_before_epoch_millis, grant_bytes, grant_digest)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  """,
+                  action.operatorOperationId(),
+                  action.kind().name(),
+                  action.targetOperationId(),
+                  action.tenantCreationOperationId(),
+                  action.tenantId(),
+                  action.actorAccountId(),
+                  action.targetAccountId(),
+                  action.targetVersionId(),
+                  action.tenantCreationReceiptDigest(),
+                  action.requestDigest(),
+                  action.canonicalBytes(),
+                  action.digest(),
+                  request,
+                  request,
+                  jti,
+                  authority,
+                  grant.authorityDigest(),
+                  grant.validBeforeEpochMillis(),
+                  grant.canonicalBytes(),
+                  grant.digest()))
+          .isEqualTo(1);
+      assertThat(
+              c.dsl.execute(
+                  "INSERT INTO account_dev_operator_sources (operator_operation_id, source_key, source_evidence) VALUES (?, ?, ?)",
+                  action.operatorOperationId(),
+                  source.key(),
+                  source.canonicalBytes()))
+          .isEqualTo(1);
+      return null;
+    });
   }
 
   @Test
@@ -1651,6 +1954,11 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
 
   private static StorageFixture storageFixture(
       StorageContext context, Account account, UUID creatorPartyId) {
+    return storageFixture(context, account, creatorPartyId, "test-game");
+  }
+
+  private static StorageFixture storageFixture(
+      StorageContext context, Account account, UUID creatorPartyId, String namespace) {
     UUID creationOperationId = UUID.randomUUID();
     var reauthentication =
         context.service.reauthenticate(
@@ -1664,7 +1972,7 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                         creationOperationId,
                         UUID.randomUUID(),
                         account.getAccountUuid(),
-                        "test-game",
+                        namespace,
                         "source-game",
                         "Game",
                         "controlled source-order test",

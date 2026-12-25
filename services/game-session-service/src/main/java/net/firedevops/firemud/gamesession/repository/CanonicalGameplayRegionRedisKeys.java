@@ -27,6 +27,10 @@ final class CanonicalGameplayRegionRedisKeys {
     return "tick:{" + tenantRegionTag(tenantId, gameInstanceId, regionId) + "}:meta";
   }
 
+  static String pendingMovement(UUID tenantId, UUID gameInstanceId, UUID regionId) {
+    return "tick:{" + tenantRegionTag(tenantId, gameInstanceId, regionId) + "}:pending-movement";
+  }
+
   static String sessionBinding(
       UUID tenantId, UUID gameInstanceId, UUID regionId, long runtimeEntityId) {
     if (runtimeEntityId <= 0L)

@@ -194,6 +194,15 @@ public final class AccountControlUiActorService {
         action);
   }
 
+  /** Explicit developer action owner capture; the callback owns the new durable source hold. */
+  <T> T withCurrentDevOperator(
+      String compactJwt,
+      UUID selectedTenant,
+      CapturedEnvironmentBoundary environment,
+      Function<Current, T> action) {
+    return withCurrent(compactJwt, selectedTenant, environment, action);
+  }
+
   private <T> T withCurrentScope(
       String compactJwt,
       AccountControlUiAuthority.ScopeKind scopeKind,

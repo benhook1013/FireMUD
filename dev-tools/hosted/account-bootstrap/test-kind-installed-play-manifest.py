@@ -4,6 +4,7 @@
 import importlib
 import json
 import os
+import re
 import runpy
 import socket
 import struct
@@ -2827,15 +2828,37 @@ class NativeCurrentReadDeadlineTest(unittest.TestCase):
 
 
 class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
+    def test_fenced_game_session_sql_inventory_matches_packaged_driver(self):
+        repo = Path(__file__).resolve().parents[3]
+        service = repo / "services/game-session-service/src/main"
+        driver = service / (
+            "java/net/firedevops/firemud/gamesession/repository/CanonicalGameplayMigrationDriverMain.java"
+        )
+        entries = dict(re.findall(r'Map\.entry\(\s*"([0-9.]+)",\s*"(V[^"]+\.sql)"\)', driver.read_text()))
+        scripts = (
+            list((service / "resources/db/migration").glob("V*.sql"))
+            + list((repo / "services/common-saga/src/main/resources/db/migration/saga").glob("V*.sql"))
+        )
+        self.assertCountEqual(entries.values(), [script.name for script in scripts])
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            legacy = importlib.import_module("kind_smoke_legacy_migration")
+            migrations = importlib.import_module("native_owner_migrations")
+        self.assertEqual(len(entries), legacy._EXPECTED_SQL_MIGRATIONS)
+        self.assertEqual(
+            max(entries, key=lambda value: tuple(map(int, value.split(".")))),
+            migrations._FIRST_OPEN_OWNER_TARGETS["game-session-service"][1],
+        )
+
     def test_verified_game_session_migration_reads_actual_version_before_receipt(self):
         from types import SimpleNamespace
 
         installed_smoke = Path(__file__).with_name("installed-smoke")
         with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
             migrations = importlib.import_module("native_owner_migrations")
-        targets = {"game-session-service": ("game_session_service", "1074.1")}
+        targets = {"game-session-service": ("game_session_service", "1078")}
         backing = {"podUid": "fixture-pod", "gameSessionMigration": {"fixture": "verified"}}
-        for live_version in ("1074.1", "1074"):
+        for live_version in ("1078", "1074"):
             with self.subTest(live_version=live_version):
                 tunnel = Mock()
                 tunnel.poll.return_value = None
@@ -2861,12 +2884,12 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
                     patch.object(migrations.subprocess, "Popen", return_value=nullcontext(tunnel)),
                     patch.object(migrations.subprocess, "run") as gradle,
                 ):
-                    if live_version == "1074.1":
+                    if live_version == "1078":
                         self.assertEqual("receipt", migrations.migrate_owners(
                             Path("/fixture/repo"), Path("/fixture"), targets, "receipt.json",
                         ))
                         receipt.assert_called_once_with(Path("/fixture"), "receipt.json", {
-                            "ownerMigrations": {"game-session-service": "1074.1"},
+                            "ownerMigrations": {"game-session-service": "1078"},
                             "postgresPodUid": "fixture-pod", "fresh": True,
                         })
                         self.assertEqual(events, ["pod", "timed-pod", "pod", "verified", "version", "pod"])
@@ -2893,14 +2916,14 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
         with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
             migrations = importlib.import_module("native_owner_migrations")
         receipt = {
-            "ownerMigrations": {"game-session-service": "1074.1", "world-management-service": "1077"},
+            "ownerMigrations": {"game-session-service": "1078", "world-management-service": "1078"},
             "postgresPodUid": "fixture-pod", "fresh": True,
         }
         raw = json.dumps(receipt).encode()
         digest = "sha256:" + sha256(raw).hexdigest()
         self.assertEqual(migrations.first_open_migration_bindings(raw, "fixture-pod"), [
-            {"name": "world-management-service", "version": "1077", "digest": digest},
-            {"name": "game-session-service", "version": "1074.1", "digest": digest},
+            {"name": "world-management-service", "version": "1078", "digest": digest},
+            {"name": "game-session-service", "version": "1078", "digest": digest},
         ])
         with self.assertRaisesRegex(ValueError, "differ from the installed PostgreSQL receipt"):
             migrations.first_open_migration_bindings(raw, "wrong-pod")

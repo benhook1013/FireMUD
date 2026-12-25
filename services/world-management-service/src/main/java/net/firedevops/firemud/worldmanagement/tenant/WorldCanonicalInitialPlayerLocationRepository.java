@@ -252,6 +252,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
   private final TransactionTemplate readTransaction;
   private final TransactionTemplate writeTransaction;
   private final WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository;
+  private final WorldPlayerMovementRepository movementRepository;
 
   public WorldCanonicalInitialPlayerLocationRepository(
       DSLContext dsl,
@@ -261,6 +262,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
     this.lifecycleRepository = Objects.requireNonNull(lifecycleRepository, "lifecycleRepository");
     PlatformTransactionManager manager =
         Objects.requireNonNull(transactionManager, "transactionManager");
+    movementRepository = new WorldPlayerMovementRepository(dsl, manager);
     readTransaction = new TransactionTemplate(manager);
     readTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     readTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
@@ -268,6 +270,68 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
     writeTransaction = new TransactionTemplate(manager);
     writeTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     writeTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+  }
+
+  Optional<WorldPlayerMovementRepository.CurrentLocation> readCurrentPlacedLocation(
+      RequestSelector selector) {
+    var scope =
+        new WorldPlayerMovementRepository.Scope(
+            selector.canonicalTenantId(),
+            selector.canonicalGameInstanceId(),
+            selector.playableStateNamespaceId(),
+            selector.playableStateScope());
+    return movementRepository
+        .readCurrentPlacedLocation(
+            new WorldPlayerMovementRepository.Actor(scope, selector.characterId()),
+            selector.operationId())
+        .filter(location -> location.lifecycleEpoch() == selector.activeLifecycleEpoch());
+  }
+
+  /**
+   * Reads an exact retained placement and its current same-region route in one read-only World
+   * snapshot. The original placement validated the Entity receipt before retaining its operation
+   * and immutable assignment intent digest; MOVE must not synchronously re-read Entity.
+   */
+  Optional<WorldPlayerMovementRepository.MovementRoute> readMovementRoute(
+      RequestSelector selector,
+      PreseededActorAssignmentFixturePolicySeal seal,
+      String targetNamespace,
+      String direction) {
+    Objects.requireNonNull(selector, "selector");
+    requireNoActiveTransaction("World movement route read");
+    return Optional.ofNullable(
+        readTransaction.execute(status -> {
+          requireReadOnlyRepeatableReadTransaction();
+          Record operation = readOperation(selector.operationId());
+          if (operation == null) return null;
+          Request retainedRequest = retainedRequest(operation, selector.operationId());
+          ParsedRequest parsed = parseRequest(retainedRequest);
+          selector.requireMatches(parsed);
+          requireSameFixtureSeal(parsed, seal);
+          if (!parsed.lifecycleRequest().targetNamespace().equals(targetNamespace)) {
+            throw invalidReadback("World movement placement differs from the workload namespace");
+          }
+          Result placement =
+              readInOwnerTransaction(retainedRequest)
+                  .orElseThrow(() ->
+                      invalidReadback(
+                          "Retained World initial-location operation disappeared during movement read"));
+          if (placement.outcome() != Outcome.APPLIED) return null;
+          var actor =
+              new WorldPlayerMovementRepository.Actor(
+                  new WorldPlayerMovementRepository.Scope(
+                      selector.canonicalTenantId(),
+                      selector.canonicalGameInstanceId(),
+                      selector.playableStateNamespaceId(),
+                      selector.playableStateScope()),
+                  selector.characterId());
+          return readCurrentPlacedLocation(selector)
+              .flatMap(placed ->
+                  movementRepository
+                      .readMovementRoute(actor, direction)
+                      .filter(candidate -> placed.equals(candidate.source())))
+              .orElse(null);
+        }));
   }
 
   /**
@@ -370,6 +434,24 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
                 "Initial-location region consequence requires the retained APPLIED placement");
           }
           if (parsed.fixturePlacement() != null) {
+            // The retained receipt is historical. Region evidence must also prove that
+            // this exact actor is still in the initial room in the same owner snapshot.
+            var currentRoom =
+                dsl.fetchOne(
+                    "SELECT runtime_room_instance_id FROM character_location "
+                        + "WHERE canonical_tenant_id=? AND playable_state_namespace_id=? "
+                        + "AND canonical_game_instance_id=? AND character_id=? "
+                        + "AND initial_location_operation_id=?",
+                    parsed.canonicalTenantId(),
+                    parsed.playableStateNamespaceId(),
+                    parsed.canonicalGameInstanceId(),
+                    parsed.characterId(),
+                    parsed.operationId());
+            if (currentRoom == null
+                || !required(currentRoom, "runtime_room_instance_id", Long.class)
+                    .equals(placement.runtimeRoomInstanceId())) {
+              throw invalidReadback("Current fixture actor is no longer in its initial room");
+            }
             var current =
                 lifecycleRepository
                     .readFixturePlacementTopologyInSnapshot(
@@ -1001,8 +1083,9 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
             .equals(expectedStartLocation.roomTemplateId())
         || required(location, "initial_runtime_room_instance_id", Long.class)
             != expectedRuntimeRoomInstanceId
-        || required(location, "runtime_room_instance_id", Long.class)
-            != expectedRuntimeRoomInstanceId
+        || (required(location, "row_version", Long.class) == 0
+            && required(location, "runtime_room_instance_id", Long.class)
+                != expectedRuntimeRoomInstanceId)
         || !required(location, "initial_admission_hold_id", UUID.class)
             .equals(parsed.initialAdmissionHoldId())
         || !required(location, "initial_admission_hold_fence", UUID.class)
