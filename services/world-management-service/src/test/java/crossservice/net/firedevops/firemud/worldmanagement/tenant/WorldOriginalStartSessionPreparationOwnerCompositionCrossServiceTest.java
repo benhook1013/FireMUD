@@ -58,6 +58,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -268,6 +269,7 @@ import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.DefaultTransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
@@ -362,6 +364,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   @Test
   void expiredLeaseAfterAccountAcquisitionRetainsProtectionWithoutWorldFence() throws Exception {
     compose(Refusal.EXPIRED_AFTER_ACTIVATION_PROTECTION_ACQUISITION);
+  }
+
+  /**
+   * Account's expiry read may win while this preparation is still on its way to World's storage.
+   */
+  @Test
+  void anAbortBeforeWorldRetainsTheExecutionStopsThatPreparationForGood() throws Exception {
+    compose(Refusal.ABORTED_BEFORE_WORLD_EXECUTION);
   }
 
   @Test
@@ -461,6 +471,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     NONE,
     MISMATCHED_ATTEMPT,
     EXPIRED_ATTEMPT,
+    ABORTED_BEFORE_WORLD_EXECUTION,
     CHANGED_ACTIVATION_ATTEMPT,
     EXPIRED_AFTER_ACTIVATION_PROTECTION_ACQUISITION
   }
@@ -912,11 +923,22 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                   Duration.ofSeconds(10));
           var verifier = new WorldStartSessionAccountParticipationVerifier(NAMESPACE, acquisition);
           var identity = new AtomicReference<WorldCanonicalInstanceExecutionIdentity>();
+          var abortAfterAdmission =
+              new AtomicReference<
+                  Future<WorldCanonicalInstancePreparationRepository.ExecutionOperation>>();
           WorldCanonicalInstancePreparationService.OriginalOperationCommitAuthorityVerifier fresh =
               (supplied, suppliedOperation) -> {
                 var held = verifier.verifyAndHold(supplied, suppliedOperation);
                 identity.set(held.executionIdentity());
-                return held;
+                if (refusal == Refusal.ABORTED_BEFORE_WORLD_EXECUTION) {
+                  // The lease is still live here, so only the retained abort can stop what follows.
+                  assertThat(repository.recordDurableAbort(identity.get()).state())
+                      .isEqualTo(
+                          WorldCanonicalInstancePreparationRepository.ExecutionState.ABORTED);
+                }
+                return firstWalk
+                    ? abortOnceAdmitted(held, repository, world.dsl(), abortAfterAdmission)
+                    : held;
               };
           var ownerRecovery =
               new WorldCanonicalInstanceOriginalOperationRecoveryVerifier(
@@ -1040,6 +1062,13 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                                       + "WHERE owner_attempt_id=?",
                                   claim.get().ownerAttemptId())
                               .get(0, Boolean.class));
+                } else if (firstWalk) {
+                  assertThatThrownBy(() -> activationService.resolveExpired(evidence))
+                      .isInstanceOf(
+                          WorldCanonicalInstanceActivationService.ActivationDeniedException.class)
+                      .hasMessageContaining("lease has not ended");
+                  assertThat(rows(world.dsl(), "world_canonical_instance_activation_fence"))
+                      .isEqualTo(Map.of("world_canonical_instance_activation_fence", List.of()));
                 }
                 return evidence;
               };
@@ -1151,6 +1180,33 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                   .isEqualTo(gsBefore);
               return;
             }
+            if (refusal == Refusal.ABORTED_BEFORE_WORLD_EXECUTION) {
+              for (int call = 0; call < 2; call++) {
+                assertThatThrownBy(() ->
+                        ClientCalls.blockingUnaryCall(
+                            channel,
+                            method,
+                            CallOptions.DEFAULT.withDeadlineAfter(10, TimeUnit.SECONDS),
+                            Empty.getDefaultInstance()))
+                    .isInstanceOf(StatusRuntimeException.class);
+                assertThat(result.get()).isNull();
+                assertThat(
+                        repository
+                            .readExactExecution(identity.get())
+                            .operation()
+                            .orElseThrow()
+                            .state())
+                    .isEqualTo(WorldCanonicalInstancePreparationRepository.ExecutionState.ABORTED);
+                for (String table :
+                    List.of(
+                        "world_instance",
+                        "world_canonical_instance_association",
+                        "world_canonical_instance_preparation")) {
+                  assertThat(rows(world.dsl(), table).get(table)).isEqualTo(worldBefore.get(table));
+                }
+              }
+              return;
+            }
             try {
               ClientCalls.blockingUnaryCall(
                   channel,
@@ -1180,6 +1236,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               assertThat(unlockedRecoveries)
                   .as("World's own terminal read, then the one inside Account's settlement")
                   .hasValueGreaterThanOrEqualTo(2);
+              assertThat(abortAfterAdmission.get().get(20, TimeUnit.SECONDS).state())
+                  .as("an abort that arrives after admission waits and finds the commit")
+                  .isEqualTo(WorldCanonicalInstancePreparationRepository.ExecutionState.COMMITTED);
               assertThat(rows(world.dsl(), "world_runtime_required_owner_snapshot"))
                   .isEqualTo(Map.of("world_runtime_required_owner_snapshot", List.of()));
               assertThat(
@@ -1588,6 +1647,18 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                           issuer.sourceDsl(),
                           activationAccountBefore.keySet().toArray(String[]::new)))
                   .isEqualTo(accountAfterDenial);
+
+              // Account's expiry read ends the step; the delayed activation can then only read
+              // that.
+              var expired = activationService.resolveExpired(acquired);
+              assertThat(expired.outcome())
+                  .isEqualTo(WorldCanonicalInstanceActivation.Outcome.ABORTED);
+              assertThat(activationService.resolveExpired(acquired).canonicalBytes())
+                  .containsExactly(expired.canonicalBytes());
+              assertThat(protectedActivationService.activate(activationInput).canonicalBytes())
+                  .containsExactly(expired.canonicalBytes());
+              assertThat(lifecycleRepository.read(lifecycleReadRequest).orElseThrow())
+                  .satisfies(kept -> assertThat(kept.lifecycleStatus()).isEqualTo("PREPARING"));
               return;
             }
 
@@ -1825,6 +1896,27 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             }
             assertThat(activationSettlement.terminal().canonicalBytes())
                 .containsExactly(activationTerminal.canonicalBytes());
+            // A lost settlement reply is repeated under a new request ID.
+            assertThat(
+                    worldProtectionSettlement
+                        .settle(
+                            new AccountStartSessionActivationProtectionSettlementInput(
+                                NAMESPACE,
+                                UUID.randomUUID(),
+                                activationTerminal
+                                    .accountProtectionEvidence()
+                                    .accountProtectionId(),
+                                activationTerminal
+                                    .accountProtectionEvidence()
+                                    .accountProtectionFence()))
+                        .terminal()
+                        .canonicalBytes())
+                .containsExactly(activationTerminal.canonicalBytes());
+            assertThat(
+                    activationService
+                        .resolveExpired(activationTerminal.accountProtectionEvidence())
+                        .canonicalBytes())
+                .containsExactly(activationTerminal.canonicalBytes());
             byte[] accountTerminalBytes =
                 issuer
                     .sourceDsl()
@@ -1977,6 +2069,57 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         identity.holdId(),
         identity.holdFence(),
         identity.holdBindingDigest());
+  }
+
+  /** Starts an abort once World has admitted the preparation, and lets it queue on that lock. */
+  private static WorldCanonicalInstancePreparationService.HeldCommitAuthority abortOnceAdmitted(
+      WorldCanonicalInstancePreparationService.HeldCommitAuthority held,
+      WorldCanonicalInstancePreparationRepository repository,
+      DSLContext world,
+      AtomicReference<Future<WorldCanonicalInstancePreparationRepository.ExecutionOperation>>
+          abort) {
+    var identity = held.executionIdentity();
+    return new WorldCanonicalInstancePreparationService.HeldCommitAuthority() {
+      @Override
+      public void requireHeld() {
+        held.requireHeld();
+        if (abort.get() != null
+            || !TransactionSynchronizationManager.isActualTransactionActive()
+            || !world.fetchExists(
+                world
+                    .selectOne()
+                    .from("world_canonical_instance_execution")
+                    .where(
+                        "canonical_game_instance_id=? AND operation_state='EXECUTING'",
+                        identity.canonicalGameInstanceId()))) {
+          return;
+        }
+        abort.set(CompletableFuture.supplyAsync(() -> repository.recordDurableAbort(identity)));
+        // Read on this transaction's own connection. pg_stat_activity is fixed for the life of a
+        // transaction; pg_locks is not.
+        await()
+            .pollInSameThread()
+            .atMost(Duration.ofSeconds(5))
+            .until(() ->
+                world
+                        .fetchSingle(
+                            "SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted"
+                                + " AND pg_backend_pid()=ANY(pg_blocking_pids(pid))")
+                        .get(0, Long.class)
+                    == 1L);
+        assertThat(abort.get().isDone()).isFalse();
+      }
+
+      @Override
+      public WorldCanonicalInstanceExecutionIdentity executionIdentity() {
+        return identity;
+      }
+
+      @Override
+      public void close() {
+        held.close();
+      }
+    };
   }
 
   private static void exerciseCanonicalInitialAdmissionHold(

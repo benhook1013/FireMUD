@@ -13,6 +13,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -51,6 +52,33 @@ class WorldCanonicalInstancePreparationPreflightTest {
     order.verify(repository).hasRetainedCommittedCandidate(input, operation);
     order.verify(registry).preflightLaunchOwners(instanceId);
     verifyNoInteractions(verifier);
+  }
+
+  @Test
+  void expiryResolutionChangesNothingWhileTheOriginalLeaseIsLive() {
+    var identity = mock(WorldCanonicalInstanceExecutionIdentity.class);
+    var expiry = Instant.parse("2026-12-25T00:00:00Z");
+    when(identity.hasOriginalAttemptEvidence()).thenReturn(true);
+    when(identity.originalGameSessionLeaseExpiresAt()).thenReturn(expiry);
+    when(repository.readExactExecution(identity))
+        .thenReturn(
+            new WorldCanonicalInstancePreparationRepository.ExecutionLookup(
+                Optional.empty(), true));
+    var service =
+        new WorldCanonicalInstancePreparationService(
+            repository,
+            mock(WorldCanonicalInstancePreparationService.CommitAuthorityVerifier.class),
+            ignored -> {});
+
+    assertThatThrownBy(() -> service.resolveExpired(identity))
+        .isInstanceOf(WorldCanonicalInstancePreparationService.PreparationDeniedException.class)
+        .hasMessageContaining("lease has not ended");
+    verify(repository, never()).recordDurableAbort(any());
+
+    when(repository.databaseTimeReached(expiry)).thenReturn(true);
+    assertThatThrownBy(() -> service.resolveExpired(identity))
+        .hasMessageContaining("no exact terminal");
+    verify(repository).recordDurableAbort(identity);
   }
 
   @Test
