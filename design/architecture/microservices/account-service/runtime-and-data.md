@@ -42,12 +42,17 @@ A launch can also end partway, after Account took its World participation or act
 
 One case stays held: World's instance is `ACTIVE`, but the original attempt ended before Account protected the first admission. The launch did take effect in World, so nobody may call it not applied, and an ended attempt cannot open it to players. Repeating the launch call finishes it only while the original attempt is live. After that the hold needs manual reconciliation.
 
-These holds make the first walk roll-forward-only. An older version has neither the sweep nor the targets' permanent answers, and before v1 old and new versions never share a database ([ADR 0185](../../decisions/adr-0185-no-data-carry-over-before-v1.md)). Fix a bad version by deploying a newer one, whose sweep settles what is still held; going back means a reset behind that decision's safety gate. The sweep also stops when the first walk is switched off. Before that, end creator access while the first walk stays on, and wait until this returns 0. Then switch it off and run it again once every Account pod that served the first walk has stopped, because only then can no request still in flight add a hold. If it is not 0, the first walk must go back on until the sweep has settled it. The two cases on this page that stay held, an `ACTIVE` World instance without Account's admission protection and an `UNRESOLVED` operation, never reach 0 this way: they need manual reconciliation or a new installation.
+These holds make the first walk roll-forward-only. An older version has neither the sweep nor the targets' permanent answers, and before v1 old and new versions never share a database ([ADR 0185](../../decisions/adr-0185-no-data-carry-over-before-v1.md)). Fix a bad version by deploying a newer one, whose sweep settles what is still held; going back means a reset behind that decision's safety gate. The sweep also stops when the first walk is switched off. Before that, end creator access while the first walk stays on, and wait until this returns 0. It counts unsettled developer operations, Draft commits and publications. The sweep settles only the first kind, so the creator repeats an interrupted commit or publication before their access ends. Then switch it off and run it again once every Account pod that served the first walk has stopped, because only then can no request still in flight add a hold. If it is not 0, the first walk must go back on until everything it counts has settled. The two cases on this page that stay held, an `ACTIVE` World instance without Account's admission protection and an `UNRESOLVED` operation, never reach 0 this way: they need manual reconciliation or a new installation.
 
 ```sql
-SELECT count(*) FROM account_dev_operator_operations held
- WHERE NOT EXISTS (SELECT 1 FROM account_dev_operator_settlements settled
-                    WHERE settled.operator_operation_id = held.operator_operation_id);
+SELECT (SELECT count(*) FROM account_dev_operator_operations held
+         WHERE NOT EXISTS (SELECT 1 FROM account_dev_operator_settlements settled
+                            WHERE settled.operator_operation_id = held.operator_operation_id))
+     + (SELECT count(*) FROM account_draft_authorization_fences draft
+         WHERE NOT account_draft_authorization_is_settled(draft.operation_id))
+     + (SELECT count(*) FROM account_selected_publication_authorizations publication
+         WHERE NOT EXISTS (SELECT 1 FROM account_selected_publication_settlements settled
+                            WHERE settled.operation_id = publication.operation_id));
 ```
 
 Known limit of this `playable-dev` path: if the creator's authority changes after Account reserves an operation but before its commit order is claimed, that operation stays `UNRESOLVED` and holds its sources. There is no release tool; recovery is a new `playable-dev` installation.
