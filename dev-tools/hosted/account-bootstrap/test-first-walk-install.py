@@ -787,6 +787,7 @@ class FakeInstallCluster:
     def __init__(self, folder, events, before_change):
         self.folder, self.events, self._before = folder, events, before_change
         self.target, self.attempted, self.databases, self.lost = None, set(), False, set()
+        self.ended, self.world_active = set(), False
         self.scope = None
 
     def apply(self, objects):
@@ -829,8 +830,10 @@ class FakeInstallCluster:
             self.events.append("stop " + name)
 
     def sql(self, _database, statement):
+        if "FROM world_instance" in statement:
+            return str(int(self.world_active))
         if "start_session_operator_attempt" in statement:
-            for state_name, operations in (("LOST", self.lost), ("PENDING", self.attempted)):
+            for state_name, operations in (("LOST", self.lost), ("ENDED", self.ended), ("PENDING", self.attempted)):
                 if any(f"'first-walk-launch-{value}'" in statement for value in operations):
                     return state_name
             return ""
@@ -1159,6 +1162,26 @@ class InstallOrderTest(unittest.TestCase):
         self.run_tool(new_launch=True)
         self.assertNotEqual(self.operators.launched, lost)
         self.assertEqual(self.operators.claimed, self.operators.launched)
+
+    def test_a_launch_that_ran_out_of_time_is_a_named_stop(self):
+        original = self.bind
+
+        def failing(tool=None):
+            result = original(tool)
+            self.operators.fail_after = "launch"
+            return result
+
+        self.bind = failing
+        with self.assertRaises(state.OutcomeUnknown):
+            self.run_tool()
+        ended = self.operators.launched
+        self.cluster.ended = {ended}
+        for active, name in ((False, "LAUNCH_ENDED"), (True, "LAUNCH_HELD")):
+            self.cluster.world_active = active
+            with self.assertRaisesRegex(RuntimeError, name):
+                self.run_tool()
+            # The same launch is repeated; a new one never starts beside it.
+            self.assertEqual((self.operators.launched, self.events.count("claim")), (ended, 1))
 
     def test_terms_are_shown_and_must_be_accepted(self):
         shown = []

@@ -335,7 +335,19 @@ class FirstWalkInstall:
                                          self.journal.receipt("publish"))
                 self.journal.set_operation("launch-claimed", operation)
                 self.operators.claim_launch(self._receipt(), operation, request)
-        return self.operators.launch(operation)
+        try:
+            return self.operators.launch(operation)
+        except OutcomeUnknown:
+            if owners.launch_state(self.cluster, operation) != "ENDED":
+                raise
+            if owners.launch_is_active(self.cluster, operation):
+                raise RuntimeError(
+                    "LAUNCH_HELD: World's game is running, but the launch ran out of time before players were let in. "
+                    "Run the same command once more in case a service was briefly unavailable. If this appears again, "
+                    "no retry can finish the launch and it needs a person to settle it. Keep the cluster") from None
+            raise RuntimeError(
+                "LAUNCH_ENDED: the launch ran out of time before World started the game. Account is settling it. Wait "
+                "a few minutes and run the same command again: once it is settled, a new launch follows by itself") from None
 
     def step_issuer(self):
         """The launch call opened the pointer and the issuer. Confirm both from Game Session's own rows."""

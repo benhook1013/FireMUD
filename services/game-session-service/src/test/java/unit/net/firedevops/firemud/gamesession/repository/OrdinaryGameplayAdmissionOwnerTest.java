@@ -133,6 +133,37 @@ class OrdinaryGameplayAdmissionOwnerTest {
       when(target.playableStateScope()).thenReturn("SHARED");
     }
 
+    /** Fills in the selected target and returns World's exact expectation of it. */
+    PreseededActorAssignmentExpectedTarget selectTarget() {
+      UUID tenant = UUID.randomUUID(),
+          realm = UUID.randomUUID(),
+          game = UUID.randomUUID(),
+          version = UUID.randomUUID(),
+          namespace = UUID.randomUUID();
+      when(target.canonicalTenantId()).thenReturn(tenant);
+      when(target.realmId()).thenReturn(realm);
+      when(target.worldSlug()).thenReturn("two-room");
+      when(target.realmSlug()).thenReturn("public");
+      when(target.canonicalGameInstanceId()).thenReturn(game);
+      when(target.catalogRevision()).thenReturn(4L);
+      when(target.canonicalVersionId()).thenReturn(version);
+      when(target.playableStateNamespaceId()).thenReturn(namespace);
+      when(target.activeWorldEpoch()).thenReturn(7L);
+      return PreseededActorAssignmentExpectedTarget.newBuilder()
+          .setCanonicalTenantUuid(tenant.toString())
+          .setRealmUuid(realm.toString())
+          .setWorldSlug("two-room")
+          .setRealmSlug("public")
+          .setGameInstanceId(game.toString())
+          .setCatalogRevision(4L)
+          .setCanonicalVersionUuid(version.toString())
+          .setFrozenPolicyDigest("a".repeat(64))
+          .setPlayableStateNamespaceUuid(namespace.toString())
+          .setPublishedReleaseBundleRef("retained-release")
+          .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+          .build();
+    }
+
     OrdinaryGameplayAdmissionOwner owner(OrdinaryGameplayAdmissionOwner.PreparationOwner prepare) {
       return new OrdinaryGameplayAdmissionOwner(
           prepare,
@@ -719,35 +750,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
   @Test
   void ordinaryPreseededPlacementRequiresExactSchemaOneAssignmentAndSelectedTarget() {
     var f = new Fixture();
-    UUID tenant = UUID.randomUUID(),
-        realm = UUID.randomUUID(),
-        game = UUID.randomUUID(),
-        version = UUID.randomUUID(),
-        namespace = UUID.randomUUID(),
-        assignment = UUID.randomUUID();
-    when(f.target.canonicalTenantId()).thenReturn(tenant);
-    when(f.target.realmId()).thenReturn(realm);
-    when(f.target.worldSlug()).thenReturn("two-room");
-    when(f.target.realmSlug()).thenReturn("public");
-    when(f.target.canonicalGameInstanceId()).thenReturn(game);
-    when(f.target.catalogRevision()).thenReturn(4L);
-    when(f.target.canonicalVersionId()).thenReturn(version);
-    when(f.target.playableStateNamespaceId()).thenReturn(namespace);
-    when(f.target.activeWorldEpoch()).thenReturn(7L);
-    var expected =
-        PreseededActorAssignmentExpectedTarget.newBuilder()
-            .setCanonicalTenantUuid(tenant.toString())
-            .setRealmUuid(realm.toString())
-            .setWorldSlug("two-room")
-            .setRealmSlug("public")
-            .setGameInstanceId(game.toString())
-            .setCatalogRevision(4L)
-            .setCanonicalVersionUuid(version.toString())
-            .setFrozenPolicyDigest("a".repeat(64))
-            .setPlayableStateNamespaceUuid(namespace.toString())
-            .setPublishedReleaseBundleRef("retained-release")
-            .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
-            .build();
+    UUID assignment = UUID.randomUUID();
+    var expected = f.selectTarget();
     var placement =
         CanonicalInitialPlayerLocationRequest.newBuilder()
             .setSchemaVersion(1)
@@ -885,11 +889,14 @@ class OrdinaryGameplayAdmissionOwnerTest {
       var character = UUID.randomUUID();
       var placement =
           CanonicalInitialPlayerLocationRequest.newBuilder()
-              .setSchemaVersion(2)
+              .setSchemaVersion(1)
+              .setPlacementOperationUuid(UUID.randomUUID().toString())
               .setCanonicalAccountUuid(f.account.toString())
-              .setCharacterUuid(character.toString());
-      placement.getPlayerCreatedOriginBuilder();
-      placement.getExpectedTargetBuilder().setPublishedReleaseBundleRef("controlled-release");
+              .setCharacterUuid(character.toString())
+              .setAssignmentUuid(UUID.randomUUID().toString())
+              .setAssignmentIntentDigest("b".repeat(64))
+              .setExpectedTarget(f.selectTarget())
+              .setActiveLifecycleEpoch(7L);
       var source = mock(CanonicalGameplayRegionRuntimeStatusRepository.Source.class);
       var status = mock(CanonicalGameplayRegionRuntimeStatus.class);
       when(candidate.tenantId()).thenReturn(UUID.randomUUID());

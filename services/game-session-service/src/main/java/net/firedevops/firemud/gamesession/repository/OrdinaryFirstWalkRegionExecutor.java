@@ -178,9 +178,10 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
     var owner = ledger.owner();
     Batch active = ledger.snapshot().active();
     if (active != null) {
-      if (active.state() != State.PREPARED) {
+      boolean ours = active.matches(owner);
+      if (active.state() != State.PREPARED && !(ours && receiving.unsent(active))) {
         recovery.recoverCurrent(serving, serving.movementDeadline());
-      } else if (active.matches(owner)) {
+      } else if (ours) {
         var selected = active.command();
         execute(
             commands

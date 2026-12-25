@@ -290,15 +290,26 @@ def launch_state(cluster, operation):
 
     A row without Account's redemption can launch nothing once its lease is over: that is LOST. A launch that
     Game Session refused for good can never run either and holds nothing, so a new operation may follow it.
+    ENDED means that the lease of a redeemed launch is over and no receipt was retained.
     """
     return cluster.sql("game_session_service", (
         "SELECT CASE WHEN EXISTS (SELECT 1 FROM game_session_refused_first_walk_launch "
         f"WHERE operator_operation_id='{exact_uuid(operation)}') THEN 'UNUSED' "
-        "WHEN account_redemption_projection IS NOT NULL THEN 'REDEEMED' "
+        "WHEN account_redemption_projection IS NOT NULL THEN CASE WHEN lease_expires_at > clock_timestamp() "
+        "OR EXISTS (SELECT 1 FROM game_session_ordinary_first_walk_launch "
+        f"WHERE operator_operation_id='{exact_uuid(operation)}' AND receipt_bytes IS NOT NULL) "
+        "THEN 'REDEEMED' ELSE 'ENDED' END "
         "WHEN lease_expires_at > clock_timestamp() THEN 'PENDING' ELSE 'LOST' END "
         "FROM game_session_start_session_operator_attempt "
         f"WHERE target_namespace='{layout.NAMESPACE}' "
         f"AND control_plane_request_id='first-walk-launch-{exact_uuid(operation)}';")) or "UNUSED"
+
+
+def launch_is_active(cluster, operation):
+    """Whether World made this launch's game ACTIVE. Then nobody may call the launch not applied."""
+    return cluster.sql("world_management_service", (
+        "SELECT count(*) FROM world_instance WHERE status='ACTIVE' "
+        f"AND control_plane_request_id='first-walk-launch-{exact_uuid(operation)}';")) != "0"
 
 
 def read_published_release(cluster, initial, commit_operation):

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -170,6 +171,29 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
       assertThatThrownBy(() -> owner.move(admission, target, move("north"), () -> true))
           .hasStackTraceContaining("exact active original NEW final receipt");
     }
+  }
+
+  /** World fails briefly after the move is durably staged and before anything was sent. */
+  @Test
+  void aBriefFailureBeforeTheSendDoesNotHoldTheRegion() {
+    var failing = new java.util.concurrent.atomic.AtomicInteger(1);
+    doAnswer(
+            call -> {
+              if (failing.getAndDecrement() > 0) {
+                throw new IllegalStateException("World is briefly unavailable");
+              }
+              RetainedMove move = call.getArgument(0);
+              return Optional.ofNullable(worldReceipts.get(move.root().effectId()));
+            })
+        .when(world)
+        .readReceipt(any(), any());
+    var command = queue("move north");
+    try (var executor = executor(regionBinding.installation(), () -> {})) {
+      executor.start();
+      awaitOutcome(command, "APPLIED");
+    }
+    assertThat(failing.get()).isNotPositive();
+    verify(world, times(1)).commit(any(), any());
   }
 
   @Test

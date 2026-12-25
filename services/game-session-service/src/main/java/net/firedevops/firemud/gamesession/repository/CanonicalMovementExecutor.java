@@ -3,6 +3,8 @@ package net.firedevops.firemud.gamesession.repository;
 import java.math.BigInteger;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
@@ -24,6 +26,12 @@ import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
 /** Executes a frozen MOVE for an admitted actor on the current region executor. */
 final class CanonicalMovementExecutor {
   private final CanonicalMovementRootRepository roots;
+
+  /**
+   * Batches this process staged and has not yet tried to send. Only memory proves that, so another
+   * process, or this one after a restart, never finds its batch here.
+   */
+  private final Set<Batch> unsent = ConcurrentHashMap.newKeySet();
 
   CanonicalMovementExecutor(CanonicalMovementRootRepository roots) {
     this.roots = Objects.requireNonNull(roots, "roots");
@@ -125,8 +133,10 @@ final class CanonicalMovementExecutor {
   }
 
   /**
-   * Ordinary work uses one durable batch/root and its exact physical projection. Only this call's
-   * actual PREPARED-to-STAGED transition permits a new send. A retained STAGED batch is read-only
+   * Ordinary work uses one durable batch/root and its exact physical projection. Only this
+   * process's own PREPARED-to-STAGED transition permits a send, and only once: {@code dispatch}
+   * must call {@link #claimSend} immediately before it calls World. A failure between staging and
+   * that claim leaves the send to the next call. Any other retained STAGED batch is read-only
    * reconciliation, including same-fence retry after an ambiguous send.
    */
   WorldReceipt executeOrdinaryAdmitted(
@@ -249,7 +259,6 @@ final class CanonicalMovementExecutor {
             .orElseThrow(CanonicalMovementExecutor::unavailable);
     if (!plan.equals(move.plan())) throw unavailable();
     requireExactRoot(batch, move);
-    boolean newDispatch = false;
     if (batch.state() == State.PREPARED) {
       if (!batch.matches(owner)) throw unavailable();
       var projected = installation.observeMovementLedger(batches, Phase.STAGE, batch, deadline);
@@ -258,11 +267,14 @@ final class CanonicalMovementExecutor {
         throw unavailable();
       }
       Batch prepared = batch;
+      // Recorded first, because the transition can commit and still lose its answer.
+      var expected = stagedFrom(prepared);
+      unsent.add(expected);
       var staged =
           installation.withMovementBudget(
               deadline, budget -> batches.forBudget(budget).markStaged(owner, prepared));
       batch = staged.batch();
-      newDispatch = staged.advanced();
+      if (!staged.advanced()) unsent.remove(expected);
     }
     checked = installation.observeMovementLedger(batches, Phase.READ, deadline);
     if (!owner.equals(checked.owner())) throw unavailable();
@@ -270,7 +282,7 @@ final class CanonicalMovementExecutor {
     requireLiveDeadline(deadline);
     var receipt = world.readReceipt(move, deadline);
     if (receipt.isEmpty()) {
-      if (!newDispatch) throw unavailable();
+      if (!unsent.contains(batch)) throw unavailable();
       checked = installation.observeMovementLedger(batches, Phase.READ, deadline);
       checked.requireDispatch(batch, move);
       requireLiveDeadline(deadline);
@@ -279,6 +291,7 @@ final class CanonicalMovementExecutor {
     checked = installation.observeMovementLedger(batches, Phase.READ, deadline);
     if (!owner.equals(checked.owner())) throw unavailable();
     checked.requireSameActive(batch);
+    unsent.remove(batch);
     // Root + command outcome + batch + watermark commit under one durable owner transaction.
     Batch toCommit = batch;
     WorldReceipt exactReceipt = receipt.orElseThrow();
@@ -298,6 +311,29 @@ final class CanonicalMovementExecutor {
           return null;
         });
     return receipt.orElseThrow();
+  }
+
+  /** Whether this process staged this exact batch and has not yet tried to send it. */
+  boolean unsent(Batch batch) {
+    return unsent.contains(batch);
+  }
+
+  /** Uses up the one send of this batch. Call World next, and never again after it. */
+  void claimSend(Batch batch) {
+    if (!unsent.remove(batch)) throw unavailable();
+  }
+
+  private static Batch stagedFrom(Batch prepared) {
+    return new Batch(
+        prepared.batchId(),
+        prepared.tickId(),
+        prepared.originalFence(),
+        prepared.originalTokenCorrelation(),
+        prepared.effectId(),
+        prepared.requestDigest(),
+        prepared.command(),
+        State.STAGED,
+        prepared.cleared());
   }
 
   private static void requireExactRoot(Batch batch, RetainedMove move) {
