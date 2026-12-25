@@ -325,7 +325,7 @@ Readiness for this mode is the separate `firstWalk` health indicator. It means t
 
 The [first-walk install tool](../../../dev-tools/hosted/account-bootstrap/first-walk/README.md) owns the order of the installation steps.
 
-An installation moves to another version with that tool's `update`, which keeps the world. Within one world, Flyway migrations may only be added after the last applied one; Game Session's Redis scripts, the Coordination Redis version and PostgreSQL's major version stay as they are. A version that breaks one of these is refused before anything changes, and needs a new world. The update copies the stopped data first and restores it, with the old version, if the new version can't let the same players in at the same places. That copy protects one update; it is not a backup.
+An installation moves to another version with that tool's `update`, which keeps the world. Within one world, Flyway migrations may only be added after the last applied one; Game Session's Redis scripts, Coordination Redis's version and configuration and PostgreSQL's major version stay as they are. A version that breaks one of these is refused before anything changes, and needs a new world. The update copies the stopped data first and restores it, with the old version, if the new version can't let the same players in at the same places. That copy protects one update; it is not a backup.
 
 ## PR Preview Environment
 

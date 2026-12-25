@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from base64 import b64encode
 from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
@@ -112,6 +113,11 @@ SCRIPTS = {"installedScript": {"scriptSha256": "1"}}
 ROW = {(1,): {"description": "one", "checksum": 1}}
 
 
+def redis_files(users):
+    return {name: b64encode(content.encode()).decode() for name, content in (
+        ("redis.conf", "maxmemory 1"), ("users.acl", users))}
+
+
 class FakeCluster:
     """Holds the data and the version as one value, so that putting back is visible."""
 
@@ -130,6 +136,9 @@ class FakeCluster:
     def find(self, kind, name):
         if name == "new":
             return None
+        if name == "redis-coord-tls":
+            users = f"user coord_ops_ro one\nuser gamesession_coord_app {self.version}\n"
+            return {"kind": "Secret", "metadata": {"name": name, "uid": "u"}, "immutable": True, "data": redis_files(users)}
         return {"kind": "Deployment" if kind == "deployment" else "Secret",
                 "metadata": {"name": name, "uid": "u", "resourceVersion": "1", "annotations": {
                     "deployment.kubernetes.io/revision": "3"}},
@@ -192,7 +201,7 @@ class FakeTool:
         self.registration = registrations.Registration(self.cluster, None, self.journal)
         self.operators = SimpleNamespace(read_registration=lambda: {
             "artifact": json.dumps({"issuerCohort": {**SCRIPTS, "other": 1}})})
-        self.redis, self.fails, self.no_key = "redis@1", None, False
+        self.redis, self.fails, self.no_key, self.observer = "redis@1", None, False, "one"
         self.journal.finish("images", self.images(OLD))
 
     def out(self, line):
@@ -215,6 +224,9 @@ class FakeTool:
             raise KeyError("coord/new")
         secrets = [{"kind": "Secret", "metadata": {"name": name}, "immutable": True, "data": {"key": value}}
                    for name, value in (("same", OLD), ("changed", NEW))]
+        users = f"user coord_ops_ro {self.observer}\nuser gamesession_coord_app {NEW}\n"
+        secrets.append({"kind": "Secret", "metadata": {"name": "redis-coord-tls"}, "immutable": True,
+                        "data": redis_files(users)})
         return [*secrets, *({"kind": kind, "metadata": {"name": name}} for kind, name in (
             ("PersistentVolume", "v"), ("Deployment", layout.WORLD), ("ConfigMap", "new")))]
 
@@ -226,7 +238,8 @@ class FakeTool:
     def apply_objects(self, _objects, *, force):
         assert force
         assert not self.cluster.running and self.cluster.copy == "old data"
-        assert [line for line in self.events if "delete" in line] == ["delete secret changed"]
+        assert [line for line in self.events if "delete" in line] == [
+            "delete secret changed", "delete secret redis-coord-tls"]
         self.cluster.version = NEW
 
     def stop_services(self):
@@ -288,6 +301,7 @@ class UpdateTest(unittest.TestCase):
             ("no longer exists", self.packaged.clear), ("Kubernetes refuses", lambda: setattr(self.tool.cluster, "refuse", True)),
             ("Coordination Redis", lambda: setattr(self.tool, "redis", "redis@2")),
             ("PostgreSQL 20", lambda: setattr(self.tool, "postgres", "20")), ("Redis scripts", scripts),
+            ("other settings", lambda: setattr(self.tool, "observer", "two")),
             ("needs a key", lambda: setattr(self.tool, "no_key", True)),
         ):
             with self.subTest(words):
@@ -319,8 +333,8 @@ class UpdateTest(unittest.TestCase):
                 cluster = self.tool.cluster
                 self.assertEqual((self.head(), cluster.version, cluster.data, cluster.copy, cluster.running),
                                  (OLD, OLD, "old data", None, True))
-                self.assertEqual(self.tool.events[self.tool.events.index("apply old") - 2:][:2],
-                                 ["delete configmap new", "delete secret changed"])
+                self.assertEqual(self.tool.events[self.tool.events.index("apply old") - 3:][:3],
+                                 ["delete configmap new", "delete secret changed", "delete secret redis-coord-tls"])
                 # The old version's own tool registers it again.
                 self.assertIsNone(self.tool.journal.registration)
                 self.assertEqual(self.tool.journal.state("update"), "DONE")
@@ -395,12 +409,13 @@ class CopyTest(unittest.TestCase):
             self.assertTrue(cluster.data_can_be_copied())
             self.assertFalse(cluster.has_copy())
             cluster.copy_data()
-            before = [(data / name).stat().st_ino for name in layout.BACKING]
+            before = [(data / name / "deep").stat().st_ino for name in layout.BACKING]
             for name in layout.BACKING:
                 (data / name / "deep/.hidden").write_text("new", encoding="ascii")
-                (data / name / "extra").touch()
+                (data / name / "extra one/two").mkdir(parents=True)
+                (data / name / "extra one/two/file").touch()
             cluster.copy_back()
-            self.assertEqual([(data / name).stat().st_ino for name in layout.BACKING], before)
+            self.assertEqual([(data / name / "deep").stat().st_ino for name in layout.BACKING], before)
             for name in layout.BACKING:
                 self.assertEqual([path.name for path in (data / name).iterdir()], ["deep"])
                 self.assertEqual((data / name / "deep/.hidden").read_text(encoding="ascii"), "old")

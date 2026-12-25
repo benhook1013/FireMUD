@@ -7,6 +7,7 @@ same characters in the same rooms, the copy and the old version are put back.
 
 import copy
 import json
+from base64 import b64decode
 
 import first_walk_layout as layout
 from first_walk_proof import still_there
@@ -16,6 +17,7 @@ from kind_native_backing import require, write_private
 
 STEP = "update"
 _BEFORE = "update-before.json"
+_STORES = {f"{name}-tls" for name in layout.REDIS if name != "redis-cache"}
 # Kubernetes never lets these change, and the update never needs them to.
 _FIXED = {"Namespace", "PersistentVolume", "PersistentVolumeClaim", "StorageClass"}
 _SERVER_FIELDS = ("creationTimestamp", "generation", "managedFields", "resourceVersion", "selfLink", "uid")
@@ -52,7 +54,7 @@ def update(tool, release):
         raise NeedsNewWorld("This version needs a key or password that an installation gets only when it is made."
                             " Nothing was changed") from None
     replaced = _replaced(tool.cluster, objects)
-    _require_same_world(tool, before, images, [row for row in objects if _name(row) not in replaced])
+    _require_same_world(tool, before, images, objects, replaced)
     require(tool.cluster.data_can_be_copied(), "The node has too little free disk space for a copy of the data")
     where = positions(tool.cluster)
     _write_before(tool, objects, replaced)
@@ -86,6 +88,16 @@ def update(tool, release):
     return True
 
 
+def _store_settings(cluster, objects):
+    """Whether the configuration or the observer's login changes. The services' own logins may change."""
+    def settings(data):
+        users = b64decode(data["users.acl"]).decode("ascii").splitlines()
+        return b64decode(data["redis.conf"]), [line for line in users if line.startswith("user coord_ops_ro ")]
+
+    return any(settings(row["data"]) != settings(cluster.find("secret", row["metadata"]["name"])["data"])
+               for row in objects if row["kind"] == "Secret" and row["metadata"]["name"] in _STORES)
+
+
 def _name(row):
     return [row["kind"].lower(), row["metadata"]["name"]]
 
@@ -110,7 +122,7 @@ def _references(images):
     return {images["driver"], images["materializer"], *images["workloads"].values()}
 
 
-def _require_same_world(tool, before, images, objects):
+def _require_same_world(tool, before, images, objects, replaced):
     """Everything that would make the new version refuse, or lose, what is installed here."""
     reasons = []
     for service, database in layout.DATABASES.items():
@@ -122,6 +134,8 @@ def _require_same_world(tool, before, images, objects):
             tool.out(f"update: {service} brings {', '.join(added)}")
     if images["workloads"]["redis-coord"] != before["workloads"]["redis-coord"]:
         reasons.append("Coordination Redis has another version, and Account's evidence covers only the installed one")
+    if _store_settings(tool.cluster, objects):
+        reasons.append("Coordination Redis has other settings, and Game Session knows its store by them")
     major = tool.postgres_major()
     installed = tool.cluster.exec("postgres", "sh", "-c", 'cat "$PGDATA/PG_VERSION"').strip()
     if major != installed:
@@ -133,7 +147,7 @@ def _require_same_world(tool, before, images, objects):
         reasons.append("Game Session's Redis scripts changed, and the world was launched with the old ones")
     if not reasons:
         try:
-            tool.cluster.apply(objects, only_try=True)
+            tool.cluster.apply([row for row in objects if _name(row) not in replaced], only_try=True)
         except RuntimeError:
             reasons.append("Kubernetes refuses the new manifests on the installed objects")
     if reasons:
