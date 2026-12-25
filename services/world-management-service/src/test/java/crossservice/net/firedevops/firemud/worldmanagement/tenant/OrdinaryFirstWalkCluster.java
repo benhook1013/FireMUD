@@ -901,6 +901,10 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
       }
     }
     if (failure != null) throw failure;
+    // The next cluster is another installation on new databases, so it also needs an empty
+    // Coordination Redis: the issuer refuses to open over what an earlier installation left.
+    var emptied = coordination.execInContainer("redis-cli", "FLUSHALL");
+    assertThat(emptied.getStdout().strip()).isEqualTo("OK");
   }
 
   static String ordinary(String service) {
