@@ -5,6 +5,7 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
 import java.util.Optional;
+import net.firedevops.firemud.common.LoggingUtil;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationReadEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
@@ -17,6 +18,7 @@ import net.firedevops.firemud.worldmanagement.v1.PrepareCanonicalWorldInstanceRe
 import net.firedevops.firemud.worldmanagement.v1.PrepareCanonicalWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstancePreparationServiceGrpc;
 import org.jooq.exception.DataAccessException;
+import org.slf4j.Logger;
 import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -24,6 +26,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public final class WorldCanonicalInstancePreparationGrpcService
     extends WorldCanonicalInstancePreparationServiceGrpc
         .WorldCanonicalInstancePreparationServiceImplBase {
+  private static final Logger LOG =
+      LoggingUtil.getLogger(WorldCanonicalInstancePreparationGrpcService.class);
+
   private final WorldCompleteLaunchBindingService launchBindingService;
   private final WorldCanonicalInstancePreparationAssemblyService assemblyService;
   private final WorldCanonicalInstancePreparationService preparationService;
@@ -135,33 +140,40 @@ public final class WorldCanonicalInstancePreparationGrpcService
       responseObserver.onNext(response);
       responseObserver.onCompleted();
     } catch (SecurityException denied) {
+      LOG.warn("Canonical World preparation was refused", denied);
       fail(
           responseObserver,
           Status.PERMISSION_DENIED,
           "Canonical World preparation producer or namespace evidence was denied");
     } catch (WorldCanonicalInstancePreparationService.PreparationDeniedException denied) {
+      LOG.warn("Canonical World preparation was refused", denied);
       fail(
           responseObserver,
           Status.PERMISSION_DENIED,
           "Canonical World preparation authority was denied");
     } catch (CannotCreateTransactionException transactionFailure) {
+      LOG.warn("Canonical World preparation was refused", transactionFailure);
       fail(
           responseObserver,
           Status.UNAVAILABLE,
           "Canonical World preparation transaction could not start");
     } catch (DataAccessException | org.springframework.dao.DataAccessException storageFailure) {
+      LOG.warn("Canonical World preparation was refused", storageFailure);
       fail(
           responseObserver,
           Status.fromCode(WorldPreparationStorageFailureStatus.from(storageFailure)),
           "Canonical World preparation storage operation failed");
     } catch (StatusRuntimeException ownerFailure) {
+      LOG.warn("Canonical World preparation was refused", ownerFailure);
       failForOwnerRpcFailure(responseObserver, ownerFailure);
     } catch (IllegalArgumentException | IllegalStateException inconsistent) {
+      LOG.warn("Canonical World preparation was refused", inconsistent);
       fail(
           responseObserver,
           Status.FAILED_PRECONDITION,
           "Canonical World preparation evidence is unavailable or inconsistent");
     } catch (RuntimeException failure) {
+      LOG.warn("Canonical World preparation was refused", failure);
       fail(responseObserver, Status.INTERNAL, "Canonical World preparation failed");
     }
   }
