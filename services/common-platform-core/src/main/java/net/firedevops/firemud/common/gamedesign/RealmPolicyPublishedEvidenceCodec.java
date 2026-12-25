@@ -18,6 +18,7 @@ import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.publication.RealmEntryPolicy;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
@@ -42,6 +43,10 @@ public final class RealmPolicyPublishedEvidenceCodec {
           .build();
   private static final Base64.Encoder BASE64_ENCODER = Base64.getEncoder();
   private static final Base64.Decoder BASE64_DECODER = Base64.getDecoder();
+
+  private static final RecentlyDecoded<
+          RecentlyDecoded.Bytes, RealmPolicyPublishedEvidence.PublishedSet>
+      RECENT = new RecentlyDecoded<>();
 
   private RealmPolicyPublishedEvidenceCodec() {}
 
@@ -68,6 +73,10 @@ public final class RealmPolicyPublishedEvidenceCodec {
 
   /** Decodes only the complete canonical v1 carrier and revalidates the reconstructed record. */
   public static RealmPolicyPublishedEvidence.PublishedSet decode(byte[] encoded) {
+    return RecentlyDecoded.bytes(RECENT, encoded, () -> decodeComplete(encoded));
+  }
+
+  private static RealmPolicyPublishedEvidence.PublishedSet decodeComplete(byte[] encoded) {
     if (encoded == null || encoded.length == 0 || encoded.length > MAX_ENVELOPE_BYTES) {
       throw new IllegalArgumentException(
           "Complete bounded published realm-policy carrier required");

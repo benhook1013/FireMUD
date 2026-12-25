@@ -9,6 +9,7 @@ import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvi
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
 import net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import org.jooq.DSLContext;
 import org.jooq.Field;
 import org.jooq.Record;
@@ -22,6 +23,10 @@ import tools.jackson.databind.json.JsonMapper;
 /** Owner-local immutable persistence for complete authored-world launch evidence. */
 public class WorldCompleteLaunchBindingRepository {
   private static final Table<?> BINDING = DSL.table(DSL.name("world_complete_launch_binding"));
+  private static final RecentlyDecoded<String, AuthoredWorldLaunchDescriptorEvidence>
+      RECENT_DESCRIPTORS = new RecentlyDecoded<>();
+  private static final RecentlyDecoded<String, AuthoredWorldReleaseAttestationEvidence>
+      RECENT_ATTESTATIONS = new RecentlyDecoded<>();
   private static final JsonMapper CLOSED_JSON =
       JsonMapper.builder()
           .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
@@ -248,9 +253,13 @@ public class WorldCompleteLaunchBindingRepository {
       String descriptorResultDigest = required(row, DESCRIPTOR_RESULT_DIGEST);
       String attestationDigest = required(row, RELEASE_ATTESTATION_DIGEST);
       AuthoredWorldLaunchDescriptorEvidence descriptor =
-          readJson(required(row, DESCRIPTOR_JSON), AuthoredWorldLaunchDescriptorEvidence.class);
+          readJson(
+              RECENT_DESCRIPTORS,
+              required(row, DESCRIPTOR_JSON),
+              AuthoredWorldLaunchDescriptorEvidence.class);
       AuthoredWorldReleaseAttestationEvidence attestation =
           readJson(
+              RECENT_ATTESTATIONS,
               required(row, RELEASE_ATTESTATION_JSON),
               AuthoredWorldReleaseAttestationEvidence.class);
       descriptor.requireValid();
@@ -356,7 +365,11 @@ public class WorldCompleteLaunchBindingRepository {
     }
   }
 
-  private static <T> T readJson(String json, Class<T> type) {
+  private static <T> T readJson(RecentlyDecoded<String, T> recent, String json, Class<T> type) {
+    return recent.get(json, () -> decodeJson(json, type));
+  }
+
+  private static <T> T decodeJson(String json, Class<T> type) {
     try {
       T value = CLOSED_JSON.readValue(json, type);
       if (!writeJson(value).equals(json)) {

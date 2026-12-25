@@ -146,14 +146,9 @@ final class CanonicalGameplayIssuerAdmissionBarrierRepository
           persistOriginalInitializer(transaction, original);
           return new PreparedInitializerSource(original, requestAssignment);
         });
-    CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState current =
-        readCurrentState();
-    CanonicalGameplayIssuerAdmissionBarrierValue value = source.value();
-    if (!value.initializer().matchesCurrentIssuerState(current)) {
-      throw conflict("Original OPEN initializer no longer matches current Account issuer source");
-    }
     CanonicalGameplayIssuerAdmissionBarrierRedisOwner.PreparedInitializer prepared =
-        prepared(value, source.requestAssignment(), operationId);
+        prepared(source.value(), source.requestAssignment(), operationId);
+    // Reads the issuer again, after the transaction above.
     requireStillCurrent(prepared, confirmedOnly);
     return prepared;
   }

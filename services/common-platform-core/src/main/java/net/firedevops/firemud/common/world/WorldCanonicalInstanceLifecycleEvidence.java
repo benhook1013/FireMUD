@@ -19,6 +19,7 @@ import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationE
 import net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -93,6 +94,12 @@ public record WorldCanonicalInstanceLifecycleEvidence(
           .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
           .build();
 
+  private static final RecentlyDecoded<
+          RecentlyDecoded.Bytes, WorldCanonicalInstanceLifecycleEvidence>
+      RECENT = new RecentlyDecoded<>();
+  private static final RecentlyDecoded<WorldCanonicalInstanceLifecycleEvidence, byte[]>
+      RECENT_CANONICAL = new RecentlyDecoded<>();
+
   public WorldCanonicalInstanceLifecycleEvidence {
     Objects.requireNonNull(request, "request");
     Objects.requireNonNull(launchBinding, "launchBinding");
@@ -134,6 +141,10 @@ public record WorldCanonicalInstanceLifecycleEvidence(
 
   /** Closed canonical representation with the complete descriptor and separate attestation. */
   public byte[] canonicalBytes() {
+    return RECENT_CANONICAL.get(this, this::encode).clone();
+  }
+
+  private byte[] encode() {
     Map<String, Object> value = new LinkedHashMap<>();
     value.put("schema", SCHEMA);
     value.put("request", requestJson(request));
@@ -162,6 +173,10 @@ public record WorldCanonicalInstanceLifecycleEvidence(
   /** Decodes closed retained bytes; this does not authenticate the producing World workload. */
   public static WorldCanonicalInstanceLifecycleEvidence fromStored(byte[] stored) {
     Objects.requireNonNull(stored, "stored");
+    return RecentlyDecoded.bytes(RECENT, stored, () -> decodeStored(stored));
+  }
+
+  private static WorldCanonicalInstanceLifecycleEvidence decodeStored(byte[] stored) {
     try {
       JsonNode root = JSON.readTree(strictUtf8(stored));
       requireFields(root, EVIDENCE_FIELDS, "World canonical lifecycle evidence");
@@ -184,7 +199,7 @@ public record WorldCanonicalInstanceLifecycleEvidence(
               text(root, "graphSha256"),
               text(root, "preparationInputDigest"),
               parseOperationalRegionAssignments(root.get("operationalRegionAssignments")));
-      if (!Arrays.equals(stored, evidence.canonicalBytes())) {
+      if (!Arrays.equals(stored, evidence.encode())) {
         throw new IllegalArgumentException("World canonical lifecycle evidence is not canonical");
       }
       return evidence;
