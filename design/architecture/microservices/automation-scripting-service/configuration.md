@@ -94,6 +94,10 @@ Current live bindings in the service are narrower than the full target-state scr
 
 Any additional, less common tuning variables should be documented alongside their introduction and clearly marked as advanced or internal. Operational runbooks should treat only stable operator knobs as supported surface for routine adjustments.
 
+## Ordinary First Walk
+
+The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) starts Automation's private publication listener. It needs no extra settings.
+
 ## Proto Files
 
 API definitions are located in [`protos/automation-scripting/v1`](../../../../protos/automation-scripting/v1). Run `./gradlew generateProto` after modifying these schemas to update the gRPC stubs.

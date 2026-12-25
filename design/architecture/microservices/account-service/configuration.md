@@ -71,6 +71,18 @@ Account alone resolves the effective policy and protected digest/store bindings 
 
 The controlled checkout receiver requires an explicitly seeded, single-generation Account PostgreSQL admission authority (policy scope, digest key ID and fixed window). Runtime does not seed or rotate it. A custody/cutover contract is required before any future rotation or production registration.
 
+## Ordinary First Walk
+
+With the [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) switched on, Account supplies the owners below from its own mounts, and keeps every private first-walk listener closed until its ordinary signer is ACTIVE. Its ordinary gRPC listener opens at once, because the [signer lifecycle](#signer-lifecycle-and-readiness-delivery) needs it.
+
+- **Signer.** Account signs only with the key the materializer delivered and Account promoted. After a promotion, a restart needs nothing else: a missing key, or another key under the same key ID, stops Account from starting.
+- **Creator terms.** `creator-terms/{terms.json,document,environment.json}` are the installer's own words and environment. They are published at the first start; different terms under the same install are refused, and so is an environment file from another cluster or namespace.
+- **Sign-in limits.** `account-abuse-hmac/key` and the `account-abuse-cache/` user. The first start pins that key and the first recent-reauthentication policy in PostgreSQL; a different key is refused afterwards. Without the cache Redis every operator sign-in is refused.
+- **Tenant creation.** `coordination-binding/binding.json` names the exact Coordination Redis primary. Account checks the live primary against it, and holds a shared PostgreSQL advisory lock while one tenant is created. The install tool takes that lock exclusively before it restarts, restores, resets or promotes that Redis, and then raises the fence.
+- **StartSession.** `start-session-fingerprint/key` for operator references.
+
+It also reads its Coordination user from `account-coordination/`, the Control UI keyring from `control-ui-keyring/` and `firemud.first-walk.coordination-binding-id`. The switches for the signer lifecycle and materialization, readiness validation, public JWKS read, gameplay LOGIN, canonical realm admission, actor staging eligibility and StartSession operator authorization must all be on: Account refuses to start and names each one that is off. Checkout receiving must be off.
+
 ## Proto Files
 
 The gRPC schemas for this service live in [`protos/account/v1`](../../../../protos/account/v1). Use `./gradlew generateProto` to regenerate Java stubs when the definitions change.

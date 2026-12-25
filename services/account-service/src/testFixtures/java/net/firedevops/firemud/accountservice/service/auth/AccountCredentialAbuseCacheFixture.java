@@ -28,7 +28,7 @@ import org.testcontainers.utility.DockerImageName;
 public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
   // This fixture follows the abuse scripts' exact 8.10.3 qualification, not the general cache pin.
   // The digest is the former shared official Redis pin from c01782e7c898.
-  static final DockerImageName QUALIFIED_REDIS_IMAGE =
+  public static final DockerImageName QUALIFIED_REDIS_IMAGE =
       DockerImageName.parse(
           "redis:8.10-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3");
   private static final long WINDOW_SECONDS = 60;
