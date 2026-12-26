@@ -69,6 +69,7 @@ final class CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository {
             sha1(observedFinalSession));
     dsl.transaction(configuration -> {
       DSLContext transaction = DSL.using(configuration);
+      CanonicalGameplayAdmittedTeardownRepository.boundLockWait(transaction);
       var retained = read(transaction, expected.executionDigest());
       if (retained == null) {
         transaction.execute(
