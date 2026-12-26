@@ -121,6 +121,42 @@ class BrowserGameplaySocketTest {
   }
 
   @Test
+  void missingLoginGuidanceMatchesTheAuthenticatedTransport() throws Exception {
+    var browser = accepted(request(GATEWAY, context(ACCOUNT, 30_000L)));
+    var tcpRequest = request(GATEWAY, null);
+    tcpRequest.setRequestURI(AuthenticatedDirectTextIngress.TCP_PATH);
+    tcpRequest.removeHeader("X-Firemud-Connection-Mode");
+    tcpRequest.addHeader("X-Firemud-Connection-Mode", "trusted_tcp_proxy");
+    tcpRequest.addHeader("X-Client-IP", "203.0.113.7");
+    tcpRequest.addHeader("X-Proxy-Connection-Id", UUID.randomUUID().toString());
+    var tcp =
+        AuthenticatedDirectTextIngress.authenticate(
+            new ServletServerHttpRequest(tcpRequest), 8444, "test", "123");
+
+    assertMissingLoginGuidance(browser, "Use LOGIN before REALMS or JOIN");
+    assertMissingLoginGuidance(tcp, "Use LOGIN <email> <password> before REALMS or JOIN");
+  }
+
+  private static void assertMissingLoginGuidance(
+      AuthenticatedDirectTextIngress ingress, String expected) {
+    var socket = mock(WebSocketSession.class);
+    var attributes = new HashMap<String, Object>();
+    attributes.put(AuthenticatedDirectTextIngress.ATTRIBUTE, ingress);
+    when(socket.getAttributes()).thenReturn(attributes);
+    when(socket.isOpen()).thenReturn(true);
+    var sessions = new AuthenticatedDirectTextSessions();
+    sessions.open(socket);
+    var receiver = new AuthenticatedDirectTextCommandReceiver(sessions, null, null, null);
+    for (var type : List.of(TextCommandType.REALMS, TextCommandType.JOIN)) {
+      var command = new TextCommand(type, List.of("world"), type.name() + " world");
+      var result = receiver.receive(socket, command).commandResult();
+      assertThat(result.accepted()).isFalse();
+      assertThat(result.errorCode()).isEqualTo("LOGIN_REQUIRED");
+      assertThat(result.errorMessage()).isEqualTo(expected);
+    }
+  }
+
+  @Test
   void bareLoginRefusesAnExpiredConnectionAndAnotherAccount() throws Exception {
     var late = new Player(ACCOUNT, 1_000L);
     Thread.sleep(1_100L);

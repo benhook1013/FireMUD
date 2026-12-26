@@ -328,7 +328,11 @@ public final class AuthenticatedDirectTextCommandReceiver {
     } catch (AuthenticatedDirectTextSessions.GameplayLogoutUnavailableException unavailable) {
       return failure("LOGOUT_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
     } catch (AuthenticatedDirectTextSessions.LoginRequiredException missingLogin) {
-      return failure("LOGIN_REQUIRED", "Use LOGIN <email> <password> before REALMS or JOIN");
+      return failure(
+          "LOGIN_REQUIRED",
+          connection.connectContext().isPresent()
+              ? "Use LOGIN before REALMS or JOIN"
+              : "Use LOGIN <email> <password> before REALMS or JOIN");
     } catch (DirectTextAuthenticatedLobbyOwner.TargetNotPermittedException otherRealm) {
       return scopeMismatch();
     } catch (ExpiredWorldSelectionException expiredSelection) {
