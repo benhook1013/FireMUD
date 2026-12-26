@@ -14,7 +14,7 @@ from kind_native_backing import require, write_private
 
 EXAMPLE = Path(__file__).parent / "example-world.json"
 _COPY = "world-content.json"
-_FILE_BYTES = 256 * 1024
+_FILE_BYTES = 1024 * 1024
 _PARTS = ("start", "zones", "rooms", "topics")
 
 # The walking proof's own way: from the starting room to a room beside it, and back.
@@ -37,7 +37,7 @@ def retain(folder, path):
     require(path or not copy.exists(), "Name the world to publish again with --world-content")
     path = Path(path or EXAMPLE).absolute()
     raw = _file(path)
-    require(len(raw) <= _FILE_BYTES, f"{path} is larger than 256 KiB")
+    require(len(raw) <= _FILE_BYTES, f"{path} is larger than 1 MiB")
     try:
         content = json.loads(raw.decode("utf-8"))
     except ValueError:

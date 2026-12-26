@@ -181,6 +181,7 @@ class WorldPreparationStartLocationSubtransactionPostgresIntegrationTest {
   private void copyInstalledFunctions(String installedSchema, String probeSchema) {
     for (String signature :
         List.of(
+            "world_affected_tuples_digest(jsonb)",
             "world_require_preparation_start_location(jsonb,jsonb,uuid)",
             "world_guard_preparation_start_location()",
             "world_retain_preparation_start_location()",

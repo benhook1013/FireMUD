@@ -1540,7 +1540,7 @@ class WorldSelectedPublicationPostgresIntegrationTest {
             "0",
             UUID.randomUUID(),
             Owner.GAME_DESIGN_CONTROL_PLANE,
-            "controlled selected Game Design Version original-order evidence"));
+            "{\"revisionKind\":\"GAMEPLAY_RULE\"}"));
     affected.add(
         new AffectedUnit(
             Owner.GAME_DESIGN_CONTROL_PLANE,

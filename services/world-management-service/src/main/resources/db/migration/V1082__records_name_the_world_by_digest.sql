@@ -358,4 +358,91 @@ BEGIN
         RAISE EXCEPTION 'Inventory differs from exact original selected Account, APPLIED graph or freeze' USING ERRCODE = '23514'; END IF;
 END;
 $$;
+
+-- A character's position keeps only the digest of the lifecycle evidence it was first placed with. The
+-- evidence itself is already kept once, in the placement's operation row, and is checked there. Moving a
+-- character no longer rewrites a copy of it.
+DO $migration$
+DECLARE
+    definition TEXT;
+    patch RECORD;
+BEGIN
+    SELECT pg_get_functiondef('"${serviceSchema}".world_guard_initial_character_location()'::REGPROCEDURE)
+        INTO STRICT definition;
+    FOR patch IN SELECT * FROM (VALUES
+        ($anchor$        IF NEW.initial_lifecycle_evidence_bytes IS DISTINCT FROM operation_row.original_lifecycle_evidence_bytes THEN
+            RAISE EXCEPTION 'Fixture location differs from its retained lifecycle bytes' USING ERRCODE = '23514';
+        END IF;
+$anchor$, $replacement$$replacement$),
+        ($anchor$            request, NEW.initial_lifecycle_evidence_bytes, NEW.world_instance_id);$anchor$, $replacement$            request, operation_row.original_lifecycle_evidence_bytes, NEW.world_instance_id);$replacement$),
+        ($anchor$lifecycle := convert_from(NEW.initial_lifecycle_evidence_bytes, 'UTF8')::JSONB;$anchor$, $replacement$lifecycle := convert_from(operation_row.original_lifecycle_evidence_bytes, 'UTF8')::JSONB;$replacement$),
+        ($anchor$encode(sha256(NEW.initial_lifecycle_evidence_bytes), 'hex')$anchor$, $replacement$encode(sha256(operation_row.original_lifecycle_evidence_bytes), 'hex')$replacement$)
+    ) AS edits(anchor, replacement) LOOP
+        IF (length(definition) - length(replace(definition, patch.anchor, ''))) / length(patch.anchor) <> 1 THEN
+            RAISE EXCEPTION 'Expected exact world_guard_initial_character_location evidence expression';
+        END IF;
+        definition := replace(definition, patch.anchor, patch.replacement);
+    END LOOP;
+    EXECUTE definition;
+
+    SELECT pg_get_functiondef(p.oid) INTO STRICT definition
+    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = '${serviceSchema}' AND p.proname = 'world_fixture_placement_cleanup_disposition';
+    FOR patch IN SELECT * FROM (VALUES
+        ($anchor$        OR location_row.initial_lifecycle_evidence_bytes IS DISTINCT FROM operation_row.original_lifecycle_evidence_bytes
+$anchor$, $replacement$$replacement$),
+        ($anchor$encode(sha256(location_row.initial_lifecycle_evidence_bytes), 'hex')$anchor$, $replacement$encode(sha256(operation_row.original_lifecycle_evidence_bytes), 'hex')$replacement$)
+    ) AS edits(anchor, replacement) LOOP
+        IF (length(definition) - length(replace(definition, patch.anchor, ''))) / length(patch.anchor) <> 1 THEN
+            RAISE EXCEPTION 'Expected exact world_fixture_placement_cleanup_disposition evidence expression';
+        END IF;
+        definition := replace(definition, patch.anchor, patch.replacement);
+    END LOOP;
+    EXECUTE definition;
+END;
+$migration$;
+-- [jooq ignore stop]
+
+ALTER TABLE character_location DROP COLUMN initial_lifecycle_evidence_bytes;
+
+-- [jooq ignore start]
+DO $migration$
+DECLARE
+    original TEXT;
+    anchor TEXT := $anchor$AND script='V1081__world_player_movement_exclusion.sql' AND success);$anchor$;
+BEGIN
+    SELECT pg_get_functiondef('"${serviceSchema}".world_runtime_family_catalog_installed()'::REGPROCEDURE)
+        INTO STRICT original;
+    IF (length(original)-length(replace(original,anchor,'')))/length(anchor)<>1 THEN
+        RAISE EXCEPTION 'Expected exact V1081 catalog installation guard';
+    END IF;
+    EXECUTE replace(original,anchor,$replacement$AND script='V1081__world_player_movement_exclusion.sql' AND success)
+    AND EXISTS (SELECT 1 FROM "${flyway:table}" WHERE version='1082'
+        AND script='V1082__records_name_the_world_by_digest.sql' AND success);$replacement$);
+END;
+$migration$;
+
+DO $migration$
+DECLARE
+    original TEXT;
+    anchor TEXT := $anchor$SELECT 'MIGRATION','catalog-installation:1081','V1081__world_player_movement_exclusion.sql'$anchor$;
+    history TEXT := $history$AND version IS DISTINCT FROM '1081'$history$;
+BEGIN
+    SELECT pg_get_functiondef('"${serviceSchema}".world_runtime_family_catalog_bytes(bigint)'::REGPROCEDURE)
+        INTO STRICT original;
+    IF (length(original)-length(replace(original,anchor,'')))/length(anchor)<>1
+        OR (length(original)-length(replace(original,history,'')))/length(history)<>1 THEN
+        RAISE EXCEPTION 'Expected exact V1081 catalog migration fact and history exclusion';
+    END IF;
+    original := replace(original,history,history || $replacement$ AND version IS DISTINCT FROM '1082'$replacement$);
+    original := replace(original,anchor,anchor || $replacement$
+        UNION ALL
+        SELECT 'MIGRATION','catalog-installation:1082','V1082__records_name_the_world_by_digest.sql'$replacement$);
+    EXECUTE original;
+END;
+$migration$;
+INSERT INTO world_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)
+SELECT next_epoch,bytes,'sha256:'||encode(sha256(bytes),'hex')
+FROM (SELECT coalesce(max(catalog_epoch),0)+1 AS next_epoch FROM world_runtime_family_catalog_epoch) next
+CROSS JOIN LATERAL (SELECT world_runtime_family_catalog_bytes(next.next_epoch) AS bytes) seal;
 -- [jooq ignore stop]

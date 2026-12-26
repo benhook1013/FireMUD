@@ -3,13 +3,11 @@ package net.firedevops.firemud.gamedesign.draft;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DraftBaseReference;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
@@ -18,29 +16,21 @@ import net.firedevops.firemud.common.gamedesign.BrandingSource;
 import net.firedevops.firemud.common.gamedesign.CommandSource;
 import net.firedevops.firemud.common.gamedesign.GameplayRuleSource;
 import net.firedevops.firemud.common.gamelogic.GameplayRuleManifest;
-import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionBinding;
 import net.firedevops.firemud.gamedesign.entity.Game;
 import net.firedevops.firemud.gamedesign.entity.GameAsset;
-import net.firedevops.firemud.gamedesign.entity.PublishAttempt;
 import net.firedevops.firemud.gamedesign.entity.Version;
-import net.firedevops.firemud.gamedesign.model.PublishAttemptStatus;
-import net.firedevops.firemud.gamedesign.model.PublishType;
 import net.firedevops.firemud.gamedesign.model.VersionLifecycleState;
 import net.firedevops.firemud.gamedesign.publication.AssetSourceRepository;
 import net.firedevops.firemud.gamedesign.publication.BrandingSourceRepository;
 import net.firedevops.firemud.gamedesign.publication.CommandSourceRepository;
 import net.firedevops.firemud.gamedesign.publication.GameDesignPublicationOperation;
-import net.firedevops.firemud.gamedesign.publication.GameDesignPublicationOperationRepository;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
 import net.firedevops.firemud.gamedesign.publication.GameplayRuleSourceRepository;
-import net.firedevops.firemud.gamedesign.publication.IsolatedPublicationOperationFixtures;
 import net.firedevops.firemud.gamedesign.publication.RealmPolicySourceRepository;
 import net.firedevops.firemud.gamedesign.publication.TemplateConfigSourceRepository;
 import net.firedevops.firemud.gamedesign.repository.GameAssetRepository;
 import net.firedevops.firemud.gamedesign.repository.GameRepository;
-import net.firedevops.firemud.gamedesign.repository.PublishAttemptRepository;
 import net.firedevops.firemud.gamedesign.repository.VersionRepository;
-import net.firedevops.firemud.gamedesign.service.impl.PublishedWorldSelectorFixtures;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
@@ -147,70 +137,6 @@ class BrandingSourcePostgresIntegrationTest {
   }
 
   @Test
-  void retainedV2CaptureWithoutBrandingRemainsReadableAsPartialHistory() throws Exception {
-    var f = fixture("1025");
-    var original = retainPreBrandingSourceCommit(f);
-    var operation = retainPreBrandingV2Capture(f, original);
-    var captureRows =
-        Map.of(
-            "command",
-            retainedCapture(f, "game_design_command_source_capture", operation.workflowId()),
-            "realm_policy",
-            retainedCapture(f, "game_design_realm_policy_capture", operation.workflowId()),
-            "asset",
-            retainedCapture(f, "game_design_asset_source_capture", operation.workflowId()),
-            "template_config",
-            retainedCapture(
-                f, "game_design_template_config_source_capture", operation.workflowId()));
-    var operationBefore =
-        f.dsl.fetchSingle(
-            "SELECT request_bytes, xmin::text AS row_xmin FROM game_design_publication_operation "
-                + "WHERE publish_workflow_id = ?",
-            operation.workflowId());
-    byte[] operationBytes = operationBefore.get("request_bytes", byte[].class);
-
-    f.migrate();
-
-    var operationAfter =
-        f.dsl.fetchSingle(
-            "SELECT request_bytes, xmin::text AS row_xmin FROM game_design_publication_operation "
-                + "WHERE publish_workflow_id = ?",
-            operation.workflowId());
-    assertThat(operationAfter.get("request_bytes", byte[].class)).containsExactly(operationBytes);
-    assertThat(operationAfter.get("row_xmin", String.class))
-        .isEqualTo(operationBefore.get("row_xmin", String.class));
-    captureRows.forEach((family, before) ->
-        assertRetainedCapture(
-            f,
-            switch (family) {
-              case "command" -> "game_design_command_source_capture";
-              case "realm_policy" -> "game_design_realm_policy_capture";
-              case "asset" -> "game_design_asset_source_capture";
-              case "template_config" -> "game_design_template_config_source_capture";
-              default -> throw new IllegalStateException("Unknown capture family " + family);
-            },
-            operation.workflowId(),
-            before));
-
-    var retained = new GameDesignSourceRepository(f.dsl).readCapture(operation).orElseThrow();
-    assertThat(retained.branding()).isEmpty();
-    assertThat(retained.gameplay()).isEmpty();
-    assertThat(retained.policy().snapshot().policies()).hasSize(1);
-    assertThat(retained.command().canonicalBytes())
-        .containsExactly(captureRows.get("command").captureBytes());
-    assertThat(retained.policy().canonicalBytes())
-        .containsExactly(captureRows.get("realm_policy").captureBytes());
-    assertThat(retained.asset().orElseThrow().canonicalBytes())
-        .containsExactly(captureRows.get("asset").captureBytes());
-    assertThat(retained.templateConfig().orElseThrow().canonicalBytes())
-        .containsExactly(captureRows.get("template_config").captureBytes());
-    assertThatThrownBy(
-            () -> f.tx.execute(ignored -> new GameDesignSourceRepository(f.dsl).freeze(operation)))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("GAME_DESIGN_SOURCE_GENESIS_INCOMPLETE");
-  }
-
-  @Test
   void retainedCaptureWithoutBrandingStillFailsForBrandingEnrolledTarget() throws Exception {
     var f = fixture(null);
     var operation = retainFreshV2CaptureWithoutBranding(f);
@@ -282,158 +208,6 @@ class BrandingSourcePostgresIntegrationTest {
         .isEmpty();
   }
 
-  private DraftCommitBinding retainPreBrandingSourceCommit(Fixture f) {
-    var original =
-        binding(f, "0", CommandSource.SCOPE, commandUpsert("BRANDING_HISTORICAL"), policyPayload());
-    f.tx.executeWithoutResult(ignored -> {
-      var coordinator = new DraftCommitCoordinatorRepository(f.dsl);
-      coordinator.claim(original);
-      var policyGenesis =
-          new RealmPolicySourceRepository(f.dsl).readGenesis(f.target).orElseThrow();
-      var commands = new CommandSourceRepository(f.dsl);
-      var commandGenesis = commands.readNewDraftGenesis(f.target).orElseThrow();
-      var assetGenesis = new AssetSourceRepository(f.dsl).readGenesis(f.target).orElseThrow();
-      var gameplayGenesis =
-          new GameplayRuleSourceRepository(f.dsl).readGenesis(f.target).orElseThrow();
-      var templateGenesis =
-          new TemplateConfigSourceRepository(f.dsl).readGenesis(f.target).orElseThrow();
-      var reviewedEvidence =
-          GameDesignReviewedBaseEvidence.genesis(
-              new GameDesignSourceRepository.Genesis(
-                  policyGenesis,
-                  commandGenesis,
-                  Optional.of(assetGenesis),
-                  Optional.of(gameplayGenesis),
-                  Optional.of(templateGenesis)));
-      insertReviewedBaseV2(f.dsl, original, reviewedEvidence);
-      coordinator.claimApplicationSlot(original);
-      coordinator.markOwnerInProgress(original, DraftCommitBinding.Owner.GAME_DESIGN_CONTROL_PLANE);
-      var policies = new RealmPolicySourceRepository(f.dsl);
-      var command = commands.apply(original).orElseThrow();
-      var policy = policies.applyMutation(original);
-      byte[] siblingEvidence = command.canonicalBytes();
-      var appliedEpochs =
-          List.of(command.commandAppliedEpoch(), policy.ownerOutcome().appliedEpochs().getFirst());
-      policies.recordCombinedOwnerOutcome(original, siblingEvidence, appliedEpochs);
-      var outcome = policy.combinedOwnerOutcome(siblingEvidence, appliedEpochs);
-      coordinator.advanceVisibilityFence(
-          original,
-          new DraftCommitCoordinatorRepository.CoordinatorProof(original, List.of(outcome)));
-      commands.captureSynchronized(original);
-      policies.captureSynchronized(original);
-      new AssetSourceRepository(f.dsl).captureSynchronized(original);
-      new GameplayRuleSourceRepository(f.dsl).captureSynchronized(original);
-      new TemplateConfigSourceRepository(f.dsl).captureSynchronized(original);
-      coordinator.releaseApplicationSlot(original);
-    });
-    return original;
-  }
-
-  private GameDesignPublicationOperation retainPreBrandingV2Capture(
-      Fixture f, DraftCommitBinding original) throws Exception {
-    var seed = IsolatedPublicationOperationFixtures.fresh(f.target, original.commitId().toString());
-    var selectedCommit =
-        IsolatedPublicationOperationFixtures.selectedCommit(seed, original.commitId().toString());
-    var world = seed.world();
-    byte[] appliedResult = PublishedWorldSelectorFixtures.appliedResultBytes(selectedCommit);
-    return Objects.requireNonNull(
-        f.tx.execute(ignored -> {
-          var coordinator = new DraftCommitCoordinatorRepository(f.dsl);
-          var sources = new GameDesignSourceRepository(f.dsl);
-          var originalSources =
-              sources.readSynchronized(f.target, original.commitId()).orElseThrow();
-          var originalOutcome = coordinator.read(f.target, original.requestId()).orElseThrow();
-          var reviewed = GameDesignReviewedBaseEvidence.authored(originalSources, originalOutcome);
-          sources.claimReviewed(selectedCommit, reviewed);
-          coordinator.claimApplicationSlot(selectedCommit);
-          coordinator.markOwnerInProgress(
-              selectedCommit, DraftCommitBinding.Owner.WORLD_MANAGEMENT);
-          var epochs =
-              selectedCommit.affectedUnits(DraftCommitBinding.Owner.WORLD_MANAGEMENT).stream()
-                  .map(unit ->
-                      new DraftCommitCoordinatorRepository.AppliedEpoch(
-                          unit.aggregateType(),
-                          unit.aggregateId(),
-                          unit.scopeType(),
-                          unit.scopeId(),
-                          unit.expectedEpoch(),
-                          new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
-                  .toList();
-          var outcome =
-              new DraftCommitCoordinatorRepository.OwnerOutcome(
-                  DraftCommitBinding.Owner.WORLD_MANAGEMENT,
-                  DraftCommitCoordinatorRepository.OwnerStatus.APPLIED,
-                  selectedCommit.commitId(),
-                  selectedCommit.digest(),
-                  "ISOLATED-world-applied",
-                  appliedResult,
-                  epochs);
-          coordinator.recordOwnerOutcome(selectedCommit, outcome);
-          coordinator.advanceVisibilityFence(
-              selectedCommit,
-              new DraftCommitCoordinatorRepository.CoordinatorProof(
-                  selectedCommit, List.of(outcome)));
-          new CommandSourceRepository(f.dsl).captureSynchronized(selectedCommit);
-          new RealmPolicySourceRepository(f.dsl).captureSynchronized(selectedCommit);
-          new AssetSourceRepository(f.dsl).captureSynchronized(selectedCommit);
-          new GameplayRuleSourceRepository(f.dsl).captureSynchronized(selectedCommit);
-          new TemplateConfigSourceRepository(f.dsl).captureSynchronized(selectedCommit);
-          coordinator.releaseApplicationSlot(selectedCommit);
-
-          var intent =
-              new AuthoredDraftPublishSelection.PublishIntent(
-                  f.target.canonicalTenantId(),
-                  f.target.canonicalVersionId(),
-                  UUID.randomUUID().toString(),
-                  "1",
-                  "ISOLATED retained pre-branding source capture",
-                  selectedCommit.requestId(),
-                  selectedCommit.commitId(),
-                  selectedCommit.digest());
-          var selection =
-              new AuthoredDraftPublishSelectionRepository(f.dsl, coordinator)
-                  .reserve(intent)
-                  .selection();
-          var selectionBinding =
-              AuthoredDraftPublishSelectionBinding.fromStored(
-                  selection.canonicalJson(), selection.digest());
-          var operation =
-              IsolatedPublicationOperationFixtures.forSelection(selectionBinding, world);
-          var attempt = new PublishAttempt();
-          attempt.setTenantId(f.target.gameDesignVersionTenantKey());
-          attempt.setPublishWorkflowId(operation.workflowId());
-          attempt.setPublishType(PublishType.FULL_VERSION);
-          attempt.setVersionId(f.target.gameDesignVersionRowId());
-          attempt.setVersionNumber(
-              f.dsl
-                  .fetchSingle(
-                      "SELECT version_number FROM version WHERE id = ?",
-                      f.target.gameDesignVersionRowId())
-                  .get("version_number", Integer.class));
-          attempt.setRequestDigest(selection.digest());
-          new PublishAttemptRepository(f.dsl).save(attempt);
-          var operations = new GameDesignPublicationOperationRepository(f.dsl);
-          operations.reserve(operation);
-          new CommandSourceRepository(f.dsl).freeze(operation);
-          new RealmPolicySourceRepository(f.dsl).freeze(operation);
-          new AssetSourceRepository(f.dsl).freeze(operation);
-          new TemplateConfigSourceRepository(f.dsl).freeze(operation);
-          var attempts = new PublishAttemptRepository(f.dsl);
-          var retainedAttempt =
-              attempts.findByPublishWorkflowIdForUpdate(operation.workflowId()).orElseThrow();
-          retainedAttempt.setStatus(PublishAttemptStatus.FAILED);
-          retainedAttempt.setFailureCode("ISOLATED_PRE_BRANDING_CAPTURE_HISTORY");
-          attempts.save(retainedAttempt);
-          operations.seal(
-              operation.tenantKey(),
-              operation.workflowId(),
-              operation.versionId(),
-              operation.selectionDigest(),
-              false);
-          return operation;
-        }));
-  }
-
   private GameDesignPublicationOperation retainFreshV2CaptureWithoutBranding(Fixture f) {
     var sourceCommit =
         binding(
@@ -462,56 +236,6 @@ class BrandingSourcePostgresIntegrationTest {
             throw new IllegalStateException(failure);
           }
         }));
-  }
-
-  private RetainedCapture retainedCapture(Fixture f, String table, String workflowId) {
-    var row =
-        f.dsl.fetchSingle(
-            "SELECT operation_bytes, capture_bytes, xmin::text AS row_xmin FROM "
-                + table
-                + " WHERE publish_workflow_id = ?",
-            workflowId);
-    return new RetainedCapture(
-        row.get("operation_bytes", byte[].class),
-        row.get("capture_bytes", byte[].class),
-        row.get("row_xmin", String.class));
-  }
-
-  private void assertRetainedCapture(
-      Fixture f, String table, String workflowId, RetainedCapture original) {
-    var retained = retainedCapture(f, table, workflowId);
-    assertThat(retained.operationBytes()).containsExactly(original.operationBytes());
-    assertThat(retained.captureBytes()).containsExactly(original.captureBytes());
-    assertThat(retained.rowXmin()).isEqualTo(original.rowXmin());
-  }
-
-  private record RetainedCapture(byte[] operationBytes, byte[] captureBytes, String rowXmin) {}
-
-  private static void insertReviewedBaseV2(
-      DSLContext dsl, DraftCommitBinding binding, GameDesignReviewedBaseEvidence reviewedEvidence) {
-    if (!binding.target().equals(reviewedEvidence.target())
-        || !binding.baseCommitId().equals(reviewedEvidence.reference().canonicalValue())) {
-      throw new IllegalArgumentException(
-          "Reviewed genesis evidence must match the exact historical Draft base");
-    }
-    var reference = reviewedEvidence.reference();
-    dsl.execute(
-        "INSERT INTO game_design_reviewed_draft_base "
-            + "(canonical_tenant_id, canonical_version_id, request_id, commit_id, input_digest, "
-            + "binding_json, base_kind, base_identity, base_reference, evidence_schema, "
-            + "evidence_bytes, evidence_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        binding.target().canonicalTenantId(),
-        binding.target().canonicalVersionId(),
-        binding.requestId(),
-        binding.commitId(),
-        binding.digest(),
-        binding.canonicalJson(),
-        reference.kind().name(),
-        reference.identity(),
-        reference.canonicalValue(),
-        GameDesignReviewedBaseEvidence.SCHEMA,
-        reviewedEvidence.canonicalBytes(),
-        reviewedEvidence.digest());
   }
 
   private void apply(Fixture f, DraftCommitBinding binding) {

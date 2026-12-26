@@ -287,7 +287,7 @@ class SelectedDraftGameLogicReceiptPostgresIntegrationTest {
             selectedSnapshot.genesisReceiptId(),
             selectedSnapshot.entries());
     var receiptSource = new GameplayRuleSelectedSource(controlledReceiptSnapshot.canonicalJson());
-    assertThat(receiptSource.binding()).isEqualTo(selectedCommit);
+    assertThat(receiptSource.binding().reference()).isEqualTo(selectedCommit);
     if (changeReceiptSource) {
       assertThat(receiptSource.canonicalBytes())
           .isNotEqualTo(gameplayCapture.snapshot().canonicalBytes());
@@ -547,7 +547,7 @@ class SelectedDraftGameLogicReceiptPostgresIntegrationTest {
                     "0",
                     UUID.randomUUID(),
                     DraftCommitBinding.Owner.GAME_DESIGN_CONTROL_PLANE,
-                    "{}")),
+                    "{\"revisionKind\":\"GAMEPLAY_RULE\"}")),
             List.of(
                 new DraftCommitBinding.AffectedUnit(
                     DraftCommitBinding.Owner.GAME_DESIGN_CONTROL_PLANE,

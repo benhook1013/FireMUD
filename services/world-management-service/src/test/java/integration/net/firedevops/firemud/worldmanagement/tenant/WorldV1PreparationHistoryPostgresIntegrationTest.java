@@ -1956,7 +1956,7 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
             "1",
             UUID.randomUUID(),
             Owner.GAME_DESIGN_CONTROL_PLANE,
-            "synthetic Game Design control-plane input"));
+            "{\"revisionKind\":\"GAMEPLAY_RULE\"}"));
     units.add(
         new AffectedUnit(
             Owner.GAME_DESIGN_CONTROL_PLANE,

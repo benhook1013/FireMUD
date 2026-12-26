@@ -376,7 +376,7 @@ public final class CanonicalHumanPublicationOwnerTestFixtures {
       var frame = new ByteArrayOutputStream();
       DraftAuthorizationFenceBinding.frame(frame, "game-design-realm-policy-source-capture/v1");
       DraftAuthorizationFenceBinding.frame(frame, operation.canonicalBytes());
-      DraftAuthorizationFenceBinding.frame(frame, capture.canonicalBytes());
+      DraftAuthorizationFenceBinding.frame(frame, capture.published().canonicalBytes());
       String digest =
           RealmPolicyPublishedEvidence.computePolicySetDigest(
               target,
