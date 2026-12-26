@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.service.impl;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Duration;
 import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.common.redis.CacheRedis;
 import net.firedevops.firemud.common.redis.RedisAtomicOperations;
 import net.firedevops.firemud.gamesession.service.IpConnectionLimiter;
 import org.springframework.beans.factory.annotation.Value;
@@ -22,7 +23,7 @@ public class IpConnectionLimiterImpl implements IpConnectionLimiter {
   private final Duration entryTtl;
 
   public IpConnectionLimiterImpl(
-      StringRedisTemplate redisTemplate,
+      @CacheRedis StringRedisTemplate redisTemplate,
       @Value("${GAME_SESSION_MAX_CONNECTIONS_PER_IP:5}") int maxConnectionsPerIp,
       @Value("${GAME_SESSION_CONN_TTL_SEC:3600}") long entryTtlSeconds) {
     this.redisTemplate = redisTemplate;

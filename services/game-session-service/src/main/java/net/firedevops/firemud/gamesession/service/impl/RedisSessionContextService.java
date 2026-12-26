@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.service.SessionContext;
 import net.firedevops.firemud.gamesession.service.SessionContextService;
 import net.firedevops.firemud.gamesession.service.SessionContextUnavailableException;
@@ -29,7 +30,7 @@ public final class RedisSessionContextService implements SessionContextService {
       value = "EI_EXPOSE_REP2",
       justification = "RedisTemplate is a shared Spring bean used only internally")
   public RedisSessionContextService(
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       @Value("${FIREMUD_AUTH_SESSION_EXPIRATION_MS:3600000}") long sessionExpirationMs) {
     this.redisTemplate = redisTemplate; // injection target is internal, no defensive copy needed
     this.sessionTtl = Duration.ofMillis(sessionExpirationMs);

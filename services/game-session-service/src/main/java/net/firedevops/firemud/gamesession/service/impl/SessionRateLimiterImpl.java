@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.service.impl;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Duration;
+import net.firedevops.firemud.common.redis.CacheRedis;
 import net.firedevops.firemud.common.redis.RedisAtomicOperations;
 import net.firedevops.firemud.gamesession.service.SessionRateLimiter;
 import org.springframework.beans.factory.annotation.Value;
@@ -19,7 +20,7 @@ public class SessionRateLimiterImpl implements SessionRateLimiter {
   private final int maxMessagesPerSecond;
 
   public SessionRateLimiterImpl(
-      StringRedisTemplate redisTemplate,
+      @CacheRedis StringRedisTemplate redisTemplate,
       @Value("${GAME_SESSION_MAX_MSGS_PER_SEC:20}") int maxMessagesPerSecond) {
     this.redisTemplate = redisTemplate;
     this.maxMessagesPerSecond = maxMessagesPerSecond;

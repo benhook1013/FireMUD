@@ -79,7 +79,7 @@ import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
-import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
@@ -583,10 +583,9 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
           sources.tx(() -> sources.accounts.findByAccountUuid(login.accountId()).orElseThrow());
       connections = new LettuceConnectionFactory(redis.getHost(), redis.getMappedPort(6379));
       connections.afterPropertiesSet();
-      RedisTemplate<String, Object> template = new RedisTemplate<>();
-      template.setConnectionFactory(connections);
-      template.afterPropertiesSet();
-      sessions = new SessionServiceImpl(template, new AccountTokenProperties());
+      sessions =
+          new SessionServiceImpl(
+              new StringRedisTemplate(connections), new AccountTokenProperties());
       callers = new AccountPlayerBootstrapCallerVerifier(jwt, sources.accounts, sessions);
       logout =
           new AccountBrowserLogout(
