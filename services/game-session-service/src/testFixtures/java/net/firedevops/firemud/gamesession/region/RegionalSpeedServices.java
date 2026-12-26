@@ -1,8 +1,8 @@
 package net.firedevops.firemud.gamesession.region;
 
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.ServerServiceDefinition;
 import io.grpc.TlsServerCredentials;
 import java.nio.file.Files;
