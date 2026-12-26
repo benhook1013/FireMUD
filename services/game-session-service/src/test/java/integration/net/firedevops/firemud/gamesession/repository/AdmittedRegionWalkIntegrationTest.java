@@ -1,22 +1,24 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import com.zaxxer.hikari.HikariDataSource;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
+import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
 import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.presentation.LookViewOutput;
 import net.firedevops.firemud.gamesession.region.CommandHistory;
 import net.firedevops.firemud.gamesession.region.PostgresRegionCommands;
-import net.firedevops.firemud.gamesession.region.RegionConnections;
 import net.firedevops.firemud.gamesession.region.RegionPlayerCommands;
 import net.firedevops.firemud.gamesession.region.RegionRoster;
 import net.firedevops.firemud.gamesession.region.RegionScheduler;
@@ -90,8 +92,14 @@ class AdmittedRegionWalkIntegrationTest
                   throw new AssertionError("Background Account check");
                 },
                 CLOCK);
+        var teardowns = new ConcurrentLinkedQueue<UUID>();
         var connections =
-            new RegionConnections(server, ignored -> HolderEvidence.NOT_SERVED, ignored -> {});
+            roster.connections(transition -> {
+              teardowns.add(transition);
+              return teardowns.size() == 1
+                  ? AdmittedGameplayTeardown.Outcome.CLOSING
+                  : AdmittedGameplayTeardown.Outcome.ENDED;
+            });
         var settings = new RegionSettings(250, 80, 60000, 8, 2, 4, 4, 3, 256, 128, 8);
         try (var leases = new RegionalLeaseOwner(new StringRedisTemplate(redis), commands);
             var scheduler =
@@ -150,6 +158,14 @@ class AdmittedRegionWalkIntegrationTest
               .isEqualTo(10002L);
           session.close();
           assertThat(player.served()).isFalse();
+          play.end(player.address(), EndReason.DISCONNECTED);
+          await()
+              .atMost(Duration.ofSeconds(6))
+              .untilAsserted(() -> {
+                assertThat(teardowns)
+                    .containsExactly(fixture.transitionId(), fixture.transitionId());
+                assertThat(commands.drained()).isEmpty();
+              });
         }
       }
     } finally {
