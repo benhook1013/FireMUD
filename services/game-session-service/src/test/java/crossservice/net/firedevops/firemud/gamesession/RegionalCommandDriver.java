@@ -45,6 +45,7 @@ import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.testcontainers.containers.GenericContainer;
@@ -132,7 +133,35 @@ final class RegionalCommandDriver implements CommandDriver {
     var recovery =
         new PostgresRegionCommands(reserve, SERVER, scope::targets, Duration.ofSeconds(5));
     var events = new RegionConnections(SERVER, a -> HolderEvidence.NOT_SERVED, a -> {});
-    var connection = new LettuceConnectionFactory(redis.getHost(), redis.getMappedPort(6379));
+    var role = new RedisStandaloneConfiguration(redis.getHost(), redis.getMappedPort(6379));
+    var password = UUID.randomUUID().toString();
+    role.setUsername("gamesession_coord_app");
+    role.setPassword(password);
+    assertEquals(
+        "OK",
+        redis
+            .execInContainer(
+                "redis-cli",
+                "ACL",
+                "SETUSER",
+                role.getUsername(),
+                "reset",
+                "on",
+                ">" + password,
+                "~tick-executor-lease:*",
+                "+hello",
+                "+ping",
+                "+client|setinfo",
+                "+acl|whoami",
+                "+script|load",
+                "+evalsha",
+                "+get",
+                "+set",
+                "+pttl",
+                "+pexpire")
+            .getStdout()
+            .trim());
+    var connection = new LettuceConnectionFactory(role);
     connection.afterPropertiesSet();
     cleanup.push(connection::destroy);
     var coordination = new StringRedisTemplate(connection);
@@ -153,9 +182,19 @@ final class RegionalCommandDriver implements CommandDriver {
           cleanup.remove(scheduler);
           leases.close();
           cleanup.remove(leases);
-          var keys = coordination.keys("tick-executor-lease:*");
+          var keys =
+              redis
+                  .execInContainer("redis-cli", "--scan", "--pattern", "tick-executor-lease:*")
+                  .getStdout()
+                  .lines()
+                  .toList();
           assertEquals(1, keys.size());
-          assertTrue(coordination.expire(keys.iterator().next(), Duration.ZERO));
+          assertEquals(
+              "1",
+              redis
+                  .execInContainer("redis-cli", "PEXPIRE", keys.getFirst(), "0")
+                  .getStdout()
+                  .trim());
           var restored = new RegionRoster(reserve, SERVER, settings.intervalMs());
           var resumed =
               new PostgresRegionCommands(reserve, SERVER, restored::targets, Duration.ofSeconds(5));
