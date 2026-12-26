@@ -27,6 +27,17 @@ Durable-first commit and independently fenced cleanup are target state; complete
 - Human review disposition: Revised
 - Review source: `TICK-19`
 
+## Revision of 26 December 2026
+
+The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.
+
+- Region execution stages nothing in Redis, so there is no pending state or lock to clear after a commit. `coordination_cleared` and its compare-and-delete no longer apply to it.
+- The gate for tick `N+1` is `durable_committed` alone: the batch, its results and the region's watermark are committed together under the current fence.
+- Recovery looks at the one open batch in PostgreSQL. It does not compare it with Redis.
+- Durable-first order, effect identity, owner guards and the heartbeat rules are unchanged. Losing or clearing Redis still proves nothing about a commit.
+
+The [regional command contract](../system-architecture-ticks.md#proposed-regional-command-contract) holds the transitions.
+
 ## Context
 
 Durable gameplay commit and removal of Redis coordination state are different boundaries. Treating Redis cleanup as evidence of domain commit can silently lose work, while retaining old pending state after a durable commit can block or interfere with the next tick. A crash can occur between every PostgreSQL, heartbeat, and Redis step, so recovery cannot depend on a cross-store atomic transaction.
