@@ -102,10 +102,10 @@ import net.firedevops.firemud.common.account.startsession.GrpcAccountInitialAdmi
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionSettlementClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionWorldParticipationSettlementClient;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Upload;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
-import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Upload;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
@@ -122,7 +122,6 @@ import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvi
 import net.firedevops.firemud.common.gamedesign.RealmPolicyPublishedEvidence;
 import net.firedevops.firemud.common.gamedesign.RealmPolicySnapshot;
 import net.firedevops.firemud.common.gamedesign.RealmPolicySource;
-import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationClient;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationReadEvidence;
 import net.firedevops.firemud.common.gamesession.GrpcOriginalStartSessionCurrentAttemptClient;
@@ -5100,7 +5099,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 .hasMessage("Unlisted zone part");
             service.stage(Upload.forPart(binding, ref.digest()), ref.digest(), bytes);
             bytes[0] ^= 1;
-            assertThatThrownBy(() -> service.stage(Upload.forPart(binding, ref.digest()), ref.digest(), bytes))
+            assertThatThrownBy(
+                    () -> service.stage(Upload.forPart(binding, ref.digest()), ref.digest(), bytes))
                 .hasMessageContaining("part digest or size differs")
                 .hasNoCause();
           });
@@ -5118,7 +5118,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         further.map(value -> new WorldContentFixture.Sample("commit", value)).orElse(null)) {
       further.ifPresent(value ->
           WorldManifest.split(
-              value, (part, bytes) -> service.stage(Upload.forPart(plan.binding(), part.digest()), part.digest(), bytes)));
+              value,
+              (part, bytes) ->
+                  service.stage(
+                      Upload.forPart(plan.binding(), part.digest()), part.digest(), bytes)));
       applied = service.apply(application);
     }
     assertThat(applications.readCommitted(application).orElseThrow().canonicalBytes())

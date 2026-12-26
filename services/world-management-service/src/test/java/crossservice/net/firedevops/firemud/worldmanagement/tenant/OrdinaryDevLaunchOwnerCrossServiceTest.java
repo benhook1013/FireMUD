@@ -590,9 +590,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
   }
 
   /**
-   * Count work inside the real owner transactions, including triggers and index-only scans.
-   * Each size gets the same allowance per place and a fixed allowance for the operation. A
-   * nested scan of every previous row per place will exceed it regardless of machine speed.
+   * Count work inside the real owner transactions, including triggers and index-only scans. Each
+   * size gets the same allowance per place and a fixed allowance for the operation. A nested scan
+   * of every previous row per place will exceed it regardless of machine speed.
    */
   private static final class WorldWork implements TransactionExecutionListener {
     private record Sample(long writes, long reads) {}
@@ -621,28 +621,31 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     @Override
     public void beforeCommit(TransactionExecution transaction) {
       var start = baselines.remove(transaction);
-      sample().forEach((table, end) -> {
-        reads.merge(table, end.reads() - start.get(table).reads(), Long::sum);
-        writes.merge(table, end.writes() - start.get(table).writes(), Long::sum);
-      });
+      sample()
+          .forEach((table, end) -> {
+            reads.merge(table, end.reads() - start.get(table).reads(), Long::sum);
+            writes.merge(table, end.writes() - start.get(table).writes(), Long::sum);
+          });
     }
 
     private Map<String, Sample> sample() {
       var result = new java.util.HashMap<String, Sample>();
       for (var row :
-          database.dsl().fetch(
-              """
-              SELECT relname, n_tup_ins, seq_tup_read + idx_tup_fetch +
-                  (SELECT coalesce(sum(pg_stat_get_xact_tuples_returned(indexrelid)), 0)
-                   FROM pg_index WHERE indrelid = s.relid) AS reads
-              FROM pg_stat_xact_user_tables s
-              WHERE schemaname = current_schema() AND relname IN (
-                  'room', 'room_exit', 'world_design_aggregate_epoch',
-                  'world_authored_topology_identity', 'world_region_draft_execution_manifest',
-                  'world_canonical_frozen_topology', 'room_instance', 'room_instance_exit',
-                  'world_canonical_instance_topology_identity',
-                  'world_canonical_instance_preparation_execution_manifest')
-              """)) {
+          database
+              .dsl()
+              .fetch(
+                  """
+                  SELECT relname, n_tup_ins, seq_tup_read + idx_tup_fetch +
+                      (SELECT coalesce(sum(pg_stat_get_xact_tuples_returned(indexrelid)), 0)
+                       FROM pg_index WHERE indrelid = s.relid) AS reads
+                  FROM pg_stat_xact_user_tables s
+                  WHERE schemaname = current_schema() AND relname IN (
+                      'room', 'room_exit', 'world_design_aggregate_epoch',
+                      'world_authored_topology_identity', 'world_region_draft_execution_manifest',
+                      'world_canonical_frozen_topology', 'room_instance', 'room_instance_exit',
+                      'world_canonical_instance_topology_identity',
+                      'world_canonical_instance_preparation_execution_manifest')
+                  """)) {
         String table = row.get(0, String.class);
         result.put(table, new Sample(row.get(1, Long.class), row.get(2, Long.class)));
       }

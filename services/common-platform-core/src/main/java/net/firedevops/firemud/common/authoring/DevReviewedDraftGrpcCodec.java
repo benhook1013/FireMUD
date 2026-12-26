@@ -94,8 +94,10 @@ public final class DevReviewedDraftGrpcCodec {
             .setGameDesignVersionRowId(upload.versionRowId())
             .setDigest(digest)
             .setCanonicalPart(ByteString.copyFrom(bytes));
-    upload.header().ifPresent(value ->
-        request.setCanonicalDraftBinding(ByteString.copyFrom(value.canonicalBytes())));
+    upload
+        .header()
+        .ifPresent(
+            value -> request.setCanonicalDraftBinding(ByteString.copyFrom(value.canonicalBytes())));
     return closed(request.build(), MAX_PART_WIRE_BYTES);
   }
 
@@ -120,8 +122,9 @@ public final class DevReviewedDraftGrpcCodec {
               wire.getGameDesignVersionRowId(),
               header.length == 0
                   ? Optional.empty()
-                  : Optional.of(DraftCommitBinding.fromStored(
-                      new String(header, StandardCharsets.UTF_8), wire.getBindingDigest())));
+                  : Optional.of(
+                      DraftCommitBinding.fromStored(
+                          new String(header, StandardCharsets.UTF_8), wire.getBindingDigest())));
       if (upload.header().isEmpty()) return upload;
       var binding = upload.header().orElseThrow();
       if (!upload.equals(Upload.forPart(binding, wire.getDigest()))) throw invalid();

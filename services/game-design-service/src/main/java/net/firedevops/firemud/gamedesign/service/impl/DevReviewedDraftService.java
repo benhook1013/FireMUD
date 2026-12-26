@@ -75,7 +75,13 @@ final class DevReviewedDraftService {
     outsideSql();
     var upload = DevReviewedDraftGrpcCodec.stagedBinding(wire);
     if (upload.header().isPresent()
-        && upload.header().orElseThrow().world().orElseThrow().topicsDigest().equals(wire.getDigest())) {
+        && upload
+            .header()
+            .orElseThrow()
+            .world()
+            .orElseThrow()
+            .topicsDigest()
+            .equals(wire.getDigest())) {
       var binding = upload.header().orElseThrow();
       write.executeWithoutResult(
           ignored -> coordinator.stageTopics(binding, wire.getCanonicalPart().toByteArray()));
