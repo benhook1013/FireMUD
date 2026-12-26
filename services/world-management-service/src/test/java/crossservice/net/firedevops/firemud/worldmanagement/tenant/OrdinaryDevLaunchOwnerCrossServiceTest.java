@@ -569,7 +569,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
           assertThat(player.type("LOOK")).contains(SECOND_ROOM);
           if (rooms == 2000)
-            assertThat(tablesAsLargeAsTheWorld()).containsExactly("world_draft_part");
+            assertThat(tablesHoldingTheWorld())
+                .containsExactly("room", "room_instance", "world_draft_part");
           assertThat(cluster.numericTickInstances()).isZero();
           cluster.restartGameSession();
         }
@@ -714,7 +715,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
   }
 
   /** Retain the original large-value check and independently bound the actual stored byte count. */
-  private static List<String> tablesAsLargeAsTheWorld() throws Exception {
+  private static List<String> tablesHoldingTheWorld() throws Exception {
     var tables = new ArrayList<String>();
     for (var postgres : List.of(WORLD, GS, ACCOUNT)) {
       try (var connection =
@@ -728,24 +729,29 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                           + " quote_ident(column_name) AS value, data_type FROM information_schema.columns"
                           + " JOIN information_schema.tables USING (table_schema, table_name)"
                           + " WHERE table_type = 'BASE TABLE' AND data_type IN"
-                          + " ('text', 'bytea', 'json', 'jsonb') AND table_schema NOT IN"
-                          + " ('pg_catalog', 'information_schema')"
+                          + " ('text', 'character varying', 'bytea', 'json', 'jsonb')"
+                          + " AND table_schema NOT IN ('pg_catalog', 'information_schema')"
                           + " AND table_name NOT LIKE '%_runtime_family_catalog_epoch'")) {
         while (columns.next()) {
-          try (var largest =
+          boolean bytes = "bytea".equals(columns.getString("data_type"));
+          String value = columns.getString("value") + (bytes ? "" : "::text");
+          // One value never holds the world, and a copy split over many values still shows a
+          // room's own text. Encoded copies would need far more than one value may hold.
+          try (var held =
               connection
                   .createStatement()
                   .executeQuery(
-                      "SELECT max(octet_length(%1$s::text)),max(octet_length(%1$s%2$s)) FROM %3$s"
+                      "SELECT max(octet_length(%1$s)), count(*) FILTER (WHERE position(%2$s in %1$s) > 0) FROM %3$s"
                           .formatted(
-                              columns.getString("value"),
-                              "bytea".equals(columns.getString("data_type")) ? "" : "::text",
+                              value,
+                              bytes ? "'Meadows '::bytea" : "'Meadows '",
                               columns.getString("place")))) {
-            largest.next();
-            assertThat(largest.getLong(2))
+            held.next();
+            String table = columns.getString("table_name");
+            if (held.getLong(2) > 0) tables.add(table);
+            assertThat(held.getLong(1))
                 .as("%s.%s", columns.getString("place"), columns.getString("value"))
-                .isLessThanOrEqualTo(262144L + 32768L);
-            if (largest.getLong(1) > 300_000) tables.add(columns.getString("table_name"));
+                .isLessThanOrEqualTo(262144L);
           }
         }
       }

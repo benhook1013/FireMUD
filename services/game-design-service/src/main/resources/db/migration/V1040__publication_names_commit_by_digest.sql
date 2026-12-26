@@ -585,12 +585,14 @@ BEGIN
                     '{"schemaVersion":1,"familyCounts":[{"family":"WORLD_INBOUND_SOURCE_FAMILY_LOOT_REFERENCE_ROOT","count":0},{"family":"WORLD_INBOUND_SOURCE_FAMILY_LOOT_REFERENCE_ATTACHMENT","count":0},{"family":"WORLD_INBOUND_SOURCE_FAMILY_BEHAVIOR_SELECTION","count":0},{"family":"WORLD_INBOUND_SOURCE_FAMILY_BEHAVIOR_BINDING","count":0},{"family":"WORLD_INBOUND_SOURCE_FAMILY_AUTOMATION_HOOK","count":0},{"family":"WORLD_INBOUND_SOURCE_FAMILY_AUTOMATION_SCRIPT_REFERENCE","count":0},{"family":"WORLD_INBOUND_SOURCE_FAMILY_AUTOMATION_TARGET_BINDING","count":0}]}'::JSONB)
         ) IS NOT TRUE) OR inventory->>'completeness' IS DISTINCT FROM 'COMPLETE'
         OR (SELECT count(*) FROM jsonb_object_keys(inventory)) <> 10
+        OR selector->'request'->>'worldAffectedTuplesDigest' IS DISTINCT FROM selected->>'worldAffectedTuplesDigest'
         OR owner->>'targetNamespace' IS DISTINCT FROM selector->'request'->>'targetNamespace'
         OR owner->>'canonicalTenantId' IS DISTINCT FROM selector->'request'->>'canonicalTenantId'
         OR owner->>'canonicalVersionId' IS DISTINCT FROM selector->'request'->>'canonicalVersionId'
         OR owner->>'intakeRequestId' IS DISTINCT FROM selector->'request'->>'intakeRequestId'
         OR application->>'applicationOperationId' IS DISTINCT FROM receipt->>'operationId'
         OR application->>'applicationRequestId' IS DISTINCT FROM selected->'intent'->>'selectedCommitRequestId'
+        OR receipt->>'requestId' IS DISTINCT FROM selected->'intent'->>'selectedCommitRequestId'
         OR application->>'appliedCommitId' IS DISTINCT FROM selector->'request'->>'appliedCommitId'
         OR application->>'bindingDigest' IS DISTINCT FROM selected->'intent'->>'selectedCommitDigest'
         OR application->>'appliedResultDigest' IS DISTINCT FROM selector->>'appliedResultDigest'

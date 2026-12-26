@@ -202,6 +202,7 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
             .equals(result.publicEvidence().sourceModel().worldAffectedTuplesDigest())
         || !world.appliedResultDigest().equals(application.appliedResultDigest())
         || !receipt.operationId().equals(application.applicationOperationId())
+        || !receipt.requestId().equals(application.applicationRequestId())
         || !receipt.graphDigest().equals(result.publicEvidence().sourceModel().graphDigest())) {
       throw new IllegalArgumentException(
           "World inventory differs from exact selector APPLIED operation or graph");

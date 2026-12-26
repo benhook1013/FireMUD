@@ -80,6 +80,7 @@ public final class GameDesignPublicationOperationBinding {
         || !selection.digest().equals("sha256:" + freeze.requestDigest())
         || !intent.expectedVersionStateEpoch().equals(Long.toString(freeze.versionStateEpoch()))
         || !intent.selectedCommitId().toString().equals(freeze.appliedCommitId())
+        || !selection.selectedCommit().requestId().equals(world.selectorReceipt().requestId())
         || !selection.selectedCommit().digest().equals(world.selectorReceipt().bindingDigest())) {
       throw new IllegalArgumentException("PUBLICATION_OPERATION_IDENTITY_CONFLICT");
     }

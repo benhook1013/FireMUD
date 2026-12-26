@@ -137,17 +137,22 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
   @Test
   void freshAndRetainedUpgradeAppendExactInstalledCatalogWithoutChangingHistoricalBytes() {
     assertThat(retainedFacts(retained)).isEqualTo(retainedBeforeUpgrade);
-    assertThat(function("world_consume_region_execution_manifest(text,text,jsonb,jsonb)"))
-        .isEqualTo(consumerBeforeUpgrade);
+    // V1083 puts its own check in front of the original consumer and leaves the rest as it was.
+    var consumer = function("world_consume_region_execution_manifest(text,text,jsonb,jsonb)");
+    int kept = 0;
+    while (consumer.charAt(kept) == consumerBeforeUpgrade.charAt(kept)) kept++;
+    assertThat(consumer)
+        .endsWith(consumerBeforeUpgrade.substring(kept))
+        .hasSizeGreaterThan(consumerBeforeUpgrade.length());
     assertThat(function("world_guard_graph_application()")).isEqualTo(freshGuardBeforeUpgrade);
     assertThat(catalogFacts())
         .startsWith(catalogBeforeUpgrade.substring(0, catalogBeforeUpgrade.length() - 1));
-    assertCatalogSeal(dsl, 28);
+    assertCatalogSeal(dsl, 29);
     String freshSchema =
         "world_existing_region_fresh_" + UUID.randomUUID().toString().replace("-", "");
     var fresh = source(freshSchema);
     migration(fresh, freshSchema, null).migrate();
-    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 28);
+    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 29);
   }
 
   @Test

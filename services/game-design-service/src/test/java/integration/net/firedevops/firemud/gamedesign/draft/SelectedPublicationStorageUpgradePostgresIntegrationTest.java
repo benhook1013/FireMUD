@@ -283,6 +283,40 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
         (new String(inventory, StandardCharsets.UTF_8).replaceFirst("\\{", "{\"schemaVersion\":1,"))
             .getBytes(StandardCharsets.UTF_8);
     malformed.add(operationBytes(fixture.operation(), duplicateMember));
+    var otherAffectedSet = JSON.readValue(fixture.operation().world().canonicalBytes(), Map.class);
+    member(otherAffectedSet, "request")
+        .put("worldAffectedTuplesDigest", "sha256:" + "2".repeat(64));
+    malformed.add(
+        framed(
+            V2,
+            fixture.operation().account().canonicalBytes(),
+            canonical(otherAffectedSet),
+            inventory,
+            sha256(inventory)));
+    var receipt = fixture.operation().world().selectorReceipt();
+    var otherRequest = JSON.readValue(fixture.operation().world().canonicalBytes(), Map.class);
+    otherRequest.put(
+        "selectorReceiptBytesBase64",
+        java.util.Base64.getEncoder()
+            .encodeToString(
+                WorldDraftStartLocationEvidence.create(
+                        receipt.targetNamespace(),
+                        receipt.operationId(),
+                        UUID.randomUUID(),
+                        receipt.commitId(),
+                        receipt.authorizationFenceId(),
+                        receipt.accountBindingDigest(),
+                        receipt.bindingDigest(),
+                        receipt.startLocation(),
+                        receipt.graphDigest())
+                    .canonicalBytes()));
+    malformed.add(
+        framed(
+            V2,
+            fixture.operation().account().canonicalBytes(),
+            canonical(otherRequest),
+            inventory,
+            sha256(inventory)));
     for (byte[] bytes : malformed) {
       deny(fixture, () -> requireInventory(fixture, bytes), null);
     }

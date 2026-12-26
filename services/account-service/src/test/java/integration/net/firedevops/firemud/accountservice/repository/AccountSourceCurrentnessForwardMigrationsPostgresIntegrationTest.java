@@ -746,6 +746,7 @@ class AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest {
     String receiptJson =
         jsonObject(
             "operationId", jsonString(applicationOperationId.toString()),
+            "requestId", jsonString(selectedCommit.requestId().toString()),
             "bindingDigest", jsonString(selectedCommit.digest()),
             "graphDigest", jsonString(graphDigest));
     String selectorJson =

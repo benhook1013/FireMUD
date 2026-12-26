@@ -7,6 +7,8 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.world.PublishedRealmEntryPolicySetEvidenceTest;
+import net.firedevops.firemud.common.world.WorldDraftStartLocationEvidence;
+import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import org.junit.jupiter.api.Test;
 
 /** Structural retention proof; upstream authority is explicitly stipulated by the fixture. */
@@ -87,6 +89,40 @@ class GameDesignPublicationOperationBindingTest {
                   operation.account(), operation.world(), bytes, digest))
           .isInstanceOf(IllegalArgumentException.class);
     }
+  }
+
+  @Test
+  void aValidReceiptForAnotherRequestDenies() throws Exception {
+    var operation = PublishedRealmEntryPolicySetEvidenceTest.operation(5L);
+    var world = operation.world();
+    var receipt = world.selectorReceipt();
+    var other =
+        WorldDraftStartLocationEvidence.create(
+            receipt.targetNamespace(),
+            receipt.operationId(),
+            java.util.UUID.randomUUID(),
+            receipt.commitId(),
+            receipt.authorizationFenceId(),
+            receipt.accountBindingDigest(),
+            receipt.bindingDigest(),
+            receipt.startLocation(),
+            receipt.graphDigest());
+    var wrong =
+        new WorldPublishedStartLocationEvidence(
+            world.request(), other.canonicalBytes(), world.appliedResultDigest());
+
+    assertThatThrownBy(() ->
+            WorldSelectedPublicationArtifactInventoryEvidence.fromRetainedSelection(
+                operation.account(),
+                wrong,
+                operation.inventory().canonicalBytes(),
+                operation.inventory().digest()))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+            GameDesignPublicationOperationBinding.requireAccountWorldCorrelation(
+                operation.account(), wrong))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("PUBLICATION_OPERATION_IDENTITY_CONFLICT");
   }
 
   @Test

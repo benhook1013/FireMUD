@@ -19,6 +19,7 @@ import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence.Outcome;
@@ -30,6 +31,7 @@ import net.firedevops.firemud.common.publication.PublishedRealmEntryPolicyReadGr
 import net.firedevops.firemud.common.publication.PublishedRealmEntryPolicySetEvidence;
 import net.firedevops.firemud.common.publication.RealmEntryPolicy;
 import net.firedevops.firemud.common.security.SessionContext;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.gamedesign.publication.GameDesignPublicationOperation;
 import net.firedevops.firemud.gamedesign.publication.IsolatedPublicationOperationFixtures;
 import net.firedevops.firemud.gamedesign.publication.RealmPolicyPublicationGrpcService;
@@ -38,6 +40,8 @@ import net.firedevops.firemud.gamedesign.publication.RealmPolicyPublishedEvidenc
 import net.firedevops.firemud.gamedesign.publication.RealmPolicySource;
 import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesRequest;
 import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesResponse;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedHelpTopicsRequest;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedHelpTopicsResponse;
 import net.firedevops.firemud.gamedesign.v1.ResolvePublishedRealmEntryPolicyRequest;
 import net.firedevops.firemud.gamedesign.v1.ResolvePublishedRealmEntryPolicyResponse;
 import org.junit.jupiter.api.Test;
@@ -187,6 +191,56 @@ class RealmPolicyPublicationGrpcServiceTest {
     when(owner.readPublishedSet(any(UUID.class), any(UUID.class)))
         .thenThrow(new IllegalStateException("ISOLATED contradictory owner evidence"));
     assertThat(callList(handler, request, peer).error).isEqualTo(Status.Code.FAILED_PRECONDITION);
+  }
+
+  @Test
+  void helpTopicsReachOnlyGameSessionAndOnlyUnderTheirPublishedDigest() {
+    var topics = WorldHelpTopics.of(WorldContentFixture.twoRooms());
+    var request = helpRequest(topics.digest());
+    var wire = PublishedRealmEntryPolicyReadGrpcCodec.toRequest(request);
+    var owner = mock(RealmPolicyPublicationService.class);
+    var handler = new RealmPolicyPublicationGrpcService(owner, NAMESPACE);
+    var peer = peer("game-session-service", NAMESPACE);
+
+    assertThat(callHelp(handler, wire, peer("account-service", NAMESPACE)).error)
+        .isEqualTo(Status.Code.PERMISSION_DENIED);
+    verifyNoInteractions(owner);
+
+    when(owner.readPublishedHelpTopics(any(UUID.class), any(UUID.class)))
+        .thenReturn(Optional.of(topics));
+    var read =
+        PublishedRealmEntryPolicyReadGrpcCodec.fromResponse(
+            request, callHelp(handler, wire, peer).response);
+    assertThat(read.topics().get("garden").aliases()).containsExactly("lawn");
+    var other =
+        PublishedRealmEntryPolicyReadGrpcCodec.toRequest(helpRequest("sha256:" + "f".repeat(64)));
+    assertThat(callHelp(handler, other, peer).error).isEqualTo(Status.Code.FAILED_PRECONDITION);
+
+    when(owner.readPublishedHelpTopics(any(UUID.class), any(UUID.class)))
+        .thenReturn(Optional.empty());
+    assertThat(callHelp(handler, wire, peer).error).isEqualTo(Status.Code.NOT_FOUND);
+    when(owner.readPublishedHelpTopics(any(UUID.class), any(UUID.class)))
+        .thenThrow(new IllegalStateException("ISOLATED changed source"));
+    assertThat(callHelp(handler, wire, peer).error).isEqualTo(Status.Code.FAILED_PRECONDITION);
+  }
+
+  private static PublishedRealmEntryPolicyReadGrpcCodec.HelpTopicsRequest helpRequest(
+      String digest) {
+    return new PublishedRealmEntryPolicyReadGrpcCodec.HelpTopicsRequest(
+        NAMESPACE,
+        UUID.fromString("99999999-9999-4999-8999-999999999999"),
+        UUID.fromString("11111111-1111-4111-8111-111111111111"),
+        UUID.fromString("22222222-2222-4222-8222-222222222222"),
+        digest);
+  }
+
+  private static HelpCollector callHelp(
+      RealmPolicyPublicationGrpcService handler,
+      ReadPublishedHelpTopicsRequest request,
+      GrpcPeerIdentity peer) {
+    var observer = new HelpCollector();
+    withPeer(peer, () -> handler.readPublishedHelpTopics(request, observer));
+    return observer;
   }
 
   static PublishedRealmEntryPolicyReadGrpcCodec.ListRequest listRequest(Fixture fixture) {
@@ -411,6 +465,25 @@ class RealmPolicyPublicationGrpcServiceTest {
 
     @Override
     public void onNext(ResolvePublishedRealmEntryPolicyResponse value) {
+      response = value;
+    }
+
+    @Override
+    public void onError(Throwable failure) {
+      error = Status.fromThrowable(failure).getCode();
+    }
+
+    @Override
+    public void onCompleted() {}
+  }
+
+  private static final class HelpCollector
+      implements StreamObserver<ReadPublishedHelpTopicsResponse> {
+    private ReadPublishedHelpTopicsResponse response;
+    private Status.Code error;
+
+    @Override
+    public void onNext(ReadPublishedHelpTopicsResponse value) {
       response = value;
     }
 

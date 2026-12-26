@@ -311,6 +311,7 @@ BEGIN
         OR owner->>'intakeRequestId' IS DISTINCT FROM selector->'request'->>'intakeRequestId'
         OR application->>'applicationOperationId' IS DISTINCT FROM receipt->>'operationId'
         OR application->>'applicationRequestId' IS DISTINCT FROM selected->'intent'->>'selectedCommitRequestId'
+        OR receipt->>'requestId' IS DISTINCT FROM selected->'intent'->>'selectedCommitRequestId'
         OR application->>'appliedCommitId' IS DISTINCT FROM selector->'request'->>'appliedCommitId'
         OR application->>'bindingDigest' IS DISTINCT FROM selected->'intent'->>'selectedCommitDigest'
         OR application->>'appliedResultDigest' IS DISTINCT FROM selector->>'appliedResultDigest'

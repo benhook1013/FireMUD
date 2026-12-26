@@ -78,6 +78,8 @@ import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.entitymanagement.sourceintake.OrdinaryDevEntityPublicationRegistration;
 import net.firedevops.firemud.gamedesign.model.VersionLifecycleState;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
+import net.firedevops.firemud.gamedesign.publication.RealmPolicyPublicationRepository;
+import net.firedevops.firemud.gamedesign.publication.RealmPolicyPublicationService;
 import net.firedevops.firemud.gamedesign.publication.TemplateReferenceRepository;
 import net.firedevops.firemud.gamedesign.repository.AccountAuthorizedTenantCreationRepository;
 import net.firedevops.firemud.gamedesign.repository.DevInitialDraftCreationRepository;
@@ -646,6 +648,16 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     var published = phase.publish(creator, initial, commit, publish);
     assertThat(published.outcome()).isEqualTo(PublishOutcome.PUBLISHED);
     assertPublished();
+
+    // Game Design started afresh still answers HELP from what was published.
+    var help =
+        new RealmPolicyPublicationService(
+                new RealmPolicyPublicationRepository(gameDesign.dsl()), gameDesign.transactions())
+            .readPublishedHelpTopics(
+                initial.target().canonicalTenantId(), initial.target().canonicalVersionId())
+            .orElseThrow();
+    assertThat(help.digest()).isEqualTo(WorldHelpTopics.of(CONTENT).digest());
+    assertThat(help.topics().get("garden").aliases()).containsExactly("lawn");
 
     // A settled publication is read back, even without a usable sign-in.
     assertThat(phase.publish("not-a-current-creator", initial, commit, publish))
