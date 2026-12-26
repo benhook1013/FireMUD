@@ -73,6 +73,7 @@ public interface RegionCommands {
     }
   }
 
+  /** A path-only notice has an empty command ID, NOT_APPLIED and reason PATH_BROKEN. */
   record Result(
       Optional<Address> address,
       String commandId,

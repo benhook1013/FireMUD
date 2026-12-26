@@ -322,6 +322,24 @@ class RegionRunTest {
   }
 
   @Test
+  void noServingLeaseIsPublishedUntilOpenBatchFinishesAndHoldersResolve() {
+    var before = start(REGION);
+    stop = Stop.SEAL;
+    assertThatThrownBy(() -> tick(before)).isInstanceOf(Crash.class);
+    stop = null;
+    var successor =
+        new RegionRun(new Target(REGION, 1, Optional.of(installed), 250), services, time.get());
+    successor.run();
+    assertThat(open).isNull();
+    assertThat(outcome).isEqualTo("never");
+    verify(lease, never()).activated(installed);
+    successor.run();
+    verify(lease).activated(installed);
+    successor.retire();
+    verify(lease).retire();
+  }
+
+  @Test
   void settleAndFinishLocalRefusalsWithoutAnyApply() {
     refuse = true;
     stop = Stop.SEAL;
@@ -507,9 +525,11 @@ class RegionRunTest {
     time.set(TimeUnit.SECONDS.toNanos(49));
     run.run();
     verify(recovery, never()).activate(any(), any());
+    verify(lease, never()).activated(any());
     time.set(TimeUnit.SECONDS.toNanos(50));
     run.run();
     verify(recovery).activate(installed, java.util.Map.of(holder, Disposition.DROP));
+    verify(lease).activated(installed);
     assertThat(run.phase).isEqualTo(Phase.DUE);
   }
 }

@@ -116,14 +116,16 @@ final class RegionRun {
     long start = now();
     try {
       if (!lost && lease.renew()) scheduleRenewal(start);
-      else lost = true;
+      else retire();
     } catch (RuntimeException unavailable) {
-      lost = true;
+      retire();
     }
   }
 
   void retire() {
     lost = true;
+    var held = lease;
+    if (held != null) held.retire();
   }
 
   boolean lost() {
@@ -219,6 +221,10 @@ final class RegionRun {
       }
       scheduleRenewal(start);
       lease = grant.get();
+      if (lost) {
+        lease.retire();
+        return;
+      }
     } else if (!current()) {
       return;
     }
@@ -305,6 +311,8 @@ final class RegionRun {
       retryAt = now() + TimeUnit.MILLISECONDS.toNanos(50);
       return;
     }
+    if (lost) return;
+    lease.activated(owner);
     firstProbe.clear();
     failures = 0;
     takeover = false;

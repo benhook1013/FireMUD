@@ -26,9 +26,11 @@ public class RegionalSchedulingConfiguration {
   }
 
   @Bean
-  RegionalLeaseOwner regionalLeaseOwner(@CoordinationRedis StringRedisTemplate redis)
+  RegionalLeaseOwner regionalLeaseOwner(
+      @CoordinationRedis StringRedisTemplate redis,
+      @Qualifier("regionRecovery") RegionCommands.Recovery recovery)
       throws IOException {
-    return new RegionalLeaseOwner(redis);
+    return new RegionalLeaseOwner(redis, recovery);
   }
 
   @Bean

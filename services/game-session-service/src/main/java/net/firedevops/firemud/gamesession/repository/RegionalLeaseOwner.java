@@ -1,12 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
-import static net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution.ACQUIRE_ID;
-import static net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution.ACQUIRE_PATH;
-import static net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution.READ_ID;
-import static net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution.READ_PATH;
-import static net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID;
-import static net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_PATH;
 
 import java.io.IOException;
 import java.security.MessageDigest;
@@ -20,15 +14,21 @@ import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
+import net.firedevops.firemud.common.runtime.RuntimeIdentity;
+import net.firedevops.firemud.gamesession.region.RegionCommands;
 import net.firedevops.firemud.gamesession.region.RegionLeases;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionRuntimeStatusRepository.Source;
+import net.firedevops.firemud.gamesession.service.RegionalLeaseScriptContribution;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import org.springframework.data.redis.connection.ReturnType;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-/** Typed owner of the existing registered region scripts on the coordination role only. */
+/** The command lease proves physical possession. Only the command row proves ownership. */
 public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
   private static final String PRINCIPAL = "gamesession_coord_app";
   private final StringRedisTemplate commands;
@@ -36,21 +36,19 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
   private final LettuceConnectionFactory renewalFactory;
   private final StringRedisTemplate renewals;
   private final ConcurrentHashMap<CommandRegion, Grant> pending = new ConcurrentHashMap<>();
-  private final Script acquire;
-  private final Script renew;
-  private final Script read;
+  private final ConcurrentHashMap<String, Grant> active = new ConcurrentHashMap<>();
+  private final RegionCommands.Recovery recovery;
+  private final Script script;
 
-  public RegionalLeaseOwner(@CoordinationRedis StringRedisTemplate commands) throws IOException {
+  public RegionalLeaseOwner(
+      @CoordinationRedis StringRedisTemplate commands, RegionCommands.Recovery recovery)
+      throws IOException {
     this.commands = commands;
+    this.recovery = recovery;
     role = (LettuceConnectionFactory) commands.getRequiredConnectionFactory();
     var catalog =
-        RedisScriptCatalog.fromContributions(
-            List.of(
-                new net.firedevops.firemud.gamesession.service
-                    .CanonicalGameplayRegionLeaseRedisScriptContribution()));
-    acquire = new Script(catalog.require(ACQUIRE_ID), ACQUIRE_PATH, false);
-    renew = new Script(catalog.require(RENEW_ID), RENEW_PATH, false);
-    read = new Script(catalog.require(READ_ID), READ_PATH, true);
+        RedisScriptCatalog.fromContributions(List.of(new RegionalLeaseScriptContribution()));
+    script = new Script(catalog.require(RegionalLeaseScriptContribution.ID));
     // The renewal channel has its own socket. Never use it while the role's startup gate is shut.
     renewalFactory =
         new LettuceConnectionFactory(
@@ -61,6 +59,7 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
 
   @Override
   public void close() {
+    active.clear();
     pending.clear();
     renewalFactory.destroy();
   }
@@ -73,34 +72,73 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
             .setGameInstanceId(instance.toString())
             .setRegionId(region.toString())
             .build();
-    var grant = new Grant(scope, epoch, 0, token);
+    var grant = new Grant(scope, epoch, 1, token, false);
     if (!grant.current() || pending.putIfAbsent(scope, grant) != null) throw unavailable();
   }
 
   @Override
   public Optional<Lease> acquire(CommandRegion region, long epoch, long ttlMs) {
-    if (ttlMs < 1 || epoch < 1) throw new IllegalArgumentException("Invalid lease timing or epoch");
+    if (ttlMs < 1 || ttlMs > Integer.MAX_VALUE || epoch < 1)
+      throw new IllegalArgumentException("Invalid lease timing or epoch");
     var retained = pending.remove(region);
-    if (retained != null && retained.epoch.equals(Long.toString(epoch))) {
-      var taken = new Grant(region, epoch, ttlMs, retained.token);
+    if (retained != null && retained.epoch == epoch) {
+      var taken = new Grant(region, epoch, ttlMs, retained.token, false);
       if (taken.current() && taken.renew()) return Optional.of(taken);
       return Optional.empty();
     }
-    var grant = new Grant(region, epoch, ttlMs, UUID.randomUUID().toString());
-    long outcome = grant.invoke(commands, acquire);
+    var grant = new Grant(region, epoch, ttlMs, UUID.randomUUID().toString(), true);
+    long outcome = grant.invoke(commands, "ACQUIRE");
     if (outcome == 0) return Optional.empty();
-    if (outcome != 1 && outcome != 2) throw unavailable();
+    if (outcome != 1) throw unavailable();
     return Optional.of(grant);
+  }
+
+  /** No Redis request or transfer spans a row lock. Recheck the exact local grant after I/O. */
+  Optional<LeaseGrant> forTransfer(Source source, long epoch, RuntimeIdentity identity) {
+    var key =
+        CanonicalGameplayRegionRedisKeys.lease(
+            source.tenantId(), source.gameInstanceId(), source.regionId());
+    var grant = active.get(key);
+    if (grant == null
+        || !grant.fresh
+        || grant.epoch != epoch
+        || !grant.confirm(identity.serviceInstanceId())) {
+      return Optional.empty();
+    }
+    return Optional.of(LeaseGrant.fromScheduler(source, epoch, identity, this, grant.token));
+  }
+
+  boolean isActive(LeaseGrant held) {
+    return confirmed(held).isPresent();
+  }
+
+  long transferTtl(LeaseGrant held) {
+    var grant = confirmed(held).orElseThrow(RegionalLeaseOwner::unavailable);
+    if (!grant.fresh) throw unavailable();
+    return grant.ttl;
+  }
+
+  private Optional<Grant> confirmed(LeaseGrant held) {
+    return Optional.ofNullable(active.get(held.key()))
+        .filter(g ->
+            g.epoch == held.regionEpoch()
+                && g.correlation().equals(held.tokenCorrelation())
+                && g.confirm(held.ownerInstanceId()));
   }
 
   private final class Grant implements Lease {
     private final String token;
     private final String leaseKey;
-    private final String metaKey;
-    private final String epoch;
-    private final String ttl;
+    private final CommandRegion region;
+    private final long epoch;
+    private final long ttl;
+    private final boolean fresh;
+    private volatile RegionOwner installed;
+    private volatile boolean retired;
 
-    Grant(CommandRegion region, long epoch, long ttlMs, String token) {
+    Grant(CommandRegion region, long epoch, long ttlMs, String token, boolean fresh) {
+      this.region = region;
+      this.fresh = fresh;
       this.token = token;
       var tenant = UUID.fromString(region.getTenantId());
       var instance = UUID.fromString(region.getGameInstanceId());
@@ -109,9 +147,33 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
           || !instance.toString().equals(region.getGameInstanceId())
           || !id.toString().equals(region.getRegionId())) throw unavailable();
       leaseKey = CanonicalGameplayRegionRedisKeys.lease(tenant, instance, id);
-      metaKey = CanonicalGameplayRegionRedisKeys.meta(tenant, instance, id);
-      this.epoch = Long.toString(epoch);
-      ttl = Long.toString(ttlMs);
+      this.epoch = epoch;
+      ttl = ttlMs;
+    }
+
+    @Override
+    public synchronized void activated(RegionOwner owner) {
+      if (retired
+          || !region.equals(owner.getRegion())
+          || epoch != owner.getRegionEpoch()
+          || installed != null) {
+        throw unavailable();
+      }
+      installed = owner;
+      if (active.putIfAbsent(leaseKey, this) != null) throw unavailable();
+    }
+
+    @Override
+    public synchronized void retire() {
+      retired = true;
+      active.remove(leaseKey, this);
+    }
+
+    boolean confirm(String server) {
+      return !retired
+          && recovery.active(installed, correlation(), server)
+          && current()
+          && active.get(leaseKey) == this;
     }
 
     @Override
@@ -122,26 +184,25 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     @Override
     public boolean current() {
       long started = System.nanoTime();
-      long remaining = invoke(commands, read);
-      return remaining > 0
+      long remaining = invoke(commands, "READ");
+      return !retired
+          && remaining > 0
           && System.nanoTime() - started < TimeUnit.MILLISECONDS.toNanos(remaining);
     }
 
     @Override
     public boolean renew() {
       long started = System.nanoTime();
-      return invoke(renewals, renew) == 1
-          && System.nanoTime() - started < TimeUnit.MILLISECONDS.toNanos(Long.parseLong(ttl));
+      return !retired
+          && invoke(renewals, "RENEW") == 1
+          && System.nanoTime() - started < TimeUnit.MILLISECONDS.toNanos(ttl);
     }
 
-    long invoke(StringRedisTemplate client, Script script) {
+    long invoke(StringRedisTemplate client, String action) {
       if (!role.isRunning()
           || TransactionSynchronizationManager.isActualTransactionActive()
           || TransactionSynchronizationManager.isSynchronizationActive()) throw unavailable();
-      var args =
-          script == read
-              ? List.of(leaseKey, metaKey, "gs_region_lease_read_ttl/v1", token, epoch)
-              : List.of(leaseKey, metaKey, "gs_region_lease/v2", token, epoch, ttl, "0");
+      var args = List.of(leaseKey, "gs_command_lease/v1", action, token, Long.toString(ttl));
       var bytes = args.stream().map(s -> s.getBytes(US_ASCII)).toArray(byte[][]::new);
       Long result =
           client.execute(
@@ -156,7 +217,7 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
                       script.loaded = true;
                     }
                     try {
-                      return lua.evalSha(script.sha, ReturnType.INTEGER, 2, bytes);
+                      return lua.evalSha(script.sha, ReturnType.INTEGER, 1, bytes);
                     } catch (RuntimeException failure) {
                       // A replaced server may have an empty script cache. A failed call grants no
                       // lease.
@@ -174,17 +235,12 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     private final String sha;
     private volatile boolean loaded;
 
-    Script(RedisScriptDescriptor entry, String path, boolean read) throws IOException {
+    Script(RedisScriptDescriptor entry) throws IOException {
+      var path = RegionalLeaseScriptContribution.PATH;
       var tag = RedisScriptDescriptor.HashTagDeclaration.REQUIRED;
       var keys =
-          List.of(
-              new RedisScriptDescriptor.KeySpec("regionLease", "tick-executor-lease:", tag),
-              new RedisScriptDescriptor.KeySpec("regionMeta", "tick:", tag));
-      var arguments =
-          read
-              ? List.of("schema", "token", "expectedRegionEpoch")
-              : List.of(
-                  "schema", "token", "expectedRegionEpoch", "leaseTtlMs", "absoluteDeadlineMillis");
+          List.of(new RedisScriptDescriptor.KeySpec("regionLease", "tick-executor-lease:", tag));
+      var arguments = List.of("schema", "action", "token", "leaseTtlMs");
       if (!entry.owner().equals("game-session-service")
           || !entry.principal().equals(PRINCIPAL)
           || !entry.resourcePath().equals(path)

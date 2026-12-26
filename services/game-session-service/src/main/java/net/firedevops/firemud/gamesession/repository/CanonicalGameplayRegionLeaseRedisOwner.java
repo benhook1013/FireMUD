@@ -623,6 +623,26 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     }
   }
 
+  /** Only the bounded frozen transfer needs a real extension for its SQL deadline. */
+  void renewForTransfer(LeaseGrant grant, Duration leaseTtl) {
+    requireNoAmbientTransaction();
+    if (handoffDeadline == null || handoffDeadline.isExpiredIncludingWallCutoff(handoffClock))
+      throw unavailable();
+    if (!grant.borrowed) {
+      renew(grant, leaseTtl);
+      return;
+    }
+    long ttl = Math.max(ttlMillis(leaseTtl), grant.recipient.transferTtl(grant));
+    if (execute(
+            CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID,
+            CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_PATH,
+            LEASE_ARGUMENTS,
+            grant,
+            ttl,
+            true)
+        != 1L) throw unavailable();
+  }
+
   void renew(LeaseGrant grant, Duration leaseTtl, Clock clock, OperationDeadline freshness) {
     withGrantDeadline(clock, freshness).renew(grant, leaseTtl);
   }
@@ -2052,6 +2072,26 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     private int renewing;
     private boolean relinquished;
     private RegionalLeaseOwner recipient;
+    private boolean borrowed;
+
+    static LeaseGrant fromScheduler(
+        CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+        long epoch,
+        RuntimeIdentity identity,
+        RegionalLeaseOwner owner,
+        String token) {
+      var grant =
+          new LeaseGrant(
+              source, epoch, token, requireOwnerService(identity), requireOwnerInstance(identity));
+      grant.recipient = Objects.requireNonNull(owner);
+      grant.borrowed = true;
+      grant.relinquished = true;
+      return grant;
+    }
+
+    long regionEpoch() {
+      return regionEpoch;
+    }
 
     private synchronized boolean beginRenewal() {
       if (relinquished) return false;

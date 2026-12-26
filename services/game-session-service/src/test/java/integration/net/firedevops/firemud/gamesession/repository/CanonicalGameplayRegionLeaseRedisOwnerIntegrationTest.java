@@ -31,8 +31,10 @@ import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
+import net.firedevops.firemud.gamesession.region.RegionCommands;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -65,7 +67,8 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
       config.setPassword(PASSWORD);
       var factory = new LettuceConnectionFactory(config);
       factory.afterPropertiesSet();
-      try (var scheduler = new RegionalLeaseOwner(new StringRedisTemplate(factory))) {
+      var recovery = org.mockito.Mockito.mock(RegionCommands.Recovery.class);
+      try (var scheduler = new RegionalLeaseOwner(new StringRedisTemplate(factory), recovery)) {
         var play =
             new CanonicalGameplayRegionLeaseRedisOwner(
                 redis.ownerClient(), RedisFixture.redisUri(PRINCIPAL, PASSWORD), redis.catalog());
@@ -93,6 +96,19 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         var taken = scheduler.acquire(region, 7, 30000).orElseThrow();
         assertThat(taken.correlation()).isEqualTo(original.tokenCorrelation());
         assertThat(taken.current()).isTrue();
+        var owner =
+            RegionOwner.newBuilder()
+                .setRegion(region)
+                .setRegionEpoch(7)
+                .setExecutorFence("first")
+                .setOwnerCount(1)
+                .build();
+        taken.activated(owner);
+        assertThat(scheduler.isActive(original)).isFalse();
+        org.mockito.Mockito.when(recovery.active(owner, taken.correlation(), "play"))
+            .thenReturn(true);
+        assertThat(scheduler.isActive(original)).isTrue();
+        assertThat(scheduler.forTransfer(source, 7, identity("play"))).isEmpty();
         original.handoffTo(scheduler);
         assertThat(scheduler.acquire(region, 7, 30000)).isEmpty();
         long expiry = redis.admin().pexpiretime(key);
@@ -102,7 +118,10 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         play.forHandoffDeadline(Clock.systemUTC(), System.currentTimeMillis() + 5000)
             .renew(original, Duration.ofMinutes(1));
         assertThat(redis.admin().pexpiretime(key)).isEqualTo(expiry);
-        redis.admin().pexpire(key, 0);
+        redis.admin().flushdb();
+        assertThat(scheduler.isActive(original)).isFalse();
+        taken.retire();
+        // A restart with only PostgreSQL progress must not require or rebuild old tick metadata.
         var first = CompletableFuture.supplyAsync(() -> scheduler.acquire(region, 7, 30000));
         var second = CompletableFuture.supplyAsync(() -> scheduler.acquire(region, 7, 30000));
         var winners =
@@ -115,6 +134,39 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
         assertThat(next.correlation()).isNotEqualTo(taken.correlation());
         assertThat(taken.renew()).isFalse();
         assertThat(next.current()).isTrue();
+        assertThat(next.renew()).isTrue();
+        var server = identity("successor");
+        assertThat(scheduler.forTransfer(source, 7, server)).isEmpty();
+        var successor = owner.toBuilder().setExecutorFence("fresh").setOwnerCount(2).build();
+        next.activated(successor);
+        assertThat(scheduler.forTransfer(source, 7, server)).isEmpty();
+        org.mockito.Mockito.when(recovery.active(successor, next.correlation(), "successor"))
+            .thenReturn(true);
+        assertThat(scheduler.forTransfer(source, 7, identity("other"))).isEmpty();
+        assertThat(scheduler.forTransfer(source, 8, server)).isEmpty();
+        assertThat(scheduler.forTransfer(source(GAME_INSTANCE_ID_B), 7, server)).isEmpty();
+        assertThat(scheduler.isActive(original)).isFalse();
+        var loan = scheduler.forTransfer(source, 7, server).orElseThrow();
+        assertThat(loan.tokenCorrelation()).isEqualTo(next.correlation());
+        assertThat(scheduler.isActive(loan)).isTrue();
+        assertThat(redis.admin().dbsize()).isOne();
+        assertThatThrownBy(() -> play.requireCurrent(loan))
+            .isInstanceOf(IllegalStateException.class);
+        seedMeta(redis.admin(), source);
+        play.requireCurrent(loan);
+        assertThatThrownBy(() -> play.renew(loan, Duration.ofMinutes(1)))
+            .isInstanceOf(IllegalStateException.class);
+        redis.admin().pexpire(key, 10000);
+        play.forHandoffDeadline(Clock.systemUTC(), System.currentTimeMillis() + 5000)
+            .renewForTransfer(loan, Duration.ofSeconds(3));
+        assertThat(redis.admin().pttl(key)).isGreaterThan(20000L);
+        next.retire();
+        assertThat(scheduler.forTransfer(source, 7, server)).isEmpty();
+        assertThat(scheduler.isActive(loan)).isFalse();
+        assertThatThrownBy(() ->
+                play.forHandoffDeadline(Clock.systemUTC(), System.currentTimeMillis() + 5000)
+                    .renewForTransfer(loan, Duration.ofSeconds(30)))
+            .isInstanceOf(IllegalStateException.class);
       } finally {
         factory.destroy();
       }
@@ -134,7 +186,10 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
       // Simulate failure at the receiver before publishing the retained grant.
       var factory = new LettuceConnectionFactory(REDIS.getHost(), REDIS.getMappedPort(PORT));
       factory.afterPropertiesSet();
-      try (var receiver = new RegionalLeaseOwner(new StringRedisTemplate(factory))) {
+      try (var receiver =
+          new RegionalLeaseOwner(
+              new StringRedisTemplate(factory),
+              org.mockito.Mockito.mock(RegionCommands.Recovery.class))) {
         factory.stop();
         assertThatThrownBy(() -> grant.handoffTo(receiver))
             .isInstanceOf(IllegalStateException.class);
