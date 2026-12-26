@@ -55,13 +55,15 @@ def update(tool, release):
                             " Nothing was changed") from None
     replaced = replaced_by(tool.cluster, objects)
     _require_same_world(tool, before, images, objects, replaced)
+    # A copy left by an earlier command holds older data, and undoing this update must never bring that back.
+    tool.cluster.forget_copy()
     require(tool.cluster.data_can_be_copied(), "The node has too little free disk space for a copy of the data")
-    where = positions(tool.cluster)
     write_before(tool, objects, replaced)
     tool.journal.attempt(STEP)
     try:
         tool.out("update: stopping every service")
         tool.stop_services()
+        where = positions(tool.cluster)  # Nobody can move any more, or before the check below: ``play`` is closed.
         tool.cluster.stop(*layout.BACKING)
         tool.cluster.copy_data()
         tool.out("update: starting the new version")
@@ -81,8 +83,11 @@ def update(tool, release):
         put_back(tool)
         raise PutBack(f"The new version did not work: {text}. The old version runs again on its old data") from None
     tool.journal.finish_together({"images": images, STEP: {"from": before["head"], "to": images["head"]}})
-    tool.cluster.forget_copy()
-    tool.cluster.forget_images({*_references(before), *_references(images)})
+    try:
+        tool.cluster.forget_copy()
+        tool.cluster.forget_images({*_references(before), *_references(images)})
+    except Exception:  # noqa: BLE001 -- the update is done, and no cleanup may say otherwise
+        tool.out("update: the old copy or old images are still in the node; the next update removes them")
     (tool.folder / _BEFORE).unlink(missing_ok=True)
     tool.out(f"update: {images['head']} is installed; both players and their positions are kept")
     return True
