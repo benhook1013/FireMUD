@@ -53,6 +53,8 @@ import net.firedevops.firemud.account.v1.GameplayLoginSourceContext;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionGrpcReadClient;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
+import net.firedevops.firemud.accountservice.dto.AccountGameplayTokenIdentityFence.SourceKind;
+import net.firedevops.firemud.accountservice.dto.AccountGameplayTokenIdentityFence.TokenIdentity;
 import net.firedevops.firemud.accountservice.dto.CanonicalJoinScopeV2;
 import net.firedevops.firemud.accountservice.dto.InitialGameplayLoginResult;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.CallerIdentity;
@@ -65,6 +67,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountResponseEnve
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeKeyring;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginContinuation.Permit;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
@@ -132,6 +135,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   private final AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest accountFixtures =
       new AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest();
   @TempDir Path temporaryDirectory;
+  // An actual Account authority advance needs the Account's canonical role source.
+  private boolean canonicalRoleBirth;
   private String namespace = "test";
 
   @BeforeAll
@@ -946,6 +951,154 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
+  void revokedLineageIsRefusedWhileRetainedGameSessionBytesStayUnchanged() throws Exception {
+    try (Session session = session();
+        OriginalNewCredential issued = session.issue()) {
+      // Issued but not yet confirmed: there is no admitted lineage to report ACTIVE.
+      assertLineageRefused(
+          session.client, lineage(session.genesis()), Status.Code.FAILED_PRECONDITION);
+
+      assertConfirmed(session.complete(), session.genesis());
+      OriginalNewLineage lineage = session.gs.lastLineage();
+      assertThat(lineage).isEqualTo(lineage(session.genesis()));
+      assertThat(lineage.lineageId()).isEqualTo(issued.lineageId());
+      byte[] retained = session.gs.physicalSession();
+      String durable = session.durableImage();
+      session.client.requireActiveOriginalNewLineage(lineage);
+      session.client.requireActiveOriginalNewLineage(lineage);
+      assertThat(session.durableImage()).isEqualTo(durable);
+
+      UUID id = lineage.lineageId();
+      UUID lease = lineage.originalLeaseId();
+      long leaseFence = lineage.originalLeaseFence();
+      String leaseSha = lineage.originalLeaseSha256();
+      String token = lineage.tokenSha256();
+      long generation = lineage.tokenGeneration();
+      long fence = lineage.issuanceFence();
+      String other = "0".repeat(64);
+      UUID random = UUID.randomUUID();
+      for (OriginalNewLineage wrong :
+          List.of(
+              new OriginalNewLineage(random, lease, leaseFence, leaseSha, token, generation, fence),
+              new OriginalNewLineage(id, random, leaseFence, leaseSha, token, generation, fence),
+              new OriginalNewLineage(id, lease, leaseFence + 1, leaseSha, token, generation, fence),
+              new OriginalNewLineage(id, lease, leaseFence, other, token, generation, fence),
+              new OriginalNewLineage(id, lease, leaseFence, leaseSha, other, generation, fence),
+              new OriginalNewLineage(id, lease, leaseFence, leaseSha, token, generation + 1, fence),
+              new OriginalNewLineage(
+                  id, lease, leaseFence, leaseSha, token, generation, fence + 1))) {
+        assertLineageRefused(session.client, wrong, Status.Code.FAILED_PRECONDITION);
+      }
+      try (var wrongPeer = session.leaseClient("account-client")) {
+        assertLineageRefused(wrongPeer, lineage, Status.Code.PERMISSION_DENIED);
+      }
+      assertThat(session.durableImage()).isEqualTo(durable);
+
+      session.revokeLineage();
+      assertLineageRefused(session.client, lineage, Status.Code.FAILED_PRECONDITION);
+      // Game Session's own state cannot show the revocation: its session bytes are unchanged.
+      assertThat(MessageDigest.isEqual(session.gs.physicalSession(), retained)).isTrue();
+    }
+  }
+
+  @Test
+  void advancedAccountAuthorityRefusesTheConfirmedLineage() throws Exception {
+    canonicalRoleBirth = true;
+    try (Session session = session()) {
+      assertConfirmed(session.complete(), session.genesis());
+      OriginalNewLineage lineage = session.gs.lastLineage();
+      session.client.requireActiveOriginalNewLineage(lineage);
+      byte[] retained = session.gs.physicalSession();
+      AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.advanceAccountAuthority(
+          session.account);
+      assertThatThrownBy(() -> session.client.requireActiveOriginalNewLineage(lineage))
+          .isInstanceOf(IllegalStateException.class)
+          .satisfies(failure ->
+              assertThat(Status.fromThrowable(failure).getCode())
+                  .isIn(Status.Code.FAILED_PRECONDITION, Status.Code.UNAVAILABLE));
+      assertThat(MessageDigest.isEqual(session.gs.physicalSession(), retained)).isTrue();
+    }
+  }
+
+  @Test
+  void missingRegistryRecordLeavesTheLineageUnknownAndRefused() throws Exception {
+    try (Session session = session()) {
+      assertConfirmed(session.complete(), session.genesis());
+      OriginalNewLineage lineage = session.gs.lastLineage();
+      session.client.requireActiveOriginalNewLineage(lineage);
+      session.redis.dropRegistryRecord(lineage.tokenSha256());
+      assertLineageRefused(session.client, lineage, Status.Code.UNAVAILABLE);
+    }
+  }
+
+  @Test
+  void expiredBoundTokenEndsTheLineageBeforeItsContinuityDoes() throws Exception {
+    try (Session session = session()) {
+      session.gs.useLongestSession();
+      session.complete();
+      OriginalNewLineage lineage = session.gs.lastLineage();
+      Genesis genesis = session.genesis();
+      Instant tokenExpiry = Instant.ofEpochSecond(genesis.expiresAtEpochSecond());
+      assertThat(tokenExpiry.toEpochMilli())
+          .isLessThan(genesis.confirmedContinuityExpiresAtMillis());
+
+      session.restartAccount(Clock.fixed(tokenExpiry.minusSeconds(1), ZoneOffset.UTC));
+      session.client.requireActiveOriginalNewLineage(lineage);
+      session.restartAccount(Clock.fixed(tokenExpiry, ZoneOffset.UTC));
+      assertLineageRefused(session.client, lineage, Status.Code.FAILED_PRECONDITION);
+    }
+  }
+
+  @Test
+  void lineageReadStopsWaitingForTheAccountLockWithItsCaller() throws Exception {
+    try (Session session = session()) {
+      assertConfirmed(session.complete(), session.genesis());
+      OriginalNewLineage lineage = session.gs.lastLineage();
+      try (var inspector = session.account.dataSource.getConnection();
+          var holder = session.account.dataSource.getConnection()) {
+        holder.setAutoCommit(false);
+        var locked = DSL.using(holder, SQLDialect.POSTGRES);
+        locked.fetch("SELECT account_uuid FROM accounts FOR UPDATE");
+        int blocker = locked.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+        assertThatThrownBy(() -> session.client.requireActiveOriginalNewLineage(lineage))
+            .isInstanceOf(IllegalStateException.class);
+        // The lock is still held, so only the read's own limit can have ended its wait.
+        org.awaitility.Awaitility.await()
+            .atMost(Duration.ofSeconds(2))
+            .untilAsserted(() ->
+                assertThat(
+                        DSL.using(inspector, SQLDialect.POSTGRES)
+                            .fetchSingle(
+                                "SELECT count(*) FROM pg_stat_activity"
+                                    + " WHERE ? = ANY(pg_blocking_pids(pid))",
+                                blocker)
+                            .get(0, Long.class))
+                    .isZero());
+        holder.rollback();
+      }
+      session.client.requireActiveOriginalNewLineage(lineage);
+    }
+  }
+
+  private static OriginalNewLineage lineage(Genesis genesis) {
+    return new OriginalNewLineage(
+        genesis.lineageId(),
+        genesis.leaseId(),
+        genesis.leaseFence(),
+        genesis.originalLeaseEvidenceSha256(),
+        genesis.tokenHash(),
+        genesis.tokenGeneration(),
+        genesis.issuanceFence());
+  }
+
+  private static void assertLineageRefused(
+      AccountGameplayAdmissionLeaseClient client, OriginalNewLineage lineage, Status.Code code) {
+    assertThatThrownBy(() -> client.requireActiveOriginalNewLineage(lineage))
+        .isInstanceOf(IllegalStateException.class)
+        .satisfies(failure -> assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(code));
+  }
+
+  @Test
   void receivingOriginReplaysCommittedFinalWithoutAnotherDispatch() throws Exception {
     try (Session session = session()) {
       session.enableOriginReceiving();
@@ -1463,6 +1616,45 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
+  void anAdmissionMayTakeLongerThanItsNestedOperations() throws Exception {
+    try (Session session = playableDevSession()) {
+      long resumed =
+          CLOCK.millis() + net.firedevops.firemud.gamesession.OperationDeadline.MAX_MILLIS;
+      session.completeObserving(step -> {
+        // Late, so that a slow machine has time left for the steps that follow.
+        if (step.equals("capacity_authorize")) sleepUntil(resumed);
+      });
+      assertThat(CLOCK.millis()).isGreaterThan(resumed);
+      assertThat(session.transitionStatus()).isEqualTo("COMMITTED");
+      assertThat(session.capacityUnits()).containsExactly(1L, 0L);
+    }
+  }
+
+  @Test
+  void theLeaseEndsAnAdmissionBeforeItsOwnLimit() throws Exception {
+    try (Session session = playableDevSession()) {
+      // Less of the lease is left than the admission may take by itself.
+      long expiry = Long.parseLong((String) session.lease.carrier().get("expiresAt"));
+      sleepUntil(expiry - 6_500);
+      long started = System.nanoTime();
+      var held = new java.util.concurrent.atomic.AtomicBoolean();
+      assertThatThrownBy(() ->
+              session.completeObserving(step -> {
+                if (!step.equals("capacity_commit")) return;
+                held.set(true);
+                sleepUntil(expiry + 50);
+              }))
+          .isInstanceOf(RuntimeException.class);
+      assertThat(held).isTrue();
+      assertThat(System.nanoTime() - started)
+          .isLessThan(
+              TimeUnit.MILLISECONDS.toNanos(
+                  net.firedevops.firemud.gamesession.OperationDeadline.FINAL_ADMISSION_MAX_MILLIS));
+      assertThat(session.transitionStatus()).isEqualTo("PROVISIONAL");
+    }
+  }
+
+  @Test
   void aFinalThatAppliedFirstIsNeverSettled() throws Exception {
     try (Session session = playableDevSession();
         var caller = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -1502,6 +1694,15 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
   }
 
+  private static void sleepUntil(long epochMillis) {
+    try {
+      Thread.sleep(Math.max(0, epochMillis - CLOCK.millis()));
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(interrupted);
+    }
+  }
+
   private static void awaitLatch(java.util.concurrent.CountDownLatch latch) {
     try {
       if (!latch.await(60, TimeUnit.SECONDS)) throw new IllegalStateException("Latch timed out");
@@ -1520,6 +1721,28 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     assertThatThrownBy(() -> caller.settleExpired(lease, transitionId, settlementId))
         .satisfies(
             failure -> assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(expected));
+  }
+
+  @Test
+  void anIssuerCutoffRefusesAnAdmittedPlayerWithoutTouchingTheRetainedFinal() throws Exception {
+    try (Session session = session()) {
+      var admitted = session.complete();
+      byte[] retained = session.gs.physicalSession();
+      assertPhysicalSession(retained, admitted);
+      var cutoff = session.gs.issuerCutoff();
+      String open = cutoff.readExistingOpen();
+      assertThat(cutoff.readExistingOpen()).isEqualTo(open);
+      assertThatThrownBy(cutoff::readExistingOpenWithoutRedis).isInstanceOf(RuntimeException.class);
+      assertThat(cutoff.readExistingOpen()).isEqualTo(open);
+
+      // The issuer-wide control moves first; this admission's own barrier is still physically OPEN.
+      cutoff.begin();
+      assertThatThrownBy(cutoff::readExistingOpen).isInstanceOf(RuntimeException.class);
+      cutoff.closeEveryTarget();
+      assertThatThrownBy(cutoff::readExistingOpen).isInstanceOf(RuntimeException.class);
+      assertThat(session.gs.physicalSession()).containsExactly(retained);
+      assertThat(session.transitionStatus()).isEqualTo("COMMITTED");
+    }
   }
 
   @Test
@@ -4013,7 +4236,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         accountFixtures.temporaryDirectory = temporaryDirectory;
         account =
             accountFixtures.newCapacityPlayerEntitlementFixture(
-                redis.client(), database.dataSource(ACCOUNT_SCHEMA), ACCOUNT_SCHEMA);
+                redis.client(),
+                database.dataSource(ACCOUNT_SCHEMA),
+                ACCOUNT_SCHEMA,
+                canonicalRoleBirth);
         dsl =
             DSL.using(new TransactionAwareDataSourceProxy(account.dataSource), SQLDialect.POSTGRES);
         var manager = new DataSourceTransactionManager(account.dataSource);
@@ -4371,6 +4597,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
 
     private void restartAccount() throws Exception {
+      restartAccount(CLOCK);
+    }
+
+    private void restartAccount(Clock credentialClock) throws Exception {
       if (client != null) client.close();
       if (accountServer != null) {
         accountServer.shutdownNow();
@@ -4390,7 +4620,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               account.signerFixture.signer(),
               registry,
               responseCrypto,
-              CLOCK,
+              credentialClock,
               finalRead);
       accountServer =
           AccountGameplayAdmissionLeaseManualFactory.createUnregisteredServer(
@@ -4415,6 +4645,30 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               namespace);
       created.init();
       return created;
+    }
+
+    /** Durable revocation of the admitted lineage by its actual Account fence owner. */
+    private void revokeLineage() {
+      Genesis genesis = genesis();
+      var identity =
+          new TokenIdentity(
+              genesis.accountId(),
+              genesis.lineageId(),
+              genesis.requestId(),
+              genesis.tokenHash(),
+              genesis.tokenJti(),
+              genesis.notBeforeEpochSecond(),
+              genesis.tokenGeneration(),
+              genesis.issuanceFence(),
+              SourceKind.ORIGINAL_NEW);
+      UUID revocationId = UUID.randomUUID();
+      serializable.executeWithoutResult(status ->
+          new AccountGameplayTokenIdentityFenceRepository(dsl)
+              .beginRevocationIntent(
+                  identity,
+                  revocationId,
+                  AccountGameplayTokenIdentityFenceRepository.revocationDigest(
+                      identity, revocationId)));
     }
 
     private byte[] leaseBytes() {

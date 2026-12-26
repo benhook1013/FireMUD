@@ -2574,7 +2574,8 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
         step = "Installed fixture original NEW final step attempt=1 step=capacity_commit step_ms=812 elapsed_ms=3120"
         finished = (
             "Installed fixture original NEW final attempt=1 outcome=failed since_last_step_ms=950 elapsed_ms=5003"
-            " cpu_throttled_ms=0 load_average=11.42 causes=IllegalStateException@Owner:1045"
+            " cpu_throttled_ms=0 load_average=11.42 causes=IllegalStateException@Owner:1045<Caller:88,"
+            "StatusRuntimeException[UNAVAILABLE]@Client:12,PSQLException[57014]@unavailable"
         )
         with (
             patch.object(scope_module.RetainedPod, "read", return_value=pod) as read,

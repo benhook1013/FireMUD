@@ -1876,25 +1876,9 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var installed = owner.installForTransition(TRANSITION_ID, world.request());
       redis.owner().forInstallation(clock).renew(installed.grant, Duration.ofSeconds(30));
 
-      // Isolate the actual movement-ledger owner with the genuine installed SQL/Redis grant.
-      // The production evidence-free successor creation path is a separate contract; this
-      // test-only envelope does not assert that the initial admission can dispatch MOVE.
-      var constructor =
-          CanonicalGameplayRegionLeaseOwner.Installation.class.getDeclaredConstructors()[0];
-      constructor.setAccessible(true);
-      var serving =
-          (CanonicalGameplayRegionLeaseOwner.Installation)
-              constructor.newInstance(
-                  owner,
-                  installed.transitionId,
-                  installed.worldRequest,
-                  null,
-                  installed.source,
-                  installed.incarnation,
-                  installed.preparation,
-                  installed.grant,
-                  installed.status,
-                  null);
+      // The ordinary first installation itself serves the region; it keeps provisional evidence.
+      assertThat(installed.evidence).isNotNull();
+      var serving = installed;
       var batches = new CanonicalMovementBatchRepository(dsl);
       serving
           .observeMovementLedger(

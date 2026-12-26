@@ -78,7 +78,8 @@ final class CanonicalGameplayIssuerBindingLocalRetirementOperationRepository {
                   release.originalSource().anchor().bootstrapOperationId(),
                   partitionId);
           if (head.pendingMutationId() != null) {
-            throw conflict("Another same-partition mutation is unresolved before retirement");
+            throw new CanonicalGameplayIssuerPartitionBusyException(
+                "Another same-partition mutation is unresolved before retirement");
           }
           UUID retirementId = freshNonNilUuid();
           byte[] intendedChange = encodeRetirementIntent(retirementId, release);

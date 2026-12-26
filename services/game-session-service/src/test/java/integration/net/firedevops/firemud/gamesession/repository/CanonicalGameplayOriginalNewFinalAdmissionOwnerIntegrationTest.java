@@ -149,6 +149,87 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
   }
 
   @Test
+  void regionCustodyReplacesALapsedGrantOnlyThroughTheExplicitTransfer() throws Exception {
+    regionBinding =
+        CanonicalGameplayRegionOwnerCompositionFixture.installExistingOriginalCandidate(
+            fixture.dsl(),
+            ownerClient,
+            ownerUri,
+            fixture.transitionId(),
+            sources.request,
+            sources.resolver,
+            sources.entity);
+    var original = regionBinding.installation();
+    var identity = decision.candidate();
+    var region = OrdinaryGameplayRegionCustody.Region.of(identity);
+    var transfers = new CanonicalGameplayRegionOwnerTransferRepository(fixture.dsl(), CLOCK, tags);
+    var transfer =
+        new CanonicalGameplayRegionOwnerTransferCoordinator(
+            fixture.dsl(),
+            CLOCK,
+            transfers,
+            capacityOwner(),
+            new CanonicalGameplayControlledRegionTransferObservationFixture()
+                .receiver(transfers, tags));
+    var owner =
+        CanonicalGameplayRegionLeaseOwnerFactory.compose(
+            fixture.dsl(),
+            ownerClient,
+            ownerUri,
+            catalog,
+            scope -> original.incarnation,
+            sources.resolver,
+            new RuntimeIdentity(
+                "game-session-service",
+                "custody-successor",
+                "localhost",
+                CLOCK.instant(),
+                "test",
+                "test",
+                "controlled-image"),
+            Duration.ofSeconds(30),
+            CLOCK);
+    byte[] leaseKey = ascii(original.grant.key());
+    try (var held = new OrdinaryGameplayRegionCustody(owner, null, CLOCK);
+        var transferring = new OrdinaryGameplayRegionCustody(owner, transfer, CLOCK)) {
+      // Another process still holds the live grant, so neither composition may take the region.
+      byte[] liveGrant = admin.get(leaseKey);
+      assertThatThrownBy(() ->
+              transferring.install(identity, fixture.transitionId(), sources.request, deadline()))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(admin.get(leaseKey)).containsExactly(liveGrant);
+
+      admin.pexpire(leaseKey, 0);
+      assertThatThrownBy(
+              () -> held.install(identity, fixture.transitionId(), sources.request, deadline()))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage(CanonicalGameplayRegionLeaseOwner.TRANSFER_REQUIRED);
+      assertThat(held.serving(region)).isEmpty();
+      assertThat(admin.get(leaseKey)).isNull();
+
+      var batches = new CanonicalMovementBatchRepository(fixture.dsl());
+      var previousFence = original.status.executorFence();
+      for (int lapse = 0; lapse < 2; lapse++) {
+        var installed =
+            transferring.install(identity, fixture.transitionId(), sources.request, deadline());
+        assertThat(transferring.serving(region)).containsSame(installed);
+        assertThat(installed.status.executorFence()).isGreaterThan(previousFence);
+        previousFence = installed.status.executorFence();
+        admin.pexpire(leaseKey, 5_000);
+        owner.renewRegionGrant(installed);
+        assertThat(admin.pttl(leaseKey)).isGreaterThan(20_000L);
+        installed
+            .observeMovementLedger(
+                batches,
+                CanonicalGameplayRegionExecutionCurrentness.Phase.READ,
+                OperationDeadline.start(CLOCK, deadline()))
+            .requireClear();
+        admin.pexpire(leaseKey, 0);
+      }
+    }
+  }
+
+  @Test
   void compatibilityInstallationCannotReplaceAnExpiredOwnerWithoutFrozenTransfer() {
     repairAccountMember();
     bridge(false);
@@ -550,26 +631,6 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThat(current.leaseTokenCorrelation()).isEqualTo(installed.status.leaseTokenCorrelation());
     assertThat(inventory.readOriginalNewFinalAdmissionSource(decision).finalReceipt())
         .isEqualTo(committed.finalReceipt());
-  }
-
-  private CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
-      commitOriginalForRegionProof() throws Exception {
-    repairAccountMember();
-    bridge();
-    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
-    var accountOpen = controlledAccountOpen();
-    var issuerOpen = issuerOpen();
-    try (var credential =
-            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
-        var template = credential.template();
-        var readback =
-            finalOwner()
-                .finalizeOriginalNewOnce(
-                    source, template, accountOpen, issuerOpen, controlledCapacity, deadline())) {
-      assertThat(inventory.commitOriginalNewFinalAdmission(readback).status())
-          .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED);
-    }
-    return inventory.readOriginalNewFinalAdmissionSource(decision);
   }
 
   @Test
