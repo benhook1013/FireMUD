@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.region;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.grpc.ServerServiceDefinition;
@@ -270,6 +271,9 @@ public final class RegionalSpeedServices implements AutoCloseable {
     return "127.0.0.1:" + listener.getPort();
   }
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "The schedulers under test make their calls through this live object")
   public RegionCalls calls() {
     return calls;
   }
