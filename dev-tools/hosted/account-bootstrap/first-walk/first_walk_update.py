@@ -85,10 +85,10 @@ def update(tool, release):
     tool.journal.finish_together({"images": images, STEP: {"from": before["head"], "to": images["head"]}})
     try:
         tool.cluster.forget_copy()
+        (tool.folder / _BEFORE).unlink(missing_ok=True)
         tool.cluster.forget_images({*_references(before), *_references(images)})
     except Exception:  # noqa: BLE001 -- the update is done, and no cleanup may say otherwise
         tool.out("update: the old copy or old images are still in the node; the next update removes them")
-    (tool.folder / _BEFORE).unlink(missing_ok=True)
     tool.out(f"update: {images['head']} is installed; both players and their positions are kept")
     return True
 
