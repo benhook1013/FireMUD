@@ -31,7 +31,7 @@ from first_walk_cluster import (
 from first_walk_keys import InstallKeys, lifecycle_objects
 from first_walk_open import keep_open, serve
 from first_walk_proof import TELNET_PORT, WEBSOCKET_PORT, join_world, walking_proof
-from first_walk_public import PROXY_PORT, PublicAddress
+from first_walk_public import PROXY_PORT, PublicAddress, require_origin
 from first_walk_registration import Registration, observe, processes
 from first_walk_release import DRIVER, read_release
 from first_walk_signer import SignerLifecycle, trust_config
@@ -504,8 +504,10 @@ SELECT json_build_object(
         """Give the installation its public name, now and for every later version."""
         self.bind()
         self._finish_update()
-        self.address.keep(self.options.origin)
+        require_origin(self.options.origin)
+        self.journal.attempt("restart")  # Written first: if this is cut off, the next command restarts the services.
         self.address.write_edge(self.keys)
+        self.address.keep(self.options.origin)  # Last, so that a public name always has its proxy's files.
         self.out(f"public: {self.options.origin}; restarting the services")
         self.restart_services()
 

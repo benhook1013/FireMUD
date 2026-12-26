@@ -26,6 +26,7 @@ def backup(tool, target):
     require(target.is_absolute() and target.resolve() == target, "Give the backup folder as an absolute path, not a link")
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(not target.stat().st_mode & 0o077 and not any(target.iterdir()), "The backup folder must be empty and private")
+    tool.cluster.forget_copy()  # An older copy must never be taken for the one this makes.
     require(tool.cluster.data_can_be_copied(), "The node has too little free disk space for a copy of the data")
     facts = {
         "schema": _SCHEMA, "at": datetime.now(UTC).isoformat(timespec="seconds"),

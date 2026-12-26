@@ -103,6 +103,26 @@ class PublicAddressTest(unittest.TestCase):
         self.assertEqual(text.count("name: FIREMUD_FIRST_WALK_BROWSER_ORIGINS"), 1)
         self.assertIn("{name: telnet-tls, mountPath: /telnet-tls, readOnly: true}", text)
 
+    def test_a_public_name_that_was_cut_off_is_finished_by_the_next_command(self):
+        folder = private_temporary(self)
+        tool = installer.FirstWalkInstall(folder, SimpleNamespace(release=None, origin=f"https://{HOST}/path"))
+        tool.bind = tool._finish_update = lambda: None
+        with self.assertRaisesRegex(RuntimeError, "must look like"):
+            tool.public()
+        self.assertIsNone(tool.journal.state("restart"))
+        tool.options.origin = f"https://{HOST}"
+        for part in ("keep", "write_edge"):
+            with self.subTest(part), patch.object(tool.address, part, side_effect=OSError("cut off")), \
+                    self.assertRaises(OSError):
+                tool.keys.edge_client = lambda: b"pem"
+                tool.keys.read = lambda _name: b"ca"
+                tool.public()
+            self.assertEqual((tool.journal.state("restart"), tool.address.origin), ("ATTEMPTED", None))
+        restarted = []
+        tool.restart_services = lambda: restarted.append(tool.address.origin)
+        tool._finish_restart()
+        self.assertEqual(restarted, [None])
+
     def test_a_restart_applies_only_the_two_changed_objects(self):
         folder, events = private_temporary(self), []
         tool = installer.FirstWalkInstall(folder, SimpleNamespace(release=None))
@@ -257,6 +277,13 @@ class BackupTest(unittest.TestCase):
         self.packaged = {**ROWS, (3,): ROWS[(1,)]}
         backups.restore(self.tool, target)
         self.assertEqual((self.data, self.events[-1]), (b"world", "reregister"))
+
+    def test_a_backup_that_is_cut_off_never_puts_an_older_copy_back(self):
+        self.copy = b"older"
+        self.tool.stop_services = lambda: self.fail("cut off")
+        with self.assertRaises(AssertionError):
+            backups.backup(self.tool, private_temporary(self))
+        self.assertEqual((self.copy, self.tool.journal.state("update")), (None, "ATTEMPTED"))
 
     def test_what_cannot_be_restored_is_refused_before_any_change(self):
         target = private_temporary(self)

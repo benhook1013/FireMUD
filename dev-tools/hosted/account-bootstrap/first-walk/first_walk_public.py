@@ -30,8 +30,7 @@ class PublicAddress:
         return json.loads(self._path.read_bytes())["origin"] if self._path.exists() else None
 
     def keep(self, origin):
-        require(_ORIGIN.fullmatch(origin), "The origin must look like https://play.example.org, "
-                                           "in lower case and without a path")
+        require_origin(origin)
         _replace(self._path, json.dumps({"origin": origin}))
 
     def write_edge(self, keys):
@@ -60,6 +59,11 @@ class PublicAddress:
         else:
             container["env"] += [{"name": name, "value": value} for name, value in _LISTENER.items()]
         return row
+
+
+def require_origin(origin):
+    require(_ORIGIN.fullmatch(origin),
+            "The origin must look like https://play.example.org, in lower case and without a path")
 
 
 def _replace(path, content):
