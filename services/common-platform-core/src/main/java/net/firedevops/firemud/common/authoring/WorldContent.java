@@ -184,7 +184,7 @@ public final class WorldContent {
 
   public record Region(String name, List<String> zones) {
     public Region {
-      zones = zones.stream().sorted().toList();
+      zones = List.copyOf(zones.stream().sorted().toList());
     }
 
     @Override

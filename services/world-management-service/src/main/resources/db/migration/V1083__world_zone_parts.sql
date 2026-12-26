@@ -18,7 +18,16 @@ CREATE TABLE world_draft_part_pin (
 );
 CREATE INDEX world_part_places ON world_authored_topology_identity(commit_id,family,template_id);
 CREATE INDEX world_part_templates ON world_authored_topology_identity(commit_id,family,revision_id);
+-- Every inserted place consumes its own manifest row. The primary key can't find that row without
+-- its operation, so without this index each insert rescans all the rows before it.
+CREATE INDEX world_region_draft_manifest_row ON world_region_draft_execution_manifest(transaction_id,table_name,row_id);
 CREATE INDEX world_part_runtime_parent ON world_canonical_instance_topology_identity(world_instance_id,family,template_private_row_key);
+
+INSERT INTO world_runtime_family_classification
+    (family_id, relation_name, family_role, state_class, fresh_disposition)
+VALUES ('world_draft_part', 'world_draft_part', 'SOURCE', 'NOT_PAYLOAD', 'SOURCE_ONLY'),
+    ('world_draft_upload', 'world_draft_upload', 'SOURCE', 'NOT_PAYLOAD', 'SOURCE_ONLY'),
+    ('world_draft_part_pin', 'world_draft_part_pin', 'SOURCE', 'NOT_PAYLOAD', 'SOURCE_ONLY');
 
 -- [jooq ignore start]
 -- PostgreSQL computes the digest over the exact bytes, including on a direct database insert.

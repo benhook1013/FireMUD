@@ -875,6 +875,11 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
     try {
       JsonNode graph = CLOSED_JSON.readTree(graphBytes);
       requireFrozenGraphProfile(graph, expectedGraphSchemaVersion);
+      // A world in parts keeps only its regions here. Its commit's digest covers every other place.
+      boolean inParts = graph.has("worldDigest");
+      if (inParts) {
+        requireText(graph, "worldDigest", text(topology, "planDigest"));
+      }
       requireText(
           graph, "canonicalTenantId", text(requiredObject(input, "identity"), "canonicalTenantId"));
       requireText(graph, "canonicalVersionId", text(topology, "canonicalVersionId"));
@@ -899,6 +904,7 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
         String templateText = text(mapping, "template_id");
         UUID templateId = parseCanonicalUuid(templateText, "Frozen graph template_id");
         if (!expectedCounts.containsKey(family)
+            || (inParts && !"REGION".equals(family))
             || !graphIdentities.add(family + ":" + templateId)) {
           throw invalid("Frozen canonical graph has an unsupported or duplicate identity");
         }
@@ -908,10 +914,11 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
         }
       }
       if (expectedCounts.entrySet().stream()
+              .filter(entry -> !inParts || "REGION".equals(entry.getKey()))
               .anyMatch(entry ->
                   actualCounts.getOrDefault(entry.getKey(), 0).intValue()
                       != entry.getValue().intValue())
-          || rows.size() != expectedCounts.values().stream().mapToInt(Integer::intValue).sum()
+          || rows.size() != actualCounts.values().stream().mapToInt(Integer::intValue).sum()
           || expectedRegionTemplates.size()
               != required(preparation, "region_count", Integer.class)) {
         throw invalid("Frozen canonical graph family counts differ from exact preparation input");
@@ -952,13 +959,20 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
     Set<String> expectedFields =
         switch (expectedSchemaVersion) {
           case 2 -> Set.of("schemaVersion", "canonicalTenantId", "canonicalVersionId", "rows");
-          case 3 ->
-              Set.of(
-                  "schemaVersion",
-                  "canonicalTenantId",
-                  "canonicalVersionId",
-                  "inboundSourceClosure",
-                  "rows");
+          case 3 -> {
+            var fields =
+                new HashSet<>(
+                    Set.of(
+                        "schemaVersion",
+                        "canonicalTenantId",
+                        "canonicalVersionId",
+                        "inboundSourceClosure",
+                        "rows"));
+            if (graph.has("worldDigest")) {
+              fields.add("worldDigest");
+            }
+            yield fields;
+          }
           default -> throw invalid("Frozen canonical graph has an unsupported schema profile");
         };
     requireFields(graph, expectedFields, "Frozen canonical graph");
