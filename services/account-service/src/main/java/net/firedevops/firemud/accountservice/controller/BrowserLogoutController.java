@@ -44,11 +44,11 @@ public class BrowserLogoutController {
     } catch (IllegalArgumentException malformed) {
       throw new IllegalArgumentException("Invalid logout request ID");
     }
-    boolean ended = logout.logout(tokens.getFirst().substring(7), request);
-    return ResponseEntity.status(ended ? HttpStatus.OK : HttpStatus.ACCEPTED)
+    var result = logout.logoutResult(tokens.getFirst().substring(7), request);
+    return ResponseEntity.status(result.ended() ? HttpStatus.OK : HttpStatus.ACCEPTED)
         .cacheControl(CacheControl.noStore())
-        .body(ApiResponse.success(new Result(ended)));
+        .body(ApiResponse.success(new Result(result.ended(), result.expiredWithoutIntent())));
   }
 
-  public record Result(boolean ended) {}
+  public record Result(boolean ended, boolean expiredWithoutIntent) {}
 }
