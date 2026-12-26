@@ -2128,7 +2128,7 @@ if len(status_steps) != 1 or ci["jobs"]["validation-gate"]["steps"][-1] is not s
     raise SystemExit("Validation Gate must end by publishing the Full CI status")
 status_script = status_steps[0]["with"]["script"]
 for required in ('const state = quick ? "pending" : (passed ? "success" : "failure");', 'context: "Full CI"',
-                 "sha: context.payload.pull_request.head.sha"):
+                 "sha: pr.head.sha", "github.rest.pulls.get(", "listCommitStatusesForRef("):
     if required not in status_script:
         raise SystemExit(f"Full CI status must keep {required}")
 require_equal(status_steps[0], ("env", "ENFORCE_OUTCOME"), "${{ steps.enforce.outcome }}", "ci workflow")
@@ -2630,4 +2630,60 @@ for event in ("push", "pull_request"):
         )
 PY
 
+
+# Full CI publisher: only the newest run for the PR's live head and base
+# branch writes; anything it cannot verify leaves the status unchanged.
+node - "$CI_WORKFLOW" <<'JS_FULL_CI'
+const assert = require("node:assert/strict");
+const {execFileSync} = require("node:child_process");
+const workflow = JSON.parse(execFileSync("python3", ["-c",
+  "import json,sys,yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1]))))",
+  process.argv[2]], {encoding: "utf8"}));
+const step = workflow.jobs["validation-gate"].steps.find(s => s.name === "Publish full-checks status");
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const publish = new AsyncFunction("github", "context", "core", "process", step.with.script);
+const head = "a".repeat(40);
+const url = "https://github.com/example/FireMUD/actions/runs/";
+async function run({runId = 200, attempt = "1", live = {}, statuses = [], pullError = false, quick = "false"} = {}) {
+  const written = [];
+  const github = {rest: {
+    pulls: {async get() {
+      if (pullError) throw new Error("refused");
+      return {data: {state: "open", head: {sha: head, repo: {full_name: "example/FireMUD"}}, base: {ref: "claude/parent"}, ...live}};
+    }},
+    repos: {
+      async listCommitStatusesForRef() { return {data: statuses}; },
+      async createCommitStatus(options) { written.push(options); },
+    },
+  }};
+  const context = {repo: {owner: "example", repo: "FireMUD"}, serverUrl: "https://github.com", runId, sha: "d".repeat(40),
+    payload: {repository: {full_name: "example/FireMUD"},
+      pull_request: {number: 42, head: {sha: head}, base: {ref: "claude/parent"}}}};
+  const env = {QUICK_CHECKS: quick, ENFORCE_OUTCOME: "success", GITHUB_RUN_ATTEMPT: attempt};
+  await publish(github, context, {notice() {}}, {env});
+  return written;
+}
+const status = (run, attempt) => ({context: "Full CI", target_url: `${url}${run}${attempt ? `/attempts/${attempt}` : ""}`});
+(async () => {
+  // A valid new result writes, naming its run and attempt.
+  let written = await run();
+  assert.equal(written.length, 1);
+  assert.equal(written[0].state, "success");
+  assert.equal(written[0].sha, head);
+  assert.equal(written[0].target_url, `${url}200/attempts/1`);
+  assert.equal((await run({statuses: [status(150)]})).length, 1, "a newer run replaces an older result");
+  assert.equal((await run({attempt: "2", statuses: [status(200, 1)]})).length, 1, "a later attempt replaces its own earlier one");
+  // An old run or attempt finishing after a newer one leaves the newer result.
+  assert.equal((await run({statuses: [status(250, 1)]})).length, 0);
+  assert.equal((await run({attempt: "1", statuses: [status(200, 2)]})).length, 0);
+  // A stale base branch, a moved head or a closed PR writes nothing.
+  assert.equal((await run({live: {base: {ref: "develop"}}})).length, 0);
+  assert.equal((await run({live: {head: {sha: "b".repeat(40), repo: {full_name: "example/FireMUD"}}}})).length, 0);
+  assert.equal((await run({live: {state: "closed"}})).length, 0);
+  // Unknown metadata writes nothing.
+  assert.equal((await run({pullError: true})).length, 0);
+  assert.equal((await run({attempt: ""})).length, 0);
+  assert.equal((await run({statuses: [{context: "Full CI", target_url: "https://example.invalid/x"}]})).length, 0);
+})().catch(error => { console.error(error); process.exit(1); });
+JS_FULL_CI
 echo "CI lightweight scope contract passed"

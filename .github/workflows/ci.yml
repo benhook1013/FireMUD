@@ -1863,11 +1863,50 @@ jobs:
             const description = quick
               ? `Quick checks only on ${merge}.`
               : (passed ? `Full checks passed on ${merge}.` : `Full checks did not pass on ${merge}.`);
+            const pr = context.payload.pull_request;
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/`;
+            const attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
+            // Runs for other bases and reruns use their own concurrency groups,
+            // so an older run can finish last. Write only for the PR's live head
+            // and base branch, and never over a result from a later run or a
+            // later attempt of this run; a run that cannot tell writes nothing.
+            const decision = await (async () => {
+              let live, statuses;
+              try {
+                ({ data: live } = await github.rest.pulls.get({ ...context.repo, pull_number: pr.number }));
+                ({ data: statuses } = await github.rest.repos.listCommitStatusesForRef({
+                  ...context.repo, ref: pr.head.sha, per_page: 100 }));
+              } catch (error) {
+                return `PR or status lookup failed: ${error.message}`;
+              }
+              if (live?.state !== "open" || live?.head?.sha !== pr.head.sha ||
+                  live?.head?.repo?.full_name !== context.payload.repository?.full_name ||
+                  live?.base?.ref !== pr.base.ref) {
+                return "the PR's live head or base branch is no longer this run's";
+              }
+              if (!Array.isArray(statuses) || !Number.isSafeInteger(attempt) || attempt < 1) {
+                return "run metadata is unknown";
+              }
+              // The newest Full CI status from this workflow decides; the API lists newest first.
+              const current = statuses.find(status => status?.context === "Full CI");
+              if (!current) return null;
+              const match = /\/actions\/runs\/([1-9][0-9]*)(?:\/attempts\/([1-9][0-9]*))?$/.exec(current.target_url ?? "");
+              if (!match) return "the current Full CI status has unknown run metadata";
+              const [currentRun, currentAttempt] = [Number(match[1]), Number(match[2] ?? 1)];
+              if (currentRun > context.runId || (currentRun === context.runId && currentAttempt > attempt)) {
+                return `a later run (${currentRun} attempt ${currentAttempt}) already reported`;
+              }
+              return null;
+            })();
+            if (decision) {
+              core.notice(`Full CI status left unchanged: ${decision}.`);
+              return;
+            }
             await github.rest.repos.createCommitStatus({
               ...context.repo,
-              sha: context.payload.pull_request.head.sha,
+              sha: pr.head.sha,
               state,
               context: "Full CI",
               description,
-              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              target_url: `${runUrl}${context.runId}/attempts/${attempt}`,
             });
