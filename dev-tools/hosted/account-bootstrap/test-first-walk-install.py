@@ -389,6 +389,23 @@ class OverlayTest(unittest.TestCase):
         self.assertIn("redis-coord-migration-tls", json.dumps(pods["redis-coord"]))
         self.assertNotIn('"redis-coord-tls"', json.dumps(pods["redis-coord"]))
 
+    def test_starting_the_migration_over_empties_the_storage_only_while_nothing_else_runs(self):
+        folder, done, running = private_temporary(self), [], ["postgres", "redis-coord"]
+        (folder / "migration-driver.stderr").touch()
+        cluster = SimpleNamespace(
+            items=lambda _kind: [{"metadata": {"name": name, "uid": name + "-uid"}} for name in running],
+            delete_pod=lambda name, uid: done.append(("pod", name, uid)), scope=SimpleNamespace(root=folder),
+            change=lambda *command: done.append(command), empty_node=lambda *names: done.append(("empty", *names)))
+        migration.start_over(cluster)
+        self.assertEqual([row[0] for row in done], ["pod", "pod", "delete", "empty"])
+        self.assertEqual((done[0], done[-1]), (("pod", "postgres", "postgres-uid"), ("empty", *layout.BACKING)))
+        self.assertEqual(list(folder.iterdir()), [])
+        running.append(layout.GAME_SESSION)
+        done.clear()
+        with self.assertRaisesRegex(RuntimeError, "Another workload"):
+            migration.start_over(cluster)
+        self.assertEqual(done, [])
+
 
 class ClusterCommandTest(unittest.TestCase):
     def setUp(self):
@@ -1512,12 +1529,14 @@ class InstallOrderTest(unittest.TestCase):
                 self.assertEqual({**self.tool.journal._body["operations"], **before, "artifact": None},
                                  {**self.tool.journal._body["operations"], "artifact": None})
 
-    def test_a_cut_off_step_that_cannot_repeat_stops_the_tool(self):
+    def test_a_migration_that_was_cut_off_starts_over(self):
         self.failing = "migrate"
-        for _ in range(3):
-            with self.assertRaises(state.OutcomeUnknown):
-                self.run_tool()
-        self.assertEqual(self.events.count("migrate"), 1)
+        with self.assertRaises(state.OutcomeUnknown):
+            self.run_tool()
+        self.events.clear()
+        with patch.object(migration, "start_over", lambda _cluster: self.events.append("empty storage")):
+            self.run_tool()
+        self.assertEqual(self.events, ["empty storage", *FULL_ORDER[FULL_ORDER.index("migrate"):]])
 
     def test_databases_are_accepted_only_when_exact(self):
         self.failing = "create databases"

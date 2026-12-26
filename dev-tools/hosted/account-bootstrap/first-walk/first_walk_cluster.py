@@ -230,6 +230,10 @@ class FirstWalkCluster:
         paths = [f"{layout.NODE_DATA}/{name}" for name in names]
         return not self._run([*self.dock, "find", *paths, "-mindepth", "1", "-print", "-quit"], None).strip()
 
+    def empty_node(self, *names):
+        paths = [f"{layout.NODE_DATA}/{name}" for name in names]
+        self.change_node("find", *paths, "-mindepth", "1", "-delete")
+
     def node_stat(self, *names, style="%d:%i:%u:%g:%a"):
         paths = [f"{layout.NODE_DATA}/{name}" for name in names]
         return self._run([*self.dock, "stat", "-c", style, "--", *paths], None).split()

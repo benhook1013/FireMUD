@@ -48,7 +48,7 @@ STEPS = (
     "deliver", "commit", "publish",
     "game-session", "register", "launch", "issuer", "ingress", "browser", "join", "assignment", "walk",
 )
-# A started step of these cannot be repeated. Its own read-back decides, or the tool stops.
+# A started step of these cannot just be repeated. Its own recovery decides, or the tool stops.
 _ONCE = {"keys", "cluster", "migration", "databases"}
 _LOCAL = {"keys", "terms", "cluster"}  # These run before there is a cluster to bind to.
 
@@ -123,6 +123,11 @@ class FirstWalkInstall:
                 return {"databases": sorted(layout.DATABASES.values())}
             except RuntimeError:
                 pass
+        if name == "migration":
+            require(self.journal.state("databases") is None, "The databases exist, so the migration can't start over")
+            self._out("migration: it was cut off; starting it over on empty storage")
+            migration.start_over(self.cluster)
+            return self.step_migration()
         raise OutcomeUnknown(
             f"Step {name} was cut off and cannot be proven complete. Nothing was repeated. "
             "Start over with the discard command; see README, When a step was cut off")

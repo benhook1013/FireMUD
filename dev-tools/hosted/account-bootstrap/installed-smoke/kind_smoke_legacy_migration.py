@@ -121,6 +121,18 @@ def _redis_read(backing, observer_password, *args, cap_timeout=None):
     ).strip()
 
 
+def _redis_writers(clients):
+    """The connections that could have written. One that never sent a command is a health check opening the port."""
+    rows = [dict(field.split("=", 1) for field in line.split() if "=" in field) for line in clients.splitlines()]
+    return [
+        row
+        for row in rows
+        if row.get("user") != MIGRATION_OBSERVER
+        and not ("S" in row.get("flags", "") and row.get("user") == "coord_replica")
+        and not (row.get("user") == "default" and row.get("cmd") == "NULL")
+    ]
+
+
 def _redis_observation(backing, installation, observer_password, *, cap_timeout=None):
     def read(*args):
         return _redis_read(backing, observer_password, *args, cap_timeout=cap_timeout)
@@ -132,12 +144,10 @@ def _redis_observation(backing, installation, observer_password, *, cap_timeout=
         and read("DBSIZE") == "0",
         "The migration Redis listener is no longer an empty TLS cohort",
     )
-    for line in read("CLIENT", "LIST").splitlines():
-        row = dict(field.split("=", 1) for field in line.split() if "=" in field)
-        require(
-            row.get("user") == MIGRATION_OBSERVER or "S" in row.get("flags", "") and row.get("user") == "coord_replica",
-            "A Redis writer is connected before migration completes",
-        )
+    require(
+        not _redis_writers(read("CLIENT", "LIST")),
+        "A Redis writer is connected before migration completes",
+    )
     raw = read("INFO", "server")
     runs = [row.split(":", 1)[1] for row in raw.splitlines() if row.startswith("run_id:")]
     require(len(runs) == 1 and re.fullmatch(r"[0-9a-f]{40}", runs[0]), "Redis did not report an exact run identity")
