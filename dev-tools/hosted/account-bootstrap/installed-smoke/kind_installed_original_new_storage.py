@@ -37,6 +37,14 @@ FIXTURE_RUNTIME_COMPLETION_SELECT = {
         "captured_starting_row_version", "completed_running_row_version",
     ),
 }
+# PLAY asks whether its own attempt was already ended, through gs_admitted_teardown_id (V1091) and
+# gs_settled_admission_id (V1092), and the guards on every transition and binding change ask the same.
+# All of them run as the calling role, so both PLAY roles need these reads. Neither may write here.
+ENDED_ATTEMPT_SELECT = {
+    "game_session_original_new_admitted_logout_intent": ("logout_id", "transition_id"),
+    "game_session_original_new_admitted_teardown": ("logout_id", "transition_id", "state"),
+    "game_session_expired_admission_settlement": ("transition_id", "settlement_id", "account_settled_at"),
+}
 _TABLE_SELECT = (
     *(_PREFIX + name for name in _CANONICAL_READS),
     "game_instances",
@@ -231,6 +239,7 @@ def provision_original_new_storage(scope):
             "SELECT": {
                 "game_session_tenant_scope_reservation": ("game_session_tenant_id", "reservation_kind"),
                 **FIXTURE_RUNTIME_COMPLETION_SELECT,
+                **ENDED_ATTEMPT_SELECT,
             },
             "INSERT": {_PREFIX + name: columns for name, columns in _INSERT.items()},
             "UPDATE": {
