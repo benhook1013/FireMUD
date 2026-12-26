@@ -19,6 +19,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -326,6 +327,7 @@ class InitialGameplayLoginCleanupOwnerTest {
     assertThat(observation.status()).isEqualTo(Status.HELD);
     assertThat(observation.currentCallReceipt()).isEmpty();
     verify(fixture.account).retireInitialGameplayLogin(any());
+    verify(fixture.closure, never()).forget(any());
   }
 
   @Test
@@ -384,6 +386,7 @@ class InitialGameplayLoginCleanupOwnerTest {
   @Test
   void aLongBacklogIsWorkedThroughOverSeveralSweeps() {
     Fixture fixture = new Fixture();
+    var tried = new HashSet<UUID>();
     var ids = java.util.stream.LongStream.rangeClosed(1, 5 * 64).boxed().toList();
     doAnswer(
             invocation -> {
@@ -397,11 +400,19 @@ class InitialGameplayLoginCleanupOwnerTest {
             })
         .when(fixture.journal)
         .readUnfinishedAbandonments(any(), anyInt());
-    doThrow(new IllegalStateException("Controlled journal failure"))
+    doAnswer(
+            invocation -> {
+              tried.add(
+                  invocation.<InitialGameplayLoginAttemptCoordinates>getArgument(0).requestId());
+              throw new IllegalStateException("Controlled journal failure");
+            })
         .when(fixture.journal)
         .abandon(any());
 
     assertThat(fixture.owner.resumeUnfinished()).isEqualTo(4 * 64);
+    assertThat(tried).hasSize(4 * 64);
+    fixture.owner.resumeUnfinished();
+    assertThat(tried).hasSize(5 * 64);
   }
 
   @Test
