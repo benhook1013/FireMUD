@@ -15,6 +15,7 @@ import static net.firedevops.firemud.gamelogic.combat.FightTestSupport.STING;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -329,6 +330,35 @@ class FightResolverTest {
 
     assertThat(fight.tick(14))
         .containsExactly(new FightOutcome.RakeLanded(3, false), announced(Strike.STING, 24));
+  }
+
+  @Test
+  void timesMustBeAPositiveWholeNumberOfTicks() {
+    assertThatThrownBy(() -> FightTestSupport.rules(Duration.ofMillis(400)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("recovery");
+    assertThatThrownBy(() -> FightTestSupport.rules(Duration.ZERO))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void recoveryOutsideAFightTakesTheSameTimeWithQuarterSecondTicks() {
+    FightRules rules = FightTestSupport.rules(Duration.ofMillis(250));
+    Fight fight = Fight.withStrikes(rules, Map.of(), RAKE);
+    fight.tick(0, HIT);
+    fight.ticks(1, 40);
+    fight.tick(41, STEP_BACK);
+    fight.tick(42, REST);
+
+    assertThat(fight.state.player().health()).isEqualTo(17);
+    assertThat(fight.creatureHealth(48)).isEqualTo(18);
+    assertThat(fight.creatureHealth(49)).isEqualTo(19);
+    fight.tick(53);
+    assertThat(fight.state.player().health()).isEqualTo(17);
+    fight.tick(54);
+    assertThat(fight.state.player().health()).isEqualTo(18);
+    assertThat(fight.tick(120, HIT)).containsExactly(refused(HIT, Reason.CREATURE_WARY));
+    assertThat(fight.tick(121, HIT)).contains(new FightOutcome.Hit(2, false));
   }
 
   @ParameterizedTest
