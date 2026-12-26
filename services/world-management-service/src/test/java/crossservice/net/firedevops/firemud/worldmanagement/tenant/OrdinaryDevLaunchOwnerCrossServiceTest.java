@@ -34,6 +34,7 @@ import io.grpc.stub.ServerCalls;
 import io.grpc.stub.StreamObserver;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.opentelemetry.api.OpenTelemetry;
+import java.net.BindException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -48,6 +49,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -1197,10 +1199,21 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       if (failure != null) throw failure;
     }
 
+    /**
+     * Below the ports that Linux hands out by itself, so that no other server or connection of this
+     * test gets this one before the server it is meant for opens it.
+     */
     private static int freePort() throws Exception {
-      try (var socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-        return socket.getLocalPort();
+      BindException taken = null;
+      for (int left = 50; left > 0; left--) {
+        int port = ThreadLocalRandom.current().nextInt(20_000, 32_000);
+        try (var socket = new ServerSocket(port, 1, InetAddress.getLoopbackAddress())) {
+          return socket.getLocalPort();
+        } catch (BindException failure) {
+          taken = failure;
+        }
       }
+      throw taken;
     }
 
     private static String uri(String service) {
