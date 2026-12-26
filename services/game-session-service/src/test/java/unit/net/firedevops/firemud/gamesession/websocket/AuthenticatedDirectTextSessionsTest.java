@@ -848,7 +848,35 @@ class AuthenticatedDirectTextSessionsTest {
   }
 
   @Test
-  void aSignedInPlayerIsClosedOnlyAfterFiveQuietMinutesAndNeverDuringACommand() throws Exception {
+  void threeRefusedLoginsInARowUseUpAConnectionAndASuccessStartsAgain() throws Exception {
+    var socket = socket("42");
+    var other = socket("43");
+    sessions.open(socket);
+    sessions.open(other);
+    var refused = mock(InitialGameplayLoginOwner.class);
+    when(refused.receive(any())).thenThrow(new IllegalStateException("no answer"));
+    var connection = sessions.require(socket);
+    for (int round = 0; round < 2; round++) {
+      for (int i = 1; i < AuthenticatedDirectTextSessions.REFUSED_LOGINS; i++) {
+        assertThatThrownBy(
+                () -> connection.login(refused, "player@example.test", "wrong".toCharArray()))
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(sessions.refusedTooManyLogins(socket)).isFalse();
+      }
+      if (round == 0) {
+        connection.login(fixture().owner(), "player@example.test", "secret".toCharArray());
+      }
+    }
+    assertThatThrownBy(
+            () -> connection.login(refused, "player@example.test", "wrong".toCharArray()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(sessions.refusedTooManyLogins(socket)).isTrue();
+    assertThat(sessions.refusedTooManyLogins(other)).isFalse();
+  }
+
+  @Test
+  void aSignedInPlayerIsClosedOnlyAfterFifteenQuietMinutesAndNeverDuringACommand()
+      throws Exception {
     var teardown = mock(AdmittedGameplayTeardown.class);
     var beans = new StaticListableBeanFactory(Map.of("teardown", teardown));
     var now = new AtomicLong();

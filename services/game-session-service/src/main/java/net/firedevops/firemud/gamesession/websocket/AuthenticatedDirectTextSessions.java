@@ -11,6 +11,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -66,6 +67,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
    * network noticing, so it can't be hours.
    */
   static final Duration SIGNED_IN_QUIET = Duration.ofMinutes(15);
+
+  /**
+   * Each refused LOGIN costs a password check and a durable attempt; a new connection may retry.
+   */
+  static final int REFUSED_LOGINS = 3;
 
   /** Commands a connection may send at once, and how fast that allowance comes back. */
   static final int COMMAND_BURST = 20;
@@ -181,6 +187,13 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     return connection;
   }
 
+  /** Whether this connection used up its refused LOGINs and must be closed after its answer. */
+  boolean refusedTooManyLogins(WebSocketSession socket) {
+    return socket.getAttributes().get(ATTRIBUTE) instanceof Connection connection
+        && connection.socket == socket
+        && connection.refusedLogins.get() >= REFUSED_LOGINS;
+  }
+
   public void close(WebSocketSession socket, CloseStatus status) {
     Objects.requireNonNull(status, "Close status required");
     Object value = socket.getAttributes().get(ATTRIBUTE);
@@ -272,6 +285,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
     private volatile long lastCommandNanos = openedNanos;
     // When the whole allowance is back. Only guarded by touch().
     private long allowanceFullNanos = openedNanos;
+    // LOGINs since the last one that succeeded.
+    private final AtomicInteger refusedLogins = new AtomicInteger();
 
     private Connection(
         WebSocketSession socket, AuthenticatedDirectTextIngress ingress, Connection predecessor) {
@@ -347,6 +362,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
         fixtureAttemptMayHaveEffects = false;
         credentials = presentation.get();
         requireLive();
+        refusedLogins.incrementAndGet();
         InitialGameplayLoginOwner.Outcome received =
             Objects.requireNonNull(owner).receive(credentials);
         credentials = null;
@@ -356,6 +372,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
           throw new LoginRejectedException(failureCode);
         }
         outcome = received;
+        refusedLogins.set(0);
         requireLive();
       } finally {
         if (credentials != null) {
