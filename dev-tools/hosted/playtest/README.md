@@ -20,12 +20,12 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 | The new version doesn't work | The install tool puts the old one back. The next `develop` version is tried. |
 | Anything else, or the server restarted in the middle | The game stays closed until a person has looked. |
 
-`https://dev.preview.firedevops.net:8443/server-status/status.json` shows the running commit, the last backup and `state`: `ok`, `update-failed`, `needs-new-world` or `needs-a-person`. After dealing with the cause, run `playtest_server.py retry` as root. The game then opens within half a minute.
+`https://dev.preview.firedevops.net:8443/server-status/status.json` shows the running commit, the last backup and `state`: `ok`, `starting`, `update-failed`, `needs-new-world` or `needs-a-person`. After dealing with the cause, run `playtest_server.py retry` as root. The game then opens within half a minute.
 
 ## Who can do what
 
 - The game's service runs as `firemud` with Docker access, which is as powerful as root on this server. It only starts the node and forwards ports; the game itself runs in containers without extra rights. Nothing else may run as that user. **The GitHub runner used to: move it to its own user first**, without `sudo`, Docker or k3s admin access, or a build could still read the game's keys.
-- A release is accepted only if the publishing workflow on `develop` signed it, its commit is on `develop` and newer than the installed one, and each image says it was built from that commit. Each version's checkout belongs to root, so the game can't change the code that runs next.
+- A release is accepted only if the publishing workflow on `develop` signed it, its commit is on `develop` and newer than the installed one, and each image says it was built from that commit. Each version's checkout belongs to root, which stops accidents and ordinary writes. It isn't protection against the game's own user, whose Docker access can change anything on this server.
 - Only the accounts that the install tool made can sign in.
 
 **Before it opens to the internet**, every finding of the security reviews has to be settled, including limits on wrong passwords in Account itself for both Telnet and the page ([ADR 0034](../../../design/architecture/decisions/adr-0034-layered-abuse-controls-without-attacker-triggered-account-locks.md)). The limits in `haproxy.cfg` count connections and requests and don't replace them.

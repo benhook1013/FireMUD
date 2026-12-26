@@ -131,7 +131,7 @@ class Server:
 
     def publish_status(self):
         """Public: only commits of a public repository, times and one fixed word."""
-        state = (self.state.get("blocked") or (self.state.get("newWorld") and "needs-new-world")
+        state = (self.state.get("blocked") or (self.state.get("starting") and "starting") or (self.state.get("newWorld") and "needs-new-world")
                  or (self.state.get("failed") and "update-failed") or "ok")
         status = {
             "commit": self.state.get("commit"), "updatedAt": self.state.get("updatedAt"),
@@ -145,7 +145,7 @@ class Server:
         environment = {
             "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(self.root / "home"), "LANG": "C.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
-            # The checkout belongs to root, so that the game's user can't change what runs next.
+            # The checkout belongs to root, and Git refuses another user's checkout otherwise.
             "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*",
             "GIT_OPTIONAL_LOCKS": "0",
         }
@@ -266,25 +266,34 @@ class Server:
         if code == UPDATED:
             self.use(commit)
             self.save(commit=commit, updatedAt=self.stamp(), waiting=None, changing=None, fixable=None,
-                      fixableUntil=None, failed=None)
-            run(["systemctl", "restart", WEB_UNIT])
+                      fixableUntil=None, failed=None, starting="game-and-page")
             print(f"Now on {commit}")
         elif code == FIXABLE:
-            self.save(changing=None, fixable=commit, fixableUntil=self.now() + _RETRY_SECONDS)
+            self.save(changing=None, starting="game", fixable=commit, fixableUntil=self.now() + _RETRY_SECONDS)
             print("The update changed nothing and is tried again in an hour", file=sys.stderr)
         elif code == NEEDS_NEW_WORLD:
             # The old version stays open, with its backups. Later versions hold the same change.
-            self.save(changing=None, newWorld=True)
+            self.save(changing=None, starting="game", newWorld=True)
             print("This version needs a new world, so updates wait for a person", file=sys.stderr)
         elif code == ROLLED_BACK:
             # Only this version is skipped: a later one may hold the fix.
-            self.save(changing=None, waiting=None, failed=commit)
+            self.save(changing=None, starting="game", waiting=None, failed=commit)
             print(f"{commit} didn't work; the old version is back", file=sys.stderr)
         else:
             self.save(blocked="needs-a-person")
             raise Stopped(f"The update ended with {code}; the game stays closed until a person has looked")
-        run(["systemctl", "start", GAME_UNIT])
+        self.start_services()
         self.discard_old_releases()
+
+    def start_services(self):
+        """`starting` is saved with the end of a change and stays until this has worked, so the next tick tries again."""
+        starting = self.state.get("starting")
+        if not starting:
+            return
+        run(["systemctl", "start", GAME_UNIT])
+        if starting == "game-and-page":
+            run(["systemctl", "restart", WEB_UNIT])
+        self.save(starting=None)
 
     def discard_old_releases(self):
         """Keep what is installed and what is waiting. Only images that a release here named are removed."""
@@ -374,9 +383,9 @@ class Server:
         self.save(changing="backup", backupTried=self.now())
         run(["systemctl", "stop", GAME_UNIT])
         code = self.tool(self.current / "checkout", "backup", "--to", folder)
-        self.save(changing=None)
-        run(["systemctl", "start", GAME_UNIT])
+        self.save(changing=None, starting="game")
         try:
+            self.start_services()
             require(code == 0, f"The backup ended with {code}")
             self.seal(stamp)
         finally:
@@ -424,9 +433,9 @@ class Server:
         if self.state.get("blocked"):
             raise Stopped(f"Stopped for a person ({self.state['blocked']}); see README.md, then run `retry`")
         require(self.state.get("commit"), "The game isn't installed yet")
-        for step in (self.back_up, self.update, self.check_internal_certificate):
+        for step in (self.start_services, self.back_up, self.update, self.check_internal_certificate):
             self.attempt(step, failures)
-            if self.state.get("changing") or self.state.get("blocked"):
+            if any(self.state.get(mark) for mark in ("changing", "blocked", "starting")):
                 break
         self.publish_status()
         require(not failures, "; ".join(failures))
@@ -476,15 +485,16 @@ def main(argv=None):
     commands.add_parser("adopt").add_argument("commit")
     options = parser.parse_args(argv)
     try:
-        server = Server(json.loads(CONFIG.read_text(encoding="utf-8")))
+        config = json.loads(CONFIG.read_text(encoding="utf-8"))
         if options.command == "open":
-            server.open()
+            Server(config).open()
             return 0
-        with open(server.root / "lock", "w", encoding="utf-8") as lock:
+        with open(Path(config["root"]) / "lock", "w", encoding="utf-8") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise Stopped("Another run is still busy") from None
+            server = Server(config)  # Reads the state, which another run may change until here.
             if options.command == "tick":
                 server.tick()
             elif options.command == "prepare":

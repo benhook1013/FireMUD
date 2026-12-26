@@ -1,6 +1,7 @@
 """The playtest server's own steps, with a real git history and fake programs, and its public entrance in a real HAProxy."""
 
 import base64
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -72,7 +73,7 @@ class Tick(unittest.TestCase):
         self.git("clone", "--quiet", "--bare", origin, self.root / "source.git")
         self.clock = 1_800_000_000
         self.players, self.codes, self.calls = 0, {}, []
-        self.remote, self.upload_works = {}, True
+        self.remote, self.upload_works, self.broken = {}, True, None
         self.secret, self.edge = self.make_certificate(), "".join(self.make_certificate(days=90))
         self.signed, self.built_from = True, None
         # As in firemud-playtest-tick.service.
@@ -151,6 +152,7 @@ class Tick(unittest.TestCase):
                 text = json.dumps([{"Name": key, "Size": size} for key, size in self.remote.items()])
         else:
             self.calls.append(" ".join(map(str, command[:3])))
+            playtest.require(self.calls[-1] != self.broken, "systemctl failed (1)")
         return subprocess.CompletedProcess(command, 0, text, "")
 
     def tool(self, checkout, arguments):
@@ -180,7 +182,7 @@ class Tick(unittest.TestCase):
         self.calls.clear()
         self.server.tick()
         self.assertEqual((new, new), self.installed())
-        self.assertEqual([self.stop, f"tool update {new[:7]}", f"systemctl restart {playtest.WEB_UNIT}", self.start], self.calls)
+        self.assertEqual([self.stop, f"tool update {new[:7]}", self.start, f"systemctl restart {playtest.WEB_UNIT}"], self.calls)
         self.assertEqual(new, self.git("-C", self.server.current / "checkout", "rev-parse", "HEAD"))
         self.assertFalse((self.server.releases / old).exists())
         self.assertEqual({"commit": new, "waitingCommit": None, "state": "ok"},
@@ -188,6 +190,46 @@ class Tick(unittest.TestCase):
         self.calls.clear()
         self.server.tick()
         self.assertEqual([], self.calls)
+
+    def test_a_service_that_did_not_start_is_started_again(self):
+        page = f"systemctl restart {playtest.WEB_UNIT}"
+        for commit, broken in zip(self.commits[1:], (self.start, page)):
+            with self.subTest(broken=broken):
+                self.publish(commit)
+                self.broken = broken
+                for _ in range(2):
+                    with self.assertRaisesRegex(playtest.Stopped, "systemctl failed"):
+                        self.server.tick()
+                    self.assertEqual("starting", self.status()["state"])
+                    self.server = self.new_server()
+                self.broken = None
+                self.calls.clear()
+                self.server.tick()
+                self.assertEqual([self.start, page], self.calls)
+                self.assertEqual((commit,) * 2, self.installed())
+                self.assertEqual("ok", self.status()["state"])
+
+        self.clock += 25 * 3600
+        self.broken = self.start
+        with self.assertRaisesRegex(playtest.Stopped, "systemctl failed"):
+            self.server.tick()
+        self.assertEqual([], list(self.server.backups.iterdir()))
+        self.broken = None
+        self.calls.clear()
+        self.server.tick()
+        self.assertEqual([self.start], self.calls)
+
+    def test_reads_its_state_only_once_no_other_run_can_change_it(self):
+        config = self.root / "config.json"
+        config.write_text(json.dumps({"root": str(self.root)}), encoding="utf-8")
+        with mock.patch.object(playtest, "CONFIG", config), mock.patch.object(playtest, "Server") as server, \
+                open(self.root / "lock", "w", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(1, playtest.main(["retry"]))
+            server.assert_not_called()
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            self.assertEqual(0, playtest.main(["retry"]))
+            server.return_value.retry.assert_called_once()
 
     def test_a_stranger_who_stays_connected_cannot_hold_up_updates_for_ever(self):
         self.publish(self.commits[1])
