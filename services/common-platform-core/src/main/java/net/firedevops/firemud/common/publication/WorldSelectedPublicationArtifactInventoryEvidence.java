@@ -237,6 +237,7 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
     var selection = account.input().selection();
     var intent = selection.intent();
     var selectedCommit = selection.selectedCommit();
+    var sourceModel = evidence.sourceModel();
     var owner = evidence.ownerScope();
     var application = evidence.selectedApplication();
     var accountOrder = evidence.accountOrder();
@@ -253,6 +254,9 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
         || !owner.canonicalTenantId().equals(request.canonicalTenantId())
         || !owner.canonicalVersionId().equals(request.canonicalVersionId())
         || !owner.intakeRequestId().equals(acknowledgement.intakeRequestId())
+        || !sourceModel
+            .worldAffectedTuplesDigest()
+            .equals(selection.worldAffectedTuplesDigest())
         || !application.applicationRequestId().equals(selectedCommit.requestId())
         || !application.appliedCommitId().equals(selectedCommit.commitId().toString())
         || !application.bindingDigest().equals(selectedCommit.digest())
@@ -489,8 +493,7 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
           || model.regionGeneratorInputs().size() != regionCount
           || model.generationRuleInputCount() != generationRuleCount
           || model.spawnBindingCount() != spawnCount
-          || model.spawnBindingInputs().size() != spawnCount
-          || !WorldPublishedStartLocationEvidence.OwnedAffectedTuple.namesAny(model.worldAffectedTuplesDigest())) {
+          || model.spawnBindingInputs().size() != spawnCount) {
         throw new IllegalArgumentException(
             "World source-model counts do not establish completeness");
       }

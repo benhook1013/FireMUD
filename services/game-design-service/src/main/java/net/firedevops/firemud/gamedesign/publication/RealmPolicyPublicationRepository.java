@@ -8,6 +8,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
+import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence;
 import net.firedevops.firemud.common.publication.RealmEntryPolicy;
 import net.firedevops.firemud.gamedesign.draft.DraftCommitCoordinatorRepository;
@@ -229,6 +230,30 @@ public final class RealmPolicyPublicationRepository {
             owner.getIdentitySourceGameRowId(),
             owner.getIdentitySourceGameTenantKey(),
             owner.getIdentitySourceProvenanceKind()));
+  }
+
+  /** Read from the published selection's own commit, which publication sealed. */
+  public Optional<WorldHelpTopics> readPublishedHelpTopics(
+      UUID canonicalTenantId, UUID canonicalVersionId) {
+    return readPublishedSet(canonicalTenantId, canonicalVersionId).map(published -> {
+      var selection =
+          GameDesignPublicationOperation.fromStored(published.operationBytes())
+              .account()
+              .input()
+              .selection();
+      var selected = selection.selectedCommit();
+      var topics =
+          new DraftCommitCoordinatorRepository(dsl)
+              .read(selected.target(), selected.requestId())
+              .map(DraftCommitCoordinatorRepository.CommitSnapshot::binding)
+              .filter(selected::names)
+              .map(WorldHelpTopics::of)
+              .orElseThrow(() -> new IllegalStateException("PUBLISHED_COMMIT_UNAVAILABLE"));
+      if (!topics.digest().equals(selection.helpTopicsDigest())) {
+        throw new IllegalStateException("PUBLISHED_HELP_TOPICS_CHANGED");
+      }
+      return topics;
+    });
   }
 
   /** Exact internal target read; the service owns its independent snapshot boundary. */

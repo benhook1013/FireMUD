@@ -11,6 +11,8 @@ import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesRequest;
 import net.firedevops.firemud.gamedesign.v1.ListPublishedRealmEntryPoliciesResponse;
 import net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedHelpTopicsRequest;
+import net.firedevops.firemud.gamedesign.v1.ReadPublishedHelpTopicsResponse;
 import net.firedevops.firemud.gamedesign.v1.ResolvePublishedRealmEntryPolicyRequest;
 import net.firedevops.firemud.gamedesign.v1.ResolvePublishedRealmEntryPolicyResponse;
 import org.springframework.beans.factory.annotation.Value;
@@ -152,6 +154,49 @@ public final class RealmPolicyPublicationGrpcService
       return;
     } catch (RuntimeException unexpected) {
       fail(observer, Status.INTERNAL, "Published realm policy response encoding failed");
+      return;
+    }
+    observer.onNext(response);
+    observer.onCompleted();
+  }
+
+  @Override
+  public void readPublishedHelpTopics(
+      ReadPublishedHelpTopicsRequest wire,
+      StreamObserver<ReadPublishedHelpTopicsResponse> observer) {
+    if (!requireGameSessionPeer(observer)) return;
+
+    final PublishedRealmEntryPolicyReadGrpcCodec.HelpTopicsRequest request;
+    try {
+      request = PublishedRealmEntryPolicyReadGrpcCodec.fromRequest(wire);
+    } catch (RuntimeException malformed) {
+      fail(observer, Status.INVALID_ARGUMENT, "Canonical schema-1 HELP topics read required");
+      return;
+    }
+    if (!namespace.equals(request.targetNamespace())) {
+      fail(observer, Status.PERMISSION_DENIED, "HELP topics target namespace differs from peer");
+      return;
+    }
+
+    final ReadPublishedHelpTopicsResponse response;
+    try {
+      var topics =
+          owner.readPublishedHelpTopics(request.canonicalTenantId(), request.canonicalVersionId());
+      if (topics.isEmpty()) {
+        fail(observer, Status.NOT_FOUND, "Published HELP topics not found");
+        return;
+      }
+      response = PublishedRealmEntryPolicyReadGrpcCodec.toResponse(request, topics.orElseThrow());
+    } catch (DataAccessException
+        | org.jooq.exception.DataAccessException
+        | TransactionException unavailable) {
+      fail(observer, Status.UNAVAILABLE, "Published HELP topics owner storage unavailable");
+      return;
+    } catch (IllegalArgumentException | IllegalStateException inconsistent) {
+      fail(observer, Status.FAILED_PRECONDITION, "Published HELP topics are inconsistent");
+      return;
+    } catch (RuntimeException unexpected) {
+      fail(observer, Status.INTERNAL, "Published HELP topics read failed");
       return;
     }
     observer.onNext(response);

@@ -241,7 +241,7 @@ public final class AuthoredInitialActorCoreReadService {
             operation.workflowId(),
             operation.canonicalBytes(),
             readback.terminalEvidenceBytes(),
-            selection.selectedCommit(),
+            templateCapture.snapshot().binding(),
             net.firedevops.firemud.common.gamedesign.RealmPolicySnapshot.fromStored(
                 capture.policy().snapshot().canonicalJson()),
             selectedRules.snapshot());

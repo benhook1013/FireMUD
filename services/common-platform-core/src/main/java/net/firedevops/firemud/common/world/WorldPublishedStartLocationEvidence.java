@@ -487,11 +487,6 @@ public record WorldPublishedStartLocationEvidence(
       }
     }
 
-    /** A complete affected set is never empty. */
-    public static boolean namesAny(String digest) {
-      return !digest(List.of()).equals(digest);
-    }
-
     /** The digest of every World unit that this commit affects. */
     public static String digest(DraftCommitBinding commit) {
       return digest(

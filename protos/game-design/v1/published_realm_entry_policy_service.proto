@@ -11,6 +11,9 @@ service PublishedRealmEntryPolicyService {
       returns (ResolvePublishedRealmEntryPolicyResponse);
   rpc ListPublishedRealmEntryPolicies(ListPublishedRealmEntryPoliciesRequest)
       returns (ListPublishedRealmEntryPoliciesResponse);
+  // The HELP topics that one publication names by digest; callers keep them, as they never change.
+  rpc ReadPublishedHelpTopics(ReadPublishedHelpTopicsRequest)
+      returns (ReadPublishedHelpTopicsResponse);
 }
 
 message ResolvePublishedRealmEntryPolicyRequest {
@@ -41,4 +44,20 @@ message ListPublishedRealmEntryPoliciesResponse {
   ListPublishedRealmEntryPoliciesRequest request = 1;
   // Complete ordered set, count/digests and exact actual source/capture/terminal/release evidence.
   bytes policy_set_evidence = 2;
+}
+
+message ReadPublishedHelpTopicsRequest {
+  uint32 schema_version = 1;
+  string target_namespace = 2;
+  string read_request_id = 3;
+  string canonical_tenant_id = 4;
+  string canonical_version_id = 5;
+  // From the publication's own selection, in the published realm policy evidence.
+  string help_topics_digest = 6;
+}
+
+message ReadPublishedHelpTopicsResponse {
+  ReadPublishedHelpTopicsRequest request = 1;
+  // Canonical JSON whose SHA-256 is the requested digest.
+  bytes help_topics = 2;
 }

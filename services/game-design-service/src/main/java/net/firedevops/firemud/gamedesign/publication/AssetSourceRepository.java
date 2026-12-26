@@ -232,7 +232,7 @@ public final class AssetSourceRepository {
       return prior.orElseThrow();
     }
     open(binding.target());
-    requireFence(binding);
+    requireFence(binding.reference());
     var head = head(binding.target());
     UUID inherited = head.get("visible_commit_id", UUID.class);
     var applied = application(binding);
@@ -419,7 +419,7 @@ public final class AssetSourceRepository {
     if (commit == null)
       throw new IllegalStateException("ASSET_SOURCE_SYNCHRONIZED_SELECTION_UNAVAILABLE");
     var snapshot = readSnapshot(target, commit).orElseThrow();
-    requireFence(snapshot.binding());
+    requireFence(snapshot.binding().reference());
     if (!snapshot.sourceEpoch().equals(head.get("source_epoch", String.class)))
       throw new IllegalStateException("ASSET_SOURCE_NOT_SYNCHRONIZED");
     return snapshot;
@@ -523,7 +523,7 @@ public final class AssetSourceRepository {
       throw new IllegalStateException("ASSET_SOURCE_PREVIOUS_FENCE_CHANGED");
   }
 
-  private void requireFence(DraftCommitBinding binding) {
+  private void requireFence(DraftCommitBinding.Reference binding) {
     var fence = coordinator.readVisibilityFence(binding.target()).orElseThrow();
     if (!binding.commitId().equals(fence.commitId())
         || !binding.requestId().equals(fence.requestId())

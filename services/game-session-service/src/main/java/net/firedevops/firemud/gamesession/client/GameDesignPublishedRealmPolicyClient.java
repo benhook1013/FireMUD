@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
+import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.AbstractReloadingBlockingGrpcClient;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
@@ -98,6 +99,33 @@ public final class GameDesignPublishedRealmPolicyClient
     } catch (IllegalArgumentException invalid) {
       throw new InvalidResponseException(
           "Game Design published realm policy response is invalid", invalid);
+    }
+  }
+
+  /** Reads the HELP topics that a published version's selection names by this digest. */
+  public WorldHelpTopics readPublishedHelpTopics(
+      UUID canonicalTenantId, UUID canonicalVersionId, String helpTopicsDigest) {
+    var request =
+        new PublishedRealmEntryPolicyReadGrpcCodec.HelpTopicsRequest(
+            workloadNamespace,
+            UUID.randomUUID(),
+            canonicalTenantId,
+            canonicalVersionId,
+            helpTopicsDigest);
+    var currentStub = stub();
+    if (currentStub == null) {
+      throw new UninitializedClientException(
+          "Game Design published realm policy client is not initialized");
+    }
+    var response =
+        currentStub
+            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+            .readPublishedHelpTopics(PublishedRealmEntryPolicyReadGrpcCodec.toRequest(request));
+    try {
+      return PublishedRealmEntryPolicyReadGrpcCodec.fromResponse(request, response);
+    } catch (IllegalArgumentException invalid) {
+      throw new InvalidResponseException(
+          "Game Design published HELP topics response is invalid", invalid);
     }
   }
 

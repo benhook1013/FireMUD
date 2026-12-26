@@ -25,6 +25,7 @@ import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifac
 import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifactInventoryEvidence.SelectedApplication;
 import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifactInventoryEvidence.SourceModel;
 import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifactInventoryEvidence.SpawnBindingInput;
+import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceEvidence.FrozenAttempt;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceRepository.ConflictException;
 import tools.jackson.core.StreamReadFeature;
@@ -634,8 +635,7 @@ public final class WorldSelectedPublicationArtifactInventory {
         || !isHexDigest(freeze.requestDigest())
         || !isSha256(sourceModel.graphDigest())
         || !isSha256(sourceModel.topologyResultDigest())
-        || !request
-            .selection()
+        || !selected
             .worldAffectedTuplesDigest()
             .equals(sourceModel.worldAffectedTuplesDigest())
         || !accountBinding.operationId().equals(account.operationId())) {

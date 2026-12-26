@@ -75,6 +75,10 @@ public final class AuthoredDraftPublishSelection {
     return binding.fenceInputDigest();
   }
 
+  public String worldAffectedTuplesDigest() {
+    return binding.worldAffectedTuplesDigest();
+  }
+
   public String fenceResultVectorDigest() {
     return binding.fenceResultVectorDigest();
   }

@@ -14,6 +14,7 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
 import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence.OwnedAffectedTuple;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -51,6 +52,7 @@ public final class AuthoredDraftPublishSelectionBinding {
   private final PublishIntent intent;
   private final TargetProof target;
   private final DraftCommitBinding.Reference selectedCommit;
+  private final String worldAffectedTuplesDigest;
   private final String helpTopicsDigest;
   private final UUID fenceRequestId;
   private final UUID fenceCommitId;
@@ -62,9 +64,15 @@ public final class AuthoredDraftPublishSelectionBinding {
   private final String digest;
 
   private AuthoredDraftPublishSelectionBinding(
-      PublishIntent intent, TargetProof target, String helpTopicsDigest, StoredFence fence) {
+      PublishIntent intent,
+      TargetProof target,
+      String worldAffectedTuplesDigest,
+      String helpTopicsDigest,
+      StoredFence fence) {
     this.intent = Objects.requireNonNull(intent, "intent");
     this.target = Objects.requireNonNull(target, "target");
+    requireDigest(worldAffectedTuplesDigest, "worldAffectedTuplesDigest");
+    this.worldAffectedTuplesDigest = worldAffectedTuplesDigest;
     requireDigest(helpTopicsDigest, "helpTopicsDigest");
     this.helpTopicsDigest = helpTopicsDigest;
     Objects.requireNonNull(fence, "fence");
@@ -113,6 +121,7 @@ public final class AuthoredDraftPublishSelectionBinding {
         new AuthoredDraftPublishSelectionBinding(
             intent,
             target,
+            OwnedAffectedTuple.digest(binding),
             WorldHelpTopics.of(binding).digest(),
             new StoredFence(
                 fence.requestId(),
@@ -178,7 +187,11 @@ public final class AuthoredDraftPublishSelectionBinding {
               requiredText(fenceNode, "createdAt"));
       AuthoredDraftPublishSelectionBinding selection =
           new AuthoredDraftPublishSelectionBinding(
-              intent, target, requiredText(root, "helpTopicsDigest"), fence);
+              intent,
+              target,
+              requiredText(root, "worldAffectedTuplesDigest"),
+              requiredText(root, "helpTopicsDigest"),
+              fence);
       if (!selection.canonicalJson.equals(storedJson)
           || !selection.digest.equals(storedDigest)
           || !Arrays.equals(
@@ -202,6 +215,11 @@ public final class AuthoredDraftPublishSelectionBinding {
 
   public DraftCommitBinding.Reference selectedCommit() {
     return selectedCommit;
+  }
+
+  /** Names every World unit the selected commit affects, so its owners need not carry the list. */
+  public String worldAffectedTuplesDigest() {
+    return worldAffectedTuplesDigest;
   }
 
   /** Names the published HELP topics, which are read apart from the publication. */
@@ -259,6 +277,7 @@ public final class AuthoredDraftPublishSelectionBinding {
     root.put("schemaVersion", SCHEMA_VERSION);
     root.put("intent", intentJson(intent));
     root.put("target", targetJson(target));
+    root.put("worldAffectedTuplesDigest", worldAffectedTuplesDigest);
     root.put("helpTopicsDigest", helpTopicsDigest);
     Map<String, Object> fence = new LinkedHashMap<>();
     fence.put("requestId", fenceRequestId.toString());

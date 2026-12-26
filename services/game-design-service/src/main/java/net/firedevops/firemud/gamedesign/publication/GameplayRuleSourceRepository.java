@@ -188,7 +188,7 @@ public final class GameplayRuleSourceRepository {
       return existing.orElseThrow();
     }
     open(binding.target());
-    requireFence(binding);
+    requireFence(binding.reference());
     var head = head(binding.target());
     UUID inherited = head.get("visible_commit_id", UUID.class);
     var applied = application(binding);
@@ -277,11 +277,11 @@ public final class GameplayRuleSourceRepository {
         || !selection.intent().expectedVersionStateEpoch().equals(Long.toString(versionEpoch)))
       throw new IllegalStateException("GAMEPLAY_RULE_PUBLICATION_VERSION_EPOCH_CHANGED");
 
-    DraftCommitBinding selectedCommit = selection.selectedCommit();
+    DraftCommitBinding.Reference selectedCommit = selection.selectedCommit();
     requireFence(selectedCommit);
     GameplayRuleSnapshot snapshot = requireCompleteForGameLogic(target, selectedCommit.commitId());
     Record head = head(target);
-    if (!selectedCommit.equals(snapshot.binding())
+    if (!selectedCommit.names(snapshot.binding())
         || !selectedCommit.commitId().equals(head.get("visible_commit_id", UUID.class))
         || !snapshot.sourceEpoch().equals(head.get("source_epoch", String.class)))
       throw new IllegalStateException("GAMEPLAY_RULE_SELECTED_SOURCE_NOT_SYNCHRONIZED");
@@ -463,7 +463,7 @@ public final class GameplayRuleSourceRepository {
         .equals(binding)) throw new IllegalStateException("GAMEPLAY_RULE_BINDING_CHANGED");
   }
 
-  private void requireFence(DraftCommitBinding binding) {
+  private void requireFence(DraftCommitBinding.Reference binding) {
     var fence = coordinator.readVisibilityFence(binding.target()).orElseThrow();
     if (!binding.commitId().equals(fence.commitId())
         || !binding.requestId().equals(fence.requestId())

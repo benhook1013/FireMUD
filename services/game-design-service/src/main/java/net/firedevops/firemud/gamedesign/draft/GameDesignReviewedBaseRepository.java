@@ -150,24 +150,22 @@ public final class GameDesignReviewedBaseRepository {
   }
 
   /** Require original immutable review provenance for source writes and publication consumption. */
-  public ReviewedBaseReadback requireRetained(DraftCommitBinding binding) {
-    var retained =
-        read(binding)
-            .orElseThrow(
-                () -> new IllegalStateException("GAME_DESIGN_SOURCE_REVIEWED_BASE_UNAVAILABLE"));
+  public ReviewedBaseReadback requireRetained(DraftCommitBinding.Reference reference) {
     var commit =
         coordinator
-            .read(binding.target(), binding.requestId())
+            .read(reference.target(), reference.requestId())
             .orElseThrow(
                 () -> new IllegalStateException("REVIEWED_BASE_AUTHORED_COMMIT_UNAVAILABLE"));
-    if (!binding.equals(commit.binding())) {
+    if (!reference.names(commit.binding())) {
       throw new IllegalArgumentException("REVIEWED_BASE_STORED_BINDING_CONFLICT");
     }
-    return retained;
+    return read(commit.binding())
+        .orElseThrow(
+            () -> new IllegalStateException("GAME_DESIGN_SOURCE_REVIEWED_BASE_UNAVAILABLE"));
   }
 
   /** Current writes require evidence framed with the asset-bound v2 schema. */
-  public ReviewedBaseReadback requireCurrentRetained(DraftCommitBinding binding) {
+  public ReviewedBaseReadback requireCurrentRetained(DraftCommitBinding.Reference binding) {
     ReviewedBaseReadback retained = requireRetained(binding);
     if (!GameDesignReviewedBaseEvidence.SCHEMA.equals(retained.schema())) {
       throw new IllegalStateException("REVIEWED_BASE_ASSET_LINEAGE_UNAVAILABLE");

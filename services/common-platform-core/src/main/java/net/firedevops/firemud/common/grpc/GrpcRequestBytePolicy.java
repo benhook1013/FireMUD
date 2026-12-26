@@ -431,6 +431,10 @@ public final class GrpcRequestBytePolicy {
                     .getListPublishedRealmEntryPoliciesMethod(),
                 AUTHORING_SELECTOR_BYTES),
             new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc
+                    .getReadPublishedHelpTopicsMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
                 net.firedevops.firemud.gamedesign.v1
                     .GameDesignStartSessionTemplateAssociationReadServiceGrpc
                     .getReadStartSessionTemplateAssociationMethod(),

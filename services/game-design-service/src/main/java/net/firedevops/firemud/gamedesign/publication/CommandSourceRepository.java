@@ -337,14 +337,14 @@ public final class CommandSourceRepository {
         || !selection.intent().expectedVersionStateEpoch().equals(Long.toString(versionEpoch))) {
       throw new IllegalStateException("COMMAND_SOURCE_PUBLICATION_VERSION_EPOCH_CHANGED");
     }
-    DraftCommitBinding selectedCommit = selection.selectedCommit();
+    DraftCommitBinding.Reference selectedCommit = selection.selectedCommit();
     requireCurrentFence(selectedCommit);
     CommandSnapshot snapshot =
         readSnapshot(target, selectedCommit.commitId())
             .orElseThrow(
                 () -> new IllegalStateException("COMMAND_SOURCE_SELECTED_SNAPSHOT_UNAVAILABLE"));
     Record head = requireHead(target);
-    if (!selectedCommit.equals(snapshot.binding())
+    if (!selectedCommit.names(snapshot.binding())
         || !selectedCommit.commitId().equals(head.get("visible_commit_id", UUID.class))
         || !snapshot.sourceEpoch().equals(head.get("source_epoch", String.class))) {
       throw new IllegalStateException("COMMAND_SOURCE_SELECTED_SOURCE_NOT_SYNCHRONIZED");
@@ -687,7 +687,7 @@ public final class CommandSourceRepository {
     }
   }
 
-  private void requireCurrentFence(DraftCommitBinding binding) {
+  private void requireCurrentFence(DraftCommitBinding.Reference binding) {
     var fence =
         new DraftCommitCoordinatorRepository(dsl)
             .readVisibilityFence(binding.target())

@@ -181,19 +181,7 @@ public final class SelectedDraftPublicationAdmissionService {
             acknowledgement.appliedCommitId(),
             acknowledgement.contentDigest(),
             acknowledgement.digestSchemaVersion(),
-            selection
-                .selectedCommit()
-                .affectedUnits(DraftCommitBinding.Owner.WORLD_MANAGEMENT)
-                .stream()
-                .map(unit ->
-                    new WorldPublishedStartLocationEvidence.OwnedAffectedTuple(
-                        unit.owner().name(),
-                        unit.aggregateType(),
-                        unit.aggregateId(),
-                        unit.scopeType(),
-                        unit.scopeId(),
-                        unit.expectedEpoch()))
-                .toList());
+            selection.worldAffectedTuplesDigest());
     WorldPublishedStartLocationEvidence worldEvidence = worldClient.read(worldRequest);
     requireExactWorldReadback(worldRequest, worldEvidence);
     new GameDesignPublicationOperationBinding(

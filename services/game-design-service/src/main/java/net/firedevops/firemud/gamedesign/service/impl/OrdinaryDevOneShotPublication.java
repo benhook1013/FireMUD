@@ -236,7 +236,7 @@ final class OrdinaryDevOneShotPublication {
                 .authorizeAndRetain(
                     selection,
                     GameLogicIntakeAuthorizationEvidence.Request.create(
-                        NAMESPACE, intakeId, selection.selectedCommit()),
+                        NAMESPACE, intakeId, publish.committed().reviewed()),
                     credential));
     if (!intakeId.equals(retained.authorization().intakeRequestId())
         || !Arrays.equals(selection.canonicalBytes(), retained.selection().canonicalBytes())) {
@@ -255,7 +255,10 @@ final class OrdinaryDevOneShotPublication {
             .ownerIntake()
             .authorize(
                 SelectedOwnerIntakeAuthorizationProducerEvidence.Request.create(
-                    NAMESPACE, publish.intakeRequestId(owner), owner, selection.selectedCommit()),
+                    NAMESPACE,
+                    publish.intakeRequestId(owner),
+                    owner,
+                    publish.committed().reviewed()),
                 credential)
             .binding();
     byte[] retained = intake.retain(original);

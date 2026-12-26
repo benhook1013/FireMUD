@@ -138,7 +138,8 @@ public final class SelectedDraftPublicationDigestReadService {
                     .asRuntimeException());
     requireCapture(operation, frozen);
 
-    DraftCommitBinding selected = operation.account().input().selection().selectedCommit();
+    DraftCommitBinding.Reference selected =
+        operation.account().input().selection().selectedCommit();
     GameDesignSourceRepository.SynchronizedSources synchronizedSources =
         owner
             .readSynchronized(selected.target(), selected.commitId())
@@ -159,7 +160,8 @@ public final class SelectedDraftPublicationDigestReadService {
     }
 
     DesignControlPlaneDigestDto designDigest =
-        SelectedDraftControlPlaneDigest.compute(selected, synchronizedSources).toDto();
+        SelectedDraftControlPlaneDigest.compute(
+                synchronizedSources.command().binding(), synchronizedSources).toDto();
     var worldAcknowledgement = operation.inventory().freezeEvidence().acknowledgement();
     if (!selected.commitId().toString().equals(worldAcknowledgement.appliedCommitId())) {
       throw new IllegalStateException("Retained World freeze differs from selected Draft commit");
@@ -185,7 +187,7 @@ public final class SelectedDraftPublicationDigestReadService {
     var selection = operation.account().input().selection();
     var intent = selection.intent();
     TargetProof target = selection.target();
-    DraftCommitBinding selected = selection.selectedCommit();
+    DraftCommitBinding.Reference selected = selection.selectedCommit();
     var world = operation.world().request();
     UUID tenant;
     long numericVersion;
@@ -261,7 +263,7 @@ public final class SelectedDraftPublicationDigestReadService {
   }
 
   private static void requireFrozenSources(
-      DraftCommitBinding selected,
+      DraftCommitBinding.Reference selected,
       GameDesignSourceRepository.Capture frozen,
       GameDesignSourceRepository.SynchronizedSources synchronizedSources) {
     BrandingSourceSnapshot branding =
@@ -278,12 +280,12 @@ public final class SelectedDraftPublicationDigestReadService {
         synchronizedSources
             .gameplayEvidence()
             .orElseThrow(() -> new IllegalStateException("Selected gameplay source unavailable"));
-    if (!selected.equals(synchronizedSources.command().binding())
-        || !selected.equals(synchronizedSources.policy().binding())
-        || !selected.equals(synchronizedSources.asset().binding())
-        || !selected.equals(gameplay.binding())
-        || !selected.equals(branding.binding())
-        || !selected.equals(templateConfig.binding())
+    if (!selected.names(synchronizedSources.command().binding())
+        || !selected.names(synchronizedSources.policy().binding())
+        || !selected.names(synchronizedSources.asset().binding())
+        || !selected.names(gameplay.binding())
+        || !selected.names(branding.binding())
+        || !selected.names(templateConfig.binding())
         || !Arrays.equals(
             frozen.command().snapshot().canonicalBytes(),
             synchronizedSources.command().canonicalBytes())

@@ -49,6 +49,7 @@ public final class OrdinaryFirstWalkPlayerSources implements AutoCloseable {
   private final CanonicalGameplayBindingInventoryRepository bindings;
   private final CanonicalPlayerRouteReadService routes;
   private final CanonicalPublishedPlayerRouteReadService published;
+  private final OrdinaryGameplayHelpTopics helpTopics;
   private final CanonicalGameplayRosterReferenceOwner references;
   private final CanonicalGameplayRosterSelectionService rosters;
   private final CanonicalPreseededActorRuntimeReferenceClient actors;
@@ -84,6 +85,10 @@ public final class OrdinaryFirstWalkPlayerSources implements AutoCloseable {
               GameDesignPublishedRealmPolicyClient::init);
       published =
           new CanonicalPublishedPlayerRouteReadService(NS, routes, catalogs, launches, policies);
+      helpTopics =
+          new OrdinaryGameplayHelpTopics(
+              target -> published.readCurrent(target).policySetEvidence(),
+              policies::readPublishedHelpTopics);
       references =
           OrdinaryDevGameSessionRosterReadRegistration.createReferenceOwner(
               true,
@@ -141,6 +146,10 @@ public final class OrdinaryFirstWalkPlayerSources implements AutoCloseable {
 
   public CanonicalPublishedPlayerRouteReadService published() {
     return published;
+  }
+
+  OrdinaryGameplayHelpTopics helpTopics() {
+    return helpTopics;
   }
 
   public CanonicalGameplayRosterReferenceOwner references() {

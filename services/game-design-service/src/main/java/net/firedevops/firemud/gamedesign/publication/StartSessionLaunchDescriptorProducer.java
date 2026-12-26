@@ -472,7 +472,7 @@ public final class StartSessionLaunchDescriptorProducer {
               operation.workflowId(),
               operation.canonicalBytes(),
               readback.terminalEvidenceBytes(),
-              selection.selectedCommit(),
+              templateCapture.snapshot().binding(),
               policySnapshot,
               gameplayRules);
     } catch (IllegalArgumentException invalidActorCoreSource) {
@@ -481,7 +481,7 @@ public final class StartSessionLaunchDescriptorProducer {
     return new CapturedTemplate(
         unsupported,
         selectedGameplayRules.receiptBinding(),
-        selection.selectedCommit(),
+        templateCapture.snapshot().binding(),
         policySnapshot,
         gameplayRules,
         operation.workflowId(),

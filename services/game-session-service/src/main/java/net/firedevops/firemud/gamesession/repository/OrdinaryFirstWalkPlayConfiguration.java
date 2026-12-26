@@ -188,8 +188,7 @@ class OrdinaryFirstWalkPlayConfiguration {
         commands,
         admission::serves,
         look.getIfAvailable(),
-        new OrdinaryGameplayHelpTopics(
-            target -> players.published().readCurrent(target).policySetEvidence()),
+        players.helpTopics(),
         MOVE_WAIT,
         Clock.systemUTC());
   }
