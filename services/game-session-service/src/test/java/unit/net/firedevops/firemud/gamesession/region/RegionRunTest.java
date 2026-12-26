@@ -602,30 +602,30 @@ final class RegionRunTest {
   void lostWorldRepliesForThirtySecondsKeepOneDigestOneResultAndOneAlert() {
     unavailable = Phase.APPLY;
     resumeAt = TimeUnit.SECONDS.toNanos(30);
-    try (var registry = new SimpleMeterRegistry()) {
-      Metrics.addRegistry(registry);
-      try {
-        var run = start(REGION);
-        tick(run);
-        int failures = retryUntilResponsive(run);
-        var sent = ArgumentCaptor.forClass(ApplyMoveBatchRequest.class);
-        verify(calls, times(failures + 1)).apply(sent.capture(), any(), anyBoolean());
-        assertThat(sent.getAllValues()).containsOnly(sent.getValue());
-        verify(recovery).finish(any(), any(), any());
-        verify(db, never()).finish(any(), any(), any());
-        for (String event : List.of("waiting", "recovered")) {
-          assertThat(
-                  registry
-                      .get("firemud.regions.retry")
-                      .tags("phase", "APPLY", "event", event)
-                      .counter()
-                      .count())
-              .isEqualTo(1.0);
-        }
-        assertRecovered(run);
-      } finally {
-        Metrics.removeRegistry(registry);
+    var registry = new SimpleMeterRegistry();
+    Metrics.addRegistry(registry);
+    try {
+      var run = start(REGION);
+      tick(run);
+      int failures = retryUntilResponsive(run);
+      var sent = ArgumentCaptor.forClass(ApplyMoveBatchRequest.class);
+      verify(calls, times(failures + 1)).apply(sent.capture(), any(), anyBoolean());
+      assertThat(sent.getAllValues()).containsOnly(sent.getValue());
+      verify(recovery).finish(any(), any(), any());
+      verify(db, never()).finish(any(), any(), any());
+      for (String event : List.of("waiting", "recovered")) {
+        assertThat(
+                registry
+                    .get("firemud.regions.retry")
+                    .tags("phase", "APPLY", "event", event)
+                    .counter()
+                    .count())
+            .isEqualTo(1.0);
       }
+      assertRecovered(run);
+    } finally {
+      Metrics.removeRegistry(registry);
+      registry.close();
     }
   }
 
