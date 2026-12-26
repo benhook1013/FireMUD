@@ -1,0 +1,638 @@
+package net.firedevops.firemud.gamesession.region;
+
+import static net.firedevops.firemud.gamesession.region.CommandSql.*;
+
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.Supplier;
+import net.firedevops.firemud.common.command.BatchTransitions.Sealed;
+import net.firedevops.firemud.common.command.CommandTransitions;
+import net.firedevops.firemud.common.command.CommandTransitions.Disposition;
+import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
+import net.firedevops.firemud.common.command.CommandTransitions.State;
+import net.firedevops.firemud.common.command.MoveBatchContract;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
+import net.firedevops.firemud.gamesession.region.CommandCompletion.End;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.CommandTurn;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
+import org.jooq.DSLContext;
+import org.jooq.Record;
+
+/** Construct a separate instance with the reserved connection pool for Recovery. */
+public final class PostgresRegionCommands
+    implements RegionCommands, RegionCommands.Recovery, RegionIntake.Store {
+  private final DSLContext db;
+  private final String server;
+  private final Supplier<Collection<Target>> assigned;
+  private final Duration futureAllowance;
+
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "Injected service connection pool and assignment provider")
+  public PostgresRegionCommands(
+      DSLContext db,
+      String server,
+      Supplier<Collection<Target>> assigned,
+      Duration futureAllowance) {
+    if (server.isBlank() || futureAllowance.isNegative())
+      throw new IllegalArgumentException("Invalid region configuration");
+    this.db = db;
+    this.server = server;
+    this.assigned = assigned;
+    this.futureAllowance = futureAllowance;
+  }
+
+  @Override
+  public List<Optional<RegionIntake.Reply>> save(List<RegionIntake.Input> inputs) {
+    return transaction(db, tx -> CommandAdmission.save(tx, inputs, futureAllowance));
+  }
+
+  /** Caller supplies the authenticated subject and actor, independent of current routing. */
+  public RegionIntake.Status status(RegionIntake.Input input) {
+    return transaction(db, tx -> CommandAdmission.status(tx, input.command(), futureAllowance));
+  }
+
+  @Override
+  public Map<CommandTurn, PlanMovesRequest> pickOrAdvance(List<CommandTurn> due, Budget budget) {
+    return RegionSelection.pick(db, due, budget);
+  }
+
+  @Override
+  public Optional<Sealed> seal(PlanMovesRequest picked, PlanMovesResponse planned) {
+    return transaction(db, tx -> RegionBatch.seal(tx, picked, planned));
+  }
+
+  @Override
+  public List<Outcome> finish(
+      RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers) {
+    return transaction(db, tx -> RegionBatch.finish(tx, writer, batch, answers));
+  }
+
+  @Override
+  public Collection<Target> targets() {
+    var targets = List.copyOf(assigned.get());
+    if (targets.isEmpty()) return List.of();
+    return transaction(
+        db,
+        tx -> {
+          var installed = new HashMap<CommandRegion, Record>();
+          for (var r : tx.fetch("select * from gs_command_region")) installed.put(region(r), r);
+          var result = new ArrayList<Target>();
+          for (var target : targets) {
+            var row = installed.get(target.region());
+            if (row == null) result.add(target);
+            else if (!List.of("STALLED", "PAUSED").contains(text(row, "state"))) {
+              boolean open = row.get("open_batch_id") != null;
+              result.add(
+                  new Target(
+                      target.region(),
+                      open ? number(row, "region_epoch") : target.epoch(),
+                      Optional.of(owner(row)),
+                      open ? row.get("tick_interval_ms", Integer.class) : target.intervalMs()));
+            }
+          }
+          return List.copyOf(result);
+        });
+  }
+
+  @Override
+  public Installed install(Target target, RegionOwner installing, String correlation) {
+    var scope = target.region();
+    require(
+        MoveBatchContract.validOwner(installing)
+            && scope.equals(installing.getRegion())
+            && target.epoch() == installing.getRegionEpoch()
+            && target.intervalMs() > 0
+            && correlation.matches("[a-f0-9]{64}"));
+    return transaction(
+        db,
+        tx -> {
+          if (target.prior().isEmpty()) {
+            require(installing.getOwnerCount() == 1);
+            tx.execute(
+                """
+                insert into gs_command_region(tenant_id,game_instance_id,region_id,region_epoch,executor_fence,
+                  owner_server,lease_token_correlation,owner_count,tick_interval_ms,state)
+                values(?::uuid,?::uuid,?::uuid,?,?,?,?,1,?,'SETTLING') on conflict do nothing
+                """,
+                scope.getTenantId(),
+                scope.getGameInstanceId(),
+                scope.getRegionId(),
+                target.epoch(),
+                installing.getExecutorFence(),
+                server,
+                correlation,
+                target.intervalMs());
+          }
+          var row = lock(tx, scope);
+          var current = owner(row);
+          require(!List.of("STALLED", "PAUSED").contains(text(row, "state")));
+          boolean newEpoch = current.getRegionEpoch() != target.epoch();
+          require(newEpoch || number(row, "tick_interval_ms") == target.intervalMs());
+          if (current.equals(installing)) {
+            require(
+                server.equals(text(row, "owner_server"))
+                    && correlation.equals(text(row, "lease_token_correlation")));
+          } else {
+            require(
+                target.prior().filter(current::equals).isPresent()
+                    && CommandTransitions.installsSuccessor(
+                        current, installing, row.get("open_batch_id") != null));
+            if (newEpoch) resetEpoch(tx, scope, target.epoch());
+            require(
+                tx.execute(
+                        """
+                        update gs_command_region set state='SETTLING',region_epoch=?,executor_fence=?,owner_count=?,
+                          tick_interval_ms=?,owner_server=?,lease_token_correlation=?
+                        where (tenant_id,game_instance_id,region_id)=(?::uuid,?::uuid,?::uuid)
+                        """,
+                        target.epoch(),
+                        installing.getExecutorFence(),
+                        installing.getOwnerCount(),
+                        target.intervalMs(),
+                        server,
+                        correlation,
+                        scope.getTenantId(),
+                        scope.getGameInstanceId(),
+                        scope.getRegionId())
+                    == 1);
+          }
+          return new Installed(
+              newEpoch ? -1 : number(row, "last_tick"), RegionBatch.recover(tx, row));
+        });
+  }
+
+  private static void resetEpoch(DSLContext tx, CommandRegion r, long epoch) {
+    var waiting =
+        tx.fetch(
+            "select * from gs_region_command where " + REGION + " and state='WAITING'",
+            r.getTenantId(),
+            r.getGameInstanceId(),
+            r.getRegionId());
+    CommandCompletion.archive(
+        tx,
+        waiting.map(row -> End.drop(row, State.LOST_BEFORE_STAGING, "EPOCH_CHANGED", 0)),
+        null,
+        true);
+    tx.execute(
+        "update gs_command_actor set"
+            + " region_epoch=?,last_served_tick=-1,deficit=0,last_step_tick=null where "
+            + REGION,
+        epoch,
+        r.getTenantId(),
+        r.getGameInstanceId(),
+        r.getRegionId());
+    tx.execute(
+        "update gs_command_region set"
+            + " last_tick=-1,last_batch_tick=-1,world_work_tick=-1,entity_work_tick=-1,last_finished_batch_id=null"
+            + " where "
+            + REGION,
+        r.getTenantId(),
+        r.getGameInstanceId(),
+        r.getRegionId());
+  }
+
+  private static final String WAITING =
+      """
+      select s.*,a.region_id,a.open_binding_generation from gs_command_session s join gs_command_actor a
+        using(tenant_id,game_instance_id,namespace_id,actor_id)
+      where (a.tenant_id,a.game_instance_id,a.region_id)=(?::uuid,?::uuid,?::uuid)
+        and exists (select from gs_region_command c where c.state='WAITING' and c.session_id is not null and
+            (c.tenant_id,c.game_instance_id,c.namespace_id,c.actor_id)=(a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id))
+      order by s.session_id for update of s,a
+      """;
+
+  @Override
+  public List<Address> waiting(RegionOwner owner) {
+    return transaction(
+        db,
+        tx -> {
+          lock(tx, owner);
+          var r = owner.getRegion();
+          return tx.fetch(WAITING, r.getTenantId(), r.getGameInstanceId(), r.getRegionId())
+              .map(CommandSql::address);
+        });
+  }
+
+  @Override
+  public boolean activate(RegionOwner owner, Map<Address, Disposition> decisions) {
+    return transaction(
+        db,
+        tx -> {
+          var row = lock(tx, owner);
+          require(row.get("open_batch_id") == null);
+          if ("ACTIVE".equals(text(row, "state"))) return true;
+          require("SETTLING".equals(text(row, "state")));
+          var r = owner.getRegion();
+          var holders = tx.fetch(WAITING, r.getTenantId(), r.getGameInstanceId(), r.getRegionId());
+          if (holders.size() != decisions.size()) return false;
+          var lost = new HashMap<String, Disposition>();
+          for (var h : holders) {
+            var decision = decisions.get(address(h));
+            if (h.get("open_binding_generation") == null
+                || decision == null
+                || decision == Disposition.ASK_HOLDER
+                || decision == Disposition.WAIT) return false;
+            if (decision != Disposition.KEEP) lost.put(text(h, "session_id"), decision);
+          }
+          if (!lost.isEmpty()) {
+            var ends = new ArrayList<End>();
+            for (var c :
+                tx.fetch(
+                    """
+                    select c.*,s.session_id as governing,s.front_end_generation as current_front,
+                      s.binding_generation as current_binding from gs_region_command c join gs_command_session s
+                      using(tenant_id,game_instance_id,namespace_id,actor_id)
+                    where c.state='WAITING' and c.session_id is not null and (c.tenant_id,c.game_instance_id,c.region_id)=(?::uuid,?::uuid,?::uuid)
+                    """,
+                    r.getTenantId(),
+                    r.getGameInstanceId(),
+                    r.getRegionId())) {
+              var decision = lost.get(text(c, "governing"));
+              if (decision == Disposition.DROP)
+                ends.add(End.drop(c, State.NOT_APPLIED, "HOLDER_GONE", 0));
+              else if (decision == Disposition.LOST
+                  && CommandTransitions.lostWithServer(
+                      State.WAITING,
+                      number(c, "front_end_generation"),
+                      number(c, "current_front"),
+                      !text(c, "governing").equals(text(c, "session_id"))
+                          || !text(c, "current_binding").equals(text(c, "binding_generation"))))
+                ends.add(End.drop(c, State.LOST_BEFORE_STAGING, "FRONT_END_LOST", 0));
+            }
+            CommandCompletion.archive(tx, ends, null, true);
+          }
+          return tx.execute(
+                  "update gs_command_region set state='ACTIVE' where " + REGION,
+                  r.getTenantId(),
+                  r.getGameInstanceId(),
+                  r.getRegionId())
+              == 1;
+        });
+  }
+
+  @Override
+  public boolean active(RegionOwner expected, String tokenCorrelation, String ownerServer) {
+    if (!server.equals(ownerServer) || !MoveBatchContract.validOwner(expected)) return false;
+    var r = expected.getRegion();
+    return transaction(
+        db,
+        tx -> {
+          var row =
+              tx.fetchOne(
+                  "select * from gs_command_region where " + REGION,
+                  r.getTenantId(),
+                  r.getGameInstanceId(),
+                  r.getRegionId());
+          return row != null
+              && "ACTIVE".equals(text(row, "state"))
+              && expected.equals(owner(row))
+              && server.equals(text(row, "owner_server"))
+              && text(row, "lease_token_correlation").equals(tokenCorrelation);
+        });
+  }
+
+  @Override
+  public void stall(RegionOwner owner, String reason) {
+    transaction(
+        db,
+        tx -> {
+          lock(tx, owner);
+          var r = owner.getRegion();
+          return tx.execute(
+              "update gs_command_region set state='STALLED' where " + REGION,
+              r.getTenantId(),
+              r.getGameInstanceId(),
+              r.getRegionId());
+        });
+  }
+
+  private volatile String noticeCursor = "00000000-0000-0000-0000-000000000000";
+
+  @Override
+  public Collection<Notice> pending(int limit) {
+    if (limit < 1) throw new IllegalArgumentException("Invalid notice limit");
+    String after = noticeCursor;
+    var results =
+        transaction(
+            db,
+            tx ->
+                tx.fetch(
+                        """
+                        (select 0 as page,* from gs_tick_notice where notice_id>?::uuid order by notice_id limit ?)
+                        union all
+                        (select 1 as page,* from gs_tick_notice where notice_id<=?::uuid order by notice_id limit ?)
+                        order by page,notice_id limit ?
+                        """,
+                        after,
+                        limit,
+                        after,
+                        limit,
+                        limit)
+                    .map(CommandCompletion::notice));
+    if (!results.isEmpty()) noticeCursor = results.getLast().id();
+    return results;
+  }
+
+  @Override
+  public void acknowledgeNotice(String id) {
+    transaction(db, tx -> tx.execute("delete from gs_tick_notice where notice_id=?::uuid", id));
+  }
+
+  /** The actor survives a session; only the binding's sequence is reset on replacement. */
+  public record Resume(long path, long lastSettledSequence) {}
+
+  public Resume open(
+      RegionOwner owner,
+      Address address,
+      String namespace,
+      String actor,
+      String subject,
+      int capacity) {
+    require(
+        owner.getRegion().equals(address.region())
+            && uuid(namespace)
+            && uuid(actor)
+            && uuid(subject)
+            && uuid(address.holder().getSessionId())
+            && address.holder().getBindingGeneration().matches("[1-9][0-9]*")
+            && capacity > 0
+            && !address.server().isBlank());
+    return transaction(
+        db,
+        tx -> {
+          var regionState = text(lock(tx, owner), "state");
+          require("ACTIVE".equals(regionState) || "SETTLING".equals(regionState));
+          var r = owner.getRegion();
+          var h = address.holder();
+          int created =
+              tx.execute(
+                  """
+                  insert into gs_command_session(tenant_id,game_instance_id,namespace_id,actor_id,session_id,
+                     subject_id,binding_generation,connection_server,front_end_generation,capacity)
+                  values(?::uuid,?::uuid,?::uuid,?::uuid,?::uuid,?::uuid,?::numeric,?,?,?)
+                  on conflict(tenant_id,game_instance_id,namespace_id,actor_id) do nothing
+                  """,
+                  r.getTenantId(),
+                  r.getGameInstanceId(),
+                  namespace,
+                  actor,
+                  h.getSessionId(),
+                  subject,
+                  h.getBindingGeneration(),
+                  address.server(),
+                  h.getFrontEndGeneration(),
+                  capacity);
+          require(created == 0 || "ACTIVE".equals(regionState));
+          var s =
+              tx.fetchSingle(
+                  """
+                  select * from gs_command_session where (tenant_id,game_instance_id,namespace_id,actor_id)
+                    =(?::uuid,?::uuid,?::uuid,?::uuid) for update
+                  """,
+                  r.getTenantId(),
+                  r.getGameInstanceId(),
+                  namespace,
+                  actor);
+          require(s.get("end_reason") == null && subject.equals(text(s, "subject_id")));
+          tx.execute(
+              """
+              insert into gs_command_actor(tenant_id,game_instance_id,region_id,region_epoch,namespace_id,actor_id)
+              values(?::uuid,?::uuid,?::uuid,?,?::uuid,?::uuid) on conflict do nothing
+              """,
+              r.getTenantId(),
+              r.getGameInstanceId(),
+              r.getRegionId(),
+              owner.getRegionEpoch(),
+              namespace,
+              actor);
+          var a =
+              tx.fetchSingle(
+                  """
+                  select * from gs_command_actor where (tenant_id,game_instance_id,namespace_id,actor_id)
+                    =(?::uuid,?::uuid,?::uuid,?::uuid) for update
+                  """,
+                  r.getTenantId(),
+                  r.getGameInstanceId(),
+                  namespace,
+                  actor);
+          require(region(a).equals(r) && number(a, "region_epoch") == owner.getRegionEpoch());
+          boolean same =
+              h.getSessionId().equals(text(s, "session_id"))
+                  && h.getBindingGeneration().equals(text(s, "binding_generation"))
+                  && address.server().equals(text(s, "connection_server"))
+                  && h.getFrontEndGeneration() == number(s, "front_end_generation");
+          if (!same) {
+            require(
+                a.get("open_binding_generation") == null
+                    && number(s, "places_used") <= capacity
+                    && new java.math.BigInteger(h.getBindingGeneration())
+                            .compareTo(s.get("binding_generation", java.math.BigInteger.class))
+                        > 0);
+            tx.execute(
+                """
+                update gs_command_session set session_id=?::uuid,binding_generation=?::numeric,connection_server=?,
+                  front_end_generation=?,capacity=? where (tenant_id,game_instance_id,namespace_id,actor_id)
+                  =(?::uuid,?::uuid,?::uuid,?::uuid)
+                """,
+                h.getSessionId(),
+                h.getBindingGeneration(),
+                address.server(),
+                h.getFrontEndGeneration(),
+                capacity,
+                r.getTenantId(),
+                r.getGameInstanceId(),
+                namespace,
+                actor);
+          }
+          tx.execute(
+              """
+              update gs_command_actor set open_binding_generation=?::numeric,last_settled_sequence=case when ? then last_settled_sequence else 0 end
+                where (tenant_id,game_instance_id,namespace_id,actor_id)=(?::uuid,?::uuid,?::uuid,?::uuid)
+              """,
+              h.getBindingGeneration(),
+              same,
+              r.getTenantId(),
+              r.getGameInstanceId(),
+              namespace,
+              actor);
+          return new Resume(
+              CommandTransitions.resumedPath(number(a, "last_path"), number(a, "broken_path")),
+              same ? number(a, "last_settled_sequence") : 0);
+        });
+  }
+
+  private static Record binding(DSLContext tx, Address address) {
+    var r = address.region();
+    var h = address.holder();
+    return tx.fetchOne(
+        """
+        select s.*,a.region_id,a.open_binding_generation from gs_command_session s join gs_command_actor a
+          using(tenant_id,game_instance_id,namespace_id,actor_id)
+        where (a.tenant_id,a.game_instance_id,a.region_id,s.session_id,s.binding_generation,s.front_end_generation,s.connection_server)
+          =(?::uuid,?::uuid,?::uuid,?::uuid,?::numeric,?,?) for update of s,a
+        """,
+        r.getTenantId(),
+        r.getGameInstanceId(),
+        r.getRegionId(),
+        h.getSessionId(),
+        h.getBindingGeneration(),
+        h.getFrontEndGeneration(),
+        address.server());
+  }
+
+  /** A gameplay interruption can break the current path even when there is nothing queued. */
+  public void breakPath(RegionOwner owner, String namespace, String actor, long path) {
+    require(path > 0 && path < Long.MAX_VALUE);
+    transaction(
+        db,
+        tx -> {
+          require("ACTIVE".equals(text(lock(tx, owner), "state")));
+          var r = owner.getRegion();
+          var row =
+              tx.fetchSingle(
+                  """
+                  update gs_command_actor set last_path=greatest(last_path,?),broken_path=greatest(broken_path,?)
+                    where (tenant_id,game_instance_id,region_id,namespace_id,actor_id)
+                     =(?::uuid,?::uuid,?::uuid,?::uuid,?::uuid) returning *
+                  """,
+                  path,
+                  path,
+                  r.getTenantId(),
+                  r.getGameInstanceId(),
+                  r.getRegionId(),
+                  namespace,
+                  actor);
+          var dropped =
+              tx.fetch(
+                  """
+                  select * from gs_region_command where state='WAITING' and depends_on_place and path_number<=?
+                    and (tenant_id,game_instance_id,region_id,namespace_id,actor_id)
+                      =(?::uuid,?::uuid,?::uuid,?::uuid,?::uuid)
+                  """,
+                  path,
+                  r.getTenantId(),
+                  r.getGameInstanceId(),
+                  r.getRegionId(),
+                  namespace,
+                  actor);
+          CommandCompletion.archive(
+              tx,
+              dropped.map(c -> End.drop(c, State.NOT_APPLIED, "PATH_BROKEN", path)),
+              null,
+              true,
+              List.of(new CommandCompletion.BrokenActor(row)));
+          return true;
+        });
+  }
+
+  public void closeForTransfer(RegionOwner owner, Address address) {
+    require(owner.getRegion().equals(address.region()));
+    transaction(
+        db,
+        tx -> {
+          lock(tx, owner);
+          var row = binding(tx, address);
+          require(row != null && row.get("end_reason") == null);
+          return close(tx, row);
+        });
+  }
+
+  private static int close(DSLContext tx, Record row) {
+    return tx.execute(
+        """
+        update gs_command_actor set open_binding_generation=null
+          where (tenant_id,game_instance_id,namespace_id,actor_id)=(?,?,?,?)
+        """,
+        row.get("tenant_id"),
+        row.get("game_instance_id"),
+        row.get("namespace_id"),
+        row.get("actor_id"));
+  }
+
+  @Override
+  public void end(Address address, EndReason reason) {
+    transaction(
+        db,
+        tx -> {
+          lock(tx, address.region());
+          var s = binding(tx, address);
+          if (s == null || s.get("end_reason") != null) return false;
+          close(tx, s);
+          tx.execute(
+              """
+              update gs_command_session set end_reason=? where (tenant_id,game_instance_id,session_id)=(?,?,?)
+              """,
+              reason.name(),
+              s.get("tenant_id"),
+              s.get("game_instance_id"),
+              s.get("session_id"));
+          var rows =
+              tx.fetch(
+                  """
+                  select * from gs_region_command where state='WAITING' and session_id is not null
+                    and (tenant_id,game_instance_id,namespace_id,actor_id)=(?,?,?,?)
+                  """,
+                  s.get("tenant_id"),
+                  s.get("game_instance_id"),
+                  s.get("namespace_id"),
+                  s.get("actor_id"));
+          CommandCompletion.archive(
+              tx, rows.map(c -> End.drop(c, State.NOT_APPLIED, reason.name(), 0)), null, true);
+          return true;
+        });
+  }
+
+  @Override
+  public List<Address> drained() {
+    return transaction(
+        db,
+        tx ->
+            tx.fetch(
+                    """
+                    select s.*,a.region_id from gs_command_session s join gs_command_actor a
+                     using(tenant_id,game_instance_id,namespace_id,actor_id)
+                     where s.end_reason is not null and s.places_used=0 order by s.session_id
+                    """)
+                .map(CommandSql::address));
+  }
+
+  @Override
+  public void acknowledgeTeardown(Address address) {
+    transaction(
+        db,
+        tx -> {
+          lock(tx, address.region());
+          var s = binding(tx, address);
+          if (s == null) return false;
+          require(s.get("end_reason") != null && number(s, "places_used") == 0);
+          tx.execute(
+              """
+              update gs_command_actor set last_settled_sequence=0
+               where (tenant_id,game_instance_id,namespace_id,actor_id)=(?,?,?,?)
+              """,
+              s.get("tenant_id"),
+              s.get("game_instance_id"),
+              s.get("namespace_id"),
+              s.get("actor_id"));
+          return tx.execute(
+                  """
+                  delete from gs_command_session where (tenant_id,game_instance_id,session_id,binding_generation)=(?,?,?,?)
+                  """,
+                  s.get("tenant_id"),
+                  s.get("game_instance_id"),
+                  s.get("session_id"),
+                  s.get("binding_generation"))
+              == 1;
+        });
+  }
+}
