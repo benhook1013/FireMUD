@@ -483,22 +483,30 @@ SELECT json_build_object(
         if not self._finish_restart():
             self.open_browser()
             self.ensure_registered()
-        for person in layout.PLAYERS:
-            if self.journal.state(f"start-room-{person}") is None:
-                # Whoever plays now may walk away, so a later proof can't expect the school any more.
-                self.out(f"play: nobody has checked yet that the {person} starts in the school; now it can't be checked")
-                self.journal.attempt(f"start-room-{person}")
+        self._players_may_leave()
         with self.answering() as attestor:
             keep_open(self.cluster, self.keys, attestor, out=self.out)
+
+    def _players_may_leave(self):
+        """Whoever plays now may walk away, so a later proof can't expect the school any more."""
+        for person in layout.PLAYERS:
+            if self.journal.state(f"start-room-{person}") is None:
+                self.out(f"play: nobody has checked yet that the {person} starts in the school; now it can't be checked")
+                self.journal.attempt(f"start-room-{person}")
 
     def serve(self):
         """Keep the game open for a service manager, also after the machine or a service restarted."""
         start_own_node(self.journal.receipt("cluster")["containerId"], runner=self.runner)
         self.reregister()
+        registered = processes(self.cluster)
+        # Again, after looking: a service that restarted since the first time is either registered now, and then
+        # differs from what was seen, or was seen. Without a restart this changes nothing.
+        self.ensure_registered()
+        self._players_may_leave()
         with self.answering() as attestor:
             serve(self.cluster, attestor, telnet_port=self.options.telnet_port, gateway_port=self.options.gateway_port,
                   proxy_port=self.options.telnet_proxy_port if self.address.origin else None,
-                  processes=lambda: processes(self.cluster), out=self.out)
+                  registered=registered, processes=lambda: processes(self.cluster), out=self.out)
 
     def public(self):
         """Give the installation its public name, now and for every later version."""

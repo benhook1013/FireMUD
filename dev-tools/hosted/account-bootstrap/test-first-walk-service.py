@@ -46,7 +46,7 @@ class PublicAddressTest(unittest.TestCase):
         address = PublicAddress(private_temporary(self))
         self.assertIsNone(address.origin)
         address.keep("https://play.example.org:8443")
-        for origin in (f"http://{HOST}", f"https://{HOST}/play", f"https://{HOST},https://other.example.org",
+        for origin in (f"https://{HOST}:99999", f"http://{HOST}", f"https://{HOST}/play", f"https://{HOST},https://other.example.org",
                        "https://*", "https://localhost", f"https://{HOST}\n"):
             with self.subTest(origin), self.assertRaisesRegex(RuntimeError, "must look like"):
                 address.keep(origin)
@@ -151,7 +151,7 @@ class ServiceTest(unittest.TestCase):
 
         with patch.object(opened, "pod_port", pod_port):
             opened.serve(SimpleNamespace(folder=self.folder), SimpleNamespace(keep_answering=answering), telnet_port=1,
-                         gateway_port=2, processes=lambda: self.running(), out=self.said.append, clock=lambda: self.now,
+                         gateway_port=2, registered=["a"], processes=lambda: self.running(), out=self.said.append, clock=lambda: self.now,
                          **options)
 
     def test_it_tells_the_service_manager_and_stops_on_sigterm(self):
@@ -197,6 +197,10 @@ class ServiceTest(unittest.TestCase):
                 self.now += 60
                 stopped(0)
 
+        self.running, self.ports = lambda: ["b"], []  # It restarted between its registration and the first look.
+        with self.assertRaisesRegex(RuntimeError, "must register it again"):
+            self.serve(lambda stopped: stopped(0))
+
         self.running = lambda: ["a"]
         with self.assertRaisesRegex(RuntimeError, "busy"):
             self.serve(always)
@@ -227,6 +231,7 @@ class BackupTest(unittest.TestCase):
         events = self.events
 
         def copy_data():
+            events.append("copy")
             self.copy = self.data
 
         def forget():
@@ -234,7 +239,7 @@ class BackupTest(unittest.TestCase):
 
         self.cluster = SimpleNamespace(
             get=lambda kind, name: {"kind": kind, "metadata": {"name": name}}, data_can_be_copied=lambda: True, copy_data=copy_data, forget_copy=forget,
-            stop=lambda *names: events.append(f"stop {names[0]}"), start=lambda *names: events.append(f"start {names[0]}"),
+            stop=lambda *names: events.append(f"stop {' '.join(names)}"), start=lambda *names: events.append(f"start {' '.join(names)}"),
             save_copy=lambda path: path.write_bytes(self.copy),
             load_copy=lambda path: setattr(self, "copy", path.read_bytes()))
         (self.folder / "keys").mkdir()
@@ -263,7 +268,9 @@ class BackupTest(unittest.TestCase):
     def test_a_backup_brings_the_same_world_back(self):
         target = private_temporary(self)
         backups.backup(self.tool, target)
-        self.assertEqual(self.events, ["stop services", "stop postgres", "start postgres", "start services", "register"])
+        self.assertEqual(self.events, [
+            "stop services", f"stop {' '.join(layout.BACKING)}", "copy", f"start {' '.join(layout.BACKING)}",
+            "start services", "register"])
         self.assertEqual((self.copy, self.tool.journal.state("update")), (None, "DONE"))
         self.assertEqual({path.stat().st_mode & 0o077 for path in target.iterdir() if path.name != "data.tar.gz"}, {0})
         with tarfile.open(target / "installation.tar.gz") as archive:

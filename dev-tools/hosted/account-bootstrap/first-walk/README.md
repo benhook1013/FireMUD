@@ -144,7 +144,12 @@ ExecStart=<python3> dev-tools/hosted/account-bootstrap/first-walk/first_walk_ins
 TimeoutStartSec=30min
 Restart=always
 RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
 ```
+
+`systemctl enable --now` starts it now and after every restart of the machine.
 
 Stop the unit before any other command except `status`: only one command at a time holds the folder.
 

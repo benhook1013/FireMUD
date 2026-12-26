@@ -52,6 +52,8 @@ def backup(tool, target):
     # Written last: a folder without it is not a backup.
     write_private(target / _FACTS, json.dumps({**facts, "sha256": _digest(target / _DATA),
                                                "installationSha256": _digest(target / _INSTALLATION)}, indent=2) + "\n")
+    for folder in (target, target.parent):
+        _keep_names(folder)
     tool.open_browser()
     tool.ensure_registered()
     tool.out(f"backup: finished in {target}")
@@ -103,6 +105,15 @@ def _written(migrations):
 
 def _read(migrations):
     return {tuple(map(int, version.split("."))): row for version, row in migrations.items()}
+
+
+def _keep_names(folder):
+    """After this a power cut can't lose the files' names any more."""
+    directory = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def _digest(path):

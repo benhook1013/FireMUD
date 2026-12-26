@@ -164,7 +164,7 @@ def _tell_systemd(state):
             sender.sendto(state.encode("ascii"), "\0" + address[1:] if address[0] == "@" else address)
 
 
-def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, processes, out=print,
+def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, registered, processes, out=print,
           signals=stop_signals, clock=time.monotonic):
     """The same as ``keep_open`` for a service manager: no page, no passwords and nothing to read.
 
@@ -175,7 +175,7 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, proc
              pod_port(cluster, layout.GATEWAY, "The Gateway", WEBSOCKET_PORT, gateway_port)]
     if proxy_port:
         ports.append(pod_port(cluster, layout.TCP_PROXY, "Telnet for the proxy", PROXY_PORT, proxy_port))
-    registered, looked, missed = processes(), clock(), 0
+    looked, missed = clock() - _LOOK_SECONDS, 0  # The first look comes at once.
 
     with signals() as stop:
         def stopped(seconds):

@@ -62,7 +62,7 @@ class PublicAddress:
 
 
 def require_origin(origin):
-    require(_ORIGIN.fullmatch(origin),
+    require(_ORIGIN.fullmatch(origin) and int(origin.partition(":")[2].partition(":")[2] or 443) < 65536,
             "The origin must look like https://play.example.org, in lower case and without a path")
 
 
