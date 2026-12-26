@@ -17,6 +17,15 @@ CREATE TABLE game_session_login_retention_policy (
 );
 INSERT INTO game_session_login_retention_policy (singleton) VALUES (TRUE);
 
+-- The owner rows establish the work. A missing retry row means it is due immediately.
+CREATE TABLE game_session_admitted_teardown_retry (
+    transition_id UUID NOT NULL REFERENCES game_session_canonical_binding_transition(transition_id),
+    duty VARCHAR(12) NOT NULL CHECK (duty IN ('FINAL', 'RELEASE', 'RECEIPT')),
+    attempts INTEGER NOT NULL CHECK (attempts BETWEEN 1 AND 5),
+    next_try_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (transition_id, duty)
+);
+
 -- [jooq ignore start]
 -- Expiry is a separate closed pair. Preserve the V1012 receipt checks and terminal immutability.
 ALTER TABLE game_session_initial_gameplay_login_journal
@@ -166,9 +175,37 @@ BEGIN
 END;
 $$;
 
+-- Each claim briefly locks the same row whose change settles that duty.
+CREATE INDEX gs_admitted_release_candidates ON game_session_canonical_gameplay_binding_inventory(transition_id)
+    WHERE lifecycle IN ('ACTIVE', 'TERMINAL_UNRESOLVED');
+CREATE INDEX gs_admitted_intent_transition ON game_session_original_new_admitted_logout_intent(transition_id);
+CREATE INDEX gs_admitted_final_candidates ON game_session_original_new_capacity_execution(transition_id)
+    WHERE status NOT IN ('COMMITTED', 'CLOSED');
+
+CREATE FUNCTION gs_finish_admitted_retry() RETURNS TRIGGER LANGUAGE plpgsql
+SET search_path = "${serviceSchema}", pg_catalog, pg_temp AS $$
+BEGIN
+    DELETE FROM game_session_admitted_teardown_retry
+        WHERE transition_id = NEW.transition_id AND duty = TG_ARGV[0];
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER gs_finish_admitted_final AFTER UPDATE OF status ON game_session_original_new_capacity_execution
+    FOR EACH ROW WHEN (NEW.status IN ('COMMITTED', 'CLOSED') AND OLD.status <> NEW.status)
+    EXECUTE FUNCTION gs_finish_admitted_retry('FINAL');
+CREATE TRIGGER gs_finish_admitted_release AFTER UPDATE OF lifecycle ON game_session_canonical_gameplay_binding_inventory
+    FOR EACH ROW WHEN (NEW.lifecycle = 'TERMINAL' AND OLD.lifecycle <> NEW.lifecycle)
+    EXECUTE FUNCTION gs_finish_admitted_retry('RELEASE');
+CREATE TRIGGER gs_finish_admitted_receipt AFTER UPDATE OF state ON game_session_original_new_admitted_teardown
+    FOR EACH ROW WHEN (NEW.state = 'RETIRED' AND OLD.state <> NEW.state)
+    EXECUTE FUNCTION gs_finish_admitted_retry('RECEIPT');
+
 INSERT INTO game_session_runtime_family_classification
     (family_id,relation_name,family_role,state_class,fresh_disposition,retention_disposition,owner_consequence)
-VALUES ('game_session_login_attempt_fence','game_session_login_attempt_fence',
+VALUES ('game_session_admitted_teardown_retry','game_session_admitted_teardown_retry',
+    'CONTROL','NOT_PAYLOAD','CONTROL_ONLY','OWNER_POLICY_RETAINED',
+    'Temporary retry times for ended sessions. Removed when each duty ends.'),
+    ('game_session_login_attempt_fence','game_session_login_attempt_fence',
     'CONTROL','NOT_PAYLOAD','CONTROL_ONLY','IMMUTABLE_RETAINED',
     'Permanent original LOGIN request and caller fence uniqueness after journal retirement.'),
     ('game_session_login_retention_policy','game_session_login_retention_policy',

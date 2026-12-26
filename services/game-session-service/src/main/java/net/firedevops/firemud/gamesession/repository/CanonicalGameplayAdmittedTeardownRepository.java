@@ -8,8 +8,10 @@ import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.gamesession.repository.AdmittedTeardownSweep.Duty;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.jspecify.annotations.Nullable;
@@ -158,55 +160,89 @@ final class CanonicalGameplayAdmittedTeardownRepository {
       OriginalNewCapacityExecution execution,
       boolean closed) {}
 
-  /** Keyset page of originals whose dispatched FINAL still has no retained outcome. */
-  List<UUID> unresolvedFinals(UUID after, int limit) {
-    noAmbientTransaction();
-    return dsl.fetch(
-            """
-            SELECT t.transition_id
-              FROM game_session_canonical_binding_transition t
-              JOIN game_session_original_new_capacity_execution e
-                ON e.transition_id = t.transition_id
-             WHERE t.status = 'PROVISIONAL' AND t.admission_lease_kind = 'NEW_BINDING'
-               AND e.status NOT IN ('COMMITTED', 'CLOSED') AND t.transition_id > ?
-             ORDER BY t.transition_id LIMIT ?
-            """,
-            after,
-            limit)
-        .getValues("transition_id", UUID.class);
+  // Always select from the owner. Retries change scheduling only. In particular, expiry still
+  // uses the serving clock, while the database alone decides when another server may retry.
+  private static final String FINALS =
+      """
+      JOIN game_session_original_new_capacity_execution source
+        ON source.transition_id = t.transition_id
+      WHERE t.status = 'PROVISIONAL' AND t.admission_lease_kind = 'NEW_BINDING'
+        AND source.status NOT IN ('COMMITTED', 'CLOSED')
+      """;
+  private static final String RELEASES =
+      """
+      JOIN game_session_canonical_gameplay_binding_inventory source
+        ON source.binding_ref = t.candidate_binding_ref AND source.transition_id = t.transition_id
+      WHERE source.lifecycle IN ('ACTIVE', 'TERMINAL_UNRESOLVED')
+        AND t.status = 'COMMITTED' AND t.admission_lease_kind = 'NEW_BINDING'
+        AND t.original_new_capacity_execution_digest IS NOT NULL
+        AND ((source.lifecycle = 'ACTIVE' AND t.original_new_continuity_expires_at_ms <= ?)
+             OR EXISTS (SELECT 1 FROM game_session_original_new_admitted_logout_intent intent
+                        WHERE intent.transition_id = t.transition_id))
+      """;
+  private static final String RECEIPTS =
+      """
+      JOIN game_session_original_new_admitted_teardown source
+        ON source.transition_id = t.transition_id
+      WHERE source.state = 'TERMINAL'
+      """;
+
+  @Nullable UUID claim(Duty duty, long nowMillis) {
+    return switch (duty) {
+      case FINAL -> claimOne(duty, FINALS);
+      case RELEASE -> claimOne(duty, RELEASES, nowMillis);
+      case RECEIPT -> claimOne(duty, RECEIPTS);
+    };
+  }
+
+  boolean claimReceipt(UUID transitionId) {
+    return claimOne(Duty.RECEIPT, RECEIPTS + " AND t.transition_id = ?", transitionId) != null;
   }
 
   /**
-   * Keyset page of admissions still to end: closed ones whose receipt Account has not acknowledged,
-   * and open ones whose session continuity is over.
+   * Claim only the row we are about to attempt. The conflict predicate also covers a snapshot taken
+   * before another server committed its claim but locked after it released the owner row.
    */
-  List<UUID> unfinished(long nowMillis, UUID after, int limit) {
+  private @Nullable UUID claimOne(Duty duty, String source, Object... criteria) {
     noAmbientTransaction();
-    return dsl.fetch(
-            """
-            SELECT pending.transition_id FROM (
-                SELECT intent.transition_id
-                  FROM game_session_original_new_admitted_logout_intent intent
-                  LEFT JOIN game_session_original_new_admitted_teardown teardown
-                    ON teardown.logout_id = intent.logout_id
-                 WHERE teardown.state IS DISTINCT FROM 'RETIRED'
-                UNION
-                SELECT expired.transition_id
-                  FROM game_session_canonical_binding_transition expired
-                  JOIN game_session_canonical_gameplay_binding_inventory binding
-                    ON binding.binding_ref = expired.candidate_binding_ref
-                   AND binding.transition_id = expired.transition_id
-                 WHERE binding.lifecycle = 'ACTIVE' AND expired.status = 'COMMITTED'
-                   AND expired.admission_lease_kind = 'NEW_BINDING'
-                   AND expired.original_new_capacity_execution_digest IS NOT NULL
-                   AND expired.original_new_continuity_expires_at_ms <= ?
-            ) pending
-            WHERE pending.transition_id > ? ORDER BY pending.transition_id LIMIT ?
-            """,
-            nowMillis,
-            after,
-            limit)
-        .getValues("transition_id", UUID.class);
+    String sql =
+        """
+        WITH due AS (
+            SELECT t.transition_id
+              FROM game_session_canonical_binding_transition t
+              LEFT JOIN game_session_admitted_teardown_retry retry
+                ON retry.transition_id = t.transition_id AND retry.duty = ?
+        """
+            + source
+            + """
+                  AND (retry.next_try_at IS NULL OR retry.next_try_at <= statement_timestamp())
+                ORDER BY coalesce(retry.next_try_at, t.created_at), t.transition_id
+                LIMIT 1 FOR NO KEY UPDATE OF source SKIP LOCKED
+            )
+            INSERT INTO game_session_admitted_teardown_retry AS r
+                (transition_id, duty, attempts, next_try_at)
+            SELECT transition_id, ?, 1, clock_timestamp() + ? * interval '1 second' FROM due
+            ON CONFLICT (transition_id, duty) DO UPDATE
+               SET attempts = least(5, r.attempts + 1),
+                   next_try_at = clock_timestamp()
+                       + least(300, ? << r.attempts) * interval '1 second'
+             WHERE r.next_try_at <= statement_timestamp()
+            RETURNING transition_id
+            """;
+    var args = new java.util.ArrayList<Object>();
+    args.add(duty.name());
+    args.addAll(Arrays.asList(criteria));
+    args.add(duty.name());
+    int seconds = duty == Duty.RECEIPT ? 60 : 30;
+    args.add(seconds);
+    args.add(seconds);
+    return dsl.connectionResult(connection -> {
+      if (!connection.getAutoCommit()) throw conflict();
+      return DSL.using(connection, SQLDialect.POSTGRES)
+          .fetchOptional(sql, args.toArray())
+          .map(row -> row.get("transition_id", UUID.class))
+          .orElse(null);
+    });
   }
 
   /** Waits for any batch selection already in flight, then reports whether effects remain. */
