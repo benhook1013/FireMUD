@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
+import net.firedevops.firemud.gamesession.v1.CommandNoticeEntry;
 import net.firedevops.firemud.gamesession.v1.LookFloor;
 import net.firedevops.firemud.gamesession.v1.LookProof;
 import net.firedevops.firemud.gamesession.v1.LookWorkSpan;
@@ -83,6 +84,12 @@ public final class CommandTransitions {
   public static boolean lostWithServer(
       State state, long savedGeneration, long lostGeneration, boolean transferred) {
     return state == State.WAITING && savedGeneration == lostGeneration && !transferred;
+  }
+
+  /** The receiver has verified the notice scope and server. Path breaks use recordBreak. */
+  public static boolean shouldAnswer(
+      CommandNoticeEntry entry, CommandHolder current, boolean alreadyAnswered) {
+    return !alreadyAnswered && entry.hasHolder() && entry.getHolder().equals(current);
   }
 
   public static long recordBreak(long stored, long failedPath) {

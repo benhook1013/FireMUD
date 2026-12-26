@@ -195,7 +195,7 @@ public final class CommandIntake {
       Instant exclusiveEnd,
       Optional<Instant> newestFinish,
       boolean working,
-      boolean notice,
+      boolean effect,
       boolean recovery,
       boolean hold) {
     public boolean canDrop(IdWindow committed, Duration keepResults, boolean reconciled) {
@@ -203,7 +203,7 @@ public final class CommandIntake {
           || !keepResults.isPositive()
           || exclusiveEnd.isAfter(committed.refuseBefore())
           || working
-          || notice
+          || effect
           || recovery
           || hold) {
         return false;

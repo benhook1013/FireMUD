@@ -58,6 +58,22 @@ message CommandHolder {
   int64 front_end_generation = 3;
 }
 
+// Stored in gs_tick_notice. Each transaction groups terminal results by
+// region and original connection server. Delivery needs no history lookup.
+message TickNoticePayload {
+  repeated CommandNoticeEntry entries = 1;
+}
+
+message CommandNoticeEntry {
+  string command_id = 1;
+  CommandHolder holder = 2;
+  // Terminal CommandTransitions.State name. Only APPLIED has a result version.
+  string state = 3;
+  string reason = 4;
+  optional int64 result_version = 5;
+  optional int64 broken_path = 6;
+}
+
 // Immutable correlation through pick, planning, and seal. A new pick cannot
 // use an answer from a different command revision, owner or tick.
 message CommandTurn {
