@@ -2641,6 +2641,42 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
                         self.assertNotIn(diagnostic, [call.args[0] for call in output.call_args_list])
 
 
+    def test_passed_proof_reports_only_with_ample_time_left(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        smoke = installed_smoke.parents[2] / "smoke"
+        with patch.object(sys, "path", [str(installed_smoke), str(smoke), *sys.path]):
+            smoke_common = importlib.import_module("smoke_common")
+            check_window = importlib.import_module("kind_play_check_window")
+            runner = runpy.run_path(str(installed_smoke / "run_installed_smoke.py"))
+            prove = runner["prove_installed_positive_player"]
+            selector = "world/realm"
+
+            def play(_scope, _pod, plan, *, step_results, **_options):
+                for _line, _expected, label, _timing in plan:
+                    step_results.append({"label": label, "response": f"OK {label}"})
+
+            for remaining, reported in ((600, 1), (59, 0)):
+                report = Mock()
+                with (
+                    self.subTest(remaining=remaining),
+                    tempfile.TemporaryDirectory() as root,
+                    patch.dict(prove.__globals__, {
+                        "fixture_websocket_probe": play,
+                        "report_installed_fixture_command": report,
+                    }),
+                    patch.object(check_window, "read_passed_play_window", return_value={}),
+                    patch.object(smoke_common, "fixture_worlds_response_contains_selector", return_value=True),
+                    patch("builtins.print"),
+                ):
+                    pod = Mock(uid="uid")
+                    prove(
+                        Mock(root=Path(root)), pod, pod, selector, "websocket",
+                        lambda cap, remaining=remaining: min(cap, remaining),
+                    )
+                    self.assertTrue((Path(root) / "positive-websocket-player-receipt.json").exists())
+                self.assertEqual(report.call_count, reported)
+
+
 class NativeCurrentReadDeadlineTest(unittest.TestCase):
     def test_parallel_owner_reads_keep_current_and_post_open_context(self):
         import kind_serial_hold
