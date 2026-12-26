@@ -366,5 +366,5 @@ def wait_until(check, seconds, description, *, pause=2):
 
 
 def require_owner_uid():
-    """Game Session runs as UID 1000 and must own its private observer folder."""
-    require(os.geteuid() == 1000, "Run the install tool as UID 1000, the UID Game Session runs as")
+    """Game Session runs as this user (``pinned_overlay``), because it must own its private observer folder."""
+    require(os.geteuid() != 0, "Run the install tool as an ordinary user, not as root")

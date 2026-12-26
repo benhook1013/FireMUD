@@ -39,6 +39,7 @@ import first_walk_operators as owners
 import first_walk_proof as proof
 import first_walk_registration as registrations
 import first_walk_signer as signers
+import first_walk_smoke as smoke
 import first_walk_state as state
 import first_walk_terms as creator_terms
 import first_walk_wire as wire
@@ -330,7 +331,7 @@ class OverlayTest(unittest.TestCase):
         self.images = {name: f"docker.io/library/x@{SHA}" for name in (*layout.SERVICES, *layout.BACKING)}
 
     def test_everything_is_off_pinned_and_keeps_its_own_keys(self):
-        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images))
+        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images, 1001))
         self.assertEqual({row["spec"]["replicas"] for row in rows.values()}, {0})
         used = set().union(*(keyring.secret_references(row) for row in rows.values()))
         self.assertEqual(used, (keyring.SECRET_OWNERS.keys() | keyring.PUBLIC_SECRETS)
@@ -373,10 +374,18 @@ class OverlayTest(unittest.TestCase):
         }
         for message, objects in cases.items():
             with self.subTest(message=message), self.assertRaisesRegex(RuntimeError, message):
-                manifests.pinned_overlay(objects, self.images)
+                manifests.pinned_overlay(objects, self.images, 1001)
+
+    def test_only_game_session_runs_as_the_folder_owner(self):
+        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images, 1001))
+        users = {name: row["spec"]["template"]["spec"]["containers"][0].get("securityContext", {}).get("runAsUser")
+                 for name, row in rows.items() if name in layout.SERVICES}
+        self.assertEqual(users, {**dict.fromkeys(layout.SERVICES, 1000), layout.GAME_SESSION: 1001})
+        with self.assertRaisesRegex(RuntimeError, "root"):
+            manifests.pinned_overlay(self.objects, self.images, 0)
 
     def test_migration_pods_reuse_the_final_volumes_without_a_network_database(self):
-        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images))
+        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images, 1001))
         _, objects = migration.migration_objects(rows, shared_keys(), base_config(), "driver@" + SHA)
         pods = {row["metadata"]["name"]: row["spec"] for row in objects if row["kind"] == "Pod"}
         self.assertEqual(set(pods), {"postgres", "redis-coord"})
@@ -1346,7 +1355,7 @@ class InstallOrderTest(unittest.TestCase):
             (manifests, "deployments", lambda _objects: {layout.GAME_SESSION: {}}),
             (installer, "SignerLifecycle", lambda *_a, **_k: SimpleNamespace(
                 establish=lambda: events.append("signer") or {"signer": "ACTIVE"})),
-            (manifests, "pinned_overlay", lambda objects, _images: objects),
+            (manifests, "pinned_overlay", lambda objects, _images, _owner: objects),
             (migration, "run_migration", migrate), (migration, "storage_pins", lambda _c: {}),
             (migration, "require_verified", lambda *_: None),
             (migration, "create_databases", create_databases), (migration, "require_databases", require_databases),
@@ -1843,6 +1852,45 @@ class InstallRefusalTest(unittest.TestCase):
             answers["status"] = " M file"
             with self.assertRaisesRegex(RuntimeError, "uncommitted"):
                 tool.step_images()
+
+
+class SmokeTest(unittest.TestCase):
+    def main(self, environment, install):
+        folder, lines = private_temporary(self), []
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(smoke.SmokeInstall, "install", install),
+            patch.object(smoke, "StepClock", lambda: lines.append),
+        ):
+            return smoke.main(["--folder", str(folder), "--kind", "/kind"]), folder, lines
+
+    def test_it_accepts_test_terms_only_in_ci(self):
+        def install(tool):
+            options = tool.options
+            creator_terms.validate(options.creator_terms.read_bytes(), options.creator_terms_document.read_bytes())
+            self.assertTrue(options.accept_creator_terms)
+            tool.journal.finish("walk", {"sessions": []})
+
+        with self.assertRaisesRegex(RuntimeError, "only in CI"):
+            self.main({}, install)
+        self.assertEqual(self.main({"GITHUB_ACTIONS": "true"}, install)[0], 0)
+
+    def test_a_failure_shows_classes_but_no_message(self):
+        log = ("2026-12-26T13:49:48.048Z  WARN 1 --- [game-session-service] [main] n.f.f.g.Driver : secret-1\n"
+               "java.lang.IllegalStateException: secret-2\n\tat x.Y\nCaused by: io.grpc.StatusRuntimeException: secret-3\n")
+
+        def install(tool):
+            tool.cluster = SimpleNamespace(read=lambda *args, **_: log if args[0] == "logs" else json.dumps({"items": [{
+                "metadata": {"name": "pod"}, "status": {"containerStatuses": [
+                    {"ready": False, "restartCount": 1, "state": {"running": {}}}]}}]}))
+            raise RuntimeError("Timed out")
+
+        result, _, lines = self.main({"GITHUB_ACTIONS": "true"}, install)
+        self.assertEqual((result, lines[0]), (1, "Smoke failed: Timed out"))
+        self.assertEqual(len(lines), 1 + len(layout.BACKING) + len(layout.SERVICES))
+        for name in ("n.f.f.g.Driver", "java.lang.IllegalStateException", "io.grpc.StatusRuntimeException"):
+            self.assertIn(name, lines[-1])
+        self.assertNotIn("secret", "".join(lines))
 
 
 class SignerCluster:
@@ -2531,6 +2579,21 @@ class WalkingProofTest(unittest.TestCase):
         self.assertFalse(any(line.startswith("creator") for line in world.lines))
         self.assertEqual(len(restarts), 1)
         self.assertNotIn("secret", json.dumps(sessions))
+
+    def test_smoke_walks_once_on_each_connection_and_never_restarts(self):
+        world = ScriptedWorld()
+
+        def prove():
+            return proof.smoke_proof(None, self.keys, telnet=world.telnet, browser=world.browser, websocket=world.websocket)
+
+        self.assertEqual([(row["transport"], row.get("rooms")) for row in prove()], [
+            ("telnet", [layout.START_ROOM, layout.FAR_ROOM]), ("websocket", [layout.START_ROOM, layout.FAR_ROOM]),
+            ("websocket", None)])
+        self.assertEqual((world.together, world.playing), (2, set()))
+        for person in layout.PLAYERS:
+            self.assertEqual(world.lines.count(f"{person}: MOVE EAST"), 1)
+        with self.assertRaisesRegex(RuntimeError, "started in Forest"):
+            prove()
 
     def test_a_browser_signs_in_through_gateway_and_never_shows_its_token(self):
         seen = []

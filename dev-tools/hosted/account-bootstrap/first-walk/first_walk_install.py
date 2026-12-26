@@ -187,7 +187,9 @@ class FirstWalkInstall:
                 "workloads": {**dict.fromkeys(layout.REDIS, redis), **pinned}}
 
     def _overlay(self):
-        return manifests.pinned_overlay(self.cluster.render_overlay(), self.journal.receipt("images")["workloads"])
+        return manifests.pinned_overlay(
+            self.cluster.render_overlay(), self.journal.receipt("images")["workloads"],
+            self.folder.stat().st_uid)
 
     def step_manifests(self):
         """Secrets and configuration first, then every workload at zero replicas."""

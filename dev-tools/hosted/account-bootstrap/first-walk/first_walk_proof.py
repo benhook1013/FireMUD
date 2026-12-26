@@ -232,3 +232,27 @@ def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_p
             player.leave()
             sessions.append({"transport": player.transport, "player": person, "rooms": [room], "afterRestart": True})
     return sessions
+
+
+def smoke_proof(cluster, keys, *, playing=nullcontext, telnet=telnet_player, browser=browser_player,
+                websocket=require_public_websocket_closed):
+    """The shortest proof of both connections: each player enters, looks, walks and comes to stand in the forest.
+
+    Both are connected at once, so the browser's walk must leave the Telnet player where it is.
+    """
+    def walk(connected, person):
+        connected.enter(person, keys.password(person), playing)
+        room = connected.look()
+        require(room == layout.START_ROOM, f"The {person} started in {room}, expected {layout.START_ROOM}")
+        return {"transport": connected.transport, "player": person, "rooms": [room, connected.walk(room)]}
+
+    first, second = layout.PLAYERS
+    with telnet(cluster, keys) as player:
+        sessions = [walk(player, first)]
+        with browser(cluster, keys) as other:
+            sessions.append(walk(other, second))
+            require(player.look() == layout.FAR_ROOM, "The other player's walk moved the first player")
+            other.leave()
+        player.leave()
+    sessions.append(websocket(cluster, keys))
+    return sessions
