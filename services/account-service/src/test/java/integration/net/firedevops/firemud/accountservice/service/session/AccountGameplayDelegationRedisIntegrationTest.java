@@ -2154,6 +2154,7 @@ class AccountGameplayDelegationRedisIntegrationTest {
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("exceptionClass=PSQLException; sqlState=23514");
     ageExpiryProof(database, request, false);
+    assertThat(owner.retire(identity, CALLER_WORKLOAD)).isEqualTo(first);
     ticker.addAndGet(java.time.Duration.ofSeconds(360).toNanos());
     var expired = owner.retire(identity, CALLER_WORKLOAD);
     assertThat(expired.disposition().name()).isEqualTo("EXPIRED");
@@ -3974,7 +3975,9 @@ class AccountGameplayDelegationRedisIntegrationTest {
         .isInstanceOf(
             AccountGameplayDelegationIssuanceRepository.IdempotencyConflictException.class);
 
-    // The database clock alone, moved forward or not, never ends the wait.
+    // Neither the database clock alone nor a wait for another observation of the same guard, which
+    // a restore into a running server can leave behind, ends the wait.
+    ticker.addAndGet(java.time.Duration.ofSeconds(360).toNanos());
     ageExpiryProof(database, request.requestId(), false);
     assertThat(owner.retire(request, CALLER_WORKLOAD)).isEqualTo(pending);
     ticker.addAndGet(java.time.Duration.ofSeconds(360).toNanos() - 1);
