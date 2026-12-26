@@ -12,6 +12,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck disable=SC1090,SC1091 # The helper path is resolved from this script.
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/require-stopped-services.shlib"
 COMPOSE_FILES=(-f "$ROOT_DIR/docker/docker-compose.yml" -f "$ROOT_DIR/docker/docker-compose.override.yml")
 
 declare -A SERVICE_PROJECT=(
@@ -304,6 +306,13 @@ if ! docker compose "${COMPOSE_FILES[@]}" exec -T postgres pg_isready \
   -d "$FIREMUD_POSTGRES_DB" >/dev/null 2>&1; then
   echo "Error: postgres did not become ready for $SERVICE reset" >&2
   exit 1
+fi
+
+# The Compose container is stopped above. An Account outside Compose looks like any other client.
+if [[ "$SERVICE" == "account-service" ]]; then
+  require_no_database_clients docker compose "${COMPOSE_FILES[@]}" exec -T postgres psql \
+    -U "$FIREMUD_POSTGRES_USER" \
+    -d "$FIREMUD_POSTGRES_DB"
 fi
 
 SQL="CREATE SCHEMA IF NOT EXISTS $(quote_identifier "$SERVICE_SCHEMA_NAME_VALUE");"

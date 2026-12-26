@@ -30,6 +30,8 @@ The scripts here cover three related lanes:
 - `validate-external-credentials.sh`
   - Validates environment external-credential evidence after restore before traffic can reopen.
 
+The three PostgreSQL scripts change nothing while another client is connected to the database (`reset-service-db.sh` checks this only for Account), and `restore-cluster.sh` changes nothing while an Account pod exists. Account must be stopped first, because [it ties some waits to one run of its database](../../design/architecture/system-architecture-jwt-and-token-contracts.md#initial-gameplay-login-disposal). An Account that has lost all its connections isn't seen, so stop it yourself in any case.
+
 ## Choosing The Right Script
 
 - Use `restore-db.sh` or `restore-latest-db.sh` for local PostgreSQL restore flows.
