@@ -110,8 +110,8 @@ public interface RegionCommands {
     boolean active(RegionOwner owner, String tokenCorrelation, String ownerServer);
 
     /**
-     * Stop only for contradictory evidence, such as a mismatched batch digest. With no answer, keep
-     * the batch open, alert and retry the exact subset with increasing delays.
+     * Stall immediately on contradictory evidence or when the sealed batch exhausts its retry
+     * limits. Keep the batch open for reconciliation without recording a command failure.
      */
     void stall(RegionOwner owner, String reason);
 
