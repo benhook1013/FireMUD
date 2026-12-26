@@ -64,7 +64,9 @@ class RegionRosterIntegrationTest {
               original);
       var lease = original.acquire(REGION, epoch, 60000).orElseThrow();
       var one = SEVEN.toBuilder().setOwnerCount(1).build();
-      store.install(store.targets().iterator().next(), one, lease.correlation());
+      var initial = store.targets().iterator().next();
+      store.install(initial, one, lease.correlation());
+      old.installed(initial, one);
       assertThat(lease.current()).isTrue();
       assertThat(store.activate(one, Map.of())).isTrue();
       lease.activated(one);
@@ -78,11 +80,33 @@ class RegionRosterIntegrationTest {
           actor.getAccountId(),
           32);
       assertThat(old.current(address)).isTrue();
+      var socket = org.mockito.Mockito.mock(RegionPlayerCommands.class);
+      org.mockito.Mockito.when(socket.address()).thenReturn(address);
+      org.mockito.Mockito.when(socket.served()).thenReturn(true);
+      old.open(socket);
+      // The same process wins the next grant. Its sockets have not moved.
+      var retry = store.targets().iterator().next();
+      RegionalSpeedServices.expireOnlyGrant(REDIS);
+      lease.retire();
+      var reacquired = original.acquire(REGION, epoch, 60000).orElseThrow();
+      var resumed =
+          one.toBuilder().setOwnerCount(2).setExecutorFence(UUID.randomUUID().toString()).build();
+      store.install(retry, resumed, reacquired.correlation());
+      assertThat(reacquired.current()).isTrue();
+      old.installed(retry, resumed);
+      assertThat(first.address(resumed, actor.getSessionId(), "1")).isEqualTo(address);
+      assertThat(old.probe(address)).isEqualTo(HolderEvidence.SERVED);
+      assertThat(old.deliver(notice(address))).isFalse();
+      assertThat(store.activate(resumed, Map.of())).isTrue();
+      reacquired.activated(resumed);
+      assertThat(old.current(address)).isTrue();
+      assertThat(first.abandoned()).isEmpty();
+      assertThat(old.superseded(address)).isFalse();
       var second = new RegionRoster(db, "pod-after", 250);
       var recovery =
           new PostgresRegionCommands(db, "pod-after", second::targets, Duration.ofSeconds(5));
       var target = recovery.targets().iterator().next();
-      assertThat(target.prior()).contains(one);
+      assertThat(target.prior()).contains(resumed);
       try (var replacement = new RegionalLeaseOwner(template, recovery)) {
         var next =
             second.connections(
@@ -98,20 +122,26 @@ class RegionRosterIntegrationTest {
         // The old process remains alive and has not yet observed the loss of its grant.
         RegionalSpeedServices.expireOnlyGrant(REDIS);
         var successor = replacement.acquire(REGION, epoch, 60000).orElseThrow();
-        var two =
-            one.toBuilder().setExecutorFence(UUID.randomUUID().toString()).setOwnerCount(2).build();
-        recovery.install(target, two, successor.correlation());
+        var third =
+            resumed.toBuilder()
+                .setExecutorFence(UUID.randomUUID().toString())
+                .setOwnerCount(3)
+                .build();
+        recovery.install(target, third, successor.correlation());
         assertThat(second.abandoned()).isEmpty();
         assertThat(next.deliver(notice(address))).isFalse();
         assertThat(successor.current()).isTrue();
-        assertThat(recovery.activate(two, Map.of())).isTrue();
+        next.installed(target, third);
+        assertThat(next.probe(address)).isEqualTo(HolderEvidence.CRASHED);
         assertThat(next.deliver(notice(address))).isFalse();
-        successor.activated(two);
-        assertThat(second.owner(REGION, epoch)).contains(two);
+        assertThat(recovery.activate(third, Map.of())).isTrue();
+        assertThat(next.deliver(notice(address))).isFalse();
+        successor.activated(third);
+        assertThat(second.owner(REGION, epoch)).contains(third);
         assertThat(first.owner(REGION, epoch)).isEmpty();
         assertThat(second.abandoned()).containsExactly(address);
         assertThat(next.deliver(notice(address))).isTrue();
-        var newer = second.address(two, actor.getSessionId(), "2");
+        var newer = second.address(third, actor.getSessionId(), "2");
         assertThat(newer.server()).isEqualTo(address.server());
         assertThat(old.deliver(notice(newer))).isFalse();
         assertThat(old.current(address)).isFalse();
@@ -122,7 +152,9 @@ class RegionRosterIntegrationTest {
                 next.deliver(
                     notice(
                         second.address(
-                            two.toBuilder().setOwnerCount(3).build(), actor.getSessionId(), "3"))))
+                            third.toBuilder().setOwnerCount(4).build(),
+                            actor.getSessionId(),
+                            "3"))))
             .isFalse();
         assertThat(next.current(newer)).isTrue();
         successor.retire();

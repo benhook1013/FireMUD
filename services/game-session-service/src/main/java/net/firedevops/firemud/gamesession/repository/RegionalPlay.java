@@ -125,7 +125,8 @@ public final class RegionalPlay {
         new RegionPlayerCommands(
             context,
             owner,
-            () -> connections.current(address) && served.getAsBoolean(),
+            () -> connections.local(address) && served.getAsBoolean(),
+            () -> scheduler.waiting(region),
             intake,
             look,
             workers,

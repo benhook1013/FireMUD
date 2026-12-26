@@ -43,6 +43,8 @@ class RegionPlayerCommandsTest {
   private final RegionConnections connections =
       new RegionConnections("front", ignored -> missing.get(), ignored -> {});
   private final ScheduledExecutorService workers = Executors.newScheduledThreadPool(3);
+  private final AtomicBoolean waiting = new AtomicBoolean();
+  private final AtomicBoolean served = new AtomicBoolean(true);
   private final RegionPlayerLook look = mock(RegionPlayerLook.class);
   private final BlockingQueue<Input> saved = new LinkedBlockingQueue<>();
   private final BlockingQueue<TextCommandInterpretationResult> replies =
@@ -61,7 +63,8 @@ class RegionPlayerCommandsTest {
         new RegionPlayerCommands(
             new RegionPlayerCommands.Binding(address, player, 101, 0, 1, 1000),
             SEVEN,
-            () -> true,
+            served::get,
+            waiting::get,
             new RegionIntake(connections::serves, store, workers, 100),
             look,
             workers,
@@ -159,6 +162,30 @@ class RegionPlayerCommandsTest {
   }
 
   @Test
+  void anAcceptedStepSurvivesTemporaryLossAndNewMovesGetBusyDuringBackoff() throws Exception {
+    var firstAttempt = new AtomicBoolean(true);
+    var player =
+        open(
+            FIRST_SOCKET,
+            inputs -> {
+              if (firstAttempt.getAndSet(false)) {
+                served.set(false);
+                saved.addAll(inputs);
+                return List.of(Optional.empty());
+              }
+              return save(inputs);
+            });
+    player.receive(step("north"), replies::add);
+    var accepted = take();
+    assertThat(saved.poll(120, TimeUnit.MILLISECONDS)).isNull();
+    waiting.set(true);
+    served.set(true);
+    assertThat(player.receive(step("south"), replies::add)).isTrue();
+    assertThat(replies.poll(2, TimeUnit.SECONDS).commandResult().accepted()).isFalse();
+    assertThat(take()).isEqualTo(accepted);
+  }
+
+  @Test
   void transferMovesOnlyTheBrokenPathToTheSuccessor() throws Exception {
     var one = open(FIRST_SOCKET, this::save);
     one.receive(step("north"), replies::add);
@@ -243,6 +270,28 @@ class RegionPlayerCommandsTest {
                     "entity-management-service",
                     List.of(service))))
         .isFalse();
+  }
+
+  @Test
+  void blockedLooksDoNotConsumeTheIntakeWorkers() throws Exception {
+    var started = new java.util.concurrent.CountDownLatch(3);
+    var release = new java.util.concurrent.CountDownLatch(1);
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          started.countDown();
+          release.await(5, TimeUnit.SECONDS);
+          return RegionPlayerLook.Pending.STOPPED;
+        });
+    var player = open(FIRST_SOCKET, this::save);
+    try {
+      for (int i = 0; i < 3; i++)
+        player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), replies::add);
+      assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+      player.receive(step("north"), replies::add);
+      assertThat(saved.poll(1, TimeUnit.SECONDS)).isNotNull();
+    } finally {
+      release.countDown();
+    }
   }
 
   @Test

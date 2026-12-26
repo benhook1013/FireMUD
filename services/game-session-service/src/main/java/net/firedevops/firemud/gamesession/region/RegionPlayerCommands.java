@@ -64,6 +64,8 @@ public final class RegionPlayerCommands {
   private static final int MAX_OUTSTANDING = 32;
   private final Binding binding;
   private final BooleanSupplier served;
+  private final BooleanSupplier waiting;
+  private long retryMs = 25;
   private final RegionIntake intake;
   private final RegionPlayerLook look;
   private final ScheduledExecutorService workers;
@@ -85,6 +87,7 @@ public final class RegionPlayerCommands {
       Binding binding,
       RegionOwner owner,
       BooleanSupplier served,
+      BooleanSupplier waiting,
       RegionIntake intake,
       RegionPlayerLook look,
       ScheduledExecutorService workers,
@@ -94,6 +97,7 @@ public final class RegionPlayerCommands {
     this.binding = binding;
     this.owner = owner;
     this.served = served;
+    this.waiting = waiting;
     this.intake = intake;
     this.look = look;
     this.workers = workers;
@@ -139,6 +143,8 @@ public final class RegionPlayerCommands {
           if (command.args().size() != 1 || payload.isEmpty()) {
             return immediate(reply, failure("INVALID_ARGUMENT", "Usage: MOVE <direction>"));
           }
+          if (waiting.getAsBoolean())
+            return immediate(reply, failure("BUSY", "Movement is paused. Try again shortly."));
           if (unanswered.size() >= MAX_OUTSTANDING || unsaved.size() >= MAX_OUTSTANDING) {
             return immediate(reply, failure("BUSY", "Too many steps waiting. Try again shortly."));
           }
@@ -218,8 +224,12 @@ public final class RegionPlayerCommands {
   }
 
   private void submit(List<Step> group, boolean reroute) {
-    if (!served()) return;
+    if (stopped) return;
     try {
+      if (!served()) {
+        retry(group, reroute);
+        return;
+      }
       if (reroute) {
         var updated = refresh.get();
         synchronized (this) {
@@ -242,7 +252,7 @@ public final class RegionPlayerCommands {
           .submit(inputs)
           .whenCompleteAsync(
               (replies, error) -> {
-                if (!served()) return;
+                if (stopped) return;
                 if (error != null
                     || replies == null
                     || replies.size() != group.size()
@@ -268,11 +278,15 @@ public final class RegionPlayerCommands {
   }
 
   private void retry(List<Step> group, boolean reroute) {
-    if (!stopped) workers.schedule(() -> submit(group, reroute), 25, TimeUnit.MILLISECONDS);
+    if (stopped) return;
+    long delay = retryMs;
+    retryMs = Math.min(delay * 2, 1000);
+    workers.schedule(() -> submit(group, reroute), delay, TimeUnit.MILLISECONDS);
   }
 
   private synchronized void settled(List<Step> group, List<Reply> replies) {
     if (stopped) return;
+    retryMs = 25;
     for (int i = 0; i < group.size(); i++) {
       Step step = unsaved.removeFirst();
       Reply reply = replies.get(i);
@@ -370,7 +384,7 @@ public final class RegionPlayerCommands {
       if (running) dirty = true;
       else {
         running = true;
-        workers.execute(this);
+        Thread.startVirtualThread(this);
       }
     }
 

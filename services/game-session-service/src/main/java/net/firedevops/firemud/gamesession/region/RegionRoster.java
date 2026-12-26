@@ -19,6 +19,10 @@ import org.jooq.DSLContext;
 /** One logical playable-dev front end. Discovery is a request to acquire, never a lease. */
 public final class RegionRoster {
   public static final String CONNECTION_SERVER = "playable-dev";
+
+  private record FrontEnd(RegionOwner owner, long generation) {}
+
+  private final Map<CommandRegion, FrontEnd> frontEnds = new ConcurrentHashMap<>();
   private final Map<CommandRegion, Target> targets = new ConcurrentHashMap<>();
   private final DSLContext db;
   private final String server;
@@ -57,6 +61,29 @@ public final class RegionRoster {
     return List.copyOf(targets.values());
   }
 
+  private void installed(Target target, RegionOwner owner) {
+    frontEnds.compute(
+        owner.getRegion(),
+        (scope, before) -> {
+          if (before != null && before.owner().equals(owner)) return before;
+          boolean retained =
+              before != null && target.prior().filter(before.owner()::equals).isPresent();
+          return new FrontEnd(owner, retained ? before.generation() : owner.getOwnerCount());
+        });
+  }
+
+  private long localGeneration(Address address) {
+    var local = frontEnds.get(address.region());
+    return local == null ? 0 : local.generation();
+  }
+
+  private long generation(RegionOwner owner) {
+    var local = frontEnds.get(owner.getRegion());
+    return local != null && owner.equals(local.owner())
+        ? local.generation()
+        : owner.getOwnerCount();
+  }
+
   public Address address(RegionOwner owner, String session, String binding) {
     return new Address(
         owner.getRegion(),
@@ -64,7 +91,7 @@ public final class RegionRoster {
         CommandHolder.newBuilder()
             .setSessionId(session)
             .setBindingGeneration(binding)
-            .setFrontEndGeneration(owner.getOwnerCount())
+            .setFrontEndGeneration(generation(owner))
             .build());
   }
 
@@ -87,6 +114,8 @@ public final class RegionRoster {
       AdmittedGameplayTeardown teardown, RegionalLeaseOwner leases) {
     return new RegionConnections(
         CONNECTION_SERVER,
+        this::installed,
+        this::localGeneration,
         address ->
             leases
                 .registered(address.region())
@@ -94,14 +123,15 @@ public final class RegionRoster {
                   long requested = address.holder().getFrontEndGeneration();
                   // A later notice is not permission to act for its holder. Recheck our own
                   // registration, withdrawing immediately if another Pod has replaced it.
-                  if (requested > owner.getOwnerCount()) leases.confirms(owner, server);
-                  return requested == owner.getOwnerCount();
+                  long local = generation(owner);
+                  if (requested > local) leases.confirms(owner, server);
+                  return requested == local;
                 })
                 .isPresent(),
         address ->
             leases
                 .registered(address.region())
-                .filter(owner -> owner.getOwnerCount() > address.holder().getFrontEndGeneration())
+                .filter(owner -> generation(owner) > address.holder().getFrontEndGeneration())
                 .filter(owner -> leases.confirms(owner, server))
                 .isPresent(),
         this::missing,
@@ -128,7 +158,8 @@ public final class RegionRoster {
 
   /** Includes idle sessions, which would never otherwise be probed during recovery. */
   public List<Address> abandoned() {
-    return db.fetch(
+    return db
+        .fetch(
             """
             select s.*,a.region_id from gs_command_session s join gs_command_actor a
               using(tenant_id,game_instance_id,namespace_id,actor_id)
@@ -139,7 +170,10 @@ public final class RegionRoster {
             """,
             CONNECTION_SERVER,
             server)
-        .map(CommandSql::address);
+        .map(CommandSql::address)
+        .stream()
+        .filter(address -> localGeneration(address) > address.holder().getFrontEndGeneration())
+        .toList();
   }
 
   private HolderEvidence missing(Address address) {

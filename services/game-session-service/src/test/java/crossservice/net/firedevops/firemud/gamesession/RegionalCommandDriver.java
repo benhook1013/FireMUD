@@ -146,6 +146,7 @@ final class RegionalCommandDriver implements CommandDriver {
         new RegionScheduler(timed(commands), recovery, leases, events, services.calls(), settings);
     cleanup.push(scheduler);
     scheduler.start();
+    var activeScheduler = new java.util.concurrent.atomic.AtomicReference<>(scheduler);
     restart =
         () -> {
           // Kill only the scheduler. The originating connection stays live on the front end.
@@ -153,7 +154,6 @@ final class RegionalCommandDriver implements CommandDriver {
           cleanup.remove(scheduler);
           leases.close();
           cleanup.remove(leases);
-          RegionalSpeedServices.expireOnlyGrant(redis);
           var restored = new RegionRoster(reserve, SERVER, settings.intervalMs());
           var resumed =
               new PostgresRegionCommands(reserve, SERVER, restored::targets, Duration.ofSeconds(5));
@@ -164,6 +164,7 @@ final class RegionalCommandDriver implements CommandDriver {
                   timed(commands), resumed, next, events, services.calls(), settings);
           cleanup.push(replacement);
           replacement.start();
+          activeScheduler.set(replacement);
         };
     long start = System.nanoTime();
     while (db.fetchCount(DSL.table("gs_command_region"), DSL.condition("state='ACTIVE'"))
@@ -222,6 +223,7 @@ final class RegionalCommandDriver implements CommandDriver {
               context,
               owner,
               () -> true,
+              () -> activeScheduler.get().waiting(region),
               intake,
               look,
               workers,

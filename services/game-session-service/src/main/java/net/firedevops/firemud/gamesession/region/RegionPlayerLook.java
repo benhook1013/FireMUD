@@ -6,6 +6,9 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import net.firedevops.firemud.common.command.CommandTransitions;
 import net.firedevops.firemud.common.command.CommandTransitions.LookDecision;
@@ -27,6 +30,9 @@ import org.jooq.DSLContext;
 
 /** One LOOK attempt. The connection retries WAIT on a save or finish, outside the input reader. */
 public final class RegionPlayerLook {
+  // Each attempt runs on a virtual thread. Wait for its world before borrowing server capacity.
+  private final Semaphore server = new Semaphore(64, true);
+  private final ConcurrentHashMap<String, Semaphore> worlds = new ConcurrentHashMap<>();
   private final DSLContext dsl;
   private final RegionLookClient logic;
   private final LookTextRenderer renderer = new LookTextRenderer();
@@ -67,6 +73,34 @@ public final class RegionPlayerLook {
   public record View(long room, PlayerOutput output) implements Outcome {}
 
   public Outcome attempt(
+      Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
+    var world =
+        worlds.computeIfAbsent(
+            target.player().getGameInstanceId(), ignored -> new Semaphore(16, true));
+    acquire(world, deadline);
+    try {
+      acquire(server, deadline);
+      try {
+        return resolve(target, room, locale, deadline, stillServed);
+      } finally {
+        server.release();
+      }
+    } finally {
+      world.release();
+    }
+  }
+
+  private static void acquire(Semaphore slots, Deadline deadline) {
+    try {
+      if (!slots.tryAcquire(deadline.timeRemaining(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS))
+        throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw Status.CANCELLED.asRuntimeException();
+    }
+  }
+
+  private Outcome resolve(
       Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
     if (!stillServed.getAsBoolean()) return Pending.STOPPED;
     var player = target.player();
