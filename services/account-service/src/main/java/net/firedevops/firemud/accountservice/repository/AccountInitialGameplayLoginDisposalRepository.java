@@ -359,7 +359,14 @@ public final class AccountInitialGameplayLoginDisposalRepository {
     if (retained.disposition() == Disposition.EXPIRED) return retained;
     var guard =
         new AccountLoginGuardWitness.Guard(
-            intent.requestId(), intent.operationId(), intent.digest());
+            intent.requestId(),
+            intent.operationId(),
+            intent.digest(),
+            dsl.fetchSingle(
+                    "SELECT extract(epoch FROM observed_at)::text AS observed_at"
+                        + " FROM account_login_expiry_fence WHERE request_id = ?",
+                    intent.requestId())
+                .get("observed_at", String.class));
     // Read in this transaction, after its locks, together with the guard that it re-read above.
     String incarnation = databaseIncarnation();
     if (incarnation == null) return retained;
@@ -371,9 +378,11 @@ public final class AccountInitialGameplayLoginDisposalRepository {
         """
         UPDATE account_login_expiry_fence SET finished_at = clock_timestamp()
          WHERE request_id = ? AND finished_at IS NULL
+           AND extract(epoch FROM observed_at)::text = ?
            AND observed_at <= statement_timestamp() - ? * interval '1 second'
         """,
         intent.requestId(),
+        guard.observedAt(),
         GUARD_SECONDS);
     var result = expiredReceipt(intent, false);
     if (result.disposition() == Disposition.EXPIRED) {
@@ -393,8 +402,9 @@ public final class AccountInitialGameplayLoginDisposalRepository {
   }
 
   /**
-   * Changes whenever PostgreSQL restarts, which every restore includes. Null when this role may not
-   * read it. Whenever it cannot be read, no earlier wait can be trusted.
+   * Changes whenever PostgreSQL restarts, but not when a dump is restored into a running server, so
+   * Account must be stopped before any restore. Null when this role may not read it. Whenever it
+   * cannot be read, no earlier wait can be trusted.
    */
   private String databaseIncarnation() {
     String incarnation = null;
