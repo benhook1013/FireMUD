@@ -398,15 +398,21 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
 
   @Test
   void fourSilentIssuerQueriesLoseTheirConnectionsAndReturnTheirSlots() throws Exception {
-    assertSilentReadsRecover("account_authority_generations", 4);
+    assertSilentReadsRecover("account_authority_generations", 4, false);
+  }
+
+  @Test
+  void silentIssuerQueriesReturnAllSlotsEvenWhenCancellationAlsoGoesSilent() throws Exception {
+    assertSilentReadsRecover("account_authority_generations", 4, true);
   }
 
   @Test
   void silentCommitAlsoLosesItsConnectionAndReturnsItsSlot() throws Exception {
-    assertSilentReadsRecover("COMMIT", 1);
+    assertSilentReadsRecover("COMMIT", 1, false);
   }
 
-  private void assertSilentReadsRecover(String command, int readers) throws Exception {
+  private void assertSilentReadsRecover(String command, int readers, boolean stallCancel)
+      throws Exception {
     var context = newTestContext();
     initializeCanonicalIssuer(context);
     var source = context.dataSource();
@@ -416,7 +422,7 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
             Objects.requireNonNull(
                 ReflectionTestUtils.getField(
                     AccountIssuerSourceSnapshotReadOwner.class, "SOURCE_READ_SLOTS"));
-    try (var relay = new IssuerReadRelay(database, command, readers);
+    try (var relay = new IssuerReadRelay(database, command, readers, stallCancel);
         var main = new HikariDataSource()) {
       main.setJdbcUrl(relay.jdbcUrl(database));
       main.setUsername(source.getUsername());
@@ -434,6 +440,7 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
         assertThat(pool.getMinimumIdle()).isZero();
         assertThat(pool.getConnectionTimeout()).isLessThanOrEqualTo(5_000);
         assertThat(pool.getDataSourceProperties())
+            .containsEntry("cancelSignalTimeout", "1")
             .containsEntry("connectTimeout", "3")
             .containsEntry("socketTimeout", "6");
         var results = new ArrayList<Future<Duration>>();
@@ -460,12 +467,17 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
           // Allow half a second for dispatch of the five-second caller deadline on busy CI.
           assertThat(result.get(6, TimeUnit.SECONDS)).isLessThan(Duration.ofMillis(5_500));
         }
-        // The relay still drops every reply. Observe client EOF, pool eviction and transaction
-        // cleanup within the six-second socket timeout plus one second for scheduling.
+        // Six seconds of read inactivity plus one second of scheduling tolerance. With a
+        // silent cancel socket, a cancellation can start just before the last data socket
+        // times out and hold its connection lock for another second on loopback.
+        // The driver shares one timer. A queued cancellation can be dropped when its
+        // statement ends, but at least one must really have hit the silent socket.
+        var cleanupLimit = Duration.ofSeconds(stallCancel ? 8 : 7);
         Awaitility.await()
-            .atMost(Duration.ofSeconds(7).minusNanos(System.nanoTime() - stalledAt))
+            .atMost(cleanupLimit.minusNanos(System.nanoTime() - stalledAt))
             .until(() ->
                 relay.clientsDisconnected()
+                    && (!stallCancel || relay.silentCancelDisconnected())
                     && stats.getTotalConnections() == 0
                     && slots.availablePermits() == 4);
         relay.resume();
@@ -478,7 +490,9 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
       }
       assertThat(pool.isClosed()).isTrue();
       assertThat(main.getHikariPoolMXBean()).isNull();
-      assertThat(main.getDataSourceProperties()).containsEntry("socketTimeout", "60");
+      assertThat(main.getDataSourceProperties())
+          .containsEntry("socketTimeout", "60")
+          .doesNotContainKey("cancelSignalTimeout");
     }
   }
 
