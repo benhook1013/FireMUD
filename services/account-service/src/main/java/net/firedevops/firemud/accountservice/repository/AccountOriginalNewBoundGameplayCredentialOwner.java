@@ -595,25 +595,36 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     GrpcPeerIdentity peer = requireGameSessionCaller();
     requireNoAmbientSql();
     Objects.requireNonNull(lineage, "Original lineage is required");
+    lineageCallerRemainingMillis();
     Genesis active =
         inWritableSerializableTransaction(dsl -> {
           stopWithCaller(dsl);
           Genesis exact =
               new AccountOriginalNewBoundGameplayIssuanceRepository(dsl)
                   .readByLease(lineage.originalLeaseId());
+          lineageCallerRemainingMillis();
           requireConfirmedLineage(exact, lineage, peer);
           UUID tenantId = uuid(stringObjectMap(exact.bindingScopeCanonicalBytes()).get("tenantId"));
-          if (!AccountGameplayAdmissionCurrentSources.bind(dsl, workloadNamespace)
-              .currentAuthorityMatches(exact, tenantId)) throw new LineageNotActiveException();
+          stopWithCaller(dsl);
+          boolean authorityMatches =
+              AccountGameplayAdmissionCurrentSources.bind(dsl, workloadNamespace)
+                  .currentAuthorityMatches(exact, tenantId);
+          lineageCallerRemainingMillis();
+          if (!authorityMatches) throw new LineageNotActiveException();
+          stopWithCaller(dsl);
           try {
             new AccountGameplayTokenIdentityFenceRepository(dsl)
                 .requireActiveReadback(originalNewIdentity(exact));
           } catch (AccountGameplayTokenIdentityFenceRepository.TokenRevokedException revoked) {
+            lineageCallerRemainingMillis();
             throw new LineageNotActiveException();
           }
+          lineageCallerRemainingMillis();
           return exact;
         });
+    lineageCallerRemainingMillis();
     tokenRegistry.requireExactOriginalNewActiveRecord(active);
+    lineageCallerRemainingMillis();
     requireContinuity(active);
   }
 
@@ -649,15 +660,24 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
       throw new LineageNotActiveException();
   }
 
-  /** A caller that stopped waiting must not leave this read holding a connection on a lock. */
-  private static void stopWithCaller(DSLContext dsl) {
-    var deadline = Context.current().getDeadline();
+  /** Refresh only this lineage read's SQL timeout before entering another source stage. */
+  static void stopWithCaller(DSLContext dsl) {
+    long remainingMillis = lineageCallerRemainingMillis();
+    dsl.fetch("SELECT set_config('statement_timeout', ?, true)", remainingMillis + "ms");
+    // Cancellation can arrive while the timeout statement itself is in progress.
+    lineageCallerRemainingMillis();
+  }
+
+  private static long lineageCallerRemainingMillis() {
+    var caller = Context.current();
+    if (caller.isCancelled()) throw unavailable();
+    var deadline = caller.getDeadline();
     long remainingMillis =
         deadline == null
             ? MAX_LINEAGE_READ_MILLIS
             : Math.min(MAX_LINEAGE_READ_MILLIS, deadline.timeRemaining(TimeUnit.MILLISECONDS));
     if (remainingMillis <= 0L) throw unavailable();
-    dsl.fetch("SELECT set_config('statement_timeout', ?, true)", remainingMillis + "ms");
+    return remainingMillis;
   }
 
   private void requireCurrentCaller(VerifiedCaller caller) {
