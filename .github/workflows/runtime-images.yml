@@ -351,6 +351,7 @@ jobs:
           BASE_SHA=""
           MERGE_SHA=""
           EARLIER_TEST_MERGE=false
+          HEAD_CURRENT=true
           if [ "$EVENT_NAME" = "pull_request" ]; then
             PR_NUMBER="$EVENT_PR_NUMBER"
             BASE_REF="$EVENT_BASE_REF"
@@ -560,8 +561,19 @@ jobs:
               exit 1
             }
             if [[ "$current_head" != "$HEAD_SHA" ]]; then
-              echo "Skipping runtime builds for obsolete ${HEAD_BRANCH}@${HEAD_SHA}; current head is ${current_head}."
-              exit 0
+              # "Re-run all jobs" can finish a superseded commit's own SHA-tagged
+              # service images: same CI-proven commit, fresh Smoke, no branch tags
+              # and no backup verifier or controller image.
+              position=""
+              if [[ "$EVENT_NAME" == workflow_run && "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+                position="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${HEAD_SHA}...${current_head}?per_page=1" | jq -er '.status')"
+              fi
+              if [[ "$position" != ahead ]]; then
+                echo "Skipping runtime builds for obsolete ${HEAD_BRANCH}@${HEAD_SHA}; current head is ${current_head}."
+                exit 0
+              fi
+              HEAD_CURRENT=false
+              echo "::notice::Rebuilding only the SHA-tagged service images of superseded ${HEAD_BRANCH}@${HEAD_SHA}."
             fi
           fi
 
@@ -569,7 +581,6 @@ jobs:
           # retarget) must not enter the per-PR smoke groups, where it would cancel
           # the current comparison's smoke. An unreadable PR counts as current so
           # the gate still gets proof.
-          HEAD_CURRENT=true
           if [ "$EVENT_NAME" = "pull_request" ]; then
             live_pr="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '"\(.head.sha // "") \(.base.ref // "")"')" || live_pr=""
             read -r live_head live_base_ref <<<"$live_pr" || true
@@ -1692,7 +1703,7 @@ jobs:
   build-backup-verifier:
     name: Build Backup Verifier Image
     needs: [image-meta]
-    if: ${{ github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && needs.image-meta.result == 'success' && (needs.image-meta.outputs.head_branch == 'develop' || needs.image-meta.outputs.head_branch == 'main') }}
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && needs.image-meta.outputs.head_current == 'true' && needs.image-meta.result == 'success' && (needs.image-meta.outputs.head_branch == 'develop' || needs.image-meta.outputs.head_branch == 'main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -1761,7 +1772,7 @@ jobs:
   publish-backup-verifier:
     name: Publish Trusted Backup Verifier Image
     needs: [image-meta, build-backup-verifier]
-    if: ${{ always() && github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && (needs.image-meta.outputs.head_branch == 'develop' || needs.image-meta.outputs.head_branch == 'main') && needs.image-meta.result == 'success' && needs.build-backup-verifier.result == 'success' }}
+    if: ${{ always() && github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && (needs.image-meta.outputs.head_branch == 'develop' || needs.image-meta.outputs.head_branch == 'main') && needs.image-meta.outputs.head_current == 'true' && needs.image-meta.result == 'success' && needs.build-backup-verifier.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1826,7 +1837,7 @@ jobs:
   build-hosted-identity-controller:
     name: Build Trusted Hosted Identity Controller
     needs: [image-meta, build-base-image]
-    if: ${{ github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && (needs.image-meta.outputs.head_branch == 'develop' || needs.image-meta.outputs.head_branch == 'main') && needs.image-meta.result == 'success' && needs.build-base-image.result == 'success' }}
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && (needs.image-meta.outputs.head_branch == 'develop' || needs.image-meta.outputs.head_branch == 'main') && needs.image-meta.outputs.head_current == 'true' && needs.image-meta.result == 'success' && needs.build-base-image.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
@@ -1920,7 +1931,7 @@ jobs:
   publish-hosted-identity-controller:
     name: Publish Trusted Hosted Identity Controller
     needs: [image-meta, build-base-image, build-hosted-identity-controller]
-    if: ${{ always() && github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && (needs.image-meta.outputs.head_branch == 'develop' || needs.image-meta.outputs.head_branch == 'main') && needs.image-meta.result == 'success' && needs.build-base-image.result == 'success' && needs.build-hosted-identity-controller.result == 'success' }}
+    if: ${{ always() && github.event_name != 'pull_request' && github.event_name != 'repository_dispatch' && (needs.image-meta.outputs.head_branch == 'develop' || needs.image-meta.outputs.head_branch == 'main') && needs.image-meta.outputs.head_current == 'true' && needs.image-meta.result == 'success' && needs.build-base-image.result == 'success' && needs.build-hosted-identity-controller.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -2820,6 +2831,17 @@ jobs:
 
           source ./dev-tools/hosted/shared/protected-runtime-image-registry.sh
 
+          # Pushes keep landing while images build and smoke. A superseded commit
+          # still publishes its own SHA tags; the branch tags wait for a newer run.
+          may_move_branch_tag() {
+            local position
+            read_branch_position position
+            [[ "$position" == current ]] || {
+              echo "Leaving $1 for a newer ${HEAD_BRANCH} run: ${HEAD_SHA} is no longer its head."
+              return 1
+            }
+          }
+
           promote_alias() {
             local source="$1" target="$2" fixed="$3" retained_digest="${4:-}"
             local source_digest="${source##*@}" existing_digest target_digest
@@ -2834,7 +2856,7 @@ jobs:
                 exit 1
               fi
               if [[ "$fixed" != true ]]; then
-                assert_current_branch_head
+                may_move_branch_tag "$target" || return 0
               fi
               docker buildx imagetools create --prefer-index=false --tag "$target" "$source"
             else
@@ -2844,7 +2866,7 @@ jobs:
                 exit 1
               fi
               if [[ "$existing_digest" != "$source_digest" ]]; then
-                assert_current_branch_head
+                may_move_branch_tag "$target" || return 0
                 docker buildx imagetools create --prefer-index=false --tag "$target" "$source"
               fi
             fi
@@ -2860,14 +2882,16 @@ jobs:
             echo 'If another run published a fixed SHA tag after selection, use Re-run all jobs to reselect and smoke-test the entire set before promotion.' >&2
             exit "$preflight_status"
           }
+          # Finish the whole SHA-tagged set first, so trouble with a branch tag
+          # cannot leave it incomplete.
+          for service in "${services[@]}"; do
+            read_branch_position branch_position # Refuses a commit outside the branch.
+            promote_alias "${smoke_sources[$service]}" "ghcr.io/benhook1013/${service}:${HEAD_SHA}" true "${retained_fixed[$service]}"
+          done
           for service in "${services[@]}"; do
             candidate="${smoke_sources[$service]}"
-            sha_tag="ghcr.io/benhook1013/${service}:${HEAD_SHA}"
-            branch_tag="ghcr.io/benhook1013/${service}:${HEAD_BRANCH}"
-
-            assert_current_branch_head
-            promote_alias "$candidate" "$sha_tag" true "${retained_fixed[$service]}"
-            promote_alias "$candidate" "$branch_tag" false
+            may_move_branch_tag "the remaining branch tags" || break
+            promote_alias "$candidate" "ghcr.io/benhook1013/${service}:${HEAD_BRANCH}" false
             if [[ "$HEAD_BRANCH" == develop ]]; then
               promote_alias "$candidate" "ghcr.io/benhook1013/${service}:latest" false
             fi
