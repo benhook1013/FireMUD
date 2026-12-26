@@ -9,6 +9,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -43,6 +44,7 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegatio
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.CallerIdentity;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.RecoveredCredential;
+import net.firedevops.firemud.accountservice.repository.AccountLoginCleanupConfiguration;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider.AcknowledgementRequirements;
@@ -179,6 +181,7 @@ class AccountGameplayDelegationResponseRecoveryPersistenceIntegrationTest {
 
     RecoveredCredential first =
         recoveryOwner.recoverInitialLoginResponse(intent.requestId(), accountId, caller);
+    new AccountLoginCleanupConfiguration().finishedLoginCleanup(dsl, new SimpleMeterRegistry()).runPage();
     RecoveredCredential exactRetry =
         recoveryOwner.recoverInitialLoginResponse(intent.requestId(), accountId, caller);
 

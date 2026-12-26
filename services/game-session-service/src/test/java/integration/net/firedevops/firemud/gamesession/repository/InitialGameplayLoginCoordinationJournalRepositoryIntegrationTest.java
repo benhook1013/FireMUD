@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import com.google.protobuf.ByteString;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.KeyPair;
@@ -43,6 +44,7 @@ import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginDisposalResult
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginDisposalResult.Disposition;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginDisposalResult.ProofKind;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerTestFixtures;
+import net.firedevops.firemud.gamesession.repository.GameSessionLoginCleanupConfiguration;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.JournalConflictException;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.JournalUnavailableException;
@@ -177,7 +179,8 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
             "disposal_disposition",
             "disposal_proof_kind",
             "created_at",
-            "abandoned_at");
+            "abandoned_at",
+            "finished_at");
   }
 
   @Test
@@ -570,6 +573,100 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
         .containsExactlyInAnyOrder(held, pending);
     assertThat(journal.readUnfinishedAbandonments(Optional.of(second.getFirst().requestId()), 128))
         .isEmpty();
+  }
+
+  @Test
+  void cleanupKeepsLiveRecentAndLobbyOriginalsAndNeverReusesAReleasedFence() throws Exception {
+    var live = coordinates();
+    var recent = coordinates();
+    var referenced = coordinates();
+    var old = coordinates();
+    var late = coordinates();
+    List.of(live, recent, referenced, old, late).forEach(this::reserve);
+    try (var login = validatedResult(referenced, UUID.randomUUID())) {
+      transactions.executeWithoutResult(status -> journal.recordVerifiedResult(referenced, login));
+    }
+    dsl.execute("""
+        INSERT INTO game_session_direct_text_authenticated_lobby_scope
+          (scope_record_id, original_request_id, original_caller_context_id, original_attempt_fence,
+           account_id, proxy_connection_id, transport_session_id, verified_token_jti,
+           verified_token_sha256, verified_token_generation, verified_issuance_fence, scope_bytes)
+        SELECT gen_random_uuid(), request_id, caller_context_id, expected_attempt_fence,
+           ?, gen_random_uuid(), '1', verified_token_jti, verified_token_sha256,
+           verified_token_generation, verified_issuance_fence, 'x'
+        FROM game_session_initial_gameplay_login_journal WHERE request_id = ?
+        """, ACCOUNT, referenced.requestId());
+    var reply = receipt(recent, UUID.randomUUID(), Disposition.RETIRED);
+    transactions.executeWithoutResult(status -> {
+      for (var original : List.of(old, referenced, recent, late)) {
+        journal.abandon(original);
+        journal.freezeRetirementRequest(original);
+        journal.recordDisposalReceipt(original, original.equals(recent)
+            ? reply : receipt(original, UUID.randomUUID(), Disposition.RETIRED));
+      }
+    });
+    rejectedSql("UPDATE " + TABLE + " SET finished_at = now() - interval '10 days'");
+    ageCompletedLogins(recent.requestId());
+    try (var login = validatedResult(late, UUID.randomUUID())) {
+      transactions.executeWithoutResult(status -> journal.recordVerifiedResult(late, login));
+    }
+    for (var original : List.of(live, recent, referenced, late)) {
+      rejectedSql("DELETE FROM " + TABLE + " WHERE request_id = ?", original.requestId());
+    }
+    var registry = new SimpleMeterRegistry();
+    var job = new GameSessionLoginCleanupConfiguration().finishedLoginCleanup(dsl, registry);
+    dsl.execute("UPDATE game_session_login_retention_policy SET keep_days = 14");
+    job.runPage();
+    rejectedSql("DELETE FROM " + TABLE + " WHERE request_id = ?", old.requestId());
+    dsl.execute("UPDATE game_session_login_retention_policy SET keep_days = 7");
+    job.runPage();
+    assertThat(registry.get("game.session.login.cleanup.deleted").counter().count()).isEqualTo(1);
+    assertThat(registry.get("game.session.login.cleanup.oldest.seconds").gauge().value())
+        .isGreaterThanOrEqualTo(Duration.ofDays(8).toSeconds());
+    assertThat(journal.readCommitted(old)).isEmpty();
+    assertThatThrownBy(() -> reserve(old)).isInstanceOf(JournalConflictException.class);
+    rejectedSql("DELETE FROM game_session_login_attempt_fence");
+    for (var original : List.of(live, referenced, late)) {
+      assertThat(journal.readCommitted(original)).isPresent();
+    }
+    var replay = transactions.execute(status -> journal.recordDisposalReceipt(recent, reply));
+    assertThat(replay.retainedReceipt()).contains(reply);
+  }
+
+  @Test
+  void twoIndependentSweepsSkipOneAnothersLocksAndBoundEachPage() throws Exception {
+    dsl.execute("INSERT INTO " + TABLE + " (request_id,caller_context_id,expected_attempt_fence)"
+        + " SELECT gen_random_uuid(),gen_random_uuid(),1 FROM generate_series(1,501)");
+    dsl.execute("UPDATE " + TABLE + " SET abandoned=true, abandoned_at=now(),"
+        + " retirement_request_bytes='x', disposal_operation_id=gen_random_uuid(),"
+        + " disposal_disposition='RETIRED',disposal_proof_kind='PHYSICAL_TOKEN_DENIAL'");
+    ageCompletedLogins(UUID.randomUUID());
+    var configuration = new GameSessionLoginCleanupConfiguration();
+    var registry = new SimpleMeterRegistry();
+    var first = configuration.finishedLoginCleanup(dsl, registry);
+    var second = configuration.finishedLoginCleanup(dsl, new SimpleMeterRegistry());
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      transactions.executeWithoutResult(status -> {
+        first.runPage();
+        assertThat(registry.get("game.session.login.cleanup.deleted").counter().count()).isEqualTo(250);
+        var concurrent = executor.submit(second::runPage);
+        org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> concurrent.get(5, TimeUnit.SECONDS));
+        assertThat(dsl.fetchCount(DSL.table(TABLE))).isOne();
+      });
+    }
+    first.runPage();
+    assertThat(dsl.fetchCount(DSL.table(TABLE))).isZero();
+    assertThat(registry.get("game.session.login.cleanup.oldest.seconds").gauge().value()).isZero();
+  }
+
+  // Simulate elapsed time only in this disposable database. All guards run during the sweep.
+  private void ageCompletedLogins(UUID recent) {
+    transactions.executeWithoutResult(status -> {
+      dsl.execute("ALTER TABLE " + TABLE + " DISABLE TRIGGER gs_login_retention");
+      dsl.execute("UPDATE " + TABLE + " SET finished_at = now() - CASE WHEN request_id = ?"
+          + " THEN interval '6 days' ELSE interval '8 days' END WHERE finished_at IS NOT NULL", recent);
+      dsl.execute("ALTER TABLE " + TABLE + " ENABLE TRIGGER gs_login_retention");
+    });
   }
 
   @Test
