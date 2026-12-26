@@ -51,7 +51,8 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
   private static final String RESULT_SCHEMA = "world-canonical-initial-player-location-result/v1";
   private static final int MAX_REMEMBERED_REQUEST_BYTES = 1024 * 1024;
   private static final RecentlyDecoded<Request, ParsedRequest> RECENT_REQUESTS =
-      new RecentlyDecoded<>();
+      new RecentlyDecoded<>((request, parsed) ->
+          (long) request.requestBytes.length + request.originalLifecycleEvidenceBytes.length);
   private static final Pattern SHA256 = Pattern.compile("[0-9a-f]{64}");
   private static final Pattern MACHINE_CODE = Pattern.compile("[A-Z][A-Z0-9_]{0,63}");
   private static final Set<String> REQUEST_FIELDS =
