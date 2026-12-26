@@ -29,6 +29,7 @@ import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.connection.RedisPassword;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -66,8 +67,9 @@ class AdmittedRegionWalkIntegrationTest
         WORLD, 1, 1, Optional.of(new RegionalSpeedServices.AdmittedPlayer(identity, realm)));
     var role = new RedisStandaloneConfiguration(REDIS.getHost(), REDIS.getMappedPort(6379));
     role.setUsername(PRINCIPAL);
-    role.setPassword(
-        org.springframework.data.redis.connection.RedisPassword.of(ownerUri.getPassword()));
+    var credentials = ownerUri.getCredentialsProvider().resolveCredentials().block(allowance);
+    assertThat(credentials).isNotNull();
+    role.setPassword(RedisPassword.of(credentials.getPassword()));
     var redis = new LettuceConnectionFactory(role);
     redis.afterPropertiesSet();
     try (var world = new HikariDataSource()) {
