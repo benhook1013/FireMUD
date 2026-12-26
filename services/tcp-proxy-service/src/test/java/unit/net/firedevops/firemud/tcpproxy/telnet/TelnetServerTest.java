@@ -10,7 +10,10 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.micrometer.prometheusmetrics.PrometheusConfig;
+import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.util.ReferenceCountUtil;
 import java.io.IOException;
@@ -206,7 +209,8 @@ class TelnetServerTest {
   @ValueSource(strings = {"203.0.113.7", "2001:db8:0:0:0:0:0:7"})
   void theEdgeNamesTheClientForLimitsAndForTheGateway(String client) throws Exception {
     GatewayWebSocketClient gateway = gatewayClient();
-    server = newServerWithEdgeListener(gateway, new SimpleMeterRegistry());
+    var registry = new SimpleMeterRegistry();
+    server = newServerWithEdgeListener(gateway, registry);
     server.start();
 
     try (Socket first = connectEdge(client, "edge")) {
@@ -229,6 +233,8 @@ class TelnetServerTest {
       try (Socket other = connectEdge("203.0.113.8", "edge")) {
         assertGuidance(other.getInputStream());
         assertEquals(2, server.getActiveConnectionCount());
+        assertEquals(1.0, registry.get("tcpproxy.connections.limit.exceeded").counter().count());
+        assertEquals(0.0, proxyProtocolDiscards(registry));
       }
     }
   }
@@ -246,6 +252,48 @@ class TelnetServerTest {
       assertClosed(socket);
     }
     assertRefusedOnce(registry);
+  }
+
+  @Test
+  void aTruncatedEdgeHeaderAtEofIsCountedInPrometheus() throws Exception {
+    var registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+    var gateway = gatewayClient();
+    server = newServerWithEdgeListener(gateway, registry);
+    try {
+      server.start();
+      try (Socket socket = connectEdgePort()) {
+        send(socket, "PROXY TCP4 203.0.113.7");
+        socket.shutdownOutput();
+        assertClosed(socket);
+      }
+      assertRefusedOnce(registry);
+      // The generic and specific reasons must coexist in the real exported meter.
+      String scrape = registry.scrape();
+      assertTrue(scrape.contains("tcpproxy_telnet_discarded_total{reason=\"proxy_protocol\"} 1.0"));
+      assertTrue(scrape.contains("tcpproxy_telnet_discarded_total{reason=\"other\"} 0.0"));
+      Mockito.verify(gateway, Mockito.never())
+          .connect(any(), any(), any(), any(), any(), any(), any(), any());
+    } finally {
+      server.stop();
+      registry.close();
+    }
+  }
+
+  @Test
+  void anEdgeOpeningThatStopsSendingTimesOutAndCountsOnce() throws Exception {
+    var registry = new SimpleMeterRegistry();
+    var gateway = gatewayClient();
+    server = newServerWithEdgeListener(gateway, registry);
+    server.start();
+
+    try (Socket socket = connectEdgePort()) {
+      socket.setSoTimeout(10_000);
+      send(socket, "PROXY TCP4 203.0.113.7");
+      assertClosed(socket);
+    }
+    assertRefusedOnce(registry);
+    Mockito.verify(gateway, Mockito.never())
+        .connect(any(), any(), any(), any(), any(), any(), any(), any());
   }
 
   @Test
@@ -707,7 +755,7 @@ class TelnetServerTest {
   }
 
   private TelnetServer newServerWithEdgeListener(
-      GatewayWebSocketClient gateway, SimpleMeterRegistry registry) throws Exception {
+      GatewayWebSocketClient gateway, MeterRegistry registry) throws Exception {
     return newServerWithEdgeListener(
         gateway,
         registry,
@@ -717,7 +765,7 @@ class TelnetServerTest {
 
   private TelnetServer newServerWithEdgeListener(
       GatewayWebSocketClient gateway,
-      SimpleMeterRegistry registry,
+      MeterRegistry registry,
       CommonGrpcClientProperties files,
       String edgeIdentity) {
     Mockito.when(
@@ -789,12 +837,24 @@ class TelnetServerTest {
     return tls;
   }
 
-  private void assertRefusedOnce(SimpleMeterRegistry registry) throws Exception {
+  private void assertRefusedOnce(MeterRegistry registry) throws Exception {
     TestAsyncAssertions.assertEventually(
         "the closed connection is counted",
         Duration.ofSeconds(5),
-        () -> registry.counter("tcpproxy.telnet.discarded").count() == 1.0);
+        () -> proxyProtocolDiscards(registry) == 1.0);
+    assertEquals(
+        1.0,
+        registry.find("tcpproxy.telnet.discarded").counters().stream()
+            .mapToDouble(counter -> counter.count())
+            .sum());
+    assertTrue(
+        registry.find("tcpproxy.telnet.discarded").counters().stream()
+            .allMatch(counter -> counter.getId().getTag("reason") != null));
     assertEquals(0, server.getActiveConnectionCount());
+  }
+
+  private static double proxyProtocolDiscards(MeterRegistry registry) {
+    return registry.get("tcpproxy.telnet.discarded").tag("reason", "proxy_protocol").counter().count();
   }
 
   private static String proxyHeader(String client) {

@@ -95,6 +95,7 @@ public final class TelnetServer {
       new java.util.concurrent.atomic.AtomicInteger();
   private final Counter connectionCounter;
   private final Counter discardedCommandCounter;
+  private final Counter proxyProtocolDiscardedCounter;
   private final Counter tlsMisconfigCounter;
   private final Counter bridgeMetadataMisconfigCounter;
   private final Counter connectionLimitExceededCounter;
@@ -161,7 +162,9 @@ public final class TelnetServer {
     this.maxBufferedLines = maxBufferedLines;
     this.meterRegistry = Objects.requireNonNull(meterRegistry, "meterRegistry");
     this.connectionCounter = meterRegistry.counter("tcpproxy.connections.total");
-    this.discardedCommandCounter = meterRegistry.counter("tcpproxy.telnet.discarded");
+    this.discardedCommandCounter = meterRegistry.counter("tcpproxy.telnet.discarded", "reason", "other");
+    this.proxyProtocolDiscardedCounter =
+        meterRegistry.counter("tcpproxy.telnet.discarded", "reason", "proxy_protocol");
     this.tlsMisconfigCounter = meterRegistry.counter("tcpproxy.tls.misconfig");
     this.bridgeMetadataMisconfigCounter =
         meterRegistry.counter("tcpproxy.bridge.metadata.misconfig");
@@ -598,6 +601,7 @@ public final class TelnetServer {
     private final SocketChannel channel;
     private String clientIp;
     private boolean refused;
+    private boolean authenticated;
 
     EdgeOpening(SocketChannel channel) {
       this.channel = channel;
@@ -629,6 +633,8 @@ public final class TelnetServer {
         refuse(ctx, "not the edge's certificate");
         return;
       }
+      // Capacity rejection is not a PROXY protocol failure once the edge is authenticated.
+      authenticated = true;
       if (!acquireSlotOrClose(channel, clientIp)) return;
       ctx.pipeline().remove(ReadTimeoutHandler.class);
       openTelnet(channel, clientIp);
@@ -641,13 +647,24 @@ public final class TelnetServer {
       refuse(ctx, cause.getClass().getSimpleName());
     }
 
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+      // A peer may close with a truncated header before a decoder error or timeout.
+      recordRefusal("connection closed before the edge was authenticated");
+      super.channelInactive(ctx);
+    }
+
     private void refuse(ChannelHandlerContext ctx, String reason) {
-      // One failure can arrive as an event and as an exception.
-      if (refused) return;
-      refused = true;
-      discardedCommandCounter.increment();
-      logger.warn("Closing a connection to the edge listener: {}", reason);
+      recordRefusal(reason);
       ctx.close();
+    }
+
+    private void recordRefusal(String reason) {
+      // One failure can arrive as an event, an exception, and an inactive channel.
+      if (refused || authenticated) return;
+      refused = true;
+      proxyProtocolDiscardedCounter.increment();
+      logger.warn("Closing a connection to the edge listener: {}", reason);
     }
   }
 
