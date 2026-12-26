@@ -387,9 +387,19 @@ Account answers ACTIVE only when all of the following hold:
 
 A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds, and any failure refuses the entry or fails the recheck; each of Account's SQL statements for the read stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
 
+### Authority change notices
+
+In the `playable-dev` first walk, the same Game Session workload can open `WatchAuthorityChanges` on the admission lease service with an empty request. Account verifies the same namespace and certificate as for a lineage check. Each Account process listens on one dedicated PostgreSQL connection outside the pool.
+
+- `KIND_READY` means the watcher is registered and Account is listening. Account sends it again after each listener reconnect. Game Session then [checks every local admission](../game-session-service/runtime-and-data.md#served-admissions-and-their-recheck).
+- `KIND_CHANGE` carries only the outbox stream key and positive decimal sequence. Account calls `pg_notify` in the transaction that inserts the event. PostgreSQL delivers the notice on commit. A rollback or exact retry delivers nothing.
+- Each process accepts up to 64 watchers. Each stream buffers up to 256 notices. A full buffer ends that stream with `RESOURCE_EXHAUSTED`, and a new watch over the limit gets the same retryable status. Other watchers continue independently.
+
+A notice only prompts a fresh [lineage check](#background-recheck-of-admitted-lineages). Account's reply determines whether an admission still stands.
+
 ### Background recheck of admitted lineages
 
-`CheckOriginalNewGameplayLineages` answers up to 500 of those lineages in one call, for the same caller. Game Session uses it for the [periodic recheck](../../system-architecture-session-behavior.md) of the players it serves, so routine commands never wait for Account. Each lineage is answered ACTIVE, ENDED, or not at all; one that is left out is unknown and must not be treated as either.
+`CheckOriginalNewGameplayLineages` answers up to 500 of those lineages in one call, for the same caller. Game Session uses it for both immediate and periodic [checks of served admissions](../game-session-service/runtime-and-data.md#served-admissions-and-their-recheck). Each lineage is answered ACTIVE, ENDED, or not at all; one that is left out is unknown and must not be treated as either.
 
 Every admission keeps the authority generations and the event positions it was granted on. Generations only rise, and every authority change appends an event in the same transaction. One lock-free SQL statement therefore decides almost every lineage:
 
