@@ -18,9 +18,12 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 | Something fixable is wrong, such as a missing image | Nothing changed. Tried again in an hour. |
 | The new version can't keep the world | The old version keeps running with its backups, and updates wait for a person. |
 | The new version doesn't work | The install tool puts the old one back. The next `develop` version is tried. |
+| The login store (Coordination Redis) has lost data | The game stays closed until a person has [restored a backup](#backups). |
 | Anything else, or the server restarted in the middle | The game stays closed until a person has looked. |
 
-`https://dev.preview.firedevops.net:8443/server-status/status.json` shows the running commit, the last backup and `state`: `ok`, `starting`, `update-failed`, `needs-new-world` or `needs-a-person`. After dealing with the cause, run `playtest_server.py retry` as root. It also starts the game, which takes a few minutes.
+`https://dev.preview.firedevops.net:8443/server-status/status.json` shows the running commit, the last backup and `state`: `ok`, `starting`, `update-failed`, `needs-new-world`, `needs-restore` or `needs-a-person`. After dealing with the cause, run `playtest_server.py retry` as root. It also starts the game, which takes a few minutes.
+
+`needs-restore` means that Coordination Redis is empty or older than PostgreSQL, so nobody can play. The install tool also notices this when the game starts and before a backup. systemd then leaves the game stopped and the timer's service fails at each run. No new backup is made and no old one is deleted, here or in OneDrive. Restore the last good one.
 
 If browsers are refused for more than a minute while Telnet works, run `systemctl restart firemud-playtest`. That registers the game again, which lets browsers back in. It closes the game for a few minutes.
 

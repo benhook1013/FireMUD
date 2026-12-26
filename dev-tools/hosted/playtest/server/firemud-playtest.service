@@ -16,6 +16,8 @@ Environment=GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_
 ExecStart=/usr/bin/python3 /opt/firemud-playtest/playtest_server.py open
 Restart=always
 RestartSec=30
+# Coordination Redis has lost data. Only a restored backup helps, so another start would just repeat it.
+RestartPreventExitStatus=40
 KillMode=mixed
 TimeoutStopSec=90
 UMask=0077

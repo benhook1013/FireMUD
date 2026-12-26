@@ -51,6 +51,9 @@ _SIGNATURE = ".sig"
 
 # What the install tool's exit codes mean for `update`.
 UPDATED, FIXABLE, NEEDS_NEW_WORLD, ROLLED_BACK = 0, 1, 10, 20
+# Also from `backup` and `play`: Coordination Redis has lost data, so nobody can play until a backup is restored.
+# firemud-playtest.service names it too, so that systemd doesn't start the game again.
+LOST_DATA = 40
 
 
 class Stopped(RuntimeError):
@@ -293,7 +296,9 @@ class Server:
         code = self.tool(target / "checkout", "update", "--release", target / "release.json").returncode
         # The tool can also fail after the new version went in, so its own record decides which one runs.
         installed = self.installed_version(target / "checkout")
-        if installed == commit and code in (UPDATED, FIXABLE):
+        if code == LOST_DATA:
+            self.stop_for_restore()
+        elif installed == commit and code in (UPDATED, FIXABLE):
             self.use(commit)
             self.save(commit=commit, updatedAt=self.stamp(), waiting=None, changing=None, fixable=None,
                       fixableUntil=None, failed=None, starting="game-and-page")
@@ -322,11 +327,26 @@ class Server:
         """`starting` is saved with the end of a change and stays until this has worked, so the next tick tries again."""
         starting = self.state.get("starting")
         if not starting:
+            # Not before a start: after a restore, systemd still shows how the game ended before it.
+            self.notice_lost_data()
             return
-        run(["systemctl", "start", GAME_UNIT])
+        started = run(["systemctl", "start", GAME_UNIT], check=False)
+        if started.returncode:
+            self.notice_lost_data()
+        require(started.returncode == 0, f"systemctl failed ({started.returncode})")
         if starting == "game-and-page":
             run(["systemctl", "restart", WEB_UNIT])
         self.save(starting=None)
+
+    def notice_lost_data(self):
+        """The game's service has ended with the install tool's own exit code, and systemd leaves it stopped."""
+        shown = output(["systemctl", "show", "--property", "ActiveState,ExecMainStatus", GAME_UNIT]).splitlines()
+        if {"ActiveState=failed", f"ExecMainStatus={LOST_DATA}"} <= set(shown):
+            self.stop_for_restore()
+
+    def stop_for_restore(self):
+        self.save(blocked="needs-restore")
+        raise Stopped("Coordination Redis has lost data, so nobody can play; restore the last good backup")
 
     def discard_old_releases(self):
         """Keep what is installed and what is waiting. Only images that a release here named are removed."""
@@ -420,6 +440,8 @@ class Server:
         code = self.tool(self.current / "checkout", "backup", "--to", folder).returncode
         self.save(changing=None, starting="game")
         try:
+            if code == LOST_DATA:
+                self.stop_for_restore()
             self.start_services()
             require(code == 0, f"The backup ended with {code}")
             self.seal(stamp)

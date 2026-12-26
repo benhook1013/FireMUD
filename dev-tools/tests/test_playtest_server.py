@@ -77,6 +77,7 @@ class Tick(unittest.TestCase):
         self.clock = 1_800_000_000
         self.players, self.codes, self.calls = 0, {}, []
         self.remote, self.upload_works, self.broken = {}, True, None
+        self.game = "ActiveState=active\nExecMainStatus=0"
         self.secret, self.edge = self.make_certificate(), "".join(self.make_certificate(days=90))
         self.signed, self.built_from = True, None
         self.in_the_journal, self.goes_in = self.commits[0], None
@@ -153,9 +154,13 @@ class Tick(unittest.TestCase):
                 del self.remote[str(command[2]).rsplit("/", 1)[1]]
             else:
                 text = json.dumps([{"Name": key, "Size": size} for key, size in self.remote.items()])
+        elif command[1] == "show":
+            text = self.game
         else:
             self.calls.append(" ".join(map(str, command[:3])))
-            playtest.require(self.calls[-1] != self.broken, "systemctl failed (1)")
+            failed = self.calls[-1] == self.broken
+            playtest.require(not failed or options.get("check") is False, "systemctl failed (1)")
+            return subprocess.CompletedProcess(command, int(failed), text, "")
         return subprocess.CompletedProcess(command, 0, text, "")
 
     def tool(self, checkout, arguments):
@@ -372,6 +377,51 @@ class Tick(unittest.TestCase):
             self.server.tick()
         self.assertEqual([], self.calls)
         self.assertEqual("needs-a-person", self.status()["state"])
+
+    def test_lost_data_keeps_the_game_closed_and_every_backup_until_a_restore(self):
+        stamps = [f"202701{day:02}T000000Z" for day in range(1, 10)]
+        self.leave_sealed(*stamps)
+        self.server.save(backup=stamps[-1])
+        self.clock += 25 * 3600
+        lost = "ActiveState=failed\nExecMainStatus=40"
+
+        def from_update():
+            self.server.save(takenTime=self.clock)
+            self.publish(self.commits[1])
+            self.codes["update"] = 40
+
+        def from_backup():
+            self.codes["backup"] = 40
+
+        def from_the_running_game():
+            self.game = lost
+
+        def from_the_next_start():
+            self.server.save(starting="game", takenTime=self.clock)
+            self.broken = self.start
+            self.game = lost
+
+        for cause in (from_the_running_game, from_backup, from_the_next_start, from_update):
+            with self.subTest(cause=cause.__name__):
+                self.calls.clear()
+                cause()
+                for _ in range(2):  # The next run changes nothing either.
+                    with self.assertRaisesRegex(playtest.Stopped, "restore"):
+                        self.server.tick()
+                    self.assertEqual("needs-restore", self.status()["state"])
+                self.assertEqual(int(cause is from_the_next_start), self.calls.count(self.start))
+                self.assertEqual(stamps, [name[17:33] for name in self.server.sealed()])
+                self.codes.clear()
+                self.broken = None
+                self.server = self.new_server()
+                self.server.retry()  # systemd still shows the old end here.
+                self.game = "ActiveState=active\nExecMainStatus=0"
+                self.assertEqual("ok", self.status()["state"])
+                self.server.save(takenTime=0)
+
+    def test_the_service_and_the_server_agree_on_the_exit_code_for_lost_data(self):
+        unit = (SERVER / "firemud-playtest.service").read_text(encoding="utf-8")
+        self.assertIn(f"\nRestartPreventExitStatus={playtest.LOST_DATA}\n", unit)
 
     def test_refuses_a_release_that_is_not_newer_develop(self):
         self.publish(self.commits[1])
