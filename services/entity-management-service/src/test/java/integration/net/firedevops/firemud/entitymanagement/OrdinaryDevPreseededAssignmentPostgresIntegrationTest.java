@@ -145,14 +145,13 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
                     PreseededActorAssignmentCorePayload.newBuilder()
                         .setActorKind(
                             CanonicalGameplayRosterActorKind.CANONICAL_ROSTER_ACTOR_KIND_PLAYER)
-                        .setDisplayName("First Walker"))
+                        .setDisplayName("Ash"))
                 .build());
     intent =
         new PreseededActorAssignmentRequest(
             assignment,
             account,
-            new PreseededActorCorePayload(
-                PreseededActorCorePayload.ActorKind.PLAYER, "First Walker"),
+            new PreseededActorCorePayload(PreseededActorCorePayload.ActorKind.PLAYER, "Ash"),
             new PreseededActorAssignmentExpectedTarget(
                 tenant,
                 realm,
@@ -395,6 +394,30 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
                 "sha256:" + "0".repeat(64),
                 assignment))
         .isInstanceOf(DataAccessException.class);
+  }
+
+  @Test
+  void aSecondOrderOfTheWorldCannotTakeTheNameInAnyLetterCase() {
+    assign(ingress);
+    assertThatThrownBy(() -> orderForAnotherPlayer("aSH"))
+        .isInstanceOf(DataAccessException.class)
+        .hasMessageContaining("ux_entity_ordinary_dev_assignment_name");
+    assertThat(orderForAnotherPlayer("Bryn")).isEqualTo(1);
+  }
+
+  /** Only the stored order; the assignment itself has its own proof above. */
+  private int orderForAnotherPlayer(String name) {
+    return jdbc.update(
+        """
+        INSERT INTO entity_preseeded_actor_assignment_operations
+        SELECT (jsonb_populate_record(first, jsonb_build_object(
+            'assignment_uuid', gen_random_uuid(), 'account_uuid', gen_random_uuid(),
+            'display_name', ?::text, 'status', 'PENDING', 'character_uuid', NULL,
+            'completed_at', NULL))).*
+        FROM entity_preseeded_actor_assignment_operations first WHERE assignment_uuid = ?
+        """,
+        name,
+        assignment);
   }
 
   @Test

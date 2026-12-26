@@ -100,6 +100,13 @@ class AccountDevOperatorAssignmentPostgresIntegrationTest {
               assignment.canonical(),
               assignment.request().toByteArray());
       assertThat(held.outcome()).isEqualTo(DevOperatorCustody.Outcome.HELD);
+      // An undecided order keeps its name in any letter case.
+      join(f, action.targetAccountId());
+      requireAssignable(owner, action, "Bryn");
+      for (String taken : List.of("Ash", "aSH")) {
+        assertThatThrownBy(() -> requireAssignable(owner, action, taken))
+            .isInstanceOf(AccountDevOperatorAuthority.NameTaken.class);
+      }
 
       // A current order is never sent for a decision.
       settleExpired(owner, action);
@@ -132,6 +139,7 @@ class AccountDevOperatorAssignmentPostgresIntegrationTest {
       assertThat(entity.decisions).isEqualTo(decisions);
       assertThatThrownBy(() -> find(owner, action))
           .isInstanceOf(AccountDevOperatorAuthority.AssignmentNotApplied.class);
+      requireAssignable(owner, action, "Ash");
       assertThat(f.tx(f::changeRoleToAdmin).getRole()).isEqualTo("admin");
     }
   }
@@ -151,7 +159,7 @@ class AccountDevOperatorAssignmentPostgresIntegrationTest {
       }
       join(f, player);
       DevOperatorInvocationFixture.asOperator(() -> {
-        owner.requireEligiblePlayer(f.tenant, player);
+        owner.requireAssignable(f.tenant, player, "Ash");
         return null;
       });
       assertNotEligible(owner, UUID.randomUUID(), player);
@@ -180,16 +188,24 @@ class AccountDevOperatorAssignmentPostgresIntegrationTest {
                   player));
       assertNotEligible(owner, f.tenant, player);
       // The operator certificate is needed even for this read.
-      assertThatThrownBy(() -> owner.requireEligiblePlayer(f.tenant, player))
+      assertThatThrownBy(() -> owner.requireAssignable(f.tenant, player, "Ash"))
           .isInstanceOf(IllegalStateException.class);
     }
+  }
+
+  private static void requireAssignable(
+      AccountDevOperatorAuthority owner, DevOperatorAction action, String name) {
+    DevOperatorInvocationFixture.asOperator(() -> {
+      owner.requireAssignable(action.tenantId(), action.targetAccountId(), name);
+      return null;
+    });
   }
 
   private static void assertNotEligible(
       AccountDevOperatorAuthority owner, UUID tenant, UUID player) {
     assertThatThrownBy(() ->
             DevOperatorInvocationFixture.asOperator(() -> {
-              owner.requireEligiblePlayer(tenant, player);
+              owner.requireAssignable(tenant, player, "Ash");
               return null;
             }))
         .isInstanceOf(AccountDevOperatorAuthority.PlayerNotEligible.class);
@@ -374,7 +390,7 @@ class AccountDevOperatorAssignmentPostgresIntegrationTest {
                     PreseededActorAssignmentCorePayload.newBuilder()
                         .setActorKind(
                             CanonicalGameplayRosterActorKind.CANONICAL_ROSTER_ACTOR_KIND_PLAYER)
-                        .setDisplayName("First Walker"))
+                        .setDisplayName("Ash"))
                 .build());
     return new Assignment(
         new DevOperatorAction(

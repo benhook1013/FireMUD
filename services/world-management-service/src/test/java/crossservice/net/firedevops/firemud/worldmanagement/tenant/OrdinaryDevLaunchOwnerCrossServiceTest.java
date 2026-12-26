@@ -1,6 +1,7 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
 import static net.firedevops.firemud.worldmanagement.tenant.OrdinaryFirstWalkCluster.Ordered.ASSIGNED;
+import static net.firedevops.firemud.worldmanagement.tenant.OrdinaryFirstWalkCluster.Ordered.NAME_TAKEN;
 import static net.firedevops.firemud.worldmanagement.tenant.OrdinaryFirstWalkCluster.Ordered.PLAYER_NOT_ELIGIBLE;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.completeBinding;
 import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.controlledSource;
@@ -510,13 +511,14 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         var order = UUID.randomUUID();
         // The creator can never play, and nobody else can before JOIN. Neither uses the order up.
         for (var refused : List.of(cluster.accounts().creator(), first)) {
-          assertThat(cluster.assign(order, refused.accountId())).isEqualTo(PLAYER_NOT_ELIGIBLE);
+          assertThat(cluster.assign(order, refused.accountId(), "Ash"))
+              .isEqualTo(PLAYER_NOT_ELIGIBLE);
         }
         String world;
         try (var player = cluster.connect()) {
           world = signIn(player, first);
           assertThat(player.type("JOIN " + world)).startsWith("OK");
-          assertThat(cluster.assign(order, first.accountId())).isEqualTo(ASSIGNED);
+          assertThat(cluster.assign(order, first.accountId(), "Ash")).isEqualTo(ASSIGNED);
           assertThat(player.type("PLAY " + world)).startsWith("OK");
           assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
           assertThat(player.type("MOVE NORTH")).startsWith("ERROR").contains("MOVE_NOT_APPLIED");
@@ -533,13 +535,13 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           assertThat(returning.type("PLAY " + world)).startsWith("OK");
           assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
           var second = cluster.accounts().player(PASSWORD);
-          try (var other = playing(cluster, second, world, true)) {
+          try (var other = playing(cluster, second, world, "Bryn")) {
             assertThat(other.type("LOOK")).contains(FIRST_ROOM);
             assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
           }
           assertThat(returning.type("LOGOUT")).startsWith("OK");
         }
-        try (var returning = playing(cluster, first, world, false)) {
+        try (var returning = playing(cluster, first, world, null)) {
           assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
         }
       }
@@ -567,7 +569,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         try (var browser = cluster.browser(account, PASSWORD)) {
           world = browser.world();
           browser.join();
-          assertThat(cluster.assign(UUID.randomUUID(), account.accountId())).isEqualTo(ASSIGNED);
+          assertThat(cluster.assign(UUID.randomUUID(), account.accountId(), "Ash"))
+              .isEqualTo(ASSIGNED);
           var cookie = browser.connectCookie();
           try (var player = browser.open(cookie)) {
             // At once, because a token that has also expired is refused as expired.
@@ -582,7 +585,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             assertThat(player.type("LOGOUT")).startsWith("OK");
           }
         }
-        try (var telnet = playing(cluster, account, world, false)) {
+        try (var telnet = playing(cluster, account, world, null)) {
           assertThat(telnet.type("LOOK")).contains(SECOND_ROOM);
         }
       }
@@ -593,7 +596,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    * Signs in and plays again until the region has passed from the stopped process to the new one.
    */
   private static OrdinaryFirstWalkCluster.Connection playing(
-      OrdinaryFirstWalkCluster cluster, Player account, String world, boolean needsCharacter)
+      OrdinaryFirstWalkCluster cluster, Player account, String world, String newCharacter)
       throws Exception {
     long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
     while (true) {
@@ -602,9 +605,12 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       try {
         signIn(player, account);
         assertThat(player.type("JOIN " + world)).startsWith("OK");
-        if (needsCharacter) {
-          assertThat(cluster.assign(UUID.randomUUID(), account.accountId())).isEqualTo(ASSIGNED);
-          needsCharacter = false;
+        if (newCharacter != null) {
+          var order = UUID.randomUUID();
+          // The first player's name is taken however it is written; that doesn't use the order up.
+          assertThat(cluster.assign(order, account.accountId(), "aSH")).isEqualTo(NAME_TAKEN);
+          assertThat(cluster.assign(order, account.accountId(), newCharacter)).isEqualTo(ASSIGNED);
+          newCharacter = null;
         }
         answer = player.type("PLAY " + world);
         if (answer.startsWith("OK")) return player;

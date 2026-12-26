@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service.session;
 
+import com.google.protobuf.InvalidProtocolBufferException;
 import java.time.Clock;
 import java.util.Arrays;
 import java.util.List;
@@ -20,6 +21,7 @@ import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.PreseededAssignmentOperationCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
+import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorRequest;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.slf4j.Logger;
@@ -71,6 +73,11 @@ final class AccountDevOperatorAuthority {
 
   /** Nothing was ordered. The same operation may be ordered again once the player has joined. */
   static final class PlayerNotEligible extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+  }
+
+  /** Nothing was ordered. The same operation may be ordered again with another name. */
+  static final class NameTaken extends RuntimeException {
     private static final long serialVersionUID = 1L;
   }
 
@@ -180,6 +187,8 @@ final class AccountDevOperatorAuthority {
           fences.requirePublicationAdmission(sources);
           if (firstWalkBirth != null) {
             requireEligiblePlayerInTransaction(action.tenantId(), action.targetAccountId());
+            // The creator's source locks above put every order of this world in one line.
+            requireFreeNameInTransaction(action.tenantId(), displayName(wire));
           }
           byte[] authority = current.source().evidence();
           long now = clock.millis();
@@ -342,11 +351,41 @@ final class AccountDevOperatorAuthority {
     return receipt;
   }
 
-  /** Definitely refuses a player who has not joined this world or may not play in it. */
-  void requireEligiblePlayer(UUID tenant, UUID player) {
+  /**
+   * Definitely refuses a player who has not joined this world or may not play in it, and a name
+   * that another character of this world has.
+   */
+  void requireAssignable(UUID tenant, UUID player, String name) {
     outsideSql();
     AccountDevOperatorInvocation.requireCurrent();
-    transactions.executeWithoutResult(status -> requireEligiblePlayerInTransaction(tenant, player));
+    transactions.executeWithoutResult(status -> {
+      requireEligiblePlayerInTransaction(tenant, player);
+      requireFreeNameInTransaction(tenant, name);
+    });
+  }
+
+  /** An undecided order keeps its name, because Entity may still create that character. */
+  private void requireFreeNameInTransaction(UUID tenant, String name) {
+    for (byte[] order :
+        dsl.fetch(
+                """
+                SELECT operation.owner_request FROM account_dev_operator_operations operation
+                LEFT JOIN account_dev_operator_settlements settled USING (operator_operation_id)
+                WHERE operation.kind = 'ASSIGN_PRESEEDED' AND operation.tenant_uuid = ?
+                  AND settled.outcome IS DISTINCT FROM 'NOT_APPLIED'
+                """,
+                tenant)
+            .getValues("owner_request", byte[].class)) {
+      if (displayName(order).equalsIgnoreCase(name)) throw new NameTaken();
+    }
+  }
+
+  private static String displayName(byte[] assignment) {
+    try {
+      return AssignPreseededActorRequest.parseFrom(assignment).getCorePayload().getDisplayName();
+    } catch (InvalidProtocolBufferException malformed) {
+      throw new IllegalStateException("Retained assignment order is unreadable", malformed);
+    }
   }
 
   /** The decision Entity asks of Account's staging owner again before it assigns anything. */

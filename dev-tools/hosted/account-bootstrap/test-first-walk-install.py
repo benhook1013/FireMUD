@@ -1283,8 +1283,8 @@ class FakeServiceOperators(FakeOperators):
         self.browser_open = True
         return self._event("open browser", {"open": True, "fence": 4, "quarantineUntil": 1})
 
-    def assign_character(self, person, account):
-        assert account == {"player": E, "second-player": A}[person]
+    def assign_character(self, person, account, name):
+        assert (account, name) == {"player": (E, "Ash"), "second-player": (A, "Bryn")}[person]
         if self.refuse_players:
             self.refuse_players = False
             raise owners.PlayerNotEligible("not joined")
@@ -1419,7 +1419,7 @@ class InstallOrderTest(unittest.TestCase):
             (self.folder / name).write_text(content)
         chosen = argparse.Namespace(**{
             "accept_creator_terms": True, "new_launch": False, "creator_terms": self.folder / "operator-terms.json",
-            "creator_terms_document": self.folder / "operator-terms.txt", **options})
+            "creator_terms_document": self.folder / "operator-terms.txt", "characters": ["Ash", "Bryn"], **options})
         self.tool = installer.FirstWalkInstall(self.folder, chosen, sleep=self.sleeps.append, out=lambda _line: None)
         self.tool.keys = shared_keys()
         with patch.object(installer.FirstWalkInstall, "bind", lambda tool: self.bind(tool)):
@@ -1639,7 +1639,7 @@ class InstallOrderTest(unittest.TestCase):
         self.assertEqual(shown, [b"Your terms."])
         self.assertNotIn("accept terms", self.events)
         self.events.clear()
-        self.run_tool(creator_terms=None, creator_terms_document=None)
+        self.run_tool(creator_terms=None, creator_terms_document=None, characters=None)
         self.assertEqual(self.events, FULL_ORDER[FULL_ORDER.index("read terms"):])
 
     def test_a_tenant_can_never_be_discarded(self):
@@ -2142,6 +2142,24 @@ class CoordinationTest(unittest.TestCase):
             self.refresh()
 
 
+class CharacterNamesTest(unittest.TestCase):
+    def test_two_different_names_that_others_can_type(self):
+        self.assertLess(installer.STEPS.index("characters"), installer.STEPS.index("cluster"))
+        self.assertEqual(installer.character_names(["Ash", "Bryn"]), {"player": "Ash", "second-player": "Bryn"})
+        for names, message in ((None, "--characters"), (["Ash", "aSH"], "own name"), (["Ash", "First Walker"], "one word"),
+                               (["Ash", "Me"], "one word"), (["A", "Bryn"], "one word"), (["Ash\n", "Bryn"], "one word"),
+                               (["Ash", "Brÿn"], "one word")):
+            with self.subTest(names), self.assertRaisesRegex(RuntimeError, message):
+                installer.character_names(names)
+
+    def test_account_refuses_the_same_words(self):
+        rule = (layout.REPO / "services/account-service/src/main/java/net/firedevops/firemud/accountservice/service/session/"
+                "AccountDevFirstWalkAssignmentOwner.java").read_text(encoding="utf-8")
+        self.assertIn('"[A-Za-z]{2,20}"', rule)
+        words = re.search(r"RESERVED =\s*Set\.of\(([^)]*)\)", rule).group(1)
+        self.assertEqual(set(re.findall(r"[a-z]+", words)), installer._RESERVED_NAMES)
+
+
 class CreatorTermsTest(unittest.TestCase):
     def test_wording_comes_only_from_the_operator(self):
         folder = private_temporary(self)
@@ -2207,7 +2225,7 @@ class OperatorCallsTest(unittest.TestCase):
         return wire.message((1, 1), (2, self.journal.operation("assignment-player")), (3, outcome), (4, b"r"), (5, SHA))
 
     def assign(self):
-        return self.operators.assign_character("player", E)
+        return self.operators.assign_character("player", E, "Ash")
 
     def sign_ins(self):
         """The request and context IDs of every phase call."""
@@ -2287,7 +2305,7 @@ class OperatorCallsTest(unittest.TestCase):
             (17669, "ReadPreseededReceipt")])
         # The creator signs in; the player is only named.
         order = wire.fields(self.calls[1][2], {1: ("v", int), **{n: (n, str) for n in (2, 3, 4, 5, 6)}})
-        self.assertEqual((order[4], order[5], order[6]), (layout.PEOPLE["creator"][1], "secret of creator", E))
+        self.assertEqual((order[3], order[4], order[5], order[6]), ("Ash", layout.PEOPLE["creator"][1], "secret of creator", E))
         self.replies, self.calls[:] = [self.answer("COMMITTED")], []
         self.assign()
         self.assertEqual([row[1] for row in self.calls], ["ReadPreseededReceipt"])
@@ -2309,10 +2327,18 @@ class OperatorCallsTest(unittest.TestCase):
         self.assertRaises(owners.PlayerNotEligible, self.assign)
         self.assertEqual(self.journal.operation("assignment-player"), operation)
         for unclear in (wire.message((1, 1), (2, operation)), wire.message(*refusal, (3, "HELD")),
-                        wire.message((1, 1), (2, operation), (6, 2))):
+                        wire.message((1, 1), (2, operation), (6, 3))):
             self.replies = [state.OutcomeUnknown("unsettled"), unclear]
             self.assertRaises(state.OutcomeUnknown, self.assign)
         self.assertEqual({row[1] for row in self.calls}, {"ReadPreseededReceipt", "AssignPreseeded"})
+
+    def test_a_taken_name_ordered_nothing(self):
+        operation = self.journal.operation("assignment-player")
+        self.replies = [state.OutcomeUnknown("unsettled"), wire.message((1, 1), (2, operation), (6, 2))]
+        with self.assertRaisesRegex(RuntimeError, "already has that name") as refused:
+            self.assign()
+        self.assertNotIsInstance(refused.exception, state.OutcomeUnknown)
+        self.assertEqual(self.journal.operation("assignment-player"), operation)
 
     def test_a_draft_reply_is_a_receipt_a_final_refusal_or_unknown(self):
         self.replies = [wire.message((1, 1), (2, b"receipt")), wire.message((1, 1), (3, 1))]

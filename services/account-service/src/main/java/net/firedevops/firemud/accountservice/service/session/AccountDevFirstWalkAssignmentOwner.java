@@ -4,8 +4,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
@@ -29,8 +31,10 @@ import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpect
  * world receives it.
  */
 final class AccountDevFirstWalkAssignmentOwner {
-  static final String CHOICE = "FIRST_WALK_ACTOR";
-  static final String DISPLAY = "First Walker";
+  /** Words that a command could read as somebody other than one named character. */
+  private static final Set<String> RESERVED =
+      Set.of("all", "everyone", "here", "me", "nobody", "self", "someone", "you");
+
   private final AccountDevOperatorAuthority operator;
   private final AccountHostedTermsService terms;
   private final CanonicalGameplayAdmissionDecisionReadClient published;
@@ -54,13 +58,24 @@ final class AccountDevFirstWalkAssignmentOwner {
       Optional<PreseededAssignmentOperationCodec.Result> existing) {}
 
   /**
-   * Refuses an ineligible player before the creator signs in, so the same operation can be ordered
-   * again after that player's JOIN. An order Account already holds or settled is answered from its
-   * own stored request: only a new order needs the realm to be open now.
+   * One word that is safe to show and that any player can type to reach this character. Letter case
+   * is kept for display and never tells two characters apart.
    */
-  Prepared prepare(UUID operation, UUID player, String choice) {
+  static boolean validName(String name) {
+    return name != null
+        && name.matches("[A-Za-z]{2,20}")
+        && !RESERVED.contains(name.toLowerCase(Locale.ROOT));
+  }
+
+  /**
+   * Refuses an ineligible player or a taken name before the creator signs in, so the same operation
+   * can be ordered again after that player's JOIN or with another name. An order Account already
+   * holds or settled is answered from its own stored request: only a new order needs the realm to
+   * be open now.
+   */
+  Prepared prepare(UUID operation, UUID player, String name) {
     AccountDevOperatorInvocation.requireCurrent();
-    if (!CHOICE.equals(choice)
+    if (!validName(name)
         || operation == null
         || operation.equals(new UUID(0, 0))
         || player == null
@@ -74,7 +89,7 @@ final class AccountDevFirstWalkAssignmentOwner {
     if (player.equals(original.actorAccountId())) {
       throw new AccountDevOperatorAuthority.PlayerNotEligible();
     }
-    if (retained.isEmpty()) operator.requireEligiblePlayer(tenant, player);
+    if (retained.isEmpty()) operator.requireAssignable(tenant, player, name);
     UUID assignment = stable(birth, player, operation, "assignment");
     if (operation.equals(original.operatorOperationId())
         || operation.equals(original.targetOperationId())
@@ -82,7 +97,8 @@ final class AccountDevFirstWalkAssignmentOwner {
     if (retained.isPresent()) {
       var request = retained.get().request();
       var action = action(birth, operation, assignment, player, request);
-      if (!retained.get().action().equals(action)) throw unavailable();
+      if (!retained.get().action().equals(action)
+          || !name.equals(request.getCorePayload().getDisplayName())) throw unavailable();
       return new Prepared(birth, action, request, retained);
     }
     var targets =
@@ -150,7 +166,7 @@ final class AccountDevFirstWalkAssignmentOwner {
                     PreseededActorAssignmentCorePayload.newBuilder()
                         .setActorKind(
                             CanonicalGameplayRosterActorKind.CANONICAL_ROSTER_ACTOR_KIND_PLAYER)
-                        .setDisplayName(DISPLAY))
+                        .setDisplayName(name))
                 .build());
     return new Prepared(
         birth, action(birth, operation, assignment, player, request), request, Optional.empty());
@@ -193,7 +209,9 @@ final class AccountDevFirstWalkAssignmentOwner {
 
   private Prepared again(Prepared before) {
     return prepare(
-        before.action().operatorOperationId(), before.action().targetAccountId(), CHOICE);
+        before.action().operatorOperationId(),
+        before.action().targetAccountId(),
+        before.request().getCorePayload().getDisplayName());
   }
 
   PreseededAssignmentOperationCodec.Result claimOrRead(String jwt, Prepared before) {
@@ -216,14 +234,16 @@ final class AccountDevFirstWalkAssignmentOwner {
   PreseededAssignmentOperationCodec.Result readCommitted(UUID operation) {
     // Exact operator mTLS and this install's unique actual birth and creator are rechecked by
     // prepare; never issue a human primary or extend source custody.
-    // The receiving player comes only from the retained order.
-    var player =
+    // The receiving player and the name come only from the retained order.
+    var order =
         operator
             .findFirstWalkAssignment(operation)
-            .orElseThrow(AccountDevFirstWalkAssignmentOwner::unavailable)
-            .action()
-            .targetAccountId();
-    var prepared = prepare(operation, player, CHOICE);
+            .orElseThrow(AccountDevFirstWalkAssignmentOwner::unavailable);
+    var prepared =
+        prepare(
+            operation,
+            order.action().targetAccountId(),
+            order.request().getCorePayload().getDisplayName());
     return prepared
         .existing()
         .filter(result -> result.outcome() == DevOperatorCustody.Outcome.COMMITTED)
