@@ -10,6 +10,15 @@ The former `automation:tick:*` staging path is retired and is not a current Redi
 
 The Account-owned `session:connect-token:*` issuance-result projection/cache is an authority reconciliation, not a new participation decision. Accepted [ADR 0029](./adr-0029-single-use-gameplay-connect-token-carriage.md) explicitly names this Account-owned cache in its reviewed connect-token contract (human review completed 2026-07-19, revised, review source `EDGE-04`). The Account ownership list below therefore makes that already accepted boundary explicit alongside `session:auth:*`; it does not broaden non-owner participation or supersede ADR 0029.
 
+## Revision of 26 December 2026
+
+The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.
+
+- Waiting gameplay commands are held only in Game Session's PostgreSQL tables. The saved command is the queue entry. There is no `tick:{tenantRegionTag}:queue:*` copy, and no pending copy of a running tick.
+- Game Session still owns the remaining gameplay families, among them the region lease and wake-up hints. A hint only saves time: the scheduler finds due work in PostgreSQL without it.
+- Automation still hands over gameplay work only through Game Session's enqueue API with a durable `automationDispatchId`. Game Session saves that work in PostgreSQL instead of writing it to a Redis queue.
+- Ownership and participation rules for every other family are unchanged.
+
 ## Context
 
 Coordination Redis contains correctness-sensitive runtime state (ticks, leases, timers, session bindings, and related coordination metadata). Allowing broad ad hoc writes from many services increases coupling, makes incident recovery harder, and weakens enforceability of key schema and reset semantics.
@@ -36,7 +45,7 @@ Owner-managed bridge contracts are the only approved exception to “write only 
   - Non-owner services do not mutate either family directly; Game Session exposes approved helpers/APIs for the two-phase binding flow.
 - Game Session owns the gameplay-equivalent automation enqueue contract:
   - Automation & Scripting may declare due work and call the enqueue API with a durable `automationDispatchId`.
-  - Only Game Session may translate that request into `tick:{tenantRegionTag}:queue:*` mutations.
+  - Only Game Session may turn that request into a saved command.
   - Durable dedupe for the automation handoff is part of the contract, not an implementation detail left to Redis queue contents.
 
 Non-owner services must not:
