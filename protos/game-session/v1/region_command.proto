@@ -45,7 +45,7 @@ message ForwardedCommandGroup {
   repeated ForwardedCommand commands = 1;
 }
 
-// Route notices to the original connection. Advance to max(current, broken + 1).
+// Route path breaks to the current holder. Advance to max(current, broken + 1).
 message BrokenPathNotice {
   CommandHolder holder = 1;
   int64 broken_path = 2;
@@ -58,14 +58,16 @@ message CommandHolder {
   int64 front_end_generation = 3;
 }
 
-// Stored in gs_tick_notice. Each transaction groups terminal results by
+// Stored in gs_tick_notice. Group terminal results and path breaks by
 // region and recipient. Delivery needs no history lookup.
 message TickNoticePayload {
   repeated CommandNoticeEntry entries = 1;
 }
 
 message CommandNoticeEntry {
-  string command_id = 1;
+  // Omit only for a path break with no answer for the current holder.
+  // Such an entry carries just holder and broken_path.
+  optional string command_id = 1;
   // Required for CONNECTION and absent for SERVICE.
   CommandHolder holder = 2;
   // Terminal CommandTransitions.State name. Applied steps require a version.

@@ -42,7 +42,7 @@ Current live substrate to keep in mind while reading:
 
 ## Proposed regional command contract
 
-This is a contract for a proposed replacement. No handler, migration, scheduler or player path uses it yet. The accepted design elsewhere on this page still applies. Removing the Redis waiting and pending copies affects ADRs 0009, 0052, 0058, 0065 and 0071. Giving typed order precedence over priority for place-dependent commands also affects ADR 0065. Having Game Session dispatch MOVE directly to World affects ADR 0056. These changes await approval.
+The regional command design was approved on 26 December 2026. The existing player path remains in use until cutover. Removing the Redis waiting and pending copies affects ADRs 0009, 0052, 0058, 0065 and 0071. A place-dependent command is eligible only once the ones typed before it are done. ADR 0065 still orders eligible commands. Having Game Session dispatch MOVE directly to World affects ADR 0056.
 
 | Owner | Contract |
 | --- | --- |
@@ -82,7 +82,7 @@ On region handoff ask the governing connection holder about waiting commands. It
 
 Only steps are paced. Use the greater of the next tick and the actor's last successful step tick plus the game delay rounded up to whole ticks. Re-evaluate waiting steps at finish. A step at tick 10 with a one-second delay and 250 ms ticks allows the next step at tick 14, even if the queue was empty in between.
 
-A failed step, damage or combat start breaks the affected path. In the same transaction (finish for a step), write `broken_path = greatest(broken_path, failed_path)` under the actor lock, drop waiting place-dependent commands on the failed path and lower paths, and notify the player. Refuse later arrivals on broken paths. A notice for path n advances the connection to the greater of its current path and n + 1. A step back increments the path at typing, consumes the actor's turn and drops only lower waiting paths on acceptance. Refusing the step back breaks its own path without dropping older waiting work. Never cancel sealed work this way.
+A failed step, damage or combat start breaks the affected path. In the same transaction (finish for a step), write `broken_path = greatest(broken_path, failed_path)` under the actor lock, drop waiting place-dependent commands on the failed path and lower paths, and write the broken path for the current holder as described under [delivery](#delivering-results-and-path-breaks). Refuse later arrivals on broken paths. A notice for path n advances the connection to the greater of its current path and n + 1. A step back increments the path at typing, consumes the actor's turn and drops only lower waiting paths on acceptance. Refusing the step back breaks its own path without dropping older waiting work. Never cancel sealed work this way.
 
 ### Commands without a player session
 
@@ -94,7 +94,7 @@ Use the same eligibility query for pick and idle. For each actor take the first 
 
 Every producer of due work first takes the shared region lock. For idle, lock free due regions and recheck eligibility in a second statement with a fresh view. Require the current lease, matching owner, active state, immediate next tick and no open batch. If nothing is eligible advance only the clock. Retry busy regions within milliseconds.
 
-The region's `(region_epoch, last_tick)` is the latest committed progress. Every tick through that number has committed. Update it in the idle transaction and return the regions and ticks advanced. Paused and stalled regions stand still. Reserve `gs_tick_notice` for answers.
+The region's `(region_epoch, last_tick)` is the latest committed progress. Every tick through that number has committed. Update it in the idle transaction and return the regions and ticks advanced. Paused and stalled regions stand still. Use `gs_tick_notice` only for command answers and path breaks.
 
 With timers, each owner will send the latest progress for many regions in one call about once a second and immediately after takeover or reconnect. Skipped numbers are normal. The next send replaces a lost one.
 
@@ -110,12 +110,18 @@ Revalidate the Redis lease after installing the fence and before every send. If 
 
 Finish requires the current writer, this exact open batch in the same epoch and the immediately preceding committed tick. Join the matching World answers with the stored local refusals in ordinal order. Commit all results, command and actor updates, service work ticks, region watermarks, closed batch and tick notice together. Every terminal transition deletes the working row and inserts one immutable history row in that same transaction. Retain identity, fingerprint, effect, tick, batch, ordinal, completion time and result. Discard the request and scheduling fields. Keep requests and manifest immutable until finish. Clear the finished manifest and retain its digest on the batch header until the next seal replaces that header. History carries no session, generation, server or path.
 
-When a transaction ends commands with output due, insert one `gs_tick_notice` per recipient in a single statement. This covers finish, session end where output remains allowed, a path break, group replacement and epoch change. Each UUIDv7 notice records scope, region, epoch, optional tick, recipient kind and name, creation time and a serialized `TickNoticePayload`. Each entry carries the command ID, terminal state, reason, new location version and destination room for an applied move, and any broken path. Delivery needs no history lookup and never prevents dropping a piece.
-
-- For `CONNECTION`, address the original connection server. Each entry includes the original session and both generations. The receiver checks the binding, ignores IDs it has already answered and takes the greatest broken path. Retry until the server confirms delivery or every remaining holder is proven gone or superseded, then delete the notice.
-- For `SERVICE`, entries omit the holder. Delete the notice only on confirmation by the recipient.
-
 The region keeps `last_finished_batch_id` across idle ticks and the next seal. For a repeated finish, read the actual terminal results in order by tenant, instance, region, epoch, tick and batch ID. Require the complete original membership and ordinals before returning the stored outcome. The last ID alone cannot prove the answers. Never write twice, touch the next batch, or manufacture success if evidence is missing. A repeated finish creates no notices and reconstructs no addresses. Later status requests by command ID read the stored result. Keep all pieces needed for outstanding recovery. Outside the retention promise missing results are unknown.
+
+### Delivering results and path breaks
+
+In the transaction that ends commands with output due or breaks a path, insert one `gs_tick_notice` per recipient in a single statement. This covers finish, session end where output remains allowed, a path break, group replacement and epoch change. Each UUIDv7 notice records scope, region, epoch, optional tick, recipient kind and name, creation time and a serialized `TickNoticePayload`. Delivery needs no history lookup and never prevents dropping a piece.
+
+A command answer carries the command ID, terminal state, reason and, for an applied move, the new location version and destination room. Send a player's answer to its original connection server, session and generations. Never redirect the answer to a successor.
+
+Every transaction that breaks a path also writes the broken path for the holder on the locked session row, even after transfer or when damage breaks a path with nothing waiting. Include it in an answer for that holder if there is one. Otherwise write a `CONNECTION` entry with only the current holder and broken path. Omit the command ID. For example, if NORTH from the old connection hits a wall after reconnect, the new connection advances its path without receiving NORTH's reply.
+
+- For `CONNECTION`, check the addressed session and both generations. Apply the greatest broken path even on a repeated delivery. Answer only a command ID that has not already been answered. An entry without an ID only advances the path. Retry until the server confirms delivery or every remaining holder is proven gone or superseded, then delete the notice.
+- For `SERVICE`, entries omit the holder. Delete the notice only on confirmation by the recipient.
 
 ### Ownership, settlement and retention
 

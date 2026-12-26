@@ -91,7 +91,19 @@ public final class CommandTransitions {
     SERVICE;
 
     public boolean accepts(CommandNoticeEntry entry) {
-      return entry.hasHolder() == (this == CONNECTION);
+      if (entry.hasHolder() != (this == CONNECTION)) {
+        return false;
+      }
+      if (entry.hasCommandId()) {
+        return CommandIntake.isV7(entry.getCommandId());
+      }
+      return this == CONNECTION
+          && entry.hasBrokenPath()
+          && entry.getBrokenPath() > 0
+          && entry.getState().isEmpty()
+          && entry.getReason().isEmpty()
+          && !entry.hasResultVersion()
+          && !entry.hasRoomInstanceId();
     }
 
     public boolean canDelete(boolean confirmed, boolean allRemainingHoldersGoneOrSuperseded) {
@@ -99,10 +111,21 @@ public final class CommandTransitions {
     }
   }
 
-  /** The receiver has verified the notice scope and server. Path breaks use recordBreak. */
+  /** After verifying the scope and server, process breaks independently of answer deduplication. */
+  public static long pathAfterNotice(CommandNoticeEntry entry, CommandHolder current, long path) {
+    return entry.hasBrokenPath()
+            && NoticeRecipient.CONNECTION.accepts(entry)
+            && entry.getHolder().equals(current)
+        ? resumedPath(path, entry.getBrokenPath())
+        : path;
+  }
+
   public static boolean shouldAnswer(
       CommandNoticeEntry entry, CommandHolder current, boolean alreadyAnswered) {
-    return !alreadyAnswered && entry.hasHolder() && entry.getHolder().equals(current);
+    return !alreadyAnswered
+        && entry.hasCommandId()
+        && NoticeRecipient.CONNECTION.accepts(entry)
+        && entry.getHolder().equals(current);
   }
 
   public static long recordBreak(long stored, long failedPath) {

@@ -831,6 +831,43 @@ class RegionCommandContractTest {
   }
 
   @Test
+  void aBreakReachesTheCurrentHolderWithoutRedirectingTheOldAnswer()
+      throws com.google.protobuf.InvalidProtocolBufferException {
+    var failed =
+        CommandNoticeEntry.newBuilder()
+            .setCommandId(NORTH.getCommandId())
+            .setHolder(HOLDER_A)
+            .setState(State.REFUSED.name())
+            .setReason("WALL")
+            .setBrokenPath(1)
+            .build();
+    var advance =
+        CommandNoticeEntry.parseFrom(
+            CommandNoticeEntry.newBuilder()
+                .setHolder(HOLDER_B)
+                .setBrokenPath(1)
+                .build()
+                .toByteArray());
+    assertFalse(advance.hasCommandId());
+    assertTrue(CommandTransitions.NoticeRecipient.CONNECTION.accepts(advance));
+    assertFalse(
+        CommandTransitions.NoticeRecipient.SERVICE.accepts(
+            advance.toBuilder().clearHolder().build()));
+    assertFalse(
+        CommandTransitions.NoticeRecipient.CONNECTION.accepts(
+            advance.toBuilder().clearBrokenPath().build()));
+    assertFalse(
+        CommandTransitions.NoticeRecipient.CONNECTION.accepts(
+            advance.toBuilder().setState(State.REFUSED.name()).build()));
+    assertFalse(CommandTransitions.shouldAnswer(failed, HOLDER_B, false));
+    assertFalse(CommandTransitions.shouldAnswer(advance, HOLDER_B, false));
+    assertEquals(1, CommandTransitions.pathAfterNotice(failed, HOLDER_B, 1));
+    assertEquals(2, CommandTransitions.pathAfterNotice(advance, HOLDER_B, 1));
+    assertEquals(2, CommandTransitions.pathAfterNotice(advance, HOLDER_B, 2));
+    assertEquals(3, CommandTransitions.pathAfterNotice(advance, HOLDER_B, 3));
+  }
+
+  @Test
   void aNoticeSurvivesTransferWithoutRedirectingOrRepeatingAnAnswer()
       throws com.google.protobuf.InvalidProtocolBufferException {
     var failed =
