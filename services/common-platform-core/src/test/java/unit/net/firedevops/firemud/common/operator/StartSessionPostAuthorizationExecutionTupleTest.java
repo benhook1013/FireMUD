@@ -156,6 +156,56 @@ class StartSessionPostAuthorizationExecutionTupleTest {
     }
   }
 
+  @Test
+  void launchVersionAcceptsOnlyTheExactPlayableDevGameSessionOperation() throws Exception {
+    UUID operation = RESERVATION_OWNER;
+    String requestId = "first-walk-launch-" + operation;
+    var pre = preTuple(requestId, "playable-dev");
+    var launch =
+        StartSessionPostAuthorizationExecutionTuple.createFirstWalkLaunch(
+            pre, FINGERPRINT, operation, bundle(pre, "17"), reference("17"));
+    var decoded = StartSessionPostAuthorizationExecutionTuple.decode(launch.canonicalBytes());
+
+    assertThat(decoded.canonicalBytes()).containsExactly(launch.canonicalBytes());
+    assertThat(decoded.authenticatedWorkloadIdentity())
+        .isEqualTo("spiffe://firemud/ns/playable-dev/sa/game-session-service");
+    assertThat(decoded.reservationOwnerId()).isEqualTo(operation);
+    assertThat(decoded.reservationClaimFence()).isEqualTo(1L);
+    assertThat(launch.canonicalJson()).contains("\"tupleSchemaVersion\":\"2\"");
+    assertThat(create("post-tuple-logging").canonicalJson())
+        .contains("\"tupleSchemaVersion\":\"1\"");
+
+    for (var refused :
+        List.of(preTuple(requestId, "world-runtime"), preTuple("other-request", "playable-dev"))) {
+      assertThatThrownBy(() ->
+              StartSessionPostAuthorizationExecutionTuple.createFirstWalkLaunch(
+                  refused, FINGERPRINT, operation, bundle(refused, "17"), reference("17")))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+    assertThatThrownBy(() ->
+            StartSessionPostAuthorizationExecutionTuple.createHuman(
+                pre,
+                decoded.authenticatedWorkloadIdentity(),
+                FINGERPRINT,
+                operation,
+                1L,
+                bundle(pre, "17"),
+                reference("17")))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertVersionRefused(launch, "1");
+    assertVersionRefused(launch, "3");
+    assertVersionRefused(create("post-tuple-logging"), "2");
+  }
+
+  private static void assertVersionRefused(
+      StartSessionPostAuthorizationExecutionTuple tuple, String version) throws IOException {
+    Map<String, Object> root = JSON.readValue(tuple.canonicalBytes(), Map.class);
+    root.put("tupleSchemaVersion", version);
+    byte[] changed = Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(root));
+    assertThatThrownBy(() -> StartSessionPostAuthorizationExecutionTuple.decode(changed))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
   private static StartSessionPostAuthorizationExecutionTuple create(String requestId) {
     return create(requestId, 19L);
   }
@@ -167,11 +217,16 @@ class StartSessionPostAuthorizationExecutionTupleTest {
   }
 
   private static StartSessionPreAuthorizationReservationTuple preTuple(String requestId) {
+    return preTuple(requestId, "world-runtime");
+  }
+
+  private static StartSessionPreAuthorizationReservationTuple preTuple(
+      String requestId, String namespace) {
     StartSessionOperatorAction action =
         new StartSessionOperatorAction(
             StartSessionOperatorAction.ACTION_FAMILY_SCHEMA_ID,
             StartSessionOperatorAction.ACTION_FAMILY_SCHEMA_VERSION,
-            new StartSessionOperatorAction.Scope(TENANT, "world-runtime"),
+            new StartSessionOperatorAction.Scope(TENANT, namespace),
             new StartSessionOperatorAction.Target(91L, TARGET_OWNER),
             StartSessionOperatorAction.ExpectedVersion.ABSENT,
             new StartSessionOperatorAction.Mutation(StartSessionOperatorAction.ClientIp.absent()),
@@ -227,7 +282,12 @@ class StartSessionPostAuthorizationExecutionTupleTest {
             StartSessionAuthorityEvidenceBundle.BUNDLE_VERSION,
             "authorityScope",
             Map.of(
-                "scope", Map.of("tenantId", tenantId, "targetNamespace", "world-runtime"),
+                "scope",
+                    Map.of(
+                        "tenantId",
+                        tenantId,
+                        "targetNamespace",
+                        tuple.action().scope().targetNamespace()),
                 "actionFamily", tuple.actionFamily(),
                 "applicableAccountId", ACTOR.toString(),
                 "applicableTenantId", tenantId),

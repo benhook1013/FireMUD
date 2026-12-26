@@ -40,12 +40,20 @@ final class AccountDevOperatorManualFactory {
       Clock clock,
       long lifetimeMillis,
       ManagedChannel gdsChannel,
-      ManagedChannel entityChannel) {
+      ManagedChannel entityChannel,
+      ManagedChannel gameSessionChannel,
+      AccountExpiredLaunchProtections expiredLaunches,
+      AccountStartSessionOperatorAuthorizationService startSession) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) {
       throw new IllegalStateException("Explicit playable-dev operator policy required");
     }
     OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(enabled, namespace, address);
-    var readback = new AccountDevOperatorTargetReadback(gdsChannel, entityChannel);
+    var readback =
+        new AccountDevOperatorTargetReadback(
+            gdsChannel,
+            entityChannel,
+            gameSessionChannel,
+            expiredLaunches::settleAndExcludeActivation);
     var owner =
         new AccountDevOperatorAuthority(
             enabled, namespace, dsl, actors, fences, readback, manager, clock, lifetimeMillis);
@@ -61,6 +69,11 @@ final class AccountDevOperatorManualFactory {
     factory.addService(
         ServerInterceptors.interceptForward(
             new AccountDevOperatorCustodyGrpcService(owner, terms),
+            new GrpcPeerIdentityInterceptor(),
+            new AccountDevOperatorCustodyGrpcService.WorkloadGuard()));
+    factory.addService(
+        ServerInterceptors.interceptForward(
+            new AccountFirstWalkLaunchAuthorizationGrpcService(owner, startSession, terms),
             new GrpcPeerIdentityInterceptor(),
             new AccountDevOperatorCustodyGrpcService.WorkloadGuard()));
     return new Composition(owner, factory.createServer());

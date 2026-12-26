@@ -17,6 +17,8 @@ import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
+import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProofCodec;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.HoldIdentity;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.Request;
@@ -25,6 +27,7 @@ import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEviden
 import net.firedevops.firemud.worldmanagement.v1.AcquireCanonicalInitialAdmissionHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalInitialAdmissionHoldIdentityRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalInitialAdmissionHoldStateRequest;
+import net.firedevops.firemud.worldmanagement.v1.SettleCanonicalInitialAdmissionHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -34,6 +37,8 @@ public final class WorldCanonicalInitialAdmissionHoldClient
         WorldCanonicalInitialAdmissionHoldServiceGrpc
             .WorldCanonicalInitialAdmissionHoldServiceBlockingStub> {
   private static final long CALL_DEADLINE_SECONDS = 5L;
+  // World reads Game Session before it writes, so this spans two owner calls.
+  private static final long SETTLEMENT_DEADLINE_SECONDS = 15L;
 
   private final String workloadNamespace;
   private volatile boolean initialized;
@@ -180,6 +185,41 @@ public final class WorldCanonicalInitialAdmissionHoldClient
     } catch (IllegalArgumentException invalid) {
       throw new IllegalStateException(
           "World returned invalid canonical initial-admission hold state", invalid);
+    }
+  }
+
+  /**
+   * Asks World to settle this exact hold from its own read of the Game Session terminal. Repeating
+   * the call after a lost reply replays World's retained terminal.
+   */
+  public GameSessionCanonicalInitialAdmissionOwnerProof settle(HoldIdentity holdIdentity) {
+    requireNoAmbientOwnerTransaction();
+    Objects.requireNonNull(holdIdentity, "holdIdentity");
+    requireConfiguredNamespace(holdIdentity.request());
+    String settlementRequestId = UUID.randomUUID().toString();
+    var response =
+        requireStub()
+            .withDeadlineAfter(SETTLEMENT_DEADLINE_SECONDS, TimeUnit.SECONDS)
+            .settleCanonicalInitialAdmissionHold(
+                SettleCanonicalInitialAdmissionHoldRequest.newBuilder()
+                    .setSettlementRequestId(settlementRequestId)
+                    .setHoldIdentityBytes(ByteString.copyFrom(holdIdentity.canonicalBytes()))
+                    .build());
+    try {
+      requireNoUnknownFields(response, "SettleCanonicalInitialAdmissionHoldResponse");
+      var proof =
+          GameSessionCanonicalInitialAdmissionOwnerProofCodec.fromStored(
+              response.getOwnerProofBytes().toByteArray());
+      if (!settlementRequestId.equals(response.getSettlementRequestId())
+          || !holdIdentity.equals(proof.holdIdentity())
+          || proof.outcome() == GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.PENDING) {
+        throw new IllegalArgumentException(
+            "World settled another initial-admission hold or no terminal");
+      }
+      return proof;
+    } catch (IllegalArgumentException invalid) {
+      throw new IllegalStateException(
+          "World returned invalid initial-admission hold settlement evidence", invalid);
     }
   }
 

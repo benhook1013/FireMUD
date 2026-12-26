@@ -21,6 +21,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRefusal;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.gamedesign.StartSessionLaunchDescriptorGrpcCodec.Resolved;
 import net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence.Result;
 import net.firedevops.firemud.common.gamesession.OriginalStartSessionCurrentAttemptEvidence.Request;
@@ -42,6 +44,7 @@ import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOper
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository.StaleStartSessionOperatorAttemptClaimException;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionTemplateAssociationRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionTemplateAssociationRepository.PinnedAssociationSnapshot;
+import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkLaunchRepository;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
@@ -1011,6 +1014,143 @@ class GameSessionStartSessionOperatorAttemptRepositoryIntegrationTest {
     assertThat(fixture.attemptCount()).isEqualTo(1);
   }
 
+  @Test
+  void anUnusedLaunchPermissionIsRefusedForGoodAndBlocksALateLaunch() {
+    Fixture fixture = fixture(Duration.ofMinutes(5));
+    var launches = fixture.launches();
+    var request = launchRequest();
+    var refusal = refusal(request, System.currentTimeMillis() - 1L);
+
+    assertThatThrownBy(() ->
+            launches.refuseExpired(refusal(request, System.currentTimeMillis() + 60_000L), false))
+        .hasStackTraceContaining("An unexpired launch permission cannot be refused");
+    assertThat(launches.readRefusal(request.operatorOperationId())).isEmpty();
+
+    launches.refuseExpired(refusal, false);
+    launches.refuseExpired(refusal, false);
+    assertThat(launches.readRefusal(request.operatorOperationId())).contains(refusal);
+    assertThatThrownBy(() ->
+            launches.refuseExpired(refusal(request, refusal.expiredGrantEpochMillis() - 1L), false))
+        .isInstanceOf(IllegalStateException.class);
+
+    // An authorization that Account issued before expiry arrives only now.
+    var late = fixture.redeemedLaunch(request);
+    assertThatThrownBy(() -> launches.open(late, request))
+        .hasStackTraceContaining("A refused launch can never run");
+    assertThat(launches.read(request.operatorOperationId())).isEmpty();
+    for (String change :
+        List.of(
+            "UPDATE game_session_refused_first_walk_launch SET request_digest = grant_digest",
+            "DELETE FROM game_session_refused_first_walk_launch",
+            "TRUNCATE game_session_refused_first_walk_launch")) {
+      assertThatThrownBy(() -> fixture.dsl.execute(change))
+          .hasStackTraceContaining("First-walk launch refusal is retained");
+    }
+  }
+
+  @Test
+  void anOpenedLaunchIsRefusedOnlyOnceItCanNoLongerStart() throws Exception {
+    Fixture fixture = fixture(Duration.ofSeconds(3));
+    var launches = fixture.launches();
+    var request = launchRequest();
+    var refusal = refusal(request, System.currentTimeMillis() - 1L);
+    var claim = fixture.redeemedLaunch(request);
+    launches.open(claim, request);
+
+    assertThatThrownBy(() -> launches.refuseExpired(refusal, false))
+        .hasStackTraceContaining("A started launch cannot be refused");
+    assertThat(launches.readRefusal(request.operatorOperationId())).isEmpty();
+
+    // Its original attempt ended before an instance existed, so nothing can start it any more.
+    Thread.sleep(3_100L);
+    launches.refuseExpired(refusal, false);
+    assertThat(launches.readRefusal(request.operatorOperationId())).contains(refusal);
+    assertThatThrownBy(() ->
+            fixture.dsl.execute(
+                "UPDATE game_session_ordinary_first_walk_launch"
+                    + " SET activation_input_bytes = '\\x01'::bytea"))
+        .hasStackTraceContaining("A refused launch can never run");
+
+    // Once the activation input is retained it may have been sent, so only World's exclusion
+    // counts.
+    var sent = launchRequest();
+    launches.open(fixture.redeemedLaunch(sent), sent);
+    assertThat(
+            fixture.dsl.execute(
+                "UPDATE game_session_ordinary_first_walk_launch SET activation_input_bytes ="
+                    + " '\\x01'::bytea WHERE operator_operation_id = ?",
+                sent.operatorOperationId()))
+        .isEqualTo(1);
+    Thread.sleep(3_100L);
+    var expired = refusal(sent, System.currentTimeMillis() - 1L);
+    assertThatThrownBy(() -> fixture.refuseRow(expired, false))
+        .hasStackTraceContaining("A started launch cannot be refused");
+    fixture.refuseRow(expired, true);
+    assertThat(launches.readRefusal(sent.operatorOperationId())).contains(expired);
+  }
+
+  @Test
+  void aRefusalAndALateLaunchNeverBothCommit() throws Exception {
+    Fixture fixture = fixture(Duration.ofMinutes(5));
+    var launches = fixture.launches();
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      for (int round = 0; round < 20; round++) {
+        var request = launchRequest();
+        var refusal = refusal(request, System.currentTimeMillis() - 1L);
+        var claim = fixture.redeemedLaunch(request);
+        CountDownLatch start = new CountDownLatch(1);
+        Future<?> refused =
+            executor.submit(() -> {
+              start.await();
+              launches.refuseExpired(refusal, false);
+              return null;
+            });
+        Future<?> opened =
+            executor.submit(() -> {
+              start.await();
+              return launches.open(claim, request);
+            });
+        start.countDown();
+        int failures = 0;
+        for (Future<?> contender : List.of(refused, opened)) {
+          try {
+            contender.get(20, TimeUnit.SECONDS);
+          } catch (ExecutionException lost) {
+            failures++;
+          }
+        }
+        assertThat(failures).isEqualTo(1);
+        assertThat(launches.read(request.operatorOperationId()).isPresent())
+            .isNotEqualTo(launches.readRefusal(request.operatorOperationId()).isPresent());
+      }
+    }
+  }
+
+  /** A stipulated instance association: only its key matters to the refusal guard. */
+  private static OrdinaryFirstWalkLaunchRequest launchRequest() {
+    String digest = "sha256:" + "a".repeat(64);
+    return new OrdinaryFirstWalkLaunchRequest(
+        UUID.randomUUID(),
+        TENANT,
+        ACTOR,
+        UUID.randomUUID(),
+        91L,
+        UUID.randomUUID(),
+        UUID.randomUUID(),
+        UUID.randomUUID(),
+        digest,
+        "two-rooms",
+        "first-walk",
+        "publish-workflow:1",
+        digest);
+  }
+
+  private static OrdinaryFirstWalkLaunchRefusal refusal(
+      OrdinaryFirstWalkLaunchRequest request, long expired) {
+    return new OrdinaryFirstWalkLaunchRefusal(
+        request.operatorOperationId(), request.digest(), "sha256:" + "c".repeat(64), expired);
+  }
+
   private static ReservationResult contender(
       Fixture fixture,
       StartSessionPostAuthorizationExecutionTuple tuple,
@@ -1366,6 +1506,44 @@ class GameSessionStartSessionOperatorAttemptRepositoryIntegrationTest {
       GameSessionStartSessionOperatorAttemptRepository repository,
       GameSessionStartSessionTemplateAssociationRepository associations,
       GameSessionStartSessionLaunchDescriptorRepository descriptors) {
+    OrdinaryFirstWalkLaunchRepository launches() {
+      return new OrdinaryFirstWalkLaunchRepository(
+          dsl, repository, Objects.requireNonNull(transactions.getTransactionManager()));
+    }
+
+    /** The database's own decision, for a launch whose retained input is only a placeholder. */
+    void refuseRow(OrdinaryFirstWalkLaunchRefusal refusal, boolean activationExcluded) {
+      dsl.execute(
+          """
+          INSERT INTO game_session_refused_first_walk_launch
+              (operator_operation_id, request_digest, grant_digest,
+               expired_grant_epoch_millis, activation_excluded)
+          VALUES (?, ?, ?, ?, ?)
+          """,
+          refusal.operatorOperationId(),
+          refusal.requestDigest(),
+          refusal.originalGrantDigest(),
+          refusal.expiredGrantEpochMillis(),
+          activationExcluded);
+    }
+
+    /** The original claim of a launch that Account authorized and redeemed. */
+    AttemptClaim redeemedLaunch(OrdinaryFirstWalkLaunchRequest request) {
+      var pre =
+          StartSessionPreAuthorizationReservationTuple.createHuman(
+              request.controlPlaneRequestId(), ACTOR, request.startSessionAction());
+      var tuple =
+          StartSessionPostAuthorizationExecutionTuple.createFirstWalkLaunch(
+              pre,
+              FINGERPRINT,
+              request.operatorOperationId(),
+              bundle(pre, "17", "sha256:" + "a".repeat(64)),
+              reference("17"));
+      var claim = reserve(tuple).claim().orElseThrow();
+      attach(claim, projection(tuple));
+      return claim;
+    }
+
     ReservationResult reserve(StartSessionPostAuthorizationExecutionTuple tuple) {
       return Objects.requireNonNull(
           transactions.execute(status -> repository.reserve(tuple)),

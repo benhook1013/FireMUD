@@ -4,6 +4,7 @@ import io.grpc.Status;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionWorldParticipationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionWorldParticipationRepository.StoredParticipation;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionWorldParticipationRepository.StoredSettlement;
@@ -55,6 +56,26 @@ public final class AccountStartSessionWorldParticipationSettlementService {
    */
   public StoredSettlement settle(UUID participationId, long participationFence) {
     requireWorldPeer();
+    return settle(participationId, participationFence, worldClient::read);
+  }
+
+  /**
+   * Account's own recovery, after the original authorization ended: World returns its terminal or
+   * aborts the execution for good. Only that authenticated terminal settles the participation.
+   */
+  StoredSettlement settleExpired(
+      UUID participationId, long participationFence, byte[] originalAttemptEvidence) {
+    return settle(
+        participationId,
+        participationFence,
+        request -> worldClient.resolveExpired(request, originalAttemptEvidence));
+  }
+
+  private StoredSettlement settle(
+      UUID participationId,
+      long participationFence,
+      Function<WorldStartSessionExecutionTerminalReadRequest, WorldStartSessionExecutionTerminal>
+          world) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(participationId, "participationId is required");
     if (participationId.equals(new UUID(0L, 0L)) || participationFence <= 0L) {
@@ -87,7 +108,7 @@ public final class AccountStartSessionWorldParticipationSettlementService {
 
     WorldStartSessionExecutionTerminalReadRequest request = requestFor(lookup.participation());
     requireNoAmbientTransaction();
-    WorldStartSessionExecutionTerminal terminal = worldClient.read(request);
+    WorldStartSessionExecutionTerminal terminal = world.apply(request);
     if (terminal == null) {
       throw Status.FAILED_PRECONDITION
           .withDescription(

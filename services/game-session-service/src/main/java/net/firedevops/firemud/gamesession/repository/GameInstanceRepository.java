@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.repository;
 import static net.firedevops.firemud.common.persistence.jooq.JooqPersistenceSupport.toInstant;
 import static net.firedevops.firemud.common.persistence.jooq.JooqPersistenceSupport.toLocalDateTime;
 import static net.firedevops.firemud.gamesession.jooq.tables.GameInstances.GAME_INSTANCES;
+import static net.firedevops.firemud.gamesession.jooq.tables.GameSessionTenantScopeReservation.GAME_SESSION_TENANT_SCOPE_RESERVATION;
 import static net.firedevops.firemud.gamesession.jooq.tables.ScriptPinOperation.SCRIPT_PIN_OPERATION;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -149,9 +150,23 @@ public class GameInstanceRepository {
         .fetchOptional(this::toEntity);
   }
 
-  public List<GameInstance> findByStatus(String status) {
+  /**
+   * Running instances of numeric-only tenants. The per-instance tick keeps numeric-only state,
+   * which the schema refuses for a source-bound tenant; canonical region executors run those
+   * instances.
+   */
+  public List<GameInstance> findRunningForNumericTick() {
     return selectGameInstances()
-        .where(GAME_INSTANCES.STATUS.eq(status))
+        .where(GAME_INSTANCES.STATUS.eq("RUNNING"))
+        .andNotExists(
+            dsl.selectOne()
+                .from(GAME_SESSION_TENANT_SCOPE_RESERVATION)
+                .where(
+                    GAME_SESSION_TENANT_SCOPE_RESERVATION.GAME_SESSION_TENANT_ID.eq(
+                        GAME_INSTANCES.TENANT_ID))
+                .and(
+                    GAME_SESSION_TENANT_SCOPE_RESERVATION.RESERVATION_KIND.eq(
+                        "FRESH_SOURCE_BOUND")))
         .orderBy(GAME_INSTANCES.ID.asc())
         .fetch(this::toEntity);
   }
