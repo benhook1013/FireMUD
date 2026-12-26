@@ -27,15 +27,11 @@ public class CoordinationRedisConfiguration {
     return new CoordinationRedisGate(properties, resources);
   }
 
-  /** Stays closed until {@link CoordinationRedisGate} has confirmed the server. */
+  /** Uses only servers that {@link CoordinationRedisGate} has checked. */
   @Bean(defaultCandidate = false)
   @CoordinationRedis
-  LettuceConnectionFactory coordinationRedisConnectionFactory(
-      RedisProperties properties, ClientResources resources, CoordinationRedisGate gate) {
-    var client =
-        RedisRoleClients.connectionFactory("FIREMUD_REDIS_COORD", properties.getCoord(), resources);
-    gate.openWhenSafe(client);
-    return client;
+  LettuceConnectionFactory coordinationRedisConnectionFactory(CoordinationRedisGate gate) {
+    return gate.client();
   }
 
   @Bean(defaultCandidate = false)

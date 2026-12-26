@@ -802,13 +802,14 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
   }
 
   /** A caller that stopped waiting must not leave this read holding a connection on a lock. */
-  private static void stopWithCaller(DSLContext dsl) {
+  static void stopWithCaller(DSLContext dsl) {
     stopWithCaller(dsl, Context.current().getDeadline());
   }
 
   private static void stopWithCaller(DSLContext dsl, Deadline deadline) {
     long remainingMillis = lineageRemainingMillis(deadline);
     dsl.fetch("SELECT set_config('statement_timeout', ?, true)", remainingMillis + "ms");
+    // Cancellation can arrive while the timeout statement itself is in progress.
     lineageRemainingMillis(deadline);
   }
 

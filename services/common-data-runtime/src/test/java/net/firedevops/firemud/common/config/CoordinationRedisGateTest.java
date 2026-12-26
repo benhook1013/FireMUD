@@ -1,95 +1,123 @@
 package net.firedevops.firemud.common.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.lettuce.core.resource.ClientResources;
+import io.lettuce.core.resource.DefaultClientResources;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Properties;
-import java.util.function.Function;
+import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 class CoordinationRedisGateTest {
+  private static final Duration SOON = Duration.ofSeconds(5);
+
+  private final ClientResources resources = DefaultClientResources.create();
   private final RedisProperties properties = new RedisProperties();
+  private final Queue<Properties> coordination = new ArrayDeque<>();
+  private final Queue<Properties> cache = new ArrayDeque<>();
+  private CoordinationRedisGate gate;
 
-  @Test
-  void aRestartCannotAppearToSeparateTheRoles() {
-    var gate = gateWithBothRoles();
-    assertThatThrownBy(() -> gate.confirm(samples("old", "new", "new")))
-        .isExactlyInstanceOf(IllegalStateException.class)
-        .hasMessageContaining("changed during role confirmation");
-
-    // A subsequent stable retry distinguishes an actual shared process.
-    assertThatThrownBy(() -> gate.confirm(samples("new", "new", "new")))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessageContaining("reach the same Redis process");
-    assertThatCode(() -> gate.confirm(samples("new", "separate", "new")))
-        .doesNotThrowAnyException();
+  @AfterEach
+  void close() {
+    gate.destroy();
+    resources.shutdown();
   }
 
   @Test
-  void apparentlyEqualRolesWithMovingCoordinationAreNotAFatalCollision() {
-    var gate = gateWithBothRoles();
-    assertThatThrownBy(() -> gate.confirm(samples("old", "old", "new")))
-        .isExactlyInstanceOf(IllegalStateException.class)
-        .hasMessageContaining("changed during role confirmation");
+  void aServerIsComparedWithTheCacheUntilItIsKnownToBeSeparate() {
+    openBothRoles();
+    coordination.addAll(List.of(info("a", "noeviction"), info("a", "noeviction")));
+    cache.add(info("cache", "allkeys-lru"));
+    assertThat(check()).succeedsWithin(SOON);
+
+    // Another connection to the same process does not need the cache, which may be down.
+    coordination.add(info("a", "noeviction"));
+    assertThat(check()).succeedsWithin(SOON);
+
+    // A restarted server is a new process, and is compared again.
+    coordination.addAll(List.of(info("b", "noeviction"), info("b", "noeviction")));
+    cache.add(info("b", "noeviction"));
+    assertRefused("reach the same Redis process");
+    assertThat(coordination).isEmpty();
+    assertThat(cache).isEmpty();
   }
 
   @Test
-  void recheckMustStillProveNoEviction() {
-    var gate = gateWithBothRoles();
-    var reads =
-        new ArrayDeque<>(
-            List.of(
-                info("coord", "noeviction"),
-                info("cache", "allkeys-lru"),
-                info("coord", "allkeys-lru")));
-    assertThatThrownBy(() -> gate.confirm(role -> reads.removeFirst()))
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessageContaining("may evict keys");
-    assertThat(reads).isEmpty();
+  void aConnectionThatDoesNotOutliveTheCachesAnswerProvesNothing() {
+    openBothRoles();
+    coordination.add(info("old", "noeviction"));
+    cache.add(info("new", "noeviction"));
+    assertThat(check()).failsWithin(SOON);
+
+    // The process that restarted in between is the cache's own.
+    coordination.addAll(List.of(info("new", "noeviction"), info("new", "noeviction")));
+    cache.add(info("new", "noeviction"));
+    assertRefused("reach the same Redis process");
+  }
+
+  @Test
+  void aCacheThatCannotBeAskedKeepsANewServerOut() {
+    openBothRoles();
+    coordination.add(info("a", "noeviction"));
+    assertThat(check()).failsWithin(SOON);
+    assertThat(coordination).isEmpty();
+  }
+
+  @Test
+  void bothAnswersMustProveNoEviction() {
+    openBothRoles();
+    coordination.add(info("a", "allkeys-lru"));
+    assertRefused("may evict keys");
+
+    coordination.addAll(List.of(info("a", "noeviction"), info("a", "allkeys-lru")));
+    cache.add(info("cache", "allkeys-lru"));
+    assertRefused("may evict keys");
   }
 
   @Test
   void noCacheOrExplicitEphemeralSharingRequiresOnlyCoordinationPolicy() {
     properties.getCoord().setHost("coord.invalid");
-    var gate = new CoordinationRedisGate(properties, null);
-    assertThatCode(() ->
-            gate.confirm(role -> {
-              assertThat(role).isSameAs(properties.getCoord());
-              return info("coord", "noeviction");
-            }))
-        .doesNotThrowAnyException();
+    gate = new CoordinationRedisGate(properties, resources);
+    coordination.add(info("a", "noeviction"));
+    assertThat(check()).succeedsWithin(SOON);
+
     properties.getCache().setHost("cache.invalid");
     properties.setEphemeralTestSharedEndpoint(true);
-    assertThatCode(() ->
-            gate.confirm(role -> {
-              assertThat(role).isSameAs(properties.getCoord());
-              return info("coord", "noeviction");
-            }))
-        .doesNotThrowAnyException();
+    coordination.add(info("a", "noeviction"));
+    assertThat(check()).succeedsWithin(SOON);
   }
 
-  private CoordinationRedisGate gateWithBothRoles() {
+  private void openBothRoles() {
     properties.getCoord().setHost("coord.invalid");
     properties.getCache().setHost("cache.invalid");
-    return new CoordinationRedisGate(properties, null);
+    gate = new CoordinationRedisGate(properties, resources);
   }
 
-  private Function<RedisProperties.Role, Properties> samples(
-      String first, String cache, String last) {
-    var roles =
-        new ArrayDeque<>(
-            List.of(properties.getCoord(), properties.getCache(), properties.getCoord()));
-    var reads =
-        new ArrayDeque<>(
-            List.of(
-                info(first, "noeviction"), info(cache, "allkeys-lru"), info(last, "noeviction")));
-    return role -> {
-      assertThat(role).isSameAs(roles.removeFirst());
-      return reads.removeFirst();
-    };
+  private void assertRefused(String because) {
+    assertThat(check())
+        .failsWithin(SOON)
+        .withThrowableOfType(ExecutionException.class)
+        .havingRootCause()
+        .withMessageContaining(because);
+  }
+
+  private CompletableFuture<Void> check() {
+    return gate.check(() -> next(coordination), () -> next(cache)).toCompletableFuture();
+  }
+
+  /** The next answer, or the failure of a server that gives none. */
+  private static CompletionStage<Properties> next(Queue<Properties> answers) {
+    var answer = answers.poll();
+    return answer == null
+        ? CompletableFuture.failedFuture(new IllegalStateException("no answer"))
+        : CompletableFuture.completedFuture(answer);
   }
 
   private static Properties info(String runId, String policy) {
