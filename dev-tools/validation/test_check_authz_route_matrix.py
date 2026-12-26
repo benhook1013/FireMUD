@@ -3000,6 +3000,37 @@ class AuthzRouteMatrixValidationTest(unittest.TestCase):
         self.assertEqual(create_auth, readback_auth)
 
 
+    def test_first_walk_browser_sign_in_is_exact_gateway_workload(self):
+        document = self.validator.yaml.safe_load(MATRIX.read_text(encoding="utf-8"))
+        route = route_for(
+            document, "account-service", "AccountBrowserSignInService/IssuePlayerBootstrap"
+        )
+        expected = {
+            "transport": "grpc",
+            "scope": "account",
+            "classification": "internal_workload",
+            "auth_path": "exact_mtls_workload",
+            "method_policy": "exact_declared_route",
+            "route_status": "target_not_currently_routable",
+            "allowed_callers": {"any_of": ["spring-cloud-gateway"]},
+            "mtls_callers": {
+                "any_of": ["spiffe://firemud/ns/playable-dev/sa/spring-cloud-gateway"]
+            },
+            "end_user_token_required": False,
+            "accepted_token_profiles": [],
+            "issued_token_state": "none",
+            "token_type": "none",
+            "token_issuer": "none",
+            "token_audience": "none",
+            "issued_token_profile": "player-bootstrap",
+            "issued_token_audience": "player-bootstrap",
+            "credential_source_context": "required_trusted_server_derived",
+            "delegated_subject": "none_before_authentication",
+            "required_live_checks": ["account_state_bootstrap_eligible"],
+        }
+        self.assertEqual(expected, {name: route[name] for name in expected})
+        self.assertNotIn("http_route", route)
+
     def test_required_fields_use_snake_case(self):
         document = self.validator.yaml.safe_load(MATRIX.read_text(encoding="utf-8"))
         errors = []

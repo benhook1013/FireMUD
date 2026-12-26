@@ -10,16 +10,21 @@ import static net.firedevops.firemud.gamelogic.combat.FightTestSupport.RAKE;
 import static net.firedevops.firemud.gamelogic.combat.FightTestSupport.STING;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.text.DecimalFormat;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import net.firedevops.firemud.gamelogic.combat.FightTestSupport.Fight;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
-/** Whole fights, played by simple players who only see what a real one would. */
+/**
+ * Whole fights, played by simple players who only see what a real one would. Each runs with one
+ * tick a second and with four, because the tick length must not change how a fight plays.
+ */
 class FightSimulationTest {
   /**
    * No fight here announces more than nine strikes, so these are all the fights there can be. Each
@@ -29,25 +34,25 @@ class FightSimulationTest {
 
   /** How someone plays: their action when they can next act, or null to wait. */
   private interface Player {
-    FightAction choose(PlayerState self, Strike coming, long tick);
+    FightAction choose(PlayerState self, Strike coming, boolean dulled, double seconds);
   }
 
-  private static final Player CARELESS = (self, coming, tick) -> self.dulledAt(tick) ? null : HIT;
+  private static final Player CARELESS = (self, coming, dulled, seconds) -> dulled ? null : HIT;
 
   private static final Player CAREFUL =
-      (self, coming, tick) -> {
-        if (self.dulledAt(tick) && self.vials() > 0) {
+      (self, coming, dulled, seconds) -> {
+        if (dulled && self.vials() > 0) {
           return DRINK;
         }
         if (self.cut() && self.strips() > 0 && coming == Strike.RAKE) {
           return BIND;
         }
-        return self.dulledAt(tick) ? null : HIT;
+        return dulled ? null : HIT;
       };
 
   private static final Player WRONG_CURES =
-      (self, coming, tick) -> {
-        if (self.dulledAt(tick)) {
+      (self, coming, dulled, seconds) -> {
+        if (dulled) {
           return BIND;
         }
         return self.cut() && coming == Strike.RAKE ? DRINK : HIT;
@@ -55,26 +60,30 @@ class FightSimulationTest {
 
   /** Careful, but plants their charm at the first chance after the opening hits. */
   private static final Player CAREFUL_WITH_CHARM =
-      (self, coming, tick) ->
-          tick > 5 && !self.charms().isEmpty() && !self.dulledAt(tick)
+      (self, coming, dulled, seconds) ->
+          seconds > 5 && !self.charms().isEmpty() && !dulled
               ? PLANT
-              : CAREFUL.choose(self, coming, tick);
+              : CAREFUL.choose(self, coming, dulled, seconds);
 
-  private record Result(boolean won, int healthLeft, long ticks) {}
+  private record Result(boolean won, int healthLeft, double seconds) {}
 
-  private record Summary(int wins, double healthLeft, double ticks) {}
+  private record Summary(int wins, double healthLeft, double seconds) {}
 
-  @Test
-  void carelessFightMatchesTheWorkedExample() {
-    assertThat(trace(CARELESS, Map.of(), STING, RAKE, STING, RAKE, STING, RAKE, STING))
+  @ParameterizedTest
+  @ValueSource(ints = {1, 4})
+  void carelessFightMatchesTheWorkedExample(int ticksPerSecond) {
+    assertThat(
+            trace(ticksPerSecond, CARELESS, Map.of(), STING, RAKE, STING, RAKE, STING, RAKE, STING))
         .isEqualTo(
             "0 hit 20/18, 5 hit 20/16, 10 hit 20/14, 10 sting 18/14, 20 rake 15/14, "
                 + "30 sting 13/14, 40 rake 7/14, 50 sting 5/14, 60 rake 1/14");
   }
 
-  @Test
-  void carefulFightMatchesTheWorkedExample() {
-    assertThat(trace(CAREFUL, Map.of(), STING, RAKE, STING, RAKE, STING, RAKE, STING))
+  @ParameterizedTest
+  @ValueSource(ints = {1, 4})
+  void carefulFightMatchesTheWorkedExample(int ticksPerSecond) {
+    assertThat(
+            trace(ticksPerSecond, CAREFUL, Map.of(), STING, RAKE, STING, RAKE, STING, RAKE, STING))
         .isEqualTo(
             "0 hit 20/18, 5 hit 20/16, 10 hit 20/14, 10 sting 18/14, 15 drink 18/14, "
                 + "20 hit 18/12, 20 rake 15/12, 25 hit 15/10, 30 hit 15/8, 30 sting 13/8, "
@@ -82,21 +91,31 @@ class FightSimulationTest {
                 + "50 sting 8/4, 55 drink 8/4, 60 bind 8/4, 60 rake 5/4, 65 hit 5/2, 70 hit 5/0");
   }
 
-  @Test
-  void rightCharmFightMatchesTheWorkedExample() {
+  @ParameterizedTest
+  @ValueSource(ints = {1, 4})
+  void rightCharmFightMatchesTheWorkedExample(int ticksPerSecond) {
     // The first sting is announced at 0 and cancelled at 10.
     assertThat(
-            trace(CAREFUL_WITH_CHARM, Map.of("charm", OPEN_THEN_HOLD), STING, STING, RAKE, STING))
+            trace(
+                ticksPerSecond,
+                CAREFUL_WITH_CHARM,
+                Map.of("charm", OPEN_THEN_HOLD),
+                STING,
+                STING,
+                RAKE,
+                STING))
         .isEqualTo(
             "0 hit 20/18, 5 hit 20/16, 10 plant 20/16, 15 hit 20/13, 20 hit 20/10, "
                 + "25 hit 20/8, 30 hit 20/6, 35 hit 20/4, 35 sting 18/4, 40 drink 18/4, "
                 + "45 hit 18/2, 45 rake 15/2, 50 hit 15/0");
   }
 
-  @Test
-  void backwardsCharmFightMatchesTheWorkedExample() {
+  @ParameterizedTest
+  @ValueSource(ints = {1, 4})
+  void backwardsCharmFightMatchesTheWorkedExample(int ticksPerSecond) {
     assertThat(
             trace(
+                ticksPerSecond,
                 CAREFUL_WITH_CHARM,
                 Map.of("charm", HOLD_THEN_OPEN),
                 STING,
@@ -116,14 +135,17 @@ class FightSimulationTest {
   }
 
   @ParameterizedTest
-  @ValueSource(ints = {0, 3, 5})
-  void preparationAndGoodAnswersDecideTheFight(int thinkingTicks) {
-    Summary careless = summary(CARELESS, Map.of(), thinkingTicks);
-    Summary wrongCures = summary(WRONG_CURES, Map.of(), thinkingTicks);
-    Summary careful = summary(CAREFUL, Map.of(), thinkingTicks);
-    Summary backwards = summary(CAREFUL_WITH_CHARM, Map.of("charm", HOLD_THEN_OPEN), thinkingTicks);
+  @CsvSource({"1, 0", "1, 3", "1, 5", "4, 0", "4, 3", "4, 5"})
+  void preparationAndGoodAnswersDecideTheFight(int ticksPerSecond, int thinkingSeconds) {
+    Summary careless = summary(ticksPerSecond, CARELESS, Map.of(), thinkingSeconds);
+    Summary wrongCures = summary(ticksPerSecond, WRONG_CURES, Map.of(), thinkingSeconds);
+    Summary careful = summary(ticksPerSecond, CAREFUL, Map.of(), thinkingSeconds);
+    Summary backwards =
+        summary(
+            ticksPerSecond, CAREFUL_WITH_CHARM, Map.of("charm", HOLD_THEN_OPEN), thinkingSeconds);
     Summary rightCharm =
-        summary(CAREFUL_WITH_CHARM, Map.of("charm", OPEN_THEN_HOLD), thinkingTicks);
+        summary(
+            ticksPerSecond, CAREFUL_WITH_CHARM, Map.of("charm", OPEN_THEN_HOLD), thinkingSeconds);
 
     // The same share of wins as the rules' reference model: 0%, 0%, 80%, 44% and 100%.
     assertThat(careless.wins()).isZero();
@@ -134,22 +156,23 @@ class FightSimulationTest {
 
     assertThat(rightCharm.healthLeft()).isGreaterThan(careful.healthLeft() + 8);
     assertThat(careful.healthLeft()).isGreaterThan(backwards.healthLeft());
-    assertThat(rightCharm.ticks()).isLessThan(careful.ticks());
+    assertThat(rightCharm.seconds()).isLessThan(careful.seconds());
   }
 
-  @Test
-  void takingUpToFiveSecondsToAnswerChangesNothing() {
+  @ParameterizedTest
+  @ValueSource(ints = {1, 4})
+  void takingUpToFiveSecondsToAnswerChangesNothing(int ticksPerSecond) {
     for (int rolls = 0; rolls < FIGHTS; rolls++) {
       for (Player player : List.of(CARELESS, WRONG_CURES, CAREFUL)) {
-        Result instant = play(player, Map.of(), 0, rolls);
-        assertSameEnding(play(player, Map.of(), 3, rolls), instant);
-        assertSameEnding(play(player, Map.of(), 5, rolls), instant);
+        Result instant = play(ticksPerSecond, player, Map.of(), 0, rolls);
+        assertSameEnding(play(ticksPerSecond, player, Map.of(), 3, rolls), instant);
+        assertSameEnding(play(ticksPerSecond, player, Map.of(), 5, rolls), instant);
       }
       for (Charm charm : List.of(OPEN_THEN_HOLD, HOLD_THEN_OPEN)) {
         Map<String, Charm> charms = Map.of("charm", charm);
-        Result instant = play(CAREFUL_WITH_CHARM, charms, 0, rolls);
-        assertSameEnding(play(CAREFUL_WITH_CHARM, charms, 3, rolls), instant);
-        assertSameEnding(play(CAREFUL_WITH_CHARM, charms, 5, rolls), instant);
+        Result instant = play(ticksPerSecond, CAREFUL_WITH_CHARM, charms, 0, rolls);
+        assertSameEnding(play(ticksPerSecond, CAREFUL_WITH_CHARM, charms, 3, rolls), instant);
+        assertSameEnding(play(ticksPerSecond, CAREFUL_WITH_CHARM, charms, 5, rolls), instant);
       }
     }
   }
@@ -160,24 +183,29 @@ class FightSimulationTest {
     assertThat(actual.healthLeft()).isEqualTo(expected.healthLeft());
   }
 
-  private static Summary summary(Player player, Map<String, Charm> charms, int thinkingTicks) {
+  private static Summary summary(
+      int ticksPerSecond, Player player, Map<String, Charm> charms, int thinkingSeconds) {
     List<Result> results = new ArrayList<>();
     for (int rolls = 0; rolls < FIGHTS; rolls++) {
-      results.add(play(player, charms, thinkingTicks, rolls));
+      results.add(play(ticksPerSecond, player, charms, thinkingSeconds, rolls));
     }
     return new Summary(
         (int) results.stream().filter(Result::won).count(),
         results.stream().filter(Result::won).collect(Collectors.averagingInt(Result::healthLeft)),
-        results.stream().collect(Collectors.averagingLong(Result::ticks)));
+        results.stream().collect(Collectors.averagingDouble(Result::seconds)));
   }
 
   private static Result play(
-      Player player, Map<String, Charm> charms, int thinkingTicks, int rolls) {
+      int ticksPerSecond,
+      Player player,
+      Map<String, Charm> charms,
+      int thinkingSeconds,
+      int rolls) {
     int[] used = {0};
-    Fight fight = new Fight(() -> nextRoll(rolls, used), charms);
-    long ticks = run(fight, player, thinkingTicks);
+    Fight fight = new Fight(rules(ticksPerSecond), () -> nextRoll(rolls, used), charms);
+    double seconds = run(fight, ticksPerSecond, player, thinkingSeconds);
     boolean won = fight.state.creature().mode() == CreatureState.Mode.BEATEN;
-    return new Result(won, fight.state.player().health(), ticks);
+    return new Result(won, fight.state.player().health(), seconds);
   }
 
   private static int nextRoll(int rolls, int[] used) {
@@ -185,15 +213,16 @@ class FightSimulationTest {
     return (rolls >> used[0]++) & 1;
   }
 
-  private static String trace(Player player, Map<String, Charm> charms, int... strikes) {
-    Fight fight = Fight.withStrikes(charms, strikes);
-    run(fight, player, 1);
+  private static String trace(
+      int ticksPerSecond, Player player, Map<String, Charm> charms, int... strikes) {
+    Fight fight = Fight.withStrikes(rules(ticksPerSecond), charms, strikes);
+    run(fight, ticksPerSecond, player, 1);
     return fight.log.stream()
         .filter(entry -> !name(entry.outcome()).isEmpty())
         .map(entry ->
-            "%d %s %d/%d"
+            "%s %s %d/%d"
                 .formatted(
-                    entry.tick(),
+                    new DecimalFormat("0.##").format((double) entry.tick() / ticksPerSecond),
                     name(entry.outcome()),
                     // The log holds end-of-tick health, but a blow comes after the action.
                     isStrike(entry.outcome())
@@ -237,21 +266,29 @@ class FightSimulationTest {
     return affliction == Affliction.DULLED ? "drink" : "bind";
   }
 
-  /** Plays to the end and returns the last tick. */
-  private static long run(Fight fight, Player player, int thinkingTicks) {
+  private static FightRules rules(int ticksPerSecond) {
+    return FightTestSupport.rules(Duration.ofSeconds(1).dividedBy(ticksPerSecond));
+  }
+
+  /** Plays to the end and returns how many seconds it took. */
+  private static double run(Fight fight, int ticksPerSecond, Player player, int thinkingSeconds) {
     long seenAt = 0;
-    for (long tick = 0; tick < 1_000; tick++) {
+    for (long tick = 0; tick < 1_000L * ticksPerSecond; tick++) {
       PlayerState self = fight.state.player();
       // Commands are planned while recovering, so only a new announcement costs thinking time.
-      boolean ready = tick >= self.readyAt() && (tick == 0 || tick >= seenAt + thinkingTicks);
+      boolean ready =
+          tick >= self.readyAt()
+              && (tick == 0 || tick >= seenAt + (long) thinkingSeconds * ticksPerSecond);
       Strike coming = fight.state.creature().announced().map(AnnouncedStrike::strike).orElse(null);
+      double seconds = (double) tick / ticksPerSecond;
       List<FightOutcome> outcomes =
-          fight.tick(tick, ready ? player.choose(self, coming, tick) : null);
+          fight.tick(
+              tick, ready ? player.choose(self, coming, self.dulledAt(tick), seconds) : null);
       if (outcomes.stream().anyMatch(FightOutcome.Announced.class::isInstance)) {
         seenAt = tick;
       }
       if (!fight.state.fighting()) {
-        return tick;
+        return seconds;
       }
     }
     throw new AssertionError("the fight never ended");

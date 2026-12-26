@@ -32,7 +32,8 @@ public class AccountRepository {
   @SuppressFBWarnings(
       value = "CT_CONSTRUCTOR_THROW",
       justification =
-          "Preserve the injected DSLContext precondition; Spring must proxy this non-final repository.")
+          "Preserve the injected DSLContext precondition; Spring must proxy this non-final"
+              + " repository.")
   public AccountRepository(DSLContext dsl) {
     this(
         dsl,
@@ -106,6 +107,13 @@ public class AccountRepository {
       throw new IllegalStateException("Account password verifier readback did not match its write");
     }
     return toEntity(updated);
+  }
+
+  public boolean browserLogoutStarted(UUID accountUuid, String tokenHash) {
+    return dsl.fetchExists(
+        dsl.selectOne()
+            .from("browser_bootstrap_logout")
+            .where("account_uuid=? AND token_hash=?", accountUuid, tokenHash));
   }
 
   public Optional<Account> findByAccountUuid(UUID accountUuid) {
@@ -303,7 +311,8 @@ public class AccountRepository {
   public void delete(Account entity) {
     if (entity != null && entity.getId() != null) {
       throw new IllegalStateException(
-          "Account hard deletion is unavailable until the pending-deletion retention workflow exists");
+          "Account hard deletion is unavailable until the pending-deletion retention workflow"
+              + " exists");
     }
   }
 

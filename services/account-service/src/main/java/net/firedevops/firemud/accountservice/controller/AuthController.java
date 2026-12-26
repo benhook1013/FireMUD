@@ -26,7 +26,9 @@ import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuse
 import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.ApiResponse;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseCookie;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -37,12 +39,16 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 
 @RestController
 @RequestMapping("/auth")
 public class AuthController {
   private final AccountService accountService;
   private final AccountPlayerSignInLimits signInLimits;
+
+  @Value("${firemud.first-walk.browser.enabled:false}")
+  private boolean browserSignIn;
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -187,6 +193,9 @@ public class AuthController {
 
   /** This listener authenticates no Gateway, so it takes no client address from a header. */
   private <T> T signIn(String name, Supplier<T> check) {
+    if (browserSignIn) {
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+    }
     return signInLimits.signIn(null, AccountCredentialAbuseService.Transport.HTTP, name, check);
   }
 

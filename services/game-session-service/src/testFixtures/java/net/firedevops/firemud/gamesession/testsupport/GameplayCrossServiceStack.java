@@ -44,7 +44,7 @@ import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHold
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldResponse;
 import net.firedevops.firemud.worldmanagement.v1.InitialAdmissionBindHold;
 import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
-import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -166,10 +166,11 @@ public final class GameplayCrossServiceStack implements AutoCloseable {
   }
 
   public void clearRedis() {
-    Objects.requireNonNull(gameSession.bean(StringRedisTemplate.class).getConnectionFactory())
-        .getConnection()
-        .serverCommands()
-        .flushAll();
+    for (var role : gameSession.beans(RedisConnectionFactory.class)) {
+      try (var connection = role.getConnection()) {
+        connection.serverCommands().flushAll();
+      }
+    }
   }
 
   public void resetScenarioState() {
@@ -1247,8 +1248,12 @@ public final class GameplayCrossServiceStack implements AutoCloseable {
               accountStub.port(),
               props -> {
                 props.put("game.logic.default-room-id", defaultRoomId);
-                props.put("firemud.redis.host", redisHost);
-                props.put("firemud.redis.port", redisPort);
+                // One container serves both roles, so this stack proves nothing about isolation.
+                props.put("firemud.redis.ephemeral-test-shared-endpoint", "true");
+                props.put("firemud.redis.coord.host", redisHost);
+                props.put("firemud.redis.coord.port", redisPort);
+                props.put("firemud.redis.cache.host", redisHost);
+                props.put("firemud.redis.cache.port", redisPort);
                 props.put("firemud.postgres.host", postgresHost);
                 props.put("firemud.postgres.port", postgresPort);
                 props.put("firemud.postgres.database", postgresDatabase);

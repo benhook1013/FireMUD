@@ -57,18 +57,18 @@ patches:
         namespace: firemud
       data:
         FIREMUD_POSTGRES_HOST: postgres
-        FIREMUD_REDIS_HOST: redis-cache
-        FIREMUD_REDIS_PORT: "6380"
-        FIREMUD_REDIS_USE_SSL: "true"
         FIREMUD_REDIS_COORD_PORT: "6380"
+        FIREMUD_REDIS_COORD_USE_SSL: "true"
         FIREMUD_REDIS_CACHE_PORT: "6380"
+        FIREMUD_REDIS_CACHE_USE_SSL: "true"
         # No service shares an HMAC key here: each process makes its own.
         FIREMUD_AUTH_JWT_PROCESS_LOCAL: "true"
         FIREMUD_AUTH_JWT_SECRET_PATH: null
         # The probe path /actuator/health/firstWalk answers 404 without this.
         MANAGEMENT_ENDPOINT_HEALTH_SHOWCOMPONENTS: always
         FIREMUD_POSTGRES_DB: null
-        OTEL_ENDPOINT: null
+        # Without a collector every service would keep exporting, and wait for it when it stops.
+        OTEL_ENDPOINT: disabled
         FLUENT_ELASTICSEARCH_HOST: null
         FLUENT_ELASTICSEARCH_PORT: null
   # Not part of the first walk: the registration records their writers as absent.

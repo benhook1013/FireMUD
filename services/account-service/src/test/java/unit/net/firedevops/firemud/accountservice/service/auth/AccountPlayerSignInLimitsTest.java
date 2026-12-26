@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Transport;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
@@ -36,14 +37,15 @@ class AccountPlayerSignInLimitsTest {
                             return "signed in";
                           })))
               .toList();
-      running.await();
-
-      assertThatThrownBy(() -> limits.bounded(() -> "must not run"))
-          .isInstanceOfSatisfying(
-              AuthenticationException.class,
-              refusal -> assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER"));
-
-      finish.countDown();
+      try {
+        assertThat(running.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThatThrownBy(() -> limits.bounded(() -> "must not run"))
+            .isInstanceOfSatisfying(
+                AuthenticationException.class,
+                refusal -> assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER"));
+      } finally {
+        finish.countDown();
+      }
       for (var check : checks) assertThat(check.get()).isEqualTo("signed in");
     }
     assertThatThrownBy(() ->
@@ -51,8 +53,29 @@ class AccountPlayerSignInLimitsTest {
               throw new IllegalStateException("hashing failed");
             }))
         .hasMessage("hashing failed");
-    for (int i = 0; i <= AccountPlayerSignInLimits.CONCURRENT_CHECKS; i++) {
-      assertThat(limits.<String>bounded(() -> "place returned")).isEqualTo("place returned");
+    var recovered = new CountDownLatch(AccountPlayerSignInLimits.CONCURRENT_CHECKS);
+    var releaseRecovered = new CountDownLatch(1);
+    try (var callers = Executors.newFixedThreadPool(AccountPlayerSignInLimits.CONCURRENT_CHECKS)) {
+      var checks =
+          IntStream.range(0, AccountPlayerSignInLimits.CONCURRENT_CHECKS)
+              .<Future<String>>mapToObj(ignored ->
+                  callers.submit(() ->
+                      limits.bounded(() -> {
+                        recovered.countDown();
+                        await(releaseRecovered);
+                        return "place returned";
+                      })))
+              .toList();
+      try {
+        assertThat(recovered.await(30, TimeUnit.SECONDS))
+            .as("all check slots are available after an exception")
+            .isTrue();
+      } finally {
+        releaseRecovered.countDown();
+      }
+      for (var check : checks) {
+        assertThat(check.get(30, TimeUnit.SECONDS)).isEqualTo("place returned");
+      }
     }
   }
 

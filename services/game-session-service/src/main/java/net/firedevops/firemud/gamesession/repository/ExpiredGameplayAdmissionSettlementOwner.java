@@ -126,11 +126,15 @@ final class ExpiredGameplayAdmissionSettlementOwner {
     }
     var original = originals.read(inventory.readIssuerCleanupSource(transitionId));
     if (original instanceof CanonicalGameplayIssuerOriginalMemberSource.OrdinaryLocal local) {
-      issuer.reconcileNeverAdmittedCapacity(local.operation());
+      CanonicalGameplayIssuerPartitionBusyException.whileBusy(
+          () -> issuer.reconcileNeverAdmittedCapacity(local.operation()));
     }
-    var release = releases.prepareOrResume(transitionId);
-    releases.completeWithReadback(release, releaseRedis.releaseAndRead(release));
-    retirementRedis.retireAndRead(retirements.prepareOrResume(transitionId));
+    CanonicalGameplayIssuerPartitionBusyException.whileBusy(() -> {
+      var release = releases.prepareOrResume(transitionId);
+      releases.completeWithReadback(release, releaseRedis.releaseAndRead(release));
+    });
+    CanonicalGameplayIssuerPartitionBusyException.whileBusy(
+        () -> retirementRedis.retireAndRead(retirements.prepareOrResume(transitionId)));
   }
 
   /**

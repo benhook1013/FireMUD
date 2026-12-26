@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.service.impl;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Duration;
 import java.util.List;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.service.DisconnectDeduplicationService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,7 +27,7 @@ public final class RedisDisconnectDeduplicationService implements DisconnectDedu
       value = "EI_EXPOSE_REP2",
       justification = "StringRedisTemplate is injected and used internally only")
   public RedisDisconnectDeduplicationService(
-      StringRedisTemplate redisTemplate,
+      @CoordinationRedis StringRedisTemplate redisTemplate,
       @Value("${GAME_SESSION_NOTIFY_DISCONNECT_DEDUP_TTL_MS:3600000}") long ttlMs) {
     this.redisTemplate = redisTemplate;
     this.ttl = Duration.ofMillis(Math.max(ttlMs, 1L));

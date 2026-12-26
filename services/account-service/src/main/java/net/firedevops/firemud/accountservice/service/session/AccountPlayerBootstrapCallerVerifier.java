@@ -36,6 +36,17 @@ public final class AccountPlayerBootstrapCallerVerifier {
   }
 
   public VerifiedCaller requireCaller(String bootstrapToken) {
+    var caller = signedOwner(bootstrapToken);
+    if (!sessionService.isAccountSessionActive(caller.accountId(), bootstrapToken)
+        || accountRepository.browserLogoutStarted(
+            caller.accountUuid(), SessionServiceImpl.tokenHash(bootstrapToken))) {
+      throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Bootstrap token expired");
+    }
+    return caller;
+  }
+
+  /** Identifies the row to lock. Authorization still requires the active-session check. */
+  VerifiedCaller signedOwner(String bootstrapToken) {
     Claims claims = requireSignedBootstrapClaims(bootstrapToken);
     UUID subject =
         claims.get("sub") instanceof String text ? AccountUuidText.parseOrNull(text) : null;
@@ -54,10 +65,7 @@ public final class AccountPlayerBootstrapCallerVerifier {
     } catch (IllegalArgumentException | IllegalStateException | DataAccessException ex) {
       throw new AuthenticationException("AUTH_UNAVAILABLE", "Account authority is unavailable", ex);
     }
-    if (!sessionService.isAccountSessionActive(accountId, bootstrapToken)) {
-      throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Bootstrap token expired");
-    }
-    return new VerifiedCaller(accountId, accountUuid);
+    return new VerifiedCaller(accountId, accountUuid, claims.getId());
   }
 
   private Claims requireSignedBootstrapClaims(String token) {
@@ -109,13 +117,20 @@ public final class AccountPlayerBootstrapCallerVerifier {
     private final long accountId;
     private final UUID accountUuid;
 
-    private VerifiedCaller(long accountId, UUID accountUuid) {
+    private final String jti;
+
+    private VerifiedCaller(long accountId, UUID accountUuid, String jti) {
+      this.jti = jti;
       this.accountId = accountId;
       this.accountUuid = accountUuid;
     }
 
     public long accountId() {
       return accountId;
+    }
+
+    String jti() {
+      return jti;
     }
 
     public UUID accountUuid() {

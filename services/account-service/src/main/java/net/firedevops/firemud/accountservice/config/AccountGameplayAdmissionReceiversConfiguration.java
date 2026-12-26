@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.config;
 
 import io.grpc.BindableService;
 import io.grpc.ServerInterceptors;
+import java.sql.SQLException;
 import java.time.Clock;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewCapacityExecutionReadClient;
@@ -15,7 +16,7 @@ import net.firedevops.firemud.accountservice.repository.AccountConnectScopeRepos
 import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionLeaseOwner;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository;
-import net.firedevops.firemud.accountservice.repository.AccountIssuerSourceSnapshotReadOwner;
+import net.firedevops.firemud.accountservice.repository.AccountIssuerSourceReadPool;
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwner;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
@@ -29,6 +30,7 @@ import net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner;
 import net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker;
 import net.firedevops.firemud.accountservice.service.impl.AccountIssuerAuthoritySourceGrpcService;
 import net.firedevops.firemud.accountservice.service.impl.AccountPlayerAdmissionEntitlementGrpcService;
+import net.firedevops.firemud.accountservice.service.session.AccountAuthorityNotices;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifier;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionLeaseManualFactory;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionLeaseWorkloadGuard;
@@ -37,16 +39,21 @@ import net.firedevops.firemud.accountservice.service.session.AccountGameplayDele
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationTokenRegistry;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtJwksTrustedSource;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeCryptography;
+import net.firedevops.firemud.common.config.PostgresProperties;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
+import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import org.jooq.DSLContext;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.PlatformTransactionManager;
 
 /**
@@ -71,15 +78,16 @@ public class AccountGameplayAdmissionReceiversConfiguration {
     return new AccountOriginalNewFinalAdmissionGrpcReadClient(endpoints, tls, channels, namespace);
   }
 
+  @Bean(destroyMethod = "close")
+  AccountIssuerSourceReadPool issuerSourceReadPool(DataSource dataSource) throws SQLException {
+    return new AccountIssuerSourceReadPool(dataSource);
+  }
+
   @Bean
   BindableService issuerAuthoritySourceReceiver(
-      AccountAuthoritySourceEvidenceRepository sources,
-      DSLContext dsl,
-      @Qualifier("transactionManager") PlatformTransactionManager transactions,
+      AccountIssuerSourceReadPool reads,
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
-    var sourceOwner =
-        new AccountIssuerSourceSnapshotReadOwner(sources, dsl, transactions, namespace);
-    var service = new AccountIssuerAuthoritySourceGrpcService(sourceOwner);
+    var service = new AccountIssuerAuthoritySourceGrpcService(reads.owner(namespace));
     return () -> ServerInterceptors.intercept(service, new GrpcPeerIdentityInterceptor());
   }
 
@@ -89,8 +97,20 @@ public class AccountGameplayAdmissionReceiversConfiguration {
     return new AccountGameplayAdmissionCallerVerifier(jwks, committed, Clock.systemUTC());
   }
 
+  /** LISTEN needs one private, persistent connection outside the application pool. */
+  @Bean(initMethod = "start", destroyMethod = "close")
+  @ConditionalOnProperty(name = FirstWalkWorkload.ENABLED, havingValue = "true")
+  AccountAuthorityNotices accountAuthorityNotices(PostgresProperties postgres) {
+    String url =
+        "jdbc:postgresql://%s:%d/%s?connectTimeout=5&socketTimeout=10"
+            .formatted(postgres.getHost(), postgres.getPort(), postgres.getDatabase());
+    return new AccountAuthorityNotices(
+        new DriverManagerDataSource(url, postgres.getUsername(), postgres.getPassword()));
+  }
+
   @Bean
   BindableService accountGameplayAdmissionLeaseReceiver(
+      ObjectProvider<AccountAuthorityNotices> notices,
       AccountGameplayAdmissionCallerVerifier verifier,
       CanonicalGameplayAdmissionDecisionReadClient decisions,
       DataSource dataSource,
@@ -112,7 +132,7 @@ public class AccountGameplayAdmissionReceiversConfiguration {
             finalReads);
     var receiver =
         AccountGameplayAdmissionLeaseManualFactory.createUnregisteredReceiver(
-            leases, credentials, namespace);
+            leases, credentials, namespace, notices.getIfAvailable());
     var guard = new AccountGameplayAdmissionLeaseWorkloadGuard(namespace);
     return () ->
         ServerInterceptors.interceptForward(receiver, new GrpcPeerIdentityInterceptor(), guard);

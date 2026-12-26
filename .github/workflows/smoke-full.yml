@@ -54,13 +54,8 @@ concurrency:
 
 jobs:
   smoke-full:
-    name: Smoke Tests (Full Stack, ${{ matrix.transport }})
+    name: Smoke Tests (Full Stack)
     if: ${{ inputs.action == 'full' }}
-    strategy:
-      # Each transport proves PLAY with its own cluster and player.
-      fail-fast: false
-      matrix:
-        transport: [telnet, websocket]
     runs-on: ubuntu-latest
     timeout-minutes: 50
     env:
@@ -171,63 +166,22 @@ jobs:
                       raise SystemExit(f"runtime_digests has an invalid digest for {service}")
               refs = {service: f"@{digest}" for service, digest in digests.items()}
 
-          # The installed proof selects its images by tag, so give each exact digest that local tag.
+          # The install tool takes the images of its own checkout, so give each exact digest that tag too.
+          head = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
           for service, ref in sorted(refs.items()):
               image = f"ghcr.io/benhook1013/{service}"
               subprocess.run(["docker", "pull", "--quiet", image + ref], check=True)
-              subprocess.run(["docker", "tag", image + ref, f"{image}:{os.environ['SMOKE_IMAGE_TAG']}"], check=True)
+              for tag in (os.environ["SMOKE_IMAGE_TAG"], head):
+                  subprocess.run(["docker", "tag", image + ref, f"{image}:{tag}"], check=True)
           PY
 
       - name: Prove the Logging and Admin image starts
-        if: ${{ matrix.transport == 'telnet' }}
         run: bash ./dev-tools/smoke/verify-logging-admin-image.sh "$SMOKE_IMAGE_TAG"
 
-      - name: Build the Game Session migration driver
-        run: bash ./dev-tools/hosted/account-bootstrap/installed-smoke/build-migration-driver-image.sh "$(git rev-parse HEAD)"
+      - name: Build the install tool's own images
+        run: bash ./dev-tools/hosted/account-bootstrap/first-walk/build-tool-images.sh "$(git rev-parse HEAD)"
 
-      - name: 🧪 Prove LOGIN, PLAY and LOOK
-        id: runtime-smoke
-        env:
-          KIND_NODE_IMAGE: ${{ steps.workflow-tool-versions.outputs.kind-node-image }}
-          SMOKE_TRANSPORT: ${{ matrix.transport }}
+      - name: 🧪 Prove LOGIN, PLAY, LOOK and MOVE
         run: |
-          python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
-            --repo "$GITHUB_WORKSPACE" --run-directory "$RUNNER_TEMP/firemud-installed-smoke" \
-            --kind-binary "$RUNNER_TEMP/firemud-installed-smoke-tools/kind" \
-            --node-image "$KIND_NODE_IMAGE" --image-tag "$SMOKE_IMAGE_TAG" --checkout-sha "$(git rev-parse HEAD)" \
-            --transport "$SMOKE_TRANSPORT"
-
-      - name: 🧹 Stop Smoke Stack
-        if: ${{ always() && steps.runtime-smoke.outcome != 'skipped' }}
-        run: |
-          cleanup_root="$RUNNER_TEMP/firemud-installed-smoke"
-          if [[ ! -e "$cleanup_root/smoke-cleanup-receipt.json" &&
-                ( -f "$cleanup_root/smoke-cleanup-intent.json" ||
-                  ( -f "$cleanup_root/first-open-terminal-receipt.json" &&
-                    -f "$cleanup_root/first-open-termination-receipt.json" &&
-                    -f "$cleanup_root/entity-actor-state-intent.json" ) ) ]] ||
-             [[ -f "$cleanup_root/stopped-cleanup-intent.json" && ! -e "$cleanup_root/stopped-cleanup-receipt.json" ]] ||
-             [[ -f "$cleanup_root/pre-open-cleanup-intent.json" && ! -e "$cleanup_root/pre-open-cleanup-receipt.json" ]]; then
-            # The runner rechecks the original private scope and owner proofs;
-            # file presence here only selects the bounded recovery entry point.
-            python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
-              --resume-cleanup "$cleanup_root" || exit $?
-          fi
-          python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
-            --verify-cleanup "$cleanup_root"
-
-      - name: Retain installed Smoke receipts
-        if: ${{ always() && steps.runtime-smoke.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: installed-smoke-${{ matrix.transport }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/firemud-installed-smoke/first-open-terminal-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/catalog-provenance-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/positive-${{ matrix.transport }}-player-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/postgres-installation-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/game-session/first-open-runtime-role.json
-            ${{ runner.temp }}/firemud-installed-smoke/first-open-termination-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/smoke-cleanup-receipt.json
-          if-no-files-found: ignore
-          retention-days: 3
+          python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_smoke.py \
+            --folder "$RUNNER_TEMP/first-walk" --kind "$RUNNER_TEMP/firemud-installed-smoke-tools/kind"

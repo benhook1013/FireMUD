@@ -9,5 +9,7 @@ public interface SessionService {
 
   Long getAccountId(Long tenantId, String token);
 
+  void removeAccountSessionByHash(Long accountId, String hash);
+
   boolean isAccountSessionActive(Long accountId, String token);
 }

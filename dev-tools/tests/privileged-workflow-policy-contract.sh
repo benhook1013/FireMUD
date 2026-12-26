@@ -26,7 +26,6 @@ PROTECTED_BRANCH_JOBS = {
     ("runtime-images.yml", "build-runtime-images"): PROTECTED_ONLY,
     ("runtime-images.yml", "publish-backup-verifier"): PROTECTED_ONLY,
     ("runtime-images.yml", "publish-hosted-identity-controller"): PROTECTED_ONLY,
-    ("runtime-images.yml", "publish-playable-release"): PROTECTED_ONLY,
     ("publish-trusted-minio-source-images.yml", "publish"): None,
     ("dev-demo.yml", "dev-demo-deploy"): None,
 }

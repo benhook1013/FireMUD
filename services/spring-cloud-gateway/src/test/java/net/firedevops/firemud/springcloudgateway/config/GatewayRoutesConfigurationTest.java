@@ -57,6 +57,7 @@ class GatewayRoutesConfigurationTest {
           "account-auth-bootstrap-characters",
           "account-auth-bootstrap-join",
           "account-auth-connect-token",
+          "account-auth-logout",
           "account-auth-request-password-reset",
           "account-auth-complete-password-reset",
           "account-auth-request-email-verification",

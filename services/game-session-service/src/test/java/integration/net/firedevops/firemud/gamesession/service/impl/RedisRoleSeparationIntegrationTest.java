@@ -1,0 +1,279 @@
+package net.firedevops.firemud.gamesession.service.impl;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import net.firedevops.firemud.common.config.RedisRoleAutoConfiguration;
+import net.firedevops.firemud.common.runtime.RuntimeIdentity;
+import net.firedevops.firemud.gamesession.config.RedisRoles;
+import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
+import net.firedevops.firemud.gamesession.repository.GameplayCommandRepository;
+import net.firedevops.firemud.gamesession.repository.RuntimeRegionStatusRepository;
+import net.firedevops.firemud.gamesession.service.SessionAuthenticationService;
+import net.firedevops.firemud.test.TestContainerImages;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.health.contributor.HealthIndicator;
+import org.springframework.boot.health.contributor.Status;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+/** Game Session's two Redis roles against two real servers (ADR 0171). */
+@Testcontainers(disabledWithoutDocker = true)
+@SuppressWarnings("resource")
+class RedisRoleSeparationIntegrationTest {
+  private static final int REDIS_PORT = 6379;
+
+  @Container
+  static final GenericContainer<?> COORDINATION =
+      new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(REDIS_PORT);
+
+  @Container
+  static final GenericContainer<?> CACHE =
+      new GenericContainer<>(TestContainerImages.redis())
+          .withExposedPorts(REDIS_PORT)
+          .withCommand("redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru");
+
+  private final ApplicationContextRunner gameSession =
+      new ApplicationContextRunner()
+          .withConfiguration(AutoConfigurations.of(RedisRoleAutoConfiguration.class))
+          .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
+          .withUserConfiguration(RedisRoles.class);
+
+  @BeforeEach
+  void emptyBothServers() throws Exception {
+    redis(COORDINATION, "FLUSHALL");
+    redis(CACHE, "FLUSHALL");
+  }
+
+  @Test
+  void theTickQueueReachesOnlyCoordinationAndLimitsReachOnlyTheCache() throws Exception {
+    gameSession
+        .withUserConfiguration(Consumers.class)
+        .withPropertyValues(endpoint("coord", COORDINATION))
+        .withPropertyValues(endpoint("cache", CACHE))
+        .run(context -> {
+          context
+              .getBean(TickQueueControlService.class)
+              .enqueueCommand(42L, 9001L, "cmd-1", "look", false);
+          assertThat(context.getBean(SessionRateLimiterImpl.class).allow(7L)).isTrue();
+          assertThat(context.getBean(IpConnectionLimiterImpl.class).tryRegister("192.0.2.1", 7L))
+              .isTrue();
+
+          assertThat(redis(COORDINATION, "KEYS", "*"))
+              .contains("gamesession:tick:queue:42:9001")
+              .doesNotContain("ratelimit:", "ipconn:", "sessionip:");
+          assertThat(redis(CACHE, "KEYS", "*"))
+              .contains("ipconn:192.0.2.1", "sessionip:7")
+              .doesNotContain("gamesession:tick:");
+          assertThat(context.getBeansOfType(HealthIndicator.class).values())
+              .hasSize(2)
+              .allSatisfy(check -> assertThat(status(check)).isEqualTo(Status.UP));
+        });
+  }
+
+  @Test
+  void oneServerUnderTwoAddressesStopsStartup() throws IOException {
+    // Bridge IPs need not be reachable from the host (Docker Desktop). Forward a distinct
+    // host-loopback port to the same published Redis endpoint, without changing the Redis process.
+    try (var listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        var forwarding = Executors.newVirtualThreadPerTaskExecutor()) {
+      try {
+        forwarding.execute(() -> acceptRedis(listener, forwarding));
+        String host = listener.getInetAddress().getHostAddress();
+        int port = listener.getLocalPort();
+        assertThat(
+                host.equals(COORDINATION.getHost())
+                    && port == COORDINATION.getMappedPort(REDIS_PORT))
+            .isFalse();
+        gameSession
+            .withPropertyValues(endpoint("coord", COORDINATION))
+            .withPropertyValues(
+                "firemud.redis.cache.host=" + host, "firemud.redis.cache.port=" + port)
+            .run(context ->
+                assertThat(context)
+                    .getFailure()
+                    .rootCause()
+                    .hasMessageContaining("reach the same Redis process"));
+      } finally {
+        listener.close();
+        forwarding.shutdownNow();
+      }
+    }
+  }
+
+  private static void acceptRedis(ServerSocket listener, ExecutorService forwarding) {
+    try {
+      while (!listener.isClosed()) {
+        var incoming = listener.accept();
+        forwarding.execute(() -> relayRedis(incoming, forwarding));
+      }
+    } catch (IOException ignored) {
+      // Closing the listener ends the accept loop.
+    }
+  }
+
+  private static void relayRedis(Socket incoming, ExecutorService forwarding) {
+    try (incoming;
+        var upstream = new Socket()) {
+      upstream.connect(
+          new InetSocketAddress(COORDINATION.getHost(), COORDINATION.getMappedPort(REDIS_PORT)),
+          5000);
+      forwarding.execute(() -> forwardRedis(upstream, incoming));
+      forwardRedis(incoming, upstream);
+    } catch (IOException ignored) {
+      // A closed Redis connection or teardown ends both relay directions.
+    }
+  }
+
+  private static void forwardRedis(Socket source, Socket target) {
+    try (source;
+        target) {
+      source.getInputStream().transferTo(target.getOutputStream());
+    } catch (IOException ignored) {
+      // Closing either endpoint interrupts the peer's copying thread.
+    }
+  }
+
+  @Test
+  void aCoordinationServerThatEvictsStopsStartup() {
+    gameSession
+        .withPropertyValues(endpoint("coord", CACHE))
+        .withPropertyValues(endpoint("cache", COORDINATION))
+        .run(context ->
+            assertThat(context)
+                .getFailure()
+                .rootCause()
+                .hasMessageContaining("may evict keys")
+                .hasMessageContaining("allkeys-lru"));
+  }
+
+  @Test
+  void nothingUsesACoordinationServerUntilItHasAnswered() throws Exception {
+    var password = "not-given-to-the-service";
+    try (var late =
+        new GenericContainer<>(TestContainerImages.redis())
+            .withExposedPorts(REDIS_PORT)
+            .withCommand("redis-server", "--requirepass", password)) {
+      late.start();
+      gameSession
+          .withUserConfiguration(Consumers.class)
+          .withPropertyValues(endpoint("coord", late))
+          .withPropertyValues(endpoint("cache", CACHE))
+          .run(context -> {
+            var check = context.getBean("coordinationRedisHealthIndicator", HealthIndicator.class);
+            var queue = context.getBean(TickQueueControlService.class);
+            assertThat(status(check)).isEqualTo(Status.DOWN);
+
+            // The server is reachable and would now accept the write, but was not yet confirmed as
+            // non-evicting: a background writer such as the tick scheduler must still be refused.
+            redis(late, "-a", password, "CONFIG", "SET", "maxmemory-policy", "allkeys-lru");
+            redis(late, "-a", password, "CONFIG", "SET", "requirepass", "");
+            for (long end = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+                System.nanoTime() < end;
+                Thread.sleep(250)) {
+              assertThatThrownBy(() -> queue.enqueueCommand(42L, 9001L, "cmd-1", "look", false))
+                  .isInstanceOf(IllegalStateException.class);
+            }
+            assertThat(redis(late, "KEYS", "*")).isBlank();
+            assertThat(status(check)).isEqualTo(Status.DOWN);
+
+            redis(late, "CONFIG", "SET", "maxmemory-policy", "noeviction");
+            for (long end = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+                status(check) != Status.UP && System.nanoTime() < end; ) {
+              Thread.sleep(250);
+            }
+            assertThat(status(check)).isEqualTo(Status.UP);
+            queue.enqueueCommand(42L, 9001L, "cmd-1", "look", false);
+            assertThat(redis(late, "KEYS", "*")).contains("gamesession:tick:queue:42:9001");
+          });
+    }
+  }
+
+  private static Status status(HealthIndicator check) {
+    return Objects.requireNonNull(check.health()).getStatus();
+  }
+
+  private static String[] endpoint(String role, GenericContainer<?> server) {
+    return new String[] {
+      "firemud.redis." + role + ".host=" + server.getHost(),
+      "firemud.redis." + role + ".port=" + server.getMappedPort(REDIS_PORT)
+    };
+  }
+
+  private static String redis(GenericContainer<?> server, String... command) throws Exception {
+    var arguments = new ArrayList<>(List.of("redis-cli"));
+    arguments.addAll(List.of(command));
+    return server.execInContainer(arguments.toArray(String[]::new)).getStdout();
+  }
+
+  @Configuration(proxyBeanMethods = false)
+  @Import({
+    TickQueueControlService.class,
+    SessionRateLimiterImpl.class,
+    IpConnectionLimiterImpl.class
+  })
+  static class Consumers {
+    @Bean
+    GameplayCommandRepository gameplayCommandRepository() {
+      var commands = mock(GameplayCommandRepository.class);
+      when(commands.lockAcceptedCommandForStaging(anyLong(), anyLong(), any(), any(), anyBoolean()))
+          .thenReturn(true);
+      when(commands.markAcceptedCommandStaged(anyLong(), anyLong(), any(), any(Instant.class)))
+          .thenReturn(true);
+      return commands;
+    }
+
+    @Bean
+    GameInstanceRepository gameInstanceRepository() {
+      return mock(GameInstanceRepository.class);
+    }
+
+    @Bean
+    RuntimeRegionStatusRepository runtimeRegionStatusRepository() {
+      return mock(RuntimeRegionStatusRepository.class);
+    }
+
+    @Bean
+    SessionAuthenticationService sessionAuthenticationService() {
+      return mock(SessionAuthenticationService.class);
+    }
+
+    @Bean
+    RuntimeIdentity runtimeIdentity() {
+      return new RuntimeIdentity(
+          "game-session-service", "role-test", "test-host", Instant.EPOCH, null, null, null);
+    }
+
+    @Bean(destroyMethod = "shutdownNow")
+    ScheduledExecutorService queueLockRenewalExecutor() {
+      return Executors.newSingleThreadScheduledExecutor();
+    }
+  }
+}

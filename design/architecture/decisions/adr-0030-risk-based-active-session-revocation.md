@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-No complete producer/consumer, monotonic issuer/membership versions, authority-generation workflow, bounded active-session index, or hard-cutoff proof exists. Current code principally rechecks membership and a limited entitlement response at `PLAY`; authority, grant, and billing changes do not revoke already-connected sessions.
+No complete producer/consumer, monotonic issuer/membership versions, authority-generation workflow, bounded active-session index, or hard-cutoff proof exists. Current code principally rechecks membership and a limited entitlement response at `PLAY`; outside the first walk, no authority event reaches Game Session. The default-off first-walk composition finds a changed authority through its [recheck](../microservices/game-session-service/runtime-and-data.md#served-admissions-and-their-recheck), which a notice from Account starts at once, and then ends the connected session.
 
 ## Decision Record
 
@@ -19,6 +19,23 @@ No complete producer/consumer, monotonic issuer/membership versions, authority-g
 - Human review date: 2026-07-19
 - Human review disposition: Revised
 - Review source: `SESSION-07`
+
+## Revision of 26 December 2026
+
+The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions). The batched check, the time limit and the notice run in the default-off first walk. Where this section differs from the text below, it applies.
+
+**Unchanged:** which changes end a session, the billing matrix, Account's transaction and its numbered outbox streams, the checks and leases for new admission, reconnect and resume, and the limit of 60 seconds from Account's commit to the closed connection.
+
+**Changed, for sessions that are already connected:**
+
+- A notice carries no authority. It names an outbox stream and sequence and makes Game Session check the affected sessions with Account at once. A lost, repeated or reordered notice therefore cannot give a wrong result.
+- Account answers for many sessions in one call. It says whether each exact admission still stands, by comparing the generations and issuance fence it was granted on with the current ones. These only rise, so a ban that was missed and later lifted still ends the older session.
+- An answer to a question asked before a notice arrived does not clear that notice.
+- Every connected session is also checked in the background, whether or not a notice arrived. After the notice stream reconnects, all local sessions are checked, because notices may have been missed.
+- A session that Account reports as ended is closed. A session without a new confirmation ends in time to be closed within the 60 seconds, as [ADR 0037](./adr-0037-fail-closed-token-authority-outages-with-bounded-active-gameplay.md) describes.
+- An ended session never becomes served again. Its waiting commands are dropped, and a batch that is already sealed finishes.
+
+**No longer required for connected sessions,** under "Delivery And Bounded Enforcement": the durable, idempotent consumption of the event payload with its stored sequence and duplicate evidence, the bootstrap of a stream, and the local issuer-generation projection. A gap in the notices starts a check; by itself it does not end a session.
 
 ## Context
 

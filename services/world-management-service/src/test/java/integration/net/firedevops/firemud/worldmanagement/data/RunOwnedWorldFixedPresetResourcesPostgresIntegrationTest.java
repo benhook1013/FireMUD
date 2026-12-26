@@ -117,6 +117,7 @@ import org.springframework.mock.env.MockEnvironment;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.annotation.ScheduledAnnotationBeanPostProcessor;
 import org.springframework.scheduling.annotation.SchedulingConfiguration;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -141,6 +142,7 @@ import tools.jackson.databind.node.ObjectNode;
  * evidence of genuine external installation completeness or custody.
  */
 @Testcontainers(disabledWithoutDocker = true)
+@DirtiesContext
 @SuppressWarnings("resource")
 @SpringBootTest(
     classes = WorldManagementServiceApplication.class,
@@ -2249,10 +2251,12 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(activation.get("result_row_version", Long.class));
   }
 
-  @Test
-  void fixturePlacementRejectsAnotherOperationAndRetainsOriginalLocation() throws Exception {
-    controlledInstallation = registerControlledInstallation(true);
-    var fixture = prepareActiveFixtureHold();
+  private record PlacedFixture(
+      WorldCanonicalInitialAdmissionHold.HoldIdentity hold,
+      GameSessionCanonicalInitialAdmissionOwnerProof terminal,
+      FixturePlacement placement) {}
+
+  private PlacedFixture settleAndPlace(PreparedFixtureHold fixture) throws Exception {
     var request = fixture.holdRequest();
     var hold = fixture.holds().acquire(request, fixture.lifecycleRequest());
     var terminal =
@@ -2268,7 +2272,58 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     var holdOwner =
         new WorldCanonicalInitialAdmissionHoldOwner(fixture.holds(), ignored -> terminal);
     assertThat(holdOwner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
-    var placement = applyFixturePlacement(fixture, hold, terminal);
+    return new PlacedFixture(hold, terminal, applyFixturePlacement(fixture, hold, terminal));
+  }
+
+  @Test
+  void regionalMoveBatchesUseTheMigratedWorldAndBothLocationOrigins() throws Exception {
+    controlledInstallation = registerControlledInstallation(true);
+    var fixture = prepareActiveFixtureHold();
+    var request = fixture.holdRequest();
+    var placement = settleAndPlace(fixture).placement();
+    // Prove the launch facts on the original guarded installation, before copying its rows.
+    long world = fixture.association().worldInstanceId();
+    assertSqlState(
+        () ->
+            dsl.execute(
+                "UPDATE world_canonical_instance_association SET canonical_version_id=gen_random_uuid() WHERE world_instance_id=?",
+                world),
+        "55000");
+    assertSqlState(
+        () ->
+            dsl.execute(
+                "DELETE FROM world_canonical_instance_topology_identity WHERE world_instance_id=? AND family='ROOM_EXIT'",
+                world),
+        "55000");
+    assertSqlState(
+        () ->
+            dsl.execute(
+                """
+                UPDATE room_instance_exit SET direction='WEST' WHERE id IN (
+                  SELECT runtime_row_id FROM world_canonical_instance_topology_identity
+                  WHERE family='ROOM_EXIT' AND world_instance_id=?)
+                """,
+                world),
+        "23514",
+        "no exact transaction execution manifest");
+    String schema = "world_batches_" + UUID.randomUUID().toString().replace("-", "");
+    net.firedevops.firemud.worldmanagement.tenant.RegionMovePostgresProof.run(
+        dataSource(schema),
+        schema,
+        request.canonicalGameInstanceId(),
+        world,
+        placement.request().operationId());
+  }
+
+  @Test
+  void fixturePlacementRejectsAnotherOperationAndRetainsOriginalLocation() throws Exception {
+    controlledInstallation = registerControlledInstallation(true);
+    var fixture = prepareActiveFixtureHold();
+    var request = fixture.holdRequest();
+    var placed = settleAndPlace(fixture);
+    var hold = placed.hold();
+    var terminal = placed.terminal();
+    var placement = placed.placement();
     var placements = placement.repository();
     var json = placement.requestJson();
     var lifecycle = placement.lifecycle();

@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import net.firedevops.firemud.common.i18n.LocalizedTextVariants;
+import net.firedevops.firemud.common.redis.CacheRedis;
 import net.firedevops.firemud.worldmanagement.config.WorldProperties;
 import net.firedevops.firemud.worldmanagement.dto.RoomSnapshotDto;
 import net.firedevops.firemud.worldmanagement.dto.RoomSnapshotDto.RoomExitSnapshotDto;
@@ -36,7 +37,7 @@ public class RoomServiceImpl implements RoomService {
   private static final String DEFAULT_SOURCE_LOCALE = "en-NZ";
 
   private final RoomInstanceRepository roomInstanceRepository;
-  private final RedisTemplate<String, Object> redisTemplate;
+  @CacheRedis private final RedisTemplate<String, Object> redisTemplate;
   private final MeterRegistry meterRegistry;
   private final WorldProperties worldProperties;
   private final RoomInstanceExitRepository roomInstanceExitRepository;
@@ -131,18 +132,21 @@ public class RoomServiceImpl implements RoomService {
             exit.getToRoomInstance().getName(),
             exit.getToRoomInstance().getNameLocalizedVariantsJson(),
             preferredLocaleTag);
-    String description = "Leads toward " + targetName;
-    return new RoomExitSnapshotDto(
+    return exitSnapshot(
         exit.getId(),
         exit.getToRoomInstance().getRoomInstanceRowId(),
         targetName,
         exit.getDirection(),
-        exit.getDirection(),
-        description,
         exit.getCost());
   }
 
-  private String buildShortDescription(String description) {
+  static RoomExitSnapshotDto exitSnapshot(
+      Long id, Long target, String name, String direction, Integer cost) {
+    return new RoomExitSnapshotDto(
+        id, target, name, direction, direction, "Leads toward " + name, cost);
+  }
+
+  static String buildShortDescription(String description) {
     if (description == null || description.isBlank()) {
       return "";
     }
@@ -173,6 +177,15 @@ public class RoomServiceImpl implements RoomService {
 
   private String resolveLocalizedText(
       String sourceText, String localizedVariantsJson, String preferredLocaleTag) {
+    return resolveLocalizedText(
+        objectMapper, sourceText, localizedVariantsJson, preferredLocaleTag);
+  }
+
+  static String resolveLocalizedText(
+      tools.jackson.databind.ObjectMapper objectMapper,
+      String sourceText,
+      String localizedVariantsJson,
+      String preferredLocaleTag) {
     if (localizedVariantsJson == null || localizedVariantsJson.isBlank()) {
       return sourceText == null ? "" : sourceText;
     }

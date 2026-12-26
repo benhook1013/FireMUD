@@ -123,14 +123,13 @@ final class CanonicalMovementBatchRepository {
   }
 
   /**
-   * Exact retained command/root of a batch whose outcome this process may not know. This is not an
-   * admission read: selection already froze the original binding, and it need not remain ACTIVE to
-   * settle.
+   * Exact retained command/root for a possible prior dispatch. This is not an admission read:
+   * selection already froze the original binding, and it need not remain ACTIVE to settle.
    */
   CanonicalMovementRootRepository.RetainedMove readRecoveryRoot(Owner owner, Batch expected) {
     return transact(tx -> {
       Batch current = requireActive(snapshot(tx, owner), expected);
-      if (!current.equals(expected) || current.cleared()) {
+      if (!current.equals(expected) || current.cleared() || current.state() == State.PREPARED) {
         throw unavailable();
       }
       Record actor =
@@ -169,7 +168,7 @@ final class CanonicalMovementBatchRepository {
           || plan.executorFence() != current.originalFence()
           || !current.effectId().equals(move.root().effectId())
           || !current.requestDigest().equals(move.root().requestDigest())
-          || (current.state() == State.COMMITTED) != move.root().settled()) throw unavailable();
+          || (current.state() == State.COMMITTED) != move.root().applied()) throw unavailable();
       requireRoot(tx, plan, current, current.state() == State.COMMITTED);
       return move;
     });
@@ -323,68 +322,45 @@ final class CanonicalMovementBatchRepository {
         CanonicalMovementCommandLifecycle.markApplied(tx, owner, current);
         return current;
       }
-      Batch committed = finishTick(tx, owner, before, current);
+      if (before.lastCommittedTickId() != current.tickId() - 1) throw unavailable();
+      if (tx.execute(
+              """
+              UPDATE game_session_canonical_movement_batch
+              SET state = 'COMMITTED', committed_at = clock_timestamp()
+              WHERE batch_id = ? AND state = 'STAGED'
+              """,
+              current.batchId())
+          != 1) throw unavailable();
+      if (tx.execute(
+              """
+              UPDATE game_session_region_runtime_status
+              SET last_committed_tick_id = ?, last_committed_tick_batch_id = ?,
+                  updated_at = clock_timestamp()
+              WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?
+                AND region_epoch = ? AND executor_fence = ? AND lease_token_correlation = ?
+                AND owner_service = ? AND owner_instance_id = ? AND NOT paused
+                AND last_committed_tick_id = ?
+                AND last_committed_tick_batch_id IS NOT DISTINCT FROM ?
+              """,
+              current.tickId(),
+              current.batchId().toString(),
+              owner.tenantId(),
+              owner.gameInstanceId(),
+              owner.regionId(),
+              owner.regionEpoch(),
+              owner.executorFence(),
+              owner.leaseTokenCorrelation(),
+              owner.ownerService(),
+              owner.ownerInstanceId(),
+              before.lastCommittedTickId(),
+              before.lastCommittedBatchId() == null
+                  ? null
+                  : before.lastCommittedBatchId().toString())
+          != 1) throw unavailable();
+      Batch committed = requireActive(snapshot(tx, owner), current);
       CanonicalMovementCommandLifecycle.markApplied(tx, owner, committed);
       return committed;
     });
-  }
-
-  /**
-   * Ends a batch whose effect World excluded for good. The tick it had taken is finished without
-   * any effect, and its command is recorded as not applied.
-   */
-  Batch abandon(Owner owner, Batch expected, CanonicalMovementPlan plan) {
-    if (!owner.matches(plan) || owner.executorFence() < plan.executorFence()) throw unavailable();
-    return transact(tx -> {
-      Snapshot before = snapshot(tx, owner);
-      Batch current = requireActive(before, expected);
-      if (plan.executorFence() != current.originalFence()
-          || (owner.executorFence() == plan.executorFence() && !current.matches(owner))
-          || current.state() == State.COMMITTED) throw unavailable();
-      requireRoot(tx, plan, current, false);
-      roots.abandonUnderLockedRegion(tx, plan);
-      Batch committed = finishTick(tx, owner, before, current);
-      CanonicalMovementCommandLifecycle.markInterrupted(tx, owner, committed);
-      return committed;
-    });
-  }
-
-  private static Batch finishTick(DSLContext tx, Owner owner, Snapshot before, Batch current) {
-    if (before.lastCommittedTickId() != current.tickId() - 1) throw unavailable();
-    if (tx.execute(
-            """
-            UPDATE game_session_canonical_movement_batch
-            SET state = 'COMMITTED', committed_at = clock_timestamp()
-            WHERE batch_id = ? AND state = ?
-            """,
-            current.batchId(),
-            current.state().name())
-        != 1) throw unavailable();
-    if (tx.execute(
-            """
-            UPDATE game_session_region_runtime_status
-            SET last_committed_tick_id = ?, last_committed_tick_batch_id = ?,
-                updated_at = clock_timestamp()
-            WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?
-              AND region_epoch = ? AND executor_fence = ? AND lease_token_correlation = ?
-              AND owner_service = ? AND owner_instance_id = ? AND NOT paused
-              AND last_committed_tick_id = ?
-              AND last_committed_tick_batch_id IS NOT DISTINCT FROM ?
-            """,
-            current.tickId(),
-            current.batchId().toString(),
-            owner.tenantId(),
-            owner.gameInstanceId(),
-            owner.regionId(),
-            owner.regionEpoch(),
-            owner.executorFence(),
-            owner.leaseTokenCorrelation(),
-            owner.ownerService(),
-            owner.ownerInstanceId(),
-            before.lastCommittedTickId(),
-            before.lastCommittedBatchId() == null ? null : before.lastCommittedBatchId().toString())
-        != 1) throw unavailable();
-    return requireActive(snapshot(tx, owner), current);
   }
 
   /** Caller must prove exact terminal metadata and the fenced Redis cleanup postimage. */
@@ -472,7 +448,7 @@ final class CanonicalMovementBatchRepository {
               JOIN game_session_movement_root r ON r.effect_id = b.effect_id
               WHERE b.batch_id = ? AND b.tenant_id = ? AND b.game_instance_id = ?
                 AND b.region_id = ? AND b.region_epoch = ? AND b.tick_id = ?
-                AND b.state = 'COMMITTED' AND (r.applied_at IS NOT NULL OR r.abandoned_at IS NOT NULL)
+                AND b.state = 'COMMITTED' AND r.applied_at IS NOT NULL
                 AND r.tenant_id = b.tenant_id AND r.game_instance_id = b.game_instance_id
                 AND r.region_id = b.region_id AND r.region_epoch = b.region_epoch
                 AND r.executor_fence = b.original_fence AND r.request_digest = b.request_digest
@@ -491,8 +467,7 @@ final class CanonicalMovementBatchRepository {
     Record activeRow =
         tx.fetchOne(
             """
-            SELECT b.*, r.applied_at IS NOT NULL AS root_applied,
-                   r.abandoned_at IS NOT NULL AS root_abandoned,
+            SELECT b.*, r.applied_at AS root_applied_at,
                    (r.tenant_id = b.tenant_id AND r.game_instance_id = b.game_instance_id
                     AND r.region_id = b.region_id AND r.region_epoch = b.region_epoch
                     AND r.executor_fence = b.original_fence AND r.request_digest = b.request_digest)
@@ -506,19 +481,16 @@ final class CanonicalMovementBatchRepository {
             owner.gameInstanceId(),
             owner.regionId());
     Batch active = activeRow == null ? null : batch(activeRow);
-    boolean applied = active != null && activeRow.get("root_applied", Boolean.class);
-    boolean abandoned = active != null && activeRow.get("root_abandoned", Boolean.class);
     if (active != null
         && (!Boolean.TRUE.equals(activeRow.get("root_matches", Boolean.class))
             || activeRow.get("region_epoch", Long.class) != owner.regionEpoch()
             || owner.executorFence() < active.originalFence()
             || (owner.executorFence() == active.originalFence() && !active.matches(owner))
-            || (active.state() == State.PREPARED && applied)
-            || (active.state() != State.COMMITTED && abandoned)
+            || (active.state() == State.PREPARED && activeRow.get("root_applied_at") != null)
             || (active.state() == State.COMMITTED
                 ? active.tickId() != tick
                     || !active.batchId().equals(committed)
-                    || !(applied || abandoned)
+                    || activeRow.get("root_applied_at") == null
                 : tick == Long.MAX_VALUE || active.tickId() != tick + 1))) throw unavailable();
     if (lastCommitted != null
         && (active == null || !active.batchId().equals(lastCommitted.batchId()))
@@ -531,7 +503,7 @@ final class CanonicalMovementBatchRepository {
             """
             SELECT 1 FROM game_session_movement_root r
             WHERE r.tenant_id = ? AND r.game_instance_id = ? AND r.region_id = ?
-              AND r.applied_at IS NULL AND r.abandoned_at IS NULL AND NOT EXISTS (
+              AND r.applied_at IS NULL AND NOT EXISTS (
                 SELECT 1 FROM game_session_canonical_movement_batch b
                 WHERE b.effect_id = r.effect_id AND b.cleared_at IS NULL)
             UNION ALL
@@ -569,8 +541,6 @@ final class CanonicalMovementBatchRepository {
               AND t.original_new_final_session_sha256 = c.original_move_final_session_sha256
               AND t.admission_target_game_session_tenant_id = c.tenant_id
               AND b.lifecycle = 'ACTIVE' AND b.account_id = c.account_uuid
-              AND NOT EXISTS (SELECT 1 FROM game_session_original_new_admitted_logout_intent closing
-                  WHERE closing.transition_id = t.transition_id)
               AND b.runtime_game_instance_id = c.game_instance_id
               AND b.playable_state_scope = c.playable_state_scope
               AND b.region_id::text = c.region_id AND b.region_epoch = c.region_epoch
@@ -592,10 +562,16 @@ final class CanonicalMovementBatchRepository {
             plan.playableStateScope(),
             plan.characterId())
         == null) throw unavailable();
+    // A separate statement, so it also sees a logout that committed while the locks above were
+    // awaited. A later logout waits for these locks and then sees the selected batch.
+    if (tx.fetchOne(
+            "SELECT 1 FROM game_session_original_new_admitted_logout_intent WHERE transition_id = ?",
+            command.transitionId())
+        != null) throw unavailable();
   }
 
   private static void requireRoot(
-      DSLContext tx, CanonicalMovementPlan plan, Batch batch, boolean requireSettled) {
+      DSLContext tx, CanonicalMovementPlan plan, Batch batch, boolean requireApplied) {
     if (!plan.digest().equals(batch.requestDigest())
         || tx.fetchOne(
                 """
@@ -603,7 +579,7 @@ final class CanonicalMovementBatchRepository {
                 WHERE effect_id = ? AND tenant_id = ? AND game_instance_id = ? AND region_id = ?
                   AND region_epoch = ? AND executor_fence = ? AND command_id = ?
                   AND manifest_bytes = ? AND request_digest = ?
-                  AND (NOT ? OR applied_at IS NOT NULL OR abandoned_at IS NOT NULL)
+                  AND (NOT ? OR applied_at IS NOT NULL)
                 """,
                 batch.effectId(),
                 plan.tenantId(),
@@ -614,7 +590,7 @@ final class CanonicalMovementBatchRepository {
                 plan.commandId(),
                 plan.bytes(),
                 plan.digest(),
-                requireSettled)
+                requireApplied)
             == null) throw unavailable();
   }
 

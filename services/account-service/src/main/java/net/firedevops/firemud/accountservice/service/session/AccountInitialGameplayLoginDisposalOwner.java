@@ -34,10 +34,9 @@ public final class AccountInitialGameplayLoginDisposalOwner {
         transaction.execute(
             status -> repository.begin(request, verifiedOriginalGameSessionWorkload));
     if (intent == null) throw new DisposalUnavailableException();
-    // The committed guard is read back in its own transaction. NO_TOKEN says that no usable token
-    // exists or can follow, not that nothing was ever signed.
+    // Without a known key only the independently observed guard interval can finish.
     if (intent.tokenHash() == null) {
-      var result = transaction.execute(status -> repository.readNoToken(intent));
+      var result = transaction.execute(status -> repository.observeGuardExpiry(intent));
       if (result == null) throw new DisposalUnavailableException();
       return result;
     }

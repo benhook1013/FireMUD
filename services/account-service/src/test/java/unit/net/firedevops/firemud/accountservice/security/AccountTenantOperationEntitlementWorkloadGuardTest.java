@@ -1,8 +1,8 @@
 package net.firedevops.firemud.accountservice.security;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -13,17 +13,19 @@ import io.grpc.Grpc;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.ServerCall;
-import io.grpc.ServerCallHandler;
 import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
+import io.grpc.stub.StreamObserver;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.SSLSession;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountTenantOperationEntitlementReadServiceGrpc;
+import net.firedevops.firemud.account.v1.ReadTenantOperationEntitlementRequest;
+import net.firedevops.firemud.account.v1.ReadTenantOperationEntitlementResponse;
+import net.firedevops.firemud.accountservice.service.AccountTenantOperationEntitlementOwner;
+import net.firedevops.firemud.accountservice.service.impl.AccountTenantOperationEntitlementGrpcService;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import org.junit.jupiter.api.AfterEach;
@@ -31,8 +33,9 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 class AccountTenantOperationEntitlementWorkloadGuardTest {
-  private final AccountTenantOperationEntitlementWorkloadGuard guard =
-      new AccountTenantOperationEntitlementWorkloadGuard("firemud");
+  private final AccountTenantOperationEntitlementGrpcService receiver =
+      new AccountTenantOperationEntitlementGrpcService(
+          mock(AccountTenantOperationEntitlementOwner.class), "firemud");
 
   @AfterEach
   void clear() {
@@ -44,8 +47,7 @@ class AccountTenantOperationEntitlementWorkloadGuardTest {
     var method =
         AccountTenantOperationEntitlementReadServiceGrpc.getReadTenantOperationEntitlementMethod();
     assertThat(invoke(method, tls("firemud", "world-management-service"))).isNull();
-    assertThatThrownBy(guard::requireAuthenticatedWorldCaller)
-        .isInstanceOf(StatusRuntimeException.class);
+    assertDirectCallDenied();
     assertThat(invoke(method, tls("other", "world-management-service")).getCode())
         .isEqualTo(Status.Code.PERMISSION_DENIED);
     assertThat(invoke(method, tls("firemud", "account-service")).getCode())
@@ -69,8 +71,7 @@ class AccountTenantOperationEntitlementWorkloadGuardTest {
                 .orElseThrow())
         .run(() -> {
           assertThat(invoke(method, null).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
-          assertThatThrownBy(guard::requireAuthenticatedWorldCaller)
-              .isInstanceOf(StatusRuntimeException.class);
+          assertDirectCallDenied();
         });
     for (boolean internal : List.of(true, false)) {
       if (internal)
@@ -83,6 +84,17 @@ class AccountTenantOperationEntitlementWorkloadGuardTest {
     }
   }
 
+  @SuppressWarnings("unchecked")
+  private void assertDirectCallDenied() {
+    StreamObserver<ReadTenantOperationEntitlementResponse> observer = mock(StreamObserver.class);
+    receiver.readTenantOperationEntitlement(
+        ReadTenantOperationEntitlementRequest.getDefaultInstance(), observer);
+    var failure = ArgumentCaptor.forClass(Throwable.class);
+    verify(observer).onError(failure.capture());
+    assertThat(Status.fromThrowable(failure.getValue()).getCode())
+        .isEqualTo(Status.Code.UNAUTHENTICATED);
+  }
+
   @SuppressWarnings({"unchecked", "rawtypes"})
   private Status invoke(MethodDescriptor method, SSLSession ssl) {
     ServerCall call = mock(ServerCall.class);
@@ -92,18 +104,18 @@ class AccountTenantOperationEntitlementWorkloadGuardTest {
             ssl == null
                 ? Attributes.EMPTY
                 : Attributes.newBuilder().set(Grpc.TRANSPORT_ATTR_SSL_SESSION, ssl).build());
-    AtomicInteger starts = new AtomicInteger();
-    ServerCallHandler next =
-        (ignored, headers) -> {
-          assertThat(guard.requireAuthenticatedWorldCaller())
-              .isEqualTo("spiffe://firemud/ns/firemud/sa/world-management-service");
-          starts.incrementAndGet();
-          return new ServerCall.Listener() {};
-        };
-    guard.interceptCall(call, new Metadata(), next);
+    var handler =
+        receiver
+            .bindPrivate()
+            .getMethod(
+                AccountTenantOperationEntitlementReadServiceGrpc
+                    .getReadTenantOperationEntitlementMethod()
+                    .getFullMethodName())
+            .getServerCallHandler();
+    handler.startCall(call, new Metadata());
     var captured = ArgumentCaptor.forClass(Status.class);
     verify(call, org.mockito.Mockito.atMostOnce()).close(captured.capture(), any(Metadata.class));
-    assertThat(starts.get()).isEqualTo(captured.getAllValues().isEmpty() ? 1 : 0);
+    if (captured.getAllValues().isEmpty()) verify(call).request(anyInt());
     return captured.getAllValues().isEmpty() ? null : captured.getValue();
   }
 

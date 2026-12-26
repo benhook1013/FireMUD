@@ -3,11 +3,17 @@ package net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.grpc.Deadline;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionAbortSource;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
@@ -15,6 +21,7 @@ import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingInvent
 import net.firedevops.firemud.gamesession.binding.CanonicalIssuerPartitionReservation;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBindingLocalRedisScriptContribution;
 import net.firedevops.firemud.test.TestContainerImages;
+import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
@@ -239,6 +246,70 @@ class CanonicalGameplayIssuerLocalCapacityIntegrationTest
       assertThat(releaseRetry.operationId()).isEqualTo(release.operationId());
       assertThat(fixture.projectIssuerRelease(releaseRetry).exactPhysicalFieldSetBytes())
           .isEqualTo(release.exactPhysicalReadbackFieldSetBytes());
+    }
+  }
+
+  @Test
+  void playersEnteringOnePartitionTogetherAllGetTheirPlace() throws Exception {
+    int players = 6;
+    try (var fixture = newFixture(BigInteger.valueOf(13), BigInteger.ONE, 0);
+        var together = Executors.newFixedThreadPool(players)) {
+      var originalMember =
+          CanonicalGameplayIssuerMemberV2Codec.decode(fixture.originalMemberValueBytes());
+      var current =
+          new CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState(
+              originalMember.sourceCheckpoint(), originalMember.incarnation());
+      var operations =
+          new CanonicalGameplayIssuerBindingLocalOperationRepository(fixture.dsl(), () -> current);
+      var places =
+          new CanonicalGameplayIssuerBindingLocalRedisOwner(
+              issuerOwner,
+              RedisScriptCatalog.fromContributions(
+                  List.of(new CanonicalGameplayIssuerBindingLocalRedisScriptContribution())),
+              new CanonicalGameplayIssuerBindingLocalProjectionRepository(
+                  fixture.dsl(), () -> current),
+              () -> current);
+      var start = new CyclicBarrier(players);
+      var entering = new ArrayList<Future<CanonicalGameplayIssuerBindingLocalOperation>>();
+      for (int player = 0; player < players; player++) {
+        var request =
+            new CanonicalGameplayIssuerBindingLocalOperation.Request(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                otherAccountInPartition(originalMember.owner(), fixture.originalPartitionId()),
+                null,
+                null);
+        entering.add(
+            together.submit(() -> {
+              start.await();
+              var deadline = Deadline.after(30, TimeUnit.SECONDS);
+              var operation =
+                  CanonicalGameplayIssuerPartitionBusyException.whileBusy(
+                      deadline, () -> operations.beginOrResumeOrdinaryNew(request));
+              CanonicalGameplayIssuerPartitionBusyException.whileBusy(
+                  deadline, () -> places.projectAndRead(operation));
+              return operation;
+            }));
+      }
+
+      var operationsDone = new ArrayList<CanonicalGameplayIssuerBindingLocalOperation>();
+      for (var entered : entering) operationsDone.add(entered.get(60, TimeUnit.SECONDS));
+
+      var fields = decodeFields(physicalFieldSet(fixture.issuerPartitionKey()));
+      for (var operation : operationsDone) {
+        assertThat(fields)
+            .containsEntry(
+                CanonicalGameplayIssuerBootstrapPartitionPhysicalCodec.reservationField(
+                    operation.reservation().reservationId()),
+                operation.exactMemberValueBytes());
+      }
+      assertThat(
+              fixture
+                  .dsl()
+                  .fetchCount(
+                      DSL.table("game_session_canonical_issuer_partition_mutation"),
+                      DSL.condition("status <> 'COMMITTED'")))
+          .isZero();
     }
   }
 

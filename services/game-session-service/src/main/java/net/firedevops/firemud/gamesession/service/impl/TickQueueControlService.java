@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.LoggingUtil;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.gamesession.entity.RuntimeRegionStatus;
@@ -70,8 +71,8 @@ public class TickQueueControlService {
   private final AtomicInteger activeTicks = new AtomicInteger();
 
   TickQueueControlService(
-      RedisTemplate<String, Object> redisTemplate,
-      StringRedisTemplate lockRedisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis StringRedisTemplate lockRedisTemplate,
       GameInstanceRepository gameInstanceRepository,
       GameplayCommandRepository gameplayCommandRepository,
       RuntimeRegionStatusRepository runtimeRegionStatusRepository,

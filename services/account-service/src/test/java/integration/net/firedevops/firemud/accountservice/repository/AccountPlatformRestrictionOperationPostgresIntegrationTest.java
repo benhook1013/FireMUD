@@ -42,7 +42,7 @@ import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** PostgreSQL proof that historical birth never becomes current restriction absence. */
-class AccountPlatformRestrictionOperationPostgresIntegrationTest {
+public class AccountPlatformRestrictionOperationPostgresIntegrationTest {
   private static final AccountPostgresIntegrationFixture POSTGRES =
       new AccountPostgresIntegrationFixture();
 
@@ -403,6 +403,20 @@ class AccountPlatformRestrictionOperationPostgresIntegrationTest {
     assertThat(restrictionWriteSnapshot(accountContext.dsl()))
         .usingRecursiveComparison()
         .isEqualTo(accountBefore);
+  }
+
+  /** Controlled storage fixture for timing from the ban commit, outside the moderation receiver. */
+  public static void banInCurrentTransaction(
+      org.springframework.jdbc.datasource.DriverManagerDataSource source,
+      DSLContext dsl,
+      TransactionTemplate transaction,
+      Account account) {
+    commitDraft(
+        new Context(
+            AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA, source, dsl, transaction),
+        account,
+        Category.PLATFORM_ACCESS_BAN,
+        RestrictionState.RESTRICTED);
   }
 
   private static void commitDraft(

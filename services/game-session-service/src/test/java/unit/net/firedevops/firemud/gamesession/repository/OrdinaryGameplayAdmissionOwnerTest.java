@@ -717,7 +717,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
     ReflectionTestUtils.setField(
         attempt,
         "prepared",
-        new OrdinaryGameplayAdmissionOwner.PreparedOriginal(decision, null, null, null));
+        new OrdinaryGameplayAdmissionOwner.PreparedOriginal(decision, null, null, 101, null));
     var selector = mock(Selector.class);
     var lineage =
         new OriginalNewLineage(
@@ -858,6 +858,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
                   .setCharacterUuid(character.toString())
                   .build(),
               mock(CanonicalGameplayRegionLeaseOwner.Installation.class),
+              101,
               () -> mock(TenantCapacityAdmission.Request.class));
         });
     var attempt = owner.begin(f.join);
@@ -936,7 +937,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
               (original, join, login, current) -> {
                 preparations.incrementAndGet();
                 return new OrdinaryGameplayAdmissionOwner.PreparedOriginal(
-                    decision, installation.worldRequest, installation, () -> capacity);
+                    decision, installation.worldRequest, installation, 101, () -> capacity);
               },
               f.bridge,
               f.leases,
@@ -1043,6 +1044,50 @@ class OrdinaryGameplayAdmissionOwnerTest {
       execution.close();
       entitlement.close();
     }
+  }
+
+  @Test
+  void moreCompletionsThanTheCapacityOwnerAdmitsWaitForTheirTurn() throws Exception {
+    var owner =
+        new Fixture()
+            .owner((attempt, join, login, current) -> {
+              throw new AssertionError("No preparation expected");
+            });
+    int players = 6;
+    var running = new AtomicInteger();
+    var most = new AtomicInteger();
+    try (var together = java.util.concurrent.Executors.newFixedThreadPool(players)) {
+      var completed = new java.util.ArrayList<java.util.concurrent.Future<Boolean>>();
+      for (int player = 0; player < players; player++) {
+        completed.add(
+            together.submit(() ->
+                owner.inTurn(
+                    10_000L,
+                    () -> {
+                      most.accumulateAndGet(running.incrementAndGet(), Math::max);
+                      java.util.concurrent.locks.LockSupport.parkNanos(20_000_000L);
+                      running.decrementAndGet();
+                      return true;
+                    })));
+      }
+      for (var completion : completed) assertThat(completion.get()).isTrue();
+    }
+    assertThat(most).hasValue(2);
+
+    // Nested turns stand in for two slow players. The third gets no turn and dispatches nothing.
+    var dispatched = new AtomicInteger();
+    owner.inTurn(
+        0L,
+        () ->
+            owner.inTurn(
+                0L,
+                () -> {
+                  assertThatThrownBy(() -> owner.inTurn(1L, dispatched::incrementAndGet))
+                      .isInstanceOf(IllegalStateException.class);
+                  return null;
+                }));
+    assertThat(dispatched).hasValue(0);
+    assertThat(owner.inTurn(0L, dispatched::incrementAndGet)).isEqualTo(1);
   }
 
   @Test

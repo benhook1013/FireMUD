@@ -14,6 +14,7 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import net.firedevops.firemud.account.v1.AuthenticateResponse;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.common.settings.ScopedSettingsSnapshot;
 import net.firedevops.firemud.common.settings.SharedSettingsAuthorityReader;
 import net.firedevops.firemud.gamesession.client.AccountClient;
@@ -37,7 +38,6 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
-import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisOperations;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.SessionCallback;
@@ -49,7 +49,6 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
     properties = {
       "game-session.require-authenticated-commands=true",
       "firemud.database.enabled=false",
-      "spring.data.redis.repositories.enabled=false",
       "spring.application.name=game-session-service",
       "spring.grpc.server.port=0"
     })
@@ -73,10 +72,7 @@ class GameSessionLoginIntegrationTest {
 
   @MockitoBean private SharedSettingsAuthorityReader sharedSettingsAuthorityReader;
 
-  // Preserve both Redis factory interfaces used by Boot health auto-configuration.
-  @MockitoBean private LettuceConnectionFactory redisConnectionFactory;
-
-  @MockitoBean private RedisTemplate<String, Object> redisTemplate;
+  @MockitoBean @CoordinationRedis private RedisTemplate<String, Object> redisTemplate;
 
   @MockitoBean
   private org.springframework.data.redis.core.ValueOperations<String, Object> redisValueOperations;

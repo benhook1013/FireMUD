@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.accountservice.dto.CanonicalGameplayLoginRequest;
 import net.firedevops.firemud.accountservice.dto.InitialGameplayLoginResult;
@@ -109,13 +110,8 @@ public final class AccountGameplayCanonicalLoginOwner {
                     issuance.readCurrentGameplayLoginReplay(request.requestId()).isEmpty()));
     LoginPreparation preparation =
         checksPassword
-            ? signInLimits.signIn(
-                request.sourceContext().canonicalClientAddress(),
-                AccountCredentialAbuseService.Transport.TCP_PROXY,
-                normalizedEmail,
-                () ->
-                    prepareInTransaction(
-                        request, normalizedEmail, verifiedGameSessionWorkload, credentialVerifier))
+            ? preparePasswordWithLimits(
+                request, normalizedEmail, verifiedGameSessionWorkload, credentialVerifier)
             : prepareInTransaction(
                 request,
                 normalizedEmail,
@@ -133,6 +129,44 @@ public final class AccountGameplayCanonicalLoginOwner {
             accountId,
             new CallerIdentity(verifiedGameSessionWorkload, request.sourceContext().contextId()));
     return InitialGameplayLoginResult.fromRecoveredCredential(recovered);
+  }
+
+  private LoginPreparation preparePasswordWithLimits(
+      CanonicalGameplayLoginRequest request,
+      String normalizedEmail,
+      String callerWorkload,
+      CredentialVerifier credentialVerifier) {
+    AtomicBoolean entered = new AtomicBoolean();
+    try {
+      return signInLimits.signIn(
+          request.sourceContext().canonicalClientAddress(),
+          AccountCredentialAbuseService.Transport.TCP_PROXY,
+          normalizedEmail,
+          () -> {
+            entered.set(true);
+            return prepareInTransaction(
+                request, normalizedEmail, callerWorkload, credentialVerifier);
+          });
+    } catch (AuthenticationException refusal) {
+      if (entered.get()
+          || Thread.currentThread().isInterrupted()
+          || (!AuthenticationErrorCodes.RETRY_LATER.equals(refusal.getCode())
+              && !AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE.equals(refusal.getCode()))) {
+        throw refusal;
+      }
+      // An exact operation can commit between the preliminary absence read and the
+      // admission refusal. Recover only its retained authority, never a new password check.
+      LoginPreparation retained =
+          accountTransaction.execute(status ->
+              issuance
+                  .readCurrentGameplayLoginReplay(request.requestId())
+                  .map(replay ->
+                      LoginPreparation.authenticated(
+                          requireExactReplay(request, normalizedEmail, callerWorkload, replay)))
+                  .orElse(null));
+      if (retained == null) throw refusal;
+      return retained;
+    }
   }
 
   private LoginPreparation prepareInTransaction(

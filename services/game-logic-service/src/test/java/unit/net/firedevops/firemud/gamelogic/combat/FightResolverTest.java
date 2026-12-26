@@ -15,6 +15,7 @@ import static net.firedevops.firemud.gamelogic.combat.FightTestSupport.STING;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -308,6 +309,68 @@ class FightResolverTest {
     assertThat(fight.state.player().health()).isEqualTo(10);
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {1, 2})
+  void fightAgainThresholdDoesNotInventRestOrWaiveRecovery(int threshold) {
+    FightRules rules = rulesWithFightAgainHealth(threshold);
+    Fight fight = Fight.withStrikes(rules, Map.of(), STING, RAKE, STING, RAKE, STING, RAKE);
+    fight.tick(0, HIT);
+    fight.ticks(1, 58);
+    fight.tick(59, DRINK); // Still recovering when the final rake lands.
+    assertThat(fight.tick(60)).endsWith(new FightOutcome.Down());
+    assertThat(fight.state.player().down()).isTrue();
+    assertThat(fight.state.player().health()).isOne();
+    assertThat(fight.state.player().restedAt()).isEmpty();
+    assertThat(fight.state.player().readyAt()).isEqualTo(64L);
+
+    if (threshold == 1) {
+      // The loss floor already meets the threshold. A later action may wait
+      // for its ordinary recovery, but need not start a rest.
+      assertThat(fight.tick(61, DRINK))
+          .containsExactly(new FightOutcome.CanFightAgain(), new FightOutcome.Waiting(DRINK));
+      assertThat(fight.state.player().down()).isFalse();
+      assertThat(fight.state.player().restedAt()).isEmpty();
+      assertThat(fight.state.player().health()).isOne();
+      assertThat(fight.tick(63)).isEmpty();
+      assertThat(fight.tick(64)).containsExactly(new FightOutcome.CuredNothing(Affliction.DULLED));
+      assertThat(fight.state.player().readyAt()).isEqualTo(69L);
+    } else {
+      // One health is below the threshold. Waiting alone gains no health.
+      assertThat(fight.tick(61, DRINK)).containsExactly(refused(DRINK, Reason.DOWN));
+      assertThat(fight.tick(64, REST)).containsExactly(new FightOutcome.Resting());
+      assertThat(fight.tick(66, HIT)).containsExactly(refused(HIT, Reason.DOWN));
+      assertThat(fight.state.player().health()).isOne();
+      assertThat(fight.tick(67)).containsExactly(new FightOutcome.CanFightAgain());
+      assertThat(fight.state.player().health()).isEqualTo(2);
+      assertThat(fight.state.player().readyAt()).isEqualTo(69L);
+    }
+
+    // Neither threshold changes the creature's existing wary deadline.
+    assertThat(fight.tick(79, HIT)).containsExactly(refused(HIT, Reason.CREATURE_WARY));
+    assertThat(fight.tick(80, HIT)).contains(new FightOutcome.Hit(2, false));
+  }
+
+  private static FightRules rulesWithFightAgainHealth(int threshold) {
+    return new FightRules(
+        RULES.playerMaxHealth(),
+        RULES.creatureMaxHealth(),
+        RULES.hitDamage(),
+        RULES.heldHitDamage(),
+        RULES.recovery(),
+        RULES.warning(),
+        RULES.stingDamage(),
+        RULES.dulledFor(),
+        RULES.rakeDamage(),
+        RULES.rakeDamageWhenCut(),
+        RULES.holdFor(),
+        RULES.waryFor(),
+        RULES.creatureTimePerHealth(),
+        RULES.beatenFor(),
+        RULES.restTimePerHealth(),
+        threshold,
+        RULES.tickLength());
+  }
+
   @Test
   void restingAgainKeepsProgressAndActingEndsTheRest() {
     Fight fight = lostFight();
@@ -329,6 +392,35 @@ class FightResolverTest {
 
     assertThat(fight.tick(14))
         .containsExactly(new FightOutcome.RakeLanded(3, false), announced(Strike.STING, 24));
+  }
+
+  @Test
+  void timesMustBeAPositiveWholeNumberOfTicks() {
+    assertThatThrownBy(() -> FightTestSupport.rules(Duration.ofMillis(400)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("recovery");
+    assertThatThrownBy(() -> FightTestSupport.rules(Duration.ZERO))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void recoveryOutsideAFightTakesTheSameTimeWithQuarterSecondTicks() {
+    FightRules rules = FightTestSupport.rules(Duration.ofMillis(250));
+    Fight fight = Fight.withStrikes(rules, Map.of(), RAKE);
+    fight.tick(0, HIT);
+    fight.ticks(1, 40);
+    fight.tick(41, STEP_BACK);
+    fight.tick(42, REST);
+
+    assertThat(fight.state.player().health()).isEqualTo(17);
+    assertThat(fight.creatureHealth(48)).isEqualTo(18);
+    assertThat(fight.creatureHealth(49)).isEqualTo(19);
+    fight.tick(53);
+    assertThat(fight.state.player().health()).isEqualTo(17);
+    fight.tick(54);
+    assertThat(fight.state.player().health()).isEqualTo(18);
+    assertThat(fight.tick(120, HIT)).containsExactly(refused(HIT, Reason.CREATURE_WARY));
+    assertThat(fight.tick(121, HIT)).contains(new FightOutcome.Hit(2, false));
   }
 
   @ParameterizedTest

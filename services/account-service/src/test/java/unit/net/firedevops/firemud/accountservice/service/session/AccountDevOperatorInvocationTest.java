@@ -515,7 +515,7 @@ class AccountDevOperatorInvocationTest {
         DevHumanAssignPreseededRequest.newBuilder()
             .addSchemaVersion(1)
             .addOperatorOperationId(operation.toString())
-            .addCharacterChoice("FIRST_WALK_ACTOR")
+            .addCharacterName("Ash")
             .addPrimaryEmail("creator@example.invalid")
             .addPrimarySecret("test-secret")
             .addPlayerAccountId(player.toString())
@@ -526,6 +526,8 @@ class AccountDevOperatorInvocationTest {
     for (var invalid :
         List.of(
             valid.toBuilder().clearPlayerAccountId().build(),
+            valid.toBuilder().clearCharacterName().build(),
+            valid.toBuilder().setCharacterName(0, "First Walker").build(),
             valid.toBuilder().addPlayerAccountId(player.toString()).build(),
             valid.toBuilder().setPlayerAccountId(0, "player").build(),
             valid.toBuilder().setPlayerAccountId(0, new UUID(0, 0).toString()).build())) {
@@ -537,23 +539,28 @@ class AccountDevOperatorInvocationTest {
     }
     verifyNoInteractions(runner);
 
-    when(runner.assignPreseeded(
-            operation, player, "FIRST_WALK_ACTOR", "creator@example.invalid", "test-secret"))
+    when(runner.assignPreseeded(operation, player, "Ash", "creator@example.invalid", "test-secret"))
         .thenThrow(new AccountDevOperatorAuthority.PlayerNotEligible())
+        .thenThrow(new AccountDevOperatorAuthority.NameTaken())
         .thenThrow(new AccountDevOperatorAuthority.AssignmentNotApplied())
         .thenThrow(new IllegalStateException("test-secret"));
-    StreamObserver<DevHumanAssignPreseededResponse> refused = observer();
-    asOperator(
-        DevHumanAuthoringOperatorServiceGrpc.getAssignPreseededMethod(),
-        () -> service.assignPreseeded(valid, refused));
-    verify(refused)
-        .onNext(
-            DevHumanAssignPreseededResponse.newBuilder()
-                .addSchemaVersion(1)
-                .addOperatorOperationId(operation.toString())
-                .addRefusal(DevHumanAssignPreseededResponse.Refusal.PLAYER_NOT_ELIGIBLE)
-                .build());
-    verify(refused).onCompleted();
+    for (var refusal :
+        List.of(
+            DevHumanAssignPreseededResponse.Refusal.PLAYER_NOT_ELIGIBLE,
+            DevHumanAssignPreseededResponse.Refusal.NAME_TAKEN)) {
+      StreamObserver<DevHumanAssignPreseededResponse> refused = observer();
+      asOperator(
+          DevHumanAuthoringOperatorServiceGrpc.getAssignPreseededMethod(),
+          () -> service.assignPreseeded(valid, refused));
+      verify(refused)
+          .onNext(
+              DevHumanAssignPreseededResponse.newBuilder()
+                  .addSchemaVersion(1)
+                  .addOperatorOperationId(operation.toString())
+                  .addRefusal(refusal)
+                  .build());
+      verify(refused).onCompleted();
+    }
     for (var expected : List.of(Status.Code.FAILED_PRECONDITION, Status.Code.UNAVAILABLE)) {
       StreamObserver<DevHumanAssignPreseededResponse> out = observer();
       asOperator(

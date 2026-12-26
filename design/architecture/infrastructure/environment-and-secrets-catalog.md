@@ -70,6 +70,8 @@ Coordination Redis (ticks, locks, timers, sessions):
 | `FIREMUD_REDIS_COORD_HOST` | Coordination Redis host |
 | `FIREMUD_REDIS_COORD_PORT` | Coordination Redis port |
 | `FIREMUD_REDIS_COORD_URL` | Coordination Redis URL (for example `redis://redis-coord:6379`) |
+| `FIREMUD_REDIS_COORD_USERNAME` / `FIREMUD_REDIS_COORD_PASSWORD` | Coordination Redis login, when the server requires one |
+| `FIREMUD_REDIS_COORD_USE_SSL` / `FIREMUD_REDIS_COORD_START_TLS` / `FIREMUD_REDIS_COORD_VERIFY_PEER` | Coordination Redis TLS settings |
 | `FIREMUD_GATEWAY_REPLAY_DOMAIN` | Target non-secret Gateway replay-domain pin; the only accepted value is `gateway-connect-token-replay-v1`, rendered in target keys as the fixed `{gateway-connect-token-replay-v1}` hash tag. |
 
 Cache/Rate‑Limit Redis (gateway rate limiting, caches):
@@ -79,6 +81,8 @@ Cache/Rate‑Limit Redis (gateway rate limiting, caches):
 | `FIREMUD_REDIS_CACHE_HOST` | Cache/Rate‑Limit Redis host |
 | `FIREMUD_REDIS_CACHE_PORT` | Cache/Rate‑Limit Redis port |
 | `FIREMUD_REDIS_CACHE_URL` | Cache/Rate‑Limit Redis URL (for example `redis://redis-cache:6379`) |
+| `FIREMUD_REDIS_CACHE_USERNAME` / `FIREMUD_REDIS_CACHE_PASSWORD` | Cache/Rate‑Limit Redis login, when the server requires one |
+| `FIREMUD_REDIS_CACHE_USE_SSL` / `FIREMUD_REDIS_CACHE_START_TLS` / `FIREMUD_REDIS_CACHE_VERIFY_PEER` | Cache/Rate‑Limit Redis TLS settings |
 
 Precedence rule:
 
@@ -92,7 +96,8 @@ Precedence and safety rules:
 - Services **fail fast at startup** if:
   - They require Coordination Redis but lack either `FIREMUD_REDIS_COORD_URL` or `FIREMUD_REDIS_COORD_HOST` / `FIREMUD_REDIS_COORD_PORT`, or
   - They require Cache/Rate‑Limit Redis but lack either `FIREMUD_REDIS_CACHE_URL` or `FIREMUD_REDIS_CACHE_HOST` / `FIREMUD_REDIS_CACHE_PORT`.
-- It is **not supported** to point Coordination and Cache/Rate‑Limit roles at the same resolved endpoint in any **non-ephemeral or player-facing** environment, including local development, staging, production, and hosted `pr-preview`. This prohibition applies regardless of whether configuration uses `*_URL` or `*_HOST`/`*_PORT`. Coordination and cache/rate‑limit roles run on separate Redis deployments (for example, two containers on the same developer machine).
+- It is **not supported** to point Coordination and Cache/Rate‑Limit roles at the same resolved endpoint in any **non-ephemeral or player-facing** environment, including local development, staging, production, and hosted `pr-preview`. This prohibition applies regardless of whether configuration uses `*_URL` or `*_HOST`/`*_PORT`. Coordination and cache/rate‑limit roles run on separate Redis deployments (for example, two containers on the same developer machine). The [role clients](../system-architecture-redis-usage-and-profiles.md#redis-role-clients) enforce this.
+- `FIREMUD_REDIS_EPHEMERAL_TEST_SHARED_ENDPOINT=true` labels a one-shot ephemeral test/CI stack that runs one Redis server for both roles. Never set it anywhere else.
 
 Player-facing and production-like environments (`hobby-self-hosted`, staging, production, hosted `pr-preview`, and any environment whose results claim coordination-isolation, replay, or SLO evidence) **must** configure Coordination Redis and Cache/Rate‑Limit Redis as **distinct Redis processes and endpoints**. Reusing the same host/port for both is considered non‑compliant with the Redis architecture because it reintroduces eviction and latency coupling between coordination keys and cache/rate-limit traffic. Any ad-hoc “single Redis for all roles” topology is treated as an unsupported experiment and must not be used for shared or player-facing environments or for any cluster that runs coordination reset tooling.
 

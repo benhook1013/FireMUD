@@ -341,7 +341,7 @@ class CanonicalGameplayLoginAccountClientTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"PENDING", "RETIRED", "NO_TOKEN"})
+  @ValueSource(strings = {"PENDING", "RETIRED", "NO_TOKEN", "EXPIRED"})
   void disposalUsesOriginalNonsecretIdentityWithoutAuthenticateOrActiveToken(String disposition)
       throws Exception {
     AtomicInteger starts = new AtomicInteger();
@@ -362,6 +362,9 @@ class CanonicalGameplayLoginAccountClientTest {
                   case "NO_TOKEN" ->
                       InitialGameplayLoginDisposalProofKind
                           .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_NO_ISSUANCE_BINDING;
+                  case "EXPIRED" ->
+                      InitialGameplayLoginDisposalProofKind
+                          .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_GUARD_WINDOW_ELAPSED;
                   default -> throw new AssertionError("Unexpected test disposition");
                 })
             .build();

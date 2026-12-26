@@ -38,7 +38,6 @@ class AdmittedGameplayTeardownConfiguration {
       CanonicalGameplayTenantGameplayTagRepository tags,
       CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource issuerSource,
       AccountTenantCapacityClient account,
-      CanonicalGameplayAdmittedTeardownOwner.OpenMoves moves,
       ConnectedAdmissions connected,
       Clock clock) {}
 
@@ -57,7 +56,6 @@ class AdmittedGameplayTeardownConfiguration {
                     receipt,
                     OperationDeadline.start(
                         sources.clock(), sources.clock().millis() + ACCOUNT_LIMIT.toMillis())),
-        sources.moves(),
         sources.connected(),
         sources.clock());
   }
@@ -85,8 +83,8 @@ class AdmittedGameplayTeardownConfiguration {
 
     private void run() {
       try {
-        int remaining = owner.resumeUnfinished();
-        if (remaining > 0) LOG.info("Admitted teardown sweep left work remaining={}", remaining);
+        int deferred = owner.resumeUnfinished();
+        if (deferred > 0) LOG.info("Admitted teardown sweep deferred attempts={}", deferred);
       } catch (RuntimeException unavailable) {
         LOG.warn("Admitted teardown sweep is unavailable and will be repeated", unavailable);
       } finally {

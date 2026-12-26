@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import net.firedevops.firemud.common.LoggingUtil;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.gamesession.entity.RemoteCommandCoordinator;
 import net.firedevops.firemud.gamesession.entity.RemoteFollowup;
@@ -80,7 +81,7 @@ public class RemoteFollowupRuntimeServiceImpl implements RemoteFollowupRuntimeSe
       RemoteFollowupResultRepository remoteFollowupResultRepository,
       GameInstanceRepository gameInstanceRepository,
       GameplayCommandRepository gameplayCommandRepository,
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       MeterRegistry meterRegistry) {
     this(
         remoteCommandCoordinatorRepository,
@@ -103,7 +104,7 @@ public class RemoteFollowupRuntimeServiceImpl implements RemoteFollowupRuntimeSe
       RemoteFollowupResultRepository remoteFollowupResultRepository,
       GameInstanceRepository gameInstanceRepository,
       GameplayCommandRepository gameplayCommandRepository,
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       Counter remoteFollowupScheduledCounter,
       Counter remoteFollowupTimeoutCounter,
       Counter lateResultIgnoredCounter,

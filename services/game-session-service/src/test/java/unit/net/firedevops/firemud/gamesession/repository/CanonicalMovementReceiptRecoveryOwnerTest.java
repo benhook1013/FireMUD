@@ -41,13 +41,13 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     // The original admission is intentionally only a retained locator, not an active session
     // or an admission reader. This models the expired/retired original after dispatch.
     var fixture = new Fixture(fence, State.STAGED);
-    when(fixture.world.settle(fixture.move, fixture.deadline))
+    when(fixture.world.readReceipt(fixture.move, fixture.deadline))
         .thenReturn(Optional.of(fixture.receipt));
     fixture.commitAndClean();
-    assertThat(fixture.recover()).contains(fixture.receipt);
+    assertThat(fixture.recover()).isEqualTo(fixture.receipt);
     var order = inOrder(fixture.batches, fixture.world, fixture.installation);
     order.verify(fixture.batches).readRecoveryRoot(fixture.owner, fixture.active);
-    order.verify(fixture.world).settle(fixture.move, fixture.deadline);
+    order.verify(fixture.world).readReceipt(fixture.move, fixture.deadline);
     order
         .verify(fixture.batches)
         .commit(fixture.owner, fixture.active, fixture.plan, fixture.receipt);
@@ -59,36 +59,11 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
   }
 
   @Test
-  void aMoveThatWorldExcludedIsAbandonedWithTheMarkerItsCleanupNeeds() {
+  void preparedAndAbsentBatchNeverReadWorldOrAlterCustody() {
     var prepared = new Fixture(8, State.PREPARED);
-    when(prepared.world.settle(prepared.move, prepared.deadline)).thenReturn(Optional.empty());
-    doReturn(prepared.ledger(prepared.active, PendingObservation.STAGED))
-        .when(prepared.installation)
-        .observeMovementLedger(prepared.batches, Phase.STAGE, prepared.active, prepared.deadline);
-    when(prepared.batches.abandon(prepared.owner, prepared.active, prepared.plan))
-        .thenReturn(prepared.committed);
-    prepared.cleans();
-    assertThat(prepared.recover()).isEmpty();
-    var order = inOrder(prepared.batches, prepared.world, prepared.installation);
-    order
-        .verify(prepared.installation)
-        .observeMovementLedger(prepared.batches, Phase.STAGE, prepared.active, prepared.deadline);
-    order.verify(prepared.world).settle(prepared.move, prepared.deadline);
-    order.verify(prepared.batches).abandon(prepared.owner, prepared.active, prepared.plan);
-    order.verify(prepared.batches).markCleared(prepared.owner, prepared.committed);
-    assertThat(prepared.ended).containsExactly(prepared.batchId);
-    verify(prepared.batches, never()).commit(any(), any(), any(), any());
-    prepared.requireNoDispatchOrStage();
-
-    // A move that was committed as applied cannot be excluded afterwards.
-    var applied = new Fixture(8, State.COMMITTED);
-    when(applied.world.settle(applied.move, applied.deadline)).thenReturn(Optional.empty());
-    assertThatThrownBy(applied::recover).isInstanceOf(IllegalStateException.class);
-    applied.requireNoMutation();
-  }
-
-  @Test
-  void absentBatchNeverAsksWorldOrAltersCustody() {
+    assertThatThrownBy(prepared::recover).isInstanceOf(IllegalStateException.class);
+    verifyNoInteractions(prepared.world);
+    prepared.requireNoMutation();
     var absent = new Fixture(8, State.STAGED);
     doReturn(
             new Ledger(
@@ -105,18 +80,18 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
   }
 
   @Test
-  void missingExactRetainedCommandOrWorldAnswerLeavesBatchHeld() {
+  void missingExactRetainedCommandOrMissingWorldReceiptLeavesBatchHeld() {
     var noCommand = new Fixture(8, State.STAGED);
     when(noCommand.batches.readRecoveryRoot(noCommand.owner, noCommand.active))
         .thenThrow(new IllegalStateException("controlled missing retained command"));
     assertThatThrownBy(noCommand::recover).isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(noCommand.world);
     noCommand.requireNoMutation();
-    var noAnswer = new Fixture(8, State.STAGED);
-    when(noAnswer.world.settle(noAnswer.move, noAnswer.deadline))
-        .thenThrow(new IllegalStateException("controlled World outage"));
-    assertThatThrownBy(noAnswer::recover).isInstanceOf(IllegalStateException.class);
-    noAnswer.requireNoMutation();
+    var noReceipt = new Fixture(8, State.STAGED);
+    when(noReceipt.world.readReceipt(noReceipt.move, noReceipt.deadline))
+        .thenReturn(Optional.empty());
+    assertThatThrownBy(noReceipt::recover).isInstanceOf(IllegalStateException.class);
+    noReceipt.requireNoMutation();
   }
 
   @Test
@@ -128,35 +103,17 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
             new WorldReceipt(fixture.effectId, "sha256:" + "a".repeat(64), 11, 2),
             new WorldReceipt(fixture.effectId, fixture.plan.digest(), 12, 2),
             new WorldReceipt(fixture.effectId, fixture.plan.digest(), 11, 3))) {
-      when(fixture.world.settle(fixture.move, fixture.deadline)).thenReturn(Optional.of(wrong));
+      when(fixture.world.readReceipt(fixture.move, fixture.deadline))
+          .thenReturn(Optional.of(wrong));
       assertThatThrownBy(fixture::recover).isInstanceOf(IllegalStateException.class);
     }
     fixture.requireNoMutation();
   }
 
-  /** An executor may have selected another player's move after the caller found its own. */
-  @Test
-  void aSelectedMoveIsNeverReplacedByTheRegionsNextOne() {
-    var fixture = new Fixture(8, State.STAGED);
-    assertThatThrownBy(() ->
-            fixture.recovery.recoverSelected(
-                UUID.randomUUID(), fixture.installation, fixture.deadline))
-        .isInstanceOf(IllegalStateException.class);
-    verify(fixture.world, never()).settle(any(), any());
-    fixture.requireNoMutation();
-    when(fixture.world.settle(fixture.move, fixture.deadline))
-        .thenReturn(Optional.of(fixture.receipt));
-    fixture.commitAndClean();
-    assertThat(
-            fixture.recovery.recoverSelected(
-                fixture.batchId, fixture.installation, fixture.deadline))
-        .contains(fixture.receipt);
-  }
-
   @Test
   void commitBeforeCleanupRecoveryDoesNotRestageOrSendAndLostCleanupStaysHeld() {
     var fixture = new Fixture(8, State.COMMITTED);
-    when(fixture.world.settle(fixture.move, fixture.deadline))
+    when(fixture.world.readReceipt(fixture.move, fixture.deadline))
         .thenReturn(Optional.of(fixture.receipt));
     when(fixture.batches.commit(fixture.owner, fixture.active, fixture.plan, fixture.receipt))
         .thenReturn(fixture.committed);
@@ -166,7 +123,6 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     assertThatThrownBy(fixture::recover).isInstanceOf(IllegalStateException.class);
     verify(fixture.batches).commit(fixture.owner, fixture.active, fixture.plan, fixture.receipt);
     verify(fixture.batches, never()).markCleared(any(), any());
-    assertThat(fixture.ended).isEmpty();
     fixture.requireNoDispatchOrStage();
   }
 
@@ -203,9 +159,8 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     private final CanonicalGameplayOriginalNewCapacityExecutionBudget budget = mock();
     private final OperationDeadline deadline = mock();
     private final OperationDeadline grantDeadline = mock();
-    private final java.util.List<UUID> ended = new java.util.ArrayList<>();
     private final CanonicalMovementReceiptRecoveryOwner recovery =
-        new CanonicalMovementReceiptRecoveryOwner(batches, world, ended::add);
+        new CanonicalMovementReceiptRecoveryOwner(batches, world);
 
     private Fixture(long fence, State state) {
       owner =
@@ -252,16 +207,12 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
 
     private void commitAndClean() {
       when(batches.commit(owner, active, plan, receipt)).thenReturn(committed);
-      cleans();
-    }
-
-    private void cleans() {
       doReturn(ledger(committed, PendingObservation.APPLIED))
           .when(installation)
           .observeMovementLedger(batches, Phase.CLEANUP, committed, deadline);
     }
 
-    private Optional<WorldReceipt> recover() {
+    private WorldReceipt recover() {
       return recovery.recoverCurrent(installation, deadline);
     }
 
@@ -274,7 +225,6 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     private void requireNoMutation() {
       requireNoDispatchOrStage();
       verify(batches, never()).commit(any(), any(), any(), any());
-      verify(batches, never()).abandon(any(), any(), any());
       verify(batches, never()).markCleared(any(), any());
     }
   }

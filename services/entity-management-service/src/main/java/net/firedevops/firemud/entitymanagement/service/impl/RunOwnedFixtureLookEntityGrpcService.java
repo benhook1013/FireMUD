@@ -211,7 +211,7 @@ public final class RunOwnedFixtureLookEntityGrpcService
             dsl.execute("SET LOCAL statement_timeout = '1000ms'");
             return installed
                 ? (Boolean) dsl.fetchValue(INSTALLED_GROUND_SOURCE_EXISTS)
-                : groundSourceExists(dsl, game);
+                : (Boolean) dsl.fetchValue(GROUND_SOURCE_EXISTS, game, game, game, game);
           });
       if (!Boolean.FALSE.equals(populated)
           || (installed
@@ -322,13 +322,6 @@ public final class RunOwnedFixtureLookEntityGrpcService
             .setCanonicalReceipt(response.toByteString())
             .build());
     observer.onCompleted();
-  }
-
-  /** Whether any item, stack or container exists in one game instance, whoever owns it. */
-  static Boolean groundSourceExists(DSLContext dsl, String gameInstanceId) {
-    return (Boolean)
-        dsl.fetchValue(
-            GROUND_SOURCE_EXISTS, gameInstanceId, gameInstanceId, gameInstanceId, gameInstanceId);
   }
 
   private RunOwnedInitialAdmissionFixtureWireCodec.SourceReceipt readFixture(

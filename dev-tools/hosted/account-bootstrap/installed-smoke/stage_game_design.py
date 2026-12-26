@@ -115,7 +115,6 @@ def stage_game_design(repo, root, head):
         "FIREMUD_POSTGRES_HOST": "postgres",
         "FIREMUD_POSTGRES_USERNAME": database,
         "FIREMUD_POSTGRES_USER": database,
-        "FIREMUD_REDIS_HOST": "redis-cache",
         "FIREMUD_REDIS_CACHE_HOST": "redis-cache",
         "FIREMUD_REDIS_COORD_HOST": PRIMARY_HOST,
         "FIREMUD_REDIS_COORD_PORT": str(REDIS_PORT),

@@ -11,6 +11,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.LoggingUtil;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.entity.GameInstance;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.gamesession.entity.RuntimeRegionStatus;
@@ -60,7 +61,7 @@ final class TickStagingService {
 
   @Autowired
   TickStagingService(
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       GameInstanceRepository gameInstanceRepository,
       GameplayCommandRepository gameplayCommandRepository,
       RemoteFollowupRepository remoteFollowupRepository,
@@ -84,7 +85,7 @@ final class TickStagingService {
   }
 
   TickStagingService(
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       GameInstanceRepository gameInstanceRepository,
       GameplayCommandRepository gameplayCommandRepository,
       RemoteFollowupRepository remoteFollowupRepository,

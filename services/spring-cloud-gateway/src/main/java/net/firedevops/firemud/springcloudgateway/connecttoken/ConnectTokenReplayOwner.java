@@ -1,6 +1,7 @@
 package net.firedevops.firemud.springcloudgateway.connecttoken;
 
 import io.lettuce.core.RedisCommandExecutionException;
+import io.lettuce.core.RedisException;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
@@ -196,6 +197,8 @@ public final class ConnectTokenReplayOwner {
           || redis.commands.exists(keys.get(1)) != 0L) {
         throw new ReplayUnavailableException("probe_evidence");
       }
+      // The probe can take the full acknowledgement timeout. Check this connection again.
+      redis.recheckBeforeReopen();
       var opened =
           certainOrQuarantined(() -> {
             if (redis.run(
@@ -209,6 +212,10 @@ public final class ConnectTokenReplayOwner {
             redis.acknowledge();
             return redis.requireReadiness();
           });
+      // A definite new quarantine supersedes this opening. Do not start another over it.
+      if (opened.state() != State.OPEN || opened.replayAdmissionFence() != expectedFence) {
+        throw new ReopenRefusedException("the quarantine changed");
+      }
       metrics
           .counter("gateway.connect_token.replay_quarantine_exits_total", "outcome", "reopened")
           .increment();
@@ -263,14 +270,7 @@ public final class ConnectTokenReplayOwner {
       connection = connections.open();
       var redis = new Pinned(connection);
       settleOwedQuarantine(redis);
-      if (redis.overCapacity) {
-        // Close the shared record too, so the next free kilobyte does not reopen admission.
-        var current = redis.readiness();
-        if (current.isPresent() && current.get().state() == State.OPEN) {
-          redis.quarantine(current.map(Readiness::replayAdmissionFence), "redis_capacity");
-        }
-        throw new ReplayUnavailableException("redis_capacity");
-      }
+      redis.requireCapacity(redis.overCapacity);
       return redis;
     } catch (RuntimeException failure) {
       if (connection != null) connection.close();
@@ -294,14 +294,38 @@ public final class ConnectTokenReplayOwner {
         throw new ReplayUnavailableException("connection_not_pinned");
       }
       commands = connection.sync();
-      if (!GatewayConnectTokenReplayContract.PRINCIPAL.equals(commands.aclWhoami())) {
-        throw new ReplayUnavailableException("redis_principal");
-      }
-      Map<String, String> info = parse(commands.info());
+      var info = serverInfo();
       runId = requireSupported(info);
-      long maximum = number(info.get("maxmemory"));
-      // Early, while marker writes still succeed.
-      overCapacity = maximum > 0L && number(info.get("used_memory")) > maximum / 10L * 9L;
+      overCapacity = exceedsLimit(info);
+    }
+
+    private Map<String, String> serverInfo() {
+      try {
+        if (!GatewayConnectTokenReplayContract.PRINCIPAL.equals(commands.aclWhoami())) {
+          throw new ReplayUnavailableException("redis_principal");
+        }
+        return parse(commands.info());
+      } catch (RedisException unavailable) {
+        throw new ReplayUnavailableException("redis_unavailable");
+      }
+    }
+
+    void recheckBeforeReopen() {
+      var info = serverInfo();
+      if (!runId.equals(requireSupported(info))) {
+        throw new ReplayUnavailableException("redis_process_changed");
+      }
+      requireCapacity(exceedsLimit(info));
+    }
+
+    void requireCapacity(boolean exceeded) {
+      if (!exceeded) return;
+      // Keep a closed fence unchanged. Close admission if a competing operator opened it.
+      var current = readiness();
+      if (current.isPresent() && current.get().state() == State.OPEN) {
+        quarantine(current.map(Readiness::replayAdmissionFence), "redis_capacity");
+      }
+      throw new ReplayUnavailableException("redis_capacity");
     }
 
     long run(RedisScriptDescriptor script, List<String> keys, String... arguments) {
@@ -413,6 +437,19 @@ public final class ConnectTokenReplayOwner {
       throw new ReplayUnavailableException("redis_unsupported");
     }
     return values.getOrDefault("run_id", "");
+  }
+
+  private static boolean exceedsLimit(Map<String, String> info) {
+    String maximum = info.get("maxmemory");
+    String used = info.get("used_memory");
+    if (maximum == null
+        || used == null
+        || !maximum.matches("[0-9]{1,18}")
+        || !used.matches("[0-9]{1,18}")) {
+      throw new ReplayUnavailableException("redis_capacity_unknown");
+    }
+    long limit = Long.parseLong(maximum);
+    return limit > 0L && Long.parseLong(used) > limit / 10L * 9L;
   }
 
   private static int integer(String value) {

@@ -35,7 +35,7 @@ The current effective communication result is also exposed for operator/debug in
 
 ## Ordinary First Walk
 
-The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) starts Game Logic's private publication listener and its private LOOK listener, which only Game Session may call. It needs no extra settings.
+The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) starts Game Logic's private publication listener. It needs no extra settings.
 
 ## Proto Files
 

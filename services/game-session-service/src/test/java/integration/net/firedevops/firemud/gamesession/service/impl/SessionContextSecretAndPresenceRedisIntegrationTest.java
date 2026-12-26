@@ -11,9 +11,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import net.firedevops.firemud.common.config.DatabaseAutoConfiguration;
-import net.firedevops.firemud.common.config.PostgresProperties;
-import net.firedevops.firemud.common.config.RedisProperties;
 import net.firedevops.firemud.gamesession.service.GameplayPresence;
 import net.firedevops.firemud.gamesession.service.GameplayPresenceRole;
 import net.firedevops.firemud.gamesession.service.MovementEffectIdempotencyService.MoveEffectApplyStatus;
@@ -62,9 +59,8 @@ class SessionContextSecretAndPresenceRedisIntegrationTest {
         new LettuceConnectionFactory(
             new RedisStandaloneConfiguration(REDIS.getHost(), REDIS.getMappedPort(6379)));
     connectionFactory.afterPropertiesSet();
-    template =
-        new DatabaseAutoConfiguration(new PostgresProperties(), new RedisProperties())
-            .redisTemplate(connectionFactory);
+    template = new RedisTemplate<String, Object>();
+    template.setConnectionFactory(connectionFactory);
     template.afterPropertiesSet();
     sessions = new RedisSessionContextService(template, STORE_TTL.toMillis());
     movement = new RedisMovementEffectIdempotencyService(template, STORE_TTL.toMillis());

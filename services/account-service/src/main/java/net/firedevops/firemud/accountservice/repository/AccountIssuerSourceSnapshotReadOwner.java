@@ -31,8 +31,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Authenticated owner for bounded current and retained Account issuer source reads. */
 public final class AccountIssuerSourceSnapshotReadOwner {
-  private static final int MAX_READ_SECONDS = 5;
-  private static final Semaphore SOURCE_READ_SLOTS = new Semaphore(4);
+  static final int MAX_READ_SECONDS = 5;
+  static final int MAX_READS = 4;
+  private static final Semaphore SOURCE_READ_SLOTS = new Semaphore(MAX_READS);
   private final AccountAuthoritySourceEvidenceRepository sourceRepository;
   private final DSLContext dsl;
   private final TransactionTemplate transaction;

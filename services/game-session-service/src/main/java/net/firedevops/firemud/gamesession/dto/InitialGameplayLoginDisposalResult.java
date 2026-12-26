@@ -23,19 +23,22 @@ public record InitialGameplayLoginDisposalResult(
           case PENDING -> ProofKind.NONE;
           case RETIRED -> ProofKind.PHYSICAL_TOKEN_DENIAL;
           case NO_TOKEN -> ProofKind.NO_ISSUANCE_BINDING;
+          case EXPIRED -> ProofKind.GUARD_WINDOW_ELAPSED;
         }) throw invalid();
   }
 
   public enum Disposition {
     PENDING,
     RETIRED,
-    NO_TOKEN
+    NO_TOKEN,
+    EXPIRED
   }
 
   public enum ProofKind {
     NONE,
     PHYSICAL_TOKEN_DENIAL,
-    NO_ISSUANCE_BINDING
+    NO_ISSUANCE_BINDING,
+    GUARD_WINDOW_ELAPSED
   }
 
   /** Called only after the client authenticates the exact Account mTLS peer. */
@@ -53,6 +56,7 @@ public record InitialGameplayLoginDisposalResult(
           case INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_PENDING -> Disposition.PENDING;
           case INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_RETIRED -> Disposition.RETIRED;
           case INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_NO_TOKEN -> Disposition.NO_TOKEN;
+          case INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_EXPIRED -> Disposition.EXPIRED;
           default -> throw invalid();
         };
     ProofKind proofKind =
@@ -62,8 +66,11 @@ public record InitialGameplayLoginDisposalResult(
               ProofKind.PHYSICAL_TOKEN_DENIAL;
           case INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_NO_ISSUANCE_BINDING ->
               ProofKind.NO_ISSUANCE_BINDING;
+          case INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_GUARD_WINDOW_ELAPSED ->
+              ProofKind.GUARD_WINDOW_ELAPSED;
           default -> throw invalid();
         };
+    if (disposition == Disposition.EXPIRED && originalRequest.hasTokenWitness()) throw invalid();
     return new InitialGameplayLoginDisposalResult(
         uuid(response.getRequestId()),
         uuid(response.getCallerContextId()),

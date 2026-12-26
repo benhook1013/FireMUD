@@ -90,7 +90,6 @@ spec:
     - {name: http, port: 8080, targetPort: 8080, protocol: TCP}
     - {name: grpc, port: 6565, targetPort: 6565, protocol: TCP}
     - {name: first-walk-17670, port: 17670, targetPort: 17670, protocol: TCP}
-    - {name: first-walk-17671, port: 17671, targetPort: 17671, protocol: TCP}
     - {name: first-walk-17672, port: 17672, targetPort: 17672, protocol: TCP}
     - {name: first-walk-17673, port: 17673, targetPort: 17673, protocol: TCP}
     - {name: gameplay-mtls, port: 8444, targetPort: 8444, protocol: TCP}

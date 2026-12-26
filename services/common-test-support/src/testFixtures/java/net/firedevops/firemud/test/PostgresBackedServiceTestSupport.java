@@ -279,10 +279,14 @@ public final class PostgresBackedServiceTestSupport {
     registry.add("spring.flyway.placeholders.serviceSchema", () -> serviceSchema);
   }
 
+  /** Both Redis roles share the one container, so this proves nothing about role isolation. */
   public static void registerRedisService(
       DynamicPropertyRegistry registry, GenericContainer<?> redis) {
-    registry.add("firemud.redis.host", redis::getHost);
-    registry.add("firemud.redis.port", () -> redis.getMappedPort(6379));
+    registry.add("firemud.redis.ephemeral-test-shared-endpoint", () -> true);
+    for (var role : new String[] {"coord", "cache"}) {
+      registry.add("firemud.redis." + role + ".host", redis::getHost);
+      registry.add("firemud.redis." + role + ".port", () -> redis.getMappedPort(6379));
+    }
   }
 
   private static String filesystemFlywayLocations(String serviceSchema) {

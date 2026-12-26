@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.service.session;
 import com.google.protobuf.MessageLite;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import java.sql.SQLException;
 import java.util.Objects;
@@ -13,6 +14,8 @@ import net.firedevops.firemud.account.v1.AbortNeverAdmittedGameplayAdmissionLeas
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseResponse;
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseServiceGrpc;
 import net.firedevops.firemud.account.v1.AcquireGameplayAdmissionLeaseRequest;
+import net.firedevops.firemud.account.v1.CheckOriginalNewGameplayLineagesRequest;
+import net.firedevops.firemud.account.v1.CheckOriginalNewGameplayLineagesResponse;
 import net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequest;
 import net.firedevops.firemud.account.v1.FinalizeGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.IssueOriginalNewGameplayCredentialRequest;
@@ -22,6 +25,8 @@ import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageRes
 import net.firedevops.firemud.account.v1.ReadGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.SettleExpiredGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.SettleExpiredGameplayAdmissionLeaseResponse;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesRequest;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionLeaseOwner;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwner;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionExpirySettlementGrpcCodec;
@@ -41,6 +46,7 @@ public final class AccountGameplayAdmissionLeaseGrpcService
   private final AccountGameplayAdmissionLeaseOwner owner;
   private final AccountOriginalNewBoundGameplayCredentialOwner originalNewCredentialOwner;
   private final AccountGameplayAdmissionLeaseWorkloadGuard workloadGuard;
+  private final AccountAuthorityNotices notices;
 
   AccountGameplayAdmissionLeaseGrpcService(
       AccountGameplayAdmissionLeaseOwner owner,
@@ -52,6 +58,15 @@ public final class AccountGameplayAdmissionLeaseGrpcService
       AccountGameplayAdmissionLeaseOwner owner,
       AccountOriginalNewBoundGameplayCredentialOwner originalNewCredentialOwner,
       AccountGameplayAdmissionLeaseWorkloadGuard workloadGuard) {
+    this(owner, originalNewCredentialOwner, workloadGuard, null);
+  }
+
+  AccountGameplayAdmissionLeaseGrpcService(
+      AccountGameplayAdmissionLeaseOwner owner,
+      AccountOriginalNewBoundGameplayCredentialOwner originalNewCredentialOwner,
+      AccountGameplayAdmissionLeaseWorkloadGuard workloadGuard,
+      AccountAuthorityNotices notices) {
+    this.notices = notices;
     this.owner = Objects.requireNonNull(owner, "Account gameplay admission lease owner required");
     this.originalNewCredentialOwner = originalNewCredentialOwner;
     this.workloadGuard =
@@ -283,6 +298,50 @@ public final class AccountGameplayAdmissionLeaseGrpcService
             }
             return AccountGameplayAdmissionLeaseGrpcCodec.toReadActiveOriginalNewLineageResponse(
                 lineage);
+          };
+        });
+  }
+
+  @Override
+  public void watchAuthorityChanges(
+      WatchAuthorityChangesRequest request,
+      StreamObserver<WatchAuthorityChangesResponse> observer) {
+    try {
+      workloadGuard.requireGameSessionCaller();
+    } catch (StatusRuntimeException denied) {
+      fail(observer, denied.getStatus());
+      return;
+    }
+    if (request == null || request.getSerializedSize() != 0) {
+      fail(observer, Status.INVALID_ARGUMENT);
+    } else if (notices == null
+        || !(observer instanceof ServerCallStreamObserver<WatchAuthorityChangesResponse> stream)) {
+      fail(observer, Status.UNAVAILABLE);
+    } else {
+      notices.watch(stream);
+    }
+  }
+
+  @Override
+  public void checkOriginalNewGameplayLineages(
+      CheckOriginalNewGameplayLineagesRequest request,
+      StreamObserver<CheckOriginalNewGameplayLineagesResponse> observer) {
+    receive(
+        request,
+        observer,
+        AccountGameplayAdmissionLeaseGrpcCodec.MAX_LINEAGE_CHECK_WIRE_BYTES,
+        () -> {
+          var lineages = AccountGameplayAdmissionLeaseGrpcCodec.parseLineageCheckRequest(request);
+          if (originalNewCredentialOwner == null) throw Status.UNAVAILABLE.asRuntimeException();
+          return () -> {
+            try {
+              return AccountGameplayAdmissionLeaseGrpcCodec.toLineageCheckResponse(
+                  lineages, originalNewCredentialOwner.checkLineages(lineages));
+            } catch (StatusRuntimeException denied) {
+              throw denied;
+            } catch (RuntimeException unknown) {
+              throw Status.UNAVAILABLE.asRuntimeException();
+            }
           };
         });
   }

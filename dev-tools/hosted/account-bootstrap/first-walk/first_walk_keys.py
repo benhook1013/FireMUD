@@ -62,7 +62,10 @@ _LEAVES = {
     "playable-dev-gateway-internal-ws": (
         (layout.service_dns("spring-cloud-gateway-mtls"),), None, layout.GATEWAY),
     "playable-dev-tcp-proxy-bridge": ((layout.service_dns(layout.TCP_PROXY),), layout.TCP_PROXY, layout.TCP_PROXY),
-    "playable-dev-telnet-server": ((layout.service_dns(layout.TCP_PROXY),), None, layout.TCP_PROXY),
+    # The proxy in front asks for a name that starts with the player's address.
+    "playable-dev-telnet-server": (
+        (layout.service_dns(layout.TCP_PROXY), f"*.{layout.TELNET_EDGE}.{layout.service_dns(layout.TCP_PROXY)}"),
+        None, layout.TCP_PROXY),
     **{f"{name}-tls": ((name, layout.service_dns(name)), None, name) for name in layout.BACKING},
     f"{layout.MATERIALIZER}-client": ((), layout.MATERIALIZER, layout.MATERIALIZER),
 }
@@ -263,7 +266,11 @@ class InstallKeys:
                 # refuses late writes by the server clock.
                 login_acl("account_coord_app", self._hash("coord/account_coord_app"))
                 + " ~session:auth:creation-admission:{session:auth:token:*}:* +info +time"
-                f" (~{_CONNECT_TOKENS}readiness +hgetall)",
+                f" (~{_CONNECT_TOKENS}readiness +hgetall)"
+                # Account's older sign-in records, until the issued-token registry replaces them.
+                " (~session:auth:account:* ~session:auth:tenant:* +get +set)"
+                # Logging out on the page removes that sign-in.
+                " (~session:auth:account:* +del)",
                 game_session + " +info" + game_session_selectors(
                     initial_account_barrier=True, original_new_provisional=True, original_new_final=True,
                     admission_ended=True, movement=True),
@@ -302,7 +309,7 @@ class InstallKeys:
                 "FIREMUD_POSTGRES_PASSWORD": self.password(f"database/{name}"),
             }
         for name in (*layout.DATABASES, layout.GATEWAY):
-            prefix = "SPRING_DATA_REDIS_" if name == layout.GATEWAY else "FIREMUD_REDIS_"
+            prefix = "SPRING_DATA_REDIS_" if name == layout.GATEWAY else "FIREMUD_REDIS_CACHE_"
             rows[f"{name}-redis-cache"] = {prefix + "USERNAME": name, prefix + "PASSWORD": self.password(f"cache/{name}")}
         for secret, user in (("account-coordination", "account_coord_app"),
                              ("game-session-coordination", "gamesession_coord_app"),

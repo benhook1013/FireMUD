@@ -83,6 +83,7 @@ import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.So
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.common.security.HttpAuthProperties;
 import net.firedevops.firemud.common.security.HttpAuthRoleRequirement;
 import net.firedevops.firemud.common.security.HttpJwtAuthInterceptor;
@@ -166,8 +167,8 @@ class AccountApplicationIntegrationTest {
 
   @Autowired private org.springframework.transaction.PlatformTransactionManager transactionManager;
 
-  @Autowired
-  private org.springframework.data.redis.core.RedisTemplate<String, Object> redisTemplate;
+  @Autowired @CoordinationRedis
+  private org.springframework.data.redis.core.StringRedisTemplate redisTemplate;
 
   private final JsonMapper jsonMapper = JsonMapper.builder().build();
 

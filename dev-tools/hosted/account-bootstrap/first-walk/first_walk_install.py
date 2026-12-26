@@ -48,18 +48,20 @@ _SOURCE_LABEL = "net.firedevops.firemud.play.source"  # Written by play-proof.sh
 _CACHE_IMAGE = "redis:8.10-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3"
 _AUTHORING = (layout.ACCOUNT, layout.GAME_DESIGN)
 _TARGET_OWNERS = (layout.WORLD, layout.ENTITY, layout.AUTOMATION, layout.GAME_LOGIC)
+# Words that a command could read as somebody other than one named character. Account refuses the same ones.
+_RESERVED_NAMES = {"all", "everyone", "here", "me", "nobody", "self", "someone", "you"}
 _HOLD_SECONDS = 35  # Account's 30-second hold plus the two clocks' difference.
 STEPS = (
-    "keys", "terms", "cluster", "images", "manifests", "backing", "migration", "databases", "coordination",
+    "keys", "terms", "characters", "cluster", "images", "manifests", "backing", "migration", "databases", "coordination",
     "account-and-design", "signer", "creator", "creator-terms", "players", "tenant", "draft", "target", "owners",
     "deliver", "commit", "publish",
     "game-session", "register", "launch", "issuer", "ingress", "browser", "join", "assignment", "walk",
 )
-# A started step of these cannot be repeated. Its own read-back decides, or the tool stops.
+# A started step of these cannot just be repeated. Its own recovery decides, or the tool stops.
 _ONCE = {"keys", "cluster", "migration", "databases"}
 # Exit codes of `update`, besides 0 for updated or already current and 1 for stopped before any change.
 NEEDS_NEW_WORLD, PUT_BACK, UPDATE_NEEDS_A_PERSON = 10, 20, 30
-_LOCAL = {"keys", "terms", "cluster"}  # These run before there is a cluster to bind to.
+_LOCAL = {"keys", "terms", "characters", "cluster"}  # These run before there is a cluster to bind to.
 
 
 class FirstWalkInstall:
@@ -96,7 +98,9 @@ class FirstWalkInstall:
             if latest is not None:
                 artifact, wanted = observe(self.cluster, self.keys, self.base_config, installation_id=installation,
                                            artifact_id=self.journal.replace_operation("artifact"))
-        return self.registration.register(artifact, wanted)
+        registered = self.registration.register(artifact, wanted)
+        updates.settle_restored(self)
+        return registered
 
     def refresh_coordination(self):
         """After a Redis restart Account may rely on it again only through a newer binding."""
@@ -134,6 +138,11 @@ class FirstWalkInstall:
                 return {"databases": sorted(layout.DATABASES.values())}
             except RuntimeError:
                 pass
+        if name == "migration":
+            require(self.journal.state("databases") is None, "The databases exist, so the migration can't start over")
+            self.out("migration: it was cut off; starting it over on empty storage")
+            migration.start_over(self.cluster)
+            return self.step_migration()
         raise OutcomeUnknown(
             f"Step {name} was cut off and cannot be proven complete. Nothing was repeated. "
             "Start over with the discard command; see README, When a step was cut off")
@@ -146,6 +155,10 @@ class FirstWalkInstall:
     def step_terms(self):
         """The operator's own wording, checked before anything exists."""
         return creator_terms.retain(self.folder, self.options, self.journal.operation)
+
+    def step_characters(self):
+        """The players' names, checked before anything exists: a character keeps its name for good."""
+        return character_names(self.options.characters)
 
     def step_cluster(self):
         create_kind_cluster(self.folder, self.options.kind, pinned_node_image(),
@@ -220,7 +233,8 @@ class FirstWalkInstall:
 
     def _overlay(self, images=None):
         images = images or self.journal.receipt("images")
-        return self.address.applied(manifests.pinned_overlay(self.cluster.render_overlay(), images["workloads"]))
+        return self.address.applied(manifests.pinned_overlay(
+            self.cluster.render_overlay(), images["workloads"], self.folder.stat().st_uid))
 
     def _inputs(self):
         serving_ca = self.cluster.get("configmap", "kube-root-ca.crt")["data"]["ca.crt"]
@@ -361,6 +375,7 @@ class FirstWalkInstall:
 
     def step_game_session(self):
         self.cluster.start(layout.GAME_SESSION)
+        migration.create_command_operator(self.cluster)
         return {"started": [layout.GAME_SESSION]}
 
     def step_register(self):
@@ -449,7 +464,9 @@ SELECT json_build_object(
         self.ensure_registered()
         players = self.journal.receipt("players")
         try:
-            return {person: self.operators.assign_character(person, players[person]) for person in layout.PLAYERS}
+            names = self.journal.receipt("characters")
+            return {person: self.operators.assign_character(person, players[person], names[person])
+                    for person in layout.PLAYERS}
         except owners.PlayerNotEligible as refused:
             # Nothing was ordered for this player, so the retained operation stays usable after another JOIN.
             self.journal.attempt("join")
@@ -540,6 +557,7 @@ SELECT json_build_object(
     def restart_services(self):
         """Stop and start every service on the same volumes, then register the new processes."""
         self.bind()
+        self._finish_update()
         self.journal.attempt("restart")  # Written first: any later command finishes a restart that was cut off.
         self.stop_services()
         self._apply_address()
@@ -649,6 +667,16 @@ def _postgres_source():
     return pinned_postgres_source((layout.REPO / "docker/docker-compose.yml").read_text(encoding="utf-8"))
 
 
+def character_names(names):
+    """Account's own rule: one word that is safe to show and that any player can type to reach this character."""
+    require(names, "Name the two characters with --characters FIRST SECOND")
+    for name in names:
+        require(re.fullmatch("[A-Za-z]{2,20}", name) and name.lower() not in _RESERVED_NAMES,
+                f"{name!r} can't be a character's name: use one word of 2 to 20 letters A to Z")
+    require(len({name.lower() for name in names}) == len(layout.PLAYERS), "Each character needs its own name")
+    return dict(zip(layout.PLAYERS, names, strict=True))
+
+
 def reviewed_content():
     return json.loads((Path(__file__).parent / "school-and-forest.json").read_text(encoding="utf-8"))
 
@@ -705,6 +733,8 @@ def arguments(argv):
     parser.add_argument("--creator-terms", type=Path, help="your creator terms facts, a JSON file (first run)")
     parser.add_argument("--creator-terms-document", type=Path, help="the exact terms text to show (first run)")
     parser.add_argument("--release", type=Path, help="a published version, a JSON file (update; install without building)")
+    parser.add_argument("--characters", nargs=len(layout.PLAYERS), metavar="NAME",
+                        help="the names of the two players' characters (first run)")
     parser.add_argument("--until", choices=STEPS, default="walk", help="stop after this step")
     parser.add_argument("--accept-creator-terms", action="store_true", help="accept the shown terms as the creator")
     parser.add_argument("--new-launch", action="store_true", help="only after LAUNCH_AUTHORIZATION_LOST")

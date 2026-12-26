@@ -48,7 +48,7 @@ public final class OrdinaryFirstWalkCurrentness {
         || !"PRESEEDED_ONLY".equals(target.characterCreationPolicy())
         || target.initialAdmissionOriginKind() != OriginKind.NO_PRIOR_POINTER
         || target.pointerVersion() != 1
-        || target.expectedPriorPointerVersion() != null) throw notServing();
+        || target.expectedPriorPointerVersion() != null) throw unavailable();
     var before = read(target);
     var association = before.association();
     if (association.isRunOwnedFixture()
@@ -58,13 +58,10 @@ public final class OrdinaryFirstWalkCurrentness {
         || !target.canonicalVersionId().equals(association.canonicalVersionId())
         || target.gameSessionTenantId() != association.gameSessionTenantId()
         || target.gameInstanceId() != before.gameInstanceId()
-        || target.runtimeVersionId() != before.runtimeVersionId()) throw notServing();
-    var observed = world.read(request(association), deadline);
-    if (!"ACTIVE".equals(observed.lifecycle().lifecycleStatus())
-        || observed.lifecycle().lifecycleEpoch() != target.activeWorldEpoch()) throw notServing();
-    if (!before.equals(read(target))) {
-      throw new IllegalStateException("First-walk serving target changed during its read");
-    }
+        || target.runtimeVersionId() != before.runtimeVersionId()) throw unavailable();
+    var observed = world.read(request(association), deadline).requireActive();
+    if (observed.lifecycle().lifecycleEpoch() != target.activeWorldEpoch()
+        || !before.equals(read(target))) throw unavailable();
     return observed;
   }
 
@@ -80,7 +77,7 @@ public final class OrdinaryFirstWalkCurrentness {
     var association = read(canonicalTenantId, realmId, gameInstanceId).association();
     if (association.isRunOwnedFixture()
         || association.currentGameInstanceStatus() != CurrentGameInstanceStatus.RUNNING) {
-      throw notServing();
+      throw unavailable();
     }
     return world.read(request(association), Deadline.after(5, TimeUnit.SECONDS)).requireActive();
   }
@@ -94,7 +91,7 @@ public final class OrdinaryFirstWalkCurrentness {
     return launches
         .readForInitialAdmission(
             FirstWalkInstanceSourceCodec.NAMESPACE, canonicalTenantId, realmId, gameInstanceId)
-        .orElseThrow(OrdinaryFirstWalkCurrentness::notServing);
+        .orElseThrow(OrdinaryFirstWalkCurrentness::unavailable);
   }
 
   private static WorldCanonicalInstanceLifecycleEvidence.Request request(
@@ -117,16 +114,7 @@ public final class OrdinaryFirstWalkCurrentness {
         binding.releaseAttestation().evidenceDigest());
   }
 
-  private static NotServingException notServing() {
-    return new NotServingException();
-  }
-
-  /** A definite answer that the target is not served, unlike a check that could not finish. */
-  static final class NotServingException extends IllegalStateException {
-    private static final long serialVersionUID = 1L;
-
-    NotServingException() {
-      super("Current first-walk serving target is unavailable");
-    }
+  private static IllegalStateException unavailable() {
+    return new IllegalStateException("Current first-walk serving target is unavailable");
   }
 }

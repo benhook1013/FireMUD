@@ -64,7 +64,7 @@ else
       or originalCorrelation ~= floorCorrelation or effect ~= floorEffect
       or digest ~= floorDigest or count ~= floorCount then return -1 end
   elseif tick ~= nextTick(floor) then return -1 end
-  if action == 'STAGE' and phase ~= 'PREPARED' then return -1 end
+  if action == 'STAGE' and (phase ~= 'PREPARED' or fence ~= originalFence) then return -1 end
   if action == 'CLEANUP' and phase ~= 'COMMITTED' then return -1 end
 end
 if not redis.acl_check_cmd('TIME') then return -4 end

@@ -8,6 +8,8 @@ import net.firedevops.firemud.cache.RedisScreenBufferService;
 import net.firedevops.firemud.cache.ScreenBufferService;
 import net.firedevops.firemud.common.conflict.ConflictTracker;
 import net.firedevops.firemud.common.conflict.RedisConflictTracker;
+import net.firedevops.firemud.common.redis.CacheRedis;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigureAfter;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -19,7 +21,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import tools.jackson.databind.ObjectMapper;
 
 @AutoConfiguration
-@AutoConfigureAfter(DatabaseAutoConfiguration.class)
+@AutoConfigureAfter(RedisRoleAutoConfiguration.class)
 @EnableConfigurationProperties({
   FiremudReconnectionProperties.class,
   FiremudCommandHistoryProperties.class
@@ -28,30 +30,29 @@ import tools.jackson.databind.ObjectMapper;
 public class CommonAutoConfiguration {
 
   @Bean
-  @ConditionalOnBean(StringRedisTemplate.class)
+  @ConditionalOnBean(CoordinationRedisConfiguration.class)
   @ConditionalOnMissingBean(ConflictTracker.class)
   public ConflictTracker conflictTracker(
-      StringRedisTemplate stringRedisTemplate, MeterRegistry meterRegistry) {
-    return new RedisConflictTracker(stringRedisTemplate, meterRegistry);
+      @CoordinationRedis StringRedisTemplate redisTemplate, MeterRegistry meterRegistry) {
+    return new RedisConflictTracker(redisTemplate, meterRegistry);
   }
 
   @Bean
-  @ConditionalOnBean(StringRedisTemplate.class)
+  @ConditionalOnBean(CacheRedisConfiguration.class)
   @ConditionalOnMissingBean(LookCacheService.class)
   public LookCacheService lookCacheService(
-      StringRedisTemplate stringRedisTemplate, ObjectMapper objectMapper) {
-    return new RedisLookCacheService(stringRedisTemplate, objectMapper);
+      @CacheRedis StringRedisTemplate redisTemplate, ObjectMapper objectMapper) {
+    return new RedisLookCacheService(redisTemplate, objectMapper);
   }
 
   @Bean
-  @ConditionalOnBean(StringRedisTemplate.class)
+  @ConditionalOnBean(CacheRedisConfiguration.class)
   @ConditionalOnMissingBean(ScreenBufferService.class)
   public ScreenBufferService screenBufferService(
-      StringRedisTemplate stringRedisTemplate,
+      @CacheRedis StringRedisTemplate redisTemplate,
       ObjectMapper objectMapper,
       ReconnectionSettingsResolver reconnectionSettingsResolver) {
-    return new RedisScreenBufferService(
-        stringRedisTemplate, objectMapper, reconnectionSettingsResolver);
+    return new RedisScreenBufferService(redisTemplate, objectMapper, reconnectionSettingsResolver);
   }
 
   @Bean

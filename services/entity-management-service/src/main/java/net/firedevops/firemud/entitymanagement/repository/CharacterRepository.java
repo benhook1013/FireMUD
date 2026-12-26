@@ -43,7 +43,6 @@ import org.jooq.DSLContext;
 import org.jooq.Field;
 import org.jooq.Record;
 import org.jooq.Table;
-import org.jooq.conf.SettingsTools;
 import org.jooq.impl.DSL;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
@@ -163,12 +162,6 @@ public class CharacterRepository {
 
   public CharacterRepository(DSLContext dsl) {
     this.dsl = dsl;
-  }
-
-  /** The same repository for a caller that must not wait longer than this for one statement. */
-  public CharacterRepository withStatementTimeout(int seconds) {
-    var settings = SettingsTools.clone(dsl.settings()).withQueryTimeout(seconds);
-    return new CharacterRepository(DSL.using(dsl.configuration().derive(settings)));
   }
 
   static Condition legacyCharacterExists(Field<Long> characterId) {

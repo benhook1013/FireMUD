@@ -10,11 +10,12 @@ from base64 import b64encode
 from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "first-walk"))
 
+import first_walk_cluster as clusters
 import first_walk_install as installer
 import first_walk_layout as layout
 import first_walk_registration as registrations
@@ -130,6 +131,14 @@ class FakeCluster:
     def sql(self, _database, _statement):
         return json.dumps(self.where)
 
+    def admin_sql(self, database, statement):
+        assert self.running and database == "game_session_service"
+        if "CREATE ROLE firemud_command_operator" in statement:
+            self.events.append("command operator")
+            return
+        assert "restore_pending = true" in statement
+        self.events.append("mark restored")
+
     def exec(self, *_args):
         return "19\n"
 
@@ -197,12 +206,13 @@ class FakeTool:
     def __init__(self, folder):
         self.folder, self.events, self.said = folder, [], []
         self.cluster, self.journal = FakeCluster(self.events), state.Journal(folder)
-        self.keys = self.runner = None
+        self.keys, self.runner = SimpleNamespace(sign_in=lambda _person: self.maybe_miss("name")), None
         self.registration = registrations.Registration(self.cluster, None, self.journal)
         self.operators = SimpleNamespace(read_registration=lambda: {
             "artifact": json.dumps({"issuerCohort": {**SCRIPTS, "other": 1}})})
-        self.redis, self.fails, self.no_key, self.observer = "redis@1", None, False, "one"
+        self.redis, self.fails, self.no_key, self.observer = "redis@1", None, None, "one"
         self.journal.finish("images", self.images(OLD))
+        self.journal.finish("characters", {"player": "Ash", "second-player": "Bryn"})
 
     def out(self, line):
         self.said.append(line)
@@ -220,8 +230,7 @@ class FakeTool:
         return self.postgres
 
     def objects(self, _images):
-        if self.no_key:
-            raise KeyError("coord/new")
+        self.maybe_miss("coord/new")
         secrets = [{"kind": "Secret", "metadata": {"name": name}, "immutable": True, "data": {"key": value}}
                    for name, value in (("same", OLD), ("changed", NEW))]
         users = f"user coord_ops_ro {self.observer}\nuser gamesession_coord_app {NEW}\n"
@@ -229,6 +238,10 @@ class FakeTool:
                         "data": redis_files(users)})
         return [*secrets, *({"kind": kind, "metadata": {"name": name}} for kind, name in (
             ("PersistentVolume", "v"), ("Deployment", layout.WORLD), ("ConfigMap", "new")))]
+
+    def maybe_miss(self, key):
+        if self.no_key == key:
+            raise KeyError(key)
 
     def maybe_fail(self, name):
         if self.fails == name:
@@ -283,6 +296,7 @@ class UpdateTest(unittest.TestCase):
     def test_a_newer_version_runs_on_the_kept_world(self):
         self.packaged[(2,)] = ROW[(1,)]
         self.assertTrue(updates.update(self.tool, release()))
+        self.assertEqual(self.tool.events.count("command operator"), 1)
         cluster = self.tool.cluster
         self.assertEqual((self.head(), cluster.version, cluster.data, cluster.copy), (NEW, NEW, "new data", None))
         self.assertEqual(self.tool.journal.state("update"), "DONE")
@@ -336,7 +350,9 @@ class UpdateTest(unittest.TestCase):
             ("Coordination Redis", lambda: setattr(self.tool, "redis", "redis@2")),
             ("PostgreSQL 20", lambda: setattr(self.tool, "postgres", "20")), ("Redis scripts", scripts),
             ("other settings", lambda: setattr(self.tool, "observer", "two")),
-            ("needs a key", lambda: setattr(self.tool, "no_key", True)),
+            ("needs a key", lambda: setattr(self.tool, "no_key", "coord/new")),
+            ("needs a key or password", lambda: setattr(self.tool, "no_key", "name")),
+            ("before characters had names.*new installation", lambda: self.tool.journal.attempt("characters")),
         ):
             with self.subTest(words):
                 self.tool = FakeTool(private_temporary(self))
@@ -373,6 +389,20 @@ class UpdateTest(unittest.TestCase):
                 self.assertIsNone(self.tool.journal.registration)
                 self.assertEqual(self.tool.journal.state("update"), "DONE")
 
+    def test_a_failed_cleanup_does_not_hide_that_the_old_version_is_back(self):
+        self.tool.fails = "play"
+        forget = self.tool.cluster.forget_copy
+
+        def full_once():
+            self.tool.cluster.forget_copy = Mock(side_effect=RuntimeError("no answer"))
+            forget()
+
+        self.tool.cluster.forget_copy = full_once
+        with self.assertRaisesRegex(updates.PutBack, "old version runs again"):
+            updates.update(self.tool, release())
+        self.assertEqual((self.tool.journal.state("update"), self.tool.cluster.data), ("DONE", "old data"))
+        self.assertIn("still in the node", self.tool.said[-1])
+
     def test_a_cut_off_update_is_undone_by_the_next_command(self):
         for cut_off in ("copy_data", "copy_back"):
             with self.subTest(cut_off):
@@ -386,6 +416,30 @@ class UpdateTest(unittest.TestCase):
                     updates.update(self.tool, release())
                 self.assertEqual((self.head(), self.tool.cluster.version, self.tool.cluster.data),
                                  (OLD, OLD, "old data"))
+
+    def test_game_session_keeps_old_commands_from_before_it_starts_on_data_put_back(self):
+        self.tool.fails = "play"
+        begin = self.tool.start_services
+        self.tool.start_services = lambda: (self.tool.events.append("start services"), begin())
+        with self.assertRaises(updates.PutBack):
+            updates.update(self.tool, release())
+        self.assertEqual(self.tool.events.count("mark restored"), 1)
+        self.assertEqual(self.tool.events[self.tool.events.index("mark restored") + 1], "start services")
+
+    def test_old_commands_are_cleaned_up_again_only_when_nothing_is_open(self):
+        for marked, answers, tries, said in (
+            ("f", [], 0, []), ("t", ["", "", "settled"], 3, []), ("t", ["", ""], 2, ["still open"]),
+        ):
+            with self.subTest(answers=answers):
+                clear = Mock(side_effect=answers)
+                tool = SimpleNamespace(
+                    cluster=SimpleNamespace(sql=Mock(return_value=marked), uncovered_sql=clear), out=(lines := []).append)
+                with patch.object(clusters.time, "sleep"), patch.object(
+                        clusters.time, "monotonic", side_effect=range(10)):
+                    updates.settle_restored(tool, seconds=len(answers))
+                self.assertEqual(clear.call_count, tries)
+                self.assertEqual(len(lines), len(said))
+                self.assertTrue(all(part in line for part, line in zip(said, lines, strict=True)))
 
 
 class CommandTest(unittest.TestCase):
@@ -428,8 +482,6 @@ class CommandTest(unittest.TestCase):
 class CopyTest(unittest.TestCase):
     def test_the_copy_is_complete_and_the_volume_directories_stay(self):
         import subprocess
-
-        import first_walk_cluster as clusters
 
         root = private_temporary(self)
         data = root / "data"

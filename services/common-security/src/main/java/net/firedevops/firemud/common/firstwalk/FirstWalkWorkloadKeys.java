@@ -1,16 +1,24 @@
 package net.firedevops.firemud.common.firstwalk;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.Principal;
 import java.security.PrivateKey;
+import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
+import java.util.Date;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.KeyManagerFactorySpi;
@@ -32,7 +40,10 @@ final class FirstWalkWorkloadKeys extends X509ExtendedKeyManager {
   private final Path certificate;
   private final Path privateKey;
   private final OwnLeaf ownLeaf;
-  private volatile Generations generations;
+  private volatile Pair newest;
+
+  /** Every pair served so far, by the alias a handshake chose, until its certificate expires. */
+  private final Map<String, Pair> served = new ConcurrentHashMap<>();
 
   /** Refuses a certificate that is not this workload's own. */
   @FunctionalInterface
@@ -45,7 +56,7 @@ final class FirstWalkWorkloadKeys extends X509ExtendedKeyManager {
     this.certificate = Objects.requireNonNull(certificate);
     this.privateKey = Objects.requireNonNull(privateKey);
     this.ownLeaf = Objects.requireNonNull(ownLeaf);
-    generations = new Generations(load(1), null);
+    newest = serve(load());
   }
 
   KeyManagerFactory factory() {
@@ -71,13 +82,21 @@ final class FirstWalkWorkloadKeys extends X509ExtendedKeyManager {
         "FirstWalkWorkload") {};
   }
 
-  private Generation load(long number) throws IOException, GeneralSecurityException {
+  private Pair load() throws IOException, GeneralSecurityException {
     byte[] mounted = Files.readAllBytes(certificate);
     return TlsServerCredentialCheck.withUsableServerCredentials(
         certificate,
         privateKey,
         (key, chain) -> {
           try {
+            // The check reads the file itself, so a renewal between the two reads is refused here
+            // and loaded by the next handshake.
+            var known =
+                CertificateFactory.getInstance("X.509")
+                    .generateCertificates(new ByteArrayInputStream(mounted));
+            if (!List.copyOf(known).equals(List.of(chain))) {
+              throw new GeneralSecurityException("The certificate changed while it was read");
+            }
             if (chain.length != 1) {
               throw new GeneralSecurityException("Exactly one certificate required");
             }
@@ -87,9 +106,11 @@ final class FirstWalkWorkloadKeys extends X509ExtendedKeyManager {
             store.setKeyEntry("workload", key, NO_PASSWORD, chain);
             var factory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
             factory.init(store, NO_PASSWORD);
-            return new Generation(
-                "first-walk-" + number,
-                number,
+            return new Pair(
+                "first-walk-"
+                    + HexFormat.of()
+                        .formatHex(
+                            MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded())),
                 mounted,
                 key,
                 chain,
@@ -100,104 +121,105 @@ final class FirstWalkWorkloadKeys extends X509ExtendedKeyManager {
         });
   }
 
-  /** The newest usable pair; the one before it stays readable for handshakes that chose it. */
-  private Generation current() {
-    var known = generations;
-    if (unchanged(known.newest())) return known.newest();
+  /**
+   * TLS asks for the key and the certificate separately after it chose an alias, so a pair stays
+   * readable however many renewals follow. The alias is the certificate's own digest: going back to
+   * an earlier certificate adds nothing, and only unexpired certificates are kept.
+   */
+  private Pair serve(Pair pair) {
+    var now = new Date();
+    served.values().removeIf(earlier -> earlier.chain()[0].getNotAfter().before(now));
+    served.put(pair.alias(), pair);
+    return pair;
+  }
+
+  /** The newest usable pair. */
+  private Pair current() {
+    var known = newest;
+    if (unchanged(known)) return known;
     synchronized (this) {
-      known = generations;
-      if (unchanged(known.newest())) return known.newest();
+      known = newest;
+      if (unchanged(known)) return known;
       try {
-        var renewed = load(known.newest().number() + 1);
-        generations = new Generations(renewed, known.newest());
+        newest = serve(load());
         LOGGER.info("First-walk listeners and channels now use the renewed workload certificate");
-        return renewed;
+        return newest;
       } catch (IOException | GeneralSecurityException | RuntimeException refused) {
         // The cause can quote key material, so only its type is logged.
         LOGGER.warn(
             "The mounted workload certificate was refused ({}); the previous one stays in use",
             refused.getClass().getSimpleName());
-        return known.newest();
+        return known;
       }
     }
   }
 
-  private boolean unchanged(Generation generation) {
+  private boolean unchanged(Pair pair) {
     try {
-      return Arrays.equals(generation.mounted(), Files.readAllBytes(certificate));
+      return Arrays.equals(pair.mounted(), Files.readAllBytes(certificate));
     } catch (IOException unreadable) {
       return false;
     }
   }
 
-  private Generation named(String alias) {
-    var known = generations;
-    if (known.newest().alias().equals(alias)) return known.newest();
-    var previous = known.previous();
-    return previous != null && previous.alias().equals(alias) ? previous : null;
-  }
-
-  private static String chosen(Generation generation, String alias) {
-    return alias == null ? null : generation.alias();
+  private static String chosen(Pair pair, String alias) {
+    return alias == null ? null : pair.alias();
   }
 
   @Override
   public String chooseEngineServerAlias(String type, Principal[] issuers, SSLEngine engine) {
-    var generation = current();
-    return chosen(generation, generation.manager().chooseEngineServerAlias(type, issuers, engine));
+    var pair = current();
+    return chosen(pair, pair.manager().chooseEngineServerAlias(type, issuers, engine));
   }
 
   @Override
   public String chooseEngineClientAlias(String[] types, Principal[] issuers, SSLEngine engine) {
-    var generation = current();
-    return chosen(generation, generation.manager().chooseEngineClientAlias(types, issuers, engine));
+    var pair = current();
+    return chosen(pair, pair.manager().chooseEngineClientAlias(types, issuers, engine));
   }
 
   @Override
   public String chooseServerAlias(String type, Principal[] issuers, Socket socket) {
-    var generation = current();
-    return chosen(generation, generation.manager().chooseServerAlias(type, issuers, socket));
+    var pair = current();
+    return chosen(pair, pair.manager().chooseServerAlias(type, issuers, socket));
   }
 
   @Override
   public String chooseClientAlias(String[] types, Principal[] issuers, Socket socket) {
-    var generation = current();
-    return chosen(generation, generation.manager().chooseClientAlias(types, issuers, socket));
+    var pair = current();
+    return chosen(pair, pair.manager().chooseClientAlias(types, issuers, socket));
   }
 
   @Override
   public String[] getServerAliases(String type, Principal[] issuers) {
-    var generation = current();
-    return generation.manager().getServerAliases(type, issuers) == null
+    var pair = current();
+    return pair.manager().getServerAliases(type, issuers) == null
         ? null
-        : new String[] {generation.alias()};
+        : new String[] {pair.alias()};
   }
 
   @Override
   public String[] getClientAliases(String type, Principal[] issuers) {
-    var generation = current();
-    return generation.manager().getClientAliases(type, issuers) == null
+    var pair = current();
+    return pair.manager().getClientAliases(type, issuers) == null
         ? null
-        : new String[] {generation.alias()};
+        : new String[] {pair.alias()};
   }
 
   @Override
   public X509Certificate[] getCertificateChain(String alias) {
-    var generation = named(alias);
-    return generation == null ? null : generation.chain().clone();
+    var pair = alias == null ? null : served.get(alias);
+    return pair == null ? null : pair.chain().clone();
   }
 
   @Override
   public PrivateKey getPrivateKey(String alias) {
-    var generation = named(alias);
-    return generation == null ? null : generation.key();
+    var pair = alias == null ? null : served.get(alias);
+    return pair == null ? null : pair.key();
   }
 
-  private record Generations(Generation newest, Generation previous) {}
-
-  private record Generation(
+  private record Pair(
       String alias,
-      long number,
       byte[] mounted,
       PrivateKey key,
       X509Certificate[] chain,

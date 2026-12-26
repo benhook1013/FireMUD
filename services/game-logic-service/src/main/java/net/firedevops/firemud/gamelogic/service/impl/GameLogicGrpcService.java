@@ -5,7 +5,6 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.MeterRegistry;
-import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.gamelogic.GameLogicPublicationSourceReadGrpcCodec;
 import net.firedevops.firemud.common.grpc.GrpcAppErrors;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -92,7 +91,6 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
 
   private final PublicationReadGuard publicationReadGuard;
   private final String workloadNamespace;
-  private final boolean firstWalk;
 
   @Autowired
   public GameLogicGrpcService(
@@ -105,8 +103,7 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
       GameLogicDraftDesignDigestService gameLogicDraftDesignDigestService,
       GameplaySessionAttestationService gameplaySessionAttestationService,
       MeterRegistry meterRegistry,
-      @Value("${firemud.grpc.workload-namespace:}") String workloadNamespace,
-      @Value("${" + FirstWalkWorkload.ENABLED + ":false}") boolean firstWalk) {
+      @Value("${firemud.grpc.workload-namespace:}") String workloadNamespace) {
     this(
         pingService,
         commandService,
@@ -118,8 +115,7 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
         gameplaySessionAttestationService,
         meterRegistry,
         PublicationReadGuard.configured(workloadNamespace),
-        workloadNamespace,
-        firstWalk);
+        workloadNamespace);
   }
 
   GameLogicGrpcService(
@@ -167,8 +163,7 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
         gameplaySessionAttestationService,
         meterRegistry,
         publicationReadGuard,
-        null,
-        false);
+        null);
   }
 
   private GameLogicGrpcService(
@@ -182,8 +177,7 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
       GameplaySessionAttestationService gameplaySessionAttestationService,
       MeterRegistry meterRegistry,
       PublicationReadGuard publicationReadGuard,
-      String workloadNamespace,
-      boolean firstWalk) {
+      String workloadNamespace) {
     this.pingService = pingService;
     this.commandService = commandService;
     this.lookAggregationService = lookAggregationService;
@@ -195,7 +189,6 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
     this.meterRegistry = meterRegistry;
     this.publicationReadGuard = publicationReadGuard;
     this.workloadNamespace = workloadNamespace;
-    this.firstWalk = firstWalk;
   }
 
   @Override
@@ -409,12 +402,9 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
   @Timed(value = "gamelogicGrpc.planCanonicalMove")
   public void planCanonicalMove(
       PlanCanonicalMoveRequest request, StreamObserver<PlanCanonicalMoveResponse> observer) {
-    // First-walk services share no token key, so there the caller's certificate alone decides.
-    var peer = GrpcPeerIdentity.current();
     var refusal =
-        firstWalk
-            ? GrpcWorkloadOnlyGuard.refusal(peer, GAME_SESSION, workloadNamespace)
-            : GrpcWorkloadOnlyGuard.internalRefusal(peer, GAME_SESSION, workloadNamespace);
+        GrpcWorkloadOnlyGuard.internalRefusal(
+            GrpcPeerIdentity.current(), GAME_SESSION, workloadNamespace);
     if (refusal.isPresent()) {
       observer.onError(refusal.orElseThrow().asRuntimeException());
       return;

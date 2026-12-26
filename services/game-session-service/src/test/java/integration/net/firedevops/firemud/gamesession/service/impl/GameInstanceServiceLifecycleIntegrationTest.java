@@ -18,6 +18,7 @@ import java.util.UUID;
 import net.firedevops.firemud.cache.LookCacheService;
 import net.firedevops.firemud.cache.ScreenBufferService;
 import net.firedevops.firemud.common.conflict.ConflictTracker;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.common.saga.SagaRunner;
 import net.firedevops.firemud.common.settings.SharedSettingsAuthorityReader;
 import net.firedevops.firemud.gamesession.GameSessionServiceApplication;
@@ -65,8 +66,6 @@ import org.testcontainers.junit.jupiter.Testcontainers;
       "spring.application.name=game-session-service",
       "spring.grpc.server.port=0",
       "firemud.database.enabled=true",
-      "firemud.redis.enabled=false",
-      "spring.data.redis.repositories.enabled=false",
       "spring.flyway.enabled=true"
     })
 @ActiveProfiles("test")
@@ -107,7 +106,7 @@ class GameInstanceServiceLifecycleIntegrationTest {
   @MockitoBean private ScreenBufferService screenBufferService;
   @MockitoBean private ConflictTracker conflictTracker;
 
-  @MockitoBean
+  @MockitoBean @CoordinationRedis
   private org.springframework.data.redis.core.RedisTemplate<String, Object> redisTemplate;
 
   @MockitoBean private GameInstanceMapper gameInstanceMapper;

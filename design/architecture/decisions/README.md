@@ -282,7 +282,6 @@ Validation precedence is fixed: first parse every checked queue row and validate
 | [ADR 0185](./adr-0185-no-data-carry-over-before-v1.md) | Accepted | `SF-2.3` | `SF-2.1`, `AR-1.5`, `PO-4.4` | Disposable pre-v1 data with direct replacement and reset instead of migration |
 | [ADR 0186](./adr-0186-volatile-combat-bookkeeping-and-per-tick-hp.md) | Accepted | `GR-4.2` | `GR-1.2`, `GR-1.3`, `GR-3`, `SF-2.2`, `SF-2.4` | Volatile combat AI bookkeeping with one durable net HP effect per entity per tick |
 | [ADR 0187](./adr-0187-redis-time-for-late-write-refusal-only.md) | Accepted | `SF-2.2` | `GR-1.3`, `PO-4.4` | Redis time restricted to explicit pre-write refusal against a declared cutoff |
-| [ADR 0188](./adr-0188-one-kept-playtest-world-before-v1.md) | Proposed - Pending Human Review | `PO-4.4` | `SF-2.3`, `AR-1.5` | One playtest server on `develop` keeps its world through updates, and refuses an update that can't keep it |
 
 Capability identifiers are defined in the [FireMUD Product Capability Taxonomy](../../product/capability-taxonomy.md).
 

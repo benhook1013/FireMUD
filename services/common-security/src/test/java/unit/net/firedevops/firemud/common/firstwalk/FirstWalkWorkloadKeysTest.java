@@ -24,6 +24,8 @@ import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSocket;
+import javax.net.ssl.X509ExtendedKeyManager;
+import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
@@ -41,6 +43,9 @@ import org.springframework.mock.env.MockEnvironment;
 class FirstWalkWorkloadKeysTest {
   private static final String WORLD = "world-management-service";
   private static final String RENEWED = WORLD + "#renewed";
+  private static final String RENEWED_AGAIN = WORLD + "#renewed-again";
+  private static final String SERVER_ONLY = WORLD + "#server-only";
+  private static final String LOCALHOST_ONLY = WORLD + "#localhost-only";
   private static final String STRANGER = "account-service";
   private static final String CALLER = "game-session-service";
   @TempDir Path temporary;
@@ -53,7 +58,15 @@ class FirstWalkWorkloadKeysTest {
   void mount() throws Exception {
     pki =
         LoopbackMtlsTestPki.createWorkloadsInProcess(
-            "first-walk-renewal-ca", "playable-dev", WORLD, RENEWED, STRANGER, CALLER);
+            "first-walk-renewal-ca",
+            "playable-dev",
+            WORLD,
+            RENEWED,
+            RENEWED_AGAIN,
+            SERVER_ONLY,
+            LOCALHOST_ONLY,
+            STRANGER,
+            CALLER);
     install = FirstWalkTestInstall.create(temporary, pki, WORLD);
   }
 
@@ -72,6 +85,12 @@ class FirstWalkWorkloadKeysTest {
     assertThat(presented()).isEqualTo(certificate(WORLD));
     mountPair(RENEWED, WORLD);
     assertThat(presented()).isEqualTo(certificate(WORLD));
+    // The same pair also opens this workload's own channels, so a listener's use is not enough.
+    mountPair(SERVER_ONLY, SERVER_ONLY);
+    assertThat(presented()).isEqualTo(certificate(WORLD));
+    // Its callers know the workload by its name inside the cluster.
+    mountPair(LOCALHOST_ONLY, LOCALHOST_ONLY);
+    assertThat(presented()).isEqualTo(certificate(WORLD));
 
     mountPair(RENEWED, RENEWED);
     assertThat(presented()).isEqualTo(certificate(RENEWED));
@@ -83,10 +102,11 @@ class FirstWalkWorkloadKeysTest {
   void anExistingChannelPresentsTheRenewedPairOnItsNextConnection() throws Exception {
     var workload = require();
     listen(workload);
+    // A publication listener makes its own factory and copies its settings; neither may lose this.
     var channel =
-        workload
-            .channels()
-            .buildChannelWithoutRetries("localhost:" + server.getPort(), 1, install.tls(), true);
+        new GrpcChannelFactory()
+            .buildChannelWithoutRetries(
+                "localhost:" + server.getPort(), 1, workload.tls().copy(), true);
     try {
       assertThat(ping(channel)).isEqualTo(Status.Code.UNIMPLEMENTED);
       mountPair(RENEWED, RENEWED);
@@ -104,6 +124,25 @@ class FirstWalkWorkloadKeysTest {
         .startsWith(certificate(WORLD))
         .containsOnlyOnce(certificate(WORLD))
         .containsOnly(certificate(WORLD), certificate(RENEWED));
+  }
+
+  /** TLS chooses an alias first and asks for its key and certificate later. */
+  @Test
+  void aHandshakeKeepsThePairItChoseHoweverManyRenewalsFollow() throws Exception {
+    var keys = (X509ExtendedKeyManager) require().keys().getKeyManagers()[0];
+    var chosen = keys.chooseEngineServerAlias("RSA", null, null);
+    mountPair(RENEWED, RENEWED);
+    var renewed = keys.chooseEngineServerAlias("RSA", null, null);
+    assertThat(renewed).isNotEqualTo(chosen);
+    mountPair(RENEWED_AGAIN, RENEWED_AGAIN);
+    assertThat(keys.chooseEngineServerAlias("RSA", null, null)).isNotIn(chosen, renewed);
+
+    assertThat(keys.getCertificateChain(chosen)).containsExactly(certificate(WORLD));
+    assertThat(keys.getPrivateKey(chosen)).isEqualTo(pki.identity(WORLD).privateKey());
+    assertThat(keys.getCertificateChain(renewed)).containsExactly(certificate(RENEWED));
+
+    mountPair(WORLD, WORLD);
+    assertThat(keys.chooseEngineServerAlias("RSA", null, null)).isEqualTo(chosen);
   }
 
   @Test

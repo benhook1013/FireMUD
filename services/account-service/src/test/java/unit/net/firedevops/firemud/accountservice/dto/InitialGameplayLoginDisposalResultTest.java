@@ -20,6 +20,7 @@ class InitialGameplayLoginDisposalResultTest {
         boolean valid =
             (disposition == Disposition.PENDING && kind == ProofKind.NONE)
                 || (disposition == Disposition.RETIRED && kind == ProofKind.PHYSICAL_TOKEN_DENIAL)
+                || (disposition == Disposition.EXPIRED && kind == ProofKind.GUARD_WINDOW_ELAPSED)
                 || (disposition == Disposition.NO_TOKEN && kind == ProofKind.NO_ISSUANCE_BINDING);
         if (valid) {
           assertThat(

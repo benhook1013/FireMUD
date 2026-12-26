@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.service.impl;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Duration;
 import java.util.Optional;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.config.FirstPartyConnectContextProperties;
 import net.firedevops.firemud.gamesession.service.FirstPartyConnectContext;
 import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextRegistry;
@@ -29,7 +30,7 @@ public final class RedisFirstPartyConnectContextRegistry
       value = "EI_EXPOSE_REP2",
       justification = "RedisTemplate is injected and used internally only")
   public RedisFirstPartyConnectContextRegistry(
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       FirstPartyConnectContextProperties properties,
       FirstPartyConnectContextService contextService) {
     this.redisTemplate = redisTemplate;

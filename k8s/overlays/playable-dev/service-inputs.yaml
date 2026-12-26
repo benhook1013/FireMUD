@@ -60,17 +60,20 @@ spec:
               valueFrom: {secretKeyRef: {name: account-service-database, key: FIREMUD_POSTGRES_USERNAME}}
             - name: FIREMUD_POSTGRES_PASSWORD
               valueFrom: {secretKeyRef: {name: account-service-database, key: FIREMUD_POSTGRES_PASSWORD}}
-            - {name: FIREMUD_REDIS_HOST, value: redis-cache}
-            - {name: FIREMUD_REDIS_PORT, value: "6380"}
-            - {name: FIREMUD_REDIS_USE_SSL, value: "true"}
             - {name: FIREMUD_REDIS_CACHE_HOST, value: redis-cache}
             - {name: FIREMUD_REDIS_CACHE_PORT, value: "6380"}
+            - {name: FIREMUD_REDIS_CACHE_USE_SSL, value: "true"}
+            - name: FIREMUD_REDIS_CACHE_USERNAME
+              valueFrom: {secretKeyRef: {name: account-service-redis-cache, key: FIREMUD_REDIS_CACHE_USERNAME}}
+            - name: FIREMUD_REDIS_CACHE_PASSWORD
+              valueFrom: {secretKeyRef: {name: account-service-redis-cache, key: FIREMUD_REDIS_CACHE_PASSWORD}}
             - {name: FIREMUD_REDIS_COORD_HOST, value: redis-coord}
             - {name: FIREMUD_REDIS_COORD_PORT, value: "6380"}
-            - name: FIREMUD_REDIS_USERNAME
-              valueFrom: {secretKeyRef: {name: account-service-redis-cache, key: FIREMUD_REDIS_USERNAME}}
-            - name: FIREMUD_REDIS_PASSWORD
-              valueFrom: {secretKeyRef: {name: account-service-redis-cache, key: FIREMUD_REDIS_PASSWORD}}
+            - {name: FIREMUD_REDIS_COORD_USE_SSL, value: "true"}
+            - name: FIREMUD_REDIS_COORD_USERNAME
+              valueFrom: {secretKeyRef: {name: account-coordination, key: username}}
+            - name: FIREMUD_REDIS_COORD_PASSWORD
+              valueFrom: {secretKeyRef: {name: account-coordination, key: password}}
             - name: FIREMUD_JWT_VERIFIER_CONFIG
               value: '{"algorithm":"RS256","jwksUri":"https://account-service.playable-dev.svc.cluster.local/.well-known/jwks.json","maxCacheAgeSeconds":60,"profiles":[{"audience":"control-ui","tokenProfile":"control-ui"},{"audience":"account-service","tokenProfile":"game-session-account-delegation"},{"audience":"player-bootstrap","tokenProfile":"player-bootstrap"}]}'
             - name: FIREMUD_FIRST_WALK_COORDINATION_BINDING_ID
@@ -345,17 +348,20 @@ spec:
               valueFrom: {secretKeyRef: {name: game-session-service-database, key: FIREMUD_POSTGRES_USERNAME}}
             - name: FIREMUD_POSTGRES_PASSWORD
               valueFrom: {secretKeyRef: {name: game-session-service-database, key: FIREMUD_POSTGRES_PASSWORD}}
-            - {name: FIREMUD_REDIS_HOST, value: redis-cache}
-            - {name: FIREMUD_REDIS_PORT, value: "6380"}
-            - {name: FIREMUD_REDIS_USE_SSL, value: "true"}
             - {name: FIREMUD_REDIS_CACHE_HOST, value: redis-cache}
             - {name: FIREMUD_REDIS_CACHE_PORT, value: "6380"}
+            - {name: FIREMUD_REDIS_CACHE_USE_SSL, value: "true"}
+            - name: FIREMUD_REDIS_CACHE_USERNAME
+              valueFrom: {secretKeyRef: {name: game-session-service-redis-cache, key: FIREMUD_REDIS_CACHE_USERNAME}}
+            - name: FIREMUD_REDIS_CACHE_PASSWORD
+              valueFrom: {secretKeyRef: {name: game-session-service-redis-cache, key: FIREMUD_REDIS_CACHE_PASSWORD}}
             - {name: FIREMUD_REDIS_COORD_HOST, value: redis-coord}
             - {name: FIREMUD_REDIS_COORD_PORT, value: "6380"}
-            - name: FIREMUD_REDIS_USERNAME
-              valueFrom: {secretKeyRef: {name: game-session-service-redis-cache, key: FIREMUD_REDIS_USERNAME}}
-            - name: FIREMUD_REDIS_PASSWORD
-              valueFrom: {secretKeyRef: {name: game-session-service-redis-cache, key: FIREMUD_REDIS_PASSWORD}}
+            - {name: FIREMUD_REDIS_COORD_USE_SSL, value: "true"}
+            - name: FIREMUD_REDIS_COORD_USERNAME
+              valueFrom: {secretKeyRef: {name: game-session-coordination, key: username}}
+            - name: FIREMUD_REDIS_COORD_PASSWORD
+              valueFrom: {secretKeyRef: {name: game-session-coordination, key: password}}
             - name: FIREMUD_JWT_VERIFIER_CONFIG
               value: '{"algorithm":"RS256","jwksUri":"https://account-service.playable-dev.svc.cluster.local/.well-known/jwks.json","maxCacheAgeSeconds":60,"profiles":[{"audience":"account-service","tokenProfile":"game-session-account-delegation"}]}'
             - name: FIREMUD_FIRST_WALK_COORDINATION_BINDING_ID

@@ -356,7 +356,13 @@ while IFS=$'\t' read -r app_slug check_name details_url check_run_id check_statu
           ($run.workflow_id | type) == "number" and
           ($run.id == ($expected_id | tonumber)) and
           ($run.workflow_id == ($expected_workflow_id | tonumber)) and
-        ($run.name == $expected_name or (($run.name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) == $expected_display_title) and
+        # GitHub may report the dynamic display title as the run name.
+        # Authenticate the same parsed workflow title before deciding below
+        # whether its PR tuple is current or belongs to an older comparison.
+        ($run.name == $expected_name or
+          ($title.name == $expected_name and
+            (($run.name // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")) ==
+            (($run.display_title // "") | sub(" merge-[0-9A-Fa-f]{40} mode-(required|metadata)$"; "")))) and
         (
           $run.path == $expected_path or
           (

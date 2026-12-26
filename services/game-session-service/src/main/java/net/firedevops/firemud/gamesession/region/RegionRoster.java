@@ -1,0 +1,217 @@
+package net.firedevops.firemud.gamesession.region;
+
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Target;
+import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
+import net.firedevops.firemud.gamesession.repository.RegionalLeaseOwner;
+import net.firedevops.firemud.gamesession.v1.CommandHolder;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import org.jooq.DSLContext;
+
+/** One logical playable-dev front end. Discovery is a request to acquire, never a lease. */
+public final class RegionRoster {
+  public static final String CONNECTION_SERVER = "playable-dev";
+
+  private record FrontEnd(RegionOwner owner, long generation) {}
+
+  private final Map<CommandRegion, FrontEnd> frontEnds = new ConcurrentHashMap<>();
+  private final Map<CommandRegion, FrontEnd> attempts = new ConcurrentHashMap<>();
+  private final Map<CommandRegion, Target> targets = new ConcurrentHashMap<>();
+  private final DSLContext db;
+  private final String server;
+  private final int intervalMs;
+
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "Injected recovery database context")
+  public RegionRoster(DSLContext db, String server, int intervalMs) {
+    this.db = db;
+    this.server = server;
+    this.intervalMs = intervalMs;
+    for (var row :
+        db.fetch(
+            """
+            select * from gs_command_region where state in ('ACTIVE','SETTLING')
+            """)) {
+      var owner = CommandSql.owner(row);
+      targets.put(
+          owner.getRegion(),
+          new Target(
+              owner.getRegion(),
+              owner.getRegionEpoch(),
+              Optional.of(owner),
+              row.get("tick_interval_ms", Integer.class)));
+    }
+  }
+
+  public void assigned(CommandRegion region, long epoch) {
+    targets.compute(
+        region,
+        (key, old) ->
+            old != null && old.epoch() >= epoch
+                ? old
+                : new Target(key, epoch, Optional.empty(), intervalMs));
+  }
+
+  public Collection<Target> targets() {
+    return List.copyOf(targets.values());
+  }
+
+  // The install may commit, lose its reply and then lose the lease. Remember the exact fence
+  // we proposed. Only a subsequent verified installation can publish its generation.
+  void installing(Target target, RegionOwner owner) {
+    attempts.compute(
+        owner.getRegion(),
+        (scope, attempted) -> {
+          if (attempted != null && attempted.owner().equals(owner)) return attempted;
+          var previous = frontEnds.get(scope);
+          var prior = target.prior();
+          if (attempted != null && prior.filter(attempted.owner()::equals).isPresent())
+            previous = attempted;
+          boolean retained = previous != null && prior.filter(previous.owner()::equals).isPresent();
+          return new FrontEnd(owner, retained ? previous.generation() : owner.getOwnerCount());
+        });
+  }
+
+  void installed(Target target, RegionOwner owner) {
+    var local = attempts.get(target.region());
+    if (local == null || !local.owner().equals(owner))
+      throw new IllegalStateException("Unexpected region installation");
+    frontEnds.put(target.region(), local);
+  }
+
+  long localGeneration(Address address) {
+    var local = frontEnds.get(address.region());
+    return local == null ? 0 : local.generation();
+  }
+
+  private long generation(RegionOwner owner) {
+    var local = frontEnds.get(owner.getRegion());
+    return local != null && owner.equals(local.owner())
+        ? local.generation()
+        : owner.getOwnerCount();
+  }
+
+  public Address address(RegionOwner owner, String session, String binding) {
+    return new Address(
+        owner.getRegion(),
+        CONNECTION_SERVER,
+        CommandHolder.newBuilder()
+            .setSessionId(session)
+            .setBindingGeneration(binding)
+            .setFrontEndGeneration(generation(owner))
+            .build());
+  }
+
+  /** PLAY and a definite wrong-owner response are the only times a connection reads its route. */
+  public Optional<RegionOwner> owner(CommandRegion region, long epoch) {
+    var row =
+        db.fetchOne(
+            "select * from gs_command_region where "
+                + CommandSql.REGION
+                + " and region_epoch=? and owner_server=? and state='ACTIVE'",
+            region.getTenantId(),
+            region.getGameInstanceId(),
+            region.getRegionId(),
+            epoch,
+            server);
+    return Optional.ofNullable(row).map(CommandSql::owner);
+  }
+
+  public RegionConnections connections(
+      AdmittedGameplayTeardown teardown, RegionalLeaseOwner leases) {
+    return new RegionConnections(
+        CONNECTION_SERVER,
+        Optional.of(this),
+        address ->
+            leases
+                .registered(address.region())
+                .filter(owner -> {
+                  long requested = address.holder().getFrontEndGeneration();
+                  // A later notice is not permission to act for its holder. Recheck our own
+                  // registration, withdrawing immediately if another Pod has replaced it.
+                  long local = generation(owner);
+                  if (requested > local) leases.confirms(owner, server);
+                  return requested == local;
+                })
+                .isPresent(),
+        address ->
+            leases
+                .registered(address.region())
+                .filter(owner -> generation(owner) > address.holder().getFrontEndGeneration())
+                .filter(owner -> leases.confirms(owner, server))
+                .isPresent(),
+        this::missing,
+        address -> {
+          var region = address.region();
+          var holder = address.holder();
+          UUID transition =
+              db.fetchSingle(
+                      """
+                      select transition_id from game_session_canonical_gameplay_binding_inventory
+                       where (tenant_id,game_instance_id,region_id,session_id,binding_generation)
+                             =(?::uuid,?::uuid,?::uuid,?,?::numeric)
+                      """,
+                      region.getTenantId(),
+                      region.getGameInstanceId(),
+                      region.getRegionId(),
+                      holder.getSessionId(),
+                      holder.getBindingGeneration())
+                  .get("transition_id", UUID.class);
+          if (teardown.end(transition) != AdmittedGameplayTeardown.Outcome.ENDED)
+            throw new IllegalStateException("Admission teardown has not finished");
+        });
+  }
+
+  /** Includes idle sessions, which would never otherwise be probed during recovery. */
+  public List<Address> abandoned() {
+    return db
+        .fetch(
+            """
+            select s.*,a.region_id from gs_command_session s join gs_command_actor a
+              using(tenant_id,game_instance_id,namespace_id,actor_id)
+              join gs_command_region r using(tenant_id,game_instance_id,region_id)
+             where s.connection_server=? and s.front_end_generation<r.owner_count and s.end_reason is null
+               and r.state='ACTIVE' and r.owner_server=?
+               and a.open_binding_generation=s.binding_generation
+            """,
+            CONNECTION_SERVER,
+            server)
+        .map(CommandSql::address)
+        .stream()
+        .filter(address -> localGeneration(address) > address.holder().getFrontEndGeneration())
+        .toList();
+  }
+
+  private HolderEvidence missing(Address address) {
+    // An absent in-memory registration alone cannot end an admission. Check this precise
+    // generation against committed replacement or teardown evidence.
+    var region = address.region();
+    var holder = address.holder();
+    var row =
+        db.fetchOne(
+            """
+            select end_reason, binding_generation, connection_server, front_end_generation
+              from gs_command_session where (tenant_id,game_instance_id,session_id)
+                =(?::uuid,?::uuid,?::uuid)
+            """,
+            region.getTenantId(),
+            region.getGameInstanceId(),
+            holder.getSessionId());
+    if (row == null || row.get("end_reason") != null) return HolderEvidence.GONE;
+    if (!holder.getBindingGeneration().equals(CommandSql.text(row, "binding_generation"))
+        || !CONNECTION_SERVER.equals(CommandSql.text(row, "connection_server"))
+        || holder.getFrontEndGeneration() != CommandSql.number(row, "front_end_generation"))
+      return HolderEvidence.REPLACED;
+    return HolderEvidence.NOT_SERVED;
+  }
+}

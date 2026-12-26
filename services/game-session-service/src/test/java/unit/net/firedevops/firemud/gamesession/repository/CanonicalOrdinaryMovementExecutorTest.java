@@ -8,7 +8,6 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -50,7 +49,7 @@ class CanonicalOrdinaryMovementExecutorTest {
     var fixture = new Fixture(7, State.PREPARED);
     fixture.stage(true);
     when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.empty());
-    fixture.answerSend();
+    when(fixture.dispatch.apply(fixture.staged, fixture.move)).thenReturn(fixture.receipt);
     fixture.commitAndCleanup();
     assertThat(fixture.execute()).isEqualTo(fixture.receipt);
     var order = inOrder(fixture.batches, fixture.installation, fixture.world, fixture.dispatch);
@@ -101,7 +100,7 @@ class CanonicalOrdinaryMovementExecutorTest {
             fixture.owner, clear.snapshot(), fixture.plan, fixture.command, "MOVE north"))
         .thenReturn(fixture.initial);
     when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.empty());
-    fixture.answerSend();
+    when(fixture.dispatch.apply(fixture.staged, fixture.move)).thenReturn(fixture.receipt);
     fixture.commitAndCleanup();
     assertThat(fixture.execute()).isEqualTo(fixture.receipt);
     var order = inOrder(fixture.batches, fixture.installation, fixture.dispatch);
@@ -173,62 +172,6 @@ class CanonicalOrdinaryMovementExecutorTest {
     assertThatThrownBy(fixture::execute).isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(fixture.dispatch, fixture.planner);
     verify(fixture.batches, never()).commit(any(), any(), any(), any());
-  }
-
-  @Test
-  void failureBetweenStagingAndSendingLeavesOneSendToTheNextCall() {
-    var fixture = new Fixture(7, State.PREPARED);
-    fixture.stage(true);
-    when(fixture.world.readReceipt(fixture.move, fixture.deadline))
-        .thenThrow(new IllegalStateException("World is briefly unavailable"))
-        .thenReturn(Optional.empty());
-    fixture.answerSend();
-    assertThatThrownBy(fixture::execute).hasMessage("World is briefly unavailable");
-    verifyNoInteractions(fixture.dispatch);
-    assertThat(fixture.executor.unsent(fixture.staged)).isTrue();
-
-    fixture.retainStaged();
-    fixture.commitAndCleanup();
-    assertThat(fixture.execute()).isEqualTo(fixture.receipt);
-    verify(fixture.dispatch, times(1)).apply(fixture.staged, fixture.move);
-    verify(fixture.batches, times(1)).markStaged(any(), any());
-    assertThat(fixture.executor.unsent(fixture.staged)).isFalse();
-  }
-
-  @Test
-  void aStageCommitWhoseAnswerWasLostIsStillSentOnce() {
-    var fixture = new Fixture(7, State.PREPARED);
-    fixture.stage(true);
-    when(fixture.batches.markStaged(fixture.owner, fixture.initial))
-        .thenThrow(new IllegalStateException("Stage answer was lost"));
-    when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.empty());
-    fixture.answerSend();
-    assertThatThrownBy(fixture::execute).hasMessage("Stage answer was lost");
-
-    fixture.retainStaged();
-    fixture.commitAndCleanup();
-    assertThat(fixture.execute()).isEqualTo(fixture.receipt);
-    verify(fixture.dispatch, times(1)).apply(fixture.staged, fixture.move);
-  }
-
-  @Test
-  void aSendWhoseAnswerWasLostIsNeverRepeated() {
-    var fixture = new Fixture(7, State.PREPARED);
-    fixture.stage(true);
-    when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.empty());
-    when(fixture.dispatch.apply(fixture.staged, fixture.move))
-        .thenAnswer(call -> {
-          fixture.executor.claimSend(fixture.staged);
-          throw new IllegalStateException("World answer was lost");
-        });
-    assertThatThrownBy(fixture::execute).hasMessage("World answer was lost");
-
-    fixture.retainStaged();
-    assertThatThrownBy(fixture::execute).isInstanceOf(IllegalStateException.class);
-    verify(fixture.dispatch, times(1)).apply(fixture.staged, fixture.move);
-    verify(fixture.batches, never()).commit(any(), any(), any(), any());
-    assertThatThrownBy(() -> fixture.executor.claimSend(fixture.staged))
-        .isInstanceOf(IllegalStateException.class);
   }
 
   @ParameterizedTest
@@ -386,22 +329,6 @@ class CanonicalOrdinaryMovementExecutorTest {
       when(batches.markStaged(owner, initial)).thenReturn(new StageResult(staged, advanced));
       doReturn(
               ledger(initial, PendingObservation.ABSENT), ledger(staged, PendingObservation.STAGED))
-          .when(installation)
-          .observeMovementLedger(batches, Phase.READ, deadline);
-    }
-
-    private void answerSend() {
-      when(dispatch.apply(staged, move))
-          .thenAnswer(call -> {
-            executor.claimSend(staged);
-            return receipt;
-          });
-    }
-
-    /** The next call finds the batch already STAGED. */
-    private void retainStaged() {
-      when(batches.readRetained(owner, plan, command)).thenReturn(staged);
-      doReturn(ledger(staged, PendingObservation.STAGED))
           .when(installation)
           .observeMovementLedger(batches, Phase.READ, deadline);
     }

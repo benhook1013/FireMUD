@@ -29,7 +29,6 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.entity.Account;
@@ -820,11 +819,15 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
     var repository = new AccountRecentReauthenticationPolicyRepository(c.dsl);
     var installed = new CountDownLatch(1);
     var commit = new CountDownLatch(1);
+    var firstPid = new AtomicInteger();
+    var secondPid = new AtomicInteger();
+    var secondEntered = new CountDownLatch(1);
     var executor = Executors.newFixedThreadPool(2);
     try {
       var first =
           executor.submit(() ->
               c.tx(() -> {
+                firstPid.set(c.pid());
                 repository.installInitialForGameCreation();
                 installed.countDown();
                 awaitLatch(commit);
@@ -834,11 +837,13 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       var second =
           executor.submit(() ->
               c.tx(() -> {
+                secondPid.set(c.pid());
+                secondEntered.countDown();
                 repository.installInitialForGameCreation();
                 return null;
               }));
-      assertThatThrownBy(() -> second.get(500, TimeUnit.MILLISECONDS))
-          .isInstanceOf(TimeoutException.class);
+      awaitLatch(secondEntered);
+      awaitBlocked(c, secondPid.get(), firstPid.get());
       commit.countDown();
       first.get(10, TimeUnit.SECONDS);
       second.get(10, TimeUnit.SECONDS);
@@ -2081,7 +2086,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       }
       Thread.onSpinWait();
     }
-    throw new IllegalStateException("Concurrent consume did not wait on the exact evidence row");
+    throw new IllegalStateException("The second transaction did not wait for the first");
   }
 
   private Context context() {

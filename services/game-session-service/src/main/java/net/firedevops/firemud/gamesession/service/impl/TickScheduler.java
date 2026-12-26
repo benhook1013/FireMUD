@@ -10,6 +10,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntSupplier;
+import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.gamesession.entity.GameInstance;
 import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
 import net.firedevops.firemud.gamesession.service.TickService;
@@ -18,6 +19,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -26,6 +28,10 @@ import org.springframework.stereotype.Component;
 
 /** Periodically processes ticks for all running sessions. */
 @Component
+@ConditionalOnProperty(
+    name = FirstWalkWorkload.ENABLED,
+    havingValue = "false",
+    matchIfMissing = true)
 @Profile("!(installed-play-kind & installed-play-first-open-only & !prod & !production)")
 public final class TickScheduler {
   private static final Logger logger = LoggerFactory.getLogger(TickScheduler.class);

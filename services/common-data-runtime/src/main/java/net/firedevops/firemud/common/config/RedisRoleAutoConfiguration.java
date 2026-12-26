@@ -1,0 +1,65 @@
+package net.firedevops.firemud.common.config;
+
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.lettuce.core.metrics.MicrometerCommandLatencyRecorder;
+import io.lettuce.core.metrics.MicrometerOptions;
+import io.lettuce.core.resource.ClientResources;
+import io.lettuce.core.resource.DefaultClientResources;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Lazy;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+
+/**
+ * What both Redis roles share, and the startup check that they are separate processes (ADR 0171).
+ * The clients come from {@link CoordinationRedisConfiguration} and {@link CacheRedisConfiguration}.
+ */
+@AutoConfiguration
+@ConditionalOnClass(LettuceConnectionFactory.class)
+@EnableConfigurationProperties(RedisProperties.class)
+public class RedisRoleAutoConfiguration {
+  private static final Logger LOGGER = LoggerFactory.getLogger(RedisRoleAutoConfiguration.class);
+
+  @SuppressFBWarnings(
+      value = "CT_CONSTRUCTOR_THROW",
+      justification = "Startup must stop when both Redis roles use one endpoint")
+  public RedisRoleAutoConfiguration(RedisProperties properties) {
+    requireSeparateProcesses(properties);
+  }
+
+  private static void requireSeparateProcesses(RedisProperties properties) {
+    if (!RedisRoleEndpoint.isConfigured(properties.getCoord())
+        || !RedisRoleEndpoint.isConfigured(properties.getCache())) {
+      return;
+    }
+    var coordination = RedisRoleEndpoint.of(properties.getCoord());
+    var cache = RedisRoleEndpoint.of(properties.getCache());
+    if (!coordination.sameProcessAs(cache)) {
+      return;
+    }
+    if (!properties.isEphemeralTestSharedEndpoint()) {
+      throw new IllegalStateException(
+          "Coordination Redis (%s) and Cache/Rate-Limit Redis (%s) are the same endpoint. Point FIREMUD_REDIS_COORD_* and FIREMUD_REDIS_CACHE_* at separate Redis processes."
+              .formatted(coordination, cache));
+    }
+    LOGGER.warn(
+        "Coordination and Cache/Rate-Limit Redis share {} because firemud.redis.ephemeral-test-shared-endpoint is set. This run proves nothing about Redis role isolation.",
+        coordination);
+  }
+
+  @Bean
+  @Lazy
+  @ConditionalOnMissingBean
+  public ClientResources lettuceClientResources(MeterRegistry registry) {
+    return DefaultClientResources.builder()
+        .commandLatencyRecorder(
+            new MicrometerCommandLatencyRecorder(registry, MicrometerOptions.create()))
+        .build();
+  }
+}

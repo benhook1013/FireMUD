@@ -7,6 +7,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PostConstruct;
 import java.time.Instant;
 import net.firedevops.firemud.common.LoggingUtil;
+import net.firedevops.firemud.common.redis.CacheRedis;
 import net.firedevops.firemud.common.security.JwtClaims;
 import net.firedevops.firemud.socialgroups.client.LoggingAdminClient;
 import net.firedevops.firemud.socialgroups.client.ModerationPolicyClient;
@@ -52,7 +53,7 @@ public class ChatServiceImpl implements ChatService {
       ProfanityFilter profanityFilter,
       LoggingAdminClient loggingAdminClient,
       ModerationPolicyClient moderationPolicyClient,
-      RedisTemplate<String, Object> redisTemplate,
+      @CacheRedis RedisTemplate<String, Object> redisTemplate,
       MeterRegistry meterRegistry,
       ChatProperties chatProperties) {
     this.repository = repository;

@@ -43,7 +43,6 @@ def stage_game_logic(backing, head):
         "FIREMUD_POSTGRES_HOST": "postgres",
         "FIREMUD_POSTGRES_DATABASE": GAME_LOGIC_SCHEMA,
         "FIREMUD_POSTGRES_USERNAME": GAME_LOGIC_SCHEMA,
-        "FIREMUD_REDIS_HOST": "redis-cache",
         "FIREMUD_REDIS_CACHE_HOST": "redis-cache",
         "FIREMUD_REDIS_COORD_HOST": PRIMARY_HOST,
         "FIREMUD_REDIS_COORD_PORT": str(REDIS_PORT),
@@ -65,7 +64,7 @@ def stage_game_logic(backing, head):
         # The ordinary dependency probe calls legacy numeric room APIs. The fixed
         # Entity observer serves its bounded owner readers, so readiness here
         # establishes process and backing availability only.
-        "MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE": "readinessState,db,redis",
+        "MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE": "readinessState,db",
     }
     env = [{"name": name, "value": value} for name, value in environment.items()]
     env.extend(

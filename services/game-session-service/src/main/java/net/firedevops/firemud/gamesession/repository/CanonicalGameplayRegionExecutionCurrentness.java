@@ -72,7 +72,7 @@ final class CanonicalGameplayRegionExecutionCurrentness {
       if (batch.state() != State.STAGED
           || !batch.matches(owner)
           || pending != PendingObservation.STAGED
-          || move.root().settled()
+          || move.root().applied()
           || !owner.matches(move.plan())
           || owner.executorFence() != move.plan().executorFence()
           || !batch.effectId().equals(move.root().effectId())

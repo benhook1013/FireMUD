@@ -192,5 +192,17 @@ class MigrationDriverDeadlineTest(unittest.TestCase):
         self.assertEqual([call.args for call in cap.call_args_list], [(50,)] * 5)
 
 
+class RedisWriterTest(unittest.TestCase):
+    def test_only_a_connection_that_never_sent_a_command_is_no_writer(self):
+        # The first row is what a health check that only opens the port leaves in a real Redis 8.
+        for row, writer in (
+            ("flags=N cmd=NULL user=default", False), ("flags=N cmd=client|list user=coord_migration_observer", False),
+            ("flags=S cmd=replconf user=coord_replica", False), ("flags=N cmd=set user=default", True),
+            ("flags=N cmd=auth user=gamesession_coord_app", True), ("flags=N cmd=NULL user=gamesession_coord_app", True),
+        ):
+            with self.subTest(row):
+                self.assertEqual(bool(legacy._redis_writers("id=1 name= " + row)), writer)
+
+
 if __name__ == "__main__":
     unittest.main()

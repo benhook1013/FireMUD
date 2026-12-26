@@ -1,0 +1,384 @@
+package net.firedevops.firemud.gamesession.region;
+
+import static net.firedevops.firemud.gamesession.region.CommandSql.*;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import net.firedevops.firemud.common.command.BatchTransitions;
+import net.firedevops.firemud.common.command.BatchTransitions.FinishedMember;
+import net.firedevops.firemud.common.command.BatchTransitions.Progress;
+import net.firedevops.firemud.common.command.BatchTransitions.Sealed;
+import net.firedevops.firemud.common.command.CommandTransitions;
+import net.firedevops.firemud.common.command.CommandTransitions.State;
+import net.firedevops.firemud.common.command.MoveBatchContract;
+import net.firedevops.firemud.gamelogic.v1.MovePlan;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
+import net.firedevops.firemud.gamesession.region.CommandCompletion.End;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Outcome;
+import net.firedevops.firemud.gamesession.v1.CommandTurn;
+import net.firedevops.firemud.gamesession.v1.PickedMove;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.worldmanagement.v1.MoveBatch;
+import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
+import net.firedevops.firemud.worldmanagement.v1.SealedMove;
+import org.jooq.DSLContext;
+import org.jooq.Record;
+
+/** Game Session owns both transaction boundaries. Planning and World calls happen outside. */
+final class RegionBatch {
+  private RegionBatch() {}
+
+  private record Member(
+      String command_id,
+      long revision,
+      int ordinal,
+      int cost,
+      long delay,
+      String effect,
+      String refusal) {}
+
+  static Optional<Sealed> seal(DSLContext tx, PlanMovesRequest pick, PlanMovesResponse plans) {
+    var turn = pick.getTurn();
+    var writer = turn.getOwner();
+    var scope = writer.getRegion();
+    var region = lock(tx, writer);
+    require(
+        "ACTIVE".equals(text(region, "state"))
+            && region.get("open_batch_id") == null
+            && turn.getTickId() == number(region, "last_tick") + 1);
+    var ids = pick.getMovesList().stream().map(PickedMove::getCommandId).toList();
+    var waiting = new HashMap<String, PickedMove>();
+    var effects = new HashMap<String, String>();
+    for (var r :
+        tx.fetch(
+            """
+            select c.*,uuidv7() as allocation from gs_region_command c
+            join jsonb_array_elements_text(?::jsonb) i(id) on c.command_id=i.id::uuid
+            where (tenant_id,game_instance_id,region_id,region_epoch)=(?::uuid,?::uuid,?::uuid,?)
+              and state='WAITING' and first_tick<=? and lane='ACTION' and source_kind='PLAYER' and is_step
+            """,
+            json(ids),
+            scope.getTenantId(),
+            scope.getGameInstanceId(),
+            scope.getRegionId(),
+            writer.getRegionEpoch(),
+            turn.getTickId())) {
+      var current = move(r);
+      waiting.put(current.getCommandId(), current);
+      effects.put(current.getCommandId(), text(r, "allocation"));
+    }
+    String id = tx.fetchSingle("select uuidv7()").get(0, String.class);
+    var world = MoveBatch.newBuilder().setTurn(turn).setBatchId(id);
+    var included = new ArrayList<MovePlan>();
+    var members = new ArrayList<Member>();
+    for (var plan : plans.getPlansList()) {
+      var move = plan.getMove();
+      var key = move.getCommandId();
+      if (!move.equals(waiting.get(key))) continue;
+      int ordinal = included.size();
+      included.add(plan);
+      String effect = plan.hasRoute() ? effects.get(key) : null;
+      if (effect != null)
+        world.addMembers(
+            SealedMove.newBuilder()
+                .setOrdinal(ordinal)
+                .setMove(move)
+                .setRoute(plan.getRoute())
+                .setEffectId(effect));
+      members.add(
+          new Member(
+              key,
+              move.getCommandRevision(),
+              ordinal,
+              plan.getCost(),
+              plan.getStepDelayMs(),
+              effect,
+              plan.hasRoute() ? null : plan.getRefusalReason()));
+    }
+    Optional<MoveBatch> subset =
+        world.getMembersCount() == 0
+            ? Optional.empty()
+            : Optional.of(world.setDigest(MoveBatchContract.digest(world.build())).build());
+    var candidate =
+        included.isEmpty()
+            ? Optional.<Sealed>empty()
+            : Optional.of(new Sealed(id, turn, included, subset));
+    var verdict = BatchTransitions.seal(pick, plans, turn, false, waiting, candidate);
+    require(verdict != BatchTransitions.Seal.REJECT);
+    if (verdict == BatchTransitions.Seal.RECHECK_ELIGIBILITY) return Optional.empty();
+    // Reserve the first World send in the seal transaction. A crash after commit is ambiguous.
+    require(
+        tx.execute(
+                """
+                insert into gs_command_batch(tenant_id,game_instance_id,region_id,region_epoch,tick_id,batch_id,
+                  executor_fence,owner_count,member_count,world_count,world_manifest,world_digest,sealed_at,
+                  attempts,last_attempt_at)
+                values (?::uuid,?::uuid,?::uuid,?,?,?::uuid,?,?,?,?,?::bytea,?::bytea,statement_timestamp(),
+                  ?,case when ? then statement_timestamp() end)
+                on conflict(tenant_id,game_instance_id,region_id) do update
+                  set (region_epoch,tick_id,batch_id,executor_fence,owner_count,member_count,world_count,world_manifest,
+                       world_digest,sealed_at,attempts,last_attempt_at,finished_at,retry_state)=
+                      (excluded.region_epoch,excluded.tick_id,excluded.batch_id,excluded.executor_fence,excluded.owner_count,
+                       excluded.member_count,excluded.world_count,excluded.world_manifest,excluded.world_digest,
+                       excluded.sealed_at,excluded.attempts,excluded.last_attempt_at,null,null)
+                  where gs_command_batch.finished_at is not null
+                """,
+                scope.getTenantId(),
+                scope.getGameInstanceId(),
+                scope.getRegionId(),
+                writer.getRegionEpoch(),
+                turn.getTickId(),
+                id,
+                writer.getExecutorFence(),
+                writer.getOwnerCount(),
+                included.size(),
+                world.getMembersCount(),
+                subset.map(MoveBatchContract::manifest).orElse(null),
+                subset.map(b -> HexFormat.of().parseHex(b.getDigest().substring(7))).orElse(null),
+                subset.isPresent() ? 1 : 0,
+                subset.isPresent())
+            == 1);
+
+    require(
+        tx.execute(
+                """
+                with sealed as (
+                  update gs_region_command c set state='IN_BATCH',batch_id=?::uuid,ordinal=m.ordinal,
+                    plan_cost=m.cost,step_delay_ms=m.delay,effect_id=m.effect,
+                    plan_ordinal=case when m.effect is not null then 0 end,plan_refusal=m.refusal
+                  from jsonb_to_recordset(?::jsonb) as m(command_id uuid,revision bigint,ordinal int,cost int,
+                      delay bigint,effect uuid,refusal text)
+                  where (c.tenant_id,c.game_instance_id,c.region_id,c.region_epoch)=(?::uuid,?::uuid,?::uuid,?)
+                    and c.command_id=m.command_id and c.command_revision=m.revision and c.state='WAITING'
+                  returning c.*
+                )
+                update gs_command_actor a set last_served_tick=?,deficit=1-s.plan_cost::bigint
+                  from sealed s where (a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id)
+                  =(s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id)
+                """,
+                id,
+                json(members),
+                scope.getTenantId(),
+                scope.getGameInstanceId(),
+                scope.getRegionId(),
+                writer.getRegionEpoch(),
+                turn.getTickId())
+            == members.size());
+    require(
+        tx.execute(
+                "update gs_command_region set open_batch_id=?::uuid where " + REGION,
+                id,
+                scope.getTenantId(),
+                scope.getGameInstanceId(),
+                scope.getRegionId())
+            == 1);
+    return candidate;
+  }
+
+  private record Open(Sealed batch, List<Record> rows) {}
+
+  static Optional<Sealed> recover(DSLContext tx, Record region) {
+    return region.get("open_batch_id") == null
+        ? Optional.empty()
+        : Optional.of(read(tx, region).batch());
+  }
+
+  private static Open read(DSLContext tx, Record region) {
+    var id = text(region, "open_batch_id");
+    var header =
+        tx.fetchSingle(
+            "select * from gs_command_batch where batch_id=?::uuid and finished_at is null", id);
+    var turn =
+        CommandTurn.newBuilder()
+            .setOwner(owner(header))
+            .setTickId(number(header, "tick_id"))
+            .build();
+    var rows =
+        tx.fetch("select * from gs_region_command where batch_id=?::uuid order by ordinal", id);
+    require(
+        rows.size() == number(header, "member_count")
+            && region(header).equals(region(region))
+            && number(header, "region_epoch") == number(region, "region_epoch")
+            && turn.getTickId() == number(region, "last_tick") + 1);
+    Optional<MoveBatch> world = Optional.empty();
+    if (header.get("world_manifest") != null) {
+      var moves =
+          MoveManifest.read(
+              header.get("world_manifest", byte[].class), header.get("world_digest", byte[].class));
+      require(moves.getBatchId().equals(id) && moves.getTurn().equals(turn));
+      world = Optional.of(moves);
+    }
+    var plans = new ArrayList<MovePlan>();
+    int sent = 0;
+    for (var row : rows) {
+      int ordinal = plans.size();
+      require(number(row, "ordinal") == ordinal);
+      var move = move(row);
+      var plan =
+          MovePlan.newBuilder()
+              .setMove(move)
+              .setCost(row.get("plan_cost", Integer.class))
+              .setStepDelayMs(number(row, "step_delay_ms"));
+      if (row.get("plan_refusal") != null) plan.setRefusalReason(text(row, "plan_refusal"));
+      else {
+        var member = world.orElseThrow().getMembers(sent++);
+        require(
+            member.getOrdinal() == ordinal
+                && member.getMove().equals(move)
+                && member.getEffectId().equals(text(row, "effect_id")));
+        plan.setRoute(member.getRoute());
+      }
+      plans.add(plan.build());
+    }
+    require(
+        sent == number(header, "world_count")
+            && sent == world.map(MoveBatch::getMembersCount).orElse(0));
+    return new Open(new Sealed(id, turn, plans, world), rows);
+  }
+
+  static List<Outcome> finish(
+      DSLContext tx, RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers) {
+    var region = lock(tx, writer.getRegion());
+    var scope = writer.getRegion();
+    require(batch.turn().getOwner().getRegion().equals(scope));
+    var openId = Optional.ofNullable(text(region, "open_batch_id"));
+    var progress = new Progress(owner(region), number(region, "last_tick"), openId);
+    long tick = batch.turn().getTickId();
+    if (!openId.filter(batch.id()::equals).isPresent()) {
+      var history =
+          tx.fetch(
+              """
+              select * from gs_command_history where tenant_id=?::uuid and game_instance_id=?::uuid
+                and region_id=?::uuid and region_epoch=? and tick_id=? and batch_id=?::uuid order by ordinal
+              """,
+              scope.getTenantId(),
+              scope.getGameInstanceId(),
+              scope.getRegionId(),
+              batch.turn().getOwner().getRegionEpoch(),
+              tick,
+              batch.id());
+      var members =
+          history.map(
+              r -> new FinishedMember(r.get("ordinal", Integer.class), text(r, "command_id")));
+      require(BatchTransitions.completeHistory(batch, members));
+      return history.map(r ->
+          new Outcome(
+              text(r, "command_id"),
+              State.valueOf(text(r, "state")),
+              r.get("reason") == null ? "" : text(r, "reason"),
+              Optional.ofNullable(r.get("result_version", Long.class))));
+    }
+    require(
+        ("ACTIVE".equals(text(region, "state")) || "SETTLING".equals(text(region, "state")))
+            && BatchTransitions.finish(progress, writer, batch, false, answers)
+                == BatchTransitions.Finish.COMMIT);
+    var open = read(tx, region);
+    require(open.batch().equals(batch));
+    var ends = new ArrayList<End>();
+    var outcomes = new ArrayList<Outcome>();
+    var steps = new ArrayList<Step>();
+    int sent = 0;
+    for (var row : open.rows()) {
+      var plan = batch.plans().get(outcomes.size());
+      State state = State.REFUSED;
+      String reason = plan.getRefusalReason();
+      Long version = null;
+      Long room = null;
+      if (plan.hasRoute()) {
+        var answer = answers.orElseThrow().getAnswers(sent++);
+        if (answer.hasAppliedVersion()) {
+          state = State.APPLIED;
+          version = answer.getAppliedVersion();
+          room = plan.getRoute().getToRoomInstanceId();
+        } else if (answer.hasNever()) state = State.NEVER;
+        else reason = answer.getRefusedReason();
+      }
+      long broken = 0;
+      if (row.get("is_step", Boolean.class)) {
+        require(state != State.APPLIED || version != null);
+        if (state != State.APPLIED) broken = number(row, "path_number");
+        long next =
+            state == State.APPLIED
+                ? CommandTransitions.firstStepTick(
+                    tick + 1,
+                    Optional.of(tick),
+                    plan.getStepDelayMs(),
+                    region.get("tick_interval_ms", Integer.class))
+                : 0;
+        steps.add(new Step(text(row, "namespace_id"), text(row, "actor_id"), broken, next));
+      }
+      var command = plan.getMove().getCommandId();
+      ends.add(
+          new End(
+              scope.getTenantId(),
+              scope.getGameInstanceId(),
+              command,
+              batch.id(),
+              state,
+              reason.isEmpty() ? null : reason,
+              version,
+              room,
+              broken));
+      outcomes.add(new Outcome(command, state, reason, Optional.ofNullable(version)));
+    }
+    if (!steps.isEmpty()) adjustSteps(tx, writer, tick, steps, ends);
+    CommandCompletion.archive(tx, ends, tick, true);
+    require(
+        tx.execute(
+                "update gs_command_batch set finished_at=statement_timestamp(),world_manifest=null"
+                    + " where batch_id=?::uuid",
+                batch.id())
+            == 1);
+    require(
+        tx.execute(
+                """
+                update gs_command_region set open_batch_id=null,last_finished_batch_id=?::uuid,last_tick=?,last_batch_tick=?,
+                  world_work_tick=case when ? then ? else world_work_tick end where open_batch_id=?::uuid
+                """,
+                batch.id(),
+                tick,
+                tick,
+                batch.world().isPresent(),
+                tick,
+                batch.id())
+            == 1);
+    return List.copyOf(outcomes);
+  }
+
+  private record Step(String namespace_id, String actor_id, long broken, long next_tick) {}
+
+  private static void adjustSteps(
+      DSLContext tx, RegionOwner writer, long tick, List<Step> steps, List<End> ends) {
+    var scope = writer.getRegion();
+    for (var row :
+        tx.fetch(
+            """
+            with steps as (select * from jsonb_to_recordset(?::jsonb) as s(namespace_id uuid,actor_id uuid,
+                broken bigint,next_tick bigint)), changed as (
+              update gs_command_actor a set broken_path=greatest(a.broken_path,s.broken),
+                last_step_tick=case when s.broken=0 then ? else a.last_step_tick end
+              from steps s where (a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id)
+                 =(?::uuid,?::uuid,s.namespace_id,s.actor_id)
+              returning a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id,s.broken,s.next_tick
+            ), paced as (
+              update gs_region_command c set first_tick=greatest(c.due_tick_id,a.next_tick),
+                command_revision=c.command_revision+1
+              from changed a where c.state='WAITING' and c.is_step and a.broken=0
+                and (c.tenant_id,c.game_instance_id,c.namespace_id,c.actor_id)
+                   =(a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id)
+            )
+            select c.*,a.broken from gs_region_command c join changed a using(tenant_id,game_instance_id,namespace_id,actor_id)
+              where c.state='WAITING' and c.depends_on_place and c.path_number<=a.broken
+            """,
+            json(steps),
+            tick,
+            scope.getTenantId(),
+            scope.getGameInstanceId())) {
+      ends.add(End.drop(row, State.NOT_APPLIED, "EARLIER_STEP_FAILED", number(row, "broken")));
+    }
+  }
+}

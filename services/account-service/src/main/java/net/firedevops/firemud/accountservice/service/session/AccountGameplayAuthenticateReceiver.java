@@ -168,6 +168,9 @@ public final class AccountGameplayAuthenticateReceiver {
             case NO_TOKEN ->
                 net.firedevops.firemud.account.v1.InitialGameplayLoginDisposalDisposition
                     .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_NO_TOKEN;
+            case EXPIRED ->
+                net.firedevops.firemud.account.v1.InitialGameplayLoginDisposalDisposition
+                    .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_EXPIRED;
           };
       var proofKind =
           switch (result.proofKind()) {
@@ -180,6 +183,9 @@ public final class AccountGameplayAuthenticateReceiver {
             case NO_ISSUANCE_BINDING ->
                 net.firedevops.firemud.account.v1.InitialGameplayLoginDisposalProofKind
                     .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_NO_ISSUANCE_BINDING;
+            case GUARD_WINDOW_ELAPSED ->
+                net.firedevops.firemud.account.v1.InitialGameplayLoginDisposalProofKind
+                    .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_GUARD_WINDOW_ELAPSED;
           };
       observer.onNext(
           net.firedevops.firemud.account.v1.RetireInitialGameplayLoginResponse.newBuilder()

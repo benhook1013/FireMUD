@@ -10,6 +10,8 @@ import json
 from base64 import b64decode
 
 import first_walk_layout as layout
+from first_walk_cluster import wait_until
+from first_walk_migration import create_command_operator
 from first_walk_proof import still_there
 from first_walk_registration import installed_scripts
 from first_walk_release import applied_migrations, conflicts, image_migrations, pending
@@ -23,6 +25,14 @@ _FIXED = {"Namespace", "PersistentVolume", "PersistentVolumeClaim", "StorageClas
 _SERVER_FIELDS = ("creationTimestamp", "generation", "managedFields", "resourceVersion", "selfLink", "uid")
 _POSITIONS = ("SELECT coalesce(json_object_agg(character_id, runtime_room_instance_id), '{}'::json)"
               " FROM character_location;")
+# Game Session keeps every old command record while this is set.
+_GAME = layout.DATABASES[layout.GAME_SESSION]
+_RESTORED = f"UPDATE {_GAME}.gs_command_cutoff SET restore_pending = true;"
+_IS_RESTORED = f"SELECT restore_pending FROM {_GAME}.gs_command_cutoff;"
+_SETTLED = (f"UPDATE {_GAME}.gs_command_cutoff SET restore_pending = false"
+            f" WHERE NOT EXISTS (SELECT FROM {_GAME}.gs_region_command)"
+            f" AND NOT EXISTS (SELECT FROM {_GAME}.gs_command_region WHERE open_batch_id IS NOT NULL)"
+            " RETURNING 'settled';")
 
 
 class NeedsNewWorld(RuntimeError):
@@ -46,10 +56,17 @@ def update(tool, release):
     if release["commit"] == before["head"]:
         tool.out(f"update: {before['head']} is already installed")
         return False
+    if tool.journal.state("characters") != "DONE":
+        # Its services kept answers to repeated commands in another Redis, where the new ones wouldn't look for them.
+        raise NeedsNewWorld("This installation was made before characters had names and before the services kept their"
+                            " coordination records apart from their caches. It can't be updated: make a new"
+                            " installation. Nothing was changed")
     tool.out(f"update: checking {release['commit']}")
     images = tool.import_images()
     try:
         objects = tool.objects(images)
+        for person in layout.PLAYERS:
+            tool.keys.sign_in(person)  # The check at the end logs in with these.
     except (KeyError, FileNotFoundError):
         raise NeedsNewWorld("This version needs a key or password that an installation gets only when it is made."
                             " Nothing was changed") from None
@@ -71,6 +88,7 @@ def update(tool, release):
         tool.apply_objects(objects, force=True)  # Also over a setting that somebody changed by hand.
         tool.cluster.start(*layout.BACKING)
         tool.start_services()
+        create_command_operator(tool.cluster)
         tool.open_browser()
         tool.ensure_registered()
         tool.out("update: logging both players in, without moving them")
@@ -83,12 +101,7 @@ def update(tool, release):
         put_back(tool)
         raise PutBack(f"The new version did not work: {text}. The old version runs again on its old data") from None
     tool.journal.finish_together({"images": images, STEP: {"from": before["head"], "to": images["head"]}})
-    try:
-        tool.cluster.forget_copy()
-        (tool.folder / _BEFORE).unlink(missing_ok=True)
-        tool.cluster.forget_images({*_references(before), *_references(images)})
-    except Exception:  # noqa: BLE001 -- the update is done, and no cleanup may say otherwise
-        tool.out("update: the old copy or old images are still in the node; the next update removes them")
+    _clean_up(tool, lambda: tool.cluster.forget_images({*_references(before), *_references(images)}))
     tool.out(f"update: {images['head']} is installed; both players and their positions are kept")
     return True
 
@@ -206,9 +219,36 @@ def put_back(tool):
             # The copy was made after the revocation, so the old database says revoked too.
             tool.journal.registration = None
         tool.cluster.start(*layout.BACKING)
+        if tool.cluster.has_copy():
+            tool.cluster.admin_sql(_GAME, _RESTORED)  # Before Game Session starts and could clean anything up.
         tool.start_services()
-    forget_before(tool, {"putBack": True})
-    tool.cluster.forget_copy()
+    tool.journal.finish(STEP, {"putBack": True})
+    _clean_up(tool)
+
+
+def settle_restored(tool, seconds=120):
+    """Lets Game Session clean up old command records again, once data that was put back has no open work.
+
+    The copy was made of every store at one moment with every service stopped, so nothing else can disagree. World
+    must be registered, because it answers what was still open. If that takes too long, the next command tries again.
+    """
+    if tool.cluster.sql(_GAME, _IS_RESTORED) != "t":
+        return
+    try:
+        wait_until(lambda: tool.cluster.uncovered_sql(_GAME, _SETTLED) == "settled", seconds,
+                   "the commands that were open in the data put back")
+    except RuntimeError:
+        tool.out("Some commands from the data put back are still open, so old command records are kept for now")
+
+
+def _clean_up(tool, more=lambda: None):
+    """The journal already says how the update ended, and no cleanup may say otherwise."""
+    try:
+        tool.cluster.forget_copy()
+        (tool.folder / _BEFORE).unlink(missing_ok=True)
+        more()
+    except Exception:  # noqa: BLE001 -- what is left takes only space
+        tool.out("update: the old copy or old images are still in the node; the next update removes them")
 
 
 def forget_before(tool, receipt):
