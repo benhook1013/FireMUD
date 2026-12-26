@@ -319,7 +319,8 @@ public final class InitialGameplayLoginPhysicalCompositionFixture implements Aut
               .addCommand(CommandType.SET)
               .addCommand(CommandType.TYPE)
               .addCommand(CommandType.PTTL)
-              .addCommand(CommandType.PEXPIRETIME));
+              .addCommand(CommandType.PEXPIRETIME)
+              .addCommand(CommandType.DEL));
       commands.dispatch(
           CommandType.ACL,
           new StatusOutput<>(ByteArrayCodec.INSTANCE),
