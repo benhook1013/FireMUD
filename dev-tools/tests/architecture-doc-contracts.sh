@@ -1754,8 +1754,8 @@ require_absent(
 require_contains(
     "design/architecture/microservices/entity-management-service/operations.md",
     [
-        "a conflict-safe insert or a same-transaction savepoint around marker handling while keeping the marker and mutation atomic, never an isolated marker transaction",
-        "Actual PostgreSQL concurrent proof remains unavailable.",
+        "[Entity replay transaction](./runtime-and-data.md#implementation-status) covers item, equipment, container and actor-condition mutations.",
+        "It compares the local request digest and operation before replay.",
         "retain the admitted command/source identity for source evidence, and use the complete Command-Handoff Identity for automation handoff and deduplication",
         "the handoff identity is not a mandatory input to root `EffectId` allocation or lookup",
         "Root allocation and lookup details are accepted under [ADR 0183]",
@@ -2849,10 +2849,17 @@ require_absent(
 require_contains(
     "design/architecture/microservices/entity-management-service/runtime-and-data.md",
     [
-        "a conflict-safe marker insert or a same-transaction savepoint around marker handling",
-        "preserving marker/mutation atomicity and never isolating marker insertion in a separate transaction",
-        "[Entity Management Operations implementation status](./operations.md#implementation-status)",
-        "Real PostgreSQL concurrent first-apply/replay proof remains unavailable",
+        "`INSERT ... ON CONFLICT (tenant_id, effect_id) DO NOTHING RETURNING`",
+        "The claim, domain writes, audit and serialized protobuf response commit together.",
+        "Under PostgreSQL `READ COMMITTED`, a competing insert waits. After a rollback it can claim the ID.",
+        "After a commit it reads the winner in a separate statement with a fresh snapshot and checks the operation and digest before returning an applied response.",
+    ],
+)
+require_contains(
+    "design/project-management/implementation-tracking/gameplay-rules-entities-and-effects.md",
+    [
+        "`ContainerInstanceLocationIntegrationTest` exercises the Entity gRPC handler with a stubbed attestation validator and real PostgreSQL.",
+        "It checks concurrent identical `DROP` requests, a committed retry, attestation renewal, rollback and retry, and changed quantity or target.",
     ],
 )
 require_absent(
