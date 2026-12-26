@@ -122,13 +122,16 @@ public final class FirstWalkWorkload {
     return service + "." + NAMESPACE + ".svc.cluster.local:" + port;
   }
 
+  /**
+   * For clients that outlive a certificate: every channel built with these settings, by any
+   * factory, uses the pair mounted at each new connection.
+   */
   public CommonGrpcClientProperties tls() {
-    return tls.copy();
+    return tls.presenting(keys);
   }
 
-  /** Channels that outlive a certificate; each new connection uses the pair mounted then. */
   public GrpcChannelFactory channels() {
-    return GrpcChannelFactory.presenting(keys);
+    return new GrpcChannelFactory();
   }
 
   /** The mounted pair, which follows renewals. */

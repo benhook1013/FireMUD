@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSocket;
+import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
@@ -87,10 +88,11 @@ class FirstWalkWorkloadKeysTest {
   void anExistingChannelPresentsTheRenewedPairOnItsNextConnection() throws Exception {
     var workload = require();
     listen(workload);
+    // A publication listener makes its own factory and copies its settings; neither may lose this.
     var channel =
-        workload
-            .channels()
-            .buildChannelWithoutRetries("localhost:" + server.getPort(), 1, install.tls(), true);
+        new GrpcChannelFactory()
+            .buildChannelWithoutRetries(
+                "localhost:" + server.getPort(), 1, workload.tls().copy(), true);
     try {
       assertThat(ping(channel)).isEqualTo(Status.Code.UNIMPLEMENTED);
       mountPair(RENEWED, RENEWED);

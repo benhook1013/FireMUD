@@ -78,8 +78,7 @@ public final class FirstWalkListeners implements AutoCloseable {
 
   /**
    * Keeps a client, channel or factory open until every server has stopped, or for at most five
-   * seconds after their calls were cancelled if one has not: a stuck call must not hold up the
-   * shutdown.
+   * seconds in all after their calls were cancelled: a stuck call must not hold up the shutdown.
    */
   public <T extends AutoCloseable> T own(T resource) {
     owned.add(Objects.requireNonNull(resource, "resource"));
@@ -115,7 +114,10 @@ public final class FirstWalkListeners implements AutoCloseable {
       servers.reversed().forEach(Server::shutdownNow);
       IOException failure = null;
       try {
-        for (var server : servers) server.awaitTermination(5, TimeUnit.SECONDS);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        for (var server : servers) {
+          server.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+        }
       } catch (InterruptedException interrupted) {
         Thread.currentThread().interrupt();
       }
