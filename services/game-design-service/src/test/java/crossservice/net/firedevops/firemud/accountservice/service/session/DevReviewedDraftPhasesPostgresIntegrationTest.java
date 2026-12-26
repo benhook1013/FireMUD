@@ -615,11 +615,11 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
                 initial.target().canonicalTenantId(), initial.target().canonicalVersionId())
             .orElseThrow();
     assertThat(version.getVersionState()).isEqualTo(VersionLifecycleState.PUBLISHED);
-    assertOneLaunchableTemplate();
+    assertOneTemplateWithItsBaseReference();
   }
 
   /** A launch names a template, and reads it only once the tenant's references are enforced. */
-  private void assertOneLaunchableTemplate() {
+  private void assertOneTemplateWithItsBaseReference() {
     var tenant = initial.target().canonicalTenantId();
     var references = new TemplateReferenceRepository(gameDesign.dsl());
     var phase = references.requireEnforced(tenant);
