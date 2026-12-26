@@ -1218,8 +1218,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                 .gs
                 .dsl()
                 .execute(
-                    "UPDATE game_session_admitted_teardown_retry SET next_try_at=statement_timestamp()"
-                        + " WHERE transition_id=? AND duty=? AND next_try_at>statement_timestamp()",
+                    "UPDATE game_session_admitted_teardown_retry SET next_try_at=LEAST(next_try_at, statement_timestamp())"
+                        + " WHERE transition_id=? AND duty=?",
                     transition,
                     duty))
         .isOne();

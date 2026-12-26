@@ -149,6 +149,37 @@ class EntityMutationEffectReplayServiceTest {
         .hasMessageContaining("different mutation");
   }
 
+  @Test
+  void changedDigestCannotReuseTheSameOperation() {
+    var effect = new EntityMutationEffect();
+    effect.setOperationName("PickupItemFromRoom");
+    effect.setRequestDigest(DIGEST);
+    effect.setStatus("APPLIED");
+    effect.setResponsePayload(pickupResponse("Torch").toByteArray());
+    String changedDigest = "b".repeat(64);
+    when(repository.tryClaim(1L, "effect-1", "PickupItemFromRoom", changedDigest))
+        .thenReturn(Optional.empty());
+    when(repository.findByTenantIdAndEffectId(1L, "effect-1")).thenReturn(Optional.of(effect));
+    AtomicBoolean mutationCalled = new AtomicBoolean(false);
+
+    assertThatThrownBy(() ->
+            service.execute(
+                1L,
+                "effect-1",
+                "PickupItemFromRoom",
+                changedDigest,
+                () -> {
+                  mutationCalled.set(true);
+                  return pickupResponse("Wrong");
+                },
+                PickupItemFromRoomResponse::parseFrom))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("different mutation");
+
+    assertThat(mutationCalled).isFalse();
+    verify(repository, Mockito.never()).complete(Mockito.any());
+  }
+
   private PickupItemFromRoomResponse pickupResponse(String itemName) {
     return PickupItemFromRoomResponse.newBuilder()
         .setInventoryItem(InventoryItem.newBuilder().setItemId("7").setItemName(itemName).build())
