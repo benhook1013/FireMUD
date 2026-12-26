@@ -22,7 +22,7 @@ The fail-closed outage classification and bounded active-gameplay contract remai
 
 ## Revision of 26 December 2026
 
-The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions). The batched check and the time limit run in the default-off first walk; the notice is not built yet. Where this section differs from the text below, it applies.
+The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions). The batched check, the time limit and the notice run in the default-off first walk. Where this section differs from the text below, it applies.
 
 **Unchanged:** the error results, every fail-closed operation, no per-command authority lookup, the separate check of coordination health, and the limit of 60 seconds.
 

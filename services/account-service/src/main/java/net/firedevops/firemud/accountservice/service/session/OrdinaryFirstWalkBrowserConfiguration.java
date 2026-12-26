@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.service.session;
 
 import java.time.Clock;
+import net.firedevops.firemud.account.v1.AccountBrowserSignInServiceGrpc;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
 import net.firedevops.firemud.accountservice.config.AccountTokenProperties;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
@@ -10,9 +11,13 @@ import net.firedevops.firemud.accountservice.repository.AccountConnectTokenIssua
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.AccountPublicBootstrapEntitlementOwner;
 import net.firedevops.firemud.accountservice.service.AccountPublicBootstrapWorldsOwner;
+import net.firedevops.firemud.accountservice.service.AccountService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
+import net.firedevops.firemud.accountservice.service.impl.AccountBrowserSignInGrpcService;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.security.JwtUtil;
+import net.firedevops.firemud.common.security.WorkloadGrpcMethods;
 import org.jooq.DSLContext;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -32,17 +37,38 @@ import org.springframework.transaction.PlatformTransactionManager;
 class OrdinaryFirstWalkBrowserConfiguration {
 
   @Bean
-  AccountPublicBootstrapWorldsOwner firstWalkBootstrapWorlds(
-      @Qualifier("jwtUtil") JwtUtil jwt,
+  WorkloadGrpcMethods firstWalkBrowserMethods() {
+    return WorkloadGrpcMethods.ofServices(AccountBrowserSignInServiceGrpc.getServiceDescriptor());
+  }
+
+  @Bean
+  AccountBrowserSignInGrpcService firstWalkBrowserSignIn(
+      AccountService accounts, AccountPlayerSignInLimits limits) {
+    return new AccountBrowserSignInGrpcService(accounts, limits);
+  }
+
+  @Bean
+  AccountPlayerBootstrapCallerVerifier firstWalkBrowserCaller(
+      @Qualifier("jwtUtil") JwtUtil jwt, AccountRepository accounts, SessionService sessions) {
+    return new AccountPlayerBootstrapCallerVerifier(jwt, accounts, sessions);
+  }
+
+  @Bean
+  AccountBrowserLogout firstWalkBrowserLogout(
       AccountRepository accounts,
+      AccountPlayerBootstrapCallerVerifier callers,
       SessionService sessions,
+      DSLContext dsl,
+      @Qualifier("transactionManager") PlatformTransactionManager transactions) {
+    return new AccountBrowserLogout(accounts, callers, sessions, dsl, transactions);
+  }
+
+  @Bean
+  AccountPublicBootstrapWorldsOwner firstWalkBootstrapWorlds(
+      AccountPlayerBootstrapCallerVerifier callers,
       CanonicalGameplayAdmissionDecisionReadClient targets,
       AccountPublicBootstrapEntitlementOwner entitlements) {
-    return new AccountPublicBootstrapWorldsOwner(
-        new AccountPlayerBootstrapCallerVerifier(jwt, accounts, sessions),
-        targets,
-        entitlements,
-        Clock.systemUTC());
+    return new AccountPublicBootstrapWorldsOwner(callers, targets, entitlements, Clock.systemUTC());
   }
 
   @Bean
@@ -52,6 +78,7 @@ class OrdinaryFirstWalkBrowserConfiguration {
 
   @Bean
   AccountConnectTokenIssuanceOwner firstWalkConnectTokenIssuer(
+      AccountPlayerBootstrapCallerVerifier callers,
       AccountServiceImpl primary,
       AccountRepository accounts,
       AccountConnectTokenIssuanceRepository operations,
@@ -66,6 +93,7 @@ class OrdinaryFirstWalkBrowserConfiguration {
       @Qualifier("transactionManager") PlatformTransactionManager transactions) {
     var issuer =
         new AccountConnectTokenIssuanceOwner(
+            callers,
             accounts,
             operations,
             new AccountConnectIssuanceFenceCaptureRepository(dsl),

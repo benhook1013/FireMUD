@@ -22,10 +22,18 @@ import tools.jackson.databind.node.ObjectNode;
 
 /** The same route projection plans and rechecks a whole subset. No queries inside member loops. */
 final class RegionMoveLocations {
-  private static final String PICKS =
+  // Expand the input independently. Correlating it to the world can parse the entire JSON
+  // array again for every character chosen by a nested loop.
+  private static final String PICKED =
       """
-      CROSS JOIN LATERAL jsonb_to_recordset(w.picks) AS p(
-        ordinal int, actor uuid, account uuid, namespace uuid, scope text, realm uuid, direction text)
+      WITH picked AS MATERIALIZED (
+        SELECT * FROM jsonb_to_recordset(?::jsonb) AS p(
+          ordinal int, actor uuid, account uuid, namespace uuid, scope text, realm uuid, direction text)
+      )
+      """;
+  private static final String LOCATIONS =
+      """
+      CROSS JOIN picked p
       JOIN character_location l ON l.canonical_tenant_id=w.canonical_tenant_id
         AND l.canonical_game_instance_id=w.canonical_game_instance_id
         AND l.playable_state_namespace_id=p.namespace AND l.playable_state_scope=p.scope
@@ -36,19 +44,20 @@ final class RegionMoveLocations {
   // result contains only this batch's matching rows. Placement already binds the immutable
   // launch identity. Read live rooms and exits by the active world's own tenant and game keys.
   private static final String ROUTES =
-      """
-      WITH active_world AS MATERIALIZED (
-        SELECT ?::jsonb AS picks, id, tenant_id, game_instance_id, lifecycle_epoch,
-               canonical_tenant_id, canonical_game_instance_id
-        FROM world_instance
-        WHERE canonical_tenant_id=? AND canonical_game_instance_id=? AND status='ACTIVE'
-      ), actors AS MATERIALIZED (
-        SELECT p.ordinal, p.direction, l.runtime_room_instance_id, l.row_version,
-               l.active_lifecycle_epoch, w.id AS world_id,
-               w.tenant_id, w.game_instance_id
-        FROM active_world w
-      """
-          + PICKS
+      PICKED
+          + """
+          , active_world AS MATERIALIZED (
+            SELECT id, tenant_id, game_instance_id, lifecycle_epoch,
+                   canonical_tenant_id, canonical_game_instance_id
+            FROM world_instance
+            WHERE canonical_tenant_id=? AND canonical_game_instance_id=? AND status='ACTIVE'
+          ), actors AS MATERIALIZED (
+            SELECT p.ordinal, p.direction, l.runtime_room_instance_id, l.row_version,
+                   l.active_lifecycle_epoch, w.id AS world_id,
+                   w.tenant_id, w.game_instance_id
+            FROM active_world w
+          """
+          + LOCATIONS
           + """
           WHERE w.id=l.world_instance_id AND w.lifecycle_epoch=l.active_lifecycle_epoch
             AND l.row_version < 9223372036854775807
@@ -59,7 +68,7 @@ final class RegionMoveLocations {
               AND src.tenant_id=a.tenant_id AND src.game_instance_id=a.game_instance_id
             JOIN region_instance r ON r.id=src.region_instance_id AND r.world_instance_id=a.world_id
               AND r.tenant_id=a.tenant_id AND r.game_instance_id=a.game_instance_id AND r.operational_region_id=?
-            %s
+            <source-lock>
           )
           SELECT s.ordinal, s.runtime_room_instance_id, s.row_version, s.active_lifecycle_epoch,
                  e.id AS exit_id, dst.room_instance_row_id AS destination
@@ -70,8 +79,14 @@ final class RegionMoveLocations {
           JOIN room_instance dst ON dst.id=e.to_room_instance_record_id AND dst.region_instance_id=s.region_id
             AND dst.tenant_id=s.tenant_id AND dst.game_instance_id=s.game_instance_id
             AND dst.room_instance_row_id<>s.runtime_room_instance_id
-          %s
+          <exit-lock>
           """;
+  private static final String READ_ROUTES =
+      ROUTES.replace("<source-lock>", "").replace("<exit-lock>", "");
+  private static final String LOCKED_ROUTES =
+      ROUTES
+          .replace("<source-lock>", "FOR SHARE OF src, r")
+          .replace("<exit-lock>", "FOR SHARE OF e, dst");
   private static final String STEPS =
       """
       FROM jsonb_to_recordset(?::jsonb) AS s(
@@ -136,7 +151,7 @@ final class RegionMoveLocations {
   }
 
   static String routeQuery(boolean lock) {
-    return ROUTES.formatted(lock ? "FOR SHARE OF src, r" : "", lock ? "FOR SHARE OF e, dst" : "");
+    return lock ? LOCKED_ROUTES : READ_ROUTES;
   }
 
   private Map<Integer, MoveRoute> find(CommandRegion region, String picks, boolean lock) {
@@ -150,11 +165,12 @@ final class RegionMoveLocations {
           tenant,
           instance);
       dsl.fetch(
-          """
-          SELECT l.character_id
-          FROM (SELECT ?::jsonb AS picks, ?::uuid AS canonical_tenant_id, ?::uuid AS canonical_game_instance_id) w
-          """
-              + PICKS
+          PICKED
+              + """
+              SELECT l.character_id
+              FROM (SELECT ?::uuid AS canonical_tenant_id, ?::uuid AS canonical_game_instance_id) w
+              """
+              + LOCATIONS
               + " ORDER BY l.character_id FOR UPDATE OF l",
           picks,
           tenant,

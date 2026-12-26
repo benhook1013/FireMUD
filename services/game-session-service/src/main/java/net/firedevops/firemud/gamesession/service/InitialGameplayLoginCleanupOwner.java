@@ -1,12 +1,15 @@
 package net.firedevops.firemud.gamesession.service;
 
-import java.util.HashSet;
+import io.grpc.Context;
+import io.grpc.Deadline;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayLoginAccountClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
@@ -26,7 +29,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 /**
  * Unregistered original LOGIN cleanup orchestration. No Authenticate dispatch/replay, credential
  * reconstruction, live context installation, admission or wire success is offered. Ordinary secret
- * loss is cleanup-only; all retained originals remain lifecycle owned without an expiry policy.
+ * loss is cleanup-only; terminal receipt retention belongs to the journal.
  */
 public final class InitialGameplayLoginCleanupOwner {
   private static final Logger LOG = LoggerFactory.getLogger(InitialGameplayLoginCleanupOwner.class);
@@ -35,7 +38,7 @@ public final class InitialGameplayLoginCleanupOwner {
 
   /** Originals whose abandonment never became durable. Non-secret, and lost with this process. */
   private final Set<InitialGameplayLoginAttemptCoordinates> unrecorded =
-      ConcurrentHashMap.newKeySet();
+      Collections.synchronizedSet(new LinkedHashSet<>());
 
   private final InitialGameplayLoginCoordinationJournalRepository journal;
   private final InitialGameplayLoginAttemptClosure closure;
@@ -88,6 +91,11 @@ public final class InitialGameplayLoginCleanupOwner {
    * the original coordinates and earlier receipt, with no claim that a marker is currently present.
    */
   public CleanupObservation abandonAndRetire(InitialGameplayLoginAttemptCoordinates coordinates) {
+    return abandonAndRetire(coordinates, null);
+  }
+
+  private CleanupObservation abandonAndRetire(
+      InitialGameplayLoginAttemptCoordinates coordinates, SweepRun sweep) {
     Objects.requireNonNull(coordinates, "coordinates");
     requireNoTransaction();
     Optional<InitialGameplayLoginDisposalResult> retainedReceipt = Optional.empty();
@@ -106,7 +114,8 @@ public final class InitialGameplayLoginCleanupOwner {
       return closure
           .withAcknowledgedClosure(
               coordinates,
-              acknowledged -> retireWithinQualifiedClosure(coordinates, acknowledged, previous))
+              acknowledged ->
+                  retireWithinQualifiedClosure(coordinates, acknowledged, previous, sweep))
           .orElseGet(() -> held(coordinates, previous));
     } catch (RuntimeException unavailableOrConflicting) {
       // No potentially sensitive transport/SQL/parser diagnostics become retained evidence.
@@ -125,31 +134,73 @@ public final class InitialGameplayLoginCleanupOwner {
     }
   }
 
-  /**
-   * Repeats the exact retirement of every abandoned original without a terminal Account receipt,
-   * including originals another process abandoned. It never abandons an attempt nobody gave up. One
-   * stuck original does not hold back the others. Returns how many are left.
-   */
+  /** Count only the attempted retirements that still need work. */
   public int resumeUnfinished() {
     requireNoTransaction();
-    var remaining = new HashSet<InitialGameplayLoginAttemptCoordinates>();
-    for (var coordinates : List.copyOf(unrecorded)) {
-      if (neverReserved(coordinates)) {
-        unrecorded.remove(coordinates);
-      } else if (!terminal(abandonAndRetire(coordinates))) {
-        remaining.add(coordinates);
+    // The Account client also caps its RPC and same-deadline retry at the caller's deadline.
+    try (var timer = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory());
+        var budget = Context.current().withDeadlineAfter(5, TimeUnit.SECONDS, timer)) {
+      var previous = budget.attach();
+      try {
+        return drain(budget.getDeadline());
+      } finally {
+        budget.detach(previous);
       }
     }
-    Optional<UUID> after = Optional.empty();
-    while (true) {
-      var page = journal.readUnfinishedAbandonments(after, PAGE);
+  }
+
+  int drain(Deadline deadline) {
+    requireNoTransaction();
+    var sweep = new SweepRun(deadline);
+    // Rotate failed local writes without copying the entire backlog or starving the durable queue.
+    List<InitialGameplayLoginAttemptCoordinates> local;
+    synchronized (unrecorded) {
+      local = unrecorded.stream().limit(PAGE / 4).toList();
+      for (var original : local) {
+        unrecorded.remove(original);
+        unrecorded.add(original);
+      }
+    }
+    int remaining = 0;
+    for (var coordinates : local) {
+      if (sweep.stopped()) return remaining;
+      if (neverReserved(coordinates)) {
+        unrecorded.remove(coordinates);
+        continue;
+      }
+      if (sweep.stopped()) return remaining;
+      if (!terminal(abandonAndRetire(coordinates, sweep))) remaining++;
+    }
+
+    int limit = PAGE - local.size();
+    while (!sweep.stopped()) {
+      var page = journal.claimDueAbandonments(limit);
       for (var coordinates : page) {
-        if (!remaining.contains(coordinates) && !terminal(abandonAndRetire(coordinates))) {
-          remaining.add(coordinates);
+        // A partial page keeps its retry leases. Never cancel an in-flight receipt write.
+        if (sweep.stopped()) return remaining;
+        if (!local.contains(coordinates) && !terminal(abandonAndRetire(coordinates, sweep))) {
+          remaining++;
         }
       }
-      if (page.size() < PAGE) return remaining.size();
-      after = Optional.of(page.getLast().requestId());
+      if (page.size() < limit) break;
+      limit = PAGE;
+    }
+    return remaining;
+  }
+
+  private static final class SweepRun {
+    private final Deadline deadline;
+    private boolean accountUnavailable;
+
+    SweepRun(Deadline deadline) {
+      this.deadline = deadline;
+    }
+
+    boolean stopped() {
+      return accountUnavailable
+          || deadline.isExpired()
+          || Context.current().isCancelled()
+          || Thread.currentThread().isInterrupted();
     }
   }
 
@@ -164,13 +215,15 @@ public final class InitialGameplayLoginCleanupOwner {
 
   private static boolean terminal(CleanupObservation observation) {
     return observation.status() == Status.ACCOUNT_RETIRED
-        || observation.status() == Status.ACCOUNT_NO_TOKEN;
+        || observation.status() == Status.ACCOUNT_NO_TOKEN
+        || observation.status() == Status.ACCOUNT_EXPIRED;
   }
 
   private CleanupObservation retireWithinQualifiedClosure(
       InitialGameplayLoginAttemptCoordinates coordinates,
       InitialGameplayLoginAttemptClosure.AcknowledgedClosure acknowledged,
-      Optional<InitialGameplayLoginDisposalResult> previous) {
+      Optional<InitialGameplayLoginDisposalResult> previous,
+      SweepRun sweep) {
     requireNoTransaction();
     if (acknowledged == null || !coordinates.equals(acknowledged.coordinates())) {
       throw new JournalConflictException();
@@ -185,7 +238,15 @@ public final class InitialGameplayLoginCleanupOwner {
     }
     // Closure qualification is still owned by the adapter; no SQL transaction spans Account.
     requireNoTransaction();
-    var receipt = account.retireInitialGameplayLogin(request);
+    if (sweep != null && sweep.stopped()) return held(coordinates, previous);
+    InitialGameplayLoginDisposalResult receipt;
+    try {
+      receipt = account.retireInitialGameplayLogin(request);
+    } catch (RuntimeException unavailable) {
+      // A missing Redis context holds only that original. An unanswered RPC stops this run.
+      if (sweep != null) sweep.accountUnavailable = true;
+      throw unavailable;
+    }
     requireReceipt(coordinates, readback.retainedReceipt(), receipt);
     var written =
         transaction.execute(status -> journal.recordDisposalReceipt(coordinates, receipt));
@@ -200,6 +261,7 @@ public final class InitialGameplayLoginCleanupOwner {
           case PENDING -> Status.ACCOUNT_PENDING;
           case RETIRED -> Status.ACCOUNT_RETIRED;
           case NO_TOKEN -> Status.ACCOUNT_NO_TOKEN;
+          case EXPIRED -> Status.ACCOUNT_EXPIRED;
         },
         previous,
         Optional.of(receipt));
@@ -255,7 +317,8 @@ public final class InitialGameplayLoginCleanupOwner {
     HELD,
     ACCOUNT_PENDING,
     ACCOUNT_RETIRED,
-    ACCOUNT_NO_TOKEN
+    ACCOUNT_NO_TOKEN,
+    ACCOUNT_EXPIRED
   }
 
   /**

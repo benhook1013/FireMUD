@@ -112,9 +112,11 @@ class OrdinaryFirstWalkPlayConfiguration {
   }
 
   /** Asks Account again about every served admission, in the background and many at a time. */
-  @Bean
+  @Bean(destroyMethod = "close")
   AdmittedSessions firstWalkAdmittedSessions(AccountGameplayAdmissionLeaseClient leases) {
-    return new AdmittedSessions(leases::checkOriginalNewLineages, Clock.systemUTC());
+    var sessions = new AdmittedSessions(leases::checkOriginalNewLineages, Clock.systemUTC());
+    sessions.watch(leases::watchAuthorityChanges);
+    return sessions;
   }
 
   @Bean(initMethod = "init", destroyMethod = "close")

@@ -30,11 +30,20 @@ public final class AccountGameplayAdmissionLeaseManualFactory {
       AccountGameplayAdmissionLeaseOwner owner,
       AccountOriginalNewBoundGameplayCredentialOwner originalNewCredentialOwner,
       String workloadNamespace) {
+    return createUnregisteredReceiver(owner, originalNewCredentialOwner, workloadNamespace, null);
+  }
+
+  public static AccountGameplayAdmissionLeaseGrpcService createUnregisteredReceiver(
+      AccountGameplayAdmissionLeaseOwner owner,
+      AccountOriginalNewBoundGameplayCredentialOwner originalNewCredentialOwner,
+      String workloadNamespace,
+      AccountAuthorityNotices notices) {
     return new AccountGameplayAdmissionLeaseGrpcService(
         Objects.requireNonNull(owner, "Account gameplay admission lease owner required"),
         Objects.requireNonNull(
             originalNewCredentialOwner, "Account original-new credential owner required"),
-        new AccountGameplayAdmissionLeaseWorkloadGuard(workloadNamespace));
+        new AccountGameplayAdmissionLeaseWorkloadGuard(workloadNamespace),
+        notices);
   }
 
   /** Creates an unstarted TLS server with a finite ceiling and no production registration. */
@@ -60,11 +69,23 @@ public final class AccountGameplayAdmissionLeaseManualFactory {
       AccountGameplayAdmissionLeaseOwner owner,
       AccountOriginalNewBoundGameplayCredentialOwner originalNewCredentialOwner,
       String workloadNamespace) {
+    return createUnregisteredServer(
+        address, keys, trust, owner, originalNewCredentialOwner, workloadNamespace, null);
+  }
+
+  public static Server createUnregisteredServer(
+      String address,
+      KeyManagerFactory keys,
+      TrustManagerFactory trust,
+      AccountGameplayAdmissionLeaseOwner owner,
+      AccountOriginalNewBoundGameplayCredentialOwner originalNewCredentialOwner,
+      String workloadNamespace,
+      AccountAuthorityNotices notices) {
     return server(
         address,
         keys,
         trust,
-        createUnregisteredReceiver(owner, originalNewCredentialOwner, workloadNamespace),
+        createUnregisteredReceiver(owner, originalNewCredentialOwner, workloadNamespace, notices),
         workloadNamespace);
   }
 

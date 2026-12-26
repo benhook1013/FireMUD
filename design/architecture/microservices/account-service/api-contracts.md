@@ -387,9 +387,19 @@ Account answers ACTIVE only when all of the following hold:
 
 A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds, and any failure refuses the entry or fails the recheck; each of Account's SQL statements for the read stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
 
+### Authority change notices
+
+In the `playable-dev` first walk, the same Game Session workload can open `WatchAuthorityChanges` on the admission lease service with an empty request. Account verifies the same namespace and certificate as for a lineage check. Each Account process listens on one dedicated PostgreSQL connection outside the pool.
+
+- `KIND_READY` means the watcher is registered and Account is listening. Account sends it again after each listener reconnect. Game Session then [checks every local admission](../game-session-service/runtime-and-data.md#served-admissions-and-their-recheck).
+- `KIND_CHANGE` carries only the outbox stream key and positive decimal sequence. Account calls `pg_notify` in the transaction that inserts the event. PostgreSQL delivers the notice on commit. A rollback or exact retry delivers nothing.
+- Each process accepts up to 64 watchers. Each stream buffers up to 256 notices. A full buffer ends that stream with `RESOURCE_EXHAUSTED`, and a new watch over the limit gets the same retryable status. Other watchers continue independently.
+
+A notice only prompts a fresh [lineage check](#background-recheck-of-admitted-lineages). Account's reply determines whether an admission still stands.
+
 ### Background recheck of admitted lineages
 
-`CheckOriginalNewGameplayLineages` answers up to 500 of those lineages in one call, for the same caller. Game Session uses it for the [periodic recheck](../../system-architecture-session-behavior.md) of the players it serves, so routine commands never wait for Account. Each lineage is answered ACTIVE, ENDED, or not at all; one that is left out is unknown and must not be treated as either.
+`CheckOriginalNewGameplayLineages` answers up to 500 of those lineages in one call, for the same caller. Game Session uses it for both immediate and periodic [checks of served admissions](../game-session-service/runtime-and-data.md#served-admissions-and-their-recheck). Each lineage is answered ACTIVE, ENDED, or not at all; one that is left out is unknown and must not be treated as either.
 
 Every admission keeps the authority generations and the event positions it was granted on. Generations only rise, and every authority change appends an event in the same transaction. One lock-free SQL statement therefore decides almost every lineage:
 
@@ -456,7 +466,7 @@ Implemented Account-valued REST selectors and response fields use canonical Acco
 | --- | --- | --- |
 | `GET` | `/ping` | Simple health check |
 | `POST` | `/auth/login` | **Current route; partial target behavior.** Authenticate the global platform account and return a `control-ui` token without authoritative tenant selection. Registry-backed issuance and complete scoped-role authority remain target gaps. |
-| `POST` | `/auth/logout` | **Target-state only; not currently routable.** Account applies the per-token logout mutation defined in [JWT and Token Contracts](../../system-architecture-jwt-and-token-contracts.md); other devices and unrelated gameplay bindings remain active. |
+| `POST` | `/auth/logout` | **Browser first walk only.** [Log out this page](#browser-logout) with its player-bootstrap bearer. Control UI logout remains a target. |
 | `POST` | `/auth/logout-all` | **Target-state only; not currently routable.** Account applies the account-wide logout mutation defined in [JWT and Token Contracts](../../system-architecture-jwt-and-token-contracts.md) and emits the local account-security event consumed by gameplay cleanup. |
 | `POST` | `/auth/request-password-reset` | Request account-scoped password reset by normalized email with a neutral known/unknown response |
 | `POST` | `/auth/complete-password-reset` | Complete account-scoped password reset |
@@ -554,9 +564,23 @@ Every tenant-targeted request identifies its tenant in the route or request cont
 
 `/auth/login` and `/auth/player-bootstrap` may share the same underlying credential-verification and abuse-policy implementation, but they are separate authentication products. `/auth/login` establishes a `control-ui` control-plane session for admin/creator surfaces; `/auth/player-bootstrap` establishes only the short-lived `player-bootstrap` gameplay-discovery context. Neither endpoint may substitute one profile for the other.
 
+### Browser Sign-In on the First Walk
+
+With the [browser connection](../spring-cloud-gateway/configuration.md#browser-connection) on, Gateway handles `POST /api/account/auth/player-bootstrap`. It sends the two JSON strings `accountIdentifier` and `secret` and its verified HTTP client address to [`AccountBrowserSignInService/IssuePlayerBootstrap`](../../../../protos/account/v1/browser_sign_in.proto). Only the `playable-dev` Gateway workload can call it over mTLS. Account accepts one nonblank identifier of up to 254 characters, one nonblank secret of 6 to 100 characters and one canonical IP literal. It rejects missing, duplicate, malformed, unspecified or multicast addresses before checking credentials. The request limit is 8 KiB and the response limit is 20 KiB.
+
+Success returns the usual `data` fields `accountId`, `bootstrapToken`, `issuedAt` and `expiresAt`. A refusal carries no token. Gateway returns HTTP 401 for `AUTH_INVALID_CREDENTIALS` or `AUTH_ACCOUNT_LOCKED`, 429 for `AUTH_RETRY_LATER` and 503 for `AUTH_ABUSE_CONTROL_UNAVAILABLE`. An unavailable Account call returns 503 with `AUTH_UNAVAILABLE`. Account refuses direct web sign-ins on both `/auth/player-bootstrap` and `/auth/login` in this mode.
+
 ### Logout Retry and Idempotency
 
-The canonical token refresh, replacement, generation, revocation, fencing, logout, and retry contract is defined in [JWT and Token Contracts](../../system-architecture-jwt-and-token-contracts.md). At this Account boundary, `/auth/logout` and `/auth/logout-all` accept the declared request identity, apply the Account-owned durable registry/authority mutation, and publish the local audit/outbox consequence. Raw JWT values are not exposed in API responses or local evidence. The current legacy Account session-key implementation does not yet provide the target registry-backed retry proof.
+The canonical token refresh, replacement, generation, revocation, fencing, logout, and retry contract is defined in [JWT and Token Contracts](../../system-architecture-jwt-and-token-contracts.md). **Target behavior:** At this Account boundary, `/auth/logout` and `/auth/logout-all` accept the declared request identity, apply the Account-owned durable registry/authority mutation, and publish the local audit/outbox consequence. Raw JWT values are not exposed in API responses or local evidence. The full registry-backed retry contract remains a target; `/auth/logout-all` is not currently routable. **Current behavior:** only the default-off browser first walk implements `/auth/logout` for one player-bootstrap sign-in, recording its own per-token proof as described below; it does not implement control UI or account-wide logout.
+
+### Browser Logout
+
+With the [browser connection](../spring-cloud-gateway/configuration.md#browser-connection) enabled, the page posts to `/api/account/auth/logout` with `Authorization: Bearer <player-bootstrap>` and one `Idempotency-Key` containing a fresh canonical UUID. Keep that key for retries. A new request requires the exact signed, active player-bootstrap session. A missing Redis record alone proves nothing. Only an exact retry can finish a recorded logout without that active session.
+
+Account commits a record for that sign-in under the same Account row lock that orders connect issuance and LOGIN. Both issuance transactions check the sign-in under this lock, including when recovering a response. The record immediately prevents further issuance and LOGIN with any still unexchanged token from this sign-in. Account deletes only this session's Redis key. Other pages' sign-ins and already established games remain independent.
+
+HTTP 202 with `data.ended=false` means logout is pending. The page can now revoke its cookie through Gateway. Account returns HTTP 200 with `data.ended=true` only after the Redis removal is acknowledged and a check under the lock proves no associated connect token remains within its lifetime plus the maximum clock skew. Account retains the proof with the current issuance fence. It revisits up to 16 pending records every five seconds if the page closes. A lost reply or HTTP 503 leaves logout unconfirmed. Repeat the same request as described in [ADR 0031](../../decisions/adr-0031-revocation-safe-session-token-rotation-and-logout.md).
 
 ## Runtime Membership and Entitlement API Consequences
 
@@ -654,12 +678,12 @@ The isolated `POST /billing/hosting/webhook` adapter requires actual HTTPS, one 
 The `/auth/login` REST endpoint and the gRPC `Authenticate` method currently expose structured `shared.v1.ErrorDetail` responses for the authentication failure cases below. Those codes remain Account-local expected credential-decision semantics where the service produces its declared result; the [gRPC owner contract](../../system-architecture-grpc.md#outcome-and-transport-classification) governs failures that prevent producing that result. The current gRPC blanket response shape is implementation drift pending exact classification and proof, and this document does not decide per-RPC status mappings:
 
 - `AUTH_INVALID_CREDENTIALS` - wrong username or unsupported/invalid login secret
-- `AUTH_RETRY_LATER` - a graduated credential-abuse throttle rejected the attempt, or too many password checks are already running; bounded retry metadata is supplied without confirming account existence
+- `AUTH_RETRY_LATER` - a graduated credential-abuse throttle rejected the attempt, or too many password checks are already running; the caller is asked to retry later without confirming account existence
 - `AUTH_ACCOUNT_LOCKED` - an active durable Account security lock denies authentication; its public outcome is disclosed only after sufficient identity proof or through the recovery path. The lock may be entered from verified or high-confidence compromise evidence, explicit Account security policy, or audited operator action; arbitrary failed attempts must not use this as an account-existence oracle
 - `AUTH_ABUSE_CONTROL_UNAVAILABLE` - shared credential-abuse enforcement is unavailable, so new player-facing authentication fails closed and may be retried
 - `AUTH_UNAVAILABLE` - the required authentication authority is unreachable or times out before authentication can complete; reachable stale, regressed, malformed, or mismatched authority evidence is a denial/revocation, not an availability result
 
-On `/auth/login` and `/auth/player-bootstrap`, `AUTH_RETRY_LATER` is HTTP 429 and `AUTH_ABUSE_CONTROL_UNAVAILABLE` is HTTP 503. They carry no retry time yet.
+On `/auth/login` and `/auth/player-bootstrap`, `AUTH_RETRY_LATER` is HTTP 429 and `AUTH_ABUSE_CONTROL_UNAVAILABLE` is HTTP 503. The current HTTP responses carry no `Retry-After` header or retry interval. The current gRPC responses and the translated text-protocol outcomes also carry no retry interval.
 
 The Game Session Service translates Account application errors into the text-protocol namespace: `AUTH_INVALID_CREDENTIALS`, `AUTH_RETRY_LATER`, `AUTH_ACCOUNT_LOCKED`, `AUTH_ABUSE_CONTROL_UNAVAILABLE`, and `AUTH_UNAVAILABLE` become `ERROR INVALID_CREDENTIALS`, `ERROR RETRY_LATER`, `ERROR ACCOUNT_LOCKED`, `ERROR ABUSE_CONTROL_UNAVAILABLE`, and `ERROR AUTH_UNAVAILABLE` respectively. Telnet and WebSocket clients therefore receive stable protocol codes without collapsing distinct retry throttling, abuse-control outage, account-state, and general availability failures.
 

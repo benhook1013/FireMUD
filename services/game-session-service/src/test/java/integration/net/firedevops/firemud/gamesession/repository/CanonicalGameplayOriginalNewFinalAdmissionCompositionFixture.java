@@ -706,6 +706,118 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     return admission;
   }
 
+  /**
+   * Start after the caller retained its intent and disappeared. Only the 5,000 other FINALs are
+   * projections: one indexed PostgreSQL read per unknown outcome and no artificial network delay.
+   * Both orders run the real logout through Redis and terminal commit on the original database.
+   */
+  public long timeRecoveredLogout(boolean bounded) throws Exception {
+    var id = decisionId();
+    var work = new CanonicalGameplayAdmittedTeardownRepository(dsl()).read(id);
+    if (work == null) throw new AssertionError("Expected a retained admission before logout");
+    new CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository(dsl())
+        .prepare(
+            UUID.nameUUIDFromBytes(work.execution().canonicalBytes()),
+            work.candidate(),
+            work.finalSessionSha256(),
+            work.execution(),
+            physicalSession());
+    var released = new java.util.concurrent.atomic.AtomicLong();
+    var owner =
+        teardown(
+            receipt -> {
+              released.set(System.nanoTime());
+              throw new IllegalStateException("Controlled unacknowledged receipt");
+            },
+            CLOCK,
+            true);
+
+    // The selector's connection sees the actual admitted row plus synthetic FINAL coordinates.
+    // Its temporary tables disappear on close. The owners use their own unmodified pool.
+    var db = binding.databaseSettings();
+    try (var connection =
+        new DriverManagerDataSource(db.url(), db.username(), db.password()).getConnection()) {
+      connection.setSchema(dsl().fetchSingle("SELECT current_schema()").get(0, String.class));
+      var selection = DSL.using(connection, SQLDialect.POSTGRES);
+      selection.execute(
+          """
+          CREATE TEMP TABLE game_session_canonical_binding_transition AS
+          SELECT transition_id, created_at, status, admission_lease_kind, candidate_binding_ref,
+                 original_new_capacity_execution_digest, original_new_continuity_expires_at_ms
+          FROM game_session_canonical_binding_transition WHERE transition_id=?
+          UNION ALL
+          SELECT gen_random_uuid(), now(), 'PROVISIONAL', 'NEW_BINDING', NULL, NULL, NULL
+          FROM generate_series(1,5000)
+          """,
+          id);
+      selection.execute(
+          """
+          CREATE TEMP TABLE game_session_original_new_capacity_execution AS
+          SELECT transition_id,'AUTHORIZED' AS status FROM game_session_canonical_binding_transition
+          WHERE status='PROVISIONAL'
+          """);
+      selection.execute(
+          "CREATE UNIQUE INDEX ON game_session_canonical_binding_transition(transition_id)");
+      selection.execute(
+          "CREATE UNIQUE INDEX ON game_session_original_new_capacity_execution(transition_id)");
+      var claims = new CanonicalGameplayAdmittedTeardownRepository(selection);
+      long start = System.nanoTime();
+      if (bounded) {
+        new AdmittedTeardownSweep(
+                duty -> released.get() == 0 ? claims.claim(duty, CLOCK.millis()) : null,
+                (duty, selected) -> {
+                  if (!selected.equals(id))
+                    throw new AssertionError("Expected the admitted logout");
+                  return owner.end(selected) == AdmittedGameplayTeardown.Outcome.ENDED;
+                },
+                Duration.ofSeconds(4))
+            .run();
+      } else {
+        // Previous order: recover every FINAL in pages of 50 before visiting retained intents.
+        UUID after = new UUID(0, 0);
+        int visited = 0;
+        while (true) {
+          var page =
+              selection
+                  .fetch(
+                      """
+                      SELECT t.transition_id FROM game_session_canonical_binding_transition t
+                      JOIN game_session_original_new_capacity_execution e USING (transition_id)
+                      WHERE t.status='PROVISIONAL' AND t.admission_lease_kind='NEW_BINDING'
+                        AND e.status NOT IN ('COMMITTED','CLOSED') AND t.transition_id>?
+                      ORDER BY t.transition_id LIMIT 50
+                      """,
+                      after)
+                  .getValues(0, UUID.class);
+          for (var original : page) {
+            selection.fetchSingle(
+                """
+                SELECT e.status FROM game_session_canonical_binding_transition t
+                JOIN game_session_original_new_capacity_execution e USING (transition_id)
+                WHERE t.transition_id=? AND t.status='PROVISIONAL'
+                """,
+                original);
+            visited++;
+          }
+          if (page.size() < 50) break;
+          after = page.getLast();
+        }
+        if (visited != 5000) throw new AssertionError("Incomplete projection");
+        owner.end(
+            selection
+                .fetchSingle(
+                    """
+                    SELECT i.transition_id FROM game_session_original_new_admitted_logout_intent i
+                    LEFT JOIN game_session_original_new_admitted_teardown d USING (logout_id)
+                    WHERE d.state IS DISTINCT FROM 'RETIRED'
+                    """)
+                .get(0, UUID.class));
+      }
+      if (released.get() == 0) throw new AssertionError("Logout did not release its character");
+      return released.get() - start;
+    }
+  }
+
   /** A separately composed owner stands for a restarted process: it shares no memory. */
   public CanonicalGameplayAdmittedTeardownOwner teardown(
       CanonicalGameplayAdmittedTeardownOwner.ReceiptDelivery account,
