@@ -31,8 +31,13 @@ public final class ItemReads {
         LIMIT 1
       ) p
       CROSS JOIN LATERAL (
-        SELECT * FROM entity_preseeded_actor_assignment_operations
-        WHERE assignment_uuid=p.assignment_uuid AND intent_digest=p.intent_digest
+        SELECT * FROM (
+          -- OFFSET 0 keeps this on the primary key. Without fresh statistics the planner can pick
+          -- the unique name index and read every character in the namespace for each player.
+          SELECT * FROM entity_preseeded_actor_assignment_operations
+          WHERE assignment_uuid=p.assignment_uuid OFFSET 0
+        ) o
+        WHERE intent_digest=p.intent_digest
           AND published_owner_proof_digest=p.published_owner_proof_digest
           AND character_uuid=p.character_uuid AND tenant_uuid=p.tenant_uuid
           AND playable_state_namespace_id=p.playable_state_namespace_id

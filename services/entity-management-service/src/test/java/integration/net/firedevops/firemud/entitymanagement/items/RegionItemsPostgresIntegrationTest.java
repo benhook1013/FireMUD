@@ -836,7 +836,7 @@ class RegionItemsPostgresIntegrationTest {
     var coin = coins.toBuilder().setGameVersionId(next.toString()).build();
     setup.install(tenant, world, next, List.of(renamed, coin), List.of(put(coin, 3)));
     var former = ash;
-    ash = ItemPlayers.assign(characters, tenant, world, next, realm, namespace, 1);
+    ash = ItemPlayers.assign(characters, tenant, world, next, realm, namespace, 3);
     // The fixture makes a new character for each world. Hand over what the old one carried.
     dsl.execute(
         "UPDATE entity_item SET character_id=? WHERE character_id=?",
