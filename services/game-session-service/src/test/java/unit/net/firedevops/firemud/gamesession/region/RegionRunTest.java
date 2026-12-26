@@ -52,7 +52,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
-class RegionRunTest {
+final class RegionRunTest {
   private final RegionCommands db = mock(RegionCommands.class);
   private final RegionCommands.Recovery recovery = mock(RegionCommands.Recovery.class);
   private final RegionSessions sessions = mock(RegionSessions.class);
@@ -481,6 +481,41 @@ class RegionRunTest {
     verify(calls).apply(any(), any(), eq(false));
     verify(recovery).finish(any(), any(), any());
     verify(db).seal(any(), any());
+  }
+
+  @Test
+  void shutdownDuringAcquisitionWithdrawsTheLateGrantBeforeInstall() {
+    var run = new RegionRun(new Target(REGION, 1, Optional.empty(), 250), services, 0);
+    doAnswer(
+            i -> {
+              run.retire();
+              return Optional.of(lease);
+            })
+        .when(leases)
+        .acquire(any(), anyLong(), anyLong());
+    run.run();
+    assertThat(run.lost()).isTrue();
+    verify(lease).retire();
+    verify(recovery, never()).install(any(), any(), anyString());
+  }
+
+  @Test
+  void renewalLossDuringActivationCannotPublishToPlay() {
+    var run = new RegionRun(new Target(REGION, 1, Optional.empty(), 250), services, 0);
+    run.run();
+    assertThat(run.phase).isEqualTo(Phase.HOLDERS);
+    when(lease.renew()).thenReturn(false);
+    doAnswer(
+            i -> {
+              run.renew();
+              return true;
+            })
+        .when(recovery)
+        .activate(any(), any());
+    run.run();
+    assertThat(run.lost()).isTrue();
+    verify(lease).retire();
+    verify(lease, never()).activated(any());
   }
 
   @Test

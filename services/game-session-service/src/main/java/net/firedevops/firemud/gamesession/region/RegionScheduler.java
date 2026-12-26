@@ -194,9 +194,13 @@ public final class RegionScheduler implements AutoCloseable {
               .filter(slot -> !slot.busy && slot.run.phase == Phase.DUE && now - slot.run.due >= 0)
               .toList();
       var group = due.stream().filter(slot -> !slot.run.isolated).limit(GROUP_SIZE).toList();
-      if (!group.isEmpty()) selection.pick(group);
-      for (var slot : due) {
-        if (slot.run.isolated && selection.available()) selection.pick(List.of(slot));
+      // Partition before submitting. A fast group can mark its slots isolated while this
+      // pulse is still running. The scheduler must never read a busy slot's tick state.
+      var retries = due.stream().filter(slot -> slot.run.isolated).toList();
+      if (!group.isEmpty() && selection.available()) submit(selection, group, false, true);
+      for (var slot : retries) {
+        if (!selection.available()) break;
+        submit(selection, List.of(slot), false, true);
       }
     } catch (RuntimeException failure) {
       LOG.error("Failed to schedule region work", failure);
@@ -216,6 +220,8 @@ public final class RegionScheduler implements AutoCloseable {
 
   private record World(String tenant, String instance) {}
 
+  // All slot flags and pool accounting are guarded by the scheduler monitor. Submission
+  // publishes a slot to its worker. Completion publishes the worker's changes to the clock.
   private static final class Slot {
     final RegionRun run;
     final World world;
@@ -266,51 +272,54 @@ public final class RegionScheduler implements AutoCloseable {
           }
         }
         if (next == null) return;
-        submit(List.of(next), renewal, false);
+        submit(this, List.of(next), renewal, false);
       }
     }
+  }
 
-    void pick(List<Slot> group) {
-      if (available()) submit(group, false, true);
+  private synchronized void submit(Pool pool, List<Slot> slots, boolean renewal, boolean picking) {
+    var first = slots.getFirst();
+    for (var slot : slots) {
+      if (renewal ? slot.renewing : slot.busy)
+        throw new IllegalStateException("Duplicate region dispatch");
     }
+    pool.active++;
+    if (!picking) {
+      pool.lastServed.put(first.world, ++pool.sequence);
+      pool.running.merge(first.world, 1, Integer::sum);
+    }
+    for (var slot : slots) {
+      if (renewal) slot.renewing = true;
+      else slot.busy = true;
+    }
+    pool.workers.execute(() -> {
+      try {
+        if (picking) RegionRun.select(slots.stream().map(s -> s.run).toList());
+        else if (renewal) first.run.renew();
+        else first.run.run();
+      } catch (RuntimeException failure) {
+        slots.forEach(s -> s.run.retire());
+        LOG.error("Unexpected region worker failure", failure);
+      } finally {
+        complete(pool, slots, renewal, picking);
+      }
+    });
+  }
 
-    private void submit(List<Slot> slots, boolean renewal, boolean picking) {
-      var first = slots.getFirst();
-      active++;
-      if (!picking) {
-        lastServed.put(first.world, ++sequence);
-        running.merge(first.world, 1, Integer::sum);
-      }
-      for (var slot : slots) {
-        if (renewal) slot.renewing = true;
-        else slot.busy = true;
-      }
-      workers.execute(() -> {
-        try {
-          if (picking) RegionRun.select(slots.stream().map(s -> s.run).toList());
-          else if (renewal) first.run.renew();
-          else first.run.run();
-        } catch (RuntimeException failure) {
-          slots.forEach(s -> s.run.retire());
-          LOG.error("Unexpected region worker failure", failure);
-        } finally {
-          synchronized (RegionScheduler.this) {
-            active--;
-            if (!picking)
-              running.compute(first.world, (world, count) -> count == 1 ? null : count - 1);
-            for (var slot : slots) {
-              if (renewal) slot.renewing = false;
-              else {
-                slot.busy = false;
-                if (slot.run.finished) {
-                  slot.run.finished = false;
-                  resultsAvailable();
-                }
-              }
-            }
-          }
+  private synchronized void complete(
+      Pool pool, List<Slot> slots, boolean renewal, boolean picking) {
+    pool.active--;
+    if (!picking)
+      pool.running.compute(slots.getFirst().world, (world, count) -> count == 1 ? null : count - 1);
+    for (var slot : slots) {
+      if (renewal) slot.renewing = false;
+      else {
+        slot.busy = false;
+        if (slot.run.finished) {
+          slot.run.finished = false;
+          resultsAvailable();
         }
-      });
+      }
     }
   }
 }

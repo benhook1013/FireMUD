@@ -121,6 +121,40 @@ class RegionSchedulerTest {
   }
 
   @Test
+  void skippedLockCannotDispatchTwiceDuringTheSamePulseOrWhileBusy() throws Exception {
+    var callsStarted = new AtomicInteger();
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    when(db.pickOrAdvance(any(), any()))
+        .thenAnswer(i -> {
+          callsStarted.incrementAndGet();
+          entered.countDown();
+          assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+          return java.util.Map.of();
+        });
+    try (var scheduler = clock(250)) {
+      scheduler.reconcile(List.of(target(REGION, 250)));
+      pulseUntil(scheduler, () -> entered.getCount() == 0);
+      try {
+        for (int i = 0; i < 50; i++) scheduler.pulse();
+        assertThat(callsStarted.get()).isOne();
+      } finally {
+        release.countDown();
+      }
+      // Only a later pulse can admit the skipped turn for its isolated retry.
+      when(lease.renew()).thenReturn(true);
+      pulseUntil(
+          scheduler,
+          () -> {
+            if (callsStarted.get() >= 2) return true;
+            time.addAndGet(TimeUnit.MILLISECONDS.toNanos(4));
+            return false;
+          });
+      assertThat(callsStarted.get()).isEqualTo(2);
+    }
+  }
+
+  @Test
   void blockedWorldCannotUseAnotherWorldSlotOrBlockParallelRenewals() throws Exception {
     var other = REGION.toBuilder().setGameInstanceId(UUID.randomUUID().toString()).build();
     var same = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();
@@ -150,7 +184,7 @@ class RegionSchedulerTest {
         .thenAnswer(i -> {
           blocked.incrementAndGet();
           occupied.countDown();
-          release.await(10, TimeUnit.SECONDS);
+          assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
           throw new IllegalStateException("unavailable");
         });
     try (var scheduler = clock(100)) {

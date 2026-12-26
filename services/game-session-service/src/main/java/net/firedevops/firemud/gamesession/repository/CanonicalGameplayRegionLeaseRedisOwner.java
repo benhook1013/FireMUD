@@ -628,11 +628,11 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     requireNoAmbientTransaction();
     if (handoffDeadline == null || handoffDeadline.isExpiredIncludingWallCutoff(handoffClock))
       throw unavailable();
-    if (!grant.borrowed) {
+    if (grant.lender == null) {
       renew(grant, leaseTtl);
       return;
     }
-    long ttl = Math.max(ttlMillis(leaseTtl), grant.recipient.transferTtl(grant));
+    long ttl = Math.max(ttlMillis(leaseTtl), grant.lender.transferTtl(grant));
     if (execute(
             CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID,
             CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_PATH,
@@ -2069,10 +2069,12 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     private final String ownerInstanceId;
     private final String key;
 
+    // A scheduler loan has fixed custody for its entire lifetime. A PLAY grant may
+    // instead transfer once. All three mutable handoff fields use this grant's monitor.
+    private final RegionalLeaseOwner lender;
     private int renewing;
     private boolean relinquished;
     private RegionalLeaseOwner recipient;
-    private boolean borrowed;
 
     static LeaseGrant fromScheduler(
         CanonicalGameplayRegionRuntimeStatusRepository.Source source,
@@ -2080,13 +2082,13 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         RuntimeIdentity identity,
         RegionalLeaseOwner owner,
         String token) {
-      var grant =
-          new LeaseGrant(
-              source, epoch, token, requireOwnerService(identity), requireOwnerInstance(identity));
-      grant.recipient = Objects.requireNonNull(owner);
-      grant.borrowed = true;
-      grant.relinquished = true;
-      return grant;
+      return new LeaseGrant(
+          source,
+          epoch,
+          token,
+          requireOwnerService(identity),
+          requireOwnerInstance(identity),
+          Objects.requireNonNull(owner));
     }
 
     long regionEpoch() {
@@ -2094,7 +2096,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     }
 
     private synchronized boolean beginRenewal() {
-      if (relinquished) return false;
+      if (lender != null || relinquished) return false;
       renewing++;
       return true;
     }
@@ -2106,8 +2108,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     /** Relinquish before publishing. A crash in between leaves the key to expire. */
     synchronized void handoffTo(RegionalLeaseOwner owner) {
       Objects.requireNonNull(owner);
-      if (recipient == owner) return;
-      if (relinquished || renewing != 0) throw unavailable();
+      if (lender == owner || recipient == owner) return;
+      if (lender != null || relinquished || renewing != 0) throw unavailable();
       relinquished = true;
       owner.accept(
           source.tenantId(), source.gameInstanceId(), source.regionId(), regionEpoch, token);
@@ -2120,6 +2122,17 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         String token,
         String ownerService,
         String ownerInstanceId) {
+      this(source, regionEpoch, token, ownerService, ownerInstanceId, null);
+    }
+
+    private LeaseGrant(
+        CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+        long regionEpoch,
+        String token,
+        String ownerService,
+        String ownerInstanceId,
+        RegionalLeaseOwner lender) {
+      this.lender = lender;
       this.source = Objects.requireNonNull(source, "source");
       this.regionEpoch = regionEpoch;
       this.token = Objects.requireNonNull(token, "token");
