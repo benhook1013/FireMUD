@@ -38,16 +38,21 @@ interface RealmRow {
 /** Holds the sign-in in memory only, until `end`. */
 export class PlaySession {
   readonly #token: string;
-  readonly #expiresAt: number;
+  readonly #earliestExpiry: number;
+  readonly #cookieDeadline: number;
   readonly #ended = new AbortController();
   #connectRequestId?: string;
 
-  private constructor(token: string, expiresAt: number) {
-    this.#expiresAt = expiresAt;
+  private constructor(token: string, sentAt: number, lifetime: number) {
     this.#token = token;
+    // Account issued the sign-in between send and receipt. Stop using it at the
+    // earliest possible expiry, but allow for the latest when waiting out cookies.
+    this.#earliestExpiry = sentAt + lifetime;
+    this.#cookieDeadline = Date.now() + lifetime + COOKIE_WINDOW_MS;
   }
 
   static async signIn(email: string, password: string): Promise<PlaySession> {
+    const sentAt = Date.now();
     const answer = await call<{
       bootstrapToken: string;
       expiresAt: string;
@@ -56,21 +61,16 @@ export class PlaySession {
       method: 'POST',
       body: { accountIdentifier: email, secret: password },
     });
-    const expiresAt = Date.parse(answer.expiresAt);
-    const issuedAt = Date.parse(answer.issuedAt);
+    const lifetime = Date.parse(answer.expiresAt) - Date.parse(answer.issuedAt);
     if (
       typeof answer.bootstrapToken !== 'string' ||
       !answer.bootstrapToken ||
-      !Number.isFinite(expiresAt)
+      !Number.isFinite(lifetime) ||
+      lifetime <= 0
     ) {
       throw new PlayError('UNREACHABLE');
     }
-    // Start a server-reported lifetime at receipt so a fast browser clock cannot shorten it.
-    const deadline =
-      Number.isFinite(issuedAt) && issuedAt < expiresAt
-        ? Date.now() + (expiresAt - issuedAt)
-        : expiresAt;
-    return new PlaySession(answer.bootstrapToken, deadline);
+    return new PlaySession(answer.bootstrapToken, sentAt, lifetime);
   }
 
   /** Stops every open call and refuses new ones, so a late answer cannot replace the cookie. */
@@ -84,7 +84,8 @@ export class PlaySession {
     const requestId = crypto.randomUUID();
     const proof = this.#connectRequestId ?? requestId;
     let bearer: string | undefined = this.#token;
-    const expiresAt = this.#expiresAt;
+    const expiresAt = this.#earliestExpiry;
+    const cookieDeadline = this.#cookieDeadline;
     let pending = false;
     let waitUntil = 0;
     let cleared = false;
@@ -95,7 +96,7 @@ export class PlaySession {
         // A pending operation can still be confirmed by its exact retry after expiry.
         if (bearer && !pending && Date.now() >= expiresAt) {
           bearer = undefined;
-          waitUntil = expiresAt + COOKIE_WINDOW_MS;
+          waitUntil = cookieDeadline;
         }
         if (bearer) {
           try {
@@ -112,13 +113,12 @@ export class PlaySession {
           } catch (error) {
             if (
               !(error instanceof PlayError) ||
-              error.code !== 'LOGOUT_REFUSED' ||
-              Date.now() < expiresAt
+              error.code !== 'LOGOUT_REFUSED'
             )
               throw error;
-            // The bootstrap expired in flight. Only a last connect cookie can still be live.
+            // Account can refuse this sign-in before our clock reaches expiry.
             bearer = undefined;
-            waitUntil = expiresAt + COOKIE_WINDOW_MS;
+            waitUntil = cookieDeadline;
           }
         }
         if (!cleared) {

@@ -552,15 +552,42 @@ it('handles a 401 when the sign-in expires during logout', async () => {
   }
 });
 
-it('offers a fresh sign-in instead of retrying an unrelated 401 forever', async () => {
+it('counts sign-in from send but waits out a cookie even with a delayed reply', async () => {
+  vi.useFakeTimers();
+  try {
+    const release = hold('/player-bootstrap');
+    signIn();
+    await vi.advanceTimersByTimeAsync(1500);
+    release();
+    await vi.advanceTimersByTimeAsync(1);
+    FakeSocket.all[0].accept();
+    await vi.advanceTimersByTimeAsync(299_000);
+    find('sign-out').click();
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(calls.some((c) => c.path === '/logout')).toBe(false);
+    expect(calls.at(-1)!.path).toBe('/ws/game/connect-token/revoke');
+    expect(status()).toBe('Logging out…');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(status()).toBe('Logged out.');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('revokes the cookie and waits out a 401 before local expiry', async () => {
   await play();
   answers['/logout'] = { refuse: 'CONNECT_CONTEXT_INVALID', status: 401 };
-  find('sign-out').click();
-  await vi.waitFor(() =>
-    expect(status()).toBe('Could not confirm logout. Sign in again.')
-  );
-  expect(find('sign-out').hidden).toBe(true);
-  expect(find('sign-in').hidden).toBe(false);
-  signIn();
-  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(2));
+  vi.useFakeTimers();
+  try {
+    find('sign-out').click();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(calls.at(-1)!.path).toBe('/ws/game/connect-token/revoke');
+    await vi.advanceTimersByTimeAsync(333_000);
+    expect(status()).toBe('Logging out…');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(status()).toBe('Logged out.');
+    expect(calls.filter((c) => c.path === '/logout')).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });
