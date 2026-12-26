@@ -85,6 +85,15 @@ class AccountDevFirstWalkAssignmentOwnerTest {
   }
 
   @Test
+  void theCreatorCannotReceiveTheCharacter() throws Exception {
+    when(operator.findFirstWalkAssignment(operation)).thenReturn(Optional.empty());
+    asOperator(() ->
+        assertThatThrownBy(() -> prepare(birth.request().action().actorAccountId()))
+            .isInstanceOf(AccountDevOperatorAuthority.PlayerNotEligible.class));
+    verifyNoInteractions(published);
+  }
+
+  @Test
   void aNewOrderStillNeedsTheOpenRealm() throws Exception {
     when(operator.findFirstWalkAssignment(operation)).thenReturn(Optional.empty());
     when(published.listVisiblePublicProductionAdmissionTargets(any()))

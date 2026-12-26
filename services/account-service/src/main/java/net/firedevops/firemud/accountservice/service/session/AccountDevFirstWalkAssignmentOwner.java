@@ -70,6 +70,10 @@ final class AccountDevFirstWalkAssignmentOwner {
     var tenant = birth.target().canonicalTenantId();
     var version = birth.target().canonicalVersionId();
     var retained = operator.findFirstWalkAssignment(operation);
+    // The creator orders the character for somebody else, even after joining their own world.
+    if (player.equals(original.actorAccountId())) {
+      throw new AccountDevOperatorAuthority.PlayerNotEligible();
+    }
     if (retained.isEmpty()) operator.requireEligiblePlayer(tenant, player);
     UUID assignment = stable(birth, player, operation, "assignment");
     if (operation.equals(original.operatorOperationId())
