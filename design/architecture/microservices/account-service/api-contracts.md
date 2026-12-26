@@ -387,6 +387,17 @@ Account answers ACTIVE only when all of the following hold:
 
 A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds and refuses the live use on any failure; each of Account's SQL statements for the read stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
 
+### Background recheck of admitted lineages
+
+`CheckOriginalNewGameplayLineages` answers up to 500 of those lineages in one call, for the same caller. Game Session uses it for the [periodic recheck](../../system-architecture-session-behavior.md) of the players it serves, so routine commands never wait for Account. Each lineage is answered ACTIVE, ENDED, or not at all; one that is left out is unknown and must not be treated as either.
+
+Every admission keeps the authority generations and the event positions it was granted on. Generations only rise, and every authority change appends an event in the same transaction. One lock-free SQL statement therefore decides almost every lineage:
+
+- ACTIVE when its token fence is ACTIVE, no account-wide security change is waiting, and its issuance fence, all four generations (issuer, account, tenant, membership) and all four event positions are where they were
+- ENDED when a generation or the issuance fence has moved on, its token was revoked, an account security change is waiting, its time is over, or it is not the exact confirmed lineage
+
+A lineage that is neither, because an event was appended without a new generation, gets the exact single read above while the caller still waits. The recheck reads Account's own records and not the Coordination Redis registry: a revocation is recorded in SQL first, and a lost registry record proves nothing about authority.
+
 ### Operator Authorization References
 
 StartSession response recovery preserves the raw `firemud/account-response-envelope/aad/v1` grammar and authenticates the canonical authority-evidence bytes directly; no digest replaces those bytes. The authority bundle is bounded at 128 KiB, the complete canonical binding and exact response plaintext at 144 KiB each, and the AES-GCM envelope by that plaintext maximum plus its bounded header and tag. Repository and PostgreSQL storage allow at most 160 KiB. Forward migration [V126.3](../../../../services/account-service/src/main/resources/db/migration/V126.3__start_session_response_envelope_bounds.sql) replaces only the envelope-size guard and leaves retained ciphertext and the existing immutable/erasure rules intact.

@@ -10,10 +10,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import net.firedevops.firemud.account.v1.AbortGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionAbortResolutionEvidence;
@@ -21,6 +24,8 @@ import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseResponse;
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseState;
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionOriginalAckReceiptEvidence;
 import net.firedevops.firemud.account.v1.AcquireGameplayAdmissionLeaseRequest;
+import net.firedevops.firemud.account.v1.CheckOriginalNewGameplayLineagesRequest;
+import net.firedevops.firemud.account.v1.CheckOriginalNewGameplayLineagesResponse;
 import net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequest;
 import net.firedevops.firemud.account.v1.FinalizeGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.IssueOriginalNewGameplayCredentialRequest;
@@ -72,6 +77,9 @@ public final class AccountGameplayAdmissionLeaseGrpcCodec {
           + 16 * 1024;
 
   public static final int MAX_LINEAGE_WIRE_BYTES = 1024;
+  public static final int MAX_LINEAGES_PER_CHECK = 500;
+  public static final int MAX_LINEAGE_CHECK_WIRE_BYTES =
+      MAX_LINEAGES_PER_CHECK * MAX_LINEAGE_WIRE_BYTES;
   private static final int SCHEMA_VERSION = 1;
   private static final BigInteger UINT64_MAX =
       BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
@@ -1095,6 +1103,102 @@ public final class AccountGameplayAdmissionLeaseGrpcCodec {
     if (!requested.equals(
         fromWireLineage(one(response.getLineageList(), "lineageResponse.lineage")))) {
       throw invalid("Lineage response differs from the exact requested lineage");
+    }
+  }
+
+  /**
+   * Account's answer for one batch of admitted lineages. A requested lineage in neither set is
+   * unknown: Account did not confirm it, and did not say it ended.
+   */
+  public record LineageCheck(Set<OriginalNewLineage> active, Set<OriginalNewLineage> ended) {
+    public LineageCheck {
+      active = Set.copyOf(active);
+      ended = Set.copyOf(ended);
+      if (!Collections.disjoint(active, ended)) {
+        throw invalid("A lineage cannot be both active and ended");
+      }
+    }
+
+    @Override
+    public String toString() {
+      return "LineageCheck[active=" + active.size() + ", ended=" + ended.size() + "]";
+    }
+  }
+
+  public static CheckOriginalNewGameplayLineagesRequest toLineageCheckRequest(
+      List<OriginalNewLineage> lineages) {
+    requireLineageBatch(lineages);
+    var request =
+        CheckOriginalNewGameplayLineagesRequest.newBuilder().addSchemaVersion(SCHEMA_VERSION);
+    lineages.forEach(lineage -> request.addLineage(toWireLineage(lineage)));
+    return request.build();
+  }
+
+  public static List<OriginalNewLineage> parseLineageCheckRequest(
+      CheckOriginalNewGameplayLineagesRequest request) {
+    Objects.requireNonNull(request, "request");
+    requireWireSize(
+        request.getSerializedSize(), MAX_LINEAGE_CHECK_WIRE_BYTES, "lineage check request");
+    requireNoUnknownFields(request.getUnknownFields().asMap().isEmpty(), "lineage check request");
+    requireSchema(one(request.getSchemaVersionList(), "lineageCheck.schemaVersion"));
+    if (request.getLineageCount() > MAX_LINEAGES_PER_CHECK) {
+      throw invalid("Too many lineages in one check");
+    }
+    List<OriginalNewLineage> lineages =
+        request.getLineageList().stream()
+            .map(AccountGameplayAdmissionLeaseGrpcCodec::fromWireLineage)
+            .toList();
+    requireLineageBatch(lineages);
+    return lineages;
+  }
+
+  public static CheckOriginalNewGameplayLineagesResponse toLineageCheckResponse(
+      List<OriginalNewLineage> requested, LineageCheck check) {
+    requireLineageBatch(requested);
+    Objects.requireNonNull(check, "check");
+    var response =
+        CheckOriginalNewGameplayLineagesResponse.newBuilder().addSchemaVersion(SCHEMA_VERSION);
+    for (int position = 0; position < requested.size(); position++) {
+      if (check.active().contains(requested.get(position))) response.addActivePosition(position);
+      if (check.ended().contains(requested.get(position))) response.addEndedPosition(position);
+    }
+    if (response.getActivePositionCount() + response.getEndedPositionCount()
+        != check.active().size() + check.ended().size()) {
+      throw invalid("Lineage check answers a lineage that was not requested");
+    }
+    return response.build();
+  }
+
+  public static LineageCheck parseLineageCheckResponse(
+      List<OriginalNewLineage> requested, CheckOriginalNewGameplayLineagesResponse response) {
+    requireLineageBatch(requested);
+    Objects.requireNonNull(response, "response");
+    requireWireSize(
+        response.getSerializedSize(), MAX_LINEAGE_CHECK_WIRE_BYTES, "lineage check response");
+    requireNoUnknownFields(response.getUnknownFields().asMap().isEmpty(), "lineage check response");
+    requireSchema(one(response.getSchemaVersionList(), "lineageCheckResponse.schemaVersion"));
+    return new LineageCheck(
+        atPositions(requested, response.getActivePositionList()),
+        atPositions(requested, response.getEndedPositionList()));
+  }
+
+  private static Set<OriginalNewLineage> atPositions(
+      List<OriginalNewLineage> requested, List<Integer> positions) {
+    Set<OriginalNewLineage> answered = new HashSet<>();
+    for (int position : positions) {
+      if (position < 0 || position >= requested.size() || !answered.add(requested.get(position))) {
+        throw invalid("Lineage check answers an unknown or repeated position");
+      }
+    }
+    return answered;
+  }
+
+  private static void requireLineageBatch(List<OriginalNewLineage> lineages) {
+    Objects.requireNonNull(lineages, "lineages");
+    if (lineages.isEmpty()
+        || lineages.size() > MAX_LINEAGES_PER_CHECK
+        || new HashSet<>(lineages).size() != lineages.size()) {
+      throw invalid("A lineage check takes 1 to " + MAX_LINEAGES_PER_CHECK + " distinct lineages");
     }
   }
 

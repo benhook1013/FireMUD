@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-No complete producer/consumer, monotonic issuer/membership versions, authority-generation workflow, bounded active-session index, or hard-cutoff proof exists. Current code principally rechecks membership and a limited entitlement response at `PLAY`; authority, grant, and billing changes do not revoke already-connected sessions.
+No complete producer/consumer, monotonic issuer/membership versions, authority-generation workflow, bounded active-session index, or hard-cutoff proof exists. Current code principally rechecks membership and a limited entitlement response at `PLAY`; no authority event reaches Game Session. The default-off first-walk composition finds a changed authority through its [background recheck](../microservices/game-session-service/runtime-and-data.md#served-admissions-and-their-recheck) and then ends the connected session.
 
 ## Decision Record
 
