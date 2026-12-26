@@ -234,14 +234,42 @@ class RegionSchedulerTest {
       order.verify(recovery).end(address, EndReason.ENDED_BY_ACCOUNT);
       scheduler.deliver();
       scheduler.drain();
-      verify(recovery, never()).acknowledgeNotice(any());
+      verify(recovery, never()).acknowledgeNotices(any());
       verify(recovery, never()).acknowledgeTeardown(any());
     }
     try (var restarted = clock(250)) {
       restarted.deliver();
       restarted.drain();
-      verify(recovery).acknowledgeNotice("notice");
+      verify(recovery).acknowledgeNotices(List.of("notice"));
       verify(recovery).acknowledgeTeardown(address);
+    }
+  }
+
+  @Test
+  void independentTeardownsRunTogether() throws Exception {
+    var holder =
+        CommandHolder.newBuilder()
+            .setSessionId(NORTH.getPlayer().getSessionId())
+            .setBindingGeneration("1")
+            .setFrontEndGeneration(3)
+            .build();
+    var first = new Address(REGION, "front", holder);
+    var second = new Address(REGION, "front", holder.toBuilder().setFrontEndGeneration(4).build());
+    var both = new CountDownLatch(2);
+    when(recovery.drained()).thenReturn(List.of(first, second));
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              both.countDown();
+              if (!both.await(2, TimeUnit.SECONDS))
+                throw new IllegalStateException("Serialized teardown");
+              return null;
+            })
+        .when(sessions)
+        .teardown(any());
+    try (var scheduler = clock(250)) {
+      scheduler.drain();
+      verify(recovery).acknowledgeTeardown(first);
+      verify(recovery).acknowledgeTeardown(second);
     }
   }
 
@@ -257,13 +285,16 @@ class RegionSchedulerTest {
             Optional.empty(),
             Optional.empty());
     var notice = new Notice("notice", RecipientKind.SERVICE, "producer", List.of(result));
-    when(recovery.pending(anyInt())).thenReturn(List.of(notice));
+    var second = new Notice("other", RecipientKind.SERVICE, "producer", List.of(result));
+    var pending = new Notice("pending", RecipientKind.SERVICE, "producer", List.of(result));
+    when(recovery.pending(anyInt())).thenReturn(List.of(notice, second, pending));
     when(sessions.deliver(notice)).thenReturn(false, true);
+    when(sessions.deliver(second)).thenReturn(false, true);
     try (var scheduler = clock(250)) {
       scheduler.deliver();
-      verify(recovery, never()).acknowledgeNotice(any());
+      verify(recovery, never()).acknowledgeNotices(any());
       scheduler.deliver();
-      verify(recovery).acknowledgeNotice("notice");
+      verify(recovery).acknowledgeNotices(List.of("notice", "other"));
     }
   }
 

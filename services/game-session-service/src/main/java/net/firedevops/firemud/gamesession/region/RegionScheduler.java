@@ -35,6 +35,8 @@ public final class RegionScheduler implements AutoCloseable {
   private final ScheduledExecutorService discovery =
       Executors.newSingleThreadScheduledExecutor(
           Thread.ofPlatform().daemon().name("region-discovery").factory());
+  private final ExecutorService endings =
+      Executors.newFixedThreadPool(4, Thread.ofVirtual().name("region-end-", 0).factory());
   private final ScheduledExecutorService teardown =
       Executors.newSingleThreadScheduledExecutor(
           Thread.ofPlatform().daemon().name("region-teardown").factory());
@@ -101,29 +103,37 @@ public final class RegionScheduler implements AutoCloseable {
 
   void deliver() {
     try {
+      var confirmed = new ArrayList<String>();
       for (var notice : services.recovery().pending(GROUP_SIZE)) {
         try {
-          if (services.sessions().deliver(notice))
-            services.recovery().acknowledgeNotice(notice.id());
+          if (services.sessions().deliver(notice)) confirmed.add(notice.id());
         } catch (RuntimeException unavailable) {
           LOG.warn("Will retry delivery of committed results");
         }
       }
+      if (!confirmed.isEmpty()) services.recovery().acknowledgeNotices(List.copyOf(confirmed));
     } catch (RuntimeException unavailable) {
-      LOG.warn("Will retry pending notice lookup");
+      LOG.warn("Will retry pending notice lookup or acknowledgement");
     }
   }
 
   void drain() {
     try {
+      var tasks = new ArrayList<java.util.concurrent.Callable<Void>>();
       for (var address : services.recovery().drained()) {
-        try {
-          services.sessions().teardown(address);
-          services.recovery().acknowledgeTeardown(address);
-        } catch (RuntimeException unavailable) {
-          LOG.warn("Will retry session teardown");
-        }
+        tasks.add(() -> {
+          try {
+            services.sessions().teardown(address);
+            services.recovery().acknowledgeTeardown(address);
+          } catch (RuntimeException unavailable) {
+            LOG.warn("Will retry session teardown");
+          }
+          return null;
+        });
       }
+      endings.invokeAll(tasks);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
     } catch (RuntimeException unavailable) {
       LOG.warn("Will retry drained-session lookup");
     }
@@ -214,6 +224,7 @@ public final class RegionScheduler implements AutoCloseable {
     clock.shutdownNow();
     discovery.shutdownNow();
     teardown.shutdownNow();
+    endings.shutdownNow();
     delivery.shutdownNow();
     for (var pool : List.of(actions, recovery, renewals, selection)) pool.workers.shutdownNow();
   }

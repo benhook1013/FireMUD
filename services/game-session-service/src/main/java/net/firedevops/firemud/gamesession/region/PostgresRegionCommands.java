@@ -344,8 +344,14 @@ public final class PostgresRegionCommands
   }
 
   @Override
-  public void acknowledgeNotice(String id) {
-    transaction(db, tx -> tx.execute("delete from gs_tick_notice where notice_id=?::uuid", id));
+  public void acknowledgeNotices(List<String> ids) {
+    if (ids.isEmpty()) return;
+    var confirmed = ids.stream().map(java.util.UUID::fromString).toArray(java.util.UUID[]::new);
+    transaction(
+        db,
+        tx ->
+            tx.execute(
+                "delete from gs_tick_notice where notice_id=any(?::uuid[])", (Object) confirmed));
   }
 
   /** The actor survives a session; only the binding's sequence is reset on replacement. */

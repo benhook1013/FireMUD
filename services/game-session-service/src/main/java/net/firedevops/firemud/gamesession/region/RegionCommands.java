@@ -115,7 +115,7 @@ public interface RegionCommands {
     /** The only source of addressed replies, including after restart. */
     Collection<Notice> pending(int limit);
 
-    void acknowledgeNotice(String id);
+    void acknowledgeNotices(List<String> ids);
 
     /** Drop waiting work only. Queue teardown durably when this generation has no sealed work. */
     void end(Address address, EndReason reason);

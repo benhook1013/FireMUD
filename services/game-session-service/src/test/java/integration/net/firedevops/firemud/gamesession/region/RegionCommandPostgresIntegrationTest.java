@@ -237,7 +237,7 @@ class RegionCommandPostgresIntegrationTest {
     assertThat(store.pending(10)).hasSize(1);
     var notice = store.pending(1).iterator().next();
     assertThat(notice.results()).hasSize(n).allMatch(r -> r.room().orElseThrow() == 102);
-    store.acknowledgeNotice(notice.id());
+    store.acknowledgeNotices(List.of(notice.id()));
     return List.of(intake, sealing, finishing);
   }
 
@@ -625,7 +625,7 @@ class RegionCommandPostgresIntegrationTest {
     assertThat(notice.recipientKind()).isEqualTo(RegionCommands.RecipientKind.SERVICE);
     assertThat(notice.recipient()).isEqualTo("automation-scripting-service");
     assertThat(notice.results().getFirst().address()).isEmpty();
-    store.acknowledgeNotice(notice.id());
+    store.acknowledgeNotices(List.of(notice.id()));
     assertThat(store.pending(1)).isEmpty();
     assertThat(save(c).decision()).isEqualTo(Admission.NOT_OWNER);
   }
