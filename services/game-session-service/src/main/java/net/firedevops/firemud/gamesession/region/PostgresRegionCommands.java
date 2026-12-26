@@ -97,7 +97,8 @@ public final class PostgresRegionCommands
                       target.region(),
                       open ? number(row, "region_epoch") : target.epoch(),
                       Optional.of(owner(row)),
-                      open ? row.get("tick_interval_ms", Integer.class) : target.intervalMs()));
+                      open ? row.get("tick_interval_ms", Integer.class) : target.intervalMs(),
+                      "CLOSING".equals(text(row, "state"))));
             }
           }
           return List.copyOf(result);
@@ -113,6 +114,7 @@ public final class PostgresRegionCommands
             && target.epoch() == installing.getRegionEpoch()
             && target.intervalMs() > 0
             && correlation.matches("[a-f0-9]{64}"));
+    if (target.prior().isPresent()) closeToIntake(target, installing);
     return transaction(
         db,
         tx -> {
@@ -133,20 +135,14 @@ public final class PostgresRegionCommands
                 correlation,
                 target.intervalMs());
           }
-          var row = lock(tx, scope);
-          var current = owner(row);
-          require(!List.of("STALLED", "PAUSED").contains(text(row, "state")));
-          boolean newEpoch = current.getRegionEpoch() != target.epoch();
-          require(newEpoch || number(row, "tick_interval_ms") == target.intervalMs());
-          if (current.equals(installing)) {
+          var row = lockForOwnerChange(tx, scope);
+          boolean newEpoch = number(row, "region_epoch") != target.epoch();
+          requireInstallable(row, target, installing);
+          if (owner(row).equals(installing)) {
             require(
                 server.equals(text(row, "owner_server"))
                     && correlation.equals(text(row, "lease_token_correlation")));
           } else {
-            require(
-                target.prior().filter(current::equals).isPresent()
-                    && CommandTransitions.installsSuccessor(
-                        current, installing, row.get("open_batch_id") != null));
             if (newEpoch) resetEpoch(tx, scope, target.epoch());
             require(
                 tx.execute(
@@ -169,6 +165,42 @@ public final class PostgresRegionCommands
           return new Installed(
               newEpoch ? -1 : number(row, "last_tick"), RegionBatch.recover(tx, row));
         });
+  }
+
+  /**
+   * PostgreSQL lets new intake join a key share lock while an owner change waits behind it, so
+   * under steady typing the wait would never end. Intake locks only active regions. Commit CLOSING
+   * first and just the intake already under way is left. The prior owner stays recorded so that the
+   * next installation can start from it if we stop here, but it can never activate again.
+   */
+  private void closeToIntake(Target target, RegionOwner installing) {
+    var scope = target.region();
+    transaction(
+        db,
+        tx -> {
+          var row = lockForWork(tx, scope);
+          requireInstallable(row, target, installing);
+          // A repeat after a lost reply. This owner may already have opened the region.
+          if (owner(row).equals(installing)) return 0;
+          return tx.execute(
+              "update gs_command_region set state='CLOSING' where " + REGION,
+              scope.getTenantId(),
+              scope.getGameInstanceId(),
+              scope.getRegionId());
+        });
+  }
+
+  private static void requireInstallable(Record row, Target target, RegionOwner installing) {
+    var current = owner(row);
+    require(!List.of("STALLED", "PAUSED").contains(text(row, "state")));
+    require(
+        current.getRegionEpoch() != target.epoch()
+            || number(row, "tick_interval_ms") == target.intervalMs());
+    require(
+        (current.equals(installing) && !"CLOSING".equals(text(row, "state")))
+            || (target.prior().filter(current::equals).isPresent()
+                && CommandTransitions.installsSuccessor(
+                    current, installing, row.get("open_batch_id") != null)));
   }
 
   private static void resetEpoch(DSLContext tx, CommandRegion r, long epoch) {
@@ -216,7 +248,7 @@ public final class PostgresRegionCommands
     return transaction(
         db,
         tx -> {
-          lock(tx, owner);
+          lockForOwnerChange(tx, owner);
           var r = owner.getRegion();
           return tx.fetch(WAITING, r.getTenantId(), r.getGameInstanceId(), r.getRegionId())
               .map(CommandSql::address);
@@ -228,7 +260,7 @@ public final class PostgresRegionCommands
     return transaction(
         db,
         tx -> {
-          var row = lock(tx, owner);
+          var row = lockForOwnerChange(tx, owner);
           require(row.get("open_batch_id") == null);
           if ("ACTIVE".equals(text(row, "state"))) return true;
           require("SETTLING".equals(text(row, "state")));
@@ -301,12 +333,103 @@ public final class PostgresRegionCommands
         });
   }
 
+  // With the prescribed pauses the last automatic send can start at 86,397.75 seconds.
+  private static final int MAX_WORLD_ATTEMPTS = 17_284;
+
+  @Override
+  public Retry reserveRetry(RegionOwner owner, String batchId) {
+    return transaction(
+        db,
+        tx -> {
+          var region = lockForWork(tx, owner);
+          require(
+              List.of("ACTIVE", "SETTLING").contains(text(region, "state"))
+                  && batchId.equals(text(region, "open_batch_id")));
+          var batch =
+              tx.fetchSingle(
+                  """
+                  select attempts, retry_state, sealed_at + interval '24 hours' <= statement_timestamp() as expired,
+                         floor(extract(epoch from statement_timestamp()-last_attempt_at)*1000)::bigint as elapsed
+                    from gs_command_batch
+                   where batch_id=?::uuid and finished_at is null and world_count>0
+                   for update
+                  """,
+                  batchId);
+          int attempts = batch.get("attempts", Integer.class);
+          var state = text(batch, "retry_state");
+          boolean exhausted = attempts >= MAX_WORLD_ATTEMPTS || batch.get("expired", Boolean.class);
+          if ("MANUAL".equals(state)) {
+            // The operator authorized one settlement. Commit consumption before the RPC.
+            require(exhausted && "SETTLING".equals(text(region, "state")));
+            require(
+                tx.execute(
+                        """
+                        update gs_command_batch set retry_state='SENT', attempts=attempts+1
+                         where batch_id=?::uuid and retry_state='MANUAL' and finished_at is null
+                        """,
+                        batchId)
+                    == 1);
+            return new Retry(Math.incrementExact(attempts), 0, false);
+          }
+          // A lost commit reply, lost World reply or restart after SENT cannot authorize a
+          // second dispatch. A conflict must never become eligible just because time passed.
+          if (exhausted || state != null) {
+            if (state == null || "SENT".equals(state)) {
+              require(
+                  tx.execute(
+                          """
+                          update gs_command_batch set retry_state='EXHAUSTED'
+                           where batch_id=?::uuid and finished_at is null
+                          """,
+                          batchId)
+                      == 1);
+            }
+            require(
+                tx.execute(
+                        """
+                        update gs_command_region set state='STALLED'
+                         where open_batch_id=?::uuid and executor_fence=? and owner_count=?
+                        """,
+                        batchId,
+                        owner.getExecutorFence(),
+                        owner.getOwnerCount())
+                    == 1);
+            return new Retry(attempts, 0, true);
+          }
+          if (attempts > 0) {
+            long pause = RegionBackoff.delayMs(attempts);
+            long remaining = pause - Math.max(0L, number(batch, "elapsed"));
+            if (remaining > 0) return new Retry(attempts, remaining, false);
+          }
+          require(
+              tx.execute(
+                      """
+                      update gs_command_batch set attempts=attempts+1,last_attempt_at=statement_timestamp()
+                       where batch_id=?::uuid and finished_at is null
+                      """,
+                      batchId)
+                  == 1);
+          return new Retry(attempts + 1, 0, false);
+        });
+  }
+
   @Override
   public void stall(RegionOwner owner, String reason) {
     transaction(
         db,
         tx -> {
-          lock(tx, owner);
+          var region = lockForWork(tx, owner);
+          var open = text(region, "open_batch_id");
+          if (open != null) {
+            require(
+                tx.execute(
+                        """
+                        update gs_command_batch set retry_state='CONFLICT'
+                         where batch_id=?::uuid and finished_at is null
+                        """,
+                        open)
+                    == 1);
+          }
           var r = owner.getRegion();
           return tx.execute(
               "update gs_command_region set state='STALLED' where " + REGION,
@@ -344,8 +467,14 @@ public final class PostgresRegionCommands
   }
 
   @Override
-  public void acknowledgeNotice(String id) {
-    transaction(db, tx -> tx.execute("delete from gs_tick_notice where notice_id=?::uuid", id));
+  public void acknowledgeNotices(List<String> ids) {
+    if (ids.isEmpty()) return;
+    var confirmed = ids.stream().map(java.util.UUID::fromString).toArray(java.util.UUID[]::new);
+    transaction(
+        db,
+        tx ->
+            tx.execute(
+                "delete from gs_tick_notice where notice_id=any(?::uuid[])", (Object) confirmed));
   }
 
   /** The actor survives a session; only the binding's sequence is reset on replacement. */
@@ -370,8 +499,8 @@ public final class PostgresRegionCommands
     return transaction(
         db,
         tx -> {
-          var regionState = text(lock(tx, owner), "state");
-          require("ACTIVE".equals(regionState) || "SETTLING".equals(regionState));
+          var regionState = text(lockForWork(tx, owner), "state");
+          require(List.of("ACTIVE", "SETTLING", "CLOSING").contains(regionState));
           var r = owner.getRegion();
           var h = address.holder();
           int created =
@@ -496,8 +625,9 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          require("ACTIVE".equals(text(lock(tx, owner), "state")));
+          require("ACTIVE".equals(text(lockForWork(tx, owner), "state")));
           var r = owner.getRegion();
+          lockSessionsAndActors(tx, r, List.of(new ActorKey(namespace, actor)));
           var row =
               tx.fetchSingle(
                   """
@@ -540,7 +670,7 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          lock(tx, owner);
+          lockForWork(tx, owner);
           var row = binding(tx, address);
           if (row == null || row.get("end_reason") != null) {
             throw new IllegalStateException("Regional command precondition changed");
@@ -566,7 +696,7 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          lock(tx, address.region());
+          lockForWork(tx, address.region());
           var s = binding(tx, address);
           if (s == null || s.get("end_reason") != null) return false;
           close(tx, s);
@@ -613,7 +743,7 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          lock(tx, address.region());
+          lockForWork(tx, address.region());
           var s = binding(tx, address);
           if (s == null) return false;
           require(s.get("end_reason") != null && number(s, "places_used") == 0);

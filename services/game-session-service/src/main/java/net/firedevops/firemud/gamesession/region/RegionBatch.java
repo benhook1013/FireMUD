@@ -41,15 +41,22 @@ final class RegionBatch {
       String effect,
       String refusal) {}
 
+  static void prepareMemberJson() {
+    // Exercise the same record serializer used by the seal, without opening a transaction.
+    json(List.of(new Member("", 0, 0, 0, 0, null, null)));
+  }
+
   static Optional<Sealed> seal(DSLContext tx, PlanMovesRequest pick, PlanMovesResponse plans) {
     var turn = pick.getTurn();
     var writer = turn.getOwner();
     var scope = writer.getRegion();
-    var region = lock(tx, writer);
+    var region = lockForWork(tx, writer);
     require(
         "ACTIVE".equals(text(region, "state"))
             && region.get("open_batch_id") == null
             && turn.getTickId() == number(region, "last_tick") + 1);
+    // Intake may be replacing or cancelling one of these commands right now.
+    lockActors(tx, scope, pick.getMovesList().stream().map(ActorKey::new).toList());
     var ids = pick.getMovesList().stream().map(PickedMove::getCommandId).toList();
     var waiting = new HashMap<String, PickedMove>();
     var effects = new HashMap<String, String>();
@@ -110,18 +117,21 @@ final class RegionBatch {
     var verdict = BatchTransitions.seal(pick, plans, turn, false, waiting, candidate);
     require(verdict != BatchTransitions.Seal.REJECT);
     if (verdict == BatchTransitions.Seal.RECHECK_ELIGIBILITY) return Optional.empty();
+    // Reserve the first World send in the seal transaction. A crash after commit is ambiguous.
     require(
         tx.execute(
                 """
                 insert into gs_command_batch(tenant_id,game_instance_id,region_id,region_epoch,tick_id,batch_id,
-                  executor_fence,owner_count,member_count,world_count,world_manifest,world_digest,sealed_at)
-                values (?::uuid,?::uuid,?::uuid,?,?,?::uuid,?,?,?,?,?::bytea,?::bytea,statement_timestamp())
+                  executor_fence,owner_count,member_count,world_count,world_manifest,world_digest,sealed_at,
+                  attempts,last_attempt_at)
+                values (?::uuid,?::uuid,?::uuid,?,?,?::uuid,?,?,?,?,?::bytea,?::bytea,statement_timestamp(),
+                  ?,case when ? then statement_timestamp() end)
                 on conflict(tenant_id,game_instance_id,region_id) do update
                   set (region_epoch,tick_id,batch_id,executor_fence,owner_count,member_count,world_count,world_manifest,
-                       world_digest,sealed_at,attempts,last_attempt_at,finished_at)=
+                       world_digest,sealed_at,attempts,last_attempt_at,finished_at,retry_state)=
                       (excluded.region_epoch,excluded.tick_id,excluded.batch_id,excluded.executor_fence,excluded.owner_count,
                        excluded.member_count,excluded.world_count,excluded.world_manifest,excluded.world_digest,
-                       excluded.sealed_at,0,null,null)
+                       excluded.sealed_at,excluded.attempts,excluded.last_attempt_at,null,null)
                   where gs_command_batch.finished_at is not null
                 """,
                 scope.getTenantId(),
@@ -135,7 +145,9 @@ final class RegionBatch {
                 included.size(),
                 world.getMembersCount(),
                 subset.map(MoveBatchContract::manifest).orElse(null),
-                subset.map(b -> HexFormat.of().parseHex(b.getDigest().substring(7))).orElse(null))
+                subset.map(b -> HexFormat.of().parseHex(b.getDigest().substring(7))).orElse(null),
+                subset.isPresent() ? 1 : 0,
+                subset.isPresent())
             == 1);
 
     require(
@@ -237,7 +249,7 @@ final class RegionBatch {
 
   static List<Outcome> finish(
       DSLContext tx, RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers) {
-    var region = lock(tx, writer.getRegion());
+    var region = lockForWork(tx, writer.getRegion());
     var scope = writer.getRegion();
     require(batch.turn().getOwner().getRegion().equals(scope));
     var openId = Optional.ofNullable(text(region, "open_batch_id"));
@@ -268,9 +280,12 @@ final class RegionBatch {
               Optional.ofNullable(r.get("result_version", Long.class))));
     }
     require(
-        ("ACTIVE".equals(text(region, "state")) || "SETTLING".equals(text(region, "state")))
+        List.of("ACTIVE", "SETTLING", "CLOSING").contains(text(region, "state"))
             && BatchTransitions.finish(progress, writer, batch, false, answers)
                 == BatchTransitions.Finish.COMMIT);
+    // A step saved during this finish must be paced or dropped by it, so wait for its intake first.
+    lockSessionsAndActors(
+        tx, scope, batch.plans().stream().map(p -> new ActorKey(p.getMove())).toList());
     var open = read(tx, region);
     require(open.batch().equals(batch));
     var ends = new ArrayList<End>();
