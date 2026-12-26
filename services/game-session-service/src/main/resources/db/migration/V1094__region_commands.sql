@@ -4,6 +4,8 @@
 -- GREATEST(refuse_before, clock_timestamp() - keep_for) and commits before deletion.
 CREATE TABLE gs_command_cutoff (
     singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    -- Set before starting Game Session on a restored database. Clear only after reconciliation.
+    restore_pending BOOLEAN NOT NULL DEFAULT FALSE,
     keep_for INTERVAL NOT NULL DEFAULT interval '2 hours' CHECK (isfinite(keep_for) AND keep_for > interval '0'),
     result_keep_for INTERVAL NOT NULL DEFAULT interval '2 hours'
         CHECK (isfinite(result_keep_for) AND result_keep_for > interval '0'),
@@ -53,8 +55,9 @@ CREATE TABLE gs_command_session (
     UNIQUE (tenant_id, game_instance_id, session_id)
 );
 
+-- Check places_used in the drain query so each admission and finish can update it in place.
 CREATE INDEX gs_teardown_owed ON gs_command_session (session_id, binding_generation)
-    WHERE end_reason IS NOT NULL AND places_used = 0;
+    WHERE end_reason IS NOT NULL;
 
 -- Survives an empty queue and connection replacement. When region_epoch
 -- changes, reset last_served_tick to -1 and last_step_tick to NULL.
@@ -190,7 +193,7 @@ CREATE INDEX gs_unfinished_binding ON gs_region_command
 -- partitions ahead of time using half-open UUIDv7 millisecond boundaries.
 -- Drop only below the committed cutoff with no possible working insert,
 -- recent finish (result_keep_for from finished_at), recovery or hold.
--- Integrators must register rolling partitions in the sealed inventory.
+-- The sealed inventory verifies attached partitions with gs_history_piece_valid.
 CREATE TABLE gs_command_history (
     tenant_id UUID NOT NULL,
     game_instance_id UUID NOT NULL,
@@ -312,7 +315,8 @@ BEGIN
     IF NOT gs_history_piece_valid(to_regclass(child)) THEN
         RAISE EXCEPTION 'Invalid history partition';
     END IF;
-    SELECT gs_history_bound(ms+900000)<=gs_history_bound(floor(extract(epoch FROM refuse_before)*1000)::bigint)
+    SELECT NOT k.restore_pending
+      AND gs_history_bound(ms+900000)<=gs_history_bound(floor(extract(epoch FROM refuse_before)*1000)::bigint)
       AND NOT EXISTS (SELECT FROM gs_region_command
           WHERE command_id>=gs_history_bound(ms) AND command_id<gs_history_bound(ms+900000))
       AND NOT EXISTS (

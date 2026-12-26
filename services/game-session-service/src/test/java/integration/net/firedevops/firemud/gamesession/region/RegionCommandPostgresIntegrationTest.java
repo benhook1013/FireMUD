@@ -7,6 +7,7 @@ import com.zaxxer.hikari.HikariDataSource;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -62,6 +63,7 @@ class RegionCommandPostgresIntegrationTest {
   private static final Budget BUDGET = new Budget(200, 200, 20, 20, 2);
   private static final AtomicInteger SQL = new AtomicInteger();
   private static final AtomicInteger TRANSACTIONS = new AtomicInteger();
+  private static final CommandHistory.Clearance NO_HOLDS = (tx, start, end) -> true;
   private static final String TOKEN = "a".repeat(64);
   private static DSLContext db;
   private static CommandHistory history;
@@ -116,8 +118,8 @@ class RegionCommandPostgresIntegrationTest {
         gs_tick_notice,gs_command_history
         """);
     db.execute(
-        "update gs_command_cutoff set refuse_before=now()-interval '2 hours',keep_for=interval '2"
-            + " hours',result_keep_for=interval '2 hours'");
+        "update gs_command_cutoff set restore_pending=false,refuse_before=now()-interval '2"
+            + " hours',keep_for=interval '2 hours',result_keep_for=interval '2 hours'");
     store = connect();
     activate(OWNER);
   }
@@ -411,6 +413,24 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
+  void transferRejectsAnEndedBindingBeforeAndAfterTeardown() {
+    var command = player(OWNER, 1);
+    var address = address(command);
+    save(command);
+    var batch = seal(pick(OWNER, 0), false);
+    store.end(address, EndReason.LOGOUT);
+    assertThatThrownBy(() -> store.closeForTransfer(OWNER, address))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(store.drained()).isEmpty();
+    store.finish(OWNER, batch, answers(batch));
+    assertThat(store.drained()).containsExactly(address);
+    store.acknowledgeTeardown(address);
+    assertThatThrownBy(() -> store.closeForTransfer(OWNER, address))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(store.drained()).isEmpty();
+  }
+
+  @Test
   void sessionEndRacingSealWinsOnceAndTeardownSurvivesRestart() throws Exception {
     try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
       for (int i = 0; i < 5; i++) {
@@ -630,16 +650,61 @@ class RegionCommandPostgresIntegrationTest {
     assertThat(save(c).decision()).isEqualTo(Admission.NOT_OWNER);
   }
 
-  private record Gate(boolean restored, boolean clear) implements CommandHistory.Clearance {
-    @Override
-    public boolean reconciled(DSLContext tx) {
-      return restored;
-    }
+  private Instant cutoff() {
+    return db.fetchSingle("select refuse_before from gs_command_cutoff where singleton")
+        .get(0, OffsetDateTime.class)
+        .toInstant();
+  }
 
-    @Override
-    public boolean noEffectRecoveryOrHold(DSLContext tx, Instant start, Instant end) {
-      return clear;
+  @Test
+  void restoreBlocksCutoffAndPartitionRemovalUntilReconciled() throws Exception {
+    long old = 4 * CommandHistory.PIECE_MS;
+    db.fetch("select gs_prepare_command_piece(?::bigint)", old);
+    db.execute(
+        "update gs_command_cutoff set restore_pending=true, refuse_before=now()-interval '4"
+            + " hours'");
+    var original = cutoff();
+    history.prepare();
+    assertThat(history.health().missingPieces()).isZero();
+    assertThat(history.clean(NO_HOLDS)).isEmpty();
+    assertThat(cutoff()).isEqualTo(original);
+    assertThat(db.fetchSingle("select gs_drop_command_piece(?::bigint)", old).get(0, Boolean.class))
+        .isFalse();
+
+    db.execute("update gs_command_cutoff set restore_pending=false");
+    try (var connection = POOL.getConnection()) {
+      var observer = DSL.using(connection, SQLDialect.POSTGRES);
+      // Another transaction cannot change the restore flag between clearance and each drop.
+      CommandHistory.Clearance verifyLock =
+          (tx, start, end) -> {
+            assertThat(
+                    observer
+                        .fetch("select singleton from gs_command_cutoff for update skip locked")
+                        .size())
+                .isZero();
+            return true;
+          };
+      assertThat(history.clean(verifyLock)).contains(Instant.ofEpochMilli(old));
     }
+    assertThat(cutoff()).isAfter(original);
+  }
+
+  @Test
+  void cleanupSkipsALockedPieceWithoutHoldingUpItsNeighbor() throws Exception {
+    long busy = 2 * CommandHistory.PIECE_MS;
+    long next = busy + CommandHistory.PIECE_MS;
+    db.fetch("select gs_prepare_command_piece(?::bigint)", busy);
+    db.fetch("select gs_prepare_command_piece(?::bigint)", next);
+    try (var connection = POOL.getConnection()) {
+      connection.setAutoCommit(false);
+      DSL.using(connection, SQLDialect.POSTGRES)
+          .fetch("select pg_advisory_xact_lock(?::bigint)", busy);
+      assertThat(history.clean(NO_HOLDS))
+          .contains(Instant.ofEpochMilli(next))
+          .doesNotContain(Instant.ofEpochMilli(busy));
+      connection.rollback();
+    }
+    assertThat(history.clean(NO_HOLDS)).contains(Instant.ofEpochMilli(busy));
   }
 
   @Test
@@ -649,20 +714,24 @@ class RegionCommandPostgresIntegrationTest {
     history.prepare();
     var c = player(OWNER, 2).toBuilder().setCommandId(id(created)).build();
     assertThat(save(c).decision()).isEqualTo(Admission.ACCEPT);
-    var batch = seal(pick(OWNER, 0), false);
-    var clearance = new Gate(true, true);
     var piece = Instant.ofEpochMilli(created - created % CommandHistory.PIECE_MS);
-    assertThat(history.clean(new Gate(false, true))).isEmpty();
-    assertThat(history.clean(clearance)).doesNotContain(piece);
+    // Moving the cutoff past a waiting command must leave its destination intact.
+    assertThat(history.clean(NO_HOLDS)).doesNotContain(piece);
+    var advanced = cutoff();
+    assertThat(advanced).isAfter(Instant.ofEpochMilli(created));
+    var batch = seal(pick(OWNER, 0), false);
+    db.execute("update gs_command_cutoff set keep_for=interval '6 hours'");
+    assertThat(history.clean(NO_HOLDS)).doesNotContain(piece);
+    assertThat(cutoff()).isEqualTo(advanced);
     store.finish(OWNER, batch, answers(batch));
-    assertThat(history.clean(clearance)).doesNotContain(piece);
+    assertThat(history.clean(NO_HOLDS)).doesNotContain(piece);
     assertThat(save(c).stored().orElseThrow().state()).isEqualTo(State.APPLIED);
     // Move the test evidence through time without waiting for two hours on the build host.
     db.execute("update gs_command_history set finished_at=now()-interval '119 minutes'");
-    assertThat(history.clean(clearance)).doesNotContain(piece);
+    assertThat(history.clean(NO_HOLDS)).doesNotContain(piece);
     db.execute("update gs_command_history set finished_at=now()-interval '121 minutes'");
-    assertThat(history.clean(new Gate(true, false))).doesNotContain(piece);
-    assertThat(history.clean(clearance)).contains(piece);
+    assertThat(history.clean((tx, start, end) -> false)).doesNotContain(piece);
+    assertThat(history.clean(NO_HOLDS)).contains(piece);
     assertThat(save(c).reason()).isEqualTo("EXPIRED_UNKNOWN");
     assertThat(store.status(step(c)).reason()).isEqualTo("EXPIRED_UNKNOWN");
     assertThat(save(c.toBuilder().setSessionSequence(2).build()).decision())

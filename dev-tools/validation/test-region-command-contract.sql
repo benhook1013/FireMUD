@@ -28,6 +28,9 @@ DECLARE
     batch UUID := gen_random_uuid();
 BEGIN
     INSERT INTO gs_command_cutoff (refuse_before) VALUES ('2026-01-02 00:00:00+00');
+    IF (SELECT restore_pending FROM gs_command_cutoff) IS DISTINCT FROM FALSE THEN
+        RAISE EXCEPTION 'fresh installation blocked by restore';
+    END IF;
     BEGIN
         INSERT INTO gs_command_cutoff (refuse_before) VALUES (now());
         RAISE EXCEPTION 'two ID cutoffs';
@@ -45,6 +48,14 @@ BEGIN
     INSERT INTO gs_command_session (tenant_id,game_instance_id,namespace_id,actor_id,session_id,
         subject_id,binding_generation,connection_server,front_end_generation,capacity)
     VALUES (tenant,instance,namespace,actor,connection,subject,1,'holder',1,1);
+    IF NOT EXISTS (
+        SELECT FROM pg_index WHERE indexrelid='gs_teardown_owed'::regclass
+          AND indrelid='gs_command_session'::regclass
+          AND pg_get_expr(indpred,indrelid) LIKE '%end_reason%'
+          AND pg_get_indexdef(indexrelid) NOT LIKE '%places_used%'
+    ) THEN
+        RAISE EXCEPTION 'teardown index must cover ended sessions without indexing capacity use';
+    END IF;
     BEGIN
         UPDATE gs_command_session SET end_reason = 'NOT_SERVED';
         RAISE EXCEPTION 'absence on this server cannot end a session';
