@@ -104,6 +104,7 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
    ssh-keygen -t ed25519 -N "" -C "" -f /etc/firemud-playtest/backup-signing-key
    echo "firemud-playtest $(cat /etc/firemud-playtest/backup-signing-key.pub)"
    ```
+
 6. Install the game:
    - Run `playtest_server.py prepare` with the variables from `firemud-playtest-tick.service`. It prints the release's folder.
    - **Check that this version holds** [PR 3662](https://github.com/benhook1013/FireMUD/pull/3662) (limits at the entrance), [PR 3664](https://github.com/benhook1013/FireMUD/pull/3664) and [PR 3665](https://github.com/benhook1013/FireMUD/pull/3665) (`update`, `play --service`, `public`, `backup`, `restore`), [PR 3666](https://github.com/benhook1013/FireMUD/pull/3666) and [PR 3667](https://github.com/benhook1013/FireMUD/pull/3667) (worlds from a content file). A world published before 3667 can't go on with it. 3666 raises the number of times a world can be entered in its life from 4,096 to 10,000, which is fixed when the world is created.
