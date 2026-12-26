@@ -15,6 +15,7 @@ import static org.mockito.Mockito.when;
 import com.google.protobuf.ByteString;
 import io.grpc.Context;
 import io.grpc.Status;
+import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -25,12 +26,16 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import javax.sql.DataSource;
 import net.firedevops.firemud.account.v1.AbortGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.AbortNeverAdmittedGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.AbortNeverAdmittedGameplayAdmissionLeaseResponse;
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseResponse;
 import net.firedevops.firemud.account.v1.AcquireGameplayAdmissionLeaseRequest;
+import net.firedevops.firemud.account.v1.CheckOriginalNewGameplayLineagesRequest;
+import net.firedevops.firemud.account.v1.CheckOriginalNewGameplayLineagesResponse;
 import net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequest;
 import net.firedevops.firemud.account.v1.FinalizeGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.IssueOriginalNewGameplayCredentialRequest;
@@ -38,6 +43,8 @@ import net.firedevops.firemud.account.v1.OriginalNewAdmissionConfirmationRespons
 import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageRequest;
 import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageResponse;
 import net.firedevops.firemud.account.v1.ReadGameplayAdmissionLeaseRequest;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesRequest;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionLeaseOwner;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwner;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
@@ -53,6 +60,7 @@ import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class AccountGameplayAdmissionLeaseGrpcServiceTest {
@@ -307,7 +315,7 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
   }
 
   @Test
-  void manualFactoryExposesExactlyTheNinePurposeSpecificMethodsWithoutSpringRegistration() {
+  void manualFactoryExposesOnlyThePurposeSpecificMethodsWithoutSpringRegistration() {
     assertThat(service.bindService().getServiceDescriptor().getMethods())
         .extracting(method -> method.getFullMethodName())
         .containsExactlyInAnyOrder(
@@ -318,8 +326,60 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
             "account.v1.AccountGameplayAdmissionLeaseService/IssueOriginalNewGameplayCredential",
             "account.v1.AccountGameplayAdmissionLeaseService/ConfirmOriginalNewGameplayAdmission",
             "account.v1.AccountGameplayAdmissionLeaseService/ReadActiveOriginalNewGameplayLineage",
+            "account.v1.AccountGameplayAdmissionLeaseService/CheckOriginalNewGameplayLineages",
+            "account.v1.AccountGameplayAdmissionLeaseService/WatchAuthorityChanges",
             "account.v1.AccountGameplayAdmissionLeaseService/AbortNeverAdmittedGameplayAdmissionLease",
             "account.v1.AccountGameplayAdmissionLeaseService/SettleExpiredGameplayAdmissionLease");
+  }
+
+  @Test
+  void onlyGameSessionCanOpenTheWatchAndItRequiresTheFirstWalkListener() {
+    var watch = WatchAuthorityChangesRequest.getDefaultInstance();
+    var refused = new Capture<WatchAuthorityChangesResponse>();
+    withPeer(
+        peer(NAMESPACE, "world-management-service"),
+        () -> service.watchAuthorityChanges(watch, refused));
+    assertThat(refused.code()).isEqualTo(Status.Code.PERMISSION_DENIED);
+    var inactive = new Capture<WatchAuthorityChangesResponse>();
+    withPeer(
+        peer(NAMESPACE, "game-session-service"),
+        () -> service.watchAuthorityChanges(watch, inactive));
+    assertThat(inactive.code()).isEqualTo(Status.Code.UNAVAILABLE);
+    verifyNoInteractions(owner, credentialOwner);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void cancellationFreesAWatchSlotAndShutdownCompletesTheOthers() {
+    var source = mock(DataSource.class);
+    var first =
+        (ServerCallStreamObserver<WatchAuthorityChangesResponse>)
+            mock(ServerCallStreamObserver.class);
+    var last =
+        (ServerCallStreamObserver<WatchAuthorityChangesResponse>)
+            mock(ServerCallStreamObserver.class);
+    var excess =
+        (ServerCallStreamObserver<WatchAuthorityChangesResponse>)
+            mock(ServerCallStreamObserver.class);
+    try (var notices = new AccountAuthorityNotices(source)) {
+      notices.watch(first);
+      for (int i = 1; i < AccountAuthorityNotices.MAX_WATCHERS; i++) {
+        notices.watch(mock(ServerCallStreamObserver.class));
+      }
+      notices.watch(excess);
+      var error = ArgumentCaptor.forClass(Throwable.class);
+      verify(excess).onError(error.capture());
+      assertThat(Status.fromThrowable(error.getValue()).getCode())
+          .isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+      var cancel = ArgumentCaptor.forClass(Runnable.class);
+      verify(first).setOnCancelHandler(cancel.capture());
+      cancel.getValue().run();
+      org.awaitility.Awaitility.await()
+          .until(() -> notices.watcherCount() < AccountAuthorityNotices.MAX_WATCHERS);
+      notices.watch(last);
+    }
+    verify(last).onCompleted();
+    verifyNoInteractions(source);
   }
 
   @Test
@@ -377,6 +437,94 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
       assertThat(refused.description).doesNotContain("private owner detail");
     }
     verifyNoInteractions(owner);
+  }
+
+  @Test
+  void lineageCheckAnswersEachPositionOnlyForGameSession() {
+    var active = lineage();
+    var ended = lineage();
+    var unknown = lineage();
+    var asked = List.of(active, ended, unknown);
+    var request = AccountGameplayAdmissionLeaseGrpcCodec.toLineageCheckRequest(asked);
+    var gameSession = peer(NAMESPACE, "game-session-service");
+    assertThat(checkLineages(request, peer(NAMESPACE, "account-service")).code())
+        .isEqualTo(Status.Code.PERMISSION_DENIED);
+    for (var malformed :
+        List.of(
+            CheckOriginalNewGameplayLineagesRequest.getDefaultInstance(),
+            request.toBuilder().clearLineage().build(),
+            request.toBuilder().addLineage(request.getLineage(0)).build())) {
+      assertThat(checkLineages(malformed, gameSession).code())
+          .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+    verifyNoInteractions(owner, credentialOwner);
+
+    var answer =
+        new AccountGameplayAdmissionLeaseGrpcCodec.LineageCheck(Set.of(active), Set.of(ended));
+    when(credentialOwner.checkLineages(asked)).thenReturn(answer);
+    var answered = checkLineages(request, gameSession);
+    assertThat(answered.response.getActivePositionList()).containsExactly(0);
+    assertThat(answered.response.getEndedPositionList()).containsExactly(1);
+    assertThat(
+            AccountGameplayAdmissionLeaseGrpcCodec.parseLineageCheckResponse(
+                asked, answered.response))
+        .isEqualTo(answer);
+    for (var wrong :
+        List.of(
+            answered.response.toBuilder().addActivePosition(3).build(),
+            answered.response.toBuilder().addActivePosition(0).build(),
+            answered.response.toBuilder().addActivePosition(1).build())) {
+      assertThatThrownBy(
+              () -> AccountGameplayAdmissionLeaseGrpcCodec.parseLineageCheckResponse(asked, wrong))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    when(credentialOwner.checkLineages(asked))
+        .thenThrow(new IllegalStateException("private owner detail"));
+    var failed = checkLineages(request, gameSession);
+    assertThat(failed.code()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(failed.description).doesNotContain("private owner detail");
+  }
+
+  @Test
+  void lineageCheckEnforcesDistinctBatchSizeBoundary() {
+    var maximum = new ArrayList<AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage>();
+    for (int index = 0; index < 500; index++) maximum.add(lineage());
+    assertThat(maximum).hasSize(500).doesNotHaveDuplicates();
+    var request = AccountGameplayAdmissionLeaseGrpcCodec.toLineageCheckRequest(maximum);
+    var extra = AccountGameplayAdmissionLeaseGrpcCodec.toLineageCheckRequest(List.of(lineage()));
+    // Bypass the client-side count guard: every wire lineage is individually valid.
+    var overLimit = request.toBuilder().addLineage(extra.getLineage(0)).build();
+    assertThat(overLimit.getLineageList()).hasSize(501).doesNotHaveDuplicates();
+
+    var gameSession = peer(NAMESPACE, "game-session-service");
+    assertThat(checkLineages(overLimit, gameSession).code())
+        .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    verifyNoInteractions(owner, credentialOwner);
+
+    var answer = new AccountGameplayAdmissionLeaseGrpcCodec.LineageCheck(Set.of(), Set.of());
+    when(credentialOwner.checkLineages(maximum)).thenReturn(answer);
+    var accepted = checkLineages(request, gameSession);
+    assertThat(accepted.responses).isOne();
+    assertThat(accepted.completed).isTrue();
+    assertThat(
+            AccountGameplayAdmissionLeaseGrpcCodec.parseLineageCheckResponse(
+                maximum, accepted.response))
+        .isEqualTo(answer);
+    verify(credentialOwner).checkLineages(maximum);
+    verifyNoInteractions(owner);
+  }
+
+  private static AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage lineage() {
+    return new AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage(
+        UUID.randomUUID(), UUID.randomUUID(), 1, "a".repeat(64), "b".repeat(64), 1, 1);
+  }
+
+  private Capture<CheckOriginalNewGameplayLineagesResponse> checkLineages(
+      CheckOriginalNewGameplayLineagesRequest request, GrpcPeerIdentity peer) {
+    var observer = new Capture<CheckOriginalNewGameplayLineagesResponse>();
+    withPeer(peer, () -> service.checkOriginalNewGameplayLineages(request, observer));
+    return observer;
   }
 
   private Capture<ReadActiveOriginalNewGameplayLineageResponse> readLineage(

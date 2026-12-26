@@ -17,15 +17,19 @@ import static org.mockito.Mockito.when;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
 import net.firedevops.firemud.account.v1.InitialGameplayLoginTokenWitness;
 import net.firedevops.firemud.account.v1.RetireInitialGameplayLoginRequest;
+import net.firedevops.firemud.common.persistence.LoginAttemptCleanup;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayLoginAccountClient;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginDisposalResult;
@@ -339,10 +343,45 @@ class InitialGameplayLoginCleanupOwnerTest {
   }
 
   @Test
+  void finishedLoginCleanupCanStartWhileTheRetirementSweepIsBlocked() throws Exception {
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var retentionStarted = new CountDownLatch(1);
+    var finished = new CountDownLatch(1);
+    var owner = mock(InitialGameplayLoginCleanupOwner.class);
+    when(owner.resumeUnfinished())
+        .thenAnswer(invocation -> {
+          entered.countDown();
+          if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("Blocked scheduler");
+          finished.countDown();
+          return 0;
+        });
+    var sweep = new InitialGameplayLoginCleanupSweep(owner::resumeUnfinished);
+    try {
+      var retention =
+          new LoginAttemptCleanup(
+              new SimpleMeterRegistry(),
+              "game.session",
+              (time, id) -> {
+                retentionStarted.countDown();
+                return new LoginAttemptCleanup.Page(0, 0, null, null);
+              });
+      sweep.start();
+      assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+      sweep.start();
+      retention.schedule();
+      assertThat(retentionStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      verify(owner).resumeUnfinished();
+    } finally {
+      release.countDown();
+    }
+    assertThat(finished.await(5, TimeUnit.SECONDS)).isTrue();
+  }
+
+  @Test
   void aHeldRetirementIsResumedFromTheJournalUntilAccountIsTerminal() {
     Fixture fixture = new Fixture();
-    when(fixture.journal.readUnfinishedAbandonments(Optional.empty(), 64))
-        .thenReturn(List.of(ORIGINAL));
+    when(fixture.journal.claimDueAbandonments(64)).thenReturn(List.of(ORIGINAL));
     doReturn(Optional.empty())
         .doAnswer(invocation -> {
           Function<AcknowledgedClosure, CleanupObservation> continuation =
@@ -401,8 +440,7 @@ class InitialGameplayLoginCleanupOwnerTest {
     fixture.failAbandon = true;
     assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
     fixture.failAbandon = false;
-    when(fixture.journal.readUnfinishedAbandonments(Optional.empty(), 64))
-        .thenReturn(List.of(ORIGINAL));
+    when(fixture.journal.claimDueAbandonments(63)).thenReturn(List.of(ORIGINAL));
     fixture.events.clear();
 
     assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1);
@@ -455,6 +493,7 @@ class InitialGameplayLoginCleanupOwnerTest {
           case PENDING -> ProofKind.NONE;
           case RETIRED -> ProofKind.PHYSICAL_TOKEN_DENIAL;
           case NO_TOKEN -> ProofKind.NO_ISSUANCE_BINDING;
+          case EXPIRED -> ProofKind.GUARD_WINDOW_ELAPSED;
         });
   }
 

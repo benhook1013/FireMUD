@@ -10,6 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 import net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalRequest;
 import net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult;
 import net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult.Disposition;
@@ -18,6 +19,7 @@ import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -28,14 +30,38 @@ public final class AccountInitialGameplayLoginDisposalRepository {
   private static final String TABLE = "account_initial_gameplay_login_disposals";
   private static final String ISSUANCE = "account_gameplay_delegation_issuance_operations";
   private static final JsonMapper JSON = JsonMapper.builder().build();
+  // Both clocks may skew. Leave a further 50 seconds for precision and clock uncertainty.
+  private static final long GUARD_SECONDS =
+      guardSeconds(
+          GameSessionAccountDelegationProfile.MAX_TOKEN_LIFETIME_SECONDS,
+          GameSessionAccountDelegationProfile.ALLOWED_CLOCK_SKEW_SECONDS);
+  private static final int WITNESSED_GUARDS = 10_000;
   private final DSLContext dsl;
+  private final AccountLoginGuardWitness witness;
 
+  private static long guardSeconds(long lifetime, long skew) {
+    long seconds = Math.addExact(lifetime, Math.addExact(Math.multiplyExact(skew, 2L), 50L));
+    if (lifetime <= 0 || skew < 0 || seconds != 360L) {
+      throw new IllegalStateException(
+          "LOGIN guard must match the Account and Game Session database windows");
+    }
+    return seconds;
+  }
+
+  public AccountInitialGameplayLoginDisposalRepository(DSLContext dsl) {
+    this(dsl, System::nanoTime);
+  }
+
+  /** The ticker must be monotonic and count from one origin for the life of this owner. */
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification =
           "Retain the caller-owned transactional DSLContext; copying it would lose the Account transaction boundary.")
-  public AccountInitialGameplayLoginDisposalRepository(DSLContext dsl) {
+  public AccountInitialGameplayLoginDisposalRepository(DSLContext dsl, LongSupplier ticker) {
     this.dsl = Objects.requireNonNull(dsl);
+    witness =
+        new AccountLoginGuardWitness(
+            GUARD_SECONDS, WITNESSED_GUARDS, Objects.requireNonNull(ticker));
   }
 
   /** Must commit before the first Redis disposal mutation. Caller provenance is receiver-owned. */
@@ -83,6 +109,29 @@ public final class AccountInitialGameplayLoginDisposalRepository {
           || !Arrays.equals(witness, prior.get("witness_canonical_bytes", byte[].class)))
         throw conflict();
       return decode(prior);
+    }
+    if (original == null) {
+      // After compaction only this exact, witness-free disposal can be replayed.
+      Record fence =
+          dsl.fetchOne(
+              "SELECT * FROM account_login_expiry_fence WHERE request_id = ?", request.requestId());
+      if (fence != null) {
+        if (request.tokenWitness() != null
+            || !verifiedWorkload.equals(fence.get("caller_workload", String.class))
+            || !request.callerContextId().equals(fence.get("caller_context_id", UUID.class))) {
+          throw conflict();
+        }
+        if (!Boolean.TRUE.equals(fence.get("compacted", Boolean.class))) throw unavailable();
+        return new Intent(
+            request.requestId(),
+            request.callerContextId(),
+            fence.get("disposal_operation_id", UUID.class),
+            fence.get("disposal_digest", String.class),
+            null,
+            null,
+            null,
+            false);
+      }
     }
     if (request.tokenWitness() != null) {
       var token = request.tokenWitness();
@@ -229,27 +278,28 @@ public final class AccountInitialGameplayLoginDisposalRepository {
     return readback.result(Disposition.RETIRED);
   }
 
-  /**
-   * Independent primary readback of the no-key guard and complete current binding shape. This
-   * deliberately returns PENDING: immutable current shape is not retained-history/restore
-   * qualification, and no protected producer of that qualification currently exists.
-   */
-  public InitialGameplayLoginDisposalResult readUnqualifiedNoBinding(Intent intent) {
+  /** Independently verify the committed guard before counting any time toward expiry. */
+  public InitialGameplayLoginDisposalResult observeGuardExpiry(Intent intent) {
     requireTransaction();
     requireDurablePrimary();
     Objects.requireNonNull(intent);
     if (intent.tokenHash() != null) throw unavailable();
     Record disposal =
         dsl.fetchOne("SELECT * FROM " + TABLE + " WHERE request_id = ?", intent.requestId());
-    if (disposal == null) throw unavailable();
+    if (disposal == null) {
+      lock(intent.requestId());
+      return expiredReceipt(intent, true);
+    }
     UUID account = disposal.get("account_uuid", UUID.class);
     if (account != null)
       new AccountGameplayTokenIdentityFenceRepository(dsl).lockAccountForUpdate(account);
     lock(intent.requestId());
-    Intent current =
-        decode(
-            dsl.fetchOne(
-                "SELECT * FROM " + TABLE + " WHERE request_id = ? FOR UPDATE", intent.requestId()));
+    disposal =
+        dsl.fetchOne(
+            "SELECT * FROM " + TABLE + " WHERE request_id = ? FOR UPDATE", intent.requestId());
+    // A cleanup page may have compacted this exact intent while we acquired the lock.
+    if (disposal == null) return expiredReceipt(intent, true);
+    Intent current = decode(disposal);
     if (!current.operationId().equals(intent.operationId())
         || !current.digest().equals(intent.digest())
         || current.tokenHash() != null
@@ -294,9 +344,105 @@ public final class AccountInitialGameplayLoginDisposalRepository {
             != null) {
       throw unavailable();
     }
-    // No guessed key/Redis lookup, no invented history boolean, and no claim that signing did not
-    // occur. A restored earlier all-null row can satisfy this shape, so it is not terminal proof.
-    return current.result(Disposition.PENDING);
+    // Start the clock in this transaction, after the original guard commit. A restored
+    // unbound image cannot prove nonissuance. Only the guarded lifetime can elapse.
+    dsl.execute(
+        """
+        INSERT INTO account_login_expiry_fence
+          (request_id, caller_context_id, caller_workload, disposal_operation_id, disposal_digest)
+        SELECT request_id, caller_context_id, caller_workload, disposal_operation_id, disposal_digest
+          FROM account_initial_gameplay_login_disposals WHERE request_id = ?
+        ON CONFLICT (request_id) DO NOTHING
+        """,
+        intent.requestId());
+    var retained = expiredReceipt(intent, false);
+    if (retained.disposition() == Disposition.EXPIRED) return retained;
+    var guard =
+        new AccountLoginGuardWitness.Guard(
+            intent.requestId(), intent.operationId(), intent.digest());
+    // Read in this transaction, after its locks, together with the guard that it re-read above.
+    String incarnation = databaseIncarnation();
+    if (incarnation == null) return retained;
+    if (!witness.windowElapsed(guard, incarnation)) {
+      afterCommit(() -> witness.start(guard, incarnation));
+      return retained;
+    }
+    dsl.execute(
+        """
+        UPDATE account_login_expiry_fence SET finished_at = clock_timestamp()
+         WHERE request_id = ? AND finished_at IS NULL
+           AND observed_at <= statement_timestamp() - ? * interval '1 second'
+        """,
+        intent.requestId(),
+        GUARD_SECONDS);
+    var result = expiredReceipt(intent, false);
+    if (result.disposition() == Disposition.EXPIRED) {
+      afterCommit(() -> witness.forget(intent.requestId()));
+    }
+    return result;
+  }
+
+  private static void afterCommit(Runnable action) {
+    TransactionSynchronizationManager.registerSynchronization(
+        new TransactionSynchronization() {
+          @Override
+          public void afterCommit() {
+            action.run();
+          }
+        });
+  }
+
+  /**
+   * Changes whenever PostgreSQL restarts, which every restore includes. Null when this role may not
+   * read it. Whenever it cannot be read, no earlier wait can be trusted.
+   */
+  private String databaseIncarnation() {
+    String incarnation = null;
+    try {
+      // A refused call would abort the transaction, so ask for the permission first.
+      Record allowed =
+          dsl.fetchOne(
+              "SELECT has_function_privilege('pg_catalog.pg_control_system()', 'EXECUTE')"
+                  + " AND has_function_privilege('pg_catalog.pg_postmaster_start_time()', 'EXECUTE')"
+                  + " AS allowed");
+      if (allowed != null && Boolean.TRUE.equals(allowed.get("allowed", Boolean.class))) {
+        Record running =
+            dsl.fetchOne(
+                "SELECT system_identifier::text || '/'"
+                    + " || extract(epoch FROM pg_catalog.pg_postmaster_start_time())::text"
+                    + " AS incarnation FROM pg_catalog.pg_control_system()");
+        incarnation = running == null ? null : running.get("incarnation", String.class);
+      }
+      return incarnation;
+    } finally {
+      if (incarnation == null) witness.forgetAll();
+    }
+  }
+
+  private InitialGameplayLoginDisposalResult expiredReceipt(Intent intent, boolean compacted) {
+    var proof =
+        dsl.fetchOne(
+            """
+            SELECT finished_at IS NOT NULL AS expired FROM account_login_expiry_fence
+             WHERE request_id = ? AND caller_context_id = ? AND disposal_operation_id = ?
+               AND disposal_digest = ? AND compacted = ?
+            """,
+            intent.requestId(),
+            intent.contextId,
+            intent.operationId(),
+            intent.digest(),
+            compacted);
+    if (proof == null) throw unavailable();
+    if (Boolean.TRUE.equals(proof.get("expired", Boolean.class))) {
+      return new InitialGameplayLoginDisposalResult(
+          intent.requestId(),
+          intent.contextId,
+          intent.operationId(),
+          Disposition.EXPIRED,
+          InitialGameplayLoginDisposalResult.ProofKind.GUARD_WINDOW_ELAPSED);
+    }
+    if (compacted) throw unavailable();
+    return intent.result(Disposition.PENDING);
   }
 
   private void requireDurablePrimary() {

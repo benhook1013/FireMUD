@@ -21,6 +21,8 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorityEvidenceValidator;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
@@ -31,6 +33,7 @@ import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
+import net.firedevops.firemud.gamesession.repository.AdmittedSessions;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
@@ -746,7 +749,9 @@ class AuthenticatedDirectTextSessionsTest {
     var teardown = mock(AdmittedGameplayTeardown.class);
     var beans = new StaticListableBeanFactory(Map.of("teardown", teardown));
     var ending =
-        new AuthenticatedDirectTextSessions(beans.getBeanProvider(AdmittedGameplayTeardown.class));
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
     var receiver =
         new AuthenticatedDirectTextCommandReceiver(
             ending,
@@ -794,11 +799,134 @@ class AuthenticatedDirectTextSessionsTest {
   }
 
   @Test
+  void anEndedAdmissionClosesItsConnectionAndIsTornDown() throws Exception {
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    var admissions = mock(AdmittedSessions.class);
+    var served = mock(AdmittedSessions.Session.class);
+    var beans = new StaticListableBeanFactory(Map.of("teardown", teardown, "served", admissions));
+    var playing =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var ended = new AtomicReference<Consumer<AdmittedSessions.EndReason>>();
+    when(admissions.serve(org.mockito.ArgumentMatchers.eq(admitted), any()))
+        .thenAnswer(call -> {
+          ended.set(call.getArgument(1));
+          return served;
+        });
+    var socket = socket();
+    playing.open(socket);
+    var connection = playing.require(socket);
+    var transition = UUID.randomUUID();
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(transition));
+    connection.ordinaryAttempt = attempt;
+    connection.serve(admitted);
+    assertThat(connection.admittedOrdinary).isSameAs(admitted);
+    verify(served, never()).close();
+
+    ended.get().accept(AdmittedSessions.EndReason.ENDED_BY_ACCOUNT);
+    assertThat(connection.isCurrent()).isFalse();
+    verify(served).close();
+    verify(socket).close(new CloseStatus(1000, "logout;subreason=admin_termination"));
+    verify(teardown, org.mockito.Mockito.timeout(5_000)).end(transition);
+  }
+
+  @Test
+  void staleEndedCallbackDoesNotCloseReplacementLoginOrAdmission() throws Exception {
+    var admissions = mock(AdmittedSessions.class);
+    var served = mock(AdmittedSessions.Session.class);
+    var newServed = mock(AdmittedSessions.Session.class);
+    var beans = new StaticListableBeanFactory(Map.of("served", admissions));
+    var playing =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var first = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var second = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var ended = new AtomicReference<Consumer<AdmittedSessions.EndReason>>();
+    when(admissions.serve(org.mockito.ArgumentMatchers.eq(first), any()))
+        .thenAnswer(call -> {
+          ended.set(call.getArgument(1));
+          return served;
+        });
+    when(admissions.serve(org.mockito.ArgumentMatchers.eq(second), any())).thenReturn(newServed);
+    var socket = socket();
+    var fixture = fixture();
+    var replacement = fixture();
+    playing.open(socket);
+    var connection = playing.require(socket);
+    connection.login(fixture.owner(), "player@example.test", "secret".toCharArray());
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    var ordinary = mock(OrdinaryGameplayAdmissionOwner.class);
+    when(ordinary.mayReplaceExpiredLocalAttempt(attempt)).thenReturn(true);
+    connection.ordinaryAttempt = attempt;
+    connection.serve(first);
+    assertThat(connection.beginCommand()).isTrue();
+    try {
+      connection.login(replacement.owner(), ordinary, "new@example.test", "secret".toCharArray());
+      verify(served).close();
+      connection.serve(second);
+    } finally {
+      connection.endCommand();
+    }
+    ended.get().accept(AdmittedSessions.EndReason.UNCONFIRMED);
+    assertThat(playing.require(socket)).isSameAs(connection);
+    assertThat(connection.admittedOrdinary).isSameAs(second);
+    verify(newServed, never()).close();
+    verify(socket, never()).close(any());
+    playing.close(socket, CloseStatus.NORMAL);
+  }
+
+  @Test
+  void socketAndAdmissionTeardownProceedBeforeBlockedLoginRetirement() throws Exception {
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    var beans = new StaticListableBeanFactory(Map.of("teardown", teardown));
+    var playing =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var socket = socket();
+    var fixture = fixture();
+    playing.open(socket);
+    var connection = playing.require(socket);
+    connection.login(fixture.owner(), "player@example.test", "secret".toCharArray());
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    var transition = UUID.randomUUID();
+    when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(transition));
+    connection.ordinaryAttempt = attempt;
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    when(fixture.cleanup().abandonAndRetire(fixture.original()))
+        .thenAnswer(call -> {
+          entered.countDown();
+          await(release);
+          return null;
+        });
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      var closer = executor.submit(() -> playing.close(socket, CloseStatus.NORMAL));
+      try {
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(closer.isDone()).isFalse();
+        assertThat(connection.isCurrent()).isFalse();
+        verify(socket).close(CloseStatus.NORMAL);
+        verify(teardown, org.mockito.Mockito.timeout(5_000)).end(transition);
+      } finally {
+        release.countDown();
+      }
+      closer.get(5, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
   void stopWaitsForAnAdmissionWhoseConnectionIsAlreadyClosing() throws Exception {
     var teardown = mock(AdmittedGameplayTeardown.class);
     var beans = new StaticListableBeanFactory(Map.of("teardown", teardown));
     var ending =
-        new AuthenticatedDirectTextSessions(beans.getBeanProvider(AdmittedGameplayTeardown.class));
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
     var socket = socket();
     ending.open(socket);
     var transition = UUID.randomUUID();
@@ -1064,7 +1192,7 @@ class AuthenticatedDirectTextSessionsTest {
 
   @ParameterizedTest
   @CsvSource({"1000, logout", "1011, internal_error"})
-  void callerCloseStatusIsRetainedAfterExactOriginalCleanup(int code, String reason)
+  void callerCloseStatusIsRetainedBeforeExactOriginalCleanup(int code, String reason)
       throws Exception {
     var socket = socket();
     sessions.open(socket);
@@ -1076,9 +1204,10 @@ class AuthenticatedDirectTextSessionsTest {
     sessions.close(socket, status);
     sessions.close(socket, new CloseStatus(1012, "backend_generation_closed"));
 
+    // The transport closes first, so a slow retirement cannot keep the player connected.
     var order = inOrder(fixture.cleanup(), socket);
-    order.verify(fixture.cleanup()).abandonAndRetire(fixture.original());
     order.verify(socket).close(status);
+    order.verify(fixture.cleanup()).abandonAndRetire(fixture.original());
     verify(socket, org.mockito.Mockito.times(1)).close(any());
     assertThat(connection.isCurrent()).isFalse();
     assertThatThrownBy(fixture.result()::compactJwtBytes).isInstanceOf(IllegalStateException.class);

@@ -16,6 +16,7 @@ import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.output.CommandOutput;
 import io.lettuce.core.protocol.CommandArgs;
 import io.lettuce.core.protocol.ProtocolKeyword;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,6 +44,7 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegatio
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.CallerIdentity;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.RecoveredCredential;
+import net.firedevops.firemud.accountservice.repository.AccountLoginCleanupConfiguration;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider.AcknowledgementRequirements;
@@ -179,6 +181,9 @@ class AccountGameplayDelegationResponseRecoveryPersistenceIntegrationTest {
 
     RecoveredCredential first =
         recoveryOwner.recoverInitialLoginResponse(intent.requestId(), accountId, caller);
+    new AccountLoginCleanupConfiguration()
+        .finishedLoginCleanup(dsl, new SimpleMeterRegistry())
+        .runPage();
     RecoveredCredential exactRetry =
         recoveryOwner.recoverInitialLoginResponse(intent.requestId(), accountId, caller);
 

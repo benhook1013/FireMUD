@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -501,6 +502,13 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var ordinary = mock(OrdinaryGameplayAdmissionOwner.class);
     var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
     var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    doAnswer(
+            invocation -> {
+              connection.admittedOrdinary = invocation.getArgument(0);
+              return null;
+            })
+        .when(connection)
+        .serve(admitted);
     when(ordinary.begin(currentJoin)).thenReturn(attempt);
     when(ordinary.admit(eq(attempt), eq(currentJoin), eq(login), any()))
         .thenAnswer(invocation -> {

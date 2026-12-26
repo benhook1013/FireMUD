@@ -387,6 +387,29 @@ Account answers ACTIVE only when all of the following hold:
 
 A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds, and any failure refuses the entry or fails the recheck; each of Account's SQL statements for the read stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
 
+### Authority change notices
+
+In the `playable-dev` first walk, the same Game Session workload can open `WatchAuthorityChanges` on the admission lease service with an empty request. Account verifies the same namespace and certificate as for a lineage check. Each Account process listens on one dedicated PostgreSQL connection outside the pool.
+
+- `KIND_READY` means the watcher is registered and Account is listening. Account sends it again after each listener reconnect. Game Session then [checks every local admission](../game-session-service/runtime-and-data.md#served-admissions-and-their-recheck).
+- `KIND_CHANGE` carries only the outbox stream key and positive decimal sequence. Account calls `pg_notify` in the transaction that inserts the event. PostgreSQL delivers the notice on commit. A rollback or exact retry delivers nothing.
+- Each process accepts up to 64 watchers. Each stream buffers up to 256 notices. A full buffer ends that stream with `RESOURCE_EXHAUSTED`, and a new watch over the limit gets the same retryable status. Other watchers continue independently.
+
+A notice only prompts a fresh [lineage check](#background-recheck-of-admitted-lineages). Account's reply determines whether an admission still stands.
+
+### Background recheck of admitted lineages
+
+`CheckOriginalNewGameplayLineages` answers up to 500 of those lineages in one call, for the same caller. Game Session uses it for both immediate and periodic [checks of served admissions](../game-session-service/runtime-and-data.md#served-admissions-and-their-recheck). Each lineage is answered ACTIVE, ENDED, or not at all; one that is left out is unknown and must not be treated as either.
+
+Every admission keeps the authority generations and the event positions it was granted on. Generations only rise, and every authority change appends an event in the same transaction. One lock-free SQL statement therefore decides almost every lineage:
+
+- ACTIVE when its token fence is ACTIVE, no account-wide security change is waiting, and its issuance fence, all four generations (issuer, account, tenant, membership) and all four event positions are where they were
+- ENDED when a generation or the issuance fence has moved on, its token was revoked, an account security change is waiting, its time is over, or it is not the exact confirmed lineage
+
+A lineage that is neither, because an event was appended without a new generation, gets the exact single read above while the caller still waits. The recheck reads Account's own records and not the Coordination Redis registry: a revocation is recorded in SQL first, and a lost registry record proves nothing about authority.
+
+The bounded first-walk implementation conservatively ends a lineage on a proven mismatch against its original authority tuple or membership baseline, including a version-only membership change. Authenticated tenant-role mutation is not available. Consequently, this check does not yet implement the accepted [ADR 0030](../../decisions/adr-0030-risk-based-active-session-revocation.md) target of preserving connected sessions across role changes that leave gameplay authority intact and refreshing their effective capabilities. Completing that owner path must distinguish non-revoking changes from every intervening revocation, including a restriction that was lifted before a check, without relaxing exact admission evidence or treating incomplete source history as authority.
+
 ### Operator Authorization References
 
 StartSession response recovery preserves the raw `firemud/account-response-envelope/aad/v1` grammar and authenticates the canonical authority-evidence bytes directly; no digest replaces those bytes. The authority bundle is bounded at 128 KiB, the complete canonical binding and exact response plaintext at 144 KiB each, and the AES-GCM envelope by that plaintext maximum plus its bounded header and tag. Repository and PostgreSQL storage allow at most 160 KiB. Forward migration [V126.3](../../../../services/account-service/src/main/resources/db/migration/V126.3__start_session_response_envelope_bounds.sql) replaces only the envelope-size guard and leaves retained ciphertext and the existing immutable/erasure rules intact.

@@ -107,6 +107,14 @@ class OrdinaryFirstWalkPlayConfiguration {
         account(), workload.tls(), workload.channels(), NS);
   }
 
+  /** Asks Account again about every served admission, in the background and many at a time. */
+  @Bean(destroyMethod = "close")
+  AdmittedSessions firstWalkAdmittedSessions(AccountGameplayAdmissionLeaseClient leases) {
+    var sessions = new AdmittedSessions(leases::checkOriginalNewLineages, Clock.systemUTC());
+    sessions.watch(leases::watchAuthorityChanges);
+    return sessions;
+  }
+
   @Bean(initMethod = "init", destroyMethod = "close")
   AccountTenantCapacityClient firstWalkTenantCapacity(FirstWalkWorkload workload) {
     return new AccountTenantCapacityClient(

@@ -32,6 +32,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -2019,8 +2020,7 @@ class AccountGameplayDelegationRedisIntegrationTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"NO_ROW", "UNBOUND", "BEFORE_SIGNING", "AFTER_TRANSIENT_SIGNING"})
-  void noKeyGuardAndAuthoritativeReadbackStayPendingWithoutHistoryQualification(String boundary)
-      throws Exception {
+  void noKeyGuardWaitsForExpiryWithoutClaimingNonissuance(String boundary) throws Exception {
     TestContext database = newPostgresContext();
     var dsl = database.dsl();
     var authorities = new AccountAuthorityGenerationRepository(dsl);
@@ -2046,9 +2046,10 @@ class AccountGameplayDelegationRedisIntegrationTest {
                   context,
                   net.firedevops.firemud.accountservice.repository
                       .AccountGameplayCredentialRequestBindingFixture.binding()));
+    var ticker = new java.util.concurrent.atomic.AtomicLong();
     var disposals =
         new net.firedevops.firemud.accountservice.repository
-            .AccountInitialGameplayLoginDisposalRepository(dsl);
+            .AccountInitialGameplayLoginDisposalRepository(dsl, ticker::get);
     var registry = org.mockito.Mockito.mock(AccountGameplayDelegationTokenRegistry.class);
     var owner =
         new net.firedevops.firemud.accountservice.service.session
@@ -2109,7 +2110,7 @@ class AccountGameplayDelegationRedisIntegrationTest {
                 .NONE);
     assertThat(owner.retire(identity, CALLER_WORKLOAD)).isEqualTo(first);
     var intent = inTransaction(database, () -> disposals.begin(identity, CALLER_WORKLOAD));
-    assertThat(inTransaction(database, () -> disposals.readUnqualifiedNoBinding(intent)))
+    assertThat(inTransaction(database, () -> disposals.observeGuardExpiry(intent)))
         .isEqualTo(first);
     for (UUID resolvedAccount : List.of(account, otherAccount)) {
       assertThatThrownBy(() ->
@@ -2152,6 +2153,12 @@ class AccountGameplayDelegationRedisIntegrationTest {
                         request)))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("exceptionClass=PSQLException; sqlState=23514");
+    ageExpiryProof(database, request, false);
+    ticker.addAndGet(java.time.Duration.ofSeconds(360).toNanos());
+    var expired = owner.retire(identity, CALLER_WORKLOAD);
+    assertThat(expired.disposition().name()).isEqualTo("EXPIRED");
+    assertThat(expired.disposalOperationId()).isEqualTo(first.disposalOperationId());
+    assertThat(owner.retire(identity, CALLER_WORKLOAD)).isEqualTo(expired);
     org.mockito.Mockito.verifyNoInteractions(registry);
 
     UUID rolledBackRequest = UUID.randomUUID();
@@ -2171,8 +2178,8 @@ class AccountGameplayDelegationRedisIntegrationTest {
                 "SELECT request_id FROM account_initial_gameplay_login_disposals WHERE request_id = ?",
                 rolledBackRequest))
         .isNull();
-    assertThatThrownBy(() ->
-            inTransaction(database, () -> disposals.readUnqualifiedNoBinding(rolledBackIntent)))
+    assertThatThrownBy(
+            () -> inTransaction(database, () -> disposals.observeGuardExpiry(rolledBackIntent)))
         .isInstanceOf(
             net.firedevops.firemud.accountservice.repository
                 .AccountInitialGameplayLoginDisposalRepository.DisposalUnavailableException.class);
@@ -2967,7 +2974,7 @@ class AccountGameplayDelegationRedisIntegrationTest {
    * the isolated Redis fixture proves ACL/AOF behavior over loopback, not TLS or deployed custody.
    */
   @ParameterizedTest
-  @ValueSource(strings = {"PASSWORD", "EMAIL_OTP"})
+  @ValueSource(strings = {"PASSWORD", "EMAIL_OTP", "REFUSED"})
   void canonicalPrimaryLoginCommitsActivatesAndRecoversDiscardedResponse(String authMode)
       throws Exception {
     RedisClient writer = redisClient(writerUri);
@@ -2992,7 +2999,7 @@ class AccountGameplayDelegationRedisIntegrationTest {
       seed.setUsername("primary-login-" + UUID.randomUUID());
       seed.setEmail("primary-login-" + UUID.randomUUID() + "@example.test");
       seed.setPasswordHash(passwordHash);
-      seed.setLoginAuthModes(authMode);
+      seed.setLoginAuthModes(otp ? "EMAIL_OTP" : "PASSWORD");
       Account account =
           inTransaction(
               database,
@@ -3116,6 +3123,12 @@ class AccountGameplayDelegationRedisIntegrationTest {
               AccountPlayerSignInLimits.concurrencyOnly(),
               Clock.systemUTC());
 
+      if ("REFUSED".equals(authMode)) {
+        refusedPasswordExpires(database, login, verifier, tokenRegistry, request);
+        assertThat(writerProvider.openedConnections()).isZero();
+        return;
+      }
+
       // Simulate a discarded delivery after full owner response production. Retain its exact bytes
       // only as the test oracle; this is not an authenticated network-loss/transport proof.
       var discarded = login.authenticate(request, CALLER_WORKLOAD, verifier);
@@ -3164,11 +3177,10 @@ class AccountGameplayDelegationRedisIntegrationTest {
               dsl.fetchOne(
                   "SELECT * FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
                   requestId));
-      var storedEnvelope =
-          Objects.requireNonNull(
-              dsl.fetchOne(
-                  "SELECT * FROM account_gameplay_delegation_response_envelopes WHERE request_id = ?",
-                  requestId));
+      String readEnvelope =
+          "SELECT * FROM account_gameplay_delegation_response_envelopes WHERE request_id = ?";
+      var storedEnvelope = dsl.fetchSingle(readEnvelope, requestId);
+      assertThat(storedEnvelope.get("finished_at")).isNull();
       assertThat(
               containsSequence(
                   storedEnvelope.get("envelope_bytes", byte[].class), discarded.compactJwtBytes()))
@@ -3229,11 +3241,7 @@ class AccountGameplayDelegationRedisIntegrationTest {
                   "SELECT * FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
                   requestId))
           .isEqualTo(storedOperation);
-      assertThat(
-              dsl.fetchOne(
-                  "SELECT * FROM account_gameplay_delegation_response_envelopes WHERE request_id = ?",
-                  requestId))
-          .isEqualTo(storedEnvelope);
+      assertThat(dsl.fetchSingle(readEnvelope, requestId)).isEqualTo(storedEnvelope);
       assertThat(
               dsl.fetchOne(
                   "SELECT * FROM account_email_login_challenge WHERE account_id = ?",
@@ -3317,22 +3325,31 @@ class AccountGameplayDelegationRedisIntegrationTest {
           .as(
               "purpose-specific denied tombstone cannot be read as an authorizing registry projection")
           .isInstanceOf(GameSessionAccountDelegationRegistryRecord.InvalidRecordException.class);
+      assertThat(dsl.fetchSingle(readEnvelope, requestId)).isEqualTo(storedEnvelope);
       var terminal = disposalOwner.retire(disposalRequest, CALLER_WORKLOAD);
       assertThat(terminal.disposition())
           .isEqualTo(
               net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult
                   .Disposition.RETIRED);
+      var retiredEnvelope = dsl.fetchSingle(readEnvelope, requestId);
+      var finishedAt = retiredEnvelope.get("finished_at", OffsetDateTime.class);
+      assertThat(finishedAt).isNotNull();
+      assertThat(finishedAt.toInstant())
+          .isAfterOrEqualTo(Instant.ofEpochMilli(committed.responseRecoveryExpiryEpochMillis()));
+      for (var field : storedEnvelope.fields()) {
+        if (!field.getName().equals("finished_at")) {
+          assertThat(Objects.deepEquals(storedEnvelope.get(field), retiredEnvelope.get(field)))
+              .as("Retirement must preserve %s", field.getName())
+              .isTrue();
+        }
+      }
       assertThat(disposalOwner.retire(disposalRequest, CALLER_WORKLOAD)).isEqualTo(terminal);
       assertThat(
               dsl.fetchOne(
                   "SELECT * FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
                   requestId))
           .isEqualTo(storedOperation);
-      assertThat(
-              dsl.fetchOne(
-                  "SELECT * FROM account_gameplay_delegation_response_envelopes WHERE request_id = ?",
-                  requestId))
-          .isEqualTo(storedEnvelope);
+      assertThat(dsl.fetchSingle(readEnvelope, requestId)).isEqualTo(retiredEnvelope);
       // A captured pre-disposal physical registration cannot resurrect, even after SQL completion.
       assertThatThrownBy(() ->
               redis.registerPending(
@@ -3920,6 +3937,175 @@ class AccountGameplayDelegationRedisIntegrationTest {
       throw new IllegalStateException(
           "Invalid sealed selected projection fixture", malformedFixture);
     }
+  }
+
+  private static void refusedPasswordExpires(
+      TestContext database,
+      AccountGameplayCanonicalLoginOwner login,
+      AccountGameplayPrimaryCredentialVerifier verifier,
+      AccountGameplayDelegationTokenRegistry registry,
+      CanonicalGameplayLoginRequest valid) {
+    var dsl = database.dsl();
+    var request =
+        new net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalRequest(
+            valid.requestId(), valid.sourceContext().contextId(), null);
+    var ticker = new java.util.concurrent.atomic.AtomicLong();
+    var owner = disposalOwner(database, registry, ticker);
+    var wrong =
+        new CanonicalGameplayLoginRequest(
+            valid.requestId(), valid.email(), "incorrect-password", valid.sourceContext());
+    assertThatThrownBy(() -> login.authenticate(wrong, CALLER_WORKLOAD, verifier))
+        .isInstanceOf(
+            net.firedevops.firemud.accountservice.service.exception.AuthenticationException.class);
+    var pending = owner.retire(request, CALLER_WORKLOAD);
+    assertThat(pending.disposition().name()).isEqualTo("PENDING");
+    assertThat(owner.retire(request, CALLER_WORKLOAD)).isEqualTo(pending);
+    String remove = "DELETE FROM account_initial_gameplay_login_disposals WHERE request_id = ?";
+    assertThatThrownBy(() -> dsl.execute(remove, request.requestId()))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("sqlState=23514");
+    assertThatThrownBy(() ->
+            dsl.execute(
+                "UPDATE account_login_expiry_fence SET finished_at=clock_timestamp() WHERE request_id=?",
+                request.requestId()))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("sqlState=23514");
+    assertThatThrownBy(() -> login.authenticate(valid, CALLER_WORKLOAD, verifier))
+        .isInstanceOf(
+            AccountGameplayDelegationIssuanceRepository.IdempotencyConflictException.class);
+
+    // The database clock alone, moved forward or not, never ends the wait.
+    ageExpiryProof(database, request.requestId(), false);
+    assertThat(owner.retire(request, CALLER_WORKLOAD)).isEqualTo(pending);
+    ticker.addAndGet(java.time.Duration.ofSeconds(360).toNanos() - 1);
+    assertThat(owner.retire(request, CALLER_WORKLOAD)).isEqualTo(pending);
+    ticker.incrementAndGet();
+    // A restarted Account has seen nothing itself, so it starts the wait again.
+    assertThat(disposalOwner(database, registry, ticker).retire(request, CALLER_WORKLOAD))
+        .isEqualTo(pending);
+    restrictedRoleWaitsAgainAfterLosingSightOfTheDatabaseRun(database, request, ticker);
+    var expired = owner.retire(request, CALLER_WORKLOAD);
+    assertThat(expired.disposition().name()).isEqualTo("EXPIRED");
+    assertThat(expired.proofKind().name()).isEqualTo("GUARD_WINDOW_ELAPSED");
+    assertThat(expired.disposalOperationId()).isEqualTo(pending.disposalOperationId());
+    assertThatThrownBy(() -> dsl.execute(remove, request.requestId()))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("sqlState=23514");
+
+    // The recorded completion outlives the process that proved it.
+    assertThat(disposalOwner(database, registry, ticker).retire(request, CALLER_WORKLOAD))
+        .isEqualTo(expired);
+    ageExpiryProof(database, request.requestId(), true);
+    assertThat(
+            dsl.fetchSingle("SELECT deleted_count FROM account_sweep_finished_logins(null,null)")
+                .get(0, Long.class))
+        .isOne();
+    assertThat(
+            dsl.fetchOne(
+                "SELECT 1 FROM account_initial_gameplay_login_disposals WHERE request_id=?",
+                request.requestId()))
+        .isNull();
+    assertThat(owner.retire(request, CALLER_WORKLOAD)).isEqualTo(expired);
+    assertThatThrownBy(
+            () -> owner.retire(request, "spiffe://firemud/ns/other/sa/game-session-service"))
+        .isInstanceOf(
+            net.firedevops.firemud.accountservice.repository
+                .AccountInitialGameplayLoginDisposalRepository.DisposalConflictException.class);
+    assertThatThrownBy(() -> login.authenticate(valid, CALLER_WORKLOAD, verifier))
+        .isInstanceOf(
+            AccountGameplayDelegationIssuanceRepository.IdempotencyConflictException.class);
+    assertThat(
+            dsl.fetchOne(
+                "SELECT 1 FROM account_gameplay_delegation_issuance_operations WHERE request_id=?",
+                request.requestId()))
+        .isNull();
+    assertThatThrownBy(() -> dsl.execute("DELETE FROM account_login_expiry_fence"))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("sqlState=23514");
+  }
+
+  // Only the disposable fixture ages. Every owner read and manual DELETE runs with guards on.
+  private static void restrictedRoleWaitsAgainAfterLosingSightOfTheDatabaseRun(
+      TestContext database,
+      net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalRequest request,
+      java.util.concurrent.atomic.AtomicLong ticker) {
+    var dsl = database.dsl();
+    String schema = dsl.fetchSingle("SELECT current_schema()").get(0, String.class);
+    String role = "account_guard_" + UUID.randomUUID().toString().replace("-", "");
+    long window = java.time.Duration.ofSeconds(360).toNanos();
+    var disposals =
+        new net.firedevops.firemud.accountservice.repository
+            .AccountInitialGameplayLoginDisposalRepository(dsl, ticker::get);
+    var intent = inTransaction(database, () -> disposals.begin(request, CALLER_WORKLOAD));
+    java.util.function.Supplier<String> observe =
+        () ->
+            inTransaction(
+                database,
+                () -> {
+                  dsl.execute("SET LOCAL ROLE " + role);
+                  return disposals.observeGuardExpiry(intent).disposition().name();
+                });
+    dsl.execute("CREATE ROLE " + role + " NOLOGIN");
+    try {
+      dsl.execute("GRANT USAGE ON SCHEMA " + schema + " TO " + role);
+      dsl.execute("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA " + schema + " TO " + role);
+      dsl.execute("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA " + schema + " TO " + role);
+      database
+          .transaction()
+          .executeWithoutResult(status -> {
+            disposals.observeGuardExpiry(intent);
+            status.setRollbackOnly();
+          });
+      ticker.addAndGet(window);
+      // The rolled-back read started nothing.
+      assertThat(observe.get()).isEqualTo("PENDING");
+      ticker.addAndGet(window);
+      dsl.execute("REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC");
+      try {
+        assertThat(observe.get()).isEqualTo("PENDING");
+      } finally {
+        dsl.execute("GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO PUBLIC");
+      }
+      assertThat(observe.get()).isEqualTo("PENDING");
+      ticker.addAndGet(window);
+      assertThat(observe.get()).isEqualTo("EXPIRED");
+    } finally {
+      dsl.execute("DROP OWNED BY " + role);
+      dsl.execute("DROP ROLE " + role);
+    }
+  }
+
+  private static net.firedevops.firemud.accountservice.service.session
+          .AccountInitialGameplayLoginDisposalOwner
+      disposalOwner(
+          TestContext database,
+          AccountGameplayDelegationTokenRegistry registry,
+          java.util.concurrent.atomic.AtomicLong ticker) {
+    return new net.firedevops.firemud.accountservice.service.session
+        .AccountInitialGameplayLoginDisposalOwner(
+        new net.firedevops.firemud.accountservice.repository
+            .AccountInitialGameplayLoginDisposalRepository(database.dsl(), ticker::get),
+        registry,
+        database.manager());
+  }
+
+  private static void ageExpiryProof(TestContext database, UUID id, boolean finished) {
+    database
+        .transaction()
+        .executeWithoutResult(status -> {
+          var dsl = database.dsl();
+          dsl.execute(
+              "ALTER TABLE account_login_expiry_fence DISABLE TRIGGER account_protect_login_expiry");
+          assertThat(
+                  dsl.execute(
+                      finished
+                          ? "UPDATE account_login_expiry_fence SET observed_at=now()-interval '9 days', finished_at=now()-interval '8 days' WHERE request_id=?"
+                          : "UPDATE account_login_expiry_fence SET observed_at=now()-interval '361 seconds' WHERE request_id=?",
+                      id))
+              .isOne();
+          dsl.execute(
+              "ALTER TABLE account_login_expiry_fence ENABLE TRIGGER account_protect_login_expiry");
+        });
   }
 
   private TestContext newPostgresContext() {
