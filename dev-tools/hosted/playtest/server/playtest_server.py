@@ -317,7 +317,7 @@ class Server:
                                     "--output", "json"]))["data"]
         pem = "".join(base64.b64decode(secret[item], validate=True).decode("ascii").strip() + "\n"
                       for item in ("tls.crt", "tls.key"))
-        # HAProxy also reads the install tool's certificate for TCP Proxy, and an update may replace that.
+        # HAProxy also reads the install tool's certificate for TCP Proxy, which `public` replaces.
         edge = "".join((self.folder / "telnet-edge" / name).read_text(encoding="ascii") for name in ("client.pem", "ca.crt"))
         digest = hashlib.sha256((pem + edge).encode()).hexdigest()
         installed = self.entrance_certificate
@@ -329,6 +329,12 @@ class Server:
         # Does nothing while HAProxy is stopped: opening the entrance is a person's decision.
         run(["systemctl", "try-reload-or-restart", ENTRANCE_UNIT])
         self.save(certificate=digest)
+
+    def check_internal_certificate(self):
+        """The install tool's certificates last a year and nothing renews them by itself."""
+        lasts = run(["openssl", "x509", "-in", self.folder / "telnet-edge/client.pem", "-noout", "-checkend", "2592000"],
+                    check=False, stdout=subprocess.DEVNULL)
+        require(lasts.returncode == 0, "The game's internal certificates run out within 30 days")
 
     @staticmethod
     def check_certificate(path, pem):
@@ -418,7 +424,7 @@ class Server:
         if self.state.get("blocked"):
             raise Stopped(f"Stopped for a person ({self.state['blocked']}); see README.md, then run `retry`")
         require(self.state.get("commit"), "The game isn't installed yet")
-        for step in (self.back_up, self.update, self.renew_certificate):
+        for step in (self.back_up, self.update, self.check_internal_certificate):
             self.attempt(step, failures)
             if self.state.get("changing") or self.state.get("blocked"):
                 break

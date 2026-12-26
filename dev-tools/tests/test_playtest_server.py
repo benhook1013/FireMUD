@@ -73,7 +73,7 @@ class Tick(unittest.TestCase):
         self.clock = 1_800_000_000
         self.players, self.codes, self.calls = 0, {}, []
         self.remote, self.upload_works = {}, True
-        self.secret = self.make_certificate()
+        self.secret, self.edge = self.make_certificate(), "".join(self.make_certificate(days=60))
         self.signed, self.built_from = True, None
         # As in firemud-playtest-tick.service.
         self.addCleanup(os.umask, os.umask(0o077))
@@ -90,8 +90,8 @@ class Tick(unittest.TestCase):
         self.server.adopt(self.commits[0])
         (self.root / "entrance.pem").write_text("".join(self.secret), encoding="ascii")
         (self.root / "world/telnet-edge").mkdir()
-        for name, text in (("client.pem", "edge"), ("ca.crt", "ca")):
-            (self.root / "world/telnet-edge" / name).write_text(text, encoding="ascii")
+        for name in ("client.pem", "ca.crt"):
+            (self.root / "world/telnet-edge" / name).write_text(self.edge, encoding="ascii")
         self.server.save(certificate=self.certificate_digest(), backup="20250101T000000Z", takenTime=self.clock)
         self.calls.clear()
 
@@ -109,7 +109,7 @@ class Tick(unittest.TestCase):
         self.published = {"release.json": release_text(commit), "web-client": WEB + "\n"}
 
     def certificate_digest(self):
-        return hashlib.sha256(("".join(self.secret) + "edgeca").encode()).hexdigest()
+        return hashlib.sha256(("".join(self.secret) + self.edge * 2).encode()).hexdigest()
 
     @staticmethod
     def make_certificate(name=playtest.HOST, days=30):
@@ -304,8 +304,10 @@ class Tick(unittest.TestCase):
         self.calls.clear()
         self.server.tick()
         self.assertEqual([], self.calls)
-        (self.root / "world/telnet-edge/client.pem").write_text("new", encoding="ascii")
-        self.server.tick()
+        (self.root / "world/telnet-edge/client.pem").write_text(
+            "".join(self.make_certificate(days=29)), encoding="ascii")
+        with self.assertRaisesRegex(playtest.Stopped, "within 30 days"):
+            self.server.tick()
         self.assertEqual(["systemctl try-reload-or-restart haproxy.service"], self.calls)
 
     def test_keeps_the_old_certificate_when_the_new_one_is_unusable(self):
