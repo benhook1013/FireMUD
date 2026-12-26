@@ -117,6 +117,7 @@ import org.springframework.mock.env.MockEnvironment;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.annotation.ScheduledAnnotationBeanPostProcessor;
 import org.springframework.scheduling.annotation.SchedulingConfiguration;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -141,6 +142,7 @@ import tools.jackson.databind.node.ObjectNode;
  * evidence of genuine external installation completeness or custody.
  */
 @Testcontainers(disabledWithoutDocker = true)
+@DirtiesContext
 @SuppressWarnings("resource")
 @SpringBootTest(
     classes = WorldManagementServiceApplication.class,

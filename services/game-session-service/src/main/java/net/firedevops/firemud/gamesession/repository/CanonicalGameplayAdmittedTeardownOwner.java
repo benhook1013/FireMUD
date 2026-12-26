@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt;
 import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.repository.AdmittedTeardownSweep.Duty;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayAdmittedTeardownRepository.State;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayAdmittedTeardownRepository.Work;
 import org.jooq.DSLContext;
@@ -27,7 +28,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       LoggerFactory.getLogger(CanonicalGameplayAdmittedTeardownOwner.class);
   private static final Duration FENCE_LIMIT = Duration.ofSeconds(10);
   private static final Duration TURN_LIMIT = Duration.ofSeconds(10);
-  private static final int PAGE = 50;
+  private static final Duration SWEEP_SLICE = Duration.ofSeconds(4);
 
   /** Returns only after Account's exact acknowledgement; anything else is redelivered. */
   @FunctionalInterface
@@ -45,6 +46,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
   private final CanonicalGameplayIssuerBindingLocalRetirementRedisOwner retirementRedis;
   private final ReceiptDelivery account;
   private final Clock clock;
+  private final AdmittedTeardownSweep sweep;
   private final Semaphore capacityTurn = new Semaphore(1, true);
 
   CanonicalGameplayAdmittedTeardownOwner(
@@ -74,6 +76,9 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
             redis, scripts, projections, retirements, issuerSource);
     this.account = Objects.requireNonNull(account);
     this.clock = Objects.requireNonNull(clock);
+    this.sweep =
+        new AdmittedTeardownSweep(
+            duty -> teardowns.claim(duty, clock.millis()), this::resume, SWEEP_SLICE);
   }
 
   @Override
@@ -85,6 +90,15 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       if (work == null)
         throw new IllegalStateException("Recovered FINAL has no retained admission");
     }
+    Outcome outcome = release(work);
+    if (outcome == Outcome.ENDED && teardowns.claimReceipt(transitionId)) {
+      deliver(required(transitionId));
+    }
+    return outcome;
+  }
+
+  private Outcome release(Work work) {
+    UUID transitionId = work.transitionId();
     if (work.logoutId() == null) {
       // One admission has one logout identity, so concurrent LOGOUT, close and expiry agree.
       intents.prepare(
@@ -116,8 +130,9 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       teardowns.complete(work);
       work = required(transitionId);
     }
-    if (work.state() == State.TERMINAL) deliver(work);
-    return Outcome.ENDED;
+    return work.state() == State.TERMINAL || work.state() == State.RETIRED
+        ? Outcome.ENDED
+        : Outcome.CLOSING;
   }
 
   /**
@@ -146,29 +161,23 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
     return false;
   }
 
-  /**
-   * Settles every lost FINAL, resumes every unfinished teardown, and starts one for each admission
-   * whose session continuity is over. One stuck original never holds back the others. Returns how
-   * many are left.
-   */
+  /** Resumes a bounded share of each duty. Returns how many attempts were deferred. */
   public int resumeUnfinished() {
-    int remaining = resolveLostFinals();
-    UUID after = new UUID(0, 0);
-    while (true) {
-      var page = teardowns.unfinished(clock.millis(), after, PAGE);
-      for (UUID transitionId : page) {
-        try {
-          end(transitionId);
-          var work = teardowns.read(transitionId);
-          if (work != null && work.state() != State.RETIRED) remaining++;
-        } catch (RuntimeException unresolved) {
-          remaining++;
-          LOG.warn("Admitted gameplay teardown will be retried", unresolved);
-        }
+    return sweep.run();
+  }
+
+  private boolean resume(Duty duty, UUID transitionId) {
+    return switch (duty) {
+      case FINAL -> {
+        resolveFinal(transitionId);
+        yield true;
       }
-      if (page.size() < PAGE) return remaining;
-      after = page.getLast();
-    }
+      case RELEASE -> {
+        Work work = teardowns.read(transitionId);
+        yield work != null && release(work) == Outcome.ENDED;
+      }
+      case RECEIPT -> deliver(required(transitionId));
+    };
   }
 
   /**
@@ -196,26 +205,9 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
     return Long.parseLong((String) candidate.leaseEvidence().carrier().get("expiresAt"));
   }
 
-  private int resolveLostFinals() {
-    int remaining = 0;
-    UUID after = new UUID(0, 0);
-    while (true) {
-      var page = teardowns.unresolvedFinals(after, PAGE);
-      for (UUID transitionId : page) {
-        try {
-          resolveFinal(transitionId);
-        } catch (RuntimeException unresolved) {
-          remaining++;
-          LOG.warn("Unresolved original FINAL will be retried", unresolved);
-        }
-      }
-      if (page.size() < PAGE) return remaining;
-      after = page.getLast();
-    }
-  }
-
   /** The character is already free, so an unavailable Account only delays its own usage. */
-  private void deliver(Work work) {
+  private boolean deliver(Work work) {
+    if (work.state() != State.TERMINAL) return work.state() == State.RETIRED;
     var receipt = teardowns.retainedReceipt(work);
     try {
       account.deliver(receipt);
@@ -223,9 +215,10 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       LOG.warn(
           "Account has not acknowledged a terminal receipt; it will be redelivered causes={}",
           FailureCauses.of(unacknowledged));
-      return;
+      return false;
     }
     teardowns.retire(work);
+    return true;
   }
 
   private Work required(UUID transitionId) {

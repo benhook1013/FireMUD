@@ -5,10 +5,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
 import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
@@ -136,6 +138,16 @@ class MovePlannerTest {
     assertThat(reads.get()).isZero();
     assertThatThrownBy(() -> planner.plan(request)).isInstanceOf(StatusRuntimeException.class);
     assertThatThrownBy(() -> planner.plan(pick(1))).isInstanceOf(StatusRuntimeException.class);
+  }
+
+  @Test
+  void worldReadInheritsBothTheShortFirstPlanAndTheLongRetry() {
+    var first = Deadline.after(80, TimeUnit.MILLISECONDS);
+    var retry = Deadline.after(2, TimeUnit.SECONDS);
+    assertThat(MovePlanner.readDeadline(first, 80)).isEqualTo(first);
+    assertThat(MovePlanner.readDeadline(retry, 80)).isEqualTo(retry);
+    assertThat(MovePlanner.readDeadline(null, 80).timeRemaining(TimeUnit.MILLISECONDS))
+        .isLessThanOrEqualTo(80);
   }
 
   @Test

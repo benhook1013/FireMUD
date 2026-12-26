@@ -22,6 +22,12 @@ In player-facing environments, the interim `jwt-signing-keys` private bundle is 
 
 The configurable cleanup margin controls issued-token registry retention only. Gameplay continuity is a separate Game Session policy documented in [Reconnection](../../system-architecture-reconnection.md); Account configuration does not derive or widen that lifetime.
 
+### Issuer source reads
+
+The [current and exact issuer reads](api-contracts.md#canonical-issuer-authority-source-read) share a private pool when gameplay login and canonical realm admission are enabled. Budget up to four additional PostgreSQL connections per Account instance. This pool starts empty, keeps no minimum idle connections and closes on shutdown. It uses the main Account pool’s database URL, schema and credentials. Flyway and other Account work stay on the main pool with their existing timeouts.
+
+The caller waits for at most five seconds, or less if its deadline is earlier. The private pool allows up to five seconds to borrow a connection and three seconds to establish the TCP connection. Its PostgreSQL driver allows six seconds of socket read inactivity, including during commit and rollback. The driver sends a query cancellation on a separate socket and holds the connection lock while waiting for the server to close it. Only the issuer pool sets `cancelSignalTimeout` to one second for each of the cancel socket’s connect and read waits. A cancel already in progress can therefore delay cleanup beyond the data socket timeout. Each of the four read slots stays occupied until the transaction and connection cleanup finish. A timed-out connection is discarded and the next read can open a new one.
+
 ### Kubernetes Workload Namespace
 
 The Account Helm Deployment supplies `FIREMUD_GRPC_WORKLOAD_NAMESPACE` from the pod's `metadata.namespace` through the Kubernetes downward API. The chart reserves this variable and rejects an `extraEnv` entry with the same name; other `extraEnv` entries remain available. Account uses this configured namespace for the workload-peer checks described in the [Account API contract](./api-contracts.md).
@@ -88,6 +94,8 @@ It also reads its Coordination user from `account-coordination/`, the Control UI
 `firemud.account.public-registration.enabled` decides whether `POST /accounts` creates accounts for anyone who asks. With the ordinary first walk on it is `false` unless set, and the route answers 403; everywhere else it is `true`. The install tool registers its people through Account's operator listener, which this switch doesn't touch.
 
 ### Browser Sign-In Tokens
+
+With both first-walk switches enabled, Account registers the [browser sign-in RPC](./api-contracts.md#browser-sign-in-on-the-first-walk) on its existing workload mTLS listener on port 6565. This method requires no player bearer. It accepts only the certificate identity `spiffe://firemud/ns/playable-dev/sa/spring-cloud-gateway`. Account's web listener returns 403 for direct login and bootstrap attempts. With the browser switch off, the RPC is absent and the usual HTTP handlers remain available.
 
 `firemud.first-walk.browser.enabled=true` also lets Account issue and later accept the single-use connect tokens of the [browser connection](../spring-cloud-gateway/configuration.md#browser-connection). It needs no further mount. Account's Coordination user must also be allowed `HGETALL` on `gateway:connect-token:{gateway-connect-token-replay-v1}:readiness`, because a token is issued only while Gateway's readiness record is OPEN and only for the fence that it shows.
 

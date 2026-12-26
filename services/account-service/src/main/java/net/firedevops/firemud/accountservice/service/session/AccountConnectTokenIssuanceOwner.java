@@ -49,6 +49,7 @@ public final class AccountConnectTokenIssuanceOwner {
   private static final String EVIDENCE_SCHEMA = "connect-token-issuance-evidence/v1";
   private static final String BINDING_SCHEMA = "connect-token-response-binding/v1";
 
+  private final AccountPlayerBootstrapCallerVerifier callers;
   private final AccountRepository accounts;
   private final AccountConnectTokenIssuanceRepository operations;
   private final AccountConnectIssuanceFenceCaptureRepository fences;
@@ -62,6 +63,7 @@ public final class AccountConnectTokenIssuanceOwner {
   private final Clock clock;
 
   AccountConnectTokenIssuanceOwner(
+      AccountPlayerBootstrapCallerVerifier callers,
       AccountRepository accounts,
       AccountConnectTokenIssuanceRepository operations,
       AccountConnectIssuanceFenceCaptureRepository fences,
@@ -78,6 +80,7 @@ public final class AccountConnectTokenIssuanceOwner {
           "firemud.account.tokens.connect-token-expiration-ms must be from 1000 to 30000");
     }
     this.lifetimeSeconds = lifetimeMs / 1_000L;
+    this.callers = Objects.requireNonNull(callers);
     this.accounts = Objects.requireNonNull(accounts);
     this.operations = Objects.requireNonNull(operations);
     this.fences = Objects.requireNonNull(fences);
@@ -90,7 +93,8 @@ public final class AccountConnectTokenIssuanceOwner {
     this.clock = Objects.requireNonNull(clock);
   }
 
-  public ConnectTokenResult issue(CanonicalJoinScopeV2 scope, String requestId) {
+  public ConnectTokenResult issue(
+      CanonicalJoinScopeV2 scope, String requestId, String bootstrapToken) {
     final Lookup request;
     try {
       request =
@@ -103,12 +107,14 @@ public final class AccountConnectTokenIssuanceOwner {
     long replayFence = readiness.requireOpenFence();
     try {
       Claimed claimed =
-          Objects.requireNonNull(transaction.execute(status -> claim(request, replayFence)));
+          Objects.requireNonNull(
+              transaction.execute(status -> claim(request, replayFence, bootstrapToken)));
       if (claimed.stored() != null) return answer(scope, requestId, claimed.stored(), true);
 
       Candidate candidate = sign(scope, requestId, replayFence, claimed);
       return Objects.requireNonNull(
-          transaction.execute(status -> commit(scope, request, replayFence, claimed, candidate)));
+          transaction.execute(
+              status -> commit(scope, request, replayFence, claimed, candidate, bootstrapToken)));
     } catch (AuthenticationException outcome) {
       throw outcome;
     } catch (RuntimeException unavailable) {
@@ -117,9 +123,9 @@ public final class AccountConnectTokenIssuanceOwner {
     }
   }
 
-  private Claimed claim(Lookup request, long replayFence) {
-    Snapshot snapshot = currentAuthority(request);
-    Operation operation = operations.claim(request);
+  private Claimed claim(Lookup request, long replayFence, String bootstrapToken) {
+    Snapshot snapshot = currentAuthority(request, bootstrapToken);
+    Operation operation = operations.claim(request, SessionServiceImpl.tokenHash(bootstrapToken));
     if (operation.committed()) {
       return new Claimed(operation, snapshot, null, stored(operation, request, replayFence));
     }
@@ -173,9 +179,10 @@ public final class AccountConnectTokenIssuanceOwner {
       Lookup request,
       long replayFence,
       Claimed claimed,
-      Candidate candidate) {
-    Snapshot current = currentAuthority(request);
-    Operation operation = operations.lock(request);
+      Candidate candidate,
+      String bootstrapToken) {
+    Snapshot current = currentAuthority(request, bootstrapToken);
+    Operation operation = operations.lock(request, SessionServiceImpl.tokenHash(bootstrapToken));
     if (operation.committed()) {
       // Another identical request won; its token is the only one that ever leaves Account.
       return answer(scope, request.requestId(), stored(operation, request, replayFence), true);
@@ -207,6 +214,8 @@ public final class AccountConnectTokenIssuanceOwner {
           operation,
           candidate.jti(),
           tokenHash,
+          Instant.ofEpochSecond(candidate.expiresAt())
+              .plusMillis(GameplayConnectToken.MAX_CLOCK_SKEW_MILLIS),
           replayFence,
           evidence,
           new Envelope(
@@ -264,10 +273,14 @@ public final class AccountConnectTokenIssuanceOwner {
     }
   }
 
-  private Snapshot currentAuthority(Lookup request) {
+  private Snapshot currentAuthority(Lookup request, String bootstrapToken) {
     accounts
         .findByAccountUuidForUpdate(request.accountId())
         .orElseThrow(() -> new IllegalStateException("Account is unavailable"));
+    // The same row serializes logout and LOGIN. Recheck on both sides of signing outside SQL.
+    if (!request.accountId().equals(callers.requireCaller(bootstrapToken).accountUuid())) {
+      throw new AuthenticationException("CONNECT_CONTEXT_INVALID", "Invalid bootstrap token");
+    }
     Snapshot snapshot = memberships.readCurrent(request.accountId(), request.tenantId());
     if (!"ACTIVE".equals(snapshot.membershipLifecycleState())
         || !snapshot.gameplayAdmissionAllowed()) {

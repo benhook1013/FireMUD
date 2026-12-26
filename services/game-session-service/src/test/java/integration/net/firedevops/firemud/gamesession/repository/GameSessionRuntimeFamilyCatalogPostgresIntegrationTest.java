@@ -138,6 +138,13 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
+  void admittedCleanupClaimsBoundBothServersAndRecoverAfterACrash() throws Exception {
+    try (Fixture f = fixture(null)) {
+      AdmittedTeardownSweepPostgresProof.run(f.source);
+    }
+  }
+
+  @Test
   void currentCombinedChainSealsEveryEmptyTableActualRenamesComponentsAndExplicitBlockingGaps() {
     try (Fixture f = fixture(null)) {
       Map<String, String> before = f.rows(f.tables());
@@ -211,7 +218,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "game_session_canonical_realm_catalog.private_preparation_request_id",
               "game_session_private_catalog_revision_history",
               "game_session_current_private_catalog_revisions",
-              "game_session_original_new_admitted_logout_intent")) {
+              "game_session_original_new_admitted_logout_intent",
+              "game_session_admitted_teardown_retry")) {
         assertThat(catalog.families()).anyMatch(family -> family.familyId().equals(name));
       }
       assertPrivateRevisionClassifications(catalog);

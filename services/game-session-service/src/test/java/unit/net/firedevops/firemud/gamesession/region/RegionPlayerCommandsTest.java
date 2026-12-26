@@ -382,6 +382,63 @@ class RegionPlayerCommandsTest {
   }
 
   @Test
+  void laterSavesDoNotSpendTheQueryBudgetOfAnEarlierLook() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var checks = new LinkedBlockingQueue<Long>();
+    var answer = new CompletableFuture<TextCommandInterpretationResult>();
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          long hint = call.getArgument(1);
+          checks.add(hint);
+          return hint == 101
+              ? RegionPlayerLook.Pending.WAIT
+              : new RegionPlayerLook.View(
+                  102, PlayerOutput.message("Room 102", "message.gameplay.received"));
+        });
+    player.receive(step("north"), replies::add);
+    var north = take();
+    player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), answer::complete);
+    assertThat(checks.poll(1, TimeUnit.SECONDS)).isEqualTo(101L);
+    // Wait for each group to reach the store so these really are separate saves.
+    for (int i = 0; i < 12; i++) {
+      player.receive(step("east"), replies::add);
+      assertThat(take().command().getSessionSequence()).isEqualTo(2L + i);
+    }
+    assertThat(connections.deliver(notice(applied(north, 102)))).isTrue();
+    assertThat(answer.get(1, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
+    // After the first check, only the original save (if it was in flight) and finish matter.
+    assertThat(checks).hasSizeLessThanOrEqualTo(2).endsWith(102L);
+  }
+
+  @Test
+  void manyEarlierFinishesLeaveRoomForBothRemoteReadsAndOneCorrection() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var steps = new java.util.ArrayList<Input>();
+    for (int i = 0; i < 8; i++) {
+      player.receive(step("north"), replies::add);
+      steps.add(take());
+    }
+    var checks = new LinkedBlockingQueue<Long>();
+    var answer = new CompletableFuture<TextCommandInterpretationResult>();
+    when(look.attempt(any(), anyLong(), any(), any(), any()))
+        .thenAnswer(call -> {
+          long hint = call.getArgument(1);
+          checks.add(hint);
+          return hint < 109
+              ? RegionPlayerLook.Pending.WAIT
+              : new RegionPlayerLook.View(
+                  109, PlayerOutput.message("Room 109", "message.gameplay.received"));
+        });
+    player.receive(new TextCommand(TextCommandType.LOOK, List.of(), "look"), answer::complete);
+    for (int i = 0; i < steps.size(); i++) {
+      if (i < 5) assertThat(checks.poll(1, TimeUnit.SECONDS)).isNotNull();
+      assertThat(connections.deliver(notice(applied(steps.get(i), 102 + i)))).isTrue();
+    }
+    assertThat(answer.get(1, TimeUnit.SECONDS).commandResult().accepted()).isTrue();
+    assertThat(checks).containsExactly(109L);
+  }
+
+  @Test
   void savedStepsCarryTheGamePaceAndNeverBlockTypingOrReads() throws Exception {
     var commands = open(FIRST_SOCKET, this::save);
     var observed = new LinkedBlockingQueue<Long>();

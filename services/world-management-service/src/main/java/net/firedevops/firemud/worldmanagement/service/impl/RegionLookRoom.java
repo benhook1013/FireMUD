@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.service.impl;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Status;
 import java.util.ArrayList;
 import java.util.List;
@@ -61,6 +62,9 @@ public final class RegionLookRoom {
   private final DSLContext dsl;
   private final ObjectMapper mapper;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The injected DSLContext and ObjectMapper are shared service dependencies")
   public RegionLookRoom(DSLContext dsl, ObjectMapper mapper) {
     this.dsl = Objects.requireNonNull(dsl);
     this.mapper = Objects.requireNonNull(mapper);

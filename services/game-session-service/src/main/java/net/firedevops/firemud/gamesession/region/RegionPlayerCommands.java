@@ -458,14 +458,16 @@ public final class RegionPlayerCommands {
                     : refusal(reply.reason()));
           }
         }
-        changed();
+        changed(group.getFirst().command().getSessionSequence());
       }
     }
     workers.execute(this::nextGroup);
   }
 
-  private void changed() {
-    for (Read read : reads) read.wake();
+  private void changed(long firstSequence) {
+    for (Read read : reads) {
+      if (firstSequence <= read.target.lastStepSequence()) read.wake();
+    }
   }
 
   /** Serializes the acknowledgment with duplicate deliveries, without blocking typed input. */
@@ -505,7 +507,7 @@ public final class RegionPlayerCommands {
           output.addAll(response.outputs());
           answered.add(id);
         }
-        if (!own.isEmpty() && answered.isEmpty()) changed();
+        if (!own.isEmpty() && answered.isEmpty()) changed(0);
       }
       boolean newLines = tick > lastAudienceTick && !others.isEmpty();
       if (newLines && observer == null && answered.isEmpty()) return false;
@@ -526,8 +528,12 @@ public final class RegionPlayerCommands {
       }
       if (!answered.isEmpty()) {
         synchronized (inputLock) {
-          answered.forEach(unanswered::remove);
-          changed();
+          long first = Long.MAX_VALUE;
+          for (var id : answered) {
+            var step = unanswered.remove(id);
+            if (step != null) first = Math.min(first, step.command().getSessionSequence());
+          }
+          changed(first);
         }
       }
       return true;
@@ -560,6 +566,8 @@ public final class RegionPlayerCommands {
     private final String locale;
     private final Deadline deadline = Deadline.after(2, TimeUnit.SECONDS);
     private final RegionPlayerLook.Target target;
+    // Reserve two reads apiece for World and Entity in case World corrects the room.
+    private int remainingChecks = 6;
     private boolean running;
     private boolean dirty;
 
@@ -586,11 +594,21 @@ public final class RegionPlayerCommands {
     }
 
     void wake() {
-      if (running) dirty = true;
-      else {
-        running = true;
-        Thread.startVirtualThread(this);
+      if (running) {
+        dirty = true;
+        return;
       }
+      // A long run of steps can finish on consecutive ticks. Keep the last snapshot for
+      // the end of that run. A step typed after LOOK never counts towards this wait.
+      if (!deadline.isExpired() && remainingChecks <= 1) {
+        var first = unanswered.firstEntry();
+        if (remainingChecks == 0
+            || (first != null
+                && first.getValue().command().getSessionSequence() <= target.lastStepSequence()))
+          return;
+      }
+      running = true;
+      Thread.startVirtualThread(this);
     }
 
     @Override
@@ -604,11 +622,15 @@ public final class RegionPlayerCommands {
       TextCommandInterpretationResult response;
       try {
         var result =
-            inventory
-                ? look.inventory(target, hint, deadline, RegionPlayerCommands.this::served)
-                : look.attempt(target, hint, locale, deadline, RegionPlayerCommands.this::served);
+            remainingChecks == 0
+                ? RegionPlayerLook.Pending.STEP_UNDER_WAY
+                : inventory
+                    ? look.inventory(target, hint, deadline, RegionPlayerCommands.this::served)
+                    : look.attempt(
+                        target, hint, locale, deadline, RegionPlayerCommands.this::served);
         synchronized (inputLock) {
           if (result == RegionPlayerLook.Pending.WAIT) {
+            remainingChecks--;
             running = false;
             if (dirty) wake();
             return;
