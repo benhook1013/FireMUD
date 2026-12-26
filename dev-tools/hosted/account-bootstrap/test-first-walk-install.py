@@ -442,6 +442,23 @@ class OverlayTest(unittest.TestCase):
         self.assertIn("redis-coord-migration-tls", json.dumps(pods["redis-coord"]))
         self.assertNotIn('"redis-coord-tls"', json.dumps(pods["redis-coord"]))
 
+    def test_starting_the_migration_over_empties_the_storage_only_while_nothing_else_runs(self):
+        folder, done, running = private_temporary(self), [], ["postgres", "redis-coord"]
+        (folder / "migration-driver.stderr").touch()
+        cluster = SimpleNamespace(
+            items=lambda _kind: [{"metadata": {"name": name, "uid": name + "-uid"}} for name in running],
+            delete_pod=lambda name, uid: done.append(("pod", name, uid)), scope=SimpleNamespace(root=folder),
+            change=lambda *command: done.append(command), empty_node=lambda *names: done.append(("empty", *names)))
+        migration.start_over(cluster)
+        self.assertEqual([row[0] for row in done], ["pod", "pod", "delete", "empty"])
+        self.assertEqual((done[0], done[-1]), (("pod", "postgres", "postgres-uid"), ("empty", *layout.BACKING)))
+        self.assertEqual(list(folder.iterdir()), [])
+        running.append(layout.GAME_SESSION)
+        done.clear()
+        with self.assertRaisesRegex(RuntimeError, "Another workload"):
+            migration.start_over(cluster)
+        self.assertEqual(done, [])
+
 
 class ClusterCommandTest(unittest.TestCase):
     def setUp(self):
@@ -489,7 +506,9 @@ class ClusterCommandTest(unittest.TestCase):
     def test_a_new_pod_without_a_status_is_only_not_ready_yet(self):
         template = {"spec": {"containers": [{"image": "i@" + SHA}]}}
         pod = {"metadata": {"ownerReferences": [{"name": "rs"}]}, "spec": dict(template["spec"]), "status": {}}
-        found = {"deployment": {"metadata": {"uid": A}, "spec": {"template": template}},
+        settled = {"observedGeneration": 2, "updatedReplicas": 1}
+        deployment = {"metadata": {"uid": A, "generation": 2}, "spec": {"template": template}, "status": settled}
+        found = {"deployment": deployment,
                  "replicaset": {"metadata": {"ownerReferences": [{"uid": A}]}}}
         with patch.object(self.cluster, "get", lambda kind, _name: found[kind]), \
                 patch.object(self.cluster, "items", lambda *_: [pod]):
@@ -502,6 +521,10 @@ class ClusterCommandTest(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "not the ready one", self.cluster.pod_of, "tcp-proxy-service")
             pod["status"] = {"containerStatuses": [{"ready": True}]}
             self.assertIs(self.cluster.pod_of("tcp-proxy-service")[1], pod)
+            # A ready Pod of the template before the last change is not the one the Deployment describes.
+            for changed in ({"observedGeneration": 1, "updatedReplicas": 1}, {"observedGeneration": 2}):
+                deployment["status"] = changed
+                self.assertRaisesRegex(RuntimeError, "not the ready one", self.cluster.pod_of, "tcp-proxy-service")
 
     def test_secrets_travel_only_through_standard_input(self):
         keys = shared_keys()
@@ -1561,12 +1584,14 @@ class InstallOrderTest(unittest.TestCase):
                 self.assertEqual({**self.tool.journal._body["operations"], **before, "artifact": None},
                                  {**self.tool.journal._body["operations"], "artifact": None})
 
-    def test_a_cut_off_step_that_cannot_repeat_stops_the_tool(self):
+    def test_a_migration_that_was_cut_off_starts_over(self):
         self.failing = "migrate"
-        for _ in range(3):
-            with self.assertRaises(state.OutcomeUnknown):
-                self.run_tool()
-        self.assertEqual(self.events.count("migrate"), 1)
+        with self.assertRaises(state.OutcomeUnknown):
+            self.run_tool()
+        self.events.clear()
+        with patch.object(migration, "start_over", lambda _cluster: self.events.append("empty storage")):
+            self.run_tool()
+        self.assertEqual(self.events, ["empty storage", *FULL_ORDER[FULL_ORDER.index("migrate"):]])
 
     def test_databases_are_accepted_only_when_exact(self):
         self.failing = "create databases"
@@ -2573,6 +2598,8 @@ class WalkingProofTest(unittest.TestCase):
         self.assertEqual(sessions[2]["rooms"], [layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
         self.assertEqual((world.together, world.playing, world.brackets), (2, set(), 5))
         self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 5)
+        # Where the first player stands: four times itself, after each of the other's three moves, and twice at the end.
+        self.assertEqual(world.lines.count("player: LOOK"), 9)
         self.assertEqual(world.lines[restarts[0]:][:2], ["WAIT 60", "player: LOGIN"])
         self.assertEqual(world.lines[:9], [f"player: {line}" for line in (
             "LOGIN", "WORLDS", "REALMS first-walk/school-and-forest", "JOIN first-walk/school-and-forest", "PLAY first-walk/school-and-forest", "LOOK",

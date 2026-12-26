@@ -1,8 +1,10 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import io.grpc.ServerInterceptors;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 import net.firedevops.firemud.common.account.sourceintake.AccountSelectedOwnerIntakeWorldClosureAuthorizationGrpcClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationHistoricalReadClient;
@@ -11,6 +13,7 @@ import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessio
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionWorldParticipationSettlementClient;
 import net.firedevops.firemud.common.authoring.DraftCommitOrderReadClient;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
+import net.firedevops.firemud.common.firstwalk.FirstWalkAuthoredTarget;
 import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
@@ -28,9 +31,8 @@ import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionRe
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
 import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionCanonicalInitialAdmissionOwnerClient;
-import net.firedevops.firemud.worldmanagement.service.RoomService;
 import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
-import net.firedevops.firemud.worldmanagement.service.impl.OrdinaryLookWorldGrpcService;
+import net.firedevops.firemud.worldmanagement.service.impl.RegionLookRoom;
 import org.jooq.DSLContext;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.health.contributor.Health;
@@ -44,8 +46,8 @@ import tools.jackson.databind.ObjectMapper;
 
 /**
  * Starts World's private first-walk listeners in {@code playable-dev}. Default off. The listeners
- * answer only what their owners allow: before the install tool registers this process, every
- * launch, placement and move is still refused by {@link WorldFirstWalkInstallationRegistry}.
+ * answer only what their owners allow: before the install tool registers this process, every launch
+ * and placement is still refused by {@link WorldFirstWalkInstallationRegistry}.
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = FirstWalkWorkload.ENABLED, havingValue = "true")
@@ -92,8 +94,7 @@ class OrdinaryFirstWalkWorldConfiguration {
       DSLContext dsl,
       PlatformTransactionManager transactions,
       WorldDraftDesignDigestService digest,
-      ObjectMapper mapper,
-      RoomService rooms)
+      ObjectMapper mapper)
       throws IOException {
     var target = workload.target();
     var operatorTrust = workload.operatorTrust();
@@ -115,6 +116,21 @@ class OrdinaryFirstWalkWorldConfiguration {
             new WorldAuthoredVersionIdentityRepository(dsl));
     return FirstWalkListeners.start(listeners -> {
       authoring(listeners, workload, target, dsl, transactions, digest, mapper);
+      var moves =
+          new RegionMoveRepository(dsl, transactions, new WorldFirstWalkConsumerGuard(registry));
+      var rooms = new RegionLookRoom(dsl, mapper);
+      listeners.add(
+          OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
+              true,
+              NS,
+              workload.address(FirstWalkPorts.WORLD_REGION_MOVES),
+              OrdinaryDevAuthoringPrivateServerFactory.Purpose.WORLD_REGION_MOVES,
+              workload.keys(),
+              workload.trust(),
+              workload.logging(),
+              workload.metrics(),
+              workload.tracing(),
+              List.of(RegionMovesGrpcService.bind(NS, moves, Optional.of(rooms::read)))));
       listeners.add(
           WorldFirstWalkReadRpcRegistration.createUnstarted(
               true,
@@ -140,7 +156,7 @@ class OrdinaryFirstWalkWorldConfiguration {
               new WorldDraftTopologyCommitRepository(
                   dsl, new WorldDesignPublicationFenceRepository(dsl, intakes), mapper),
               digest));
-      player(listeners, workload, registry, dsl, transactions, associations, rooms);
+      player(listeners, workload, registry, dsl, transactions, associations);
       listeners.add(
           WorldFirstWalkInstallationOperatorRpcRegistration.createUnstarted(
               true,
@@ -162,7 +178,7 @@ class OrdinaryFirstWalkWorldConfiguration {
   private static void authoring(
       FirstWalkListeners listeners,
       FirstWalkWorkload workload,
-      net.firedevops.firemud.common.firstwalk.FirstWalkAuthoredTarget target,
+      FirstWalkAuthoredTarget target,
       DSLContext dsl,
       PlatformTransactionManager transactions,
       WorldDraftDesignDigestService digest,
@@ -292,44 +308,31 @@ class OrdinaryFirstWalkWorldConfiguration {
                 GrpcAccountStartSessionActivationProtectionSettlementClient::init)));
   }
 
-  /**
-   * Placement and MOVE for Game Session, and the current room for Game Logic's LOOK. All need the
-   * current registration for anything new.
-   */
+  /** Placement for Game Session. A new hold or location needs the current registration. */
   private static void player(
       FirstWalkListeners listeners,
       FirstWalkWorkload workload,
       WorldFirstWalkInstallationRegistry registry,
       DSLContext dsl,
       PlatformTransactionManager transactions,
-      WorldCanonicalInstanceAssociationRepository associations,
-      RoomService rooms)
+      WorldCanonicalInstanceAssociationRepository associations)
       throws IOException {
-    var placement = new ServiceEndpointsProperties();
-    placement.setEntityManagementService(
+    var owners = new ServiceEndpointsProperties();
+    owners.setEntityManagementService(
         FirstWalkWorkload.endpoint("entity-management-service", FirstWalkPorts.ENTITY_ASSIGNMENT));
-    placement.setGameSessionService(
+    owners.setGameSessionService(
         FirstWalkWorkload.endpoint(GAME_SESSION, FirstWalkPorts.GAME_SESSION_LAUNCH_READ));
-    var dispatch = new ServiceEndpointsProperties();
-    dispatch.setGameSessionService(
-        FirstWalkWorkload.endpoint(GAME_SESSION, FirstWalkPorts.GAME_SESSION_MOVEMENT_DISPATCH));
-    var tls = workload.tls();
-    var channels = workload.channels();
     var location =
         listeners.own(
             CanonicalInitialPlayerLocationManualFactory.createFirstWalk(
-                NS, dsl, transactions, associations, registry, placement, tls, channels));
-    var movement =
-        listeners.own(
-            CanonicalInitialPlayerLocationManualFactory.createFirstWalkMovement(
                 NS,
                 dsl,
                 transactions,
+                associations,
                 registry,
-                location.locationOwner(),
-                dispatch,
-                tls,
-                channels));
+                owners,
+                workload.tls(),
+                workload.channels()));
     listeners.add(
         OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
             true,
@@ -342,23 +345,8 @@ class OrdinaryFirstWalkWorldConfiguration {
             workload.metrics(),
             workload.tracing(),
             List.of(
-                io.grpc.ServerInterceptors.interceptForward(
-                    location.service(), location.peerInterceptor()),
-                movement.bindService())));
-    listeners.add(
-        OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
-            true,
-            NS,
-            workload.address(FirstWalkPorts.WORLD_LOOK),
-            OrdinaryDevAuthoringPrivateServerFactory.Purpose.WORLD_FIRST_WALK_LOOK,
-            workload.keys(),
-            workload.trust(),
-            workload.logging(),
-            workload.metrics(),
-            workload.tracing(),
-            List.of(
-                new OrdinaryLookWorldGrpcService(NS, location.locationOwner(), rooms)
-                    .bindService())));
+                ServerInterceptors.interceptForward(
+                    location.service(), location.peerInterceptor()))));
   }
 
   private static ServiceEndpointsProperties endpoints(int accountPort, int gameDesignPort) {

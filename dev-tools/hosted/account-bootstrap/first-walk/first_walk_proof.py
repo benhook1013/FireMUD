@@ -191,6 +191,7 @@ def round_trip(player, person, sign_in, *, expected=None, playing=nullcontext, c
     require(visited[0] == visited[2] and visited[1] == _OTHER[room], "The player did not come back")
     if visited[-1] != layout.FAR_ROOM:
         visited.append(player.walk(visited[-1]))
+        arrived()
     return {"transport": player.transport, "player": person, "rooms": visited}
 
 

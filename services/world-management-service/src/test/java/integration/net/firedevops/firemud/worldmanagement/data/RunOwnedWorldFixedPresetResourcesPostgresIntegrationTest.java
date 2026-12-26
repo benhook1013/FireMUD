@@ -2249,10 +2249,12 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(activation.get("result_row_version", Long.class));
   }
 
-  @Test
-  void fixturePlacementRejectsAnotherOperationAndRetainsOriginalLocation() throws Exception {
-    controlledInstallation = registerControlledInstallation(true);
-    var fixture = prepareActiveFixtureHold();
+  private record PlacedFixture(
+      WorldCanonicalInitialAdmissionHold.HoldIdentity hold,
+      GameSessionCanonicalInitialAdmissionOwnerProof terminal,
+      FixturePlacement placement) {}
+
+  private PlacedFixture settleAndPlace(PreparedFixtureHold fixture) throws Exception {
     var request = fixture.holdRequest();
     var hold = fixture.holds().acquire(request, fixture.lifecycleRequest());
     var terminal =
@@ -2268,7 +2270,33 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     var holdOwner =
         new WorldCanonicalInitialAdmissionHoldOwner(fixture.holds(), ignored -> terminal);
     assertThat(holdOwner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
-    var placement = applyFixturePlacement(fixture, hold, terminal);
+    return new PlacedFixture(hold, terminal, applyFixturePlacement(fixture, hold, terminal));
+  }
+
+  @Test
+  void regionalMoveBatchesUseTheMigratedWorldAndBothLocationOrigins() throws Exception {
+    controlledInstallation = registerControlledInstallation(true);
+    var fixture = prepareActiveFixtureHold();
+    var request = fixture.holdRequest();
+    var placement = settleAndPlace(fixture).placement();
+    String schema = "world_batches_" + UUID.randomUUID().toString().replace("-", "");
+    net.firedevops.firemud.worldmanagement.tenant.RegionMovePostgresProof.run(
+        dataSource(schema),
+        schema,
+        request.canonicalGameInstanceId(),
+        fixture.association().worldInstanceId(),
+        placement.request().operationId());
+  }
+
+  @Test
+  void fixturePlacementRejectsAnotherOperationAndRetainsOriginalLocation() throws Exception {
+    controlledInstallation = registerControlledInstallation(true);
+    var fixture = prepareActiveFixtureHold();
+    var request = fixture.holdRequest();
+    var placed = settleAndPlace(fixture);
+    var hold = placed.hold();
+    var terminal = placed.terminal();
+    var placement = placed.placement();
     var placements = placement.repository();
     var json = placement.requestJson();
     var lifecycle = placement.lifecycle();

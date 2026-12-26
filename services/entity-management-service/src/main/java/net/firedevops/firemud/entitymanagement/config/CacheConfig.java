@@ -1,6 +1,7 @@
 package net.firedevops.firemud.entitymanagement.config;
 
 import java.time.Duration;
+import net.firedevops.firemud.common.redis.CacheRedis;
 import org.springframework.cache.annotation.EnableCaching;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -17,7 +18,7 @@ public class CacheConfig {
 
   @Bean
   public RedisCacheManager cacheManager(
-      RedisConnectionFactory factory, EntityCacheProperties properties) {
+      @CacheRedis RedisConnectionFactory factory, EntityCacheProperties properties) {
     RedisCacheConfiguration defaultConfig =
         RedisCacheConfiguration.defaultCacheConfig()
             .serializeValuesWith(

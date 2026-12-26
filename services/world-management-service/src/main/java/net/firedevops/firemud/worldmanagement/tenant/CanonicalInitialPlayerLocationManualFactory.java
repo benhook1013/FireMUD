@@ -183,44 +183,7 @@ public final class CanonicalInitialPlayerLocationManualFactory {
       CommonGrpcClientProperties tlsProperties,
       GrpcChannelFactory channelFactory)
       throws IOException {
-    return bindMovement(
-        trustedNamespace,
-        new WorldPlayerMovementRepository(dsl, transactionManager),
-        locationOwner,
-        endpoints,
-        tlsProperties,
-        channelFactory);
-  }
-
-  /** Movement for {@code playable-dev}: a new move needs the current registration. */
-  public static MovementBinding createFirstWalkMovement(
-      String trustedNamespace,
-      DSLContext dsl,
-      PlatformTransactionManager transactionManager,
-      WorldFirstWalkInstallationRegistry firstWalkRegistry,
-      CanonicalInitialPlayerLocationService locationOwner,
-      ServiceEndpointsProperties endpoints,
-      CommonGrpcClientProperties tlsProperties,
-      GrpcChannelFactory channelFactory)
-      throws IOException {
-    return bindMovement(
-        trustedNamespace,
-        WorldPlayerMovementRepository.forFirstWalk(
-            dsl, transactionManager, firstWalkGuard(trustedNamespace, firstWalkRegistry)),
-        locationOwner,
-        endpoints,
-        tlsProperties,
-        channelFactory);
-  }
-
-  private static MovementBinding bindMovement(
-      String trustedNamespace,
-      WorldPlayerMovementRepository movement,
-      CanonicalInitialPlayerLocationService locationOwner,
-      ServiceEndpointsProperties endpoints,
-      CommonGrpcClientProperties tlsProperties,
-      GrpcChannelFactory channelFactory)
-      throws IOException {
+    var movement = new WorldPlayerMovementRepository(dsl, transactionManager);
     Objects.requireNonNull(locationOwner, "locationOwner");
     var dispatch =
         new CanonicalMovementDispatchClient(

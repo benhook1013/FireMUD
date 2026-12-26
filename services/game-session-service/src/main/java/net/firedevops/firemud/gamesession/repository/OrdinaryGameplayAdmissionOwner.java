@@ -6,11 +6,14 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence.LeaseKind;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OperationEvidence;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.State;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
@@ -38,6 +41,17 @@ public final class OrdinaryGameplayAdmissionOwner {
   // Bounds one read-only issuer check, so an unanswered owner refuses rather than stalls a command.
   private static final long ISSUER_READ_MILLIS = 2_000L;
 
+  /**
+   * The capacity owner refuses rather than queues, and background work may hold all but this many
+   * of its slots. A completion uses one slot at a time.
+   */
+  private static final int COMPLETIONS =
+      CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_IN_FLIGHT_OPERATIONS
+          - CanonicalGameplayOriginalNewCapacityExecutionBudget.MAX_BACKGROUND_OPERATIONS;
+
+  private static final long COMPLETION_WAIT_MILLIS = 15_000;
+
+  private final Semaphore completions = new Semaphore(COMPLETIONS, true);
   private final PreparationOwner preparation;
   private final CanonicalGameplayRegionBindingBridgeOwner bridge;
   private final AccountGameplayAdmissionLeaseClient leases;
@@ -106,6 +120,7 @@ public final class OrdinaryGameplayAdmissionOwner {
       CanonicalGameplayAdmissionDecision decision,
       CanonicalInitialPlayerLocationRequest placement,
       CanonicalGameplayRegionLeaseOwner.Installation regionInstallation,
+      long observedRoom,
       Supplier<TenantCapacityAdmission.Request> capacityRequest) {}
 
   public Attempt begin(CurrentJoin join) {
@@ -136,41 +151,76 @@ public final class OrdinaryGameplayAdmissionOwner {
         requirePrepared(attempt, prepared);
         attempt.prepared = prepared;
       }
-      var prepared = attempt.prepared;
-      requirePrepared(attempt, prepared);
-      requireCurrent(attempt, join, login, current);
-      if (!attempt.bridgeObserved) {
-        bridge.bridge(prepared.regionInstallation());
-        attempt.bridgeObserved = true;
+      return inTurn(
+          completionWaitMillis(attempt), () -> completePrepared(attempt, join, login, current));
+    }
+  }
+
+  /** Caller holds the attempt and a completion turn. Every step here may be repeated exactly. */
+  private Admitted completePrepared(
+      Attempt attempt,
+      CurrentJoin join,
+      CanonicalGameplayLoginResult login,
+      BooleanSupplier current) {
+    var prepared = attempt.prepared;
+    requirePrepared(attempt, prepared);
+    requireCurrent(attempt, join, login, current);
+    if (!attempt.bridgeObserved) {
+      bridge.bridge(prepared.regionInstallation());
+      attempt.bridgeObserved = true;
+    }
+    requireCurrent(attempt, join, login, current);
+    byte[] credential = login.compactJwtBytes();
+    byte[] originalLease = prepared.decision().leaseEvidenceJson().getBytes(StandardCharsets.UTF_8);
+    try {
+      String jwt = new String(credential, StandardCharsets.US_ASCII);
+      var decision = prepared.decision();
+      if (!attempt.leaseObserved) {
+        var committed = leases.finalizeLease(jwt, originalLease, decision.bindingDecisionId());
+        attempt.retainFinalizedLeaseBound(decision, committed);
       }
       requireCurrent(attempt, join, login, current);
-      byte[] credential = login.compactJwtBytes();
-      byte[] originalLease =
-          prepared.decision().leaseEvidenceJson().getBytes(StandardCharsets.UTF_8);
-      try {
-        String jwt = new String(credential, StandardCharsets.US_ASCII);
-        var decision = prepared.decision();
-        if (!attempt.leaseObserved) {
-          var committed = leases.finalizeLease(jwt, originalLease, decision.bindingDecisionId());
-          attempt.retainFinalizedLeaseBound(decision, committed);
-        }
-        requireCurrent(attempt, join, login, current);
-        if (attempt.capacity == null) {
-          var capacity = Objects.requireNonNull(prepared.capacityRequest().get());
-          requireCapacity(attempt, capacity);
-          attempt.capacity = capacity;
-        }
-        requireCurrent(attempt, join, login, current);
-        var result = attempt.completeOnce(() -> completeOriginal(attempt, jwt));
-        // completeOnce retained the exact owner result before a possibly failed transport read.
-        var admitted = new Admitted(attempt, result);
-        requireAdmitted(admitted, join.scope(), join.requestId(), login, current);
-        reportRegion(attempt);
-        return admitted;
-      } finally {
-        Arrays.fill(credential, (byte) 0);
-        Arrays.fill(originalLease, (byte) 0);
+      if (attempt.capacity == null) {
+        var capacity = Objects.requireNonNull(prepared.capacityRequest().get());
+        requireCapacity(attempt, capacity);
+        attempt.capacity = capacity;
       }
+      requireCurrent(attempt, join, login, current);
+      var result = attempt.completeOnce(() -> completeOriginal(attempt, jwt));
+      // completeOnce retained the exact owner result before a possibly failed transport read.
+      var admitted = new Admitted(attempt, result);
+      requireAdmitted(admitted, join.scope(), join.requestId(), login, current);
+      reportRegion(attempt);
+      return admitted;
+    } finally {
+      Arrays.fill(credential, (byte) 0);
+      Arrays.fill(originalLease, (byte) 0);
+    }
+  }
+
+  private long completionWaitMillis(Attempt attempt) {
+    long leaseMillis =
+        attempt.prepared.decision().leaseExpiresAtEpochMillis().longValueExact() - clock.millis();
+    return Math.min(leaseMillis, COMPLETION_WAIT_MILLIS);
+  }
+
+  /**
+   * Waits for one of the few completion turns, so that more players than that can type PLAY in the
+   * same moment. A caller that gets no turn in time has changed nothing and can repeat its PLAY.
+   */
+  <T> T inTurn(long waitMillis, Supplier<T> completion) {
+    try {
+      if (!completions.tryAcquire(waitMillis, TimeUnit.MILLISECONDS)) {
+        throw unavailable();
+      }
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw unavailable();
+    }
+    try {
+      return completion.get();
+    } finally {
+      completions.release();
     }
   }
 
@@ -271,7 +321,15 @@ public final class OrdinaryGameplayAdmissionOwner {
       BooleanSupplier current) {
     synchronized (attempt) {
       requireBound(attempt, scope, joinRequestId, login, current);
-      if (attempt.hasUnknownFinalDispatch()) finishUnresolvedFinal(attempt, login);
+      if (attempt.hasUnknownFinalDispatch()) {
+        requireFinishable(attempt);
+        inTurn(
+            completionWaitMillis(attempt),
+            () -> {
+              finishUnresolvedFinal(attempt, login);
+              return null;
+            });
+      }
       if (attempt.result == null) return Optional.empty();
       var admitted = new Admitted(attempt, attempt.result);
       requireAdmitted(admitted, scope, joinRequestId, login, current);
@@ -284,7 +342,7 @@ public final class OrdinaryGameplayAdmissionOwner {
     admittedRegion.accept(attempt.prepared.regionInstallation(), attempt.target);
   }
 
-  private void finishUnresolvedFinal(Attempt attempt, CanonicalGameplayLoginResult login) {
+  private void requireFinishable(Attempt attempt) {
     if (attempt.prepared == null
         || attempt.capacity == null
         || !attempt.leaseObserved
@@ -292,6 +350,10 @@ public final class OrdinaryGameplayAdmissionOwner {
             >= attempt.prepared.decision().leaseExpiresAtEpochMillis().longValueExact()) {
       throw new RecoveryRequiredException();
     }
+  }
+
+  private void finishUnresolvedFinal(Attempt attempt, CanonicalGameplayLoginResult login) {
+    requireFinishable(attempt);
     byte[] credential = login.compactJwtBytes();
     try {
       String jwt = new String(credential, StandardCharsets.US_ASCII);
@@ -626,6 +688,31 @@ public final class OrdinaryGameplayAdmissionOwner {
         CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result) {
       this.attempt = attempt;
       this.result = result;
+    }
+
+    AdmittedSessions.Binding binding() {
+      var decision = attempt.prepared.decision();
+      return new AdmittedSessions.Binding(decision.candidate(), decision.bindingGeneration());
+    }
+
+    long observedRoom() {
+      return attempt.prepared.observedRoom();
+    }
+
+    UUID realmId() {
+      return attempt.target.realmId();
+    }
+
+    UUID requestId() {
+      return attempt.requestId();
+    }
+
+    OriginalNewLineage lineage() {
+      return result.lineage();
+    }
+
+    long continuityExpiresAtMillis() {
+      return result.continuityExpiresAtMillis();
     }
   }
 

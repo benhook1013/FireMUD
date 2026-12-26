@@ -317,6 +317,7 @@ class EntityManagementGrpcServiceTest {
                 Mockito.anyLong(),
                 Mockito.nullable(String.class),
                 Mockito.anyString(),
+                Mockito.anyString(),
                 Mockito.any(),
                 Mockito.any()))
         .thenAnswer(invocation -> {
@@ -325,7 +326,7 @@ class EntityManagementGrpcServiceTest {
             throw new ResponseStatusException(
                 HttpStatus.BAD_REQUEST, "Effect id is required for replay-guarded mutations");
           }
-          return ((java.util.function.Supplier<?>) invocation.getArgument(3)).get();
+          return ((java.util.function.Supplier<?>) invocation.getArgument(4)).get();
         });
     return service;
   }
@@ -1265,6 +1266,7 @@ class EntityManagementGrpcServiceTest {
                 Mockito.anyLong(),
                 Mockito.eq("effect-qty-3"),
                 Mockito.eq("PutItemIntoContainer"),
+                Mockito.anyString(),
                 Mockito.any(),
                 Mockito.any()))
         .thenReturn(replayed);
@@ -1488,6 +1490,7 @@ class EntityManagementGrpcServiceTest {
                 Mockito.anyLong(),
                 Mockito.eq("effect-qty-4"),
                 Mockito.eq("TakeItemFromContainer"),
+                Mockito.anyString(),
                 Mockito.any(),
                 Mockito.any()))
         .thenReturn(replayed);
@@ -2759,10 +2762,11 @@ class EntityManagementGrpcServiceTest {
                 Mockito.anyLong(),
                 Mockito.anyString(),
                 Mockito.anyString(),
+                Mockito.anyString(),
                 Mockito.any(),
                 Mockito.any()))
         .thenAnswer(
-            invocation -> ((java.util.function.Supplier<?>) invocation.getArgument(3)).get());
+            invocation -> ((java.util.function.Supplier<?>) invocation.getArgument(4)).get());
     Mockito.when(
             conditionMutationService.applyCondition(
                 1L,
@@ -2849,7 +2853,7 @@ class EntityManagementGrpcServiceTest {
             Instant.parse("2026-04-24T00:00:05Z"),
             "{\"modifiers\":[]}");
     verify(effectReplayService)
-        .execute(eq(1L), eq("effect-1"), eq("ApplyActorCondition"), any(), any());
+        .execute(eq(1L), eq("effect-1"), eq("ApplyActorCondition"), any(), any(), any());
   }
 
   @Test
@@ -2884,6 +2888,7 @@ class EntityManagementGrpcServiceTest {
                 Mockito.eq(1L),
                 Mockito.eq("effect-1"),
                 Mockito.eq("ApplyActorCondition"),
+                Mockito.anyString(),
                 Mockito.any(),
                 Mockito.any()))
         .thenReturn(replayed);
@@ -3988,6 +3993,7 @@ class EntityManagementGrpcServiceTest {
                 Mockito.anyLong(),
                 Mockito.eq("effect-1"),
                 Mockito.eq("PickupItemFromRoom"),
+                Mockito.anyString(),
                 Mockito.any(),
                 Mockito.any()))
         .thenReturn(replayed);
@@ -4065,6 +4071,7 @@ class EntityManagementGrpcServiceTest {
                 Mockito.anyLong(),
                 Mockito.eq("effect-qty-1"),
                 Mockito.eq("PickupItemFromRoom"),
+                Mockito.anyString(),
                 Mockito.any(),
                 Mockito.any()))
         .thenReturn(replayed);
@@ -4141,6 +4148,7 @@ class EntityManagementGrpcServiceTest {
                 Mockito.anyLong(),
                 Mockito.eq("effect-container-1"),
                 Mockito.eq("PickupItemFromRoom"),
+                Mockito.anyString(),
                 Mockito.any(),
                 Mockito.any()))
         .thenReturn(replayed);
@@ -4280,6 +4288,7 @@ class EntityManagementGrpcServiceTest {
                 Mockito.anyLong(),
                 Mockito.eq("effect-1"),
                 Mockito.eq("DropItemToRoom"),
+                Mockito.anyString(),
                 Mockito.any(),
                 Mockito.any()))
         .thenReturn(replayed);
@@ -4357,6 +4366,7 @@ class EntityManagementGrpcServiceTest {
                 Mockito.anyLong(),
                 Mockito.eq("effect-qty-2"),
                 Mockito.eq("DropItemToRoom"),
+                Mockito.anyString(),
                 Mockito.any(),
                 Mockito.any()))
         .thenReturn(replayed);
@@ -4433,6 +4443,7 @@ class EntityManagementGrpcServiceTest {
                 Mockito.anyLong(),
                 Mockito.eq("effect-container-2"),
                 Mockito.eq("DropItemToRoom"),
+                Mockito.anyString(),
                 Mockito.any(),
                 Mockito.any()))
         .thenReturn(replayed);

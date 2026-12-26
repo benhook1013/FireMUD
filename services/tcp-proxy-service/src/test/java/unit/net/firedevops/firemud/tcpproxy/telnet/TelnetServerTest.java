@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 
@@ -334,11 +335,14 @@ class TelnetServerTest {
 
     try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), server.getPort())) {
       // The writer blocks once the server stops reading, and fails once it closes.
-      assertThrows(
-          IOException.class,
-          () -> {
-            for (int sent = 0; sent < 2_000; sent++) socket.getOutputStream().write(flood);
-          });
+      assertTimeoutPreemptively(
+          Duration.ofMinutes(1),
+          () ->
+              assertThrows(
+                  IOException.class,
+                  () -> {
+                    for (int sent = 0; sent < 2_000; sent++) socket.getOutputStream().write(flood);
+                  }));
     }
     assertEquals(
         1.0, registry.counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());

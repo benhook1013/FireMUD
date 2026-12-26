@@ -587,15 +587,60 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
 
   void renew(LeaseGrant grant, Duration leaseTtl) {
     requireNoAmbientTransaction();
-    long outcome =
-        execute(
+    if (!grant.beginRenewal()) {
+      // PLAY still checks a serving grant during bridge and FINAL. After handoff it can
+      // only prove coverage of its existing bounded operation, never extend the grant.
+      if (handoffDeadline == null || handoffDeadline.isExpiredIncludingWallCutoff(handoffClock)) {
+        throw unavailable();
+      }
+      long required = Math.ceilDiv(handoffDeadline.remainingNanos(), 1_000_000L);
+      long ttl =
+          execute(
+              CanonicalGameplayRegionLeaseRedisScriptContribution.READ_ID,
+              CanonicalGameplayRegionLeaseRedisScriptContribution.READ_PATH,
+              READ_ARGUMENTS,
+              grant,
+              0L,
+              false,
+              READ_TTL_SCHEMA);
+      if (ttl <= required + 1 || handoffDeadline.isExpiredIncludingWallCutoff(handoffClock)) {
+        throw unavailable();
+      }
+      return;
+    }
+    try {
+      long outcome =
+          execute(
+              CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID,
+              CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_PATH,
+              LEASE_ARGUMENTS,
+              Objects.requireNonNull(grant, "grant"),
+              ttlMillis(leaseTtl),
+              true);
+      if (outcome != 1L) throw unavailable();
+    } finally {
+      grant.endRenewal();
+    }
+  }
+
+  /** Only the bounded frozen transfer needs a real extension for its SQL deadline. */
+  void renewForTransfer(LeaseGrant grant, Duration leaseTtl) {
+    requireNoAmbientTransaction();
+    if (handoffDeadline == null || handoffDeadline.isExpiredIncludingWallCutoff(handoffClock))
+      throw unavailable();
+    if (grant.lender == null) {
+      renew(grant, leaseTtl);
+      return;
+    }
+    long ttl = Math.max(ttlMillis(leaseTtl), grant.lender.transferTtl(grant));
+    if (execute(
             CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID,
             CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_PATH,
             LEASE_ARGUMENTS,
-            Objects.requireNonNull(grant, "grant"),
-            ttlMillis(leaseTtl),
-            true);
-    if (outcome != 1L) throw unavailable();
+            grant,
+            ttl,
+            true)
+        != 1L) throw unavailable();
   }
 
   void renew(LeaseGrant grant, Duration leaseTtl, Clock clock, OperationDeadline freshness) {
@@ -1141,10 +1186,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         "READ", grant, status, initializationOperationId, preparationDigest, snapshot);
   }
 
-  /**
-   * SQL PREPARED must already be durable. This operation never dispatches the spatial effect. A
-   * later owner may use it for an earlier owner's batch, whose settlement needs the marker.
-   */
+  /** SQL PREPARED must already be durable. This operation never dispatches the spatial effect. */
   PendingObservation stageMovementPending(
       LeaseGrant grant,
       CanonicalGameplayRegionRuntimeStatus status,
@@ -1241,7 +1283,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       if (comparison < 0
           || (comparison == 0) != active.originalTokenCorrelation().equals(grant.tokenCorrelation())
           || ("STAGE".equals(action)
-              && active.state() != CanonicalMovementBatchRepository.State.PREPARED)
+              && (active.state() != CanonicalMovementBatchRepository.State.PREPARED
+                  || comparison != 0))
           || ("CLEANUP".equals(action)
               && active.state() != CanonicalMovementBatchRepository.State.COMMITTED)) {
         throw unavailable();
@@ -2026,12 +2069,70 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     private final String ownerInstanceId;
     private final String key;
 
+    // A scheduler loan has fixed custody for its entire lifetime. A PLAY grant may
+    // instead transfer once. All three mutable handoff fields use this grant's monitor.
+    private final RegionalLeaseOwner lender;
+    private int renewing;
+    private boolean relinquished;
+    private RegionalLeaseOwner recipient;
+
+    static LeaseGrant fromScheduler(
+        CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+        long epoch,
+        RuntimeIdentity identity,
+        RegionalLeaseOwner owner,
+        String token) {
+      return new LeaseGrant(
+          source,
+          epoch,
+          token,
+          requireOwnerService(identity),
+          requireOwnerInstance(identity),
+          Objects.requireNonNull(owner));
+    }
+
+    long regionEpoch() {
+      return regionEpoch;
+    }
+
+    private synchronized boolean beginRenewal() {
+      if (lender != null || relinquished) return false;
+      renewing++;
+      return true;
+    }
+
+    private synchronized void endRenewal() {
+      renewing--;
+    }
+
+    /** Relinquish before publishing. A crash in between leaves the key to expire. */
+    synchronized void handoffTo(RegionalLeaseOwner owner) {
+      Objects.requireNonNull(owner);
+      if (lender == owner || recipient == owner) return;
+      if (lender != null || relinquished || renewing != 0) throw unavailable();
+      relinquished = true;
+      owner.accept(
+          source.tenantId(), source.gameInstanceId(), source.regionId(), regionEpoch, token);
+      recipient = owner;
+    }
+
     private LeaseGrant(
         CanonicalGameplayRegionRuntimeStatusRepository.Source source,
         long regionEpoch,
         String token,
         String ownerService,
         String ownerInstanceId) {
+      this(source, regionEpoch, token, ownerService, ownerInstanceId, null);
+    }
+
+    private LeaseGrant(
+        CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+        long regionEpoch,
+        String token,
+        String ownerService,
+        String ownerInstanceId,
+        RegionalLeaseOwner lender) {
+      this.lender = lender;
       this.source = Objects.requireNonNull(source, "source");
       this.regionEpoch = regionEpoch;
       this.token = Objects.requireNonNull(token, "token");

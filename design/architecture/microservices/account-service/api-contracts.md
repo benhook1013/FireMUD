@@ -373,7 +373,7 @@ For an already COMMITTED Game Session replay, `ConfirmOriginalNewGameplayAdmissi
 
 ### Current lineage of a confirmed original admission
 
-`ReadActiveOriginalNewGameplayLineage` tells Game Session whether one confirmed original lineage is ACTIVE now. Game Session asks before every ordinary live use of an admission, because its own retained session and binding state cannot show an Account revocation. Success reflects Account state at the time of the read. It confirms, renews, repairs and admits nothing, and it must not be cached.
+`ReadActiveOriginalNewGameplayLineage` tells Game Session whether one confirmed original lineage is ACTIVE now. Game Session asks when a player enters the game and when it rechecks admitted players in the background, because its own retained session and binding state cannot show an Account revocation. It does not ask on routine commands: [post-admission checks](../../system-architecture-authentication.md#in-band-play-admission-boundary) use the admitted binding, and pushed revocations and the bounded recheck decide whether it stays usable. Success reflects Account state at the time of the read. It confirms, renews, repairs and admits nothing.
 
 The caller is the exact same-namespace Game Session workload certificate, which must also be the workload that obtained the lineage. The request carries no LOGIN JWT, because the initial LOGIN may expire before the admitted session does. It carries only the lineage UUID, original lease UUID, fence and evidence digest, token digest, token generation and issuance fence. These select and are compared with Account's own confirmed issuance row; they are not authority.
 
@@ -385,7 +385,18 @@ Account answers ACTIVE only when all of the following hold:
 - the durable token-identity fence is ACTIVE
 - Coordination Redis holds the exact ACTIVE registry record
 
-A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds and refuses the live use on any failure; each of Account's SQL statements for the read stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
+A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds, and any failure refuses the entry or fails the recheck; each of Account's SQL statements for the read stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
+
+### Background recheck of admitted lineages
+
+`CheckOriginalNewGameplayLineages` answers up to 500 of those lineages in one call, for the same caller. Game Session uses it for the [periodic recheck](../../system-architecture-session-behavior.md) of the players it serves, so routine commands never wait for Account. Each lineage is answered ACTIVE, ENDED, or not at all; one that is left out is unknown and must not be treated as either.
+
+Every admission keeps the authority generations and the event positions it was granted on. Generations only rise, and every authority change appends an event in the same transaction. One lock-free SQL statement therefore decides almost every lineage:
+
+- ACTIVE when its token fence is ACTIVE, no account-wide security change is waiting, and its issuance fence, all four generations (issuer, account, tenant, membership) and all four event positions are where they were
+- ENDED when a generation or the issuance fence has moved on, its token was revoked, an account security change is waiting, its time is over, or it is not the exact confirmed lineage
+
+A lineage that is neither, because an event was appended without a new generation, gets the exact single read above while the caller still waits. The recheck reads Account's own records and not the Coordination Redis registry: a revocation is recorded in SQL first, and a lost registry record proves nothing about authority.
 
 ### Operator Authorization References
 

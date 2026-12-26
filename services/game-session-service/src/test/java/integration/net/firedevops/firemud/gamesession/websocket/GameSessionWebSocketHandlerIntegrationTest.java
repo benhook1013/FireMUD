@@ -20,6 +20,7 @@ import net.firedevops.firemud.account.v1.GetTenantEntitlementsForRuntimeResponse
 import net.firedevops.firemud.account.v1.GetTenantMembershipForRuntimeResponse;
 import net.firedevops.firemud.cache.LookCacheService;
 import net.firedevops.firemud.cache.ScreenBufferService;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.entitymanagement.v1.ListCharactersByAccountResponse;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.gamelogic.v1.LookResult;
@@ -66,7 +67,6 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
-import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisOperations;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.SessionCallback;
@@ -91,7 +91,6 @@ import org.testcontainers.junit.jupiter.Testcontainers;
       "spring.profiles.active=test",
       "game-session.require-authenticated-commands=true",
       "firemud.database.enabled=true",
-      "spring.data.redis.repositories.enabled=false",
       "spring.application.name=game-session-service",
       "spring.grpc.server.port=0",
       "spring.flyway.enabled=true",
@@ -159,10 +158,7 @@ class GameSessionWebSocketHandlerIntegrationTest {
 
   @MockitoBean private ScreenBufferService screenBufferService;
 
-  // Preserve both Redis factory interfaces used by Boot health auto-configuration.
-  @MockitoBean private LettuceConnectionFactory redisConnectionFactory;
-
-  @MockitoBean private RedisTemplate<String, Object> redisTemplate;
+  @MockitoBean @CoordinationRedis private RedisTemplate<String, Object> redisTemplate;
 
   @MockitoBean private ValueOperations<String, Object> redisValueOperations;
 

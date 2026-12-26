@@ -12,6 +12,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import lombok.RequiredArgsConstructor;
 import net.firedevops.firemud.common.conflict.ConflictTracker;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.entitymanagement.service.TickLockService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -35,6 +36,7 @@ public class TickLockServiceImpl implements TickLockService {
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification = "RedisTemplate is injected and used safely")
+  @CoordinationRedis
   private final StringRedisTemplate redisTemplate;
 
   @SuppressFBWarnings(

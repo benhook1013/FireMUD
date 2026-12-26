@@ -47,6 +47,7 @@ import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseCl
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.region.RegionCommands;
 import net.firedevops.firemud.gamesession.security.CanonicalGameplayAdmissionDecisionReadWorkloadGuard;
 import net.firedevops.firemud.gamesession.security.CanonicalGameplayOriginalNewFinalAdmissionReadWorkloadGuard;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayAccountInitialBarrierRedisScriptContribution;
@@ -58,12 +59,17 @@ import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionBinding
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayAdmissionDecisionReadGrpcService;
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcService;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DefaultExecuteListener;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -96,6 +102,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private StatefulRedisConnection<byte[], byte[]> administration;
   private RedisClient coordination;
   private RedisURI coordinationUri;
+  private RedisStandaloneConfiguration schedulerRedis;
+  private OrdinaryGameplayRegionCustody restartedCustody;
   private CanonicalGameplayAdmissionAbortCompositionFixture binding;
   private CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources sources;
   private CanonicalGameplayTenantGameplayTagRepository tags;
@@ -148,6 +156,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     administrator = RedisClient.create(RedisURI.create(redis.getHost(), redis.getMappedPort(6379)));
     administration = administrator.connect(ByteArrayCodec.INSTANCE);
     String password = UUID.randomUUID().toString();
+    schedulerRedis = new RedisStandaloneConfiguration(redis.getHost(), redis.getMappedPort(6379));
+    schedulerRedis.setUsername("gamesession_coord_app");
+    schedulerRedis.setPassword(password);
     administration
         .sync()
         .aclSetuser(
@@ -724,7 +735,6 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         tags,
         binding.currentIssuerSource(),
         account,
-        transitionId -> {},
         clock);
   }
 
@@ -903,7 +913,10 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
               binding.dsl(), binding.currentIssuerSource())
           .acknowledge(binding.projectOtherControllerNew(seed));
       secondRegionInstallation =
-          region.installForTransition(regionInstallation, decisionId(), worldRequest);
+          restartedCustody == null
+              ? region.installForTransition(regionInstallation, decisionId(), worldRequest)
+              : restartedCustody.install(
+                  secondDecision.candidate(), decisionId(), worldRequest, CLOCK.millis() + 5000);
       region.bridge(secondRegionInstallation);
     }
 
@@ -1624,6 +1637,69 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
 
   public Candidate candidate() {
     return binding.candidate();
+  }
+
+  /** A fresh process has no PLAY installation. Its scheduler can win the lease before PLAY. */
+  public void withSchedulerFirstAfterRestart(java.util.concurrent.Callable<Void> play)
+      throws Exception {
+    var prior = regionInstallation;
+    var source = prior.source;
+    var scope =
+        CommandRegion.newBuilder()
+            .setTenantId(source.tenantId().toString())
+            .setGameInstanceId(source.gameInstanceId().toString())
+            .setRegionId(source.regionId().toString())
+            .build();
+    var connections = new LettuceConnectionFactory(schedulerRedis);
+    connections.afterPropertiesSet();
+    var recovery = org.mockito.Mockito.mock(RegionCommands.Recovery.class);
+    try (var scheduler = new RegionalLeaseOwner(new StringRedisTemplate(connections), recovery)) {
+      administration.sync().pexpire(ascii(prior.grant.key()), 0);
+      var lease = scheduler.acquire(scope, prior.status.regionEpoch(), 60000).orElseThrow();
+      var installedOwner =
+          RegionOwner.newBuilder()
+              .setRegion(scope)
+              .setRegionEpoch(prior.status.regionEpoch())
+              .setExecutorFence(UUID.randomUUID().toString())
+              .setOwnerCount(2)
+              .build();
+      org.mockito.Mockito.when(
+              recovery.active(installedOwner, lease.correlation(), "after-restart"))
+          .thenReturn(true);
+      lease.activated(installedOwner);
+      var repository =
+          new CanonicalGameplayRegionOwnerTransferRepository(binding.dsl(), CLOCK, tags);
+      var receiver =
+          new CanonicalGameplayControlledRegionTransferObservationFixture()
+              .receiver(repository, tags);
+      var execution =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              binding.dsl(), coordination, scripts, CLOCK, tags);
+      var transfers =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              binding.dsl(), CLOCK, repository, execution, receiver);
+      regionLeases = composeRegionLeaseOwner("after-restart").scheduledBy(scheduler);
+      region = new CanonicalGameplayRegionBindingBridgeOwner(regionLeases, sources.entity);
+      try (var custody = new OrdinaryGameplayRegionCustody(regionLeases, transfers, CLOCK)) {
+        restartedCustody = custody;
+        play.call();
+        var installed =
+            custody
+                .serving(
+                    new OrdinaryGameplayRegionCustody.Region(
+                        source.tenantId(), source.gameInstanceId(), source.regionId()))
+                .orElseThrow();
+        custody.admitted(installed);
+        if (!lease.current() || !installed.grant.tokenCorrelation().equals(lease.correlation())) {
+          throw new IllegalStateException("PLAY replaced the scheduler lease");
+        }
+      } finally {
+        restartedCustody = null;
+        lease.retire();
+      }
+    } finally {
+      connections.destroy();
+    }
   }
 
   /** Replaces the original executor through the real acquire and transfer protocol. */

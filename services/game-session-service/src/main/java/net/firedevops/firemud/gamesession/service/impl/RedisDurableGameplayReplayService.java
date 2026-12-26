@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.stream.Collectors;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.presentation.ErrorOutput;
 import net.firedevops.firemud.gamesession.presentation.NoticeOutput;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
@@ -27,7 +28,7 @@ public final class RedisDurableGameplayReplayService implements DurableGameplayR
       value = "EI_EXPOSE_REP2",
       justification = "RedisTemplate is a shared Spring bean used only internally")
   public RedisDurableGameplayReplayService(
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       @Value("${FIREMUD_AUTH_SESSION_EXPIRATION_MS:3600000}") long sessionExpirationMs) {
     this.redisTemplate = redisTemplate;
     this.sessionTtl = Duration.ofMillis(sessionExpirationMs);

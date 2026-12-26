@@ -115,6 +115,8 @@ Use `get pods` in place of `logs ...` for an overview. Only read this way; don't
 
 First it checks everything that can be known beforehand and changes nothing. Then it stops all services, PostgreSQL and Redis, copies their data inside the node, starts the new version and logs both players in without moving them. If that fails, or a character is in another room, it puts the old version and the old data back. Whoever plays during an update is disconnected.
 
+Data that was put back is marked before Game Session starts, so that it keeps every old command record ([retention and recovery](../../../../design/architecture/system-architecture-ticks.md#command-retention-and-recovery)). The next registration removes the mark once no command from that data is open.
+
 | Exit code | Meaning |
 | --- | --- |
 | 0 | The new version runs, or it was already installed. |
@@ -196,7 +198,8 @@ A backup returns only to the installation it came from. World's launch is tied t
 
 ## When a step was cut off
 
-- **`keys`, `cluster`, `migration` or `databases`** can't be repeated safely. If one was cut off and its result can't be proven, the tool stops for good. The same goes for a `signer` plan that expired unused, and for a `tenant` that Account could not confirm in time. No world exists yet, so start over: run `discard`, then use a new, empty folder. `discard` deletes only the cluster this folder created, which it proves by the folder's own marker, the node's mount and its ID. It refuses once `tenant` has finished.
+- **`migration`** starts over by itself when you repeat the command: the tool removes its two Pods and empties the storage, which no service has used yet.
+- **`keys`, `cluster` or `databases`** can't be repeated safely. If one was cut off and its result can't be proven, the tool stops for good. The same goes for a `signer` plan that expired unused, and for a `tenant` that Account could not confirm in time. No world exists yet, so start over: run `discard`, then use a new, empty folder. `discard` deletes only the cluster this folder created, which it proves by the folder's own marker, the node's mount and its ID. It refuses once `tenant` has finished.
 - **`LAUNCH_AUTHORIZATION_LOST`** means that Game Session recorded a launch, but Account's one-time permission for it never arrived in time. That launch can never run, and nothing was started. Run `install` once with `--new-launch`.
 - **`LAUNCH_ENDED`** means that the launch ran out of time before World started the game. Account settles that by itself. Wait a few minutes and run `install` again.
 - **`LAUNCH_HELD`** means that World's game is running, but the launch ran out of time before players were let in. Run `install` once more in case a service was briefly unavailable. If it appears again, no retry can finish the launch, and it needs [manual reconciliation](../../../../design/architecture/microservices/account-service/runtime-and-data.md). Keep the cluster.

@@ -13,6 +13,8 @@ import net.firedevops.firemud.account.v1.AbortNeverAdmittedGameplayAdmissionLeas
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseResponse;
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseServiceGrpc;
 import net.firedevops.firemud.account.v1.AcquireGameplayAdmissionLeaseRequest;
+import net.firedevops.firemud.account.v1.CheckOriginalNewGameplayLineagesRequest;
+import net.firedevops.firemud.account.v1.CheckOriginalNewGameplayLineagesResponse;
 import net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequest;
 import net.firedevops.firemud.account.v1.FinalizeGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.IssueOriginalNewGameplayCredentialRequest;
@@ -283,6 +285,30 @@ public final class AccountGameplayAdmissionLeaseGrpcService
             }
             return AccountGameplayAdmissionLeaseGrpcCodec.toReadActiveOriginalNewLineageResponse(
                 lineage);
+          };
+        });
+  }
+
+  @Override
+  public void checkOriginalNewGameplayLineages(
+      CheckOriginalNewGameplayLineagesRequest request,
+      StreamObserver<CheckOriginalNewGameplayLineagesResponse> observer) {
+    receive(
+        request,
+        observer,
+        AccountGameplayAdmissionLeaseGrpcCodec.MAX_LINEAGE_CHECK_WIRE_BYTES,
+        () -> {
+          var lineages = AccountGameplayAdmissionLeaseGrpcCodec.parseLineageCheckRequest(request);
+          if (originalNewCredentialOwner == null) throw Status.UNAVAILABLE.asRuntimeException();
+          return () -> {
+            try {
+              return AccountGameplayAdmissionLeaseGrpcCodec.toLineageCheckResponse(
+                  lineages, originalNewCredentialOwner.checkLineages(lineages));
+            } catch (StatusRuntimeException denied) {
+              throw denied;
+            } catch (RuntimeException unknown) {
+              throw Status.UNAVAILABLE.asRuntimeException();
+            }
           };
         });
   }

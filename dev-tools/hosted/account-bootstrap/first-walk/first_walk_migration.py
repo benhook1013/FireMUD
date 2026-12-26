@@ -230,6 +230,17 @@ def run_migration(cluster, deployments, keys, base_config, driver_image, operati
     return {"disposition": expected, "observations": count, "volumes": volumes}
 
 
+def start_over(cluster):
+    """Remove what a cut-off migration left, so that it can run again on empty storage. No service has started yet."""
+    pods = {pod["metadata"]["name"]: pod["metadata"]["uid"] for pod in cluster.items("pods")}
+    require(set(pods) <= set(_PODS), "Another workload runs, so the migration's storage can't be emptied")
+    for name, uid in pods.items():
+        cluster.delete_pod(name, uid)
+    cluster.change("delete", "secret", _CREDENTIALS, _REDIS_SECRET, "--ignore-not-found")
+    cluster.empty_node(*layout.BACKING)
+    (cluster.scope.root / "migration-driver.stderr").unlink(missing_ok=True)
+
+
 def disposition(system_identifier, database_oid):
     return f"{system_identifier}|{database_oid}|VERIFIED|{_EXPECTED_SQL_MIGRATIONS}"
 

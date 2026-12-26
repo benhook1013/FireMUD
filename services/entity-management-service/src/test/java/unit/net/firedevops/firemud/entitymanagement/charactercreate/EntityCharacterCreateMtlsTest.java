@@ -11,7 +11,6 @@ import static org.mockito.Mockito.when;
 
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
-import io.grpc.ServerInterceptors;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
@@ -86,9 +85,8 @@ class EntityCharacterCreateMtlsTest {
                     .clientAuth(ClientAuth.REQUIRE)
                     .build())
             .addService(
-                ServerInterceptors.intercept(
-                    new EntityCharacterCreateGrpcService(service, new SimpleMeterRegistry()),
-                    new EntityCharacterCreatePeerInterceptor("firemud")))
+                new EntityCharacterCreateGrpcService(service, new SimpleMeterRegistry())
+                    .bindPrivate())
             .build()
             .start();
     try {

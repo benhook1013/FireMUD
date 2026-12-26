@@ -57,11 +57,10 @@ patches:
         namespace: firemud
       data:
         FIREMUD_POSTGRES_HOST: postgres
-        FIREMUD_REDIS_HOST: redis-cache
-        FIREMUD_REDIS_PORT: "6380"
-        FIREMUD_REDIS_USE_SSL: "true"
         FIREMUD_REDIS_COORD_PORT: "6380"
+        FIREMUD_REDIS_COORD_USE_SSL: "true"
         FIREMUD_REDIS_CACHE_PORT: "6380"
+        FIREMUD_REDIS_CACHE_USE_SSL: "true"
         # No service shares an HMAC key here: each process makes its own.
         FIREMUD_AUTH_JWT_PROCESS_LOCAL: "true"
         FIREMUD_AUTH_JWT_SECRET_PATH: null

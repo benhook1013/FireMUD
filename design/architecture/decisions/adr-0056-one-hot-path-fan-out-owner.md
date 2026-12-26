@@ -26,6 +26,18 @@ Current gameplay paths have bounded orchestration seams, but the universal one-o
 - Human review disposition: Revised
 - Review source: `HOTPATH-01`
 
+## Revision of 26 December 2026
+
+The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.
+
+- Game Session is the fan-out owner of `MOVE`. It asks Game Logic to plan the tick's moves, seals the result, sends the sealed batch directly to World and records World's answers. It owns retries and the time limit for the whole operation. If that deadline passes without an answer, the sealed batch remains pending for [reconciliation](../system-architecture-ticks.md#planning-sealing-and-finishing).
+- Game Logic still decides each move by the game's rules. It does not send the change to World.
+- The two authoritative participants are Game Logic and World. While planning, Game Logic makes one read of World for the whole batch. World is already counted, so this adds no third participant. No other nested call is allowed.
+- `LOOK` is unchanged: Game Logic composes World and Entity.
+- The limit of two participants, the documented budgets and the rule against partial success are unchanged.
+
+The [regional command contract](../system-architecture-ticks.md#proposed-regional-command-contract) holds the calls and their order.
+
 ## Context
 
 Service count is an imperfect latency proxy: repeated serial calls to one service can be worse than two parallel calls. Latency budgets alone are also insufficient because each feature can justify incremental fan-out until recovery states and joint availability become unmanageable. The previous rule was ambiguous about transitive calls and needed a special three-service movement exception.
@@ -37,7 +49,7 @@ Each synchronous gameplay operation has one ingress/dispatch step and exactly on
 Examples:
 
 - `LOOK`: Game Session dispatches to Game Logic; Game Logic composes World and Entity.
-- `MOVE`: Game Session dispatches the fenced operation; Game Logic coordinates the World-owned pure-MOVE mutation. Entity is a separate presentation read only unless the operation writes Entity-owned containment.
+- `MOVE`: Game Session coordinates; Game Logic plans the moves, and Game Session sends the sealed batch to World. Entity is a separate presentation read only unless the operation writes Entity-owned containment.
 - inventory commands: Game Logic coordinates Entity, while unrelated projections and supplemental audit delivery are asynchronous.
 - combat: Game Logic plus the required authoritative state owner; achievements, analytics, transcripts, and remote consequences are asynchronous.
 - chat: Social executes delivery using its local sufficiently fresh moderation snapshot; Logging and Admin is not called per message.

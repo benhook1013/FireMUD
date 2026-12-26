@@ -645,7 +645,6 @@ REMAINING_FULL_RUN_COMMANDS = (
     'bash ./dev-tools/tests/preview-image-tag-contract.sh',
     'bash ./dev-tools/tests/preview-merge-image-tag-contract.sh',
     'bash ./dev-tools/tests/wait-for-runtime-images-contract.sh',
-    'bash ./dev-tools/tests/publish-playtest-release-contract.sh',
     'bash ./dev-tools/tests/overlay-preflight-contract.sh',
     'bash ./dev-tools/tests/validate-external-credentials-contract.sh',
     'bash ./dev-tools/tests/observability-validator-contract.sh',

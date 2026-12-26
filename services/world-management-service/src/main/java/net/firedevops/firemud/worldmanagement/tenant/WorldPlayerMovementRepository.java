@@ -38,27 +38,9 @@ public final class WorldPlayerMovementRepository {
 
   private final DSLContext dsl;
   private final TransactionTemplate transaction;
-  private final WorldFirstWalkConsumerGuard firstWalk;
 
   public WorldPlayerMovementRepository(
       DSLContext dsl, PlatformTransactionManager transactionManager) {
-    this(dsl, transactionManager, null);
-  }
-
-  /** First-walk composition: a new move also requires the instance's current registration. */
-  static WorldPlayerMovementRepository forFirstWalk(
-      DSLContext dsl,
-      PlatformTransactionManager transactionManager,
-      WorldFirstWalkConsumerGuard firstWalk) {
-    return new WorldPlayerMovementRepository(
-        dsl, transactionManager, Objects.requireNonNull(firstWalk, "firstWalk"));
-  }
-
-  private WorldPlayerMovementRepository(
-      DSLContext dsl,
-      PlatformTransactionManager transactionManager,
-      WorldFirstWalkConsumerGuard firstWalk) {
-    this.firstWalk = firstWalk;
     this.dsl = Objects.requireNonNull(dsl, "dsl");
     transaction =
         new TransactionTemplate(Objects.requireNonNull(transactionManager, "transactionManager"));
@@ -208,44 +190,27 @@ public final class WorldPlayerMovementRepository {
   }
 
   Receipt commit(Move move) {
-    return Objects.requireNonNull(
-        transaction.execute(status -> {
-          if (firstWalk != null && readReceipt(move).isEmpty()) {
-            firstWalk.requireCurrentForWrite(move.actor().scope().gameInstanceId());
-          }
-          return receipt(call("world_commit_player_movement", move));
-        }));
-  }
-
-  /**
-   * Decides a move whose outcome its caller cannot know. Returns the receipt if the move was
-   * committed; empty means that this effect did not happen and can never be committed later.
-   */
-  Optional<Receipt> settle(Move move) {
-    return Objects.requireNonNull(
-        transaction.execute(status -> {
-          var row = call("world_settle_player_movement", move);
-          return row.get("effect_id") == null ? Optional.empty() : Optional.of(receipt(row));
-        }));
-  }
-
-  private Record call(String function, Move move) {
     var scope = move.actor().scope();
-    return dsl.fetchSingle(
-        "SELECT * FROM " + function + "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        scope.tenantId(),
-        scope.gameInstanceId(),
-        scope.namespaceId(),
-        scope.playableStateScope(),
-        move.actor().characterId(),
-        move.effectId(),
-        move.requestDigest(),
-        move.operationalRegionId(),
-        move.regionEpoch(),
-        move.executorFence(),
-        move.from().roomInstanceId(),
-        move.destinationRoomInstanceId(),
-        move.from().version());
+    return Objects.requireNonNull(
+        transaction.execute(status -> {
+          var row =
+              dsl.fetchSingle(
+                  "SELECT * FROM world_commit_player_movement(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                  scope.tenantId(),
+                  scope.gameInstanceId(),
+                  scope.namespaceId(),
+                  scope.playableStateScope(),
+                  move.actor().characterId(),
+                  move.effectId(),
+                  move.requestDigest(),
+                  move.operationalRegionId(),
+                  move.regionEpoch(),
+                  move.executorFence(),
+                  move.from().roomInstanceId(),
+                  move.destinationRoomInstanceId(),
+                  move.from().version());
+          return receipt(row);
+        }));
   }
 
   /** Reads the original terminal movement receipt without re-entering the write transaction. */
