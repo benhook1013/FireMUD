@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
+import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.TlsCertificateWatcher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -98,6 +99,7 @@ public final class GatewayWebSocketClient implements AutoCloseable {
       @Value("${TCP_PROXY_TLS_ENABLED:false}") boolean telnetTlsEnabled,
       @Value("${TCP_PROXY_TLS_CERT:}") String telnetCertPath,
       @Value("${firemud.tcp-proxy.protected-gameplay-readiness:false}") boolean protectedReadiness,
+      @Value("${" + FirstWalkWorkload.ENABLED + ":false}") boolean firstWalk,
       Environment environment,
       MeterRegistry meterRegistry) {
     this(
@@ -112,7 +114,8 @@ public final class GatewayWebSocketClient implements AutoCloseable {
         meterRegistry,
         true,
         newRetirementExecutor(),
-        protectedReadiness);
+        protectedReadiness,
+        firstWalk);
   }
 
   GatewayWebSocketClient(
@@ -164,6 +167,7 @@ public final class GatewayWebSocketClient implements AutoCloseable {
         meterRegistry,
         watchForRotation,
         retirementExecutor,
+        false,
         false);
   }
 
@@ -179,7 +183,8 @@ public final class GatewayWebSocketClient implements AutoCloseable {
       MeterRegistry meterRegistry,
       boolean watchForRotation,
       ExecutorService retirementExecutor,
-      boolean protectedReadiness) {
+      boolean protectedReadiness,
+      boolean firstWalk) {
     this.meterRegistry = Objects.requireNonNull(meterRegistry, "meterRegistry");
     this.retirementExecutor = Objects.requireNonNull(retirementExecutor, "retirementExecutor");
     try {
@@ -192,7 +197,14 @@ public final class GatewayWebSocketClient implements AutoCloseable {
       throw configurationFailure("bad_url", "Protected gameplay readiness requires a WSS Gateway");
     }
     this.protectedReadiness = protectedReadiness;
-    this.readinessUri = readinessUri(gatewayUri, protectedReadiness);
+    this.readinessUri =
+        readinessUri(
+            gatewayUri,
+            firstWalk
+                ? "/actuator/health/firstWalk"
+                : protectedReadiness
+                    ? "/internal/gameplay/tcp/readiness"
+                    : "/actuator/health/readiness");
     this.clientCertPath =
         pathOf(clientCertPath, CLIENT_CERT_MISSING_REASON, "client certificate chain");
     this.clientKeyPath = pathOf(clientKeyPath, CLIENT_CERT_MISSING_REASON, "client private key");
@@ -683,14 +695,14 @@ public final class GatewayWebSocketClient implements AutoCloseable {
     }
   }
 
-  private static URI readinessUri(URI websocketUri, boolean protectedReadiness) {
+  private static URI readinessUri(URI websocketUri, String path) {
     try {
       return new URI(
           "wss".equals(websocketUri.getScheme()) ? "https" : "http",
           null,
           websocketUri.getHost(),
           websocketUri.getPort(),
-          protectedReadiness ? "/internal/gameplay/tcp/readiness" : "/actuator/health/readiness",
+          path,
           null,
           null);
     } catch (URISyntaxException e) {
