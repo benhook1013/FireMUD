@@ -85,8 +85,8 @@ public final class LoopbackMtlsTestPki {
   /**
    * Issues one leaf per service as an installation does: valid as client and as server, with the
    * service's workload URI and its name inside the cluster. Each alias is the service's name;
-   * {@code service#label} names another leaf of that service, such as its renewal, and
-   * {@code service#server-only} one that no client may use.
+   * {@code service#label} names another leaf of that service, such as its renewal, and {@code
+   * service#server-only} one that no client may use.
    */
   public static Pki createWorkloadsInProcess(
       String caCommonName, String namespace, String... services) throws Exception {

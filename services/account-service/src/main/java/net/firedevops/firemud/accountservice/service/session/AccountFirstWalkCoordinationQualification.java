@@ -11,12 +11,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
+import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * Tenant creation may rely on playable-dev's Coordination Redis only while it is the exact primary
  * the installer recorded, and while the installer cannot reset, restore or promote it. The install
  * tool takes the same advisory lock exclusively before it does any of those, then raises the fence.
+ * A lease holds that lock on its own connection, which can be lost at any moment, so a transaction
+ * that relies on the lease also holds it itself until it commits or rolls back.
  */
 final class AccountFirstWalkCoordinationQualification
     implements AccountTenantCreationAdmissionCoordinationQualification {
@@ -184,11 +187,17 @@ final class AccountFirstWalkCoordinationQualification
       return original.fence();
     }
 
-    /** Inside SQL only the held lock and the file are checked: no network call may start there. */
+    /**
+     * Inside SQL the caller's transaction joins the lock first, so the installer waits for its
+     * commit even if this lease is lost after the check. Then only the held lock and the file are
+     * checked: no network call may start there.
+     */
     @Override
     public void requireCurrent() {
+      boolean inTransaction = TransactionSynchronizationManager.isActualTransactionActive();
       try {
         if (closed.get()
+            || (inTransaction && !joinedByTransaction())
             || !query(
                 session,
                 "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'"
@@ -201,8 +210,17 @@ final class AccountFirstWalkCoordinationQualification
       } catch (SQLException lost) {
         throw unavailable();
       }
-      if (!TransactionSynchronizationManager.isActualTransactionActive()) {
-        requirePrimary(original.runId());
+      if (!inTransaction) requirePrimary(original.runId());
+    }
+
+    private boolean joinedByTransaction() throws SQLException {
+      if (!TransactionSynchronizationManager.hasResource(database)) return false;
+      var transaction = DataSourceUtils.getConnection(database);
+      try {
+        return query(
+            transaction, "SELECT pg_try_advisory_xact_lock_shared(hashtextextended(?, 0))");
+      } finally {
+        DataSourceUtils.releaseConnection(transaction, database);
       }
     }
 

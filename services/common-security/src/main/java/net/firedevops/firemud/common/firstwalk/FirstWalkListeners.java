@@ -76,7 +76,11 @@ public final class FirstWalkListeners implements AutoCloseable {
     servers.add(listener.server());
   }
 
-  /** Keeps a client, channel or factory open until every server has stopped. */
+  /**
+   * Keeps a client, channel or factory open until every server has stopped, or for at most five
+   * seconds after their calls were cancelled if one has not: a stuck call must not hold up the
+   * shutdown.
+   */
   public <T extends AutoCloseable> T own(T resource) {
     owned.add(Objects.requireNonNull(resource, "resource"));
     return resource;
