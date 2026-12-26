@@ -69,7 +69,7 @@ class RegionPlayerLookIntegrationTest {
         var statement = connection.createStatement()) {
       statement.execute("CREATE SCHEMA " + schema);
       connection.setSchema(schema);
-      statement.execute(Files.readString(Path.of("src/contract/V1093__region_commands.sql")));
+      statement.execute(Files.readString(Path.of("src/contract/V1094__region_commands.sql")));
     }
     source.setSchema(schema);
     db = DSL.using(source, SQLDialect.POSTGRES);
@@ -77,9 +77,9 @@ class RegionPlayerLookIntegrationTest {
     db.execute(
         """
         INSERT INTO gs_command_region (tenant_id, game_instance_id, region_id, region_epoch,
-            executor_fence, owner_count, tick_interval_ms, last_tick, last_batch_tick,
+            executor_fence, owner_server, lease_token_correlation, owner_count, tick_interval_ms, last_tick, last_batch_tick,
             world_work_tick, entity_work_tick, state)
-        VALUES (?, ?, ?, 1, 'f', 1, 250, 9, 8, 8, 3, 'ACTIVE')
+        VALUES (?, ?, ?, 1, 'f', 'owner', repeat('a',64), 1, 250, 9, 8, 8, 3, 'ACTIVE')
         """,
         UUID.fromString(p.getTenantId()),
         UUID.fromString(p.getGameInstanceId()),
@@ -333,12 +333,12 @@ class RegionPlayerLookIntegrationTest {
     db.execute(
         """
         INSERT INTO gs_region_command (tenant_id, game_instance_id, command_id, region_id, region_epoch,
-            namespace_id, subject_id, actor_id, session_id, front_end_generation, session_sequence,
+            namespace_id, subject_id, actor_id, session_id, connection_server, front_end_generation, session_sequence,
             command_revision, actor_order, due_tick_id, first_tick, path_number, accepted_at, priority,
             cost, depends_on_place, is_step, playable_state_scope, binding_generation,
             content_fingerprint, normalized_request, source_kind, lane, state)
         SELECT r.tenant_id, r.game_instance_id, uuidv7(), r.region_id, r.region_epoch,
-            s.namespace_id, s.subject_id, s.actor_id, s.session_id, s.front_end_generation,
+            s.namespace_id, s.subject_id, s.actor_id, s.session_id, s.connection_server, s.front_end_generation,
             ?, 1, ?, ?, ?, 1, now(), 1, 1, true, true, 'SHARED', s.binding_generation,
             sha256('step'::bytea), 'step'::bytea, 'PLAYER', 'ACTION', 'WAITING'
         FROM gs_command_region r CROSS JOIN gs_command_session s
