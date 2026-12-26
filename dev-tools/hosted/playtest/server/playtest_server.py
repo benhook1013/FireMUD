@@ -380,11 +380,13 @@ class Server:
     def sealed(self):
         return sorted(item.name for item in self.backups.iterdir() if _SEALED.fullmatch(item.name))
 
-    def take_backup(self):
-        # What a cut-off run left unencrypted.
+    def discard_unencrypted(self):
+        """What a cut-off backup left. One run at a time holds the lock, so none of these is still in use."""
         for left in self.backups.iterdir():
             if _STAMP.fullmatch(left.name):
                 shutil.rmtree(left)
+
+    def take_backup(self):
         require(shutil.disk_usage(self.backups).free > _FREE_BYTES, "Less than 8 GB of disk space is free")
         stamp = self.stamp()
         folder = self.backups / stamp
@@ -436,6 +438,7 @@ class Server:
 
     def tick(self):
         failures = []
+        self.attempt(self.discard_unencrypted, failures)
         # Also while everything else waits for a person: a reload of HAProxy can't harm the game.
         self.attempt(self.renew_certificate, failures)
         if self.state.get("changing"):

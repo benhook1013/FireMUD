@@ -452,6 +452,16 @@ class Tick(unittest.TestCase):
         self.assertEqual({"something-else"}, {path.name for path in self.server.backups.iterdir() if path.is_dir()})
         self.assertIn(f"firemud-playtest-{self.server.state['backup']}.tar.age", self.remote)
 
+    def test_a_cut_off_backup_leaves_nothing_unencrypted_while_it_waits_for_a_person(self):
+        left = self.server.backups / "20270115T080000Z"
+        left.mkdir()
+        (left / "world.sql").write_text("world", encoding="utf-8")
+        (self.server.backups / "firemud-playtest-20270114T080000Z.tar.age").write_text("sealed", encoding="utf-8")
+        self.server.save(changing="backup")
+        with self.assertRaises(playtest.Stopped):
+            self.new_server().tick()
+        self.assertEqual(["firemud-playtest-20270114T080000Z.tar.age"], [path.name for path in self.server.backups.iterdir()])
+
     def test_a_failed_backup_opens_the_game_and_waits_an_hour(self):
         self.clock += 25 * 3600
         self.codes["backup"] = 1

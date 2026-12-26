@@ -280,6 +280,7 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
 
       assertThat(Instant.parse(token.expiresAt()))
           .isEqualTo(deadline.truncatedTo(ChronoUnit.SECONDS));
+      assertSignedExpiry(stack, token);
     }
   }
 
@@ -293,11 +294,19 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
       assertThat(
               Duration.between(Instant.parse(token.issuedAt()), Instant.parse(token.expiresAt())))
           .isEqualTo(Duration.ofSeconds(10));
+      assertSignedExpiry(stack, token);
       for (long refused : new long[] {0L, 999L, 30_001L}) {
         assertThatThrownBy(() -> stack.issuer(Clock.systemUTC(), refused))
             .isInstanceOf(IllegalArgumentException.class);
       }
     }
+  }
+
+  private static void assertSignedExpiry(Stack stack, ConnectTokenResult token) {
+    var verified =
+        stack.verify(token.connectToken(), Instant.parse(token.issuedAt()).toEpochMilli());
+    assertThat(verified.source().sourceExpiresAtEpochSeconds())
+        .isEqualTo(Instant.parse(token.expiresAt()).getEpochSecond());
   }
 
   private static void assertRefused(Stack stack, String requestId, String code) {
@@ -577,11 +586,15 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
     }
 
     private GameplayConnectToken.Verified verify(String token) {
+      return verify(token, System.currentTimeMillis());
+    }
+
+    private GameplayConnectToken.Verified verify(String token, long nowMillis) {
       var keys = login.trustedJwksSource();
       var cache =
           new AccountPublicJwksCache(
               keys, keys.sourceIdentity(), Clock.systemUTC(), Duration.ofSeconds(30));
-      return GameplayConnectToken.verify(token, cache::keyFor, System.currentTimeMillis(), 5_000);
+      return GameplayConnectToken.verify(token, cache::keyFor, nowMillis, 5_000);
     }
 
     private AuthenticateResponse login(UUID requestId, UUID accountId, UUID jti) {

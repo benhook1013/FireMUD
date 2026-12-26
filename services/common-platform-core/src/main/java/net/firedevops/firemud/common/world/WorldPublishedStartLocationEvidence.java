@@ -74,11 +74,14 @@ public record WorldPublishedStartLocationEvidence(
           .build();
 
   private static final RecentlyDecoded<RecentlyDecoded.Bytes, WorldPublishedStartLocationEvidence>
-      RECENT = new RecentlyDecoded<>();
+      RECENT = RecentlyDecoded.ofBytes();
   private static final RecentlyDecoded<Relation, Boolean> RECENT_RELATIONS =
-      new RecentlyDecoded<>();
+      new RecentlyDecoded<>((relation, valid) ->
+          (long) relation.receipt().capacity()
+              + relation.account().capacity()
+              + relation.applied().capacity());
   private static final RecentlyDecoded<WorldPublishedStartLocationEvidence, byte[]>
-      RECENT_CANONICAL_BYTES = new RecentlyDecoded<>();
+      RECENT_CANONICAL_BYTES = new RecentlyDecoded<>((evidence, canonical) -> canonical.length);
 
   /** The complete input of the relation check. */
   private record Relation(
