@@ -66,6 +66,8 @@ beforeEach(() => {
     '/bootstrap/worlds/small/realms?tenantSlug=t': [REALM],
     '/connect-token': { requestId: 'r' },
     '/bootstrap/join': { success: true },
+    '/logout': { ended: true },
+    '/ws/game/connect-token/revoke': {},
   };
   vi.stubGlobal('WebSocket', FakeSocket);
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
@@ -73,13 +75,18 @@ beforeEach(() => {
     calls.push({ path, init });
     await held[path];
     init.signal?.throwIfAborted();
-    const answer = answers[path] as { refuse?: string };
+    const answer = answers[path] as { refuse?: string; ended?: boolean };
+    if (path === '/ws/game/connect-token/revoke' && !answer.refuse)
+      return new Response(null, { status: 204 });
     return answer.refuse
       ? Response.json(
           { status: 'ERROR', error: { code: answer.refuse, message: '' } },
           { status: 403 }
         )
-      : Response.json({ status: 'SUCCESS', data: answer });
+      : Response.json(
+          { status: 'SUCCESS', data: answer },
+          { status: answer.ended === false ? 202 : 200 }
+        );
   });
   startPlayPage();
 });
@@ -279,7 +286,7 @@ it('signing out while connecting opens nothing and clears the text', async () =>
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(FakeSocket.all).toHaveLength(1);
   expect(lines()).toEqual([]);
-  expect(status()).toBe('Signed out.');
+  await vi.waitFor(() => expect(status()).toBe('Logged out.'));
 });
 
 /** Holds a path's next answers back until the returned function is called. */
@@ -312,7 +319,7 @@ it('keeps one connection however often reconnect is pressed', async () => {
   FakeSocket.all[2].accept();
   find('sign-out').click();
   expect(FakeSocket.all.map((socket) => socket.readyState)).toEqual([3, 3, 3]);
-  expect(status()).toBe('Signed out.');
+  await vi.waitFor(() => expect(status()).toBe('Logged out.'));
 });
 
 it('ignores a second world while the first is connecting', async () => {
@@ -341,6 +348,7 @@ it('stops the old connect call on sign-out, so it cannot reach the next sign-in'
   expect(connectCalls()[0].init.signal!.aborted).toBe(true);
   release();
 
+  await vi.waitFor(() => expect(status()).toBe('Logged out.'));
   answers['/player-bootstrap'] = { bootstrapToken: 'second' };
   signIn();
   await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
@@ -400,3 +408,80 @@ it('lets the player pick another world after one could not be entered', async ()
   expect(status()).toBe('Connected. Type PLAY t/big');
   expect(find('realms').hidden).toBe(true);
 });
+
+it('stops play immediately and clears only the cookie requested by this page', async () => {
+  const socket = await play();
+  const release = hold('/logout');
+  find('sign-out').click();
+  find('sign-out').click();
+  expect(status()).toBe('Logging out…');
+  expect(socket.sent.at(-1)).toBe('LOGOUT');
+  expect(socket.readyState).toBe(3);
+  expect(find('sign-in').hidden).toBe(true);
+  expect(find('reconnect').hidden).toBe(true);
+  const end = calls.at(-1)!;
+  expect(end.path).toBe('/logout');
+  expect(end.init.method).toBe('POST');
+  expect(new Headers(end.init.headers).get('Authorization')).toBe(
+    'Bearer signed-in'
+  );
+  expect(calls.filter((c) => c.path === '/logout')).toHaveLength(1);
+  release();
+  await vi.waitFor(() => expect(status()).toBe('Logged out.'));
+  const revoke = calls.at(-1)!;
+  expect(revoke.path).toBe('/ws/game/connect-token/revoke');
+  expect(revoke.init.method).toBe('POST');
+  expect(new Headers(revoke.init.headers).get('X-CSRF-Token')).toBe(
+    socket.protocols[1]
+  );
+  expect(new Headers(revoke.init.headers).has('Authorization')).toBe(false);
+  expect(revoke.init.body).toBeUndefined();
+  expect(localStorage).toHaveLength(0);
+  expect(sessionStorage).toHaveLength(0);
+});
+
+it('waits for Account confirmation and uses the same request while pending', async () => {
+  await play();
+  answers['/logout'] = { ended: false };
+  vi.useFakeTimers();
+  try {
+    find('sign-out').click();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(status()).toBe('Logging out…');
+    expect(calls.at(-1)!.path).toBe('/ws/game/connect-token/revoke');
+    answers['/logout'] = { ended: true };
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(status()).toBe('Logged out.');
+    const ids = calls
+      .filter((c) => c.path === '/logout')
+      .map((c) => new Headers(c.init.headers).get('Idempotency-Key'));
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).toBeTruthy();
+    expect(ids[1]).toBe(ids[0]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['/logout', '/ws/game/connect-token/revoke'])(
+  'keeps play stopped when %s is unconfirmed',
+  async (path) => {
+    await play();
+    answers[path] = { refuse: 'AUTH_UNAVAILABLE' };
+    find('sign-out').click();
+    await vi.waitFor(() =>
+      expect(status()).toBe('Could not confirm logout. Try again.')
+    );
+    expect(find('sign-in').hidden).toBe(true);
+    expect(find('reconnect').hidden).toBe(true);
+    expect(find('sign-out').textContent).toBe('Retry logout');
+    answers[path] = { ended: true };
+    find('sign-out').click();
+    await vi.waitFor(() => expect(status()).toBe('Logged out.'));
+    const ids = calls
+      .filter((c) => c.path === '/logout')
+      .map((c) => new Headers(c.init.headers).get('Idempotency-Key'));
+    expect(new Set(ids).size).toBe(1);
+    expect(ids).toHaveLength(path === '/logout' ? 2 : 1);
+  }
+);

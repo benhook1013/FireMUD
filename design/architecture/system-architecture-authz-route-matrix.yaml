@@ -1358,13 +1358,17 @@ routes:
     accepted_carriers: [first_party_cookie]
     cookie_absence_outcome: idempotent_success
     account_prerequisite: exact_token_tombstone_and_issuance_token_identity_fence_committed
+    implementation_status:
+      browser_first_walk: cookie_revoke_after_account_pending_fence
+      completion: account_proves_no_unexpired_associated_connect_tokens
+      known_drift:
+        - gateway_checks_origin_and_connect_request_id_without_account_fence_readback
     deny_marker: bounded_when_token_present
     caller_readable_token_accepted: false
     edge_consumer: spring_cloud_gateway_http
     required_live_checks: [browser_origin, csrf]
     canonical_errors:
       any_of: [CONNECT_TOKEN_REJECTED, POLICY_DENY, INTERNAL_ERROR]
-    route_status: target_not_currently_routable
   - service: account-service
     route: GET /auth/bootstrap/worlds
     scope: account
@@ -2069,6 +2073,7 @@ routes:
     mutation_contract: caller_bound_membership_delete_generation_advance
   - service: account-service
     route: AuthLogout
+    http_route: POST /auth/logout
     scope: account
     classification: account_scoped
     subject_binding: caller_account_id
@@ -2085,8 +2090,12 @@ routes:
       player-bootstrap: firemud-account-service
     idempotent_retry_contract: exact_token_noop_after_durable_committed_tombstone
     implementation_status:
+      browser_first_walk: exact_player_bootstrap_logout
+      request_identity: idempotency_key_and_presented_bootstrap_token
+      completion: committed_tombstone_with_no_unexpired_associated_connect_tokens
       known_drift:
-        - legacy_session_key_runtime_lacks_durable_logout_retry_proof
+        - control_ui_logout_unavailable
+        - first_walk_uses_existing_account_session_key
   - service: account-service
     route: AuthLogoutAll
     scope: account

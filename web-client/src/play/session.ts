@@ -37,6 +37,7 @@ interface RealmRow {
 export class PlaySession {
   readonly #token: string;
   readonly #ended = new AbortController();
+  #connectRequestId?: string;
 
   private constructor(token: string) {
     this.#token = token;
@@ -56,6 +57,51 @@ export class PlaySession {
   /** Stops every open call and refuses new ones, so a late answer cannot replace the cookie. */
   end(): void {
     this.#ended.abort();
+  }
+
+  /** Stop all play calls now. Only this in-memory retry can still use the bearer. */
+  beginLogout(): () => Promise<void> {
+    this.end();
+    const requestId = crypto.randomUUID();
+    const proof = this.#connectRequestId ?? requestId;
+    let bearer: string | undefined = this.#token;
+    let cleared = false;
+    return async () => {
+      // Account fences LOGIN immediately. A late cookie may take 30 s plus skew to expire.
+      const deadline = AbortSignal.timeout(45_000);
+      for (let attempt = 0; attempt < 21; attempt++) {
+        if (bearer) {
+          const reply = await call<{ ended: boolean }>('/logout', {
+            method: 'POST',
+            token: bearer,
+            requestId,
+            ended: deadline,
+          });
+          if (typeof reply.ended !== 'boolean')
+            throw new PlayError('UNREACHABLE');
+          if (reply.ended) bearer = undefined;
+        }
+        if (!cleared) {
+          const response = await fetch('/ws/game/connect-token/revoke', {
+            method: 'POST',
+            credentials: 'same-origin',
+            redirect: 'error',
+            cache: 'no-store',
+            headers: { 'X-CSRF-Token': proof },
+            signal: AbortSignal.any([
+              deadline,
+              AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+            ]),
+          });
+          if (response.status !== 204) throw new PlayError('UNREACHABLE');
+          cleared = true;
+        }
+        if (!bearer) return;
+        if (deadline.aborted) break;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+      throw new PlayError('UNREACHABLE');
+    };
   }
 
   async realms(): Promise<Realm[]> {
@@ -98,6 +144,8 @@ export class PlaySession {
     );
     if (!current) throw new PlayError('REALM_UNAVAILABLE');
     const requestId = crypto.randomUUID();
+    // Remember the proof before sending. A Set-Cookie can arrive before the JSON reply.
+    if (path === '/connect-token') this.#connectRequestId = requestId;
     await this.#call(path, {
       connectScopeId: current.connectScopeId,
       requestId,
@@ -131,6 +179,7 @@ async function call<T>(
     method: string;
     body?: unknown;
     token?: string;
+    requestId?: string;
     ended?: AbortSignal;
   }
 ): Promise<T> {
@@ -143,6 +192,7 @@ async function call<T>(
         ...(options.body === undefined
           ? {}
           : { 'Content-Type': 'application/json' }),
+        ...(options.requestId ? { 'Idempotency-Key': options.requestId } : {}),
         ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
       },
       body:
@@ -161,6 +211,11 @@ async function call<T>(
   }
   if (
     !response.ok ||
+    (path === '/logout' &&
+      response.status !==
+        ((envelope?.data as { ended?: boolean } | undefined)?.ended
+          ? 200
+          : 202)) ||
     envelope?.status !== 'SUCCESS' ||
     envelope.data === undefined ||
     envelope.data === null

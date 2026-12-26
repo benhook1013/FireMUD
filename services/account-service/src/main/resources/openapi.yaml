@@ -260,6 +260,20 @@ components:
         requestId:
           type: string
       required: [connectScopeId, requestId]
+    BrowserLogoutResponse:
+      type: object
+      required: [status, data]
+      properties:
+        status:
+          $ref: '#/components/schemas/ResultStatus'
+        data:
+          type: object
+          required: [ended]
+          properties:
+            ended:
+              type: boolean
+        error:
+          $ref: '#/components/schemas/ErrorDetail'
     ConnectTokenResponse:
       type: object
       properties:
@@ -1063,6 +1077,42 @@ paths:
           description: Gameplay admission denied for this authenticated account or selected realm
         '409':
           description: Admission routing evidence is invalid or stale; rediscover realms and obtain a fresh connectScopeId before retrying
+        '503':
+          $ref: '#/components/responses/RetryableAuthenticationUnavailable'
+  /auth/logout:
+    post:
+      summary: Log out the current browser page
+      operationId: browserLogout
+      description: |
+        Available only in the browser first walk. Present this page's player-bootstrap bearer.
+        Retry with the same bearer and request ID until ended is true. Other sign-ins and
+        established gameplay sessions stay active.
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Logout confirmed for this sign-in. The ended flag is true.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowserLogoutResponse'
+        '202':
+          description: New logins are blocked. The ended flag is false while connect tokens expire.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowserLogoutResponse'
+        '400':
+          description: Expected one canonical UUID request ID
+        '401':
+          description: Invalid bearer or no matching sign-in or logout request
         '503':
           $ref: '#/components/responses/RetryableAuthenticationUnavailable'
   /auth/connect-token:
