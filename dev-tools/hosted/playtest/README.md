@@ -6,7 +6,7 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 
 ## How it works
 
-1. GitHub: after a `develop` commit's images pass Smoke, [`publish-release.sh`](publish-release.sh) publishes `firemud-playable-release:develop`, which names the exact image digests for that commit. The workflow signs it.
+1. GitHub: after a `develop` commit's images pass Smoke, [`publish-release.sh`](publish-release.sh) publishes a release that names the exact image digests for that commit. The workflow signs it and then makes it the current one, `firemud-playable-release:develop`.
 2. Server: every ten minutes a timer runs [`playtest_server.py tick`](server/playtest_server.py). It takes the daily backup and installs a newer release. Both close the game for some minutes, so both wait until nobody is connected, for at most a day: a connection needs no sign-in, so a stranger could otherwise hold one open for ever. It also gives HAProxy a renewed certificate, which disturbs nobody and goes on while updates wait for a person.
 3. Entrance: [HAProxy](server/haproxy.cfg) is the only way in, and ends the TLS. Players reach it directly, not through k3s, so it sees their addresses and limits each one. It passes a Telnet player's address on to TCP Proxy, which believes it only with the client certificate that the install tool keeps in `telnet-edge` in the installation's folder. The game's internal certificates all last a year from `install`, and nothing renews them yet. The timer's service fails with a message during their last 60 days.
    - Telnet, port 32016: it passes the player's address on to TCP Proxy's [PROXY listener](../../../design/architecture/microservices/tcp-proxy-service/configuration.md) ([ADR 0033](../../../design/architecture/decisions/adr-0033-public-player-facing-telnet-requires-tls.md), edge mode).
@@ -20,7 +20,7 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 | The new version doesn't work | The install tool puts the old one back. The next `develop` version is tried. |
 | Anything else, or the server restarted in the middle | The game stays closed until a person has looked. |
 
-`https://dev.preview.firedevops.net:8443/server-status/status.json` shows the running commit, the last backup and `state`: `ok`, `starting`, `update-failed`, `needs-new-world` or `needs-a-person`. After dealing with the cause, run `playtest_server.py retry` as root. The game then opens within half a minute.
+`https://dev.preview.firedevops.net:8443/server-status/status.json` shows the running commit, the last backup and `state`: `ok`, `starting`, `update-failed`, `needs-new-world` or `needs-a-person`. After dealing with the cause, run `playtest_server.py retry` as root. It also starts the game.
 
 ## Who can do what
 
@@ -32,7 +32,7 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 
 ## Backups
 
-One a day, encrypted for a key that this server doesn't have. The newest 14 stay in their own OneDrive folder and the newest 7 on the server, also while OneDrive can't be reached. A backup contains the game's private keys and passwords. It can be put back only into the same cluster, with the version named in the `release.json` beside it.
+One a day, encrypted for a key that this server doesn't have. The newest 14 stay in their own OneDrive folder and the newest 7 on the server, also while OneDrive can't be reached. A backup contains the game's private keys and passwords. It can be put back only into the same cluster. The installed version stays, and may be newer than the one in the `release.json` beside the backup if it only added migrations.
 
 **These backups undo damage to the world. They don't replace a lost server:** the world is tied to its exact cluster, so without the cluster or `/var/lib/firemud-playtest/world` no backup can bring it back. Only a copy of the whole disk covers that, such as Hetzner's own server backups.
 
@@ -42,14 +42,22 @@ age --decrypt --identity backup-key.txt firemud-playtest-<time>.tar.age | tar --
 
 Decrypt it only in a folder with mode 700, and delete the result after the restore. If a backup is cut off, the next run of the timer removes its unencrypted copy, also after a restart of the server.
 
-To restore, stop `firemud-playtest` and use the install tool's `restore`.
+To restore, first keep the timer from opening the game in the middle. Disabling both units also keeps the game closed if the server restarts:
+
+```bash
+systemctl disable --now firemud-playtest-tick.timer
+flock /var/lib/firemud-playtest/lock true   # Waits for a run that is still busy.
+systemctl disable --now firemud-playtest
+```
+
+Then run the install tool's `restore` as `firemud`, from `/var/lib/firemud-playtest/current/checkout`. If it was cut off, run it again. Once it has finished, run `systemctl enable firemud-playtest`, `playtest_server.py retry`, which starts the game, and `systemctl enable --now firemud-playtest-tick.timer`.
 
 ## Install
 
 As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every finding of the security reviews is settled.
 
 1. Move the GitHub runner to its own new user. Check with `ps -u firemud` that nothing of `firemud` is left except containers that happen to share its number. Check with `id` and `sudo -l -U` that the new user has no `sudo` or `docker`, and that it can't read `/etc/rancher/k3s/k3s.yaml` or use `k3s kubectl`.
-2. Install `haproxy age zstd rclone git python3-grpcio python3-cryptography python3-yaml python3-websocket`, then GitHub's own current `gh` package (the signature check was tried with 2.89), and `kubectl` and the pinned `kind` in `/usr/local/bin`. Set `fs.inotify.max_user_instances=1024` in `/etc/sysctl.d/90-firemud-playtest.conf` and load it. Run `systemctl disable --now haproxy` for now.
+2. Install `haproxy nftables age zstd rclone git python3-grpcio python3-cryptography python3-yaml python3-websocket`, then GitHub's own current `gh` package (the signature check was tried with 2.89), and `kubectl` and the pinned `kind` in `/usr/local/bin`. Set `fs.inotify.max_user_instances=1024` in `/etc/sysctl.d/90-firemud-playtest.conf` and load it. Run `systemctl disable --now haproxy` for now.
 3. Create the folders and the source:
 
    ```bash

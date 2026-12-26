@@ -228,6 +228,21 @@ class Tick(unittest.TestCase):
         self.server.tick()
         self.assertEqual([self.start], self.calls)
 
+    def test_a_mark_is_on_the_disk_before_the_change_it_warns_of(self):
+        steps, real_sync, real_replace = [], playtest.sync, os.replace
+
+        def sync(path):
+            steps.append("folder" if Path(path).is_dir() else "file")
+            real_sync(path)
+
+        def rename(*paths):
+            steps.append("rename")
+            real_replace(*paths)
+
+        with mock.patch.object(playtest, "sync", sync), mock.patch.object(playtest.os, "replace", rename):
+            playtest.write_atomic(self.server.state_file, "{}\n")
+        self.assertEqual(["file", "rename", "folder"], steps)
+
     def test_reads_its_state_only_once_no_other_run_can_change_it(self):
         config = self.root / "config.json"
         config.write_text(json.dumps({"root": str(self.root)}), encoding="utf-8")
@@ -322,6 +337,7 @@ class Tick(unittest.TestCase):
         self.in_the_journal = self.commits[1]
         self.server.retry()
         self.assertEqual((self.commits[1],) * 2, self.installed())
+        self.assertEqual([self.start, f"systemctl restart {playtest.WEB_UNIT}"], self.calls)
         self.server.tick()
         self.assertEqual("ok", self.status()["state"])
 
@@ -332,6 +348,8 @@ class Tick(unittest.TestCase):
             self.server.tick()
         self.assertNotIn(self.start, self.calls)
         self.server.retry()
+        self.assertEqual(self.start, self.calls[-1])
+        self.assertEqual("ok", self.status()["state"])
         self.server.save(changing="update")
         self.server = self.new_server()
         self.calls.clear()
