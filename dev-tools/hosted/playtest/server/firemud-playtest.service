@@ -6,6 +6,9 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
+# The install tool says when players can really get in. After a restart of the server that takes minutes.
+Type=notify
+TimeoutStartSec=30min
 User=firemud
 SupplementaryGroups=docker
 Environment=HOME=/var/lib/firemud-playtest/home PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0

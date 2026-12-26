@@ -72,6 +72,21 @@ def output(command, **options):
     return run(command, stdout=subprocess.PIPE, **options).stdout.strip()
 
 
+def sync(path):
+    handle = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+
+
+def replace(new, path):
+    """Once this returns, a power cut can't bring back the old content or leave an empty file."""
+    sync(new)
+    os.replace(new, path)
+    sync(Path(path).parent)
+
+
 def write_atomic(path, text, mode=0o600):
     path = Path(path)
     handle, name = tempfile.mkstemp(dir=path.parent)
@@ -79,9 +94,7 @@ def write_atomic(path, text, mode=0o600):
         with os.fdopen(handle, "w", encoding="utf-8") as file:
             os.fchmod(file.fileno(), mode)
             file.write(text)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(name, path)
+        replace(name, path)
     except BaseException:
         Path(name).unlink(missing_ok=True)
         raise
@@ -235,6 +248,7 @@ class Server:
             target.mkdir()
             target.chmod(0o755)
             run(["git", "-C", self.source, "worktree", "add", "--quiet", "--detach", target / "checkout", commit], **readable)
+            os.sync()  # `release.json` below says that the checkout is complete, also after a power cut.
         # Also when GitHub published the same commit again with rebuilt images.
         write_atomic(target / "web-client", web + "\n", 0o644)
         write_atomic(target / "release.json", text, 0o644)
@@ -416,7 +430,7 @@ class Server:
         tar.stdout.close()
         require(tar.wait() == 0 and age.returncode == 0, "The backup could not be encrypted")
         partial.chmod(0o600)
-        os.replace(partial, self.backups / f"firemud-playtest-{stamp}.tar.age")
+        replace(partial, self.backups / f"firemud-playtest-{stamp}.tar.age")
 
     def send_backups(self):
         waiting = [name for name in self.sealed() if _SEALED.fullmatch(name)[1] > self.state.get("backup", "")]
@@ -476,7 +490,10 @@ class Server:
                     "The installed version isn't certain; look at the install tool's `status` first")
             self.use(installed)
             self.save(commit=installed, updatedAt=self.stamp(), waiting=None, starting="game-and-page")
-        self.save(blocked=None, changing=None, newWorld=None, failed=None, backupTried=None, fixable=None, fixableUntil=None)
+        # An update that ended without a clear result has stopped the game's service, so start it in any case.
+        self.save(blocked=None, changing=None, newWorld=None, failed=None, backupTried=None, fixable=None,
+                  fixableUntil=None, starting=self.state.get("starting") or (commit and "game"))
+        self.start_services()
 
     def open(self):
         """The game's service. The tool itself starts the stopped node and registers the game after a restart."""

@@ -24,7 +24,7 @@ Not implemented. The server tooling is in [`dev-tools/hosted/playtest`](../../..
 - Primary capability: `PO-4.4` smoke, canary, incident evidence, and architecture conformance proof
 - Affected capabilities: `SF-2.3`, `AR-1.5`
 - Decision owner: FireMUD human product and architecture owner
-- Consultation: on 2026-12-26 the owner chose to replace the old dev-demo with an always-on `develop` that keeps its world through updates; this record's wording awaits their review
+- Consultation: on 2026-12-26 the owner asked for current `develop` on this server as the ongoing playtest; whether its world is kept through updates is what this record asks them to settle
 
 ## Context
 
@@ -34,7 +34,9 @@ Not implemented. The server tooling is in [`dev-tools/hosted/playtest`](../../..
 
 Exactly one environment, the playtest server that runs current `develop`, keeps its data through updates. Every other pre-v1 environment stays disposable.
 
-ADR 0185 otherwise stands. No legacy tables, compatibility readers or mappings are written for the playtest world, and a schema change may still replace a representation or edit an unmerged migration. When a new version can't take the existing data, the update refuses before changing anything, the installed version keeps running, and the owner decides between a new world and waiting. Nothing resets the playtest world automatically.
+An update keeps the world when the new version only adds migrations after the ones already applied. It stops every service, copies the data, and then runs the new migrations. A version that changed or removed an applied migration, or that adds one before it, is refused before anything changes.
+
+ADR 0185 otherwise stands. No legacy tables, compatibility readers or mappings are written for the playtest world, and a schema change may still replace a representation or edit an unmerged migration. When a version is refused, for this or any other reason that it can't take the existing data, the installed version keeps running, and the owner decides between a new world and waiting. Nothing resets the playtest world automatically.
 
 Updates wait until nobody is connected, for at most a day. A connection needs no sign-in, so a stranger could otherwise hold them up for ever. A failed update restores the previous data and version. An encrypted backup is taken every day and copied off the server.
 

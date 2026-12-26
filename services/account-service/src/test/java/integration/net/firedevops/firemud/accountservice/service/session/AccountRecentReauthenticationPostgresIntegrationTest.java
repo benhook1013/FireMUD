@@ -29,6 +29,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.entity.Account;
@@ -811,6 +812,44 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       start.countDown();
       executor.shutdownNow();
     }
+  }
+
+  @Test
+  void twoPodsStartingTogetherInstallOneInitialPolicy() throws Exception {
+    Context c = context(false);
+    var repository = new AccountRecentReauthenticationPolicyRepository(c.dsl);
+    var installed = new CountDownLatch(1);
+    var commit = new CountDownLatch(1);
+    var executor = Executors.newFixedThreadPool(2);
+    try {
+      var first =
+          executor.submit(() ->
+              c.tx(() -> {
+                repository.installInitialForGameCreation();
+                installed.countDown();
+                awaitLatch(commit);
+                return null;
+              }));
+      assertThat(installed.await(5, TimeUnit.SECONDS)).isTrue();
+      var second =
+          executor.submit(() ->
+              c.tx(() -> {
+                repository.installInitialForGameCreation();
+                return null;
+              }));
+      assertThatThrownBy(() -> second.get(500, TimeUnit.MILLISECONDS))
+          .isInstanceOf(TimeoutException.class);
+      commit.countDown();
+      first.get(10, TimeUnit.SECONDS);
+      second.get(10, TimeUnit.SECONDS);
+    } finally {
+      commit.countDown();
+      executor.shutdownNow();
+    }
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_policy_current"))
+        .isEqualTo(2L);
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_policy_values"))
+        .isEqualTo(2L);
   }
 
   @Test

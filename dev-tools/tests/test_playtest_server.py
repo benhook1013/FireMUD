@@ -10,6 +10,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -59,6 +60,8 @@ class ReleaseFile(unittest.TestCase):
 
 class Tick(unittest.TestCase):
     def setUp(self):
+        # The setup guide clones with this one, whatever this test was started with.
+        self.addCleanup(os.umask, os.umask(0o022))
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root)
         origin = self.root / "origin"
@@ -77,8 +80,7 @@ class Tick(unittest.TestCase):
         self.secret, self.edge = self.make_certificate(), "".join(self.make_certificate(days=90))
         self.signed, self.built_from = True, None
         self.in_the_journal, self.goes_in = self.commits[0], None
-        # As in firemud-playtest-tick.service.
-        self.addCleanup(os.umask, os.umask(0o077))
+        os.umask(0o077)  # As in firemud-playtest-tick.service.
         real = playtest.run
         patches = (mock.patch.object(playtest, "run", lambda command, **options: self.program(real, command, options)),
                    mock.patch.object(playtest.os, "chown"),
@@ -226,6 +228,21 @@ class Tick(unittest.TestCase):
         self.server.tick()
         self.assertEqual([self.start], self.calls)
 
+    def test_a_mark_is_on_the_disk_before_the_change_it_warns_of(self):
+        steps, real_sync, real_replace = [], playtest.sync, os.replace
+
+        def sync(path):
+            steps.append("folder" if Path(path).is_dir() else "file")
+            real_sync(path)
+
+        def rename(*paths):
+            steps.append("rename")
+            real_replace(*paths)
+
+        with mock.patch.object(playtest, "sync", sync), mock.patch.object(playtest.os, "replace", rename):
+            playtest.write_atomic(self.server.state_file, "{}\n")
+        self.assertEqual(["file", "rename", "folder"], steps)
+
     def test_reads_its_state_only_once_no_other_run_can_change_it(self):
         config = self.root / "config.json"
         config.write_text(json.dumps({"root": str(self.root)}), encoding="utf-8")
@@ -320,6 +337,7 @@ class Tick(unittest.TestCase):
         self.in_the_journal = self.commits[1]
         self.server.retry()
         self.assertEqual((self.commits[1],) * 2, self.installed())
+        self.assertEqual([self.start, f"systemctl restart {playtest.WEB_UNIT}"], self.calls)
         self.server.tick()
         self.assertEqual("ok", self.status()["state"])
 
@@ -330,6 +348,8 @@ class Tick(unittest.TestCase):
             self.server.tick()
         self.assertNotIn(self.start, self.calls)
         self.server.retry()
+        self.assertEqual(self.start, self.calls[-1])
+        self.assertEqual("ok", self.status()["state"])
         self.server.save(changing="update")
         self.server = self.new_server()
         self.calls.clear()
@@ -497,8 +517,9 @@ def free_port():
         return probe.getsockname()[1]
 
 
-@needs("haproxy")
-class Entrance(unittest.TestCase):
+class HAProxy(unittest.TestCase):
+    shorter = ()
+
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
@@ -534,6 +555,9 @@ class Entrance(unittest.TestCase):
                          ("    user haproxy\n    group haproxy\n    chroot /var/lib/haproxy\n    log /dev/log local0\n", "")):
             self.assertEqual(2 if old.endswith("entrance.pem") else 1, text.count(old), old)
             text = text.replace(old, new)
+        for old, new in self.shorter:
+            self.assertIn(old, text)
+            text = text.replace(old, new)
         config = Path(self.folder.name) / "haproxy.cfg"
         config.write_text(text, encoding="utf-8")
         process = subprocess.Popen(["haproxy", "-db", "-f", str(config)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -546,8 +570,8 @@ class Entrance(unittest.TestCase):
             time.sleep(0.05)
         self.fail("HAProxy didn't start")
 
-    def ask(self, method, path, headers=None, body=None):
-        connection = HTTPSConnection("127.0.0.1", self.web, timeout=5, context=self.page_tls)
+    def ask(self, method, path, headers=None, body=None, source="127.0.0.1"):
+        connection = HTTPSConnection("127.0.0.1", self.web, timeout=5, context=self.page_tls, source_address=(source, 0))
         try:
             connection.putrequest(method, path, skip_host=True)
             sent = {"Host": "dev.preview.firedevops.net:8443", "Cookie": "Firemud-Connect-Token=t", **(headers or {})}
@@ -562,10 +586,30 @@ class Entrance(unittest.TestCase):
         finally:
             connection.close()
 
+    def connect(self, source="127.0.0.1", port=None):
+        context = self.page_tls if port else self.tls
+        return context.wrap_socket(
+            socket.create_connection(("127.0.0.1", port or self.telnet), timeout=5, source_address=(source, 0)),
+            server_hostname="play.test")
+
+    def refused(self, source="127.0.0.1", port=None):
+        """The refusal can arrive before or after connect() returns."""
+        try:
+            with self.connect(source, port) as client:
+                client.settimeout(0.3)
+                return not client.recv(1)
+        except TimeoutError:
+            return False
+        except OSError:
+            return True
+
+
+@needs("haproxy")
+class Entrance(HAProxy):
     def test_only_the_players_paths_get_through(self):
         account = "/api/account/auth"
         for method, path, owner in (
-                ("GET", "/play", "page"), ("GET", "/frontend-assets/a-1_b.js", "page"),
+                ("GET", "/play", "page"), ("GET", "/firemud.svg", "page"), ("GET", "/frontend-assets/a-1_b.js", "page"),
                 ("GET", "/server-status/status.json", "page"),
                 ("POST", f"{account}/player-bootstrap", "game"), ("POST", f"{account}/bootstrap/join", "game"),
                 ("POST", f"{account}/connect-token", "game"), ("GET", f"{account}/bootstrap/worlds", "game"),
@@ -610,10 +654,44 @@ class Entrance(unittest.TestCase):
         answers = [self.ask("GET", "/ws/game")[0] for _ in range(32)]
         self.assertEqual([200] * 30 + [429] * 2, answers)
         self.assertEqual(200, self.ask("GET", "/play")[0])
+        # One address never uses up another's.
+        self.assertEqual(200, self.ask("POST", path, body=b"{}", source="127.0.0.2")[0])
+        self.assertEqual(200, self.ask("GET", "/ws/game", source="127.0.0.2")[0])
 
-    def connect(self):
-        return self.tls.wrap_socket(socket.create_connection(("127.0.0.1", self.telnet), timeout=5),
-                                    server_hostname="play.test")
+    def test_one_address_cannot_use_up_the_web_entrance(self):
+        held = [self.connect(port=self.web) for _ in range(30)]
+        try:
+            self.assertTrue(self.refused(port=self.web))
+            self.assertEqual(200, self.ask("GET", "/play", source="127.0.0.2")[0])
+        finally:
+            for client in held:
+                client.close()
+
+    def test_telnet_limits_how_often_one_address_connects(self):
+        self.telnet_backend.listen(128)
+        for _ in range(20):
+            self.connect().close()
+        self.assertTrue(self.refused())
+        self.assertFalse(self.refused("127.0.0.2"))
+
+    def test_both_entrances_have_a_total(self):
+        self.telnet_backend.listen(128)
+        for port, each, total in ((None, 5, 60), (self.web, 30, 200)):
+            with self.subTest(total=total):
+                held = [self.connect(f"127.0.1.{number // each + 1}", port) for number in range(total)]
+                try:
+                    # One more waits outside HAProxy until somebody leaves.
+                    with socket.create_connection(("127.0.0.1", port or self.telnet), timeout=5,
+                                                  source_address=("127.0.2.1", 0)) as waiting:
+                        waiting.settimeout(0.5)
+                        with self.assertRaises(TimeoutError):
+                            self.page_tls.wrap_socket(waiting, server_hostname="play.test")
+                    held.pop().close()
+                    time.sleep(0.2)
+                    self.connect("127.0.2.2", port).close()
+                finally:
+                    for client in held:
+                        client.close()
 
     def test_telnet_ends_tls_passes_the_address_on_and_limits_one_address(self):
         clients, arrived = [], []
@@ -645,6 +723,108 @@ class Entrance(unittest.TestCase):
         finally:
             for client in (*clients, *arrived):
                 client.close()
+
+
+@needs("haproxy")
+class EntranceAfterAWhile(HAProxy):
+    """The same limits with seconds in place of minutes."""
+
+    shorter = (("rate(1m)", "rate(2s)"),)
+
+    def test_a_limit_ends_by_itself(self):
+        path = "/api/account/auth/player-bootstrap"
+        self.telnet_backend.listen(128)
+        for _ in range(20):
+            self.connect().close()
+        self.assertIn(429, [self.ask("POST", path, body=b"{}")[0] for _ in range(14)])
+        self.assertTrue(self.refused())
+        time.sleep(4.5)
+        self.assertEqual(200, self.ask("POST", path, body=b"{}")[0])
+        self.assertFalse(self.refused())
+
+
+# One network for this server, one for everybody else. `outside`, `docker` and `k3s` are the ways between them.
+FIREWALL = """
+set -eu
+rules=$1 python=$2 six=/proc/sys/net/ipv6/conf/default/disable_ipv6
+if [ -e $six ]; then echo 0 > $six; fi
+ip link set lo up
+nft -f "$rules"
+nft -f "$rules"
+servers=
+unshare --net sleep 300 > /dev/null 2>&1 & other=$!
+trap 'kill $other $servers' EXIT
+until [ "$(readlink /proc/$other/ns/net)" != "$(readlink /proc/self/ns/net)" ]; do sleep 0.05; done
+number=0
+for name in outside br-1 cni0; do
+    number=$((number + 1))
+    ip link add "$name" type veth peer name "peer$number"
+    ip link set "peer$number" netns "$other"
+    ip address add "10.9.$number.1/24" dev "$name"
+    ip link set "$name" up
+    nsenter --target "$other" --net ip address add "10.9.$number.2/24" dev "peer$number"
+    nsenter --target "$other" --net ip link set "peer$number" up
+    if [ -e $six ]; then
+        nsenter --target "$other" --net bash -c "echo 0 > /proc/sys/net/ipv6/conf/peer$number/disable_ipv6"
+        ip address add "fd00:$number::1/64" dev "$name" nodad
+        nsenter --target "$other" --net ip address add "fd00:$number::2/64" dev "peer$number" nodad
+    fi
+done
+"$python" -c '
+import socket, sys, time
+held = [socket.create_server(("", port), family=family) for port in (22, 2325, 6443, 8443, 32016)
+        for family in (socket.AF_INET, socket.AF_INET6)[:int(sys.argv[1]) + 1]]
+print("up", flush=True)
+time.sleep(300)' "$([ -e $six ] && echo 1 || echo 0)" > "$rules.up" & servers=$!
+until [ -s "$rules.up" ]; do sleep 0.05; done
+probe='
+import os, socket, sys
+os.setuid(int(sys.argv[1]))
+for target in sys.argv[2:]:
+    host, port = target.rsplit("/", 1)
+    try:
+        socket.create_connection((host, int(port)), 0.5).close()
+        print(target, "open")
+    except OSError:
+        print(target, "closed")'
+from_outside() { nsenter --target "$other" --net "$python" -c "$probe" 0 "$@"; }
+for port in 22 8443 32016; do from_outside "10.9.1.1/$port" "fd00:1::1/$port"; done
+from_outside 10.9.2.1/6443 fd00:2::1/6443 10.9.3.1/6443 fd00:3::1/6443
+for user in 0 1000 1002 1234; do echo "user $user"; "$python" -c "$probe" "$user" 127.0.0.1/2325 127.0.0.1/8443; done
+grep -v 'iifname != "lo" tcp dport' "$rules" > "$rules.open"
+nft -f "$rules.open"
+echo opened
+from_outside 10.9.1.1/8443 fd00:1::1/32016 10.9.2.1/6443
+"""
+
+
+@needs("nft", "ip", "unshare", "nsenter")
+class Firewall(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("CI") or os.geteuid() == 0, "needs root")
+    def test_the_entrance_stays_closed_and_the_games_own_ports_private(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rules = Path(folder) / "rules.nft"
+            text = (SERVER / "firemud-playtest.nft").read_text(encoding="utf-8")
+            self.assertIn("{ root, haproxy, firemud }", text)
+            rules.write_text(text.replace("{ root, haproxy, firemud }", "{ 0, 1002, 1000 }"), encoding="utf-8")
+            command = ["unshare", "--net", "bash", "-c", FIREWALL, "firewall", str(rules), sys.executable]
+            if os.geteuid():
+                command = ["sudo", "--non-interactive", *command]
+            result = subprocess.run(command, check=False, text=True, capture_output=True, timeout=120)
+        self.assertEqual(0, result.returncode, result.stderr)
+        # CI has IPv6. A kernel without it can only show the rest.
+        six = os.environ.get("CI") or Path("/proc/sys/net/ipv6").exists()
+        self.assertEqual([line for line in (
+            "10.9.1.1/22 open", "fd00:1::1/22 open",
+            "10.9.1.1/8443 closed", "fd00:1::1/8443 closed", "10.9.1.1/32016 closed", "fd00:1::1/32016 closed",
+            "10.9.2.1/6443 closed", "fd00:2::1/6443 closed", "10.9.3.1/6443 open", "fd00:3::1/6443 open",
+            "user 0", "127.0.0.1/2325 open", "127.0.0.1/8443 open",
+            "user 1000", "127.0.0.1/2325 open", "127.0.0.1/8443 open",
+            "user 1002", "127.0.0.1/2325 open", "127.0.0.1/8443 open",
+            "user 1234", "127.0.0.1/2325 closed", "127.0.0.1/8443 open",
+            "opened", "10.9.1.1/8443 open", "fd00:1::1/32016 open", "10.9.2.1/6443 closed",
+        ) if six or not line.startswith("fd00")],
+            [line for line in result.stdout.splitlines() if six or not line.startswith("fd00")])
 
 
 if __name__ == "__main__":
