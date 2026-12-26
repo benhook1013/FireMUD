@@ -698,11 +698,12 @@ class InitialGameplayLoginContextRedisIntegrationTest {
 
     guardExpired.set(true);
     var sql = DSL.using(journalDataSource, SQLDialect.POSTGRES);
-    sql.execute(
-        "UPDATE game_session_initial_gameplay_login_journal SET next_try_at = clock_timestamp()");
-    // One sweep stops after a few seconds, and the next one carries on.
+    // One sweep stops after a few seconds, also halfway through a login. That login and the rest of
+    // its page then wait a minute, which this skips; the next sweep carries on with them.
     for (int sweep = 0; sweep < 60 && admin.keys(CONTEXT_KEYS).size() > before; sweep++) {
-      assertThat(cleanup.resumeUnfinished()).isZero();
+      sql.execute(
+          "UPDATE game_session_initial_gameplay_login_journal SET next_try_at = clock_timestamp()");
+      cleanup.resumeUnfinished();
     }
     assertThat(admin.keys(CONTEXT_KEYS)).hasSize(before);
   }
