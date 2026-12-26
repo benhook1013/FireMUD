@@ -8,14 +8,15 @@ import java.util.Set;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc;
 import org.springframework.stereotype.Component;
 
-/** Applies the composed capacity receiver's guard only to the three capacity methods. */
+/** Applies the composed capacity receiver's guard only to the capacity methods. */
 @Component("accountSharedTenantCapacityInterceptor")
 final class AccountSharedTenantCapacityInterceptor implements ServerInterceptor {
   private static final Set<String> CAPACITY_METHODS =
       Set.of(
           AccountServiceGrpc.getCommitTenantCapacityAdmissionMethod().getFullMethodName(),
           AccountServiceGrpc.getReadTenantCapacityAdmissionOutcomeMethod().getFullMethodName(),
-          AccountServiceGrpc.getReadTenantCapacityAdmissionReservationMethod().getFullMethodName());
+          AccountServiceGrpc.getReadTenantCapacityAdmissionReservationMethod().getFullMethodName(),
+          AccountServiceGrpc.getRetireFinalizedTenantCapacityMethod().getFullMethodName());
 
   private final AccountGrpcService account;
 

@@ -2257,13 +2257,21 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         var candidate =
             CanonicalGameplayOriginalNewCandidate.parseCanonical(
                 receipt.get("original_new_candidate_bytes", byte[].class));
+        String finalDigest = receipt.get("original_new_final_session_sha256", String.class);
+        // Ending the admission replaces its session and indexes. Its closing marker, retained
+        // first, keeps the exact digest that the physical execution must still carry.
+        var closing =
+            new CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository(sql())
+                .find(execution.digest())
+                .orElse(null);
+        if (closing != null
+            && (!execution.transitionId().equals(closing.transitionId())
+                || !closing.originalFinalSessionSha256().equals(finalDigest))) throw unavailable();
         String sessionSha1 =
-            requireCandidateAndIndexes(
-                retained,
-                candidate,
-                receipt.get("original_new_final_session_sha256", String.class),
-                execution,
-                item.assignment());
+            closing != null
+                ? closing.originalSessionSha1()
+                : requireCandidateAndIndexes(
+                    retained, candidate, finalDigest, execution, item.assignment());
         String admissionAt = Long.toString(receipt.get("original_new_admission_at_ms", Long.class));
         String continuityExpiresAt =
             Long.toString(receipt.get("original_new_continuity_expires_at_ms", Long.class));
@@ -2493,9 +2501,21 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
     return result;
   }
 
+  /** Replaces only the exact original serving value, then observes the retained fence. */
+  void installAdmittedLogoutFence(
+      UUID logoutId, OriginalNewCapacityExecution execution, long deadline) {
+    admittedLogoutFence(logoutId, execution, deadline, true);
+    requireAdmittedLogoutFence(logoutId, execution, deadline);
+  }
+
   /** Observes only the retained tenant-slot fence for an exact admitted original. */
   void requireAdmittedLogoutFence(
       UUID logoutId, OriginalNewCapacityExecution execution, long deadline) {
+    admittedLogoutFence(logoutId, execution, deadline, false);
+  }
+
+  private void admittedLogoutFence(
+      UUID logoutId, OriginalNewCapacityExecution execution, long deadline, boolean dispatch) {
     noSql();
     if (budget == null) {
       CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
@@ -2504,7 +2524,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
           scoped -> {
             new CanonicalGameplayOriginalNewCapacityExecutionOwner(
                     dsl, redis, scripts, clock, tags, scoped, null)
-                .requireAdmittedLogoutFence(logoutId, execution, deadline);
+                .admittedLogoutFence(logoutId, execution, deadline, dispatch);
             return null;
           });
       return;
@@ -2563,7 +2583,7 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       bytes(Long.toString(budget.absoluteDeadlineMillis())),
       execution.canonicalBytes(),
       bytes(intent.originalSessionSha1()),
-      bytes("OBSERVE")
+      bytes(dispatch ? "DISPATCH" : "OBSERVE")
     };
     byte[] script = admittedLogoutScript();
     var connection = connectForRead();
@@ -2574,8 +2594,12 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       String sha = await(() -> commands.scriptLoad(script));
       if (!sha1(script).equals(sha)) throw unavailable();
       Long observation =
-          await(() -> commands.evalshaReadOnly(sha, ScriptOutputType.INTEGER, keys, arguments));
-      if (!Long.valueOf(2).equals(observation)) throw unavailable();
+          dispatch
+              ? await(() -> commands.<Long>evalsha(sha, ScriptOutputType.INTEGER, keys, arguments))
+              : await(() ->
+                  commands.<Long>evalshaReadOnly(sha, ScriptOutputType.INTEGER, keys, arguments));
+      if (!Long.valueOf(2).equals(observation)
+          && !(dispatch && Long.valueOf(1).equals(observation))) throw unavailable();
     } catch (RuntimeException | Error failure) {
       operationFailure = failure;
       throw failure;

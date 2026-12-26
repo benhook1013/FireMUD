@@ -4,6 +4,7 @@ import io.grpc.BindableService;
 import io.grpc.ServerInterceptors;
 import java.time.Clock;
 import javax.sql.DataSource;
+import net.firedevops.firemud.accountservice.client.AccountOriginalNewCapacityExecutionReadClient;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionGrpcReadClient;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
@@ -22,8 +23,10 @@ import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEv
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRoleSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
+import net.firedevops.firemud.accountservice.service.AccountFinalizedCapacityRetirementOwner;
 import net.firedevops.firemud.accountservice.service.AccountPlayerAdmissionEntitlementOwner;
 import net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner;
+import net.firedevops.firemud.accountservice.service.AccountTenantCapacityRecoveryWorker;
 import net.firedevops.firemud.accountservice.service.impl.AccountIssuerAuthoritySourceGrpcService;
 import net.firedevops.firemud.accountservice.service.impl.AccountPlayerAdmissionEntitlementGrpcService;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifier;
@@ -182,5 +185,27 @@ public class AccountGameplayAdmissionReceiversConfiguration {
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
     return new AccountTenantCapacityOwner(
         dsl, accounts, memberships, issuances, scopes, transactions, Clock.systemUTC(), namespace);
+  }
+
+  @Bean(initMethod = "init", destroyMethod = "close")
+  AccountOriginalNewCapacityExecutionReadClient accountOriginalNewCapacityExecutionReadClient(
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tls,
+      GrpcChannelFactory channels,
+      @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+    return new AccountOriginalNewCapacityExecutionReadClient(
+        endpoints, tls, channels, namespace, Clock.systemUTC());
+  }
+
+  @Bean
+  AccountFinalizedCapacityRetirementOwner accountFinalizedCapacityRetirementOwner(
+      AccountTenantCapacityOwner owner,
+      DSLContext dsl,
+      AccountOriginalNewCapacityExecutionReadClient finalReads) {
+    return new AccountFinalizedCapacityRetirementOwner(
+        owner,
+        new AccountTenantCapacityRecoveryWorker(owner, dsl, finalReads, Clock.systemUTC()),
+        finalReads,
+        Clock.systemUTC());
   }
 }

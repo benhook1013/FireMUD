@@ -444,6 +444,36 @@ class OrdinaryGameplayAdmissionOwnerTest {
   }
 
   @Test
+  void onlyADurableSettlementReplacesAnAttemptAtOnce() {
+    var f = new Fixture();
+    var settled = new java.util.HashSet<UUID>();
+    var owner =
+        f.owner(
+            new OrdinaryGameplayAdmissionOwner.PreparationOwner() {
+              @Override
+              public OrdinaryGameplayAdmissionOwner.PreparedOriginal prepare(
+                  OrdinaryGameplayAdmissionOwner.Attempt attempt,
+                  net.firedevops.firemud.gamesession.service.directtext
+                          .DirectTextAuthenticatedLobbyOwner.CurrentJoin
+                      join,
+                  CanonicalGameplayLoginResult login,
+                  java.util.function.BooleanSupplier current) {
+                throw new AssertionError();
+              }
+
+              @Override
+              public boolean settledWithoutAdmission(UUID transitionId) {
+                return settled.contains(transitionId);
+              }
+            });
+    var attempt = owner.begin(f.join);
+    settled.add(UUID.randomUUID());
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
+    settled.add(attempt.transitionId());
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isTrue();
+  }
+
+  @Test
   void unknownFinalCanReleaseOnlyLocalLatchAfterProvedMaximumContinuity() {
     var f = new Fixture();
     var clock = mock(Clock.class);

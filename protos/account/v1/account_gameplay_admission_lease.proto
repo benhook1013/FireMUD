@@ -14,6 +14,10 @@ option java_outer_classname = "AccountGameplayAdmissionLeaseProto";
 service AccountGameplayAdmissionLeaseService {
   rpc AbortNeverAdmittedGameplayAdmissionLease(AbortNeverAdmittedGameplayAdmissionLeaseRequest)
       returns (AbortNeverAdmittedGameplayAdmissionLeaseResponse);
+  // Settles an expired attempt that Game Session has durably excluded from FINAL. The workload
+  // identity and the exact original lease and transition authorize it; no login credential does.
+  rpc SettleExpiredGameplayAdmissionLease(SettleExpiredGameplayAdmissionLeaseRequest)
+      returns (SettleExpiredGameplayAdmissionLeaseResponse);
   rpc AcquireGameplayAdmissionLease(AcquireGameplayAdmissionLeaseRequest)
       returns (AccountGameplayAdmissionLeaseResponse);
   rpc FinalizeGameplayAdmissionLease(FinalizeGameplayAdmissionLeaseRequest)
@@ -191,4 +195,21 @@ message AbortNeverAdmittedGameplayAdmissionLeaseResponse {
   repeated string closure_readback_sha256 = 7;
   repeated string orphan_cleanup_uuid = 8;
   repeated string negative_resolution_uuid = 9;
+}
+
+// The settlement UUID is the identity of Game Session's retained never-admitted decision.
+message SettleExpiredGameplayAdmissionLeaseRequest {
+  repeated uint32 schema_version = 1;
+  repeated bytes original_lease_evidence_utf8 = 2;
+  repeated string transition_uuid = 3;
+  repeated string settlement_uuid = 4;
+}
+
+// Durable: this exact attempt can never be confirmed or charged, and any units it still reserved are
+// released. Units already quarantined stay held for their own remediation.
+message SettleExpiredGameplayAdmissionLeaseResponse {
+  repeated uint32 schema_version = 1;
+  repeated string original_lease_sha256 = 2;
+  repeated string transition_uuid = 3;
+  repeated string settlement_uuid = 4;
 }

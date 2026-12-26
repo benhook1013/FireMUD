@@ -2,8 +2,11 @@ package net.firedevops.firemud.gamesession.websocket;
 
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -18,6 +21,7 @@ import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionS
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
@@ -26,6 +30,11 @@ import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyCustody;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.WebSocketSession;
@@ -34,13 +43,68 @@ import org.springframework.web.socket.WebSocketSession;
  * Exact live backend-generation custody. Numeric session IDs and SQL observations cannot mint it.
  */
 @Component
-public final class AuthenticatedDirectTextSessions {
+public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
+  private static final Logger LOG = LoggerFactory.getLogger(AuthenticatedDirectTextSessions.class);
   private static final String ATTRIBUTE = AuthenticatedDirectTextSessions.class.getName();
   private static final CloseStatus GENERATION_CLOSED =
       new CloseStatus(1012, "backend_generation_closed");
+  // An orderly stop waits this long for its players' admissions to end.
+  private static final Duration TEARDOWN_WAIT = Duration.ofSeconds(15);
   private final Map<String, Connection> current = new ConcurrentHashMap<>();
+  private final Set<Thread> ending = ConcurrentHashMap.newKeySet();
   private final Object lifecycleMonitor = new Object();
+  private final ObjectProvider<AdmittedGameplayTeardown> teardowns;
   private boolean shuttingDown;
+  private volatile boolean running;
+
+  /** Without a durable teardown owner, a LOGOUT of an ordinary admission stays refused. */
+  AuthenticatedDirectTextSessions() {
+    this(null);
+  }
+
+  @Autowired
+  public AuthenticatedDirectTextSessions(ObjectProvider<AdmittedGameplayTeardown> teardowns) {
+    this.teardowns = teardowns;
+  }
+
+  private AdmittedGameplayTeardown teardown() {
+    return teardowns == null ? null : teardowns.getIfAvailable();
+  }
+
+  @Override
+  public void start() {
+    synchronized (lifecycleMonitor) {
+      shuttingDown = false;
+      running = true;
+    }
+  }
+
+  /**
+   * Ends every admission while Redis, PostgreSQL and Account can still be reached. Left to the next
+   * process, a character would stay taken for minutes, until its session continuity is over.
+   */
+  @Override
+  public void stop() {
+    running = false;
+    closeAll();
+    long deadline = System.nanoTime() + TEARDOWN_WAIT.toNanos();
+    for (var teardown : ending) {
+      try {
+        if (!teardown.join(Duration.ofNanos(Math.max(0, deadline - System.nanoTime())))) {
+          LOG.warn("Game Session stops before every teardown finished; its sweep resumes them");
+          return;
+        }
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
+  }
+
+  @Override
+  public boolean isRunning() {
+    return running;
+  }
 
   @PreDestroy
   public void closeAll() {
@@ -90,8 +154,12 @@ public final class AuthenticatedDirectTextSessions {
     Object value = socket.getAttributes().get(ATTRIBUTE);
     if (value instanceof Connection connection && connection.socket == socket) {
       connection.requireExternalLifecycle();
-      current.remove(connection.ingress.transport().transportSessionId(), connection);
-      connection.close(status);
+      // It stays listed until its admission is ending, so that a concurrent stop waits for it.
+      try {
+        connection.close(status);
+      } finally {
+        current.remove(connection.ingress.transport().transportSessionId(), connection);
+      }
     }
   }
 
@@ -333,6 +401,29 @@ public final class AuthenticatedDirectTextSessions {
       }
     }
 
+    /**
+     * Ends the durable admission before LOGOUT releases this connection's local state. Returns
+     * false when no owner can prove that the admission was closed, and then changes nothing.
+     */
+    boolean endOrdinaryAdmission() {
+      if (!command.isHeldByCurrentThread()) throw unavailable();
+      var owner = teardown();
+      var transition = possiblyAdmittedTransition();
+      if (owner == null
+          || transition.isEmpty()
+          || owner.end(transition.orElseThrow()) == AdmittedGameplayTeardown.Outcome.NOT_ADMITTED)
+        return false;
+      ordinaryAttempt = null;
+      admittedOrdinary = null;
+      ordinaryPlaySelector = null;
+      return true;
+    }
+
+    private Optional<UUID> possiblyAdmittedTransition() {
+      var attempt = ordinaryAttempt;
+      return attempt == null ? Optional.empty() : attempt.possiblyAdmittedTransition();
+    }
+
     void requireNoOrdinaryAttempt() {
       if (ordinaryAttempt != null || admittedOrdinary != null) throw unavailable();
     }
@@ -418,6 +509,7 @@ public final class AuthenticatedDirectTextSessions {
       live.set(false);
       var presentation = credentials;
       if (presentation != null) presentation.close();
+      Optional<UUID> admitted = Optional.empty();
       try {
         drainPredecessor();
         lifetime.writeLock().lock();
@@ -428,8 +520,9 @@ public final class AuthenticatedDirectTextSessions {
           selectedScope = null;
           joinedFixture = null;
           admittedFixture = null;
-          // Closing revokes this connection's authority, not the durable owner's committed
-          // admission or an unresolved attempt. Never manufacture a durable logout receipt.
+          // Closing revokes this connection's authority at once. The durable owner then ends the
+          // committed admission; an unresolved attempt stays with its own recovery.
+          admitted = possiblyAdmittedTransition();
           joinedOrdinary = null;
           admittedOrdinary = null;
           ordinaryAttempt = null;
@@ -445,7 +538,11 @@ public final class AuthenticatedDirectTextSessions {
           // Custody was already revoked and drained before the best-effort transport close.
         }
       } finally {
-        drained.countDown();
+        try {
+          admitted.ifPresent(AuthenticatedDirectTextSessions.this::endClosedAdmission);
+        } finally {
+          drained.countDown();
+        }
       }
     }
 
@@ -463,6 +560,29 @@ public final class AuthenticatedDirectTextSessions {
         predecessor = null;
       }
     }
+  }
+
+  /**
+   * A closing transport never waits for Redis or Account. If this attempt is lost, the teardown
+   * owner's own sweep ends the admission when its session continuity is over.
+   */
+  private void endClosedAdmission(UUID transitionId) {
+    var owner = teardown();
+    if (owner == null) return;
+    var teardown =
+        Thread.ofVirtual()
+            .name("admitted-teardown")
+            .unstarted(() -> {
+              try {
+                owner.end(transitionId);
+              } catch (RuntimeException unresolved) {
+                LOG.warn("Closed gameplay connection left its teardown to be resumed", unresolved);
+              } finally {
+                ending.remove(Thread.currentThread());
+              }
+            });
+    ending.add(teardown);
+    teardown.start();
   }
 
   /** A live connection has not installed a LOGIN result; this grants no custody or authority. */

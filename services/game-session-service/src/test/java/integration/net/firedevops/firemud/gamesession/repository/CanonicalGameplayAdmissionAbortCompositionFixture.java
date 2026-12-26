@@ -109,6 +109,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         forkMigrationHistory = List.copyOf(history);
       });
 
+  private final String targetNamespace;
   private final String schema;
   private final ForkPostgresDatabaseTemplate.Database forkDatabase;
   private final CanonicalGameplayBindingInventoryRepository repository;
@@ -193,7 +194,8 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         afterBootstrap,
         false,
         MigrationVersion.LATEST,
-        null);
+        null,
+        "test");
   }
 
   /** Genuine original preparation precedes the actual installed bootstrap; no local row is made. */
@@ -211,7 +213,27 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         (data, intent) -> {},
         originalInBootstrap,
         MigrationVersion.LATEST,
-        null);
+        null,
+        "test");
+  }
+
+  /** The same composition for owners that exist only in the given deployment namespace. */
+  CanonicalGameplayAdmissionAbortCompositionFixture(
+      DriverManagerDataSource accountDataSource,
+      Candidate accountCandidate,
+      RedisClient issuerRedisClient,
+      String targetNamespace) {
+    this(
+        accountDataSource,
+        accountCandidate,
+        issuerRedisClient,
+        0,
+        null,
+        (data, intent) -> {},
+        false,
+        MigrationVersion.LATEST,
+        null,
+        targetNamespace);
   }
 
   private CanonicalGameplayAdmissionAbortCompositionFixture(
@@ -224,7 +246,9 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
           afterBootstrap,
       boolean originalInBootstrap,
       MigrationVersion targetAfterBootstrap,
-      ForkPostgresDatabaseTemplate.Database forkDatabase) {
+      ForkPostgresDatabaseTemplate.Database forkDatabase,
+      String targetNamespace) {
+    this.targetNamespace = targetNamespace;
     long phaseStartedAt;
     if (seedBootstrapMemberCount < 0 || seedBootstrapMemberCount > 256) {
       throw new IllegalArgumentException("Bootstrap fixture member count must be within [0, 256]");
@@ -268,7 +292,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
       phaseStartedAt = System.nanoTime();
       var runtime =
           CanonicalGameplayBindingRuntimeTestFixtures.seedRunningLaunch(
-              dataSource, accountCandidate.tenantId(), "test");
+              dataSource, accountCandidate.tenantId(), targetNamespace);
       target = sealControlledInitialTarget(runtime.playableTarget());
       identity =
           new CanonicalGameplayBindingIdentity(
@@ -464,7 +488,8 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
           (data, intent) -> {},
           false,
           MigrationVersion.LATEST,
-          database);
+          database,
+          "test");
     } catch (RuntimeException | Error failure) {
       try (database) {
         throw failure;
@@ -786,7 +811,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
     var claim = repository.claimOriginalNewCandidateInstallation(decision);
     assertThat(claim.consumeCreatePermission()).isTrue();
     negativeAssignment =
-        new CanonicalGameplayTenantGameplayTagRepository(dsl, "test", 1)
+        new CanonicalGameplayTenantGameplayTagRepository(dsl, targetNamespace, 1)
             .assignmentForTransition(transitionId);
     assertThat(claim.candidate().leaseEvidence().canonicalJson()).isEqualTo(lease.canonicalJson());
     assertThat(
@@ -801,7 +826,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         issuerRedisClient,
         issuerCatalog,
         repository,
-        new CanonicalGameplayTenantGameplayTagRepository(dsl, "test", 1),
+        new CanonicalGameplayTenantGameplayTagRepository(dsl, targetNamespace, 1),
         closureQualification);
   }
 
@@ -811,7 +836,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
         dsl,
         issuerRedisClient,
         issuerCatalog,
-        new CanonicalGameplayTenantGameplayTagRepository(dsl, "test", 1),
+        new CanonicalGameplayTenantGameplayTagRepository(dsl, targetNamespace, 1),
         issuerSource,
         closureQualification,
         accountClient);
@@ -1261,6 +1286,19 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
   }
 
   UUID prepareOtherControllerNew(String seed, UUID requestId, UUID transitionId) {
+    return prepareControllerNew(seed, requestId, transitionId, UUID::randomUUID);
+  }
+
+  /** Another NEW for the original character, which its retained original may still refuse. */
+  UUID prepareReturningControllerNew(String seed, UUID requestId, UUID transitionId) {
+    return prepareControllerNew(seed, requestId, transitionId, identity::characterId);
+  }
+
+  private UUID prepareControllerNew(
+      String seed,
+      UUID requestId,
+      UUID transitionId,
+      java.util.function.Supplier<UUID> characterId) {
     CanonicalGameplayBindingIdentity other;
     do {
       other =
@@ -1268,7 +1306,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
               identity.accountId(),
               identity.tenantId(),
               identity.playableStateNamespaceId(),
-              UUID.randomUUID(),
+              characterId.get(),
               identity.playableStateScope(),
               identity.gameInstanceId(),
               identity.runtimeGameInstanceId(),

@@ -74,6 +74,11 @@ public final class OrdinaryGameplayAdmissionOwner {
         CurrentJoin join,
         CanonicalGameplayLoginResult login,
         BooleanSupplier current);
+
+    /** Whether the durable owner excluded this attempt from ever being admitted. */
+    default boolean settledWithoutAdmission(UUID transitionId) {
+      return false;
+    }
   }
 
   record PreparedOriginal(
@@ -186,12 +191,17 @@ public final class OrdinaryGameplayAdmissionOwner {
   /**
    * Permits replacing only the local transport latch after its original session cannot still be
    * current. This neither closes the durable original nor grants a new gameplay admission; the
-   * fresh preparation owner must independently resolve all existing owner fences.
+   * fresh preparation owner must independently resolve all existing owner fences. An attempt whose
+   * durable settlement already excludes FINAL can be replaced at once.
    */
   public boolean mayReplaceExpiredLocalAttempt(Attempt attempt) {
     Objects.requireNonNull(attempt);
     synchronized (attempt) {
-      if (attempt.owner != this || !attempt.leaseObserved) return false;
+      if (attempt.owner != this) return false;
+      if (attempt.result == null && preparation.settledWithoutAdmission(attempt.transitionId)) {
+        return true;
+      }
+      if (!attempt.leaseObserved) return false;
       long now = clock.millis();
       if (now <= 0) return false;
       long upperBound = attempt.latestPossibleContinuityExpiry;
@@ -367,7 +377,7 @@ public final class OrdinaryGameplayAdmissionOwner {
     private PreparedOriginal prepared;
     private TenantCapacityAdmission.Request capacity;
     private boolean preparationDispatchStarted;
-    private boolean cancelled;
+    private volatile boolean cancelled;
     // These avoid reissuing an already observed step, never authorize final admission. The
     // coordinator independently rechecks the actual Account/issuer/region owners.
     private boolean bridgeObserved;
@@ -413,15 +423,16 @@ public final class OrdinaryGameplayAdmissionOwner {
     // A SQL/Redis FINAL receipt may precede Account confirmation. Until the actual
     // coordinator returns, this connection cannot independently prove the latter.
     // Do not start another final operation or infer success from that partial receipt.
-    void requireNoUnknownFinalDispatch() {
+    synchronized void requireNoUnknownFinalDispatch() {
       if (cancelled) throw unavailable();
       if (terminalDenial != null) throw terminalDenial;
       if (finalDispatchStarted && result == null) throw new RecoveryRequiredException();
     }
 
-    CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult completeOnce(
-        Supplier<CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult>
-            operation) {
+    synchronized CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult
+        completeOnce(
+            Supplier<CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult>
+                operation) {
       requireNoUnknownFinalDispatch();
       if (result != null) return result;
       finalDispatchStarted = true;
@@ -448,6 +459,14 @@ public final class OrdinaryGameplayAdmissionOwner {
       joinRequestId = join.requestId();
       accountId = join.scope().evidence().accountId();
       target = join.scope().publicTarget();
+    }
+
+    /**
+     * The transition that may hold a committed admission, once a FINAL was dispatched for it. Its
+     * durable owner, not this value, decides whether there is an admission to end.
+     */
+    public synchronized Optional<UUID> possiblyAdmittedTransition() {
+      return finalDispatchStarted ? Optional.of(transitionId) : Optional.empty();
     }
 
     UUID requestId() {

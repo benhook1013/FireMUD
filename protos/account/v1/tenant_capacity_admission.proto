@@ -90,3 +90,25 @@ message CommitTenantCapacityAdmissionResponse {
   repeated TenantCapacityAdmissionCommitment commitment = 1;
   repeated TenantCapacityAdmissionRefusal refusal = 2;
 }
+// Immutable Game Session terminal receipt for one admitted binding. The authenticated caller, not
+// this content, supplies authority. Account replays the same receipt without a second decrement.
+message RetireFinalizedTenantCapacityRequest {
+  repeated CommitTenantCapacityAdmissionRequest attempt = 1;
+  repeated CommitTenantCapacityAdmissionResponse reservation = 2;
+  repeated string receipt_id = 3;
+  repeated string transition_id = 4;
+  repeated string candidate_digest = 5;
+  repeated string selected_owner_id = 6;
+  repeated int64 selected_owner_fence = 7;
+  repeated string binding_generation = 8;
+  repeated string final_session_sha256 = 9;
+  repeated string lease_id = 10;
+  repeated string lease_fence = 11;
+  repeated string lease_evidence_sha256 = 12;
+}
+message RetireFinalizedTenantCapacityResponse {
+  repeated string receipt_id = 1;
+  repeated string receipt_digest = 2;
+  repeated string reservation_id = 3;
+  repeated int64 retired_units = 4;
+}
