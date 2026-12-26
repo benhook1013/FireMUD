@@ -8,6 +8,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -85,6 +87,51 @@ class RegionSchedulerTest {
       Thread.sleep(2);
     }
     assertThat(done.getAsBoolean()).isTrue();
+  }
+
+  @Test
+  void transferDuringStartupQueuesOneFreshScanAndUsesNormalRecovery() throws InterruptedException {
+    var reading = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var second = new CountDownLatch(1);
+    var serving = new CountDownLatch(1);
+    when(recovery.targets())
+        .thenAnswer(i -> {
+          if (reading.getCount() > 0) {
+            reading.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return List.of();
+          }
+          second.countDown();
+          return List.of(target(REGION, 250));
+        });
+    doAnswer(
+            i -> {
+              serving.countDown();
+              return null;
+            })
+        .when(lease)
+        .activated(any());
+    try (var scheduler = clock(250)) {
+      scheduler.start();
+      try {
+        assertThat(reading.await(5, TimeUnit.SECONDS)).isTrue();
+        for (int i = 0; i < 100; i++) scheduler.requestDiscovery(REGION, 1);
+        verify(leases, never()).acquire(any(), anyLong(), anyLong());
+      } finally {
+        release.countDown();
+      }
+      // The periodic scan cannot run until a second after the first scan finishes.
+      assertThat(second.await(750, TimeUnit.MILLISECONDS)).isTrue();
+      verify(recovery, after(50).times(2)).targets();
+      assertThat(serving.await(5, TimeUnit.SECONDS)).isTrue();
+      var order = inOrder(leases, recovery, calls, lease);
+      order.verify(leases).acquire(REGION, 1, 300);
+      order.verify(recovery).install(any(), any(), anyString());
+      order.verify(calls).settle(any(), any());
+      order.verify(recovery).activate(any(), any());
+      order.verify(lease).activated(any());
+    }
   }
 
   @ParameterizedTest

@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
 import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
@@ -63,6 +64,30 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
     this.owner = Objects.requireNonNull(owner, "Region lease owner is required");
     this.transfers = transfers;
     this.clock = Objects.requireNonNull(clock, "Clock is required");
+  }
+
+  /** Check a prior owner's region before creating any new issuer or Account obligation. */
+  void awaitRestart(
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      long epoch,
+      Deadline playDeadline) {
+    if (closed) throw unavailable("closed");
+    var region = new Region(source.tenantId(), source.gameInstanceId(), source.regionId());
+    if (serving(region).isEmpty()) owner.awaitRestart(source, epoch, playDeadline);
+  }
+
+  Installation installForPlay(
+      CanonicalGameplayBindingIdentity identity,
+      UUID transitionId,
+      CanonicalInitialPlayerLocationRequest worldRequest,
+      long leaseExpiry,
+      Deadline playDeadline) {
+    long now = clock.millis();
+    long remaining = playDeadline.timeRemaining(TimeUnit.MILLISECONDS);
+    if (remaining <= 0 || leaseExpiry <= now)
+      throw new OrdinaryGameplayAdmissionOwner.RegionStartingException();
+    return install(
+        identity, transitionId, worldRequest, Math.min(leaseExpiry, Math.addExact(now, remaining)));
   }
 
   /**

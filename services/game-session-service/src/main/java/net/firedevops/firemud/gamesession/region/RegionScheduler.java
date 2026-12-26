@@ -20,11 +20,12 @@ import net.firedevops.firemud.gamesession.region.RegionRun.Services;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.SmartLifecycle;
 
 /**
  * One server clock. The monitor protects admission to the pools, never a database or remote call.
  */
-public final class RegionScheduler implements AutoCloseable {
+public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(RegionScheduler.class);
   private static final int GROUP_SIZE = 128;
   private final Services services;
@@ -50,6 +51,7 @@ public final class RegionScheduler implements AutoCloseable {
   private boolean closed;
   private boolean started;
   private boolean deliveryQueued;
+  private boolean discoveryQueued;
 
   public RegionScheduler(
       RegionCommands commands,
@@ -73,6 +75,19 @@ public final class RegionScheduler implements AutoCloseable {
     renewals = new Pool("renewal", settings.renewalWorkers(), settings.renewalWorkers() - 1);
   }
 
+  // Spring stops high phases first. AuthenticatedDirectTextSessions (MAX_VALUE) closes
+  // input and drains admissions before us. The coordination factory stops at phase zero.
+  @Override
+  public int getPhase() {
+    return 1;
+  }
+
+  @Override
+  public synchronized boolean isRunning() {
+    return started && !closed;
+  }
+
+  @Override
   public synchronized void start() {
     if (closed || started)
       throw new IllegalStateException("Region clock already started or closed");
@@ -81,6 +96,23 @@ public final class RegionScheduler implements AutoCloseable {
     delivery.scheduleWithFixedDelay(this::deliver, 0, 1, TimeUnit.SECONDS);
     teardown.scheduleWithFixedDelay(this::drain, 0, 1, TimeUnit.SECONDS);
     clock.scheduleWithFixedDelay(this::pulse, 0, 2, TimeUnit.MILLISECONDS);
+  }
+
+  /**
+   * Coalesce transfer requests on the discovery thread. An in-flight scan may already have
+   * snapshotted the roster, so allow one follow-up. Never interrupt a live slot's backoff.
+   */
+  synchronized void requestDiscovery(CommandRegion region, long epoch) {
+    if (!started || closed || discoveryQueued) return;
+    var slot = regions.get(region);
+    if (slot != null && !slot.run.lost() && slot.run.target.epoch() >= epoch) return;
+    discoveryQueued = true;
+    discovery.execute(() -> {
+      synchronized (RegionScheduler.this) {
+        discoveryQueued = false;
+      }
+      discover();
+    });
   }
 
   /** Backpressure for new moves only. Outstanding commands retain their identities. */
@@ -225,15 +257,50 @@ public final class RegionScheduler implements AutoCloseable {
   }
 
   @Override
-  public synchronized void close() {
-    closed = true;
-    regions.values().forEach(slot -> slot.run.retire());
-    clock.shutdownNow();
-    discovery.shutdownNow();
-    teardown.shutdownNow();
-    endings.shutdownNow();
-    delivery.shutdownNow();
-    for (var pool : List.of(actions, recovery, renewals, selection)) pool.workers.shutdownNow();
+  public void stop() {
+    close();
+  }
+
+  @Override
+  public void close() {
+    var workers =
+        List.<ExecutorService>of(
+            clock,
+            discovery,
+            teardown,
+            endings,
+            delivery,
+            actions.workers,
+            recovery.workers,
+            renewals.workers,
+            selection.workers);
+    boolean drain;
+    synchronized (this) {
+      if (closed) return;
+      closed = true;
+      drain = started;
+      workers.forEach(ExecutorService::shutdown);
+    }
+    // The completion callback needs our monitor. Give already admitted work one shared
+    // deadline, then leave any sealed, unfinished batch for its successor to settle.
+    if (drain) awaitWorkers(workers);
+    synchronized (this) {
+      regions.values().forEach(slot -> slot.run.retire());
+    }
+    workers.forEach(ExecutorService::shutdownNow);
+    services.leases().releaseAll();
+  }
+
+  private static void awaitWorkers(List<ExecutorService> workers) {
+    long start = System.nanoTime();
+    try {
+      for (var worker : workers) {
+        long remaining = TimeUnit.SECONDS.toNanos(2) - (System.nanoTime() - start);
+        if (remaining <= 0 || !worker.awaitTermination(remaining, TimeUnit.NANOSECONDS)) return;
+      }
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    }
   }
 
   private record World(String tenant, String instance) {}

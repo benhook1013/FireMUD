@@ -89,6 +89,9 @@ public interface RegionCommands {
 
   record Installed(long lastTick, Optional<Sealed> open) {}
 
+  /** A positive wait reserves no send. A stalled batch remains unresolved. */
+  record Retry(int attempts, long waitMs, boolean stalled) {}
+
   /** Backed by reserved recovery connections, independent of the normal command pool. */
   interface Recovery {
     /** Assigned, non-paused, non-stalled regions, including interrupted installations. */
@@ -98,6 +101,9 @@ public interface RegionCommands {
      * CAS the exact prior owner, interval and epoch. Return the still-open batch under that lock.
      */
     Installed install(Target target, RegionOwner installing, String tokenCorrelation);
+
+    /** Reserve an exact World retry, or quarantine the open batch under the same lock. */
+    Retry reserveRetry(RegionOwner owner, String batchId);
 
     List<Outcome> finish(RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers);
 
@@ -111,8 +117,8 @@ public interface RegionCommands {
     boolean active(RegionOwner owner, String tokenCorrelation, String ownerServer);
 
     /**
-     * Stop only for contradictory evidence, such as a mismatched batch digest. With no answer, keep
-     * the batch open, alert and retry the exact subset with increasing delays.
+     * Stall immediately on contradictory evidence or when the sealed batch exhausts its retry
+     * limits. Keep the batch open for reconciliation without recording a command failure.
      */
     void stall(RegionOwner owner, String reason);
 

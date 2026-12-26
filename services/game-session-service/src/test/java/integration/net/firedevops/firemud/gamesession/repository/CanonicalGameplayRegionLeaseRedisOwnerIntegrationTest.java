@@ -2,7 +2,12 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import com.google.protobuf.Empty;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
@@ -13,6 +18,7 @@ import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.protocol.CommandKeyword;
 import io.lettuce.core.protocol.CommandType;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -22,8 +28,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
@@ -31,14 +39,20 @@ import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
+import net.firedevops.firemud.gamesession.region.RegionCalls;
 import net.firedevops.firemud.gamesession.region.RegionCommands;
+import net.firedevops.firemud.gamesession.region.RegionScheduler;
+import net.firedevops.firemud.gamesession.region.RegionSessions;
+import net.firedevops.firemud.gamesession.region.RegionSettings;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.test.TestContainerImages;
+import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -79,6 +93,12 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
                 .setGameInstanceId(GAME_INSTANCE_ID_A.toString())
                 .setRegionId(OPERATIONAL_REGION_ID.toString())
                 .build();
+        var requests = new java.util.HashMap<CommandRegion, Long>();
+        scheduler.onTransferRequest(requests::put);
+        scheduler.requestTransfer(source, 7);
+        assertThat(requests).containsExactly(java.util.Map.entry(region, 7L));
+        assertThat(scheduler.forTransfer(source, 7, identity("play"))).isEmpty();
+        assertThat(redis.admin().dbsize()).isZero();
         seedMeta(redis.admin(), source);
         var original = play.acquire(source, 7, Duration.ofSeconds(30), identity("play"));
         var key = ascii(original.key());
@@ -169,6 +189,82 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
             .isInstanceOf(IllegalStateException.class);
       } finally {
         factory.destroy();
+      }
+    }
+  }
+
+  @Test
+  void closingSpringContextReleasesBeforeRedisStopsAndRestartCanImmediatelyAcquire()
+      throws Exception {
+    try (var redis = RedisFixture.open()) {
+      var config = new RedisStandaloneConfiguration(REDIS.getHost(), REDIS.getMappedPort(PORT));
+      config.setUsername(PRINCIPAL);
+      config.setPassword(PASSWORD);
+      var region =
+          CommandRegion.newBuilder()
+              .setTenantId(TENANT_ID.toString())
+              .setGameInstanceId(GAME_INSTANCE_ID_A.toString())
+              .setRegionId(OPERATIONAL_REGION_ID.toString())
+              .build();
+      var key =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.lease(
+                  TENANT_ID, GAME_INSTANCE_ID_A, OPERATIONAL_REGION_ID));
+      var commands = mock(RegionCommands.class);
+      var recovery = mock(RegionCommands.Recovery.class);
+      var calls = mock(RegionCalls.class);
+      when(recovery.targets())
+          .thenReturn(List.of(new RegionCommands.Target(region, 7, Optional.empty(), 250)));
+      when(recovery.install(any(), any(), anyString()))
+          .thenReturn(new RegionCommands.Installed(-1, Optional.empty()));
+      when(calls.settle(any(), any()))
+          .thenReturn(
+              SettleRegionResponse.newBuilder()
+                  .setInstalledWithoutMoves(Empty.getDefaultInstance())
+                  .build());
+      when(recovery.activate(any(), any())).thenReturn(true);
+      var settings = new RegionSettings(250, 80, 60000, 4, 1, 2, 2, 3, 256, 64, 4);
+      for (int start = 0; start < 2; start++) {
+        var active = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(
+                i -> {
+                  active.countDown();
+                  return java.util.Map.of();
+                })
+            .when(commands)
+            .pickOrAdvance(any(), any());
+        var factory = new LettuceConnectionFactory(config);
+        try (var context = new GenericApplicationContext()) {
+          context.registerBean(LettuceConnectionFactory.class, () -> factory);
+          context.registerBean(
+              RegionalLeaseOwner.class,
+              () -> {
+                try {
+                  var client =
+                      new StringRedisTemplate(context.getBean(LettuceConnectionFactory.class));
+                  return new RegionalLeaseOwner(client, recovery);
+                } catch (IOException failure) {
+                  throw new UncheckedIOException(failure);
+                }
+              },
+              definition -> definition.setDestroyMethodName("close"));
+          context.registerBean(
+              RegionScheduler.class,
+              () ->
+                  new RegionScheduler(
+                      commands,
+                      recovery,
+                      context.getBean(RegionalLeaseOwner.class),
+                      mock(RegionSessions.class),
+                      calls,
+                      settings),
+              definition -> definition.setDestroyMethodName("close"));
+          context.refresh();
+          assertThat(active.await(5, TimeUnit.SECONDS)).isTrue();
+          assertThat(redis.admin().pttl(key)).isGreaterThan(30000);
+        }
+        assertThat(factory.isRunning()).isFalse();
+        assertThat(redis.admin().get(key)).isNull();
       }
     }
   }

@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.region;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
 import io.grpc.Status;
 import java.math.BigInteger;
@@ -37,12 +38,18 @@ public final class RegionPlayerLook {
   private final RegionLookClient logic;
   private final LookTextRenderer renderer = new LookTextRenderer();
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "Injected database context and LOOK client")
   public RegionPlayerLook(DSLContext dsl, RegionLookClient logic) {
     this.dsl = Objects.requireNonNull(dsl);
     this.logic = Objects.requireNonNull(logic);
   }
 
   /** Captured from PLAY and the original connection. Only the room hint changes on a retry. */
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Immutable player and holder protobufs")
   public record Target(
       PlayerExecutionContext player,
       CommandHolder holder,

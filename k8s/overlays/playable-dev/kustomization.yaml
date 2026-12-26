@@ -67,7 +67,8 @@ patches:
         # The probe path /actuator/health/firstWalk answers 404 without this.
         MANAGEMENT_ENDPOINT_HEALTH_SHOWCOMPONENTS: always
         FIREMUD_POSTGRES_DB: null
-        OTEL_ENDPOINT: null
+        # Without a collector every service would keep exporting, and wait for it when it stops.
+        OTEL_ENDPOINT: disabled
         FLUENT_ELASTICSEARCH_HOST: null
         FLUENT_ELASTICSEARCH_PORT: null
   # Not part of the first walk: the registration records their writers as absent.

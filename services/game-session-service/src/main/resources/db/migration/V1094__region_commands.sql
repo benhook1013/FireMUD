@@ -105,7 +105,10 @@ CREATE TABLE gs_command_batch (
     sealed_at TIMESTAMPTZ NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     last_attempt_at TIMESTAMPTZ,
+    retry_state TEXT CHECK (retry_state IN ('EXHAUSTED','MANUAL','SENT','CONFLICT')),
     finished_at TIMESTAMPTZ,
+    CHECK (retry_state IS NULL OR retry_state = 'CONFLICT' OR world_count > 0),
+    CHECK (finished_at IS NULL OR retry_state IS NULL OR retry_state = 'SENT'),
     CHECK (world_count = 0 OR world_manifest IS NOT NULL OR finished_at IS NOT NULL),
     CHECK (world_manifest IS NULL OR (world_count > 0 AND world_digest = sha256(world_manifest)))
 );
@@ -113,6 +116,84 @@ CREATE TABLE gs_command_batch (
 ALTER TABLE gs_command_region ADD FOREIGN KEY
     (tenant_id, game_instance_id, region_id, region_epoch, open_batch_id)
     REFERENCES gs_command_batch (tenant_id, game_instance_id, region_id, region_epoch, batch_id);
+
+-- The DBA provisions firemud_command_operator separately. It can update retry_state
+-- and region state only. Game Session must never own that role or be able to assume it.
+-- Compare the whole header so a permit cannot move to another batch or reset its age.
+CREATE FUNCTION gs_guard_batch_retry() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, "${serviceSchema}", pg_temp AS $$
+DECLARE
+    expected gs_command_batch%ROWTYPE;
+    region_state text;
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        RAISE EXCEPTION 'A new batch cannot carry a retry state' USING ERRCODE = '23514';
+    END IF;
+    IF current_user = 'firemud_command_operator' AND NEW.retry_state IS DISTINCT FROM 'MANUAL' THEN
+        RAISE EXCEPTION 'Operator may only grant one manual send' USING ERRCODE = '42501';
+    ELSIF NEW.retry_state = 'MANUAL' AND current_user <> 'firemud_command_operator' THEN
+        RAISE EXCEPTION 'Only the command operator may grant one manual send' USING ERRCODE = '42501';
+    END IF;
+    -- A new seal replaces a finished header, including a successful manual recovery.
+    IF OLD.finished_at IS NOT NULL AND NEW.finished_at IS NULL AND NEW.batch_id <> OLD.batch_id
+       AND NEW.retry_state IS NULL THEN
+        RETURN NEW;
+    END IF;
+    SELECT state INTO region_state FROM gs_command_region
+    WHERE (tenant_id,game_instance_id,region_id,region_epoch,open_batch_id) =
+          (OLD.tenant_id,OLD.game_instance_id,OLD.region_id,OLD.region_epoch,OLD.batch_id)
+    FOR UPDATE;
+    IF region_state IS NULL OR OLD.finished_at IS NOT NULL THEN
+        RAISE EXCEPTION 'Retry requires the open batch' USING ERRCODE = '23514';
+    END IF;
+    expected := OLD;
+    expected.retry_state := NEW.retry_state;
+    IF NEW.retry_state = 'SENT' AND OLD.retry_state = 'MANUAL' AND region_state = 'SETTLING' THEN
+        expected.attempts := OLD.attempts + 1;
+    ELSIF NEW.retry_state = 'SENT' AND OLD.retry_state = 'SENT' AND NEW.finished_at IS NOT NULL THEN
+        expected.finished_at := NEW.finished_at;
+        expected.world_manifest := NULL;
+    ELSIF NEW.retry_state IN ('EXHAUSTED','MANUAL') THEN
+        IF NEW.retry_state = 'MANUAL' AND (OLD.retry_state IS DISTINCT FROM 'EXHAUSTED' OR region_state <> 'STALLED') THEN
+            RAISE EXCEPTION 'Only an exhausted, stalled batch can be armed' USING ERRCODE = '23514';
+        END IF;
+        IF NEW.retry_state = 'EXHAUSTED' AND OLD.retry_state IS NOT NULL AND OLD.retry_state <> 'SENT' THEN
+            RAISE EXCEPTION 'Invalid retry exhaustion' USING ERRCODE = '23514';
+        END IF;
+        IF OLD.attempts < 17284 AND OLD.sealed_at + interval '24 hours' > statement_timestamp() THEN
+            RAISE EXCEPTION 'Batch retry limits have not been reached' USING ERRCODE = '23514';
+        END IF;
+    ELSIF NEW.retry_state IS DISTINCT FROM 'CONFLICT' THEN
+        -- A conflict can supersede any open state and cannot be cleared by a retry.
+        RAISE EXCEPTION 'Invalid batch retry transition' USING ERRCODE = '23514';
+    END IF;
+    IF NEW IS DISTINCT FROM expected THEN
+        RAISE EXCEPTION 'Retry cannot change other batch fields' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER gs_retry_insert BEFORE INSERT ON gs_command_batch
+    FOR EACH ROW WHEN (NEW.retry_state IS NOT NULL) EXECUTE FUNCTION gs_guard_batch_retry();
+CREATE TRIGGER gs_retry_update BEFORE UPDATE ON gs_command_batch
+    FOR EACH ROW WHEN (OLD.retry_state IS NOT NULL OR NEW.retry_state IS NOT NULL)
+    EXECUTE FUNCTION gs_guard_batch_retry();
+
+CREATE FUNCTION gs_guard_manual_resume() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, "${serviceSchema}", pg_temp AS $$
+BEGIN
+    IF current_user <> 'firemud_command_operator' OR OLD.state <> 'STALLED' OR NEW.state <> 'SETTLING'
+       OR NOT EXISTS (SELECT FROM gs_command_batch b WHERE b.batch_id = OLD.open_batch_id
+                      AND b.retry_state = 'MANUAL' AND b.finished_at IS NULL) THEN
+        RAISE EXCEPTION 'Resuming a stalled batch requires its manual permit' USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER gs_manual_resume BEFORE UPDATE OF state ON gs_command_region
+    FOR EACH ROW WHEN (current_user = 'firemud_command_operator'
+        OR (OLD.state = 'STALLED' AND OLD.open_batch_id IS NOT NULL AND NEW.state <> OLD.state))
+    EXECUTE FUNCTION gs_guard_manual_resume();
 
 -- The waiting queue becomes the ordered member list. World enforces effect
 -- uniqueness. A local refusal allocates no effect. Keep fixed-width values

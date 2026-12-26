@@ -231,7 +231,8 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
                 } catch (IOException gone) {
                   return false;
                 }
-              })) return;
+              },
+              () -> reportMoveWait(session))) return;
       var interpretation = authenticatedReceiver.receive(session, command);
       try {
         sendProtocolMessage(
@@ -500,6 +501,21 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
     }
     return interpretation.outputs().stream()
         .allMatch(output -> output.kind() == PlayerOutputKind.PROMPT);
+  }
+
+  private boolean reportMoveWait(WebSocketSession session) {
+    try {
+      sendProtocolMessage(
+          session,
+          outputProjector.projectPlayerOutput(
+              session,
+              PlayerOutput.notice("The world is slow. Your move is still waiting."),
+              resolveLocaleTag(session),
+              settingsResolver.presentation(null)));
+      return true;
+    } catch (IOException gone) {
+      return false;
+    }
   }
 
   private void sendProtocolMessage(WebSocketSession session, String text) throws IOException {

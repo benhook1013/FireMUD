@@ -110,18 +110,21 @@ final class RegionBatch {
     var verdict = BatchTransitions.seal(pick, plans, turn, false, waiting, candidate);
     require(verdict != BatchTransitions.Seal.REJECT);
     if (verdict == BatchTransitions.Seal.RECHECK_ELIGIBILITY) return Optional.empty();
+    // Reserve the first World send in the seal transaction. A crash after commit is ambiguous.
     require(
         tx.execute(
                 """
                 insert into gs_command_batch(tenant_id,game_instance_id,region_id,region_epoch,tick_id,batch_id,
-                  executor_fence,owner_count,member_count,world_count,world_manifest,world_digest,sealed_at)
-                values (?::uuid,?::uuid,?::uuid,?,?,?::uuid,?,?,?,?,?::bytea,?::bytea,statement_timestamp())
+                  executor_fence,owner_count,member_count,world_count,world_manifest,world_digest,sealed_at,
+                  attempts,last_attempt_at)
+                values (?::uuid,?::uuid,?::uuid,?,?,?::uuid,?,?,?,?,?::bytea,?::bytea,statement_timestamp(),
+                  ?,case when ? then statement_timestamp() end)
                 on conflict(tenant_id,game_instance_id,region_id) do update
                   set (region_epoch,tick_id,batch_id,executor_fence,owner_count,member_count,world_count,world_manifest,
-                       world_digest,sealed_at,attempts,last_attempt_at,finished_at)=
+                       world_digest,sealed_at,attempts,last_attempt_at,finished_at,retry_state)=
                       (excluded.region_epoch,excluded.tick_id,excluded.batch_id,excluded.executor_fence,excluded.owner_count,
                        excluded.member_count,excluded.world_count,excluded.world_manifest,excluded.world_digest,
-                       excluded.sealed_at,0,null,null)
+                       excluded.sealed_at,excluded.attempts,excluded.last_attempt_at,null,null)
                   where gs_command_batch.finished_at is not null
                 """,
                 scope.getTenantId(),
@@ -135,7 +138,9 @@ final class RegionBatch {
                 included.size(),
                 world.getMembersCount(),
                 subset.map(MoveBatchContract::manifest).orElse(null),
-                subset.map(b -> HexFormat.of().parseHex(b.getDigest().substring(7))).orElse(null))
+                subset.map(b -> HexFormat.of().parseHex(b.getDigest().substring(7))).orElse(null),
+                subset.isPresent() ? 1 : 0,
+                subset.isPresent())
             == 1);
 
     require(

@@ -342,11 +342,33 @@ class RegionCommandPostgresIntegrationTest {
                 new Input(replacement, Kind.STEP, "walk", 0, 1, 0, 1000),
                 new Input(back, Kind.STEP_BACK, null, 0, 1, 0, 0)));
     assertThat(replies.getLast().orElseThrow().decision()).isEqualTo(Admission.REFUSED_ID);
+    var replaced = store.status(step(first)).stored().orElseThrow();
+    assertThat(replaced.state()).isEqualTo(State.NOT_APPLIED);
+    assertThat(replaced.reason()).isEqualTo("REPLACED");
+    assertThat(scalar("select places_used from gs_command_session")).isOne();
     var notice = store.pending(10).iterator().next();
     assertThat(notice.results()).hasSize(1);
     assertThat(notice.results().getFirst().commandId()).isEqualTo(first.getCommandId());
     assertThat(notice.results().getFirst().brokenPath()).contains(2L);
     assertThat(pick(OWNER, 0).getMoves(0).getCommandId()).isEqualTo(replacement.getCommandId());
+  }
+
+  @Test
+  void sealedMoveKeepsItsPlaceAndOnlySequenceReplayProvesTheRefusal() {
+    var first = player(OWNER, 1);
+    var second = next(first, 2);
+    store.save(List.of(new Input(first, Kind.STEP, "walk", 0, 1, 0, 1000)));
+    var batch = seal(pick(OWNER, 0), false);
+    var group = List.of(new Input(second, Kind.STEP, "walk", 0, 1, 0, 1000));
+    assertThat(store.save(group).getFirst().orElseThrow().decision()).isEqualTo(Admission.NO_PLACE);
+    assertThat(store.status(step(first)).stored().orElseThrow().state()).isEqualTo(State.IN_BATCH);
+    assertThat(store.status(step(second)).reason()).isEqualTo("UNKNOWN");
+    var replay = store.save(group).getFirst().orElseThrow();
+    assertThat(replay.decision()).isEqualTo(Admission.REPEATED);
+    assertThat(replay.reason()).isEqualTo("REFUSED_NEVER_SAVED");
+    assertThat(store.finish(OWNER, batch, answers(batch)).getFirst().state())
+        .isEqualTo(State.APPLIED);
+    assertThat(scalar("select places_used from gs_command_session")).isZero();
   }
 
   @Test
@@ -464,6 +486,176 @@ class RegionCommandPostgresIntegrationTest {
         assertThat(scalar("select count(*) from gs_command_history")).isEqualTo(i + 1);
       }
     }
+  }
+
+  @Test
+  void retryAgeSurvivesRestartWithTheManifestOpenAndNoCommandResult() {
+    save(player(OWNER, 3));
+    var batch = seal(pick(OWNER, 0), false);
+    assertThat(
+            db.fetchSingle("select attempts=1 and last_attempt_at=sealed_at from gs_command_batch")
+                .get(0, Boolean.class))
+        .isTrue();
+    db.execute(
+        """
+        update gs_command_batch set sealed_at=statement_timestamp()-interval '24 hours',
+          attempts=41,last_attempt_at=statement_timestamp()-interval '5 seconds'
+        """);
+    var original = preservedBatch();
+    var restarted = connect();
+    var successor = EIGHT.toBuilder().setOwnerCount(2).build();
+    var target = restarted.targets().iterator().next();
+    assertThat(restarted.install(target, successor, "b".repeat(64)).open()).contains(batch);
+    assertThatThrownBy(() -> store.reserveRetry(OWNER, batch.id()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> restarted.reserveRetry(successor, UUID.randomUUID().toString()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(restarted.reserveRetry(successor, batch.id()))
+        .isEqualTo(new RegionCommands.Retry(41, 0, true));
+    assertThat(preservedBatch()).isEqualTo(original);
+    assertThat(retryState()).isEqualTo("EXHAUSTED");
+    assertThat(
+            db.fetchSingle(
+                    """
+                    select state='STALLED' and last_tick=-1 and open_batch_id=?::uuid from gs_command_region
+                    """,
+                    batch.id())
+                .get(0, Boolean.class))
+        .isTrue();
+    assertThat(db.fetchSingle("select state from gs_region_command").get(0, String.class))
+        .isEqualTo("IN_BATCH");
+    assertThat(db.fetchCount(DSL.table("gs_command_history"))).isZero();
+    assertThat(db.fetchCount(DSL.table("gs_tick_notice"))).isZero();
+    assertThat(connect().targets()).isEmpty();
+  }
+
+  private static String preservedBatch() {
+    return db.fetchSingle(
+            "select (to_jsonb(b)-'retry_state'-'attempts')::text from gs_command_batch b")
+        .get(0, String.class);
+  }
+
+  private static String retryState() {
+    return db.fetchSingle("select retry_state from gs_command_batch").get(0, String.class);
+  }
+
+  private static void authorizeOnce(String id) {
+    // Disposable test cluster only. Production grants belong to the database operator.
+    if (db.fetchOne("select 1 from pg_roles where rolname='firemud_command_operator'") == null)
+      db.execute("create role firemud_command_operator nologin");
+    db.execute("grant usage on schema region_commands to firemud_command_operator");
+    db.execute("grant select,update (state) on gs_command_region to firemud_command_operator");
+    db.execute("grant select,update (retry_state) on gs_command_batch to firemud_command_operator");
+    db.transaction(configuration -> {
+      var tx = configuration.dsl();
+      tx.execute("set local role firemud_command_operator");
+      tx.fetchSingle(
+          """
+          select 1 from gs_command_region
+           where state='STALLED' and open_batch_id=?::uuid for update
+          """,
+          id);
+      assertThat(
+              tx.execute(
+                  """
+                  update gs_command_batch set retry_state='MANUAL'
+                   where batch_id=?::uuid and finished_at is null
+                  """,
+                  id))
+          .isOne();
+      assertThat(
+              tx.execute(
+                  """
+                  update gs_command_region set state='SETTLING'
+                   where open_batch_id=?::uuid and state='STALLED'
+                  """,
+                  id))
+          .isOne();
+    });
+  }
+
+  private RegionOwner installNext(PostgresRegionCommands recovery, Sealed batch) {
+    var target = recovery.targets().iterator().next();
+    var prior = target.prior().orElseThrow();
+    var writer =
+        prior.toBuilder()
+            .setOwnerCount(prior.getOwnerCount() + 1)
+            .setExecutorFence(UUID.randomUUID().toString())
+            .build();
+    assertThat(recovery.install(target, writer, TOKEN).open()).contains(batch);
+    return writer;
+  }
+
+  @Test
+  void onlyOneManualSettlementSurvivesCompetingOwnersAndACrash() {
+    save(player(OWNER, 3));
+    var batch = seal(pick(OWNER, 0), false);
+    db.execute("update gs_command_batch set attempts=17284");
+    var original = preservedBatch();
+    assertThat(store.reserveRetry(OWNER, batch.id()).stalled()).isTrue();
+    assertThatThrownBy(() -> db.execute("update gs_command_batch set retry_state='MANUAL'"))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class);
+    authorizeOnce(batch.id());
+    var first = connect();
+    var lost = installNext(first, batch);
+    var second = connect();
+    var winner = installNext(second, batch);
+    assertThatThrownBy(() -> first.reserveRetry(lost, batch.id()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(second.reserveRetry(winner, batch.id()))
+        .isEqualTo(new RegionCommands.Retry(17_285, 0, false));
+    assertThat(retryState()).isEqualTo("SENT");
+    assertThat(preservedBatch()).isEqualTo(original);
+    // Even if the authorized worker died before making the call, this grant was spent.
+    var restarted = connect();
+    var replacement = installNext(restarted, batch);
+    assertThat(restarted.reserveRetry(replacement, batch.id()))
+        .isEqualTo(new RegionCommands.Retry(17_285, 0, true));
+    assertThat(retryState()).isEqualTo("EXHAUSTED");
+    assertThat(preservedBatch()).isEqualTo(original);
+    assertThat(restarted.targets()).isEmpty();
+    assertThat(db.fetchCount(DSL.table("gs_tick_notice"))).isZero();
+    authorizeOnce(batch.id());
+    var finalOwner = installNext(restarted, batch);
+    assertThat(restarted.reserveRetry(finalOwner, batch.id()).attempts()).isEqualTo(17_286);
+    restarted.finish(finalOwner, batch, answers(batch));
+    assertThat(db.fetchCount(DSL.table("gs_command_history"))).isOne();
+    assertThat(db.fetchCount(DSL.table("gs_tick_notice"))).isOne();
+  }
+
+  @Test
+  void contradictoryAnswerCannotBeRearmedEvenWhenTheBatchHasAged() {
+    save(player(OWNER, 3));
+    var batch = seal(pick(OWNER, 0), false);
+    db.execute("update gs_command_batch set sealed_at=now()-interval '25 hours'");
+    store.stall(OWNER, "unproven apply");
+    assertThat(retryState()).isEqualTo("CONFLICT");
+    assertThatThrownBy(() -> authorizeOnce(batch.id()))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class);
+    assertThat(retryState()).isEqualTo("CONFLICT");
+    assertThat(store.targets()).isEmpty();
+  }
+
+  @Test
+  void restartCannotShortenBackoffOrReplenishTheLastAttempt() {
+    save(player(OWNER, 3));
+    var batch = seal(pick(OWNER, 0), false);
+    db.execute(
+        """
+        update gs_command_batch set attempts=17282, last_attempt_at=statement_timestamp()
+        """);
+    var restarted = connect();
+    var pause = restarted.reserveRetry(OWNER, batch.id());
+    assertThat(pause.waitMs()).isBetween(1L, 5000L);
+    assertThat(pause.attempts()).isEqualTo(17_282);
+    db.execute(
+        "update gs_command_batch set attempts=17283,last_attempt_at=statement_timestamp()-interval"
+            + " '6 seconds'");
+    assertThat(restarted.reserveRetry(OWNER, batch.id()))
+        .isEqualTo(new RegionCommands.Retry(17_284, 0, false));
+    assertThat(connect().reserveRetry(OWNER, batch.id()))
+        .isEqualTo(new RegionCommands.Retry(17_284, 0, true));
+    assertThat(connect().targets()).isEmpty();
   }
 
   @Test
