@@ -34,12 +34,16 @@ If browsers are refused for more than a minute while Telnet works, run `systemct
 
 ## Backups
 
-One a day, encrypted for a key that this server doesn't have. The newest 14 stay in their own OneDrive folder and the newest 7 on the server, also while OneDrive can't be reached. Whatever is still waiting is uploaded at the next run that can reach it, also while updates wait for a person or no new backup can be made. A backup contains the game's private keys and passwords. It can be put back only into the same cluster. The installed version stays, and may be newer than the one in the `release.json` beside the backup if it only added migrations.
+One a day, encrypted for a key that this server doesn't have and signed with one that only this server has. The newest 14 stay in their own OneDrive folder and the newest 7 on the server, also while OneDrive can't be reached. Whatever is still waiting is uploaded at the next run that can reach it, also while updates wait for a person or no new backup can be made. A backup contains the game's private keys and passwords. It can be put back only into the same cluster. The installed version stays, and may be newer than the one in the `release.json` beside the backup if it only added migrations.
 
 **These backups undo damage to the world. They don't replace a lost server:** the world is tied to its exact cluster, so without the cluster or `/var/lib/firemud-playtest/world` no backup can bring it back. Only a copy of the whole disk would cover that, and this server has none.
 
+**Check the signature first.** Anyone who can write to that OneDrive folder could put a backup of their own there, and a restore would trust it. Go on only if this says `Good "firemud-backup" signature` and the folder in the backup has the same time as the file's name:
+
 ```bash
-age --decrypt --identity backup-key.txt firemud-playtest-<time>.tar.age | tar --extract --zstd
+backup=firemud-playtest-<time>.tar.age
+ssh-keygen -Y verify -f backup-signers.txt -I firemud-playtest -n firemud-backup -s $backup.sig < $backup &&
+  age --decrypt --identity backup-key.txt $backup | tar --extract --zstd
 ```
 
 Decrypt it only in a folder with mode 700, and delete the result after the restore. If a backup is cut off, the next run of the timer removes its unencrypted copy, also after a restart of the server.
@@ -52,7 +56,7 @@ flock /var/lib/firemud-playtest/lock true   # Waits for a run that is still busy
 systemctl disable --now firemud-playtest
 ```
 
-Then run the install tool's `restore` as `firemud`, from `/var/lib/firemud-playtest/current/checkout`. If it was cut off, run it again. Once it has finished, run `systemctl enable firemud-playtest`, `playtest_server.py retry`, which starts the game, and `systemctl enable --now firemud-playtest-tick.timer`.
+Then run the install tool's `restore` as `firemud`, from `/var/lib/firemud-playtest/current/checkout`. Give it `--to` with a new, empty folder of `firemud`'s, which first saves the present world there, or `--discard-current` if that world is worth nothing. If it was cut off, run it again. Accounts also go back to how they were: repeat every block and password change made since the backup before you open the game. Once it has finished, run `systemctl enable firemud-playtest`, `playtest_server.py retry`, which starts the game, and `systemctl enable --now firemud-playtest-tick.timer`.
 
 ## Start a new world
 
@@ -78,8 +82,9 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
    install -d -m 711 $root/backups
    install -d -m 700 -o firemud -g firemud $root/world $root/home
    python3 -m venv /opt/firemud-playtest/python   # Ubuntu's own cryptography is too old for the install tool.
-   /opt/firemud-playtest/python/bin/pip install grpcio cryptography==51.0.1 PyYAML websocket-client
    git clone --bare https://github.com/benhook1013/FireMUD.git $root/source.git
+   git --git-dir=$root/source.git show develop:dev-tools/hosted/playtest/server/requirements.txt > /etc/firemud-playtest/requirements.txt
+   /opt/firemud-playtest/python/bin/pip install --require-hashes --only-binary=:all: -r /etc/firemud-playtest/requirements.txt
    find $root/source.git ! -user root -o -perm /022   # Has to print nothing.
    ```
 
@@ -89,10 +94,16 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
    ```json
    {"root": "/var/lib/firemud-playtest", "uid": 1000, "gid": 1000, "dockerGid": 0, "python": "/opt/firemud-playtest/python/bin/python",
     "certificateSecret": "firemud-playtest/playtest-tls",
-    "backupRecipient": "age1...", "backupRemote": "onedrive:FireMUD playtest backups"}
+    "backupRecipient": "age1...", "backupSigningKey": "/etc/firemud-playtest/backup-signing-key",
+    "backupRemote": "onedrive:FireMUD playtest backups"}
    ```
 
-   `dockerGid` is the number from `getent group docker`. Make the backup key with `age-keygen` on another computer, protect it with a passphrase (`age --passphrase`) and keep it in two places, never on this server or in OneDrive.
+   `dockerGid` is the number from `getent group docker`. Make the backup key with `age-keygen` on another computer, protect it with a passphrase (`age --passphrase`) and keep it in two places, never on this server or in OneDrive. Then make the key that signs the backups, and keep the line that this prints beside the backup key, as `backup-signers.txt`:
+
+   ```bash
+   ssh-keygen -t ed25519 -N "" -C "" -f /etc/firemud-playtest/backup-signing-key
+   echo "firemud-playtest $(cat /etc/firemud-playtest/backup-signing-key.pub)"
+   ```
 6. Install the game:
    - Run `playtest_server.py prepare` with the variables from `firemud-playtest-tick.service`. It prints the release's folder.
    - **Check that this version holds** [PR 3662](https://github.com/benhook1013/FireMUD/pull/3662) (limits at the entrance), [PR 3664](https://github.com/benhook1013/FireMUD/pull/3664) and [PR 3665](https://github.com/benhook1013/FireMUD/pull/3665) (`update`, `play --service`, `public`, `backup`, `restore`), [PR 3666](https://github.com/benhook1013/FireMUD/pull/3666) and [PR 3667](https://github.com/benhook1013/FireMUD/pull/3667) (worlds from a content file). A world published before 3667 can't go on with it. 3666 raises the number of times a world can be entered in its life from 4,096 to 10,000, which is fixed when the world is created.

@@ -47,6 +47,7 @@ _BUSY_SECONDS = 24 * 3600
 _KEEP_LOCAL, _KEEP_REMOTE = 7, 14
 _STAMP = re.compile(r"\d{8}T\d{6}Z")
 _SEALED = re.compile(rf"firemud-playtest-({_STAMP.pattern})\.tar\.age")
+_SIGNATURE = ".sig"
 
 # What the install tool's exit codes mean for `update`.
 UPDATED, FIXABLE, NEEDS_NEW_WORLD, ROLLED_BACK = 0, 1, 10, 20
@@ -100,6 +101,13 @@ def write_atomic(path, text, mode=0o600):
         raise
 
 
+def outdated(names, keep):
+    """Backups before the newest `keep`, and their signatures. A name of another kind is never among them."""
+    names = sorted(names)
+    kept = [name for name in names if _SEALED.fullmatch(name)][-keep:]
+    return [name for name in names if kept and _SEALED.fullmatch(name.removesuffix(_SIGNATURE)) and name < kept[0]]
+
+
 def read_release(text):
     release = json.loads(text)
     require(isinstance(release, dict) and set(release) == {"schema", "commit", "images"}
@@ -121,6 +129,7 @@ class Server:
         self.python = config["python"]
         self.certificate = config["certificateSecret"]  # namespace/name in k3s
         self.recipient = config["backupRecipient"]
+        self.signing_key = config["backupSigningKey"]
         self.remote = config["backupRemote"]
         self.folder = self.root / "world"
         self.releases = self.root / "releases"
@@ -417,11 +426,14 @@ class Server:
         finally:
             shutil.rmtree(folder)
         self.save(takenTime=self.now())
-        for old in self.sealed()[:-_KEEP_LOCAL]:
+        for old in outdated((item.name for item in self.backups.iterdir()), _KEEP_LOCAL):
             (self.backups / old).unlink()
 
     def seal(self, stamp):
-        """Encrypt it for a key that this server doesn't have, together with the version that a restore needs."""
+        """Encrypt it for a key that this server doesn't have, together with the version that a restore needs.
+
+        Anyone can encrypt for that key, so the signature is what shows that a backup came from this server.
+        """
         partial = self.backups / "unfinished"
         partial.unlink(missing_ok=True)
         tar = subprocess.Popen(["tar", "--create", "--zstd", "--directory", str(self.backups), stamp,
@@ -430,19 +442,26 @@ class Server:
         tar.stdout.close()
         require(tar.wait() == 0 and age.returncode == 0, "The backup could not be encrypted")
         partial.chmod(0o600)
-        replace(partial, self.backups / f"firemud-playtest-{stamp}.tar.age")
+        signature = self.backups / f"unfinished{_SIGNATURE}"
+        signature.unlink(missing_ok=True)  # `ssh-keygen` would ask before it writes over one.
+        run(["ssh-keygen", "-q", "-Y", "sign", "-f", self.signing_key, "-n", "firemud-backup", partial])
+        name = f"firemud-playtest-{stamp}.tar.age"
+        replace(signature, self.backups / f"{name}{_SIGNATURE}")
+        replace(partial, self.backups / name)
 
     def send_backups(self):
         waiting = [name for name in self.sealed() if _SEALED.fullmatch(name)[1] > self.state.get("backup", "")]
         for name in waiting:
-            sealed = self.backups / name
-            run(["rclone", "copyto", sealed, f"{self.remote}/{name}"])
+            files = f"{name}{_SIGNATURE}", name
+            for file in files:
+                run(["rclone", "copyto", self.backups / file, f"{self.remote}/{file}"])
             listed = json.loads(output(["rclone", "lsjson", "--files-only", self.remote]))
             remote = {item["Name"]: item["Size"] for item in listed}
-            require(remote.get(name) == sealed.stat().st_size, "The uploaded backup isn't complete")
+            require(all(remote.get(file) == (self.backups / file).stat().st_size for file in files),
+                    "The uploaded backup isn't complete")
             self.save(backup=_SEALED.fullmatch(name)[1])
             # Old ones go only after a newer one has arrived, and only files with this exact kind of name.
-            for old in sorted(filter(_SEALED.fullmatch, remote))[:-_KEEP_REMOTE]:
+            for old in outdated(remote, _KEEP_REMOTE):
                 run(["rclone", "deletefile", f"{self.remote}/{old}"])
 
     def stamp(self):

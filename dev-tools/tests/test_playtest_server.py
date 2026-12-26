@@ -106,7 +106,7 @@ class Tick(unittest.TestCase):
     def new_server(self):
         return playtest.Server({
             "root": self.root, "uid": 1000, "gid": 1000, "dockerGid": 999, "python": "python3",
-            "certificateSecret": "space/name", "backupRecipient": "age1x",
+            "certificateSecret": "space/name", "backupRecipient": "age1x", "backupSigningKey": self.root / "signing-key",
             "backupRemote": "one:folder"}, now=lambda: self.clock)
 
     def publish(self, commit):
@@ -143,7 +143,7 @@ class Tick(unittest.TestCase):
         elif name == "k3s":
             crt, key = (base64.b64encode(part.encode()).decode() for part in self.secret)
             text = json.dumps({"data": {"tls.crt": crt, "tls.key": key}})
-        elif name == "openssl":
+        elif name in ("openssl", "ssh-keygen"):
             return real(command, **options)
         elif name == "rclone":
             if command[1] == "copyto":
@@ -169,6 +169,11 @@ class Tick(unittest.TestCase):
         if arguments[0] == "update" and (code == 0 if self.goes_in is None else self.goes_in):
             self.in_the_journal = Path(checkout).parent.resolve().name
         return subprocess.CompletedProcess(arguments, code)
+
+    def leave_sealed(self, *stamps):
+        for stamp in stamps:
+            for end in ("", ".sig"):
+                (self.server.backups / f"firemud-playtest-{stamp}.tar.age{end}").write_text("sealed", encoding="utf-8")
 
     def installed(self):
         return self.server.state["commit"], self.server.current.resolve().name
@@ -439,22 +444,28 @@ class Tick(unittest.TestCase):
             self.server.tick()
         self.assertEqual(["systemctl try-reload-or-restart haproxy.service"], self.calls)
 
-    @needs("age", "zstd")
+    @needs("age", "ssh-keygen", "zstd")
     def test_a_backup_is_encrypted_and_a_failed_upload_does_not_close_the_game_again(self):
         with tempfile.TemporaryDirectory() as folder:
             key = Path(folder) / "key"
             subprocess.run(["age-keygen", "-o", str(key)], check=True, capture_output=True)
             self.server.recipient = subprocess.run(
                 ["age-keygen", "-y", str(key)], check=True, text=True, capture_output=True).stdout.strip()
-            self.remote = {f"firemud-playtest-202601{day:02}T000000Z.tar.age": 1 for day in range(1, 21)}
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.root / "signing-key")], check=True)
+            self.remote = {f"firemud-playtest-202601{day:02}T000000Z.tar.age{end}": 1 for day in range(1, 21) for end in ("", ".sig")}
             self.remote["mine.txt"] = 1
             self.clock += 25 * 3600
             self.upload_works = False
             with self.assertRaises(playtest.Stopped):
                 self.server.tick()
             self.assertEqual(1, self.calls.count(self.stop))
-            sealed = list(self.server.backups.iterdir())
-            self.assertEqual([".age"], [path.suffix for path in sealed])
+            sealed = sorted(self.server.backups.iterdir())
+            self.assertEqual([".age", ".sig"], [path.suffix for path in sealed])
+            signers = Path(folder) / "signers"
+            signers.write_text("firemud-playtest " + (self.root / "signing-key.pub").read_text(encoding="ascii"), encoding="ascii")
+            verify = ["ssh-keygen", "-Y", "verify", "-f", signers, "-I", "firemud-playtest", "-n", "firemud-backup", "-s", sealed[1]]
+            for content, accepted in ((sealed[0].read_bytes(), True), (sealed[0].read_bytes() + b"x", False)):
+                self.assertEqual(accepted, subprocess.run(verify, input=content, check=False, capture_output=True).returncode == 0)
             self.clock += 24 * 3600
             with self.assertRaises(playtest.Stopped):
                 self.server.tick()
@@ -469,16 +480,16 @@ class Tick(unittest.TestCase):
             self.assertIn(b"world.sql", names)
             self.assertIn(b"release.json", names)
         self.assertIn("mine.txt", self.remote)
-        self.assertEqual(15, len(self.remote))
+        self.assertEqual(1 + 2 * playtest._KEEP_REMOTE, len(self.remote))
         self.assertLessEqual(set(self.server.sealed()), set(self.remote))
-        for number in range(playtest._KEEP_LOCAL + 2):
-            (self.server.backups / f"firemud-playtest-2025010{number}T000000Z.tar.age").touch()
+        self.leave_sealed(*(f"2025010{number}T000000Z" for number in range(playtest._KEEP_LOCAL + 2)))
         (self.server.backups / "20250101T000000Z").mkdir()
         (self.server.backups / "something-else").mkdir()
         self.clock += 24 * 3600
         with mock.patch.object(playtest.Server, "seal"):
             self.server.tick()
         self.assertEqual(playtest._KEEP_LOCAL, len(self.server.sealed()))
+        self.assertEqual({f"{name}.sig" for name in self.server.sealed()}, {path.name for path in self.server.backups.glob("*.sig")})
         self.assertEqual({"something-else"}, {path.name for path in self.server.backups.iterdir() if path.is_dir()})
         self.assertIn(f"firemud-playtest-{self.server.state['backup']}.tar.age", self.remote)
 
@@ -496,19 +507,18 @@ class Tick(unittest.TestCase):
         self.clock += 25 * 3600
         for number, state in enumerate(({}, {"starting": "game"}, {"blocked": "needs-a-person"})):
             with self.subTest(state=state):
-                name = f"firemud-playtest-2026010{number + 1}T000000Z.tar.age"
-                (self.server.backups / name).write_text("sealed", encoding="utf-8")
+                self.leave_sealed(f"2026010{number + 1}T000000Z")
                 self.server.save(**state)
                 self.broken = self.start
                 with mock.patch.object(playtest.shutil, "disk_usage", return_value=mock.Mock(free=0)), \
                         self.assertRaisesRegex(playtest.Stopped, "disk space|systemctl failed|for a person"):
                     self.server.tick()
-                self.assertIn(name, self.remote)
+                self.assertLessEqual({path.name for path in self.server.backups.iterdir()}, set(self.remote))
         self.assertNotIn(self.stop, self.calls)
 
         # Both reasons are told when both go wrong.
         self.server.save(blocked=None, starting=None)
-        (self.server.backups / "firemud-playtest-20260104T000000Z.tar.age").touch()
+        self.leave_sealed("20260104T000000Z")
         self.upload_works = False
         with mock.patch.object(playtest.shutil, "disk_usage", return_value=mock.Mock(free=0)), \
                 self.assertRaisesRegex(playtest.Stopped, "rclone failed.*disk space"):
@@ -650,7 +660,7 @@ class Entrance(HAProxy):
                 ("GET", "/play", "page"), ("GET", "/firemud.svg", "page"), ("GET", "/frontend-assets/a-1_b.js", "page"),
                 ("GET", "/server-status/status.json", "page"),
                 ("POST", f"{account}/player-bootstrap", "game"), ("POST", f"{account}/bootstrap/join", "game"),
-                ("POST", f"{account}/connect-token", "game"), ("GET", f"{account}/bootstrap/worlds", "game"),
+                ("POST", f"{account}/connect-token", "game"), ("POST", f"{account}/logout", "game"), ("GET", f"{account}/bootstrap/worlds", "game"),
                 ("GET", f"{account}/bootstrap/worlds/small/realms?tenantSlug=t%20x", "game"),
                 ("GET", f"{account}/bootstrap/worlds/small/realms/main/characters?tenantSlug=t", "game"),
                 ("GET", "/ws/game", "game")):
@@ -660,7 +670,7 @@ class Entrance(HAProxy):
         for method, path in (
                 ("POST", f"{account}/register"), ("POST", "/api/account/accounts"), ("POST", f"{account}/login"),
                 ("POST", f"{account}/request-password-reset"), ("POST", f"{account}/complete-password-reset"),
-                ("GET", f"{account}/player-bootstrap"), ("PUT", f"{account}/connect-token"), ("GET", "/actuator/health"),
+                ("GET", f"{account}/player-bootstrap"), ("PUT", f"{account}/connect-token"), ("GET", f"{account}/logout"), ("GET", "/actuator/health"),
                 ("GET", "/api/account/actuator/env"), ("GET", "/index.html"), ("GET", "/api/design/games"),
                 ("POST", "/play"), ("GET", "/ws/game/other"), ("GET", "/ws"), ("GET", f"{account}/bootstrap/worlds/"),
                 ("POST", f"{account}/player-bootstrap/"), ("GET", "/frontend-assets/../api/account/auth/login"),

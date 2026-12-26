@@ -1,0 +1,5 @@
+# What the install tool needs from Python, for Ubuntu 24.04. Hashes: `uv pip compile --generate-hashes --python-version 3.12 --python-platform x86_64-unknown-linux-gnu -o requirements.txt requirements.in`
+cryptography==51.0.1
+grpcio==1.86.1
+pyyaml==6.0.5
+websocket-client==1.9.2
