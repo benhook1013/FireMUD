@@ -6,6 +6,7 @@ import os
 import tarfile
 from datetime import UTC, datetime
 from hashlib import sha256
+from pathlib import PurePosixPath
 
 import first_walk_layout as layout
 import first_walk_update as updates
@@ -65,8 +66,11 @@ def backup(tool, target):
     tool.out(f"backup: finished in {target}")
 
 
-def restore(tool, source):
-    """Replaces the installed data. The version stays the installed one, which may be newer than the backup."""
+def restore(tool, source, *, keep=None):
+    """Replaces the installed data. The version stays the installed one, which may be newer than the backup.
+
+    ``keep`` is where the world of this moment is saved first. Nothing else keeps it.
+    """
     require((source / _FACTS).is_file(), "This folder holds no complete backup")
     facts = json.loads((source / _FACTS).read_bytes())
     require(facts.get("schema") == _SCHEMA, "This is another kind of backup")
@@ -81,8 +85,13 @@ def restore(tool, source):
             require(not conflicts(_read(facts["migrations"][service]),
                                   image_migrations(images["local"][service], tool.runner)),
                     f"The installed version can't run on this backup, because {service}'s migrations differ")
+    require(_only_data(source / _DATA), "The backup's data holds something that a backup never has")
     require(tool.cluster.data_can_be_copied(facts["bytes"]), "The node has too little free disk space for the backup")
+    if keep is not None:
+        tool.out("restore: saving the present world first")
+        backup(tool, keep)
     tool.out(f"restore: putting back the world of {facts['at']}")
+    tool.out("restore: old passwords, accounts blocked since then and sign-ins ended since then come back with it")
     tool.cluster.load_copy(source / _DATA)
     if not tool.cluster.copy_is_whole():
         tool.cluster.forget_copy()
@@ -91,7 +100,19 @@ def restore(tool, source):
     tool.journal.attempt(updates.STEP)  # If this is cut off, the next command finishes it.
     updates.put_back(tool)
     tool.reregister()
-    tool.out("restore: finished")
+    tool.out(f"restore: finished. Before players come back, repeat every block and password change made since {facts['at']}")
+
+
+def _only_data(path):
+    """Whether it holds only plain files and folders of the four stores. It is unpacked as root in the node."""
+    with tarfile.open(path, "r|gz") as archive:
+        for entry in archive:
+            parts = PurePosixPath(entry.name).parts
+            if entry.name.startswith("/") or ".." in parts or not (entry.isreg() or entry.isdir()):
+                return False
+            if parts and (parts[0] not in layout.BACKING or len(parts) == 1 and not entry.isdir()):
+                return False
+    return True
 
 
 def _save_installation(tool, path):

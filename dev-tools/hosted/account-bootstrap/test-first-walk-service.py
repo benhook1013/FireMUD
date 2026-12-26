@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -256,8 +257,8 @@ class BackupTest(unittest.TestCase):
             get=lambda kind, name: {"kind": kind, "metadata": {"name": name}}, data_can_be_copied=lambda _bytes=0: True, data_bytes=lambda: 1,
             copy_is_whole=lambda: self.whole, copy_data=copy_data, forget_copy=forget,
             stop=lambda *names: events.append(f"stop {' '.join(names)}"), start=lambda *names: events.append(f"start {' '.join(names)}"),
-            save_identity=lambda path: os.close(os.open(path, os.O_CREAT, 0o600)), save_copy=lambda path: path.write_bytes(self.copy),
-            load_copy=lambda path: setattr(self, "copy", path.read_bytes()))
+            save_identity=lambda path: os.close(os.open(path, os.O_CREAT, 0o600)), save_copy=self.save_copy,
+            load_copy=self.load_copy)
         (self.folder / "keys").mkdir()
         (self.folder / "keys/passwords.json").write_text("{}", encoding="ascii")
         (self.folder / "telnet-edge").mkdir()
@@ -277,6 +278,18 @@ class BackupTest(unittest.TestCase):
             patcher = patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def save_copy(self, path, name="./postgres/data", **kind):
+        with tarfile.open(path, "w:gz") as archive:
+            entry = tarfile.TarInfo(name)
+            entry.size = 0 if kind else len(self.copy)
+            for key, value in kind.items():
+                setattr(entry, key, value)
+            archive.addfile(entry, io.BytesIO(self.copy))
+
+    def load_copy(self, path):
+        with tarfile.open(path) as archive:
+            self.copy = archive.extractfile("./postgres/data").read()
 
     def put_back(self, tool):
         self.assertEqual(tool.journal.state("update"), "ATTEMPTED")
@@ -333,6 +346,55 @@ class BackupTest(unittest.TestCase):
             undo()
             self.assertEqual((self.events, self.data), ([], b"world"))
 
+    def test_a_restore_can_save_the_present_world_first(self):
+        old, present = private_temporary(self), private_temporary(self)
+        backups.backup(self.tool, old)
+        self.data, said = b"present", []
+        self.tool.out = said.append
+        backups.restore(self.tool, old, keep=present)
+        self.assertIn("old passwords", " ".join(said))
+        self.assertIn("repeat every block and password change", said[-1])
+        self.assertEqual(self.data, b"world")
+        backups.restore(self.tool, present)
+        self.assertEqual(self.data, b"present")
+
+    def test_data_that_a_backup_never_holds_is_refused(self):
+        target = private_temporary(self)
+        backups.backup(self.tool, target)
+        self.copy = b"other"
+        for name, kind in (
+            ("./postgres/link", {"type": tarfile.SYMTYPE, "linkname": "/etc"}),
+            ("./postgres/link", {"type": tarfile.LNKTYPE, "linkname": "./postgres/data"}),
+            ("./postgres/device", {"type": tarfile.BLKTYPE}), ("./postgres/pipe", {"type": tarfile.FIFOTYPE}),
+            ("./other/file", {}), ("./postgres", {}), ("./postgres/../../file", {}), ("/postgres/file", {}),
+        ):
+            self.save_copy(target / "data.tar.gz", name, **kind)
+            facts = json.loads((target / "backup.json").read_bytes())
+            facts["sha256"] = sha256((target / "data.tar.gz").read_bytes()).hexdigest()
+            (target / "backup.json").write_text(json.dumps(facts), encoding="ascii")
+            self.events.clear()
+            with self.subTest(name, **kind), self.assertRaisesRegex(RuntimeError, "never has"):
+                backups.restore(self.tool, target)
+            self.assertEqual(self.events, [])
+
+    def test_no_snapshot_of_the_keys_stays_behind(self):
+        root = private_temporary(self)
+        kept = root / "snapshot"
+        for name, script in (("crictl", f'[ "$1" = ps ] && exit; touch {kept} {kept}.part'), ("tar", "exit 1")):
+            (root / name).write_text(f"#!/bin/sh\n{script}\n", encoding="ascii")
+            (root / name).chmod(0o700)
+        cluster = object.__new__(clusters.FirstWalkCluster)
+        cluster.dock = ["env", f"PATH={root}:{os.environ['PATH']}"]
+        with patch.object(clusters, "_IDENTITY", str(kept)):
+            with self.assertRaises(installer.subprocess.CalledProcessError):
+                cluster.save_identity(root / "file")
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["crictl", "file", "tar"])
+            kept.touch()
+            cluster._run = lambda argv, _body, **_k: installer.subprocess.run(argv, check=True)
+            with patch.object(clusters, "_COPY", str(root / "copy")):
+                cluster.forget_copy()
+            self.assertFalse(kept.exists())
+
     def test_a_backup_never_overwrites_a_folder(self):
         target = private_temporary(self)
         (target / "file").touch()
@@ -376,6 +438,11 @@ class CommandTest(unittest.TestCase):
                     redirect_stderr(io.StringIO()) as said:
                 self.assertEqual(installer.main([command, "--folder", str(folder)]), 1)
             self.assertIn(option, said.getvalue())
+        for extra in ([], ["--to", "/new", "--discard-current"]):
+            with patch.object(installer.FirstWalkInstall, "require_installed_checkout"), \
+                    redirect_stderr(io.StringIO()) as said:
+                self.assertEqual(installer.main(["restore", "--folder", str(folder), "--from", "/old", *extra]), 1)
+            self.assertIn("--discard-current", said.getvalue())
         self.assertEqual(json.loads((folder / "journal.json").read_bytes())["steps"], {})
 
 

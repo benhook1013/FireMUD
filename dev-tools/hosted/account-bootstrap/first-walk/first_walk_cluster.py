@@ -336,11 +336,12 @@ class FirstWalkCluster:
     def save_identity(self, path):
         """Write Kubernetes' own store and keys. Only they hold the IDs that the world's records name."""
         pki = "/etc/kubernetes/pki/etcd"
+        # The snapshot holds every Secret, so it goes away however this ends.
         self._save(path, ["sh", "-ceu", (
-            f"rm -f {_IDENTITY}; "
+            f"trap 'rm -f {_IDENTITY} {_IDENTITY}.part' EXIT; rm -f {_IDENTITY}; "
             f'crictl exec "$(crictl ps --name "^etcd$" -q | head -n 1)" etcdctl --endpoints=https://127.0.0.1:2379'
             f" --cacert={pki}/ca.crt --cert={pki}/server.crt --key={pki}/server.key snapshot save {_IDENTITY} >&2; "
-            f"tar -C / -czf - etc/kubernetes {_IDENTITY[1:]}; rm {_IDENTITY}")])
+            f"tar -C / -czf - etc/kubernetes {_IDENTITY[1:]}")])
 
     def _save(self, path, command):
         with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as target:
@@ -359,7 +360,7 @@ class FirstWalkCluster:
 
     def forget_copy(self):
         """No revocation first: the copy is not part of what World registered. A power cut can't bring it back."""
-        self._run([*self.dock, "sh", "-ceu", f"rm -rf {_COPY} {_COPY}.pending; sync"], None, timeout=300)
+        self._run([*self.dock, "sh", "-ceu", f"rm -rf {_COPY} {_COPY}.pending {_IDENTITY} {_IDENTITY}.part; sync"], None, timeout=300)
 
     def forget_images(self, kept):
         """Remove this installation's images that neither the running nor the previous version uses."""

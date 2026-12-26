@@ -552,7 +552,7 @@ SELECT json_build_object(
     def restore(self):
         self.bind()
         self._finish_update()
-        backups.restore(self, self.options.source)
+        backups.restore(self, self.options.source, keep=self.options.to)
 
     def restart_services(self):
         """Stop and start every service on the same volumes, then register the new processes."""
@@ -744,8 +744,9 @@ def arguments(argv):
     parser.add_argument("--telnet-proxy-port", type=int, default=PROXY_PORT,
                         help="play --service: port on 127.0.0.1 for the public name's Telnet proxy")
     parser.add_argument("--origin", help="public: the page's address, for example https://play.example.org")
-    parser.add_argument("--to", type=Path, help="backup: a new or empty private folder")
+    parser.add_argument("--to", type=Path, help="backup: a new or empty private folder; restore: save the present world there first")
     parser.add_argument("--from", type=Path, dest="source", help="restore: a folder that backup wrote")
+    parser.add_argument("--discard-current", action="store_true", help="restore: lose the present world for good")
     return parser.parse_args(argv)
 
 
@@ -786,6 +787,8 @@ def main(argv=None):
                 tool.backup()
             elif options.command == "restore":
                 require(options.source, "Name the backup with --from")
+                require((options.to is None) == options.discard_current,
+                        "Save the present world first with --to DIR, or lose it for good with --discard-current")
                 tool.restore()
             elif options.command == "discard":
                 tool.discard()
