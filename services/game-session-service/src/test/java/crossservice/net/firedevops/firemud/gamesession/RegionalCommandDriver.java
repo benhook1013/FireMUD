@@ -71,6 +71,12 @@ final class RegionalCommandDriver implements CommandDriver {
   private final ConcurrentLinkedQueue<Long> work = new ConcurrentLinkedQueue<>();
   private DSLContext db;
   private DSLContext world;
+  private Restart restart;
+
+  @FunctionalInterface
+  private interface Restart {
+    void run() throws Exception;
+  }
 
   RegionalCommandDriver(Path scratch) {
     this.scratch = scratch;
@@ -129,7 +135,8 @@ final class RegionalCommandDriver implements CommandDriver {
     var connection = new LettuceConnectionFactory(redis.getHost(), redis.getMappedPort(6379));
     connection.afterPropertiesSet();
     cleanup.push(connection::destroy);
-    var leases = new RegionalLeaseOwner(new StringRedisTemplate(connection), recovery);
+    var coordination = new StringRedisTemplate(connection);
+    var leases = new RegionalLeaseOwner(coordination, recovery);
     cleanup.push(leases);
     var workers = Executors.newScheduledThreadPool(8, Thread.ofVirtual().factory());
     cleanup.push(workers::shutdownNow);
@@ -139,6 +146,27 @@ final class RegionalCommandDriver implements CommandDriver {
         new RegionScheduler(timed(commands), recovery, leases, events, services.calls(), settings);
     cleanup.push(scheduler);
     scheduler.start();
+    restart =
+        () -> {
+          // Kill only the scheduler. The originating connection stays live on the front end.
+          scheduler.close();
+          cleanup.remove(scheduler);
+          leases.close();
+          cleanup.remove(leases);
+          var keys = coordination.keys("tick-executor-lease:*");
+          assertEquals(1, keys.size());
+          assertTrue(coordination.expire(keys.iterator().next(), Duration.ZERO));
+          var restored = new RegionRoster(reserve, SERVER, settings.intervalMs());
+          var resumed =
+              new PostgresRegionCommands(reserve, SERVER, restored::targets, Duration.ofSeconds(5));
+          var next = new RegionalLeaseOwner(coordination, resumed);
+          cleanup.push(next);
+          var replacement =
+              new RegionScheduler(
+                  timed(commands), resumed, next, events, services.calls(), settings);
+          cleanup.push(replacement);
+          replacement.start();
+        };
     long start = System.nanoTime();
     while (db.fetchCount(DSL.table("gs_command_region"), DSL.condition("state='ACTIVE'"))
         < worlds) {
@@ -303,13 +331,34 @@ final class RegionalCommandDriver implements CommandDriver {
       } else assertTrue(send(0, Command.SOUTH));
       Thread.sleep(1100);
     }
-    assertEquals(6, world.fetchCount(DSL.table("world_player_movement_receipt")));
+    var first = new CompletableFuture<Boolean>();
+    var second = new CompletableFuture<Boolean>();
+    assertTrue(
+        player.receive(
+            new TextCommand(TextCommandType.MOVE, List.of("north"), "north"),
+            r -> first.complete(r.commandResult().accepted())));
+    assertTrue(
+        player.receive(
+            new TextCommand(TextCommandType.MOVE, List.of("south"), "south"),
+            r -> second.complete(r.commandResult().accepted())));
+    assertTrue(first.get(5, TimeUnit.SECONDS));
+    assertEquals(
+        1, db.fetchCount(DSL.table("gs_region_command"), DSL.condition("state='WAITING'")));
+    restart.run();
+    assertTrue(second.get(10, TimeUnit.SECONDS));
+    assertEquals(
+        2L, db.fetchSingle("select owner_count from gs_command_region").get(0, Long.class));
+    assertEquals(8, world.fetchCount(DSL.table("world_player_movement_receipt")));
+    verifyPace();
+  }
+
+  private void verifyPace() {
     assertEquals(
         0,
         db.fetchSingle(
                 """
                 select count(*) from (
-                  select tick_id-lag(tick_id) over (order by result_version) as gap
+                  select tick_id-lag(tick_id) over (partition by tenant_id,game_instance_id,actor_id order by result_version) as gap
                   from gs_command_history where state='APPLIED'
                 ) steps where gap<4
                 """)
@@ -333,6 +382,7 @@ final class RegionalCommandDriver implements CommandDriver {
     assertEquals(0, refused.sum());
     assertEquals(moves + 2L, applied.sum());
     assertEquals(applied.sum(), receipts);
+    verifyPace();
     assertEquals(
         0,
         world.fetchCount(
