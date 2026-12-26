@@ -783,6 +783,12 @@ public final class OrdinaryGameplayAdmissionOwner {
     }
   }
 
+  public static final class RegionStartingException extends IllegalStateException {
+    RegionStartingException() {
+      super("The region has not finished settlement");
+    }
+  }
+
   /** Exact original denied; earlier durable work remains under its actual owner's custody. */
   public static final class DurableCapacityDeniedException extends IllegalStateException {
     private DurableCapacityDeniedException(CapacityRefusedException cause) {

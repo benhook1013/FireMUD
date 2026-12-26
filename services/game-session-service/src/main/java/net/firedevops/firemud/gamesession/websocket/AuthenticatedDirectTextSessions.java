@@ -86,28 +86,35 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       WebSocketSession socket,
       TextCommand command,
       String locale,
-      RegionPlayerCommands.Answer output) {
+      RegionPlayerCommands.Answer output,
+      BooleanSupplier reportWait) {
     if (regional == null) return false;
     var connection = require(socket);
     var player = connection.player;
     if (player == null) return false;
-    // A revoked generation may no longer speak, even to report that the command is unavailable.
     player.receive(
         command,
         locale,
-        result -> {
-          if (connection.player != player || !connection.isCurrent() || !player.served())
-            return false;
-          return connection.output.offer(() -> {
-            synchronized (socket) {
-              return connection.player == player
-                  && connection.isCurrent()
-                  && player.served()
-                  && output.write(result);
-            }
-          });
-        });
+        result -> offerRegional(socket, connection, player, () -> output.write(result)),
+        () -> offerRegional(socket, connection, player, reportWait));
     return true;
+  }
+
+  /** Progress and results go only to the original live socket, including at write time. */
+  private static boolean offerRegional(
+      WebSocketSession socket,
+      Connection connection,
+      RegionPlayerCommands player,
+      BooleanSupplier write) {
+    if (connection.player != player || !connection.isCurrent() || !player.served()) return false;
+    return connection.output.offer(() -> {
+      synchronized (socket) {
+        return connection.player == player
+            && connection.isCurrent()
+            && player.served()
+            && write.getAsBoolean();
+      }
+    });
   }
 
   /** Without a durable teardown owner, a LOGOUT of an ordinary admission stays refused. */

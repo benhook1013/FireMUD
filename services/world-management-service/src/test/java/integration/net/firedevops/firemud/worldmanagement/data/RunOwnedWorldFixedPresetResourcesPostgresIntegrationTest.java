@@ -2279,12 +2279,37 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     var fixture = prepareActiveFixtureHold();
     var request = fixture.holdRequest();
     var placement = settleAndPlace(fixture).placement();
+    // Prove the launch facts on the original guarded installation, before copying its rows.
+    long world = fixture.association().worldInstanceId();
+    assertSqlState(
+        () ->
+            dsl.execute(
+                "UPDATE world_canonical_instance_association SET canonical_version_id=gen_random_uuid() WHERE world_instance_id=?",
+                world),
+        "55000");
+    assertSqlState(
+        () ->
+            dsl.execute(
+                "DELETE FROM world_canonical_instance_topology_identity WHERE world_instance_id=? AND family='ROOM_EXIT'",
+                world),
+        "55000");
+    assertSqlState(
+        () ->
+            dsl.execute(
+                """
+                UPDATE room_instance_exit SET direction='WEST' WHERE id IN (
+                  SELECT runtime_row_id FROM world_canonical_instance_topology_identity
+                  WHERE family='ROOM_EXIT' AND world_instance_id=?)
+                """,
+                world),
+        "23514",
+        "no exact transaction execution manifest");
     String schema = "world_batches_" + UUID.randomUUID().toString().replace("-", "");
     net.firedevops.firemud.worldmanagement.tenant.RegionMovePostgresProof.run(
         dataSource(schema),
         schema,
         request.canonicalGameInstanceId(),
-        fixture.association().worldInstanceId(),
+        world,
         placement.request().operationId());
   }
 

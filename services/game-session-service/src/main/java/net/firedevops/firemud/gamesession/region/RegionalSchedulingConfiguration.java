@@ -46,14 +46,21 @@ public class RegionalSchedulingConfiguration {
         endpoints, workload.tls(), workload.channels(), FirstWalkWorkload.NAMESPACE);
   }
 
-  @Bean(initMethod = "start", destroyMethod = "close")
+  @Bean(destroyMethod = "close")
   RegionScheduler regionScheduler(
       @Qualifier("regionCommands") RegionCommands commands,
       @Qualifier("regionRecovery") RegionCommands.Recovery recovery,
-      RegionLeases leases,
+      RegionalLeaseOwner leases,
+      RegionRoster roster,
       RegionSessions sessions,
       RegionCalls calls,
       RegionSettings settings) {
-    return new RegionScheduler(commands, recovery, leases, sessions, calls, settings);
+    var scheduler = new RegionScheduler(commands, recovery, leases, sessions, calls, settings);
+    leases.onTransferRequest((region, epoch) -> {
+      // A prior process may have stopped between PLAY admission and the first command row.
+      roster.assigned(region, epoch);
+      scheduler.requestDiscovery(region, epoch);
+    });
+    return scheduler;
   }
 }

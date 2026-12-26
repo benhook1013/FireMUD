@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.region;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +30,9 @@ public final class RegionRoster {
   private final String server;
   private final int intervalMs;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "Injected recovery database context")
   public RegionRoster(DSLContext db, String server, int intervalMs) {
     this.db = db;
     this.server = server;

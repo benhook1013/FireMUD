@@ -9,9 +9,9 @@
 \set ON_ERROR_STOP on
 CREATE SCHEMA measure_session;
 SET search_path = measure_session;
--- Load only the tables and indexes. The fixture sets its own cutoff.
+-- Load the tables, indexes and retry guards. The fixture sets its own cutoff.
 \set session_ddl `awk '/^INSERT INTO gs_command_cutoff/ {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1094__region_commands.sql`
-SELECT :'session_ddl' \gexec
+SELECT replace(:'session_ddl', '${serviceSchema}', current_schema()) \gexec
 SELECT version();
 SELECT name, setting, unit FROM pg_settings
 WHERE name IN ('block_size','shared_buffers','default_toast_compression','autovacuum','fsync','synchronous_commit');

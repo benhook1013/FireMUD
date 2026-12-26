@@ -92,7 +92,7 @@ final class RegionRunTest {
   private boolean refuse;
   private boolean loseReply;
   private Phase unavailable;
-  private long resumeAt;
+  private final AtomicLong resumeAt = new AtomicLong();
   private int applications;
   private RegionOwner installed;
   private Sealed open;
@@ -118,6 +118,8 @@ final class RegionRunTest {
                     Optional.of(installed),
                     250)));
     when(recovery.activate(any(), any())).thenReturn(true);
+    when(recovery.reserveRetry(any(), anyString()))
+        .thenReturn(new RegionCommands.Retry(2, 0, false));
     when(calls.settle(any(), any()))
         .thenAnswer(i -> {
           checkRecoveryDeadline(i.getArgument(1));
@@ -194,7 +196,7 @@ final class RegionRunTest {
   }
 
   private void checkOutage(Phase at) {
-    if (at == unavailable && time.get() < resumeAt) {
+    if (at == unavailable && time.get() < resumeAt.get()) {
       if (at == Phase.PLAN) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
       throw Status.UNAVAILABLE.asRuntimeException();
     }
@@ -561,7 +563,7 @@ final class RegionRunTest {
   @ValueSource(longs = {1750, 30000})
   void latePlanUsesTheSamePickAndFreshDeadline(long outageMs) {
     unavailable = Phase.PLAN;
-    resumeAt = TimeUnit.MILLISECONDS.toNanos(outageMs);
+    resumeAt.set(TimeUnit.MILLISECONDS.toNanos(outageMs));
     var run = start(REGION);
     tick(run);
     int failures = retryUntilResponsive(run);
@@ -578,7 +580,7 @@ final class RegionRunTest {
   @Test
   void settlementResumesWithoutReinstallingAndBeforeServingMoves() {
     unavailable = Phase.SETTLE;
-    resumeAt = TimeUnit.SECONDS.toNanos(30);
+    resumeAt.set(TimeUnit.SECONDS.toNanos(30));
     var run = new RegionRun(new Target(REGION, 1, Optional.empty(), 250), services, 0);
     run.run();
     var order = inOrder(recovery, sessions, calls);
@@ -601,37 +603,37 @@ final class RegionRunTest {
   @Test
   void lostWorldRepliesForThirtySecondsKeepOneDigestOneResultAndOneAlert() {
     unavailable = Phase.APPLY;
-    resumeAt = TimeUnit.SECONDS.toNanos(30);
-    try (var registry = new SimpleMeterRegistry()) {
-      Metrics.addRegistry(registry);
-      try {
-        var run = start(REGION);
-        tick(run);
-        int failures = retryUntilResponsive(run);
-        var sent = ArgumentCaptor.forClass(ApplyMoveBatchRequest.class);
-        verify(calls, times(failures + 1)).apply(sent.capture(), any(), anyBoolean());
-        assertThat(sent.getAllValues()).containsOnly(sent.getValue());
-        verify(recovery).finish(any(), any(), any());
-        verify(db, never()).finish(any(), any(), any());
-        for (String event : List.of("waiting", "recovered")) {
-          assertThat(
-                  registry
-                      .get("firemud.regions.retry")
-                      .tags("phase", "APPLY", "event", event)
-                      .counter()
-                      .count())
-              .isEqualTo(1.0);
-        }
-        assertRecovered(run);
-      } finally {
-        Metrics.removeRegistry(registry);
+    resumeAt.set(TimeUnit.SECONDS.toNanos(30));
+    var registry = new SimpleMeterRegistry();
+    Metrics.addRegistry(registry);
+    try {
+      var run = start(REGION);
+      tick(run);
+      int failures = retryUntilResponsive(run);
+      var sent = ArgumentCaptor.forClass(ApplyMoveBatchRequest.class);
+      verify(calls, times(failures + 1)).apply(sent.capture(), any(), anyBoolean());
+      assertThat(sent.getAllValues()).containsOnly(sent.getValue());
+      verify(recovery).finish(any(), any(), any());
+      verify(db, never()).finish(any(), any(), any());
+      for (String event : List.of("waiting", "recovered")) {
+        assertThat(
+                registry
+                    .get("firemud.regions.retry")
+                    .tags("phase", "APPLY", "event", event)
+                    .counter()
+                    .count())
+            .isEqualTo(1.0);
       }
+      assertRecovered(run);
+    } finally {
+      Metrics.removeRegistry(registry);
+      registry.close();
     }
   }
 
   private int retryUntilResponsive(RegionRun run) {
     int failures = 0;
-    while (time.get() < resumeAt) {
+    while (time.get() < resumeAt.get()) {
       assertThat(run.waiting()).isTrue();
       assertThat(run.lost()).isFalse();
       assertThat(run.phase).isEqualTo(unavailable);
@@ -664,7 +666,7 @@ final class RegionRunTest {
   void idleEligibilityFailureResumesWithOneTickAndNoCatchUpBurst() {
     count = 0;
     unavailable = Phase.DUE;
-    resumeAt = TimeUnit.SECONDS.toNanos(30);
+    resumeAt.set(TimeUnit.SECONDS.toNanos(30));
     var run = start(REGION);
     tick(run);
     retryUntilResponsive(run);
@@ -724,6 +726,81 @@ final class RegionRunTest {
     verify(recovery).stall(installed, "PLAN DATA_LOSS");
     verify(db, never()).seal(any(), any());
     verify(lease).retire();
+  }
+
+  @Test
+  void restartHonorsPersistedPauseThenStopsBeforeSendingAnExpiredBatch() {
+    var before = start(REGION);
+    loseReply = true;
+    tick(before);
+    var preserved = open;
+    var next =
+        new RegionRun(new Target(REGION, 1, Optional.of(installed), 250), services, time.get());
+    when(recovery.reserveRetry(any(), eq(preserved.id())))
+        .thenReturn(new RegionCommands.Retry(40, 900, false))
+        .thenReturn(new RegionCommands.Retry(40, 0, true));
+    next.run();
+    assertThat(next.phase).isEqualTo(Phase.SETTLE);
+    assertThat(next.retryAt).isEqualTo(TimeUnit.MILLISECONDS.toNanos(900));
+    time.set(next.retryAt);
+    next.run();
+    assertThat(next.lost()).isTrue();
+    assertThat(open).isSameAs(preserved);
+    assertThat(outcome).isNull();
+    verify(calls).settle(any(), any()); // Only the initial installation.
+    verify(calls).apply(any(), any(), anyBoolean());
+    verify(recovery, never()).finish(any(), any(), any());
+    verify(lease).retire();
+  }
+
+  @Test
+  void noReplyToAnAuthorizedSettlementCannotStartAnotherWorldCall() {
+    var before = start(REGION);
+    loseReply = true;
+    tick(before);
+    var original = open;
+    unavailable = Phase.SETTLE;
+    resumeAt.set(TimeUnit.SECONDS.toNanos(30));
+    var next =
+        new RegionRun(new Target(REGION, 1, Optional.of(installed), 250), services, time.get());
+    when(recovery.reserveRetry(any(), eq(original.id())))
+        .thenReturn(new RegionCommands.Retry(17_285, 0, false))
+        .thenReturn(new RegionCommands.Retry(17_285, 0, true));
+    next.run();
+    time.set(next.retryAt);
+    next.run();
+    assertThat(next.lost()).isTrue();
+    assertThat(open).isSameAs(original);
+    assertThat(outcome).isNull();
+    verify(calls, times(2)).settle(any(), any()); // Startup and the authorized recovery.
+    verify(calls).apply(any(), any(), anyBoolean());
+    verify(recovery, never()).finish(any(), any(), any());
+  }
+
+  @Test
+  void anExhaustedApplyNeverDispatchesAnotherCopyOrInventsAReply() {
+    loseReply = true;
+    var run = start(REGION);
+    tick(run);
+    when(recovery.reserveRetry(installed, open.id()))
+        .thenReturn(new RegionCommands.Retry(17_284, 0, true));
+    time.set(run.retryAt);
+    run.run();
+    assertThat(run.lost()).isTrue();
+    assertThat(open).isNotNull();
+    assertThat(outcome).isNull();
+    verify(calls).apply(any(), any(), anyBoolean());
+    verify(db, never()).finish(any(), any(), any());
+    verify(recovery, never()).finish(any(), any(), any());
+  }
+
+  @Test
+  void maximumSendCountMatchesOneDayOfBackoff() {
+    long elapsed = 0;
+    for (int attempts = 1; attempts < 17_284; attempts++)
+      elapsed += RegionBackoff.delayMs(attempts);
+    assertThat(elapsed).isLessThan(TimeUnit.DAYS.toMillis(1));
+    assertThat(elapsed + RegionBackoff.delayMs(17_284)).isGreaterThan(TimeUnit.DAYS.toMillis(1));
   }
 
   @Test
