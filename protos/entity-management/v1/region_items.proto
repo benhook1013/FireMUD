@@ -1,0 +1,145 @@
+syntax = "proto3";
+
+package entity_management.v1;
+
+import "game-session/v1/region_command.proto";
+import "google/protobuf/empty.proto";
+
+option java_package = "net.firedevops.firemud.entitymanagement.v1";
+option java_multiple_files = true;
+option java_outer_classname = "RegionItemsProto";
+
+// Only Game Logic reads. Only Game Session applies and settles.
+service RegionItemsService {
+  rpc ReadItemFacts(ReadItemFactsRequest) returns (ReadItemFactsResponse);
+  rpc ReadCarried(ReadCarriedRequest) returns (ReadCarriedResponse);
+  rpc ApplyItemBatch(ApplyItemBatchRequest) returns (ApplyItemBatchResponse);
+  rpc SettleRegion(SettleItemRegionRequest) returns (SettleItemRegionResponse);
+}
+
+message ItemKind {
+  string kind_id = 1;
+  string name = 2;
+  string plural = 3;
+  repeated string words = 4;
+  bool stacks = 5;
+  bool can_carry = 6;
+  int32 holds = 7;
+  string worn_where = 8;
+  string game_version_id = 9;
+}
+
+message ItemFact {
+  enum Holder {
+    UNSPECIFIED = 0;
+    CARRIED = 1;
+    GROUND = 2;
+    CONTAINER = 3;
+  }
+  string item_id = 1;
+  int64 version = 2;
+  ItemKind kind = 3;
+  int32 quantity = 4;
+  Holder holder = 5;
+  string container_id = 6;
+  string worn_where = 7;
+  int32 contents_count = 8;
+}
+
+message ReadItemFactsRequest {
+  game_session.v1.CommandTurn turn = 1;
+  // Item actions only. Include accessible contents only for TAKE.
+  repeated game_session.v1.PickedMove moves = 2;
+}
+
+message ItemFacts {
+  string command_id = 1;
+  repeated ItemFact items = 2;
+}
+
+message ReadItemFactsResponse {
+  game_session.v1.CommandTurn turn = 1;
+  repeated ItemFacts facts = 2;
+}
+
+message ReadCarriedRequest {
+  game_session.v1.LookRead read = 1;
+}
+
+message ReadCarriedResponse {
+  game_session.v1.LookProof proof = 1;
+  repeated ItemFact items = 2;
+}
+
+// The enclosing pick binds the action, actor, place and command.
+message ItemMutation {
+  string kind_id = 1;
+  int32 quantity = 2;
+  string item_id = 3;
+  optional int64 expected_version = 4;
+  ItemFact.Holder expected_holder = 5;
+  string container_id = 6;
+  optional int64 container_version = 7;
+  ItemFact.Holder container_holder = 8;
+}
+
+message SealedItem {
+  optional int32 ordinal = 1;
+  string effect_id = 2;
+  game_session.v1.PickedMove move = 3;
+  ItemMutation mutation = 4;
+}
+
+message ItemBatch {
+  game_session.v1.CommandTurn turn = 1;
+  string batch_id = 2;
+  repeated SealedItem members = 3;
+  string digest = 4;
+}
+
+message ItemAnswer {
+  optional int32 ordinal = 1;
+  string effect_id = 2;
+  string command_id = 3;
+  oneof result {
+    google.protobuf.Empty applied = 4;
+    string refused_reason = 5;
+    google.protobuf.Empty never = 6;
+  }
+}
+
+message ItemBatchAnswers {
+  string batch_id = 1;
+  string digest = 2;
+  repeated ItemAnswer answers = 3;
+}
+
+message ApplyItemBatchRequest {
+  ItemBatch batch = 1;
+}
+
+message ApplyItemBatchResponse {
+  oneof outcome {
+    ItemBatchAnswers stored = 1;
+    google.protobuf.Empty not_owner = 2;
+    google.protobuf.Empty digest_conflict = 3;
+    google.protobuf.Empty stale_tick = 4;
+  }
+}
+
+message SettleItemRegionRequest {
+  game_session.v1.RegionOwner installing = 1;
+  oneof prior {
+    ItemBatch open_batch = 2;
+    google.protobuf.Empty nothing_for_entity = 3;
+  }
+}
+
+message SettleItemRegionResponse {
+  oneof outcome {
+    ItemBatchAnswers settled = 1;
+    google.protobuf.Empty installed_without_items = 2;
+    google.protobuf.Empty stale_owner = 3;
+    google.protobuf.Empty conflicting_request = 4;
+  }
+}

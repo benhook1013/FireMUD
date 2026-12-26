@@ -16,10 +16,17 @@ import net.firedevops.firemud.common.command.CommandTransitions.PrecedingStep;
 import net.firedevops.firemud.common.command.CommandTransitions.Queued;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.common.command.CommandTransitions.Step;
+import net.firedevops.firemud.entitymanagement.v1.ItemAnswer;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatch;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
+import net.firedevops.firemud.entitymanagement.v1.ItemFact;
+import net.firedevops.firemud.entitymanagement.v1.ItemMutation;
+import net.firedevops.firemud.entitymanagement.v1.SealedItem;
 import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
+import net.firedevops.firemud.gamesession.v1.ActorPlace;
 import net.firedevops.firemud.gamesession.v1.BrokenPathNotice;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
@@ -28,7 +35,9 @@ import net.firedevops.firemud.gamesession.v1.ForwardedCommand;
 import net.firedevops.firemud.gamesession.v1.LookFloor;
 import net.firedevops.firemud.gamesession.v1.LookWorkSpan;
 import net.firedevops.firemud.gamesession.v1.PickedMove;
+import net.firedevops.firemud.gamesession.v1.PlayerAction;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.gamesession.v1.RegionalLine;
 import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
 import net.firedevops.firemud.worldmanagement.v1.MoveAnswer;
 import net.firedevops.firemud.worldmanagement.v1.MoveBatch;
@@ -209,6 +218,66 @@ public final class RegionCommandExamples {
                   .setRoute(ROUTE.getRoute()))
           .setDigest("sha256:d9f8083422be4517e901652ba4ddcdb153601c74ee173f23b422d3f1ae69c0e7")
           .build();
+  // Two distinct actors in the same turn. Each participant sees just one member.
+  public static final PickedMove GET_LAMP =
+      OTHER.toBuilder()
+          .clearDirection()
+          .setAction(PlayerAction.newBuilder().setKind(PlayerAction.Kind.GET).setItem("lamp"))
+          .setPlace(
+              ActorPlace.newBuilder()
+                  .setRoomInstanceId(101)
+                  .setLocationVersion(3)
+                  .setLifecycleEpoch(1))
+          .build();
+
+  public static final MovePlan PICKUP =
+      MovePlan.newBuilder()
+          .setMove(GET_LAMP)
+          .setCost(1)
+          .setItem(
+              ItemMutation.newBuilder()
+                  .setKindId("2555eb2a-240b-4a14-92e3-ce58c0303516")
+                  .setItemId("019d22d0-7000-789a-8152-bb3a0aa51645")
+                  .setQuantity(1)
+                  .setExpectedVersion(0)
+                  .setExpectedHolder(ItemFact.Holder.GROUND))
+          .setPresentation(
+              RegionalLine.newBuilder()
+                  .setKind("GET")
+                  .setActor("Bryn")
+                  .setItem("a brass lamp")
+                  .setQuantity(1))
+          .build();
+
+  public static final ItemBatch ITEMS = items();
+
+  private static ItemBatch items() {
+    var batch =
+        ItemBatch.newBuilder()
+            .setTurn(TURN)
+            .setBatchId(BATCH.getBatchId())
+            .addMembers(
+                SealedItem.newBuilder()
+                    .setOrdinal(1)
+                    .setEffectId("019d22d0-70ce-7483-8cf3-d62830f582a9")
+                    .setMove(GET_LAMP)
+                    .setMutation(PICKUP.getItem()))
+            .build();
+    return batch.toBuilder().setDigest(ItemBatchContract.digest(batch)).build();
+  }
+
+  public static final ItemBatchAnswers PICKED_UP =
+      ItemBatchAnswers.newBuilder()
+          .setBatchId(ITEMS.getBatchId())
+          .setDigest(ITEMS.getDigest())
+          .addAnswers(
+              ItemAnswer.newBuilder()
+                  .setOrdinal(1)
+                  .setEffectId(ITEMS.getMembers(0).getEffectId())
+                  .setCommandId(GET_LAMP.getCommandId())
+                  .setApplied(Empty.getDefaultInstance()))
+          .build();
+
   public static final SettleRegionRequest INSTALL =
       SettleRegionRequest.newBuilder()
           .setInstalling(SEVEN)

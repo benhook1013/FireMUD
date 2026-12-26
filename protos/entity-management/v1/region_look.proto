@@ -3,6 +3,7 @@ syntax = "proto3";
 package entity_management.v1;
 
 import "entity-management/v1/entity_management_service.proto";
+import "entity-management/v1/region_items.proto";
 import "game-session/v1/region_command.proto";
 
 option java_package = "net.firedevops.firemud.entitymanagement.v1";
@@ -22,4 +23,5 @@ message ReadLookEntitiesResponse {
   game_session.v1.LookProof proof = 1;
   repeated RoomEntity entities = 2;
   repeated RoomGroundInventoryItem ground = 3;
+  repeated ItemFact items = 4;
 }

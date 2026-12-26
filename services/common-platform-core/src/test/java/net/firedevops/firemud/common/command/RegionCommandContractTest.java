@@ -23,6 +23,9 @@ import net.firedevops.firemud.common.command.CommandTransitions.LookDecision;
 import net.firedevops.firemud.common.command.CommandTransitions.Queued;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.common.command.CommandTransitions.Step;
+import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamesession.v1.CommandNoticeEntry;
 import net.firedevops.firemud.gamesession.v1.LookProof;
 import net.firedevops.firemud.gamesession.v1.TickNoticePayload;
@@ -894,5 +897,54 @@ class RegionCommandContractTest {
     assertFalse(CommandTransitions.shouldAnswer(notice.getEntries(1), HOLDER_B, true));
     assertTrue(CommandTransitions.shouldAnswer(notice.getEntries(1), HOLDER_B, false));
     assertEquals(2, CommandTransitions.recordBreak(2, notice.getEntries(0).getBrokenPath()));
+  }
+
+  @Test
+  void bothParticipantsMustAnswerTheirExactOrderedSubsets() {
+    var pick =
+        PlanMovesRequest.newBuilder().setTurn(TURN).addMoves(NORTH).addMoves(GET_LAMP).build();
+    var plans =
+        PlanMovesResponse.newBuilder().setTurn(TURN).addPlans(ROUTE).addPlans(PICKUP).build();
+    var both =
+        new Sealed(
+            BATCH.getBatchId(), TURN, plans.getPlansList(), Optional.of(BATCH), Optional.of(ITEMS));
+    var current = new Progress(SEVEN, 9, Optional.of(both.id()));
+    var world = Optional.of(LATE_SEND.getFirst().lasting());
+    var entity = Optional.of(PICKED_UP);
+    var waiting = Map.of(NORTH.getCommandId(), NORTH, GET_LAMP.getCommandId(), GET_LAMP);
+    assertEquals(
+        Seal.SEAL, BatchTransitions.seal(pick, plans, TURN, false, waiting, Optional.of(both)));
+    assertEquals(
+        Finish.COMMIT, BatchTransitions.finish(current, SEVEN, both, false, world, entity));
+    assertEquals(Finish.REJECT, BatchTransitions.finish(current, SEVEN, both, false, world));
+    assertEquals(
+        Finish.REJECT,
+        BatchTransitions.finish(current, SEVEN, both, false, Optional.empty(), entity));
+    var changed =
+        ITEMS.toBuilder()
+            .setMembers(
+                0,
+                ITEMS.getMembers(0).toBuilder()
+                    .setMutation(PICKUP.getItem().toBuilder().setExpectedVersion(2)))
+            .build();
+    assertFalse(ItemBatchContract.valid(changed));
+    var other = changed.toBuilder().setDigest(ItemBatchContract.digest(changed)).build();
+    assertEquals(Apply.CONFLICT, BatchTransitions.apply(Optional.of(SEVEN), 10, other, entity));
+    assertEquals(
+        Seal.REJECT,
+        BatchTransitions.seal(
+            pick,
+            plans,
+            TURN,
+            false,
+            waiting,
+            Optional.of(
+                new Sealed(both.id(), TURN, both.plans(), both.world(), Optional.of(other)))));
+    var settle =
+        SettleItemRegionRequest.newBuilder().setInstalling(EIGHT).setOpenBatch(ITEMS).build();
+    assertEquals(
+        Settle.RECORD_NEVER, BatchTransitions.settle(Optional.empty(), settle, Optional.empty()));
+    assertEquals(Settle.KEEP_ANSWERS, BatchTransitions.settle(Optional.empty(), settle, entity));
+    assertEquals(Settle.REPLAY, BatchTransitions.settle(Optional.of(settle), settle, entity));
   }
 }
