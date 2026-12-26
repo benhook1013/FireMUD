@@ -112,7 +112,20 @@ public final class RegionPlayerCommands {
     }
   }
 
-  public boolean markAway(boolean value) {
+  /** Called as the socket drains, even when nobody else speaks again. */
+  public void outputAvailable() {
+    synchronized (delivery) {
+      if (missed
+          && served()
+          && observer != null
+          && !backedUp.getAsBoolean()
+          && observer.write(success(PlayerOutput.notice(RegionalText.render(kind("MISSED")))))) {
+        missed = false;
+      }
+    }
+  }
+
+  private boolean markAway(boolean value) {
     if (away == value) return true;
     if (!served() || !look.away(binding.player(), address(), value)) return false;
     away = value;

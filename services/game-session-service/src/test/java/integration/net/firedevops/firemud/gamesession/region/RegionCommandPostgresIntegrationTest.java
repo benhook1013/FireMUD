@@ -1088,8 +1088,8 @@ class RegionCommandPostgresIntegrationTest {
     assertThat(scalar("select location_version from gs_command_actor")).isEqualTo(6);
     var later = next(c, 2);
     save(later);
-    db.execute("update gs_region_command set first_tick=due_tick_id");
-    var second = seal(pick(OWNER, 1), false);
+    for (int tick = 1; tick < 4; tick++) assertThat(pick(OWNER, tick).getMovesList()).isEmpty();
+    var second = seal(pick(OWNER, 4), false);
     var refused = answers(second).orElseThrow();
     store.finish(
         OWNER,
@@ -1101,13 +1101,13 @@ class RegionCommandPostgresIntegrationTest {
     store.entityReady(OWNER);
     store.save(
         List.of(action(next(c, 3).toBuilder().setPathNumber(2).build(), GET_LAMP.getAction())));
-    assertThat(pick(OWNER, 2).getMovesList()).isEmpty();
+    assertThat(pick(OWNER, 5).getMovesList()).isEmpty();
     assertThat(scalar("select count(*) from gs_command_history where reason='PLACE_UNCONFIRMED'"))
         .isOne();
     place(c, "Ash", 102, 6);
     var last = next(c, 4).toBuilder().setPathNumber(2).build();
     store.save(List.of(action(last, GET_LAMP.getAction())));
-    assertThat(pick(OWNER, 3).getMovesCount()).isOne();
+    assertThat(pick(OWNER, 6).getMovesCount()).isOne();
   }
 
   @Test

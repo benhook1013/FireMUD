@@ -455,7 +455,14 @@ class RegionPlayerCommandsTest {
             11L);
     assertThat(connections.deliver(slow)).isTrue();
     assertThat(replies.remove().outputs()).hasSize(1);
+    player.outputAvailable();
+    assertThat(replies).isEmpty();
     busy.set(false);
+    player.outputAvailable();
+    player.outputAvailable();
+    assertThat(replies).hasSize(1);
+    assertThat(replies.remove().outputs().getFirst().payload().toString())
+        .contains("You missed some of what happened.");
     var fresh =
         new Notice(
             "fresh",
@@ -467,6 +474,6 @@ class RegionPlayerCommandsTest {
     assertThat(connections.deliver(fresh)).isTrue();
     assertThat(connections.deliver(slow)).isTrue();
     assertThat(replies).hasSize(1);
-    assertThat(replies.remove().outputs()).hasSize(2);
+    assertThat(replies.remove().outputs()).hasSize(1);
   }
 }
