@@ -342,11 +342,33 @@ class RegionCommandPostgresIntegrationTest {
                 new Input(replacement, Kind.STEP, "walk", 0, 1, 0, 1000),
                 new Input(back, Kind.STEP_BACK, null, 0, 1, 0, 0)));
     assertThat(replies.getLast().orElseThrow().decision()).isEqualTo(Admission.REFUSED_ID);
+    var replaced = store.status(step(first)).stored().orElseThrow();
+    assertThat(replaced.state()).isEqualTo(State.NOT_APPLIED);
+    assertThat(replaced.reason()).isEqualTo("REPLACED");
+    assertThat(scalar("select places_used from gs_command_session")).isOne();
     var notice = store.pending(10).iterator().next();
     assertThat(notice.results()).hasSize(1);
     assertThat(notice.results().getFirst().commandId()).isEqualTo(first.getCommandId());
     assertThat(notice.results().getFirst().brokenPath()).contains(2L);
     assertThat(pick(OWNER, 0).getMoves(0).getCommandId()).isEqualTo(replacement.getCommandId());
+  }
+
+  @Test
+  void sealedMoveKeepsItsPlaceAndOnlySequenceReplayProvesTheRefusal() {
+    var first = player(OWNER, 1);
+    var second = next(first, 2);
+    store.save(List.of(new Input(first, Kind.STEP, "walk", 0, 1, 0, 1000)));
+    var batch = seal(pick(OWNER, 0), false);
+    var group = List.of(new Input(second, Kind.STEP, "walk", 0, 1, 0, 1000));
+    assertThat(store.save(group).getFirst().orElseThrow().decision()).isEqualTo(Admission.NO_PLACE);
+    assertThat(store.status(step(first)).stored().orElseThrow().state()).isEqualTo(State.IN_BATCH);
+    assertThat(store.status(step(second)).reason()).isEqualTo("UNKNOWN");
+    var replay = store.save(group).getFirst().orElseThrow();
+    assertThat(replay.decision()).isEqualTo(Admission.REPEATED);
+    assertThat(replay.reason()).isEqualTo("REFUSED_NEVER_SAVED");
+    assertThat(store.finish(OWNER, batch, answers(batch)).getFirst().state())
+        .isEqualTo(State.APPLIED);
+    assertThat(scalar("select places_used from gs_command_session")).isZero();
   }
 
   @Test
