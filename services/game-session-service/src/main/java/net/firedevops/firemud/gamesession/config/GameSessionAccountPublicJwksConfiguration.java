@@ -75,7 +75,7 @@ public class GameSessionAccountPublicJwksConfiguration {
     return new PublicJwksRefresh(cache, requiredMaximumAge(maximumAge));
   }
 
-  static Duration requiredMaximumAge(long millis) {
+  public static Duration requiredMaximumAge(long millis) {
     if (millis < 2_000L || millis > 300_000L) {
       throw new IllegalArgumentException("Explicit bounded Account public JWKS cache age required");
     }
