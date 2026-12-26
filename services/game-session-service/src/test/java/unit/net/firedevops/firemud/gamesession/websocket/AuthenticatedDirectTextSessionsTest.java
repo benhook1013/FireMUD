@@ -799,6 +799,7 @@ class AuthenticatedDirectTextSessionsTest {
     var beans = new StaticListableBeanFactory(Map.of("teardown", teardown));
     var ending =
         new AuthenticatedDirectTextSessions(beans.getBeanProvider(AdmittedGameplayTeardown.class));
+    ending.start();
     var socket = socket();
     ending.open(socket);
     var transition = UUID.randomUUID();
@@ -829,6 +830,9 @@ class AuthenticatedDirectTextSessionsTest {
       var closer = executor.submit(() -> ending.close(socket, CloseStatus.GOING_AWAY));
       assertThat(closing.await(5, TimeUnit.SECONDS)).isTrue();
       var stop = executor.submit(() -> ending.stop());
+      // Prove the stop caller actually entered the lifecycle before checking it is blocked.
+      for (int i = 0; i < 1000 && ending.isRunning(); i++) Thread.sleep(1);
+      assertThat(ending.isRunning()).isFalse();
       assertThatThrownBy(() -> stop.get(200, TimeUnit.MILLISECONDS))
           .isInstanceOf(java.util.concurrent.TimeoutException.class);
       release.countDown();
@@ -842,6 +846,61 @@ class AuthenticatedDirectTextSessionsTest {
     } finally {
       release.countDown();
       releaseTeardown.countDown();
+    }
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void lifecycleDeadlineIncludesBlockedTransportAndPreservesCloseOwner(boolean alreadyClosing)
+      throws Exception {
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    var beans = new StaticListableBeanFactory(Map.of("teardown", teardown));
+    var ending =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            java.time.Duration.ofMillis(300));
+    ending.start();
+    var socket = socket();
+    ending.open(socket);
+    var transition = UUID.randomUUID();
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(transition));
+    ending.require(socket).ordinaryAttempt = attempt;
+    var closing = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    org.mockito.Mockito.doAnswer(
+            ignored -> {
+              closing.countDown();
+              await(release);
+              return null;
+            })
+        .when(socket)
+        .close(any());
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      try {
+        var closer =
+            alreadyClosing
+                ? executor.submit(() -> ending.close(socket, CloseStatus.GOING_AWAY))
+                : null;
+        if (alreadyClosing) assertThat(closing.await(2, TimeUnit.SECONDS)).isTrue();
+        var stop = executor.submit(() -> ending.stop());
+        assertThat(closing.await(2, TimeUnit.SECONDS)).isTrue();
+        stop.get(2, TimeUnit.SECONDS);
+        assertThat(ending.isRunning()).isFalse();
+        assertThatThrownBy(() -> ending.require(socket)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> ending.open(socket("43")))
+            .isInstanceOf(IllegalStateException.class);
+        verify(teardown, org.mockito.Mockito.timeout(2_000).times(1)).end(transition);
+        // The destruction callback neither claims completion nor waits a second full budget.
+        ending.closeAll();
+        verify(teardown, org.mockito.Mockito.times(1)).end(transition);
+        release.countDown();
+        if (closer != null) closer.get(2, TimeUnit.SECONDS);
+        verify(teardown, org.mockito.Mockito.timeout(2_000).times(1)).end(transition);
+        verify(socket, org.mockito.Mockito.times(1)).close(any());
+      } finally {
+        release.countDown();
+      }
     }
   }
 
