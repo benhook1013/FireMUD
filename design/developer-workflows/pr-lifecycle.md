@@ -24,7 +24,7 @@ FireMUD's own PR rules. FireController's `firecontroller-reviews` skill covers h
 A PR is ready for the user's merge decision when:
 
 - FireController shows its reviews finished, with no finding, routed finding or review thread still open. Reviews closed from the start (Renovate, tiny docs-only PRs) count as finished; reviews stopped early don't, unless the user waived Hosted;
-- required CI is green on the exact head. A stacked PR may have no required checks, so confirm the relevant workflows really ran, and that the branch contains any workflow changes it relies on;
+- required CI is green on the exact head. A stacked PR may have no required checks, so confirm the relevant workflows really ran with the full tests (its `Full CI` status is green on its exact head, and the run it links to tested this PR's current base and head; [quick checks](./validation-and-runtime-proof.md#stacked-pr-quick-checks) never count), and that the branch contains any workflow changes it relies on;
 - the proof in [validation and runtime proof](./validation-and-runtime-proof.md) is complete.
 
 Check these before any merge or auto-merge the user asked for.

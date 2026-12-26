@@ -75,11 +75,19 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
   async function runPullRequest({entries, scopeClassifier = classifier, count = entries.length,
     response = {}, eventHead = head, eventBase = base, compareError = false,
     checkout = {sha: merge, parents: [{sha: base}, {sha: head}]},
-    expectCheckout = true, expectCompare = expectCheckout}) {
+    expectCheckout = true, expectCompare = expectCheckout,
+    baseRef = undefined, headRepo = undefined, labels = [], liveBaseRef = baseRef, pullError = false,
+    pullCalls = []}) {
     const outputs = {};
     const calls = [];
     const githubClient = {
-      rest: {repos: {
+      rest: {pulls: {
+        async get(options) {
+          pullCalls.push(options.pull_number);
+          if (pullError) throw new Error("pull lookup refused");
+          return {data: {base: {ref: liveBaseRef}, labels: labels.map(name => ({name}))}};
+        },
+      }, repos: {
         async getCommit(options) {
           calls.push(options);
           return {data: checkout};
@@ -96,14 +104,15 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
       }},
     };
     const eventContext = {eventName: "pull_request", repo, sha: merge,
-      payload: {pull_request: {number: 42, changed_files: count,
-        head: {sha: eventHead}, base: {sha: eventBase}}}};
+      payload: {repository: {full_name: "example/FireMUD"}, pull_request: {number: 42, changed_files: count,
+        head: {sha: eventHead, ...(headRepo ? {repo: {full_name: headRepo}} : {})},
+        base: {sha: eventBase, ...(baseRef ? {ref: baseRef} : {})}}}};
     await execute(name => {
       if (name === "node:fs") return {existsSync: () => true};
       assert.equal(name, expectedClassifierPath);
       return scopeClassifier;
     }, githubClient, eventContext,
-    {setOutput: (name, value) => outputs[name] = value, warning() {}});
+    {setOutput: (name, value) => outputs[name] = value, warning() {}, notice() {}});
     assert.deepEqual(calls, [
       ...(expectCheckout ? [{...repo, ref: merge}] : []),
       ...(expectCompare ? [{...repo, basehead: base + "..." + head, per_page: 100}] : []),
@@ -123,6 +132,49 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
   ]) {
     const outputs = await runPullRequest({entries: [{filename}]});
     assertModuleScope(outputs, runAll, lightweightOnly, expectedModules, expectedBootableModules);
+  }
+  // Stacked PRs: quick checks (compile only) unless full-ci is on the live PR,
+  // the live base moved, the lookup fails, or nothing compiles.
+  const javaFile = [{filename: "services/account-service/src/main/java/Example.java"}];
+  const stacked = {entries: javaFile, baseRef: "claude/parent", headRepo: "example/FireMUD"};
+  {
+    const pullCalls = [];
+    const outputs = await runPullRequest({...stacked, pullCalls});
+    assert.deepEqual(pullCalls, [42]);
+    assert.equal(outputs.quick_checks, "true");
+    assert.deepEqual(JSON.parse(outputs.quick_compile_modules), ["account-service"]);
+    assert.deepEqual(JSON.parse(outputs.affected_modules), []);
+    for (const name of ["module_check_matrix", "other_module_check_matrix", "account_module_check_matrix",
+      "game_session_module_check_matrix", "world_module_check_matrix"]) {
+      assert.deepEqual(JSON.parse(outputs[name]), [], `${name} must be empty on quick checks`);
+    }
+  }
+  for (const variant of [
+    {labels: ["full-ci"]},
+    {liveBaseRef: "develop"},
+    {pullError: true},
+    {headRepo: "fork/FireMUD"},
+    {baseRef: "develop"},
+    {baseRef: "main"},
+  ]) {
+    const outputs = await runPullRequest({...stacked, ...variant});
+    assert.equal(outputs.quick_checks, "false", JSON.stringify(variant));
+    assert.deepEqual(JSON.parse(outputs.quick_compile_modules), []);
+    assert.deepEqual(JSON.parse(outputs.affected_modules), ["account-service"], JSON.stringify(variant));
+    assert.equal(JSON.parse(outputs.account_module_check_matrix).length, 4);
+  }
+  {
+    const pullCalls = [];
+    await runPullRequest({...stacked, baseRef: "develop", pullCalls});
+    assert.deepEqual(pullCalls, [], "PRs into develop must not read the live PR for quick checks");
+    // A failed comparison falls back to the complete scope, which keeps every module test.
+    const fallback = await runPullRequest({...stacked, compareError: true});
+    assert.equal(fallback.quick_checks, "false", "a stacked PR without a verified scope must not get quick checks");
+    assert.deepEqual(JSON.parse(fallback.quick_compile_modules), []);
+    assert.deepEqual(JSON.parse(fallback.affected_modules), ALL_MODULES);
+    const docs = await runPullRequest({...stacked, entries: [{filename: "services/account-service/README.md"}]});
+    assert.equal(docs.quick_checks, "false");
+    assert.equal(docs.lightweight_only, "true");
   }
   const legacyClassifier = {
     ALL_MODULES: ALL_MODULES.filter(module => module !== "recovery-controller-service"),
@@ -1994,7 +2046,8 @@ require_equal(gate, ("env", "OTHER_MODULES_AFFECTED"),
 base_env = {name: "success" for name in gate["env"]}
 for name in ("DOCS_CHANGED", "FRONTEND_CHANGED", "PYTHON_CHANGED", "DESIGN_DOCS_CHANGED",
              "VALIDATION_PYTHON_CHANGED", "POSTGRES_RUNTIME_PROOF_CHANGED",
-             "ACCOUNT_MODULE_AFFECTED", "GAME_SESSION_MODULE_AFFECTED", "WORLD_MODULE_AFFECTED", "OTHER_MODULES_AFFECTED"):
+             "ACCOUNT_MODULE_AFFECTED", "GAME_SESSION_MODULE_AFFECTED", "WORLD_MODULE_AFFECTED", "OTHER_MODULES_AFFECTED",
+             "QUICK_CHECKS"):
     base_env[name] = "true"
 base_env["LIGHTWEIGHT_ONLY"] = "false"
 base_env["AFFECTED_MODULES"] = '["account-service","game-session-service","common-security"]'
@@ -2042,6 +2095,50 @@ gate_case({"OTHER_MODULES_AFFECTED": "false", "ACCOUNT_MODULE_AFFECTED": "false"
            "BUILD_AND_TEST_GAME_SESSION": "skipped", "ACCOUNT_COVERAGE_AGGREGATE": "skipped",
            "GAME_SESSION_COVERAGE_AGGREGATE": "skipped", "BUILD_AND_TEST_WORLD": "skipped",
            "WORLD_COVERAGE_AGGREGATE": "skipped"}, True)
+# Stacked PR quick checks: a compile replaces the module test shards, and the
+# compile result is required exactly when quick checks were selected.
+require_list_item(ci, ("jobs", "validation-gate", "needs"), "quick-compile", "ci workflow")
+require_equal(gate, ("env", "QUICK_CHECKS"), "${{ needs.changes.outputs.quick_checks }}", "ci workflow")
+require_equal(gate, ("env", "QUICK_COMPILE"), "${{ needs.quick-compile.result }}", "ci workflow")
+quick_only = {"OTHER_MODULES_AFFECTED": "false", "ACCOUNT_MODULE_AFFECTED": "false",
+              "GAME_SESSION_MODULE_AFFECTED": "false", "WORLD_MODULE_AFFECTED": "false",
+              "AFFECTED_MODULES": "[]",
+              "BUILD_AND_TEST": "skipped", "BUILD_AND_TEST_ACCOUNT": "skipped",
+              "BUILD_AND_TEST_GAME_SESSION": "skipped", "ACCOUNT_COVERAGE_AGGREGATE": "skipped",
+              "GAME_SESSION_COVERAGE_AGGREGATE": "skipped", "BUILD_AND_TEST_WORLD": "skipped",
+              "WORLD_COVERAGE_AGGREGATE": "skipped", "QUICK_CHECKS": "true", "QUICK_COMPILE": "success"}
+gate_case(quick_only, True)
+for outcome in ("failure", "cancelled", "skipped", "timed_out", ""):
+    gate_case({**quick_only, "QUICK_COMPILE": outcome}, False)
+gate_case({**quick_only, "QUICK_CHECKS": "false"}, False)
+gate_case({**quick_only, "QUICK_CHECKS": "false", "QUICK_COMPILE": "skipped"}, True)
+quick_job = ci["jobs"]["quick-compile"]
+require_equal(quick_job, ("needs",), ["changes"], "ci workflow")
+require_equal(quick_job, ("permissions",), {"contents": "read"}, "ci workflow")
+require_equal(quick_job, ("if",), "${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.quick_checks == 'true' }}", "ci workflow")
+compile_steps = [step for step in quick_job["steps"] if step.get("name") == "Compile affected modules"]
+if len(compile_steps) != 1:
+    raise SystemExit("Quick compile must have one Compile affected modules step")
+for required in (':testClasses"', ':integrationTestClasses"', ':crossServiceTestClasses"',
+                 'src/test/java/integration', 'src/test/java/crossservice', ':load-testing:gatlingClasses"'):
+    if required not in compile_steps[0]["run"]:
+        raise SystemExit(f"Quick compile must compile every test suite: missing {required}")
+# Gates for one PR head take turns, so the Full CI check and write never interleave.
+require_equal(ci["jobs"]["validation-gate"], ("concurrency",), {
+    "group": "${{ github.event_name == 'pull_request' && format('full-ci-status-{0}', github.event.pull_request.head.sha) || format('validation-gate-{0}', github.run_id) }}",
+    "cancel-in-progress": "false",
+    "queue": "max",
+}, "ci workflow")
+status_steps = [step for step in ci["jobs"]["validation-gate"]["steps"] if step.get("name") == "Publish full-checks status"]
+if len(status_steps) != 1 or ci["jobs"]["validation-gate"]["steps"][-1] is not status_steps[0]:
+    raise SystemExit("Validation Gate must end by publishing the Full CI status")
+status_script = status_steps[0]["with"]["script"]
+for required in ('const state = cancelled ? "error" : quick ? "pending" : (passed ? "success" : "failure");', 'context: "Full CI"',
+                 "sha: pr.head.sha", "github.rest.pulls.get(", "listCommitStatusesForRef("):
+    if required not in status_script:
+        raise SystemExit(f"Full CI status must keep {required}")
+require_equal(status_steps[0], ("env", "ENFORCE_OUTCOME"), "${{ steps.enforce.outcome }}", "ci workflow")
+require_equal(status_steps[0], ("env", "JOB_STATUS"), "${{ job.status }}", "ci workflow")
 require_equal(
     gate_enforcement_steps[0],
     ("env", "POSTGRES_RUNTIME_PROOF_CHANGED"),
@@ -2540,4 +2637,116 @@ for event in ("push", "pull_request"):
         )
 PY
 
+
+# Full CI publisher: only the newest run for the PR's live head and base
+# branch writes; anything it cannot verify leaves the status unchanged.
+node - "$CI_WORKFLOW" <<'JS_FULL_CI'
+const assert = require("node:assert/strict");
+const {execFileSync} = require("node:child_process");
+const workflow = JSON.parse(execFileSync("python3", ["-c",
+  "import json,sys,yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1]))))",
+  process.argv[2]], {encoding: "utf8"}));
+const step = workflow.jobs["validation-gate"].steps.find(s => s.name === "Publish full-checks status");
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const publish = new AsyncFunction("github", "context", "core", "process", step.with.script);
+const head = "a".repeat(40);
+const url = "https://github.com/example/FireMUD/actions/runs/";
+async function run({runId = 200, attempt = "1", live = {}, statuses = [], pages = [statuses], pullError = false, statusError = false,
+    reads = [], quick = "false", base = "claude/parent", jobStatus = "success"} = {}) {
+  const written = [];
+  const github = {rest: {
+    pulls: {async get() {
+      if (pullError) throw new Error("refused");
+      return {data: {state: "open", head: {sha: head, repo: {full_name: "example/FireMUD"}}, base: {ref: base}, ...live}};
+    }},
+    repos: {
+      async listCommitStatusesForRef({page, per_page}) {
+        reads.push(page);
+        assert.equal(per_page, 100);
+        if (statusError) throw new Error("refused");
+        return {data: page <= pages.length ? pages[page - 1] : []};
+      },
+      async createCommitStatus(options) { written.push(options); },
+    },
+  }};
+  const context = {repo: {owner: "example", repo: "FireMUD"}, serverUrl: "https://github.com", runId, sha: "d".repeat(40),
+    payload: {repository: {full_name: "example/FireMUD"},
+      pull_request: {number: 42, head: {sha: head}, base: {ref: base}}}};
+  const env = {QUICK_CHECKS: quick, ENFORCE_OUTCOME: "success", GITHUB_RUN_ATTEMPT: attempt, JOB_STATUS: jobStatus};
+  await publish(github, context, {notice() {}}, {env});
+  return written;
+}
+const status = (run, attempt) => ({context: "Full CI", target_url: `${url}${run}${attempt ? `/attempts/${attempt}` : ""}`});
+const other = count => Array.from({length: count}, (_, i) => ({context: `check ${i}`, target_url: `${url}999`}));
+(async () => {
+  // A valid new result writes, naming its run and attempt.
+  let written = await run();
+  assert.equal(written.length, 1);
+  assert.equal(written[0].state, "success");
+  assert.equal(written[0].sha, head);
+  assert.equal(written[0].target_url, `${url}200/attempts/1`);
+  assert.equal((await run({statuses: [status(150)]})).length, 1, "a newer run replaces an older result");
+  assert.equal((await run({attempt: "2", statuses: [status(200, 1)]})).length, 1, "a later attempt replaces its own earlier one");
+  // An old run or attempt finishing after a newer one leaves the newer result.
+  assert.equal((await run({statuses: [status(250, 1)]})).length, 0);
+  assert.equal((await run({attempt: "1", statuses: [status(200, 2)]})).length, 0);
+  // A stale base branch, a moved head or a closed PR writes nothing.
+  assert.equal((await run({live: {base: {ref: "develop"}}})).length, 0);
+  assert.equal((await run({live: {head: {sha: "b".repeat(40), repo: {full_name: "example/FireMUD"}}}})).length, 0);
+  assert.equal((await run({live: {state: "closed"}})).length, 0);
+  // Unknown metadata writes nothing.
+  assert.equal((await run({pullError: true})).length, 0);
+  assert.equal((await run({attempt: ""})).length, 0);
+  assert.equal((await run({statuses: [{context: "Full CI", target_url: "https://example.invalid/x"}]})).length, 0);
+  // Statuses are read page by page, stopping at the first Full CI status.
+  let reads = [];
+  assert.equal((await run({pages: [[status(150), ...other(99)], [status(250)]], reads})).length, 1);
+  assert.deepEqual(reads, [1]);
+  reads = [];
+  assert.equal((await run({pages: [other(100), [status(250, 1)]], reads})).length, 0, "a newer run on page 2 is kept");
+  assert.deepEqual(reads, [1, 2]);
+  assert.equal((await run({pages: [other(100), [status(200, 2)]]})).length, 0, "a later attempt on page 2 is kept");
+  assert.equal((await run({pages: [other(100), [...other(5), status(150)]]})).length, 1, "an older run on page 2 is replaced");
+  assert.equal((await run({pages: [other(100), other(30)]})).length, 1, "a short last page proves there is none");
+  assert.equal((await run({pages: [other(100)]})).length, 1, "an empty page after a full one proves there is none");
+  // An error, a malformed page or reaching the page limit writes nothing.
+  assert.equal((await run({statusError: true})).length, 0);
+  assert.equal((await run({pages: [{}]})).length, 0);
+  assert.equal((await run({pages: [other(100), null]})).length, 0);
+  assert.equal((await run({pages: [other(101)]})).length, 0);
+  reads = [];
+  assert.equal((await run({pages: Array.from({length: 12}, () => other(100)), reads})).length, 0);
+  assert.equal(reads.length, 10, "stops at the page limit");
+  // A cancelled run says so, and never over a later run's result.
+  written = await run({jobStatus: "cancelled", quick: "true"});
+  assert.equal(written[0].state, "error");
+  assert.ok(written[0].description.startsWith("Full checks were cancelled, rerun them: merge "), written[0].description);
+  assert.equal((await run({jobStatus: "cancelled", statuses: [status(250, 1)]})).length, 0);
+  // A cancelled run leaves a finished result for the same merge in place; a real failure replaces it.
+  const merged = `merge ${"d".repeat(40)} (#42 into claude/parent)`;
+  const earlier = (state, text) => ({...status(150), state, description: `Full checks passed on ${text}`});
+  assert.equal((await run({jobStatus: "cancelled", statuses: [earlier("success", merged)]})).length, 0);
+  assert.equal((await run({jobStatus: "cancelled", statuses: [earlier("failure", merged)]})).length, 0);
+  written = await run({jobStatus: "cancelled", statuses: [earlier("pending", merged)]});
+  assert.equal(written[0].state, "error", "a pending result is not finished");
+  written = await run({jobStatus: "cancelled", statuses: [earlier("success", `merge ${"e".repeat(40)} (#42 into claude/parent)`)]});
+  assert.equal(written[0].state, "error", "another merge's result is replaced");
+  const failed = await (async () => {
+    const github = {rest: {pulls: {async get() { return {data: {state: "open", head: {sha: head, repo: {full_name: "example/FireMUD"}}, base: {ref: "claude/parent"}}}; }},
+      repos: {async listCommitStatusesForRef() { return {data: [earlier("success", merged)]}; }, async createCommitStatus(o) { failed.push(o); }}}};
+    const failed = [];
+    const context = {repo: {owner: "example", repo: "FireMUD"}, serverUrl: "https://github.com", runId: 200, sha: "d".repeat(40),
+      payload: {repository: {full_name: "example/FireMUD"}, pull_request: {number: 42, head: {sha: head}, base: {ref: "claude/parent"}}}};
+    await publish(github, context, {notice() {}}, {env: {QUICK_CHECKS: "false", ENFORCE_OUTCOME: "failure", GITHUB_RUN_ATTEMPT: "1", JOB_STATUS: "failure"}});
+    return failed;
+  })();
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0].state, "failure", "a real failure after an earlier success still shows");
+  // The description names the test merge, the PR and its base, within GitHub's 140 characters.
+  written = await run();
+  assert.equal(written[0].description, `Full checks passed on merge ${"d".repeat(40)} (#42 into claude/parent)`);
+  written = await run({base: `claude/${"x".repeat(200)}`});
+  assert.ok(written[0].description.length <= 140 && written[0].description.endsWith(")"), written[0].description);
+})().catch(error => { console.error(error); process.exit(1); });
+JS_FULL_CI
 echo "CI lightweight scope contract passed"

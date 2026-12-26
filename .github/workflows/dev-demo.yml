@@ -231,6 +231,22 @@ jobs:
           echo "DEV_DEMO_STAGE=wait-for-images" >> "$GITHUB_ENV"
           bash ./dev-tools/hosted/shared/wait-for-runtime-images.sh "${{ needs.dev-demo-plan.outputs.image_tag }}"
 
+      # A rerun can finish a superseded commit's image set while its deploy is
+      # still waiting here, so only develop's live head may replace dev-demo.
+      - name: Require develop head as dev-demo target
+        if: ${{ steps.cluster-access.outputs.available == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.dev-demo-plan.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          echo "DEV_DEMO_STAGE=target-head" >> "$GITHUB_ENV"
+          current="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/develop" --jq '.object.sha')"
+          if [[ "$current" != "$HEAD_SHA" ]]; then
+            echo "::error title=Superseded dev-demo target::${HEAD_SHA} is no longer the head of develop (${current}); the newer run deploys instead." >&2
+            exit 1
+          fi
+
       - name: Reset dev-demo namespace for clean deploy
         if: ${{ steps.cluster-access.outputs.available == 'true' && steps.v2-migration-mode.outputs.activation != 'true' }}
         env:

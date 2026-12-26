@@ -13,6 +13,7 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).with_name("installed-smoke")))
 import kind_entity_actor_cleanup as cleanup
+import stage_catalog_observers as observers
 
 
 def sample():
@@ -394,6 +395,32 @@ class Retirement(unittest.TestCase):
                         "has_function_privilege(r.oid,p.oid,'EXECUTE')"):
             self.assertIn(snippet, cleanup._EFFECTIVE)
         self.assertNotIn("SCHEMA public", cleanup._FENCE)
+
+    def test_the_fence_takes_back_exactly_what_the_writer_was_given(self):
+        statements = []
+
+        def psql(_database, sql):
+            statements.append(sql)
+            return "0" if "FOR UPDATE" in sql else "t"
+
+        with tempfile.TemporaryDirectory() as directory:
+            observers.provision_entity_actor_writer(psql, Path(directory))
+
+        def rights(sql, verb, preposition):
+            found = set()
+            for privileges, objects in re.findall(
+                    rf"\b{verb} ([A-Z][^;]*?) ON ([^;]*?) {preposition} {cleanup.ROLE};", " ".join(sql.split())):
+                kind, _, rest = objects.partition(" ")
+                kind, names = (kind, rest) if kind in {"SEQUENCE", "SCHEMA", "DATABASE"} else ("TABLE", objects)
+                found |= {(privilege.strip(), kind, name.strip()) for name in names.split(",")
+                          for privilege in re.split(r",(?![^(]*\))", privileges)}
+            return found
+
+        given = rights(statements[0], "GRANT", "TO")
+        self.assertEqual(rights(cleanup._FENCE, "REVOKE", "FROM"), given)
+        # V1028's trigger on the assignment table reads this one with the writer's own rights.
+        self.assertIn(("SELECT (assignment_uuid)", "TABLE",
+                       "entity_management_service.entity_ordinary_dev_assignment_refusals"), given)
 
 
 if __name__ == "__main__":
