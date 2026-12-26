@@ -328,10 +328,23 @@ jobs:
               ["pending", "in_progress", "queued"].includes(result)
             );
 
+            // In the source workflow Quick Compile runs only with verified stacked
+            // quick_checks=true. Full or no-module validation skips that job.
+            // Require successful compilation and the skipped test/coverage lanes,
+            // not just the presence of a quick-compile job in the inventory.
+            const quickChecksPassed = quickCompileJobs.length === 1 &&
+              quickCompileJobs[0].conclusion === "success" &&
+              detector === "success" && gateJob.conclusion === "success" &&
+              !["main", "develop"].includes(expectedBaseRef) &&
+              matrix.every(entry => entry.job.conclusion === "skipped") &&
+              [...aggregates.values()].every(job => job.conclusion === "skipped");
+
             const headline = failedChecks.length > 0
               ? "❌ One or more validation checks failed"
               : pendingChecks.length > 0
               ? "⏳ Validation checks are still running"
+              : quickChecksPassed
+              ? "✅ Quick checks passed (module tests not run; full CI still required)"
               : "✅ All validation checks passed";
 
             const publication = {

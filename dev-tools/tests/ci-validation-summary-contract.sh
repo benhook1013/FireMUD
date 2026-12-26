@@ -89,6 +89,9 @@ const pr = {
 };
 const row = (name, id) => ({ id, name, run_id: 70, run_attempt: 1, head_sha: head, status: 'completed', conclusion: 'success', steps: [{ name: 'Harden runner', status: 'completed', conclusion: 'success' }] });
 const jobs = payload.names.filter(name => !name.includes('${{') && name !== 'World Coverage Aggregate').map((name, i) => row(name, i + 1));
+// Full validation never selects the quick compile job.
+jobs.find(job => job.name === 'Quick Compile (stacked PR)').conclusion = 'skipped';
+jobs.find(job => job.name === 'Quick Compile (stacked PR)').steps = [];
 jobs.find(job => job.name === 'Validation Gate').steps.push({
   name: 'Declare dev tool contract split', status: 'completed', conclusion: 'success',
 }, {
@@ -110,7 +113,7 @@ const comments = [
   botComment(3, '### Validation Summary\nnew bot summary', '2026-01-02T00:00:00Z'),
 ];
 function harness(config = {}) {
-  const calls = { jobs: [], comments: [], updates: [], creates: [], deletes: [], pulls: 0, runs: 0 };
+  const calls = { jobs: [], comments: [], updates: [], creates: [], deletes: [], summary: [], pulls: 0, runs: 0 };
   const sourceRun = config.source || clone(source);
   const context = { repo: { owner: 'example', repo: 'firemud' }, payload: { workflow_run: sourceRun } };
   const github = { rest: {
@@ -149,7 +152,7 @@ function harness(config = {}) {
       deleteComment: async request => { calls.deletes.push(request); if (config.deleteStatus) throw { status: config.deleteStatus }; },
     },
   } };
-  const core = { info() {}, summary: { addRaw() { return this; }, addList() { return this; }, async write() {} } };
+  const core = { info() {}, summary: { addRaw(headline) { calls.summary.push(headline); return this; }, addList() { return this; }, async write() {} } };
   return { calls, run: () => execute(github, context, core) };
 }
 const writes = calls => calls.creates.length + calls.updates.length + calls.deletes.length;
@@ -442,6 +445,43 @@ async function noWrites(config, reject = false) {
   const allGroupsSkipped = [...clone(skipped), groupPlaceholder('account-service', 202), groupPlaceholder('game-session-service', 203)];
   const groupedSkippedRun = harness({ jobs: allGroupsSkipped }); await groupedSkippedRun.run();
   assert.equal(groupedSkippedRun.calls.creates.length, 1);
+  // A genuine quick lane has successful compilation, all test groups skipped,
+  // and a successful gate on a stacked comparison. A no-module full run has
+  // the same skipped test groups but skips compilation too.
+  assert.match(groupedSkippedRun.calls.creates[0].body, /All validation checks passed/);
+  const quickSource = clone(source);
+  const quickPr = clone(pr);
+  quickSource.pull_requests[0].base.ref = quickPr.base.ref = 'stack-parent';
+  const quickJobs = [...clone(allGroupsSkipped), groupPlaceholder('world-management-service', 2031),
+    {...row('World Coverage Aggregate', 2032), conclusion: 'skipped', steps: []}];
+  const quickCompile = quickJobs.find(job => job.name === 'Quick Compile (stacked PR)');
+  quickCompile.conclusion = 'success';
+  quickCompile.steps = [{name: 'Compile affected modules', conclusion: 'success'}];
+  const quickRun = harness({source: quickSource, pr: quickPr, jobs: quickJobs}); await quickRun.run();
+  const quickBody = quickRun.calls.creates[0].body;
+  assert.match(quickBody, /Quick checks passed \(module tests not run; full CI still required\)/);
+  assert.doesNotMatch(quickBody, /All validation checks passed/);
+  assert.deepEqual(quickRun.calls.summary, ['✅ Quick checks passed (module tests not run; full CI still required)']);
+  assert.match(quickBody, /Service build\/test matrix: `skipped`/);
+  for (const [name, conclusion] of [
+    ['Quick Compile (stacked PR)', 'failure'], ['Quick Compile (stacked PR)', 'cancelled'],
+    ['Quick Compile (stacked PR)', 'timed_out'], ['Validation Gate', 'failure'],
+    ['Dev Tool Contract Checks', 'failure'],
+  ]) {
+    const failingQuick = clone(quickJobs);
+    failingQuick.find(job => job.name === name).conclusion = conclusion;
+    const result = harness({source: quickSource, pr: quickPr, jobs: failingQuick}); await result.run();
+    assert.match(result.calls.creates[0].body, /One or more validation checks failed/);
+    assert.doesNotMatch(result.calls.creates[0].body, /Quick checks passed/);
+  }
+  const stackedNoModules = clone(quickJobs);
+  stackedNoModules.find(job => job.name === 'Quick Compile (stacked PR)').conclusion = 'skipped';
+  const noModules = harness({source: quickSource, pr: quickPr, jobs: stackedNoModules}); await noModules.run();
+  assert.match(noModules.calls.creates[0].body, /All validation checks passed/);
+  assert.doesNotMatch(noModules.calls.creates[0].body, /Quick checks passed/);
+  const stackedFull = harness({source: quickSource, pr: quickPr, jobs: clone(jobs)}); await stackedFull.run();
+  assert.match(stackedFull.calls.creates[0].body, /All validation checks passed/);
+  assert.doesNotMatch(stackedFull.calls.creates[0].body, /Quick checks passed/);
   // A selected group's real rows may coexist with skipped sibling groups.
   const accountOnly = clone(jobs).filter(job => !job.name.startsWith('Build and Test (game-session-service') && job.name !== 'Build and Test (common-security / full)');
   accountOnly.find(job => job.name === 'Game Session Coverage Aggregate').conclusion = 'skipped';
