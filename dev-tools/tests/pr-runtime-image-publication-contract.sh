@@ -946,6 +946,7 @@ elif kind == "docker":
         image = f"ghcr.io/benhook1013/{service}:{merge}"
         assert args == [
             "build", "--build-context", f"repo_root={root}", "--build-arg", f"BASE_IMAGE={base_image}",
+            "--label", f"net.firedevops.firemud.play.source={merge}",
             "--file", str(root / "services" / service / "Dockerfile"), "--tag", image,
             str(root / "services" / service / "build/libs"),
         ], args

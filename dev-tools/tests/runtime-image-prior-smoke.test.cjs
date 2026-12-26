@@ -15,24 +15,20 @@ const head = 'a'.repeat(40);
 const base = 'b'.repeat(40);
 const merge = 'c'.repeat(40);
 const title = `Build Runtime Images pr-17 base-${base} head-${head} merge-${merge} mode-required`;
-const required = (transport) => `PR Full-Stack Smoke (runtime-required=true, ${transport})`;
+const required = 'PR Full-Stack Smoke (runtime-required=true)';
 // GitHub keeps this unevaluated name when the Smoke job is skipped.
-const unevaluated = 'PR Full-Stack Smoke (runtime-required=${{ needs.image-meta.outputs.runtime_smoke_required }}, ${{ matrix.transport }})';
+const unevaluated = 'PR Full-Stack Smoke (runtime-required=${{ needs.image-meta.outputs.runtime_smoke_required }})';
 
 const run = (id, conclusion) => ({
   id, run_attempt: 1, conclusion, status: 'completed', display_title: title,
   path: '.github/workflows/runtime-images.yml', repository: { full_name: 'example/game' },
 });
-const smoke = (id, transport, conclusion, at, marker = conclusion === 'failure' ? 'success' : 'skipped') => ({
-  id: id * 10 + (transport === 'telnet' ? 1 : 2), run_id: id, name: required(transport), status: 'completed', conclusion,
-  steps: [
-    // continue-on-error makes the API report this step as successful either way.
-    { name: 'Run credential-free full-stack smoke', status: 'completed', conclusion: 'success', completed_at: at },
-    { name: 'Record failed installed PR Smoke', status: 'completed', conclusion: marker },
-  ],
+const smoke = (id, conclusion, at, step = conclusion) => ({
+  id: id * 10, run_id: id, name: required, status: 'completed', conclusion,
+  steps: [{ name: 'Run credential-free full-stack smoke', status: 'completed', conclusion: step, completed_at: at }],
 });
-const failedSmoke = (id, at) => [smoke(id, 'telnet', 'success', at), smoke(id, 'websocket', 'failure', at)];
-const passedSmoke = (id, at) => [smoke(id, 'telnet', 'success', at), smoke(id, 'websocket', 'success', at)];
+const failedSmoke = (id, at) => [smoke(id, 'failure', at)];
+const passedSmoke = (id, at) => [smoke(id, 'success', at)];
 const skippedSmoke = (id) => [{ id: id * 10, run_id: id, name: unevaluated, status: 'completed', conclusion: 'skipped', steps: [] }];
 
 async function evaluate(runs, jobs) {
@@ -77,19 +73,11 @@ test('a later pass wins over an earlier failure', async () => {
   assert.equal(got.failedRun, undefined);
 });
 
-test('the last transport to finish dates a run', async () => {
-  const got = await evaluate([run(1, 'failure'), run(3, 'success')], {
-    1: failedSmoke(1, '2026-12-23T01:10:00Z'),
-    3: [smoke(3, 'telnet', 'success', '2026-12-23T01:05:00Z'), smoke(3, 'websocket', 'success', '2026-12-23T01:20:00Z')],
-  });
-  assert.equal(got.failedRun, undefined);
-});
-
-test('one passed transport beside an unfinished one is not a verdict', async () => {
+test('a job that failed outside its Smoke step is not a verdict', async () => {
   const at = '2026-12-23T01:30:00Z';
-  for (const other of [smoke(5, 'websocket', 'cancelled', at), smoke(5, 'websocket', 'failure', at, 'skipped')]) {
+  for (const step of ['success', 'skipped']) {
     const got = await evaluate([run(1, 'failure'), run(5, 'failure')], {
-      1: failedSmoke(1, '2026-12-23T01:19:00Z'), 5: [smoke(5, 'telnet', 'success', at), other],
+      1: failedSmoke(1, '2026-12-23T01:19:00Z'), 5: [smoke(5, 'failure', at, step)],
     });
     assert.equal(got.failedRun, undefined);
     assert.match(got.info.join('\n'), /Not reusing an earlier Smoke verdict \(run 5 /);
@@ -97,8 +85,8 @@ test('one passed transport beside an unfinished one is not a verdict', async () 
 });
 
 test('a Smoke that ran under another name gives up and says why', async () => {
-  const other = [{ ...smoke(4, 'telnet', 'success', '2026-12-23T01:30:00Z'), name: 'PR Full-Stack Smoke (runtime-required=false, build-only)' }];
+  const other = [{ ...smoke(4, 'success', '2026-12-23T01:30:00Z'), name: 'PR Full-Stack Smoke (runtime-required=false)' }];
   const got = await evaluate([run(1, 'failure'), run(4, 'success')], { 1: failedSmoke(1, '2026-12-23T01:19:00Z'), 4: other });
   assert.equal(got.failedRun, undefined);
-  assert.match(got.info.join('\n'), /Not reusing an earlier Smoke verdict \(run 4 ran PR Full-Stack Smoke \(runtime-required=false, build-only\)\)/);
+  assert.match(got.info.join('\n'), /Not reusing an earlier Smoke verdict \(run 4 ran PR Full-Stack Smoke \(runtime-required=false\)\)/);
 });

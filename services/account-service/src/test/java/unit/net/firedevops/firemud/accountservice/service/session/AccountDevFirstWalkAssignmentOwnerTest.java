@@ -11,6 +11,8 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
@@ -85,6 +87,38 @@ class AccountDevFirstWalkAssignmentOwnerTest {
   }
 
   @Test
+  void aStoredOrderKeepsItsName() throws Exception {
+    retain(order(Outcome.HELD, Long.MAX_VALUE));
+    asOperator(() -> {
+      for (String other : List.of("Bryn", "ash")) {
+        assertThatThrownBy(() -> owner.prepare(operation, player, other))
+            .isInstanceOf(IllegalStateException.class);
+      }
+    });
+  }
+
+  @Test
+  void aNameIsOneWordThatOthersCanTypeAndSee() {
+    assertThat(List.of("Ash", "bo", "McBryn", "A".repeat(20)))
+        .allMatch(AccountDevFirstWalkAssignmentOwner::validName);
+    assertThat(
+            Arrays.asList(
+                null,
+                "",
+                "A",
+                "A".repeat(21),
+                "First Walker",
+                "Ash\n",
+                "Ash2",
+                "O'Neil",
+                "\u0410sh",
+                "Me",
+                "ALL",
+                "you"))
+        .noneMatch(AccountDevFirstWalkAssignmentOwner::validName);
+  }
+
+  @Test
   void theCreatorCannotReceiveTheCharacter() throws Exception {
     when(operator.findFirstWalkAssignment(operation)).thenReturn(Optional.empty());
     asOperator(() ->
@@ -128,11 +162,7 @@ class AccountDevFirstWalkAssignmentOwnerTest {
       for (int attempt = 0; attempt < 2; attempt++) {
         assertThat(
                 runner.assignPreseeded(
-                    operation,
-                    player,
-                    AccountDevFirstWalkAssignmentOwner.CHOICE,
-                    "creator@example.invalid",
-                    "test-secret"))
+                    operation, player, "Ash", "creator@example.invalid", "test-secret"))
             .isEqualTo(held);
       }
     });
@@ -144,7 +174,7 @@ class AccountDevFirstWalkAssignmentOwnerTest {
   }
 
   private AccountDevFirstWalkAssignmentOwner.Prepared prepare(UUID receiver) {
-    return owner.prepare(operation, receiver, AccountDevFirstWalkAssignmentOwner.CHOICE);
+    return owner.prepare(operation, receiver, "Ash");
   }
 
   private void retain(Result order) {
@@ -179,7 +209,7 @@ class AccountDevFirstWalkAssignmentOwnerTest {
                     PreseededActorAssignmentCorePayload.newBuilder()
                         .setActorKind(
                             CanonicalGameplayRosterActorKind.CANONICAL_ROSTER_ACTOR_KIND_PLAYER)
-                        .setDisplayName(AccountDevFirstWalkAssignmentOwner.DISPLAY))
+                        .setDisplayName("Ash"))
                 .build());
     var original = birth.request().action();
     var action =

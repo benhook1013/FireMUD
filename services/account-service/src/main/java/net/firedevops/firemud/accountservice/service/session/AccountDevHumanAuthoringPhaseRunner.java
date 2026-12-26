@@ -303,10 +303,10 @@ final class AccountDevHumanAuthoringPhaseRunner {
    * never renewed: once it expires, Entity first confirms or permanently refuses it.
    */
   PreseededAssignmentOperationCodec.Result assignPreseeded(
-      UUID operation, UUID player, String choice, String email, String secret) {
+      UUID operation, UUID player, String name, String email, String secret) {
     AccountDevOperatorInvocation.requireCurrent();
     if (assignment == null) throw unavailable();
-    var prepared = assignment.settleExpired(assignment.prepare(operation, player, choice));
+    var prepared = assignment.settleExpired(assignment.prepare(operation, player, name));
     var signIn =
         new AccountControlUiIssuanceService.Request(
             UUID.randomUUID(), email, secret, prepared.action().tenantId(), UUID.randomUUID());

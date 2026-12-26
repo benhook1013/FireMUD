@@ -40,6 +40,7 @@ import first_walk_proof as proof
 import first_walk_registration as registrations
 import first_walk_release as releases
 import first_walk_signer as signers
+import first_walk_smoke as smoke
 import first_walk_state as state
 import first_walk_terms as creator_terms
 import first_walk_wire as wire
@@ -383,7 +384,7 @@ class OverlayTest(unittest.TestCase):
         self.images = {name: f"docker.io/library/x@{SHA}" for name in (*layout.SERVICES, *layout.BACKING)}
 
     def test_everything_is_off_pinned_and_keeps_its_own_keys(self):
-        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images))
+        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images, 1001))
         self.assertEqual({row["spec"]["replicas"] for row in rows.values()}, {0})
         used = set().union(*(keyring.secret_references(row) for row in rows.values()))
         self.assertEqual(used, (keyring.SECRET_OWNERS.keys() | keyring.PUBLIC_SECRETS)
@@ -426,10 +427,18 @@ class OverlayTest(unittest.TestCase):
         }
         for message, objects in cases.items():
             with self.subTest(message=message), self.assertRaisesRegex(RuntimeError, message):
-                manifests.pinned_overlay(objects, self.images)
+                manifests.pinned_overlay(objects, self.images, 1001)
+
+    def test_only_game_session_runs_as_the_folder_owner(self):
+        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images, 1001))
+        users = {name: row["spec"]["template"]["spec"]["containers"][0].get("securityContext", {}).get("runAsUser")
+                 for name, row in rows.items() if name in layout.SERVICES}
+        self.assertEqual(users, {**dict.fromkeys(layout.SERVICES, 1000), layout.GAME_SESSION: 1001})
+        with self.assertRaisesRegex(RuntimeError, "root"):
+            manifests.pinned_overlay(self.objects, self.images, 0)
 
     def test_migration_pods_reuse_the_final_volumes_without_a_network_database(self):
-        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images))
+        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images, 1001))
         _, objects = migration.migration_objects(rows, shared_keys(), base_config(), "driver@" + SHA)
         pods = {row["metadata"]["name"]: row["spec"] for row in objects if row["kind"] == "Pod"}
         self.assertEqual(set(pods), {"postgres", "redis-coord"})
@@ -1337,8 +1346,8 @@ class FakeServiceOperators(FakeOperators):
         self.browser_open = True
         return self._event("open browser", {"open": True, "fence": 4, "quarantineUntil": 1})
 
-    def assign_character(self, person, account):
-        assert account == {"player": E, "second-player": A}[person]
+    def assign_character(self, person, account, name):
+        assert (account, name) == {"player": (E, "Ash"), "second-player": (A, "Bryn")}[person]
         if self.refuse_players:
             self.refuse_players = False
             raise owners.PlayerNotEligible("not joined")
@@ -1413,7 +1422,7 @@ class InstallOrderTest(unittest.TestCase):
             (manifests, "deployments", lambda _objects: {layout.GAME_SESSION: {}}),
             (installer, "SignerLifecycle", lambda *_a, **_k: SimpleNamespace(
                 establish=lambda: events.append("signer") or {"signer": "ACTIVE"})),
-            (manifests, "pinned_overlay", lambda objects, _images: objects),
+            (manifests, "pinned_overlay", lambda objects, _images, _owner: objects),
             (migration, "run_migration", migrate), (migration, "storage_pins", lambda _c: {}),
             (migration, "require_verified", lambda *_: None),
             (migration, "create_databases", create_databases), (migration, "require_databases", require_databases),
@@ -1473,7 +1482,7 @@ class InstallOrderTest(unittest.TestCase):
             (self.folder / name).write_text(content)
         chosen = argparse.Namespace(service=False, **{
             "accept_creator_terms": True, "new_launch": False, "creator_terms": self.folder / "operator-terms.json",
-            "creator_terms_document": self.folder / "operator-terms.txt", **options})
+            "creator_terms_document": self.folder / "operator-terms.txt", "characters": ["Ash", "Bryn"], **options})
         self.tool = installer.FirstWalkInstall(self.folder, chosen, sleep=self.sleeps.append, out=lambda _line: None)
         self.tool.keys = shared_keys()
         with patch.object(installer.FirstWalkInstall, "bind", lambda tool: self.bind(tool)):
@@ -1693,7 +1702,7 @@ class InstallOrderTest(unittest.TestCase):
         self.assertEqual(shown, [b"Your terms."])
         self.assertNotIn("accept terms", self.events)
         self.events.clear()
-        self.run_tool(creator_terms=None, creator_terms_document=None)
+        self.run_tool(creator_terms=None, creator_terms_document=None, characters=None)
         self.assertEqual(self.events, FULL_ORDER[FULL_ORDER.index("read terms"):])
 
     def test_a_tenant_can_never_be_discarded(self):
@@ -1934,6 +1943,47 @@ class InstallRefusalTest(unittest.TestCase):
             answers["status"] = " M file"
             with self.assertRaisesRegex(RuntimeError, "uncommitted"):
                 tool.step_images()
+
+
+class SmokeTest(unittest.TestCase):
+    def main(self, environment, install):
+        folder, lines = private_temporary(self), []
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(smoke.SmokeInstall, "install", install),
+            patch.object(smoke, "StepClock", lambda: lines.append),
+        ):
+            return smoke.main(["--folder", str(folder), "--kind", "/kind"]), folder, lines
+
+    def test_it_accepts_test_terms_only_in_ci(self):
+        def install(tool):
+            options = tool.options
+            creator_terms.validate(options.creator_terms.read_bytes(), options.creator_terms_document.read_bytes())
+            self.assertTrue(options.accept_creator_terms)
+            installer.character_names(options.characters)
+            self.assertIsNone(options.release)
+            tool.journal.finish("walk", {"sessions": []})
+
+        with self.assertRaisesRegex(RuntimeError, "only in CI"):
+            self.main({}, install)
+        self.assertEqual(self.main({"GITHUB_ACTIONS": "true"}, install)[0], 0)
+
+    def test_a_failure_shows_classes_but_no_message(self):
+        log = ("2026-12-26T13:49:48.048Z  WARN 1 --- [game-session-service] [main] n.f.f.g.Driver : secret-1\n"
+               "java.lang.IllegalStateException: secret-2\n\tat x.Y\nCaused by: io.grpc.StatusRuntimeException: secret-3\n")
+
+        def install(tool):
+            tool.cluster = SimpleNamespace(read=lambda *args, **_: log if args[0] == "logs" else json.dumps({"items": [{
+                "metadata": {"name": "pod"}, "status": {"containerStatuses": [
+                    {"ready": False, "restartCount": 1, "state": {"running": {}}}]}}]}))
+            raise RuntimeError("Timed out")
+
+        result, _, lines = self.main({"GITHUB_ACTIONS": "true"}, install)
+        self.assertEqual((result, lines[0]), (1, "Smoke failed: Timed out"))
+        self.assertEqual(len(lines), 1 + len(layout.BACKING) + len(layout.SERVICES))
+        for name in ("n.f.f.g.Driver", "java.lang.IllegalStateException", "io.grpc.StatusRuntimeException"):
+            self.assertIn(name, lines[-1])
+        self.assertNotIn("secret", "".join(lines))
 
 
 class SignerCluster:
@@ -2196,6 +2246,24 @@ class CoordinationTest(unittest.TestCase):
             self.refresh()
 
 
+class CharacterNamesTest(unittest.TestCase):
+    def test_two_different_names_that_others_can_type(self):
+        self.assertLess(installer.STEPS.index("characters"), installer.STEPS.index("cluster"))
+        self.assertEqual(installer.character_names(["Ash", "Bryn"]), {"player": "Ash", "second-player": "Bryn"})
+        for names, message in ((None, "--characters"), (["Ash", "aSH"], "own name"), (["Ash", "First Walker"], "one word"),
+                               (["Ash", "Me"], "one word"), (["A", "Bryn"], "one word"), (["Ash\n", "Bryn"], "one word"),
+                               (["Ash", "Brÿn"], "one word")):
+            with self.subTest(names), self.assertRaisesRegex(RuntimeError, message):
+                installer.character_names(names)
+
+    def test_account_refuses_the_same_words(self):
+        rule = (layout.REPO / "services/account-service/src/main/java/net/firedevops/firemud/accountservice/service/session/"
+                "AccountDevFirstWalkAssignmentOwner.java").read_text(encoding="utf-8")
+        self.assertIn('"[A-Za-z]{2,20}"', rule)
+        words = re.search(r"RESERVED =\s*Set\.of\(([^)]*)\)", rule).group(1)
+        self.assertEqual(set(re.findall(r"[a-z]+", words)), installer._RESERVED_NAMES)
+
+
 class CreatorTermsTest(unittest.TestCase):
     def test_wording_comes_only_from_the_operator(self):
         folder = private_temporary(self)
@@ -2262,7 +2330,7 @@ class OperatorCallsTest(unittest.TestCase):
         return wire.message((1, 1), (2, self.journal.operation("assignment-player")), (3, outcome), (4, b"r"), (5, SHA))
 
     def assign(self):
-        return self.operators.assign_character("player", E)
+        return self.operators.assign_character("player", E, "Ash")
 
     def sign_ins(self):
         """The request and context IDs of every phase call."""
@@ -2342,7 +2410,7 @@ class OperatorCallsTest(unittest.TestCase):
             (17669, "ReadPreseededReceipt")])
         # The creator signs in; the player is only named.
         order = wire.fields(self.calls[1][2], {1: ("v", int), **{n: (n, str) for n in (2, 3, 4, 5, 6)}})
-        self.assertEqual((order[4], order[5], order[6]), ("creator@x", "secret of creator", E))
+        self.assertEqual((order[3], order[4], order[5], order[6]), ("Ash", "creator@x", "secret of creator", E))
         self.replies, self.calls[:] = [self.answer("COMMITTED")], []
         self.assign()
         self.assertEqual([row[1] for row in self.calls], ["ReadPreseededReceipt"])
@@ -2364,10 +2432,18 @@ class OperatorCallsTest(unittest.TestCase):
         self.assertRaises(owners.PlayerNotEligible, self.assign)
         self.assertEqual(self.journal.operation("assignment-player"), operation)
         for unclear in (wire.message((1, 1), (2, operation)), wire.message(*refusal, (3, "HELD")),
-                        wire.message((1, 1), (2, operation), (6, 2))):
+                        wire.message((1, 1), (2, operation), (6, 3))):
             self.replies = [state.OutcomeUnknown("unsettled"), unclear]
             self.assertRaises(state.OutcomeUnknown, self.assign)
         self.assertEqual({row[1] for row in self.calls}, {"ReadPreseededReceipt", "AssignPreseeded"})
+
+    def test_a_taken_name_ordered_nothing(self):
+        operation = self.journal.operation("assignment-player")
+        self.replies = [state.OutcomeUnknown("unsettled"), wire.message((1, 1), (2, operation), (6, 2))]
+        with self.assertRaisesRegex(RuntimeError, "already has that name") as refused:
+            self.assign()
+        self.assertNotIsInstance(refused.exception, state.OutcomeUnknown)
+        self.assertEqual(self.journal.operation("assignment-player"), operation)
 
     def test_a_draft_reply_is_a_receipt_a_final_refusal_or_unknown(self):
         self.replies = [wire.message((1, 1), (2, b"receipt")), wire.message((1, 1), (3, 1))]
@@ -2621,6 +2697,21 @@ class WalkingProofTest(unittest.TestCase):
         self.assertFalse(any(line.startswith("creator") for line in world.lines))
         self.assertEqual(len(restarts), 1)
         self.assertNotIn("secret", json.dumps(sessions))
+
+    def test_smoke_walks_once_on_each_connection_and_never_restarts(self):
+        world = ScriptedWorld()
+
+        def prove():
+            return proof.smoke_proof(None, self.keys, telnet=world.telnet, browser=world.browser, websocket=world.websocket)
+
+        self.assertEqual([(row["transport"], row.get("rooms")) for row in prove()], [
+            ("telnet", [layout.START_ROOM, layout.FAR_ROOM]), ("websocket", [layout.START_ROOM, layout.FAR_ROOM]),
+            ("websocket", None)])
+        self.assertEqual((world.together, world.playing), (2, set()))
+        for person in layout.PLAYERS:
+            self.assertEqual(world.lines.count(f"{person}: MOVE EAST"), 1)
+        with self.assertRaisesRegex(RuntimeError, "started in Forest"):
+            prove()
 
     def test_a_browser_signs_in_through_gateway_and_never_shows_its_token(self):
         seen = []

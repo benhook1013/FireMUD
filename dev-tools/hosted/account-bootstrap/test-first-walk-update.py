@@ -212,6 +212,7 @@ class FakeTool:
             "artifact": json.dumps({"issuerCohort": {**SCRIPTS, "other": 1}})})
         self.redis, self.fails, self.no_key, self.observer = "redis@1", None, None, "one"
         self.journal.finish("images", self.images(OLD))
+        self.journal.finish("characters", {"player": "Ash", "second-player": "Bryn"})
 
     def out(self, line):
         self.said.append(line)
@@ -351,6 +352,7 @@ class UpdateTest(unittest.TestCase):
             ("other settings", lambda: setattr(self.tool, "observer", "two")),
             ("needs a key", lambda: setattr(self.tool, "no_key", "coord/new")),
             ("needs a key or password", lambda: setattr(self.tool, "no_key", "name")),
+            ("before characters had names.*new installation", lambda: self.tool.journal.attempt("characters")),
         ):
             with self.subTest(words):
                 self.tool = FakeTool(private_temporary(self))

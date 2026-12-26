@@ -8,7 +8,7 @@ The manifests are in [`k8s/overlays/playable-dev`](../../../../k8s/overlays/play
 
 ## Run it
 
-Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Game Session runs as that UID and must own its private folder. You need Docker, `kubectl`, `kind-0.33.0` and Python 3.11 or newer with `grpcio`, `cryptography`, `PyYAML` and `websocket-client`. The Python used for the installed PLAY proof (`FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON`) works if it has all four; write its path wherever `python3` stands below.
+Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root: Game Session runs as the owner of your install folder, because it must own its private part of it. You need Docker, `kubectl`, `kind-0.33.0` and Python 3.11 or newer with `grpcio`, `cryptography`, `PyYAML` and `websocket-client`. The Python used for the installed PLAY proof (`FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON`) works if it has all four; write its path wherever `python3` stands below.
 
 1. **Give WSL its memory.** In `%UserProfile%\.wslconfig` on Windows, then `wsl --shutdown` once:
 
@@ -52,8 +52,11 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
    ```bash
    python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py install \
        --folder ~/.local/state/firemud-first-walk --kind ~/.local/state/firemud-gameplay/installed-smoke/bin/kind-0.33.0 \
-       --creator-terms ~/creator-terms.json --creator-terms-document ~/creator-terms.txt
+       --creator-terms ~/creator-terms.json --creator-terms-document ~/creator-terms.txt \
+       --characters Ash Bryn
    ```
+
+   `--characters` names the first and the second player's character. A name is one word of 2 to 20 letters A to Z, and other players see it and type it. It stays for good, so choose it now.
 
    It stops at `creator-terms` and shows the terms as Account installed them. If you accept them, run it again with `--accept-creator-terms`; the other options are no longer needed:
 
@@ -125,7 +128,7 @@ Data that was put back is marked before Game Session starts, so that it keeps ev
 | 20 | The new version failed. The old version is back on its old data. |
 | 30 | Putting the old version back failed too. Run `update` again; if that doesn't help, look at the logs. The copy of the old data stays in the node until the old version is back. |
 
-**Exit 10** has one of these causes: a migration that was already applied has changed or disappeared, a new migration would run before one that was applied, Game Session's Redis scripts changed, Coordination Redis has other settings, Coordination Redis or PostgreSQL has another version, the version needs a key that is only made at installation, or Kubernetes refuses to change an installed object that way. Before v1 those changes are allowed and need a new world ([ADR 0185](../../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)). A version that only adds migrations keeps the world; [ADR 0188](../../../../design/architecture/decisions/adr-0188-one-kept-playtest-world-before-v1.md) proposes that for the playtest server.
+**Exit 10** has one of these causes: the installation was made before characters had names, which also means before the services kept coordination records and caches in separate Redis servers, a migration that was already applied has changed or disappeared, a new migration would run before one that was applied, Game Session's Redis scripts changed, Coordination Redis has other settings, Coordination Redis or PostgreSQL has another version, the version needs a key that is only made at installation, or Kubernetes refuses to change an installed object that way. Before v1 those changes are allowed and need a new world ([ADR 0185](../../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)). A version that only adds migrations keeps the world; [ADR 0188](../../../../design/architecture/decisions/adr-0188-one-kept-playtest-world-before-v1.md) proposes that for the playtest server.
 
 **Which checkout.** `play`, `walk`, `restart-services`, `reregister` and `install` run only from the installed version's checkout, because they describe that version to Account and World. `status` shows which one that is. After exit 0 it is the new checkout, otherwise still the old one. After exit 20, the old checkout's next `play`, `walk` or `reregister` registers the old version again; until then nobody can log in.
 
@@ -140,7 +143,7 @@ Requires=docker.service
 
 [Service]
 Type=notify
-User=<UID 1000>
+User=<owner of the install folder>
 WorkingDirectory=<checkout of the installed version>
 ExecStart=<python3> dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py play --service --folder <folder>
 TimeoutStartSec=30min
@@ -179,7 +182,7 @@ A backup returns only to the installation it came from. World's launch is tied t
 
 ## Steps
 
-`keys`, `terms`, `cluster`, `images`, `manifests`, `backing`, `migration`, `databases`, `coordination`, `account-and-design`, `signer`, `creator`, `creator-terms`, `players`, `tenant`, `draft`, `target`, `owners`, `deliver`, `commit`, `publish`, `game-session`, `register`, `launch`, `issuer`, `ingress`, `browser`, `join`, `assignment`, `walk`.
+`keys`, `terms`, `characters`, `cluster`, `images`, `manifests`, `backing`, `migration`, `databases`, `coordination`, `account-and-design`, `signer`, `creator`, `creator-terms`, `players`, `tenant`, `draft`, `target`, `owners`, `deliver`, `commit`, `publish`, `game-session`, `register`, `launch`, `issuer`, `ingress`, `browser`, `join`, `assignment`, `walk`.
 
 - **Signer.** Account orders its own signing key and [the materializer](../../../../k8s/account-jwt-materializer/README.md) writes it; this tool never has it. Game Session runs once in a mode that only proves it knows the public key, then stops until its own turn. The order is that of [ADR 0014](../../../../design/architecture/decisions/adr-0014-phased-jwt-signing-key-rotation-and-readiness.md).
 - **People.** The tool registers three accounts through Account's own registration code: the world's creator and two players. Each has its own password in the private folder. Their email addresses stay unverified and the tool claims nothing else: only sign-in by emailed code needs a verified address, and this walk signs in with a password. Account allows eight accounts in one installation and refuses more.
@@ -187,7 +190,7 @@ A backup returns only to the installation it came from. World's launch is tied t
 - **Coordination binding.** Account trusts one exact Redis process while it creates a tenant. After a Redis restart the tool writes a higher fence, under the database lock that Account holds during such a creation.
 - **Browser.** A browser connects with a single-use token ([ADR 0029](../../../../design/architecture/decisions/adr-0029-single-use-gameplay-connect-token-carriage.md)). A new Coordination Redis can't say which tokens were already spent, so Gateway refuses all browsers until every older token has expired. The tool waits for that and then opens it, here and after `restart-services` and `reregister`. The same wait starts when Gateway loses an answer from Redis while it spends a token, or finds Redis above 90% of its memory limit. If browsers are refused for more than a minute while Telnet works, run `reregister`. Telnet doesn't depend on any of this.
 - **Join.** Gateway and TCP Proxy start first. Then each player joins over Telnet as anyone would: LOGIN, WORLDS, REALMS, JOIN, LOGOUT. Joining needs no INITIAL signer; only PLAY does.
-- **Character.** You choose nothing. The creator signs in and orders one preseeded character for each player, Account records the order and Game Session carries it out. If Account answers that a player hasn't joined or may not play, nothing was ordered: the tool stops, and the next run lets the players join first.
+- **Character.** You choose only the name. The creator signs in and orders one preseeded character with that name for each player, Account records the order and Game Session carries it out. If Account answers that a player hasn't joined or may not play, nothing was ordered: the tool stops, and the next run lets the players join first. Account also refuses a name that another character of the world has, in any letter case.
 - **Walk.** Telnet over TLS for the first player: LOGIN, WORLDS, REALMS, JOIN, PLAY, LOOK, MOVE EAST, LOOK, MOVE WEST, LOOK, once more to the forest. While the first is still connected, the second player does the same, and the first must still be in the forest. LOOK never lists other players. The second player then comes back as a browser does and walks on from there. Then all services restart and both players must still be in the forest at their first PLAY, the first over Telnet and the second from the browser connection. A public WebSocket without a connect token must be refused.
 - **Only changer.** One lock per folder. Don't change the namespace by hand while an installation exists.
 - **Revoke first.** Every cluster change first revokes World's current registration and reads that back. If World still serves the old one, nothing is changed. After a registration that was cut off before World answered, the tool first waits 70 seconds: World writes none after its call's 60-second deadline, so its answer is final then. Only a new observation, registered as a new artifact, restores it. Starting Gateway and TCP Proxy counts as a change too.
@@ -232,6 +235,8 @@ On a cloud machine, an installation went through every step without help in abou
 `play --service` was tried on the same installation. It let both players in through its ports and closed within seconds when it was stopped. After World's Pod was killed it ended by itself, and the next start had the game open again in less than two minutes. `backup` took two and a half minutes. After it a player walked to the other room, and `restore` brought the player back to where the backup had them.
 
 A second installation was then run the way the playtest server runs it: as another user than the owner of the checkout, with [the server's HAProxy configuration](../../playtest/README.md) in front and a public name set. `update` brought it from an earlier commit to a newer one with three new migrations in six minutes. One player walked over Telnet through HAProxy, TCP Proxy and Gateway, and another signed in and played on `/play` in Chromium through the same HAProxy. TCP Proxy refused a connection without a client certificate, with another service's certificate and without a PROXY header, took IPv4 and IPv6 addresses from the header, and closed the sixth connection of one address while another address could still connect. A `backup` and a `restore` that were killed while they copied data were both repaired by the next start of `play --service`, and a backup without Redis's data was refused before anything changed. The cluster used at most 6.2 GB of memory and the whole machine 6.7 GB, both during the update.
+
+CI repeats an installation and a walk on both connections with `first_walk_smoke.py`; see [PR Smoke](../../../../design/developer-workflows/validation-and-runtime-proof.md#pr-smoke).
 
 **Not proven:** any other machine, and an installation with less memory or a slower processor. The first PLAY after a restart is the slowest: 16 to 20 seconds on the cloud machine, with its last step at 3.4 to 4.4 of 8 seconds, and let in after 6 of 6 restarts. With two of the four processors kept busy it took 24 seconds and was about 13 seconds into Account's 15-second lease, so a much slower machine would be refused. Logging in again and repeating PLAY then works, because the services have warmed up.
 

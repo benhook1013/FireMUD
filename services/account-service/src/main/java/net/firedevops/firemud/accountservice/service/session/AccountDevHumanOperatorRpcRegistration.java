@@ -549,15 +549,15 @@ final class AccountDevHumanOperatorRpcRegistration {
       if (!authorized(out)) return;
       final UUID operation;
       final UUID player;
-      final String choice, email, primarySecret;
+      final String name, email, primarySecret;
       try {
         envelope(wire, wire.getSchemaVersionList());
         operation = uuid(single(wire.getOperatorOperationIdList()));
-        choice = single(wire.getCharacterChoiceList());
+        name = single(wire.getCharacterNameList());
         email = single(wire.getPrimaryEmailList());
         primarySecret = secret(single(wire.getPrimarySecretList()));
         player = uuid(single(wire.getPlayerAccountIdList()));
-        if (!AccountDevFirstWalkAssignmentOwner.CHOICE.equals(choice)
+        if (!AccountDevFirstWalkAssignmentOwner.validName(name)
             || email.isBlank()
             || email.length() > 254) throw invalid();
       } catch (RuntimeException malformed) {
@@ -565,7 +565,7 @@ final class AccountDevHumanOperatorRpcRegistration {
         return;
       }
       try {
-        var result = runner.assignPreseeded(operation, player, choice, email, primarySecret);
+        var result = runner.assignPreseeded(operation, player, name, email, primarySecret);
         var response =
             DevHumanAssignPreseededResponse.newBuilder()
                 .addSchemaVersion(1)
@@ -578,13 +578,9 @@ final class AccountDevHumanOperatorRpcRegistration {
         out.onNext(response.build());
         out.onCompleted();
       } catch (AccountDevOperatorAuthority.PlayerNotEligible refused) {
-        out.onNext(
-            DevHumanAssignPreseededResponse.newBuilder()
-                .addSchemaVersion(1)
-                .addOperatorOperationId(operation.toString())
-                .addRefusal(DevHumanAssignPreseededResponse.Refusal.PLAYER_NOT_ELIGIBLE)
-                .build());
-        out.onCompleted();
+        refused(out, operation, DevHumanAssignPreseededResponse.Refusal.PLAYER_NOT_ELIGIBLE);
+      } catch (AccountDevOperatorAuthority.NameTaken refused) {
+        refused(out, operation, DevHumanAssignPreseededResponse.Refusal.NAME_TAKEN);
       } catch (AccountDevOperatorAuthority.AssignmentNotApplied refused) {
         notApplied(out);
       } catch (RuntimeException unresolved) {
@@ -621,6 +617,19 @@ final class AccountDevHumanOperatorRpcRegistration {
       } catch (RuntimeException unresolved) {
         if (!authenticationDenied(out, unresolved)) unavailable(out, unresolved);
       }
+    }
+
+    private static void refused(
+        StreamObserver<DevHumanAssignPreseededResponse> out,
+        UUID operation,
+        DevHumanAssignPreseededResponse.Refusal refusal) {
+      out.onNext(
+          DevHumanAssignPreseededResponse.newBuilder()
+              .addSchemaVersion(1)
+              .addOperatorOperationId(operation.toString())
+              .addRefusal(refusal)
+              .build());
+      out.onCompleted();
     }
 
     private static void notApplied(StreamObserver<?> out) {

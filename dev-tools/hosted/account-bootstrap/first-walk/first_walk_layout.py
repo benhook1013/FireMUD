@@ -58,7 +58,6 @@ WORLD_SLUG = "school-and-forest"
 WORLD_CHOICE = f"{TENANT_SLUG}/{WORLD_SLUG}"
 WORLD_NAME = "School and Forest"
 REALM_SLUG = "main"
-CHARACTER_CHOICE = "FIRST_WALK_ACTOR"
 START_ROOM, FAR_ROOM = "Schoolroom", "Forest Clearing"
 
 # Every account this tool registers, before each installation adds its own random part to both names: the world's creator, who never plays, and the players. Account allows eight.
