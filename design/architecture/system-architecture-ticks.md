@@ -20,6 +20,7 @@ The tick system serves multiple audiences. Use these companion docs to jump dire
   See: `design/architecture/system-architecture-tick-execution-flows.md`.
 - **Failures & operations** – crash recovery, replay rules, stuck entries, and design checklists.  
   See: `design/architecture/system-architecture-tick-failures-and-operations.md`.
+- **[Testing LOOK and MOVE performance](../developer-workflows/command-performance.md)** covers the step deadlines, CI checks and how to compare two engine versions.
 
 This file provides a **condensed overview and anchor headings** so other docs can deep-link into specific topics. Detailed narrative and worked examples now live primarily in the audience-focused documents.
 
