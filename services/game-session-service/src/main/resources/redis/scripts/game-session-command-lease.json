@@ -1,7 +1,7 @@
 {
-  "scriptId": "game-session.command-lease.v1",
+  "scriptId": "game-session.command-lease.v2",
   "resourcePath": "redis/lua/game-session-command-lease.lua",
-  "sha256": "5b8903b93824543aae577c34677046536575fe9ee902d6cc61303dc44485a595",
+  "sha256": "3c6654de1bfa9dcae133b6cdc5f152f3a6e00501cc9e31efa565038d1b39114c",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",
@@ -14,6 +14,7 @@
     {"code": "LEASE_ACQUIRED", "category": "SUCCESS", "effect": "MUTATING"},
     {"code": "LEASE_CURRENT_TTL", "category": "SUCCESS", "effect": "NON_MUTATING"},
     {"code": "LEASE_RENEWED", "category": "SUCCESS", "effect": "MUTATING"},
+    {"code": "LEASE_RELEASED", "category": "SUCCESS", "effect": "MUTATING"},
     {"code": "LEASE_BUSY_OR_STALE", "category": "CONTENTION", "effect": "NON_MUTATING"},
     {"code": "INVALID_ARGS", "category": "VALIDATION_FAILURE", "effect": "NON_MUTATING"}
   ],
@@ -21,6 +22,6 @@
   "lossClass": "STAGED_EFFECT_OR_RETRY",
   "tailLossBehavior": "An absent or changed token ends this owner attempt. A fresh acquisition must install a new durable owner and settle World before activation. Expiry never changes the command epoch or authorizes replay.",
   "compatibilityLevel": "COMPATIBLE",
-  "supportedCoexistence": [{"callerVersion": "v1", "payloadVersion": "none"}],
+  "supportedCoexistence": [{"callerVersion": "v2", "payloadVersion": "none"}],
   "legacyPayloadShape": null
 }

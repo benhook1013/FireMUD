@@ -3,15 +3,25 @@ package net.firedevops.firemud.gamesession.repository;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.lettuce.core.RedisChannelHandler;
+import io.lettuce.core.RedisConnectionStateListener;
+import io.lettuce.core.api.StatefulConnection;
+import io.lettuce.core.api.async.RedisAsyncCommands;
 import java.io.IOException;
+import java.net.SocketAddress;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
@@ -23,6 +33,9 @@ import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionRunt
 import net.firedevops.firemud.gamesession.service.RegionalLeaseScriptContribution;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.ReturnType;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisCallback;
@@ -31,6 +44,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 /** The command lease proves physical possession. Only the command row proves ownership. */
 public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
+  private static final Logger LOG = LoggerFactory.getLogger(RegionalLeaseOwner.class);
   private static final String PRINCIPAL = "gamesession_coord_app";
   private final StringRedisTemplate commands;
   private final LettuceConnectionFactory role;
@@ -38,6 +52,12 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
   private final StringRedisTemplate renewals;
   private final ConcurrentHashMap<CommandRegion, Grant> pending = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Grant> active = new ConcurrentHashMap<>();
+  private final Set<Grant> held = ConcurrentHashMap.newKeySet();
+  private final PrincipalCheck regular = new PrincipalCheck();
+  private final PrincipalCheck renewal = new PrincipalCheck();
+  private final ExecutorService releases =
+      Executors.newFixedThreadPool(
+          2, Thread.ofPlatform().daemon().name("region-release-", 0).factory());
   private final RegionCommands.Recovery recovery;
   private final Script script;
 
@@ -64,9 +84,20 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
 
   @Override
   public void close() {
-    active.clear();
+    held.forEach(Grant::retire);
+    pending.values().forEach(Grant::retire);
     pending.clear();
-    renewalFactory.destroy();
+    releases.shutdown();
+    try {
+      if (!releases.awaitTermination(2, TimeUnit.SECONDS)) releases.shutdownNow();
+    } catch (InterruptedException interrupted) {
+      releases.shutdownNow();
+      Thread.currentThread().interrupt();
+    } finally {
+      regular.detach();
+      renewal.detach();
+      renewalFactory.destroy();
+    }
   }
 
   /** Receives only a relinquished, physically verified PLAY grant. Never export its token. */
@@ -86,15 +117,35 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     if (ttlMs < 1 || ttlMs > Integer.MAX_VALUE || epoch < 1)
       throw new IllegalArgumentException("Invalid lease timing or epoch");
     var retained = pending.remove(region);
-    if (retained != null && retained.epoch == epoch) {
-      var taken = new Grant(region, epoch, ttlMs, retained.token, false);
-      if (taken.current() && taken.renew()) return Optional.of(taken);
+    if (retained != null && retained.epoch != epoch) {
+      retained.retire();
       return Optional.empty();
     }
-    var grant = new Grant(region, epoch, ttlMs, UUID.randomUUID().toString(), true);
-    long outcome = grant.invoke(commands, "ACQUIRE");
-    if (outcome == 0) return Optional.empty();
-    if (outcome != 1) throw unavailable();
+    var grant =
+        retained == null
+            ? new Grant(region, epoch, ttlMs, UUID.randomUUID().toString(), true)
+            : new Grant(region, epoch, ttlMs, retained.token, retained.fresh);
+    try {
+      if (retained != null) {
+        // Either a PLAY handoff or a lost acquisition reply. Never manufacture a second
+        // token until we know the first is absent.
+        if (!grant.current() || !grant.renew()) return Optional.empty();
+      } else {
+        long started = System.nanoTime();
+        long result = grant.invoke(commands, "ACQUIRE");
+        if (result == 0) return Optional.empty();
+        if (result != 1) throw unavailable();
+        if (!grant.proved(started, ttlMs)) return Optional.empty();
+      }
+    } catch (RuntimeException unavailable) {
+      if (pending.putIfAbsent(region, grant) != null) grant.retire();
+      throw unavailable;
+    }
+    held.add(grant);
+    if (releases.isShutdown()) {
+      grant.retire();
+      return Optional.empty();
+    }
     return Optional.of(grant);
   }
 
@@ -120,8 +171,7 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
   /** Never carry a socket past the last proven lifetime, even during a delayed renewal. */
   public Optional<RegionOwner> registered(CommandRegion region) {
     var grant = active.get(key(region));
-    if (grant == null || grant.retired || System.nanoTime() - grant.validUntil >= 0)
-      return Optional.empty();
+    if (grant == null || grant.expired()) return Optional.empty();
     return Optional.of(grant.installed);
   }
 
@@ -164,6 +214,8 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     private final boolean fresh;
     private volatile RegionOwner installed;
     private volatile long validUntil;
+    private long lastProof;
+    private boolean proven;
     private volatile boolean retired;
 
     Grant(CommandRegion region, long epoch, long ttlMs, String token, boolean fresh) {
@@ -198,8 +250,24 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
 
     @Override
     public synchronized void retire() {
+      if (retired) return;
       retired = true;
       active.remove(leaseKey, this);
+      held.remove(this);
+      try {
+        releases.execute(this::release);
+      } catch (RejectedExecutionException closed) {
+        // A late grant after shutdown is bounded by its TTL.
+        LOG.warn("Region lease arrived after shutdown");
+      }
+    }
+
+    private void release() {
+      try {
+        if (invoke(commands, "RELEASE") < 0) throw unavailable();
+      } catch (RuntimeException unavailable) {
+        LOG.warn("Region {} lease release unconfirmed, awaiting expiry", region.getRegionId());
+      }
     }
 
     boolean confirm(String server) {
@@ -215,36 +283,54 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     }
 
     @Override
+    public boolean expired() {
+      return retired || System.nanoTime() - validUntil >= 0;
+    }
+
+    // A late READ cannot shorten a newer renewal. An uncertain call never adds time.
+    private synchronized boolean proved(long started, long remaining) {
+      if (retired || remaining == 0 || (proven && expired())) {
+        retire();
+        return false;
+      }
+      if (!proven || started - lastProof >= 0) {
+        proven = true;
+        lastProof = started;
+        validUntil = started + TimeUnit.MILLISECONDS.toNanos(remaining);
+      }
+      if (expired()) retire();
+      return !retired;
+    }
+
+    @Override
     public boolean current() {
+      if (retired) return false;
       long started = System.nanoTime();
       long remaining = invoke(commands, "READ");
-      validUntil = started + TimeUnit.MILLISECONDS.toNanos(remaining);
-      return !retired
-          && remaining > 0
-          && System.nanoTime() - started < TimeUnit.MILLISECONDS.toNanos(remaining);
+      if (remaining < 0) throw unavailable();
+      return proved(started, remaining);
     }
 
     @Override
     public boolean renew() {
+      if (expired()) return false;
       long started = System.nanoTime();
-      if (retired || invoke(renewals, "RENEW") != 1) return false;
-      validUntil = started + TimeUnit.MILLISECONDS.toNanos(ttl);
-      return !retired && System.nanoTime() - validUntil < 0;
+      long result = invoke(renewals, "RENEW");
+      if (result != 0 && result != 1) throw unavailable();
+      return proved(started, result == 1 ? ttl : 0);
     }
 
     long invoke(StringRedisTemplate client, String action) {
       if (!role.isRunning()
           || TransactionSynchronizationManager.isActualTransactionActive()
           || TransactionSynchronizationManager.isSynchronizationActive()) throw unavailable();
-      var args = List.of(leaseKey, "gs_command_lease/v1", action, token, Long.toString(ttl));
+      var args = List.of(leaseKey, "gs_command_lease/v2", action, token, Long.toString(ttl));
       var bytes = args.stream().map(s -> s.getBytes(US_ASCII)).toArray(byte[][]::new);
       Long result =
           client.execute(
               (RedisCallback<Long>)
                   connection -> {
-                    var who = connection.execute("ACL", "WHOAMI".getBytes(US_ASCII));
-                    if (!(who instanceof byte[] user)
-                        || !PRINCIPAL.equals(new String(user, US_ASCII))) throw unavailable();
+                    (client == renewals ? renewal : regular).require(connection);
                     var lua = connection.scriptingCommands();
                     if (!script.loaded) {
                       if (!script.sha.equals(lua.scriptLoad(script.source))) throw unavailable();
@@ -261,6 +347,50 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
                   });
       if (result == null) throw unavailable();
       return result;
+    }
+  }
+
+  /**
+   * Lettuce reuses the same stateful connection across reconnects. Invalidate on either edge
+   * without blocking the Netty event loop behind a pending WHOAMI.
+   */
+  private static final class PrincipalCheck implements RedisConnectionStateListener {
+    private final AtomicLong generation = new AtomicLong();
+    private StatefulConnection<?, ?> socket;
+    private long checked = -1;
+
+    @Override
+    public void onRedisDisconnected(RedisChannelHandler<?, ?> channel) {
+      generation.incrementAndGet();
+    }
+
+    @Override
+    public void onRedisConnected(RedisChannelHandler<?, ?> channel, SocketAddress remote) {
+      generation.incrementAndGet();
+    }
+
+    synchronized void detach() {
+      if (socket != null) socket.removeListener(this);
+      socket = null;
+      checked = -1;
+    }
+
+    synchronized void require(RedisConnection connection) {
+      if (!(connection.getNativeConnection() instanceof RedisAsyncCommands<?, ?> client))
+        throw unavailable();
+      var physical = client.getStatefulConnection();
+      if (physical != socket) {
+        detach();
+        socket = physical;
+        physical.addListener(this);
+      }
+      long before = generation.get();
+      if (checked == before) return;
+      var who = connection.execute("ACL", "WHOAMI".getBytes(US_ASCII));
+      if (!(who instanceof byte[] user)
+          || !PRINCIPAL.equals(new String(user, US_ASCII))
+          || before != generation.get()) throw unavailable();
+      checked = before;
     }
   }
 

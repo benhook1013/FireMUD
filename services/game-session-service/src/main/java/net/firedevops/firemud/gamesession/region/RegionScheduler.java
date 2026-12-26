@@ -83,6 +83,12 @@ public final class RegionScheduler implements AutoCloseable {
     clock.scheduleWithFixedDelay(this::pulse, 0, 2, TimeUnit.MILLISECONDS);
   }
 
+  /** Backpressure for new moves only. Outstanding commands retain their identities. */
+  public synchronized boolean waiting(CommandRegion region) {
+    var slot = regions.get(region);
+    return slot != null && slot.run.waiting();
+  }
+
   public void sessionEnded(Address address, EndReason reason) {
     services.sessions().stopOutput(address);
     services.recovery().end(address, reason);
@@ -157,6 +163,7 @@ public final class RegionScheduler implements AutoCloseable {
           var slot = entry.getValue();
           var target = assigned.get(entry.getKey());
           if (target == null
+              || slot.run.superseded(target)
               || target.epoch() != slot.run.target.epoch()
               || target.intervalMs() != slot.run.target.intervalMs()) slot.run.retire();
           return slot.run.lost() && !slot.busy && !slot.renewing;
@@ -186,7 +193,7 @@ public final class RegionScheduler implements AutoCloseable {
       for (var slot : regions.values()) {
         if (slot.run.lost()) continue;
         if (!slot.renewing && slot.run.renewalDue(now)) renew.add(slot);
-        if (!slot.busy && now - slot.run.retryAt >= 0) eligible.add(slot);
+        if (!slot.busy && slot.run.permitted() && now - slot.run.retryAt >= 0) eligible.add(slot);
       }
       renewals.dispatch(renew, slot -> true, true);
       eligible.sort(Comparator.comparingLong(slot -> slot.run.due - now));

@@ -10,7 +10,10 @@ public interface RegionLeases {
   interface Lease {
     String correlation();
 
-    /** Read back the exact token and metadata epoch. No cached proof for a dispatch. */
+    /** Last guaranteed lifetime has elapsed, or the grant was withdrawn. No I/O. */
+    boolean expired();
+
+    /** Read back the exact token. No cached proof for a dispatch. */
     boolean current();
 
     /** Renew on reserved transport, preserving the same token and fence. */

@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.region;
 
 import com.google.protobuf.Empty;
 import io.grpc.Deadline;
+import io.grpc.Status;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -69,9 +70,9 @@ final class RegionRun {
   private boolean takeover;
   private boolean recheckAssignment;
   boolean finished;
-  private int failures;
+  private final RegionBackoff retry;
   private String stallReason;
-  private final LeaseControl control = new LeaseControl();
+  private final LeaseControl control;
   Phase phase = Phase.INSTALL;
   long due;
   long retryAt;
@@ -80,6 +81,10 @@ final class RegionRun {
   RegionRun(Target target, Services services, long now) {
     this.target = target;
     this.services = services;
+    retry = new RegionBackoff(target.region(), services.settings.alertAfterAttempts());
+    control =
+        new LeaseControl(
+            new RegionBackoff(target.region(), services.settings.alertAfterAttempts()));
     due = retryAt = now;
     owner =
         RegionOwner.newBuilder()
@@ -105,6 +110,10 @@ final class RegionRun {
     return services.time.getAsLong();
   }
 
+  private static Deadline recoveryDeadline() {
+    return Deadline.after(2, TimeUnit.SECONDS);
+  }
+
   private Deadline deadline() {
     return Deadline.after(services.settings.callBudgetMs(), TimeUnit.MILLISECONDS);
   }
@@ -117,6 +126,23 @@ final class RegionRun {
     private volatile RegionLeases.Lease lease;
     private volatile boolean lost;
     private volatile long renewAt;
+    private final RegionBackoff redis;
+
+    LeaseControl(RegionBackoff redis) {
+      this.redis = redis;
+    }
+
+    synchronized void renewed(long now, long nextRenewal) {
+      if (lost) return;
+      renewAt = nextRenewal;
+      redis.recovered(now);
+    }
+
+    synchronized void unconfirmed(long now, Status.Code code) {
+      if (lost) return;
+      if (lease.expired()) retire();
+      else renewAt = redis.failed(now, "LEASE", code);
+    }
 
     synchronized boolean publish(RegionLeases.Lease acquired, long nextRenewal) {
       if (lost) {
@@ -149,13 +175,40 @@ final class RegionRun {
     return !lost() && control.lease != null && now - control.renewAt >= 0;
   }
 
+  /** A competing installation can win between discovery and the installation CAS. */
+  boolean superseded(Target observed) {
+    return observed
+        .prior()
+        .filter(p -> p.getOwnerCount() >= owner.getOwnerCount() && !p.equals(owner))
+        .isPresent();
+  }
+
+  boolean waiting() {
+    return control.redis.waiting() || retry.waiting();
+  }
+
+  /** Local lifetime evidence suffices for a fenced pick or idle transaction. */
+  boolean permitted() {
+    if (lost()) return false;
+    var lease = control.lease;
+    if (lease != null && lease.expired()) {
+      retire();
+      return false;
+    }
+    return !control.redis.waiting();
+  }
+
   void renew() {
     long start = now();
+    if (lost()) return;
     try {
-      if (!lost() && control.lease.renew()) control.renewAt = nextRenewal(start);
-      else retire();
+      if (control.lease.expired() || !control.lease.renew()) {
+        retire();
+        return;
+      }
+      control.renewed(now(), nextRenewal(start));
     } catch (RuntimeException unavailable) {
-      retire();
+      unconfirmed(unavailable);
     }
   }
 
@@ -167,11 +220,17 @@ final class RegionRun {
     return control.lost;
   }
 
+  private void unconfirmed(RuntimeException failure) {
+    control.unconfirmed(now(), Status.fromThrowable(failure).getCode());
+  }
+
   private boolean current() {
+    if (!permitted()) return false;
     try {
-      if (!lost() && control.lease.current() && !lost()) return true;
+      if (control.lease.current()) return permitted();
     } catch (RuntimeException unavailable) {
-      LOG.warn("Could not confirm region lease");
+      unconfirmed(unavailable);
+      return false;
     }
     retire();
     return false;
@@ -186,7 +245,7 @@ final class RegionRun {
 
   /** A single store call for the entire healthy due group, independent of its size. */
   static void select(List<RegionRun> due) {
-    var live = due.stream().filter(RegionRun::current).toList();
+    var live = due.stream().filter(RegionRun::permitted).toList();
     if (live.isEmpty()) return;
     var services = live.getFirst().services;
     Map<CommandTurn, PlanMovesRequest> picks;
@@ -198,7 +257,7 @@ final class RegionRun {
       for (var region : live) {
         region.isolated = true;
         if (live.size() > 1) region.retryAt = region.now() + TimeUnit.MILLISECONDS.toNanos(3);
-        else region.failed("eligibility");
+        else region.failed(failure);
       }
       return;
     }
@@ -216,6 +275,7 @@ final class RegionRun {
           || picked.getMovesCount() > services.settings.actions()) {
         region.stall("invalid pick");
       } else {
+        region.retry.recovered(region.now());
         region.pick = picked;
         region.deadline = region.deadline();
         region.phase = Phase.PLAN;
@@ -225,14 +285,14 @@ final class RegionRun {
 
   /** Never loop on an error. Only a later dispatch can use a retry slot. */
   void run() {
-    if (lost()) return;
+    if (!permitted()) return;
     try {
       switch (phase) {
         case INSTALL -> install();
         case SETTLE -> settle();
         case HOLDERS -> holders();
         case PLAN -> plan();
-        case APPLY -> apply(deadline(), true);
+        case APPLY -> apply(recoveryDeadline(), true);
         case FINISH -> finish(true);
         case STALL -> {
           services.recovery.stall(owner, stallReason);
@@ -241,7 +301,7 @@ final class RegionRun {
         default -> throw new IllegalStateException("Not dispatchable");
       }
     } catch (RuntimeException failure) {
-      failed(phase.name());
+      failed(failure);
     }
   }
 
@@ -261,7 +321,8 @@ final class RegionRun {
     // Repeat the identical fence and correlation if the installation commit reply was lost.
     var installed = services.recovery.install(target, owner, control.lease.correlation());
     if (!current()) return;
-    failures = 0;
+    services.sessions.installed(target, owner);
+    retry.recovered(now());
     lastTick = installed.lastTick();
     batch = installed.open().orElse(null);
     takeover = true;
@@ -299,7 +360,7 @@ final class RegionRun {
       return;
     }
     if (!current()) return;
-    var result = services.calls.settle(message, deadline());
+    var result = services.calls.settle(message, recoveryDeadline());
     if (result.hasStaleOwner()) {
       retire();
       return;
@@ -312,7 +373,7 @@ final class RegionRun {
       stall("unproven settlement");
       return;
     }
-    failures = 0;
+    retry.recovered(now());
     if (batch != null) {
       phase = Phase.FINISH;
       finish(true);
@@ -363,7 +424,7 @@ final class RegionRun {
     }
     if (!control.activate(owner)) return;
     firstProbe.clear();
-    failures = 0;
+    retry.recovered(now());
     takeover = false;
     phase = Phase.DUE;
     // An immediate first scan does not give each region its own drifting cadence.
@@ -375,8 +436,10 @@ final class RegionRun {
 
   private void plan() {
     if (!current()) return;
+    // Reuse the immutable pick. The seal still rechecks revisions and cancellations.
+    if (retry.waiting()) deadline = deadline();
     if (deadline.isExpired()) {
-      failed("plan deadline");
+      failed(Status.DEADLINE_EXCEEDED.asRuntimeException());
       return;
     }
     var planned = services.calls.plan(pick, deadline);
@@ -384,10 +447,12 @@ final class RegionRun {
       stall("plan mismatch");
       return;
     }
-    if (deadline.isExpired() || lost()) {
-      failed("plan deadline");
+    if (!permitted()) return;
+    if (deadline.isExpired()) {
+      failed(Status.DEADLINE_EXCEEDED.asRuntimeException());
       return;
     }
+    retry.recovered(now());
     Optional<Sealed> sealed;
     try {
       sealed = services.commands.seal(pick, planned);
@@ -409,7 +474,6 @@ final class RegionRun {
       stall("invalid seal");
       return;
     }
-    failures = 0;
     if (batch.world().isEmpty()) {
       phase = Phase.FINISH;
       finish(false);
@@ -433,13 +497,13 @@ final class RegionRun {
       return;
     }
     answers = Optional.of(result.getStored());
-    failures = 0;
+    retry.recovered(now());
     phase = Phase.FINISH;
     finish(recovering);
   }
 
   private void finish(boolean recovering) {
-    if (lost() || (failures > 0 && !current())) return;
+    if (!permitted() || (retry.waiting() && !current())) return;
     var progress = new BatchTransitions.Progress(owner, lastTick, Optional.of(batch.id()));
     if (BatchTransitions.finish(progress, owner, batch, false, answers)
         != BatchTransitions.Finish.COMMIT) {
@@ -455,29 +519,31 @@ final class RegionRun {
 
   private void advance() {
     lastTick = Math.incrementExact(lastTick);
+    long completed = now();
+    if (completed - due > TimeUnit.SECONDS.toNanos(1)) due = completed;
     due += TimeUnit.MILLISECONDS.toNanos(target.intervalMs());
     phase = takeover ? Phase.HOLDERS : Phase.DUE;
     batch = null;
     pick = null;
     answers = Optional.empty();
-    failures = 0;
+    retry.recovered(now());
     isolated = false;
   }
 
-  private void failed(String reason) {
-    if (phase == Phase.STALL
-        || (phase == Phase.INSTALL
-            && (control.lease == null || failures + 1 >= services.settings.attempts()))) {
-      retire();
-      LOG.error("Region could not install or record stall");
+  private void failed(RuntimeException failure) {
+    var code = Status.fromThrowable(failure).getCode();
+    // A transport error proves nothing about the outcome. Only a definite rejection from
+    // the private RPC or invalid returned evidence can fence the region for investigation.
+    if ((phase == Phase.PLAN || phase == Phase.APPLY || phase == Phase.SETTLE)
+        && switch (code) {
+          case INVALID_ARGUMENT, DATA_LOSS, FAILED_PRECONDITION, ALREADY_EXISTS, OUT_OF_RANGE ->
+              true;
+          default -> false;
+        }) {
+      stall(phase.name() + " " + code.name());
       return;
     }
-    if (++failures >= services.settings.attempts()) {
-      stall(reason);
-      return;
-    }
-    if (phase == Phase.PLAN) phase = Phase.DUE;
-    retryAt = now() + TimeUnit.MILLISECONDS.toNanos(target.intervalMs());
+    retryAt = retry.failed(now(), phase.name(), code);
   }
 
   private void stall(String reason) {

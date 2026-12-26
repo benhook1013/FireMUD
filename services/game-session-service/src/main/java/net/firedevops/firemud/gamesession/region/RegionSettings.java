@@ -14,7 +14,7 @@ public record RegionSettings(
     @DefaultValue("2") int perWorld,
     @DefaultValue("4") int recoveryWorkers,
     @DefaultValue("4") int renewalWorkers,
-    @DefaultValue("3") int attempts,
+    @DefaultValue("3") int alertAfterAttempts,
     @DefaultValue("256") int actions,
     @DefaultValue("128") int effects,
     @DefaultValue("8") int effectsPerTarget) {
@@ -26,7 +26,7 @@ public record RegionSettings(
         || workers <= perWorld
         || recoveryWorkers < 2
         || renewalWorkers < 2
-        || attempts < 1
+        || alertAfterAttempts < 1
         || actions < 1
         || effects < 1
         || effectsPerTarget < 1) {

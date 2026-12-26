@@ -174,6 +174,73 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
   }
 
   @Test
+  void releaseDrainsOnCloseAndCannotRemoveASuccessor() throws Exception {
+    try (var redis = RedisFixture.open()) {
+      var config = new RedisStandaloneConfiguration(REDIS.getHost(), REDIS.getMappedPort(PORT));
+      config.setUsername(PRINCIPAL);
+      config.setPassword(PASSWORD);
+      var factory = new LettuceConnectionFactory(config);
+      factory.afterPropertiesSet();
+      var recovery = org.mockito.Mockito.mock(RegionCommands.Recovery.class);
+      var key =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.lease(
+                  TENANT_ID, GAME_INSTANCE_ID_A, OPERATIONAL_REGION_ID));
+      var region =
+          CommandRegion.newBuilder()
+              .setTenantId(TENANT_ID.toString())
+              .setGameInstanceId(GAME_INSTANCE_ID_A.toString())
+              .setRegionId(OPERATIONAL_REGION_ID.toString())
+              .build();
+      try {
+        var template = new StringRedisTemplate(factory);
+        try (var scheduler = new RegionalLeaseOwner(template, recovery)) {
+          var grant = scheduler.acquire(region, 7, 60000).orElseThrow();
+          assertThat(grant.expired()).isFalse();
+          assertThat(grant.renew()).isTrue();
+          long checked = principalChecks(redis.admin());
+          assertThat(checked).isPositive();
+          assertThat(grant.current()).isTrue();
+          assertThat(grant.renew()).isTrue();
+          assertThat(principalChecks(redis.admin())).isEqualTo(checked);
+          factory.resetConnection();
+          assertThat(grant.current()).isTrue();
+          assertThat(principalChecks(redis.admin())).isEqualTo(checked + 1);
+          // Simulate a lost socket without deleting the lease. The same grant can resume.
+          factory.stop();
+          assertThatThrownBy(grant::renew).isInstanceOf(IllegalStateException.class);
+          assertThat(grant.expired()).isFalse();
+          factory.start();
+          assertThat(grant.renew()).isTrue();
+          grant.retire();
+          assertThat(grant.expired()).isTrue();
+        }
+        assertThat(redis.admin().get(key)).isNull();
+        byte[] successor = ascii(UUID.randomUUID().toString());
+        try (var scheduler = new RegionalLeaseOwner(template, recovery)) {
+          scheduler.acquire(region, 7, 60000).orElseThrow();
+          redis.admin().psetex(key, 60000, successor);
+          // Close while the old grant is still settling. Its release must compare the token.
+        }
+        assertThat(redis.admin().get(key)).isEqualTo(successor);
+      } finally {
+        factory.destroy();
+      }
+    }
+  }
+
+  private static long principalChecks(RedisCommands<byte[], byte[]> admin) {
+    String prefix = "cmdstat_acl|whoami:calls=";
+    return admin
+        .info("commandstats")
+        .lines()
+        .filter(line -> line.startsWith(prefix))
+        .mapToLong(line -> Long.parseLong(line.substring(prefix.length(), line.indexOf(','))))
+        .findFirst()
+        .orElse(0);
+  }
+
+  @Test
   void interruptionAfterRelinquishingLeavesNoRenewerUntilExpiry() throws Exception {
     try (var redis = RedisFixture.open()) {
       var play =

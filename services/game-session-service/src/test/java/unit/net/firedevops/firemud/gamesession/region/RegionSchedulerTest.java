@@ -155,6 +155,31 @@ class RegionSchedulerTest {
   }
 
   @Test
+  void waitingOnlyDuringTheAffectedRegionsRetryPause() throws Exception {
+    var other = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();
+    var attempts = new AtomicInteger();
+    when(lease.renew()).thenReturn(true);
+    when(db.pickOrAdvance(any(), any()))
+        .thenAnswer(i -> {
+          if (attempts.incrementAndGet() == 1) throw new IllegalStateException("connection");
+          List<CommandTurn> turns = i.getArgument(0);
+          var turn = turns.getFirst();
+          return java.util.Map.of(turn, PlanMovesRequest.newBuilder().setTurn(turn).build());
+        });
+    try (var scheduler = clock(250)) {
+      scheduler.reconcile(List.of(target(REGION, 250)));
+      pulseUntil(scheduler, () -> scheduler.waiting(REGION));
+      assertThat(scheduler.waiting(other)).isFalse();
+      time.set(TimeUnit.MILLISECONDS.toNanos(249));
+      scheduler.pulse();
+      assertThat(attempts.get()).isOne();
+      time.set(TimeUnit.MILLISECONDS.toNanos(250));
+      pulseUntil(scheduler, () -> !scheduler.waiting(REGION));
+      assertThat(attempts.get()).isEqualTo(2);
+    }
+  }
+
+  @Test
   void blockedWorldCannotUseAnotherWorldSlotOrBlockParallelRenewals() throws Exception {
     var other = REGION.toBuilder().setGameInstanceId(UUID.randomUUID().toString()).build();
     var same = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();

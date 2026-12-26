@@ -28,6 +28,8 @@ public final class MovePlanner {
       long timeoutMs,
       ToLongFunction<CommandRegion> stepDelayMs) {
     if (timeoutMs <= 0) throw new IllegalArgumentException("Route deadline required");
+    RegionMovesServiceGrpc.getReadMoveRoutesMethod();
+    if (world instanceof io.grpc.ManagedChannel channel) channel.getState(true);
     var peer = "spiffe://firemud/ns/" + namespace + "/sa/world-management-service";
     var client =
         RegionMovesServiceGrpc.newBlockingStub(world)

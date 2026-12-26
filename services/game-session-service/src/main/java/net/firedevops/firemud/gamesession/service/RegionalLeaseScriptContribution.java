@@ -7,7 +7,7 @@ import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 
 /** The command scheduler loads only its one-key lease script. */
 public final class RegionalLeaseScriptContribution implements RedisScriptContribution {
-  public static final String ID = "game-session.command-lease.v1";
+  public static final String ID = "game-session.command-lease.v2";
   public static final String PATH = "redis/lua/game-session-command-lease.lua";
 
   @Override
