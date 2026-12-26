@@ -17,6 +17,8 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegatio
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.IdempotencyConflictException;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.RecoveredCredential;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCredentialRequestDigestKeySource.CredentialDigestKey;
 import net.firedevops.firemud.common.EmailCanonicalization;
@@ -36,6 +38,25 @@ import org.springframework.transaction.support.TransactionTemplate;
  * The default-inactive runtime composition is outside this source intake.
  */
 public final class AccountGameplayCanonicalLoginOwner {
+  /** A retained LOGIN that stopped being current must not check a password past the limits. */
+  private static final CredentialVerifier REPLAY_ONLY =
+      new CredentialVerifier() {
+        @Override
+        public void verifyAbsentAccountCredential(String presentedCredential) {
+          throw unavailable();
+        }
+
+        @Override
+        public CredentialVerification verify(Account account, String presentedCredential) {
+          throw unavailable();
+        }
+
+        @Override
+        public void consumeOneTimeCredential(Account account, CredentialVerification verification) {
+          throw unavailable();
+        }
+      };
+
   private static final UUID DECOY_ACCOUNT_ID =
       UUID.fromString("03640e49-b334-4c03-8e4f-685bfd17ce17");
   private final AccountRepository accounts;
@@ -44,6 +65,7 @@ public final class AccountGameplayCanonicalLoginOwner {
   private final AccountGameplayDelegationIssuanceCommitService commitOwner;
   private final AccountGameplayDelegationResponseRecoveryOwner responseOwner;
   private final TransactionTemplate accountTransaction;
+  private final AccountPlayerSignInLimits signInLimits;
   private final Clock clock;
 
   public AccountGameplayCanonicalLoginOwner(
@@ -53,6 +75,7 @@ public final class AccountGameplayCanonicalLoginOwner {
       AccountGameplayDelegationIssuanceCommitService commitOwner,
       AccountGameplayDelegationResponseRecoveryOwner responseOwner,
       PlatformTransactionManager transactionManager,
+      AccountPlayerSignInLimits signInLimits,
       Clock clock) {
     this.accounts = Objects.requireNonNull(accounts, "Account repository is required");
     this.issuance = Objects.requireNonNull(issuance, "Account issuance owner is required");
@@ -63,6 +86,7 @@ public final class AccountGameplayCanonicalLoginOwner {
     this.accountTransaction =
         new TransactionTemplate(
             Objects.requireNonNull(transactionManager, "Account transaction manager is required"));
+    this.signInLimits = Objects.requireNonNull(signInLimits, "Sign-in limits are required");
     this.clock = Objects.requireNonNull(clock, "Clock is required");
   }
 
@@ -78,14 +102,25 @@ public final class AccountGameplayCanonicalLoginOwner {
     if (TransactionSynchronizationManager.isActualTransactionActive()) throw unavailable();
 
     String normalizedEmail = EmailCanonicalization.normalize(request.email());
+    boolean checksPassword =
+        credentialVerifier.checksPassword()
+            && Boolean.TRUE.equals(
+                accountTransaction.execute(status ->
+                    issuance.readCurrentGameplayLoginReplay(request.requestId()).isEmpty()));
     LoginPreparation preparation =
-        accountTransaction.execute(status ->
-            prepareOrReplay(
-                request, normalizedEmail, verifiedGameSessionWorkload, credentialVerifier));
-    if (preparation == null) throw unavailable();
-    if (preparation.authenticationFailure() != null) {
-      throw preparation.authenticationFailure();
-    }
+        checksPassword
+            ? signInLimits.signIn(
+                request.sourceContext().canonicalClientAddress(),
+                AccountCredentialAbuseService.Transport.TCP_PROXY,
+                normalizedEmail,
+                () ->
+                    prepareInTransaction(
+                        request, normalizedEmail, verifiedGameSessionWorkload, credentialVerifier))
+            : prepareInTransaction(
+                request,
+                normalizedEmail,
+                verifiedGameSessionWorkload,
+                credentialVerifier.checksPassword() ? REPLAY_ONLY : credentialVerifier);
     UUID accountId = preparation.accountId();
     if (accountId == null) throw unavailable();
 
@@ -98,6 +133,21 @@ public final class AccountGameplayCanonicalLoginOwner {
             accountId,
             new CallerIdentity(verifiedGameSessionWorkload, request.sourceContext().contextId()));
     return InitialGameplayLoginResult.fromRecoveredCredential(recovered);
+  }
+
+  private LoginPreparation prepareInTransaction(
+      CanonicalGameplayLoginRequest request,
+      String normalizedEmail,
+      String callerWorkload,
+      CredentialVerifier credentialVerifier) {
+    LoginPreparation preparation =
+        accountTransaction.execute(status ->
+            prepareOrReplay(request, normalizedEmail, callerWorkload, credentialVerifier));
+    if (preparation == null) throw unavailable();
+    if (preparation.authenticationFailure() != null) {
+      throw preparation.authenticationFailure();
+    }
+    return preparation;
   }
 
   private LoginPreparation prepareOrReplay(
@@ -265,6 +315,11 @@ public final class AccountGameplayCanonicalLoginOwner {
 
   /** Account's existing password/OTP authority; no credential value is retained in its result. */
   public interface CredentialVerifier {
+    /** False only where the credential cannot be guessed and costs no password hashing. */
+    default boolean checksPassword() {
+      return true;
+    }
+
     /**
      * Performs equivalent-cost credential verification against protected decoy evidence, without
      * creating or consuming Account/challenge state. A successful return grants no authentication.

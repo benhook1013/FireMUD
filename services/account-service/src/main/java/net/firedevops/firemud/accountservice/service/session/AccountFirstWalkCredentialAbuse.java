@@ -24,6 +24,7 @@ import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuse
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Buckets;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseSettlement;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseSubjectKeys.DigestKey;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import org.jooq.DSLContext;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -57,9 +58,35 @@ final class AccountFirstWalkCredentialAbuse implements AutoCloseable {
               new Rule(0, 5, 0, Duration.ofMinutes(1)),
               new Rule(0, 3, 200, Duration.ofMinutes(5))));
 
+  /**
+   * For players known by their own address. Twenty wrong passwords from one address, or five of
+   * them for a name that has five, start a wait there. Other addresses can still use that name, so
+   * nobody can keep its owner out.
+   */
+  static final AccountCredentialAbusePolicy PLAYERS =
+      players(
+          "playable-dev-players",
+          List.of(
+              new Rule(20, 0, 0, Duration.ofSeconds(30)),
+              new Rule(5, 5, 0, Duration.ofMinutes(1)),
+              new Rule(3, 3, 500, Duration.ofMinutes(5))));
+
+  /**
+   * For players who all arrive from one address. Only the name can tell them apart; the total is
+   * high enough that ordinary mistakes never reach it.
+   */
+  static final AccountCredentialAbusePolicy SHARED_ENTRY =
+      players(
+          "playable-dev-shared-entry",
+          List.of(
+              new Rule(1000, 0, 0, Duration.ofSeconds(30)),
+              new Rule(5, 5, 0, Duration.ofMinutes(1)),
+              new Rule(3, 3, 5000, Duration.ofMinutes(5))));
+
   private final LettuceAccountCoordinationPinnedConnectionProvider connections;
   private final DigestKey key;
   private final AccountCredentialAbuseService service;
+  private final AccountPlayerSignInLimits.Attempts players;
 
   /** Takes ownership of the connections; wipes the raw key. */
   AccountFirstWalkCredentialAbuse(
@@ -70,9 +97,38 @@ final class AccountFirstWalkCredentialAbuse implements AutoCloseable {
     } finally {
       Arrays.fill(rawKey, (byte) 0);
     }
-    service =
-        new AccountCredentialAbuseService(
-            AccountCredentialAbusePolicySource.controlled(POLICY, key), new Cache(), clock);
+    var cache = new Cache();
+    service = service(POLICY, cache, clock);
+    players =
+        new AccountPlayerSignInLimits.Attempts(
+            service(PLAYERS, cache, clock), service(SHARED_ENTRY, cache, clock));
+  }
+
+  private AccountCredentialAbuseService service(
+      AccountCredentialAbusePolicy policy, Backend cache, Clock clock) {
+    return new AccountCredentialAbuseService(
+        AccountCredentialAbusePolicySource.controlled(policy, key), cache, clock);
+  }
+
+  /** The operator's store limits; the admission cap is out of a stranger's reach. */
+  private static AccountCredentialAbusePolicy players(String scope, List<Rule> rules) {
+    return new AccountCredentialAbusePolicy(
+        scope,
+        POLICY.validFrom(),
+        POLICY.validUntil(),
+        POLICY.window(),
+        POLICY.timeToLive(),
+        POLICY.maximumLiveWindows(),
+        POLICY.maximumActiveSubjects(),
+        POLICY.maximumMemoryBytes(),
+        POLICY.maximumBucketMemoryBytes(),
+        1_000_000,
+        1_000_000,
+        POLICY.decisionTimeout(),
+        POLICY.maximumSignalSkew(),
+        POLICY.maximumRetry(),
+        POLICY.unavailableRetry(),
+        rules);
   }
 
   /** Pins this key and policy on a new installation, and refuses a different one afterwards. */
@@ -88,6 +144,10 @@ final class AccountFirstWalkCredentialAbuse implements AutoCloseable {
           "account-abuse-hmac is not the key this installation started with");
     }
     return service;
+  }
+
+  AccountPlayerSignInLimits.Attempts players() {
+    return players;
   }
 
   AccountCredentialAbuseService service() {

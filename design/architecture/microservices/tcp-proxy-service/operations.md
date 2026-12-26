@@ -85,7 +85,7 @@ When wiring alerts and runbooks for the TCP Proxy Service, focus on a small set 
   - Alert when `tcpproxy.connections.limit.exceeded` sustains non-zero values.
   - Watch `tcpproxy.connections.active` and `tcpproxy.connection.duration` distributions for sudden drops in median lifetime or spikes in very short-lived connections.
 - **Abuse and discard behavior**
-  - Track `tcpproxy.telnet.discarded` and its low-cardinality `reason` label, especially bounded buckets such as `line_size`, `malformed_envelope`, `mcp_budget`, `gateway_buffer_full`, and `proxy_protocol`.
+  - Track `tcpproxy.telnet.discarded` and its low-cardinality `reason` label, especially bounded buckets such as `line_size`, `malformed_envelope`, `mcp_budget`, `gateway_buffer_full`, `output_unread`, and `proxy_protocol`.
   - Combine discard alerts with application-layer metrics to decide whether to add capacity, tighten limits, or block specific sources.
 - **Gateway and TLS health**
   - Alert on sustained `tcpproxy.gateway.handshake.failures{reason!="timeout"}` and on long tails in `tcpproxy.websocket.reconnect.delay`.
@@ -154,7 +154,7 @@ Even though the proxy has no public API, the supporting event messages are defin
 
 ## Local Development
 
-Avoid logging raw Telnet input during local debugging, especially `LOGIN` lines. If deep payload logging is enabled for debugging, it must be explicitly opt-in and redact credentials.
+The proxy logs the name of each known command, never its arguments, and `(other)` for any other line, because a mistyped line can hold a password. Avoid logging raw Telnet input during local debugging, especially `LOGIN` lines. If deep payload logging is enabled for debugging, it must be explicitly opt-in and redact credentials.
 
 ### Local Telnet Proof
 

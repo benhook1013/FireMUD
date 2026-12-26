@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import javax.crypto.spec.SecretKeySpec;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.accountservice.dto.CanonicalGameplayLoginRequest;
@@ -40,6 +41,7 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegatio
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationPendingIdentity;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.repository.RetainedSubscriptionEvidenceRepository;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCanonicalLoginOwner;
@@ -257,6 +259,31 @@ class AccountGameplayPrimaryCredentialVerifierTest {
   }
 
   @Test
+  void webSignInsCheckAnUnknownNameExactlyLikeAWrongPassword() {
+    when(accounts.findByEmail("known@example.com")).thenReturn(Optional.of(account));
+    for (String name : List.of("known@example.com", "unknown@example.com")) {
+      for (BiConsumer<String, String> signIn :
+          List.<BiConsumer<String, String>>of(
+              authority::issuePlayerBootstrap, authority::authenticate)) {
+        Argon2 crypto = mock(Argon2.class);
+        try (var factory = mockStatic(Argon2Factory.class)) {
+          factory.when(Argon2Factory::create).thenReturn(crypto);
+          when(crypto.hash(eq(2), eq(65536), eq(1), any(char[].class)))
+              .thenReturn("process-local-decoy");
+          assertThatThrownBy(() -> signIn.accept(name, "wrong"))
+              .isInstanceOfSatisfying(
+                  AuthenticationException.class,
+                  denial ->
+                      assertThat(denial.getCode())
+                          .isEqualTo(AuthenticationErrorCodes.INVALID_CREDENTIALS));
+          verify(crypto, times(2)).verify(any(), any(char[].class));
+        }
+      }
+    }
+    verifyNoInteractions(jwt, sessions);
+  }
+
+  @Test
   void absentAccountAlwaysPerformsTwoNonAuthorizingDecoyVerifications() {
     Argon2 crypto = mock(Argon2.class);
     try (var factory = mockStatic(Argon2Factory.class)) {
@@ -454,7 +481,7 @@ class AccountGameplayPrimaryCredentialVerifierTest {
     assertDenial(
         () -> fixture.owner.authenticate(request("password"), WORKLOAD, verifier),
         AuthenticationErrorCodes.INVALID_CREDENTIALS);
-    assertThat(transactions.events).containsExactly("begin", "rollback");
+    assertThat(transactions.events).containsExactly("begin", "commit", "begin", "rollback");
     verify(accounts, never()).findByIdForUpdate(any());
     verifyNoInteractions(challenges, fixture.commit, fixture.response);
     verify(fixture.issuance, never()).beginPendingForAccount(any(), any(), any(), any(), any());
@@ -469,7 +496,7 @@ class AccountGameplayPrimaryCredentialVerifierTest {
     assertDenial(
         () -> fixture.owner.authenticate(request("wrong"), WORKLOAD, verifier),
         AuthenticationErrorCodes.INVALID_CREDENTIALS);
-    assertThat(transactions.events).containsExactly("begin", "commit");
+    assertThat(transactions.events).containsExactly("begin", "commit", "begin", "commit");
     assertThat(challenge.getInvalidAttemptCount()).isEqualTo(1);
     if (expired) verify(challenges).delete(challenge);
     else verify(challenges).save(challenge);
@@ -503,7 +530,7 @@ class AccountGameplayPrimaryCredentialVerifierTest {
     when(replay.identity()).thenReturn(identity);
     when(replay.state()).thenReturn(GameplayLoginReplayState.PENDING);
     when(fixture.issuance.readCurrentGameplayLoginReplay(REQUEST_ID))
-        .thenReturn(Optional.empty(), Optional.empty(), Optional.of(replay));
+        .thenReturn(Optional.empty(), Optional.empty(), Optional.empty(), Optional.of(replay));
     when(fixture.issuance.beginPendingForAccount(any(), any(), any(), any(), any()))
         .thenAnswer(call -> {
           assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
@@ -514,7 +541,8 @@ class AccountGameplayPrimaryCredentialVerifierTest {
     doAnswer(
             call -> {
               assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
-              assertThat(transactions.events).containsExactly("begin", "pending");
+              assertThat(transactions.events)
+                  .containsExactly("begin", "commit", "begin", "pending");
               transactions.events.add("consume");
               when(challenges.findByAccountId(42L)).thenReturn(Optional.empty());
               return null;
@@ -532,7 +560,9 @@ class AccountGameplayPrimaryCredentialVerifierTest {
     assertThatThrownBy(() -> fixture.owner.authenticate(request, WORKLOAD, verifier))
         .isSameAs(responseUnavailable);
     assertThat(transactions.events)
-        .containsExactly("begin", "pending", "consume", "commit", "begin", "commit");
+        .containsExactly(
+            "begin", "commit", "begin", "pending", "consume", "commit", "begin", "commit", "begin",
+            "commit");
     verify(challenges).delete(challenge);
     verify(challenges, times(2)).findByAccountId(42L);
     verify(fixture.issuance).beginPendingForAccount(any(), any(), any(), any(), any());
@@ -558,6 +588,7 @@ class AccountGameplayPrimaryCredentialVerifierTest {
             commit,
             response,
             transactions,
+            AccountPlayerSignInLimits.concurrencyOnly(),
             Clock.fixed(NOW, ZoneOffset.UTC));
 
     private OwnerFixture() {
