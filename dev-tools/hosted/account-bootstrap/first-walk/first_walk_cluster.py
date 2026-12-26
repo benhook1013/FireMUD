@@ -20,6 +20,7 @@ _KIND_ENVIRONMENT = ("env", "-u", "DOCKER_CONTEXT", "-u", "DOCKER_TLS_VERIFY", "
                      f"DOCKER_HOST={DOCKER_ARGV_PREFIX[2]}", "KIND_EXPERIMENTAL_PROVIDER=docker")
 _PSQL = 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"'
 _COPY = layout.NODE_DATA + "-before-update"
+_IDENTITY = "/var/lib/etcd/firemud-backup.db"  # Etcd's own Pod can write only there.
 _MARKER = "cluster-marker"  # Written before the cluster exists, in the folder only its node mounts.
 _SESSION_SECONDS = 30  # How long an open database session may take to answer or to end.
 
@@ -320,8 +321,20 @@ class FirstWalkCluster:
 
     def save_copy(self, path):
         """Write the copy to a new private file on this machine."""
+        self._save(path, ["tar", "-C", _COPY, "-czf", "-", "."])
+
+    def save_identity(self, path):
+        """Write Kubernetes' own store and keys. Only they hold the IDs that the world's records name."""
+        pki = "/etc/kubernetes/pki/etcd"
+        self._save(path, ["sh", "-ceu", (
+            f"rm -f {_IDENTITY}; "
+            f'crictl exec "$(crictl ps --name "^etcd$" -q | head -n 1)" etcdctl --endpoints=https://127.0.0.1:2379'
+            f" --cacert={pki}/ca.crt --cert={pki}/server.crt --key={pki}/server.key snapshot save {_IDENTITY} >&2; "
+            f"tar -C / -czf - etc/kubernetes {_IDENTITY[1:]}; rm {_IDENTITY}")])
+
+    def _save(self, path, command):
         with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as target:
-            subprocess.run([*self.dock, "tar", "-C", _COPY, "-czf", "-", "."], stdin=subprocess.DEVNULL, stdout=target,
+            subprocess.run([*self.dock, *command], stdin=subprocess.DEVNULL, stdout=target,
                            stderr=subprocess.DEVNULL, check=True, timeout=1800)
             target.flush()
             os.fsync(target.fileno())

@@ -19,6 +19,9 @@ _DATA, _FACTS = "data.tar.gz", "backup.json"
 # Account's signing key and its public half. ``restore`` needs none of it, because it stays
 # where that is still there. Without it the data of a lost machine could never be used again.
 _INSTALLATION, _FILES = "installation.tar.gz", ("keys", "terms", "journal.json", "public.json")
+# Kubernetes' store and keys. Many records name this cluster's IDs, and no other cluster can be given them by hand.
+_IDENTITY = "cluster.tar.gz"
+_DIGESTS = {_DATA: "sha256", _INSTALLATION: "installationSha256", _IDENTITY: "clusterSha256"}
 
 
 def backup(tool, target):
@@ -36,6 +39,7 @@ def backup(tool, target):
         "bytes": tool.cluster.data_bytes(),
     }
     _save_installation(tool, target / _INSTALLATION)
+    tool.cluster.save_identity(target / _IDENTITY)
     updates.write_before(tool)
     tool.journal.attempt(updates.STEP)  # If this is cut off, the next command puts the untouched copy back.
     tool.out("backup: stopping the game to copy its data")
@@ -52,8 +56,8 @@ def backup(tool, target):
     finally:
         tool.cluster.forget_copy()
     # Written last: a folder without it is not a backup.
-    write_private(target / _FACTS, json.dumps({**facts, "sha256": _digest(target / _DATA),
-                                               "installationSha256": _digest(target / _INSTALLATION)}, indent=2) + "\n")
+    write_private(target / _FACTS, json.dumps({
+        **facts, **{key: _digest(target / name) for name, key in _DIGESTS.items()}}, indent=2) + "\n")
     for folder in (target, target.parent):
         _keep_names(folder)
     tool.open_browser()
@@ -68,7 +72,7 @@ def restore(tool, source):
     require(facts.get("schema") == _SCHEMA, "This is another kind of backup")
     require(facts["cluster"] == tool.journal.receipt("cluster"),
             "This backup belongs to another installation. A world can only return to the cluster it was launched in")
-    for name, known in ((_DATA, "sha256"), (_INSTALLATION, "installationSha256")):
+    for name, known in _DIGESTS.items():
         require((source / name).is_file() and facts.get(known) == _digest(source / name), f"The backup's {name} is damaged")
     images = tool.journal.receipt("images")
     if facts["version"] != images["head"]:

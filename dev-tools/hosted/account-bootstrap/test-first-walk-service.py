@@ -246,7 +246,7 @@ class BackupTest(unittest.TestCase):
             get=lambda kind, name: {"kind": kind, "metadata": {"name": name}}, data_can_be_copied=lambda _bytes=0: True, data_bytes=lambda: 1,
             copy_is_whole=lambda: self.whole, copy_data=copy_data, forget_copy=forget,
             stop=lambda *names: events.append(f"stop {' '.join(names)}"), start=lambda *names: events.append(f"start {' '.join(names)}"),
-            save_copy=lambda path: path.write_bytes(self.copy),
+            save_identity=lambda path: os.close(os.open(path, os.O_CREAT, 0o600)), save_copy=lambda path: path.write_bytes(self.copy),
             load_copy=lambda path: setattr(self, "copy", path.read_bytes()))
         (self.folder / "keys").mkdir()
         (self.folder / "keys/passwords.json").write_text("{}", encoding="ascii")
