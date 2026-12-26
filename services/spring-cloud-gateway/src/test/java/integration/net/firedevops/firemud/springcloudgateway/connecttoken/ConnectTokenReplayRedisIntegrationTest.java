@@ -403,6 +403,33 @@ class ConnectTokenReplayRedisIntegrationTest {
 
   @Test
   @Order(11)
+  void aRedisAlmostOutOfMemoryStaysClosedAfterItHasRoomAgain() throws Exception {
+    Readiness reopened = reopened();
+    long used =
+        Long.parseLong(
+            admin
+                .sync()
+                .info("memory")
+                .lines()
+                .filter(line -> line.startsWith("used_memory:"))
+                .findFirst()
+                .orElseThrow()
+                .substring("used_memory:".length())
+                .trim());
+    admin.sync().configSet("maxmemory", Long.toString(used + used / 20L));
+    try {
+      assertRefused(token(reopened.replayAdmissionFence(), 0), Refusal.RETRY_LATER);
+      assertThatThrownBy(owner::observe).isInstanceOf(ReplayUnavailableException.class);
+    } finally {
+      admin.sync().configSet("maxmemory", "0");
+    }
+    Readiness closed = owner.observe();
+    assertThat(closed.state()).isEqualTo(State.QUARANTINED);
+    assertThat(closed.replayAdmissionFence()).isGreaterThan(reopened.replayAdmissionFence());
+  }
+
+  @Test
+  @Order(12)
   void losingTheRecordStartsAHigherFenceAndAMalformedOneChangesNothing() {
     long earlier = owner.observe().replayAdmissionFence();
     admin.sync().del(GatewayConnectTokenReplayContract.READINESS_KEY);

@@ -76,7 +76,7 @@ class FirstWalkInstall:
                 before_change=lambda: self.registration.revoke_before_change(),
                 administrator=lambda: self.keys.password("postgres"))
             self.operators = owners.Operators(self.cluster, self.keys, self.journal)
-            self.registration = Registration(self.cluster, self.operators, self.journal)
+            self.registration = Registration(self.cluster, self.operators, self.journal, sleep=self._sleep)
         return self.cluster
 
     def ensure_registered(self):

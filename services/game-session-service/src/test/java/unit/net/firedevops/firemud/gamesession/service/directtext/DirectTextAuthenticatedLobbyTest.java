@@ -159,7 +159,8 @@ class DirectTextAuthenticatedLobbyTest {
     when(observationOnly.evidence()).thenReturn(copiedEvidence);
     byte[] untrustedBytes = "untrusted-copy".getBytes(StandardCharsets.US_ASCII);
     when(observationOnly.compactJwtBytes()).thenReturn(untrustedBytes);
-    assertThatThrownBy(() -> f.owner.join(f.original, observationOnly, f.custody))
+    assertThatThrownBy(
+            () -> f.owner.join(f.original, observationOnly, f.custody, f.scope.recordId()))
         .isInstanceOf(IllegalStateException.class);
     verify(observationOnly, times(1)).compactJwtBytes();
     assertThat(untrustedBytes).containsOnly((byte) 0);
@@ -385,6 +386,27 @@ class DirectTextAuthenticatedLobbyTest {
   }
 
   @Test
+  void aRealmTheConnectionMayNotSelectIsNeverIssuedOrRetained() {
+    var f = new Fixture();
+    f.permitted.set(false);
+    when(f.selection.resolve(null, "public")).thenReturn(Optional.of(f.scope.publicTarget()));
+    assertThatThrownBy(() -> f.owner.realms(f.original, f.result, f.custody, null, "public"))
+        .isInstanceOf(DirectTextAuthenticatedLobbyOwner.TargetNotPermittedException.class);
+    verifyNoInteractions(f.account);
+    verify(f.repository, never()).retainScope(any(), any(), any());
+  }
+
+  @Test
+  void joinNeverActsOnAnotherScopeThanTheSelectedOne() {
+    var f = new Fixture();
+    assertThatThrownBy(() -> f.owner.join(f.original, f.result, f.custody, UUID.randomUUID()))
+        .isInstanceOf(IllegalStateException.class);
+    verifyNoInteractions(f.account);
+    assertThat(f.events).containsExactly("FREEZE", "ROLLBACK");
+    assertThat(f.retained.get().state()).isEqualTo(State.NEVER_DISPATCHED);
+  }
+
+  @Test
   void freshScopeIsRetainedAndIndependentlyReadAfterCommit() {
     var f = new Fixture();
     when(f.selection.resolve(null, "public")).thenReturn(Optional.of(f.scope.publicTarget()));
@@ -455,7 +477,7 @@ class DirectTextAuthenticatedLobbyTest {
               .isEqualTo(f.frozen.request().getRequestId());
           return positive();
         });
-    var observation = f.owner.join(f.original, f.result, f.custody);
+    var observation = f.owner.join(f.original, f.result, f.custody, f.scope.recordId());
     assertThat(observation.status())
         .isEqualTo(DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING);
     assertThat(observation.currentReply()).contains(positive());
@@ -481,8 +503,8 @@ class DirectTextAuthenticatedLobbyTest {
                 .setOutcomeCode(code)
                 .setError(ErrorDetail.newBuilder().setCode(code))
                 .build());
-    var first = f.owner.join(f.original, f.result, f.custody);
-    var continuation = f.owner.join(f.original, f.result, f.custody);
+    var first = f.owner.join(f.original, f.result, f.custody, f.scope.recordId());
+    var continuation = f.owner.join(f.original, f.result, f.custody, f.scope.recordId());
     assertThat(first.status())
         .isEqualTo(DirectTextAuthenticatedLobbyOwner.Status.RETAINED_UNRESOLVED);
     assertThat(continuation.requestId()).isEqualTo(first.requestId());
@@ -499,7 +521,7 @@ class DirectTextAuthenticatedLobbyTest {
               true); // Controlled reset at callback exit, not real receiving proof.
           return positive();
         });
-    var observation = f.owner.join(f.original, f.result, f.custody);
+    var observation = f.owner.join(f.original, f.result, f.custody, f.scope.recordId());
     assertThat(observation.status())
         .isEqualTo(DirectTextAuthenticatedLobbyOwner.Status.HISTORICAL_ONLY);
     assertThat(observation.currentReply()).isEmpty();
@@ -510,12 +532,12 @@ class DirectTextAuthenticatedLobbyTest {
   void lostClaimCommitCannotDispatchOrAllocateACompetitor() {
     var f = new Fixture();
     f.failClaimCommit.set(true);
-    assertThatThrownBy(() -> f.owner.join(f.original, f.result, f.custody))
+    assertThatThrownBy(() -> f.owner.join(f.original, f.result, f.custody, f.scope.recordId()))
         .isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(f.account);
     assertThat(f.retained.get().state()).isEqualTo(State.DISPATCH_POSSIBLE);
     f.failClaimCommit.set(false);
-    var continuation = f.owner.join(f.original, f.result, f.custody);
+    var continuation = f.owner.join(f.original, f.result, f.custody, f.scope.recordId());
     assertThat(continuation.requestId()).isEqualTo(f.frozen.requestId());
     verifyNoInteractions(f.account);
   }
@@ -524,7 +546,7 @@ class DirectTextAuthenticatedLobbyTest {
   void resetExpiredPrivateResultAndChangedTransportDenyBeforeEffects() {
     var f = new Fixture();
     f.live.set(false);
-    assertThatThrownBy(() -> f.owner.join(f.original, f.result, f.custody))
+    assertThatThrownBy(() -> f.owner.join(f.original, f.result, f.custody, f.scope.recordId()))
         .isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(f.repository, f.account);
     f.live.set(true);
@@ -562,6 +584,7 @@ class DirectTextAuthenticatedLobbyTest {
     final DirectTextWorldSelectionService selection = mock(DirectTextWorldSelectionService.class);
     final AccountClient account = mock(AccountClient.class);
     final AtomicBoolean live = new AtomicBoolean(true);
+    final AtomicBoolean permitted = new AtomicBoolean(true);
     final AtomicBoolean resetAfterCallback = new AtomicBoolean();
     final AtomicBoolean failClaimCommit = new AtomicBoolean();
     final List<String> events = new ArrayList<>();
@@ -571,6 +594,11 @@ class DirectTextAuthenticatedLobbyTest {
     final DirectTextAuthenticatedLobbyOwner owner;
     final DirectTextAuthenticatedLobbyCustody custody =
         new DirectTextAuthenticatedLobbyCustody() {
+          @Override
+          public boolean permits(CanonicalPlayableTarget target) {
+            return permitted.get();
+          }
+
           @Override
           public <T> T withCurrent(
               InitialGameplayLoginAttemptCoordinates coordinates,
