@@ -355,7 +355,7 @@ export_step = runtime_steps_by_name["Export fixed-tag preview image artifact"]
 upload_step = runtime_steps_by_name["Upload preview image artifact"]
 image_steps = {step.get("name"): step for step in workflow["jobs"]["pr-smoke-images"]["steps"]}
 build_runtime_step = image_steps["Build local PR runtime images"]
-# Both transports load the one saved set, under the name it was uploaded with.
+# Smoke loads the one saved set, under the name it was uploaded with.
 assert runtime_job["needs"] == ["image-meta", "pr-smoke-images"]
 assert workflow["jobs"]["pr-smoke-images"]["if"] == runtime_job["if"]
 load_step = runtime_steps_by_name["Download the images under test"]
@@ -363,148 +363,38 @@ assert "if" not in load_step and "if" not in runtime_steps_by_name["Load the ima
 assert load_step["with"]["name"] == image_steps["Upload the images under test"]["with"]["name"]
 setup_smoke_python_step = runtime_steps_by_name["Set up canonical Python"]
 run_smoke_step = runtime_steps_by_name["Run credential-free full-stack smoke"]
-stop_smoke_step = runtime_steps_by_name["Stop smoke stack"]
 assert "Build controller image for credential-free local validation" not in runtime_steps_by_name
 assert "Smoke controller image entrypoint and paused health" not in runtime_steps_by_name
 assert "if" not in build_runtime_step
-# Only one leg exports, and only after its own PLAY proof passed.
+# Smoke fails the job, so success() means that it passed or wasn't in scope.
 artifact_gate = (
-    "${{ success() && matrix.transport != 'telnet' "
-    "&& (needs.image-meta.outputs.runtime_smoke_required == 'false' "
-    "|| (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) "
     # A recomputed retarget merge cannot be selected by the publisher.
-    "&& (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}"
+    "${{ success() && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}"
 )
+assert runtime_steps.index(run_smoke_step) < runtime_steps.index(export_step)
 assert export_step["if"] == artifact_gate
 assert upload_step["if"] == artifact_gate
 assert runtime_steps_by_name["Summarize secure PR runtime artifact"]["if"] == artifact_gate
 assert "outputs" not in runtime_job
-assert runtime_job["strategy"] == {
-    "fail-fast": False,
-    "matrix": {"transport": (
-        "${{ fromJSON(needs.image-meta.outputs.runtime_smoke_required == 'true' "
-        "&& '[\"telnet\",\"websocket\"]' || '[\"build-only\"]') }}"
-    )},
-}
-assert run_smoke_step["id"] == "runtime-smoke"
-assert run_smoke_step["continue-on-error"] is True
-assert run_smoke_step["env"]["SMOKE_TRANSPORT"] == "${{ matrix.transport }}"
-smoke_gate = "${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}"
+assert "strategy" not in runtime_job
+assert "continue-on-error" not in run_smoke_step
+# An unknown scope runs Smoke instead of skipping it.
+smoke_gate = "${{ needs.image-meta.outputs.runtime_smoke_required != 'false' }}"
 assert setup_smoke_python_step["if"] == smoke_gate
 assert setup_smoke_python_step["uses"] == "./.github/actions/setup-python"
 assert setup_smoke_python_step["with"] == {"requirements": "smoke"}
 assert run_smoke_step["if"] == smoke_gate
-installed_smoke_run = run_smoke_step["run"]
-assert "installed-smoke/run_installed_smoke.py" in installed_smoke_run
-assert '--image-tag "$SMOKE_IMAGE_TAG" --checkout-sha "$MERGE_SHA"' in installed_smoke_run
-assert '--transport "$SMOKE_TRANSPORT"' in installed_smoke_run
-assert '--resume-cleanup "$cleanup_root"' in stop_smoke_step["run"]
-assert '--verify-cleanup "$cleanup_root"' in stop_smoke_step["run"]
-
-
-def run_mocked_smoke_shell(script, runner, resume_rc=0):
-    # Run the exact extracted step with no real tools or checkout. Even unexpected
-    # branch execution can only reach these stubs, never Docker or kubectl.
-    stubs = r"""
-python3() {
-  [[ "$1" == dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py ]] || return 97
-  shift
-  printf 'kind %s\n' "$1"
-  if [[ "$1" == --resume-cleanup ]]; then return "$MOCK_RESUME_RC"; fi
+# Pull requests, develop and main install and play in the same way.
+branch_steps = {
+    step.get("name"): step
+    for step in yaml.safe_load(
+        (Path(sys.argv[1]).parent / "smoke-full.yml").read_text(encoding="utf-8")
+    )["jobs"]["smoke-full"]["steps"]
 }
-bash() { return 97; }
-source() { return 97; }
-docker() { return 97; }
-"""
-    return subprocess.run(
-        ["/bin/bash", "--noprofile", "--norc", "-e", "-u", "-o", "pipefail", "-c", stubs + "\n" + script],
-        cwd=runner,
-        env={
-            "PATH": "/nonexistent",
-            "GITHUB_WORKSPACE": str(runner),
-            "RUNNER_TEMP": str(runner),
-            "KIND_NODE_IMAGE": "mock-node",
-            "SMOKE_IMAGE_TAG": "mock-tag",
-            "SMOKE_TRANSPORT": "telnet",
-            "MERGE_SHA": "0" * 40,
-            "MOCK_RESUME_RC": str(resume_rc),
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-
-with tempfile.TemporaryDirectory() as fixture_dir:
-    runner = Path(fixture_dir)
-    observed = run_mocked_smoke_shell(installed_smoke_run, runner)
-    assert observed.returncode == 0, observed.stderr
-    assert observed.stdout.splitlines() == ["kind --repo"], observed.stdout
-
-    # A complete or absent intent must still verify; a successful resume must
-    # reach the verifier, and a failed resume must not be treated as cleanup.
-    cleanup_root = runner / "firemud-installed-smoke"
-    cleanup_root.mkdir()
-    observed = run_mocked_smoke_shell(stop_smoke_step["run"], runner)
-    assert observed.returncode == 0, observed.stderr
-    assert observed.stdout.splitlines() == ["kind --verify-cleanup"], observed.stdout
-
-    (cleanup_root / "smoke-cleanup-intent.json").touch()
-    observed = run_mocked_smoke_shell(stop_smoke_step["run"], runner)
-    assert observed.returncode == 0, observed.stderr
-    assert observed.stdout.splitlines() == ["kind --resume-cleanup", "kind --verify-cleanup"], observed.stdout
-
-    observed = run_mocked_smoke_shell(stop_smoke_step["run"], runner, resume_rc=43)
-    assert observed.returncode == 43, observed.stderr
-    assert observed.stdout.splitlines() == ["kind --resume-cleanup"], observed.stdout
-
-    (cleanup_root / "smoke-cleanup-receipt.json").touch()
-    observed = run_mocked_smoke_shell(stop_smoke_step["run"], runner)
-    assert observed.returncode == 0, observed.stderr
-    assert observed.stdout.splitlines() == ["kind --verify-cleanup"], observed.stdout
-
-    # A pending Entity proof resumes only once all three of its records exist, and
-    # a stopped or pre-OPEN run resumes from its own intent until its own receipt is written.
-    entity = ["first-open-terminal-receipt.json", "first-open-termination-receipt.json", "entity-actor-state-intent.json"]
-    for records, resumes in (
-        (entity[:2], False),
-        (entity[1:], False),
-        (entity, True),
-        ([*entity, "smoke-cleanup-receipt.json"], False),
-        (["stopped-cleanup-intent.json"], True),
-        (["stopped-cleanup-intent.json", "stopped-cleanup-receipt.json"], False),
-        (["pre-open-cleanup-intent.json"], True),
-        (["pre-open-cleanup-intent.json", "pre-open-cleanup-receipt.json"], False),
-        (["pre-open-cleanup-receipt.json"], False),
-    ):
-        for retained in cleanup_root.iterdir():
-            retained.unlink()
-        for name in records:
-            (cleanup_root / name).touch()
-        observed = run_mocked_smoke_shell(stop_smoke_step["run"], runner)
-        assert observed.returncode == 0, observed.stderr
-        expected = ["kind --resume-cleanup"] * resumes + ["kind --verify-cleanup"]
-        assert observed.stdout.splitlines() == expected, (records, observed.stdout)
-        if records == ["pre-open-cleanup-intent.json"]:
-            failed_resume = run_mocked_smoke_shell(stop_smoke_step["run"], runner, resume_rc=43)
-            assert failed_resume.returncode == 43, failed_resume.stderr
-            assert failed_resume.stdout.splitlines() == ["kind --resume-cleanup"], failed_resume.stdout
-
-assert stop_smoke_step["if"] == (
-    "${{ always() && steps.runtime-smoke.outcome != 'skipped' "
-    "&& needs.image-meta.outputs.runtime_smoke_required == 'true' }}"
-)
-
-assert stop_smoke_step["id"] == "runtime-cleanup"
-guard = runtime_steps_by_name["Require successful runtime smoke and authenticated cleanup"]
-assert guard["if"] == "${{ always() }}"
-assert guard["env"] == {
-    "RUNTIME_SMOKE_REQUIRED": "${{ needs.image-meta.outputs.runtime_smoke_required }}",
-    "RUNTIME_SMOKE_OUTCOME": "${{ steps.runtime-smoke.outcome }}",
-    "RUNTIME_PLAY_QUALIFIED": "${{ steps.runtime-smoke.outputs.preview_artifact_qualified }}",
-    "RUNTIME_CLEANUP_OUTCOME": "${{ steps.runtime-cleanup.outcome }}",
-}
-# Terminal guard behavior is exercised by the dedicated runtime smoke guard contract.
+branch_smoke = branch_steps["🧪 Prove LOGIN, PLAY, LOOK and MOVE"]
+assert "first-walk/first_walk_smoke.py" in run_smoke_step["run"]
+assert run_smoke_step["run"] == branch_smoke["run"]
+assert "if" not in branch_smoke and "continue-on-error" not in branch_smoke
 assert "needs.pr-local-smoke.result == 'success'" in (
     workflow["jobs"]["dispatch-pr-runtime-publication"]["if"]
 )

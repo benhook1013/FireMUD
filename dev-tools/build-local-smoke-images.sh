@@ -36,11 +36,12 @@ for service in "${SERVICES[@]}"; do
   docker build \
     --build-context "repo_root=$ROOT_DIR" \
     --build-arg "BASE_IMAGE=$BASE_IMAGE" \
+    --label "net.firedevops.firemud.play.source=$IMAGE_TAG" \
     --file "$ROOT_DIR/services/$service/Dockerfile" \
     --tag "ghcr.io/benhook1013/${service}:${IMAGE_TAG}" \
     "$ROOT_DIR/services/$service/build/libs"
 done
 
-if [[ "${FIREMUD_BUILD_MIGRATION_DRIVER:-false}" == true ]]; then
-  bash "$ROOT_DIR/dev-tools/hosted/account-bootstrap/installed-smoke/build-migration-driver-image.sh" "$IMAGE_TAG" "$BASE_IMAGE"
+if [[ "${FIREMUD_BUILD_INSTALL_TOOL_IMAGES:-false}" == true ]]; then
+  bash "$ROOT_DIR/dev-tools/hosted/account-bootstrap/first-walk/build-tool-images.sh" "$IMAGE_TAG" "$BASE_IMAGE"
 fi
