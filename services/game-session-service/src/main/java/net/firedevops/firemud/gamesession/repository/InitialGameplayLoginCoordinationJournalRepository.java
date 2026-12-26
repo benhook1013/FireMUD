@@ -144,7 +144,8 @@ public final class InitialGameplayLoginCoordinationJournalRepository {
     }
     requireMutation();
     var retained = locked(coordinates);
-    if (!retained.abandoned() || retained.frozenRetirementRequest().isEmpty()
+    if (!retained.abandoned()
+        || retained.frozenRetirementRequest().isEmpty()
         || receipt.disposition() == Disposition.EXPIRED
             && retained.frozenRetirementRequest().orElseThrow().hasTokenWitness()) {
       throw new JournalConflictException();
@@ -221,25 +222,26 @@ public final class InitialGameplayLoginCoordinationJournalRepository {
     requireNoTransaction();
     return dsl.connectionResult(connection -> {
       requireConnection(connection, false);
-      return DSL.using(connection, SQLDialect.POSTGRES).fetch(
-            """
-            WITH due AS (
-              SELECT request_id FROM game_session_initial_gameplay_login_journal
-              WHERE next_try_at <= statement_timestamp() AND abandoned
-                AND (disposal_disposition IS NULL OR disposal_disposition = 'PENDING')
-              ORDER BY next_try_at, request_id LIMIT ? FOR UPDATE SKIP LOCKED
-            )
-            UPDATE game_session_initial_gameplay_login_journal AS journal
-            SET next_try_at = clock_timestamp() + interval '60 seconds'
-            FROM due WHERE journal.request_id = due.request_id
-            RETURNING journal.request_id, journal.caller_context_id, journal.expected_attempt_fence
-            """,
-            limit)
-        .map(row ->
-            new InitialGameplayLoginAttemptCoordinates(
-                required(row, "request_id", UUID.class),
-                required(row, "caller_context_id", UUID.class),
-                required(row, "expected_attempt_fence", Long.class)));
+      return DSL.using(connection, SQLDialect.POSTGRES)
+          .fetch(
+              """
+              WITH due AS (
+                SELECT request_id FROM game_session_initial_gameplay_login_journal
+                WHERE next_try_at <= statement_timestamp() AND abandoned
+                  AND (disposal_disposition IS NULL OR disposal_disposition = 'PENDING')
+                ORDER BY next_try_at, request_id LIMIT ? FOR UPDATE SKIP LOCKED
+              )
+              UPDATE game_session_initial_gameplay_login_journal AS journal
+              SET next_try_at = clock_timestamp() + interval '60 seconds'
+              FROM due WHERE journal.request_id = due.request_id
+              RETURNING journal.request_id, journal.caller_context_id, journal.expected_attempt_fence
+              """,
+              limit)
+          .map(row ->
+              new InitialGameplayLoginAttemptCoordinates(
+                  required(row, "request_id", UUID.class),
+                  required(row, "caller_context_id", UUID.class),
+                  required(row, "expected_attempt_fence", Long.class)));
     });
   }
 

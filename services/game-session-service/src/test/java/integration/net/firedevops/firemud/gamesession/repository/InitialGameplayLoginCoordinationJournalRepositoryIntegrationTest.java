@@ -283,8 +283,10 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
     transactions.executeWithoutResult(status -> journal.freezeRetirementRequest(original));
     var retained = journal.readCommitted(original).orElseThrow();
     var request = retained.frozenRetirementRequest().orElseThrow();
-    assertThatThrownBy(() -> transactions.executeWithoutResult(status ->
-        journal.recordDisposalReceipt(original, receipt(original, UUID.randomUUID(), Disposition.EXPIRED))))
+    assertThatThrownBy(() ->
+            transactions.executeWithoutResult(status ->
+                journal.recordDisposalReceipt(
+                    original, receipt(original, UUID.randomUUID(), Disposition.EXPIRED))))
         .isInstanceOf(JournalConflictException.class);
     assertThat(request.hasTokenWitness()).isTrue();
     assertThat(request.getTokenWitness()).isEqualTo(retained.verifiedWitness().orElseThrow());
@@ -584,17 +586,20 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
     seedWaitingRefusals(128);
     dsl.execute("UPDATE " + TABLE + " SET next_try_at=now()");
     var start = new CountDownLatch(1);
-    var other = new InitialGameplayLoginCoordinationJournalRepository(
-        DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES));
+    var other =
+        new InitialGameplayLoginCoordinationJournalRepository(
+            DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES));
     try (var pool = Executors.newFixedThreadPool(2)) {
-      var first = pool.submit(() -> {
-        await(start);
-        return journal.claimDueAbandonments(64);
-      });
-      var second = pool.submit(() -> {
-        await(start);
-        return other.claimDueAbandonments(64);
-      });
+      var first =
+          pool.submit(() -> {
+            await(start);
+            return journal.claimDueAbandonments(64);
+          });
+      var second =
+          pool.submit(() -> {
+            await(start);
+            return other.claimDueAbandonments(64);
+          });
       start.countDown();
       var left = first.get(5, TimeUnit.SECONDS);
       var right = second.get(5, TimeUnit.SECONDS);
@@ -602,7 +607,8 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
       assertThat(right).hasSize(64);
       assertThat(journal.claimDueAbandonments(64)).isEmpty();
       var lost = left.getFirst();
-      dsl.execute("UPDATE " + TABLE + " SET next_try_at=now() WHERE request_id=?", lost.requestId());
+      dsl.execute(
+          "UPDATE " + TABLE + " SET next_try_at=now() WHERE request_id=?", lost.requestId());
       assertThat(other.claimDueAbandonments(64)).containsExactly(lost);
     }
   }
@@ -613,21 +619,31 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
     assertThat(journal.claimDueAbandonments(64)).isEmpty();
     var first = journal.readRetainedPage(Optional.empty(), 1).getFirst();
     assertThat(first.retainedReceipt().orElseThrow().disposition()).isEqualTo(Disposition.PENDING);
-    dsl.execute("UPDATE " + TABLE + " SET next_try_at=now() WHERE request_id=?",
+    dsl.execute(
+        "UPDATE " + TABLE + " SET next_try_at=now() WHERE request_id=?",
         first.coordinates().requestId());
     assertThat(journal.claimDueAbandonments(64)).containsExactly(first.coordinates());
     assertThat(journal.claimDueAbandonments(64)).isEmpty();
   }
 
   private void seedWaitingRefusals(int count) {
-    dsl.execute("INSERT INTO " + TABLE + " (request_id,caller_context_id,expected_attempt_fence)"
-        + " SELECT gen_random_uuid(),gen_random_uuid(),1 FROM generate_series(1,?)", count);
+    dsl.execute(
+        "INSERT INTO "
+            + TABLE
+            + " (request_id,caller_context_id,expected_attempt_fence)"
+            + " SELECT gen_random_uuid(),gen_random_uuid(),1 FROM generate_series(1,?)",
+        count);
     // Encode the two 36-byte UUID fields of the witness-free retirement request.
-    assertThat(dsl.execute("UPDATE " + TABLE + " SET abandoned=true, abandoned_at=now(),"
-        + " retirement_request_bytes=decode('0a24','hex') || convert_to(request_id::text,'UTF8')"
-        + " || decode('1224','hex') || convert_to(caller_context_id::text,'UTF8'),"
-        + " disposal_operation_id=gen_random_uuid(), disposal_disposition='PENDING',"
-        + " disposal_proof_kind='NONE'")).isEqualTo(count);
+    assertThat(
+            dsl.execute(
+                "UPDATE "
+                    + TABLE
+                    + " SET abandoned=true, abandoned_at=now(),"
+                    + " retirement_request_bytes=decode('0a24','hex') || convert_to(request_id::text,'UTF8')"
+                    + " || decode('1224','hex') || convert_to(caller_context_id::text,'UTF8'),"
+                    + " disposal_operation_id=gen_random_uuid(), disposal_disposition='PENDING',"
+                    + " disposal_proof_kind='NONE'"))
+        .isEqualTo(count);
     dsl.execute("ANALYZE " + TABLE);
   }
 

@@ -93,12 +93,18 @@ class InitialGameplayLoginDisposalResultTest {
 
   @Test
   void rejectsExpiryForARequestWithAKnownToken() {
-    var expired = response().toBuilder()
-        .setDisposition(InitialGameplayLoginDisposalDisposition.INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_EXPIRED)
-        .setProofKind(InitialGameplayLoginDisposalProofKind.INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_GUARD_WINDOW_ELAPSED)
-        .build();
+    var expired =
+        response().toBuilder()
+            .setDisposition(
+                InitialGameplayLoginDisposalDisposition
+                    .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_EXPIRED)
+            .setProofKind(
+                InitialGameplayLoginDisposalProofKind
+                    .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_GUARD_WINDOW_ELAPSED)
+            .build();
     var witnessed = request().toBuilder().setTokenWitness(witness()).build();
-    assertThatThrownBy(() -> InitialGameplayLoginDisposalResult.fromAuthenticatedResponse(expired, witnessed))
+    assertThatThrownBy(
+            () -> InitialGameplayLoginDisposalResult.fromAuthenticatedResponse(expired, witnessed))
         .isInstanceOf(InitialGameplayLoginDisposalResult.InvalidResultException.class);
   }
 
