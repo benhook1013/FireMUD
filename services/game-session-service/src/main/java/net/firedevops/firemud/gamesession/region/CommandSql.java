@@ -36,10 +36,13 @@ final class CommandSql {
   }
 
   /**
-   * True only when PostgreSQL itself reported the error, which rolls the transaction back. A lost
+   * True only when nothing can have been committed. Either PostgreSQL itself reported the error,
+   * which rolls the transaction back, or the pool had no free connection to begin with. A lost
    * connection, a shutdown or a lost commit reply can hide a committed transaction.
    */
   static boolean rolledBack(Throwable failure) {
+    for (var cause = failure; cause != null; cause = cause.getCause())
+      if (cause instanceof java.sql.SQLTransientConnectionException) return true;
     String state = sqlState(failure);
     return state != null
         && !state.startsWith("08")
