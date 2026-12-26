@@ -1,0 +1,127 @@
+syntax = "proto3";
+
+package world_management.v1;
+
+import "game-session/v1/region_command.proto";
+import "google/protobuf/empty.proto";
+import "world-management/v1/world_management_service.proto";
+
+option java_package = "net.firedevops.firemud.worldmanagement.v1";
+option java_multiple_files = true;
+option java_outer_classname = "RegionMovesProto";
+
+// World owns these contracts. Only Game Logic may read, and only Game Session
+// may apply or settle. These methods have no public or player-direct route.
+service RegionMovesService {
+  rpc ReadMoveRoutes(ReadMoveRoutesRequest) returns (ReadMoveRoutesResponse);
+  rpc ApplyMoveBatch(ApplyMoveBatchRequest) returns (ApplyMoveBatchResponse);
+  rpc SettleRegion(SettleRegionRequest) returns (SettleRegionResponse);
+  rpc ReadLookRoom(ReadLookRoomRequest) returns (ReadLookRoomResponse);
+}
+
+message ReadMoveRoutesRequest {
+  game_session.v1.CommandTurn turn = 1;
+  repeated game_session.v1.PickedMove moves = 2;
+}
+
+message MoveRoute {
+  int64 from_room_instance_id = 1;
+  optional int64 from_location_version = 2;
+  int64 exit_id = 3;
+  int64 to_room_instance_id = 4;
+  int64 lifecycle_epoch = 5;
+}
+
+message MoveRouteAnswer {
+  game_session.v1.PickedMove move = 1;
+  oneof answer {
+    MoveRoute route = 2;
+    string refusal_reason = 3;
+  }
+}
+
+message ReadMoveRoutesResponse {
+  game_session.v1.CommandTurn turn = 1;
+  repeated MoveRouteAnswer answers = 2;
+}
+
+// Only moves, in original seal order. Ordinal gaps denote local refusals.
+// Game Session freezes the root effect UUIDv7 and digest before any send.
+message SealedMove {
+  optional int32 ordinal = 1;
+  string effect_id = 2;
+  game_session.v1.PickedMove move = 3;
+  MoveRoute route = 4;
+}
+
+message MoveBatch {
+  game_session.v1.CommandTurn turn = 1;
+  string batch_id = 2;
+  repeated SealedMove members = 3;
+  string digest = 4;
+}
+
+message MoveAnswer {
+  optional int32 ordinal = 1;
+  string effect_id = 2;
+  string command_id = 3;
+  oneof result {
+    int64 applied_version = 4;
+    string refused_reason = 5;
+    google.protobuf.Empty never = 6;
+  }
+}
+
+message MoveBatchAnswers {
+  string batch_id = 1;
+  string digest = 2;
+  repeated MoveAnswer answers = 3;
+}
+
+message ApplyMoveBatchRequest {
+  MoveBatch batch = 1;
+}
+
+message ApplyMoveBatchResponse {
+  oneof outcome {
+    MoveBatchAnswers stored = 1;
+    google.protobuf.Empty not_owner = 2;
+    google.protobuf.Empty digest_conflict = 3;
+    google.protobuf.Empty stale_tick = 4;
+  }
+}
+
+message SettleRegionRequest {
+  game_session.v1.RegionOwner installing = 1;
+  oneof prior {
+    MoveBatch open_batch = 2;
+    google.protobuf.Empty nothing_for_world = 3;
+  }
+}
+
+message SettleRegionResponse {
+  oneof outcome {
+    MoveBatchAnswers settled = 1;
+    google.protobuf.Empty installed_without_moves = 2;
+    google.protobuf.Empty stale_owner = 3;
+    google.protobuf.Empty conflicting_request = 4;
+  }
+}
+
+message ReadLookRoomRequest {
+  game_session.v1.LookRead read = 1;
+  string preferred_locale = 2;
+}
+
+message ReadLookRoomResponse {
+  oneof outcome {
+    LookRoomSnapshot room = 1;
+    int64 corrected_room_instance_id = 2;
+  }
+}
+
+message LookRoomSnapshot {
+  game_session.v1.LookProof proof = 1;
+  RoomSnapshot snapshot = 2;
+  repeated RoomOccupant occupants = 3;
+}

@@ -40,6 +40,45 @@ Current live substrate to keep in mind while reading:
 
 ---
 
+## Proposed regional command contract
+
+This is a contract for a proposed replacement. No handler, migration, scheduler or player path uses it yet. The accepted design elsewhere on this page still applies. Removing the Redis waiting and pending copies affects ADRs 0009, 0052, 0058, 0065 and 0071. Having Game Session dispatch MOVE directly to World affects ADR 0056. These changes await approval.
+
+| Owner | Contract |
+| --- | --- |
+| Game Session | [Forwarding, region ownership, picked commands and LOOK evidence](../../protos/game-session/v1/region_command.proto). [Region, session, actor, command, batch and notice tables](../../services/game-session-service/src/contract/V1093__region_commands.sql). |
+| Game Logic | [Planning and LOOK composition](../../protos/game-logic/v1/region_planning.proto). |
+| World | [Route facts, sealed moves, answers, settlement and room reads](../../protos/world-management/v1/region_moves.proto). [Owner, batch and member answers](../../services/world-management-service/src/contract/V1081__region_move_answers.sql). |
+| Entity | [Room entity and ground reads](../../protos/entity-management/v1/region_look.proto). |
+
+The SQL lives outside automatic migration. Integrators assign final numbers, register both runtime catalogs and update the migration inventory. [Shared examples](../../services/common-platform-core/src/testFixtures/java/net/firedevops/firemud/common/command/RegionCommandExamples.java) exercise the same inputs and outcomes for each owner. The predicates below describe permitted transitions on validated, scoped inputs. Each service must authenticate its caller, enforce the exact method allowlist, validate the complete player and domain context, and apply the transitions atomically under its own locks.
+
+### Admission and movement order
+
+Game Session gives each command a canonical UUIDv7 and a sequence within the connection generation. Send one group at a time per connection. A skipped group keeps its place. Resolve ambiguity by ID before sending another group. A definite stale-owner refusal permits a route refresh with the original IDs.
+
+[Admission](../../services/common-platform-core/src/main/java/net/firedevops/firemud/common/command/CommandIntake.java) first checks the embedded timestamp against database time, including on replay. Reject IDs older than the configured window (initially 24 hours) or beyond the future clock allowance. Match existing IDs within tenant and game instance by subject, actor and versioned normalized content fingerprint. A match costs no place. Refuse mismatches without revealing status.
+
+Lock regions for share in ID order, skipping busy regions, then lock session rows and actor rows for update in ID order. Recheck the epoch, opaque fence, owner count, served session, open binding generation, front-end generation and next sequence. Settle definite input decisions in order. Reserve capacity and increment the actor's persistent order on acceptance. Set the first eligible tick no earlier than the next tick under the region lock. Acknowledge only after commit. Use short lock deadlines and release connections before remote calls.
+
+The [command transitions](../../services/common-platform-core/src/main/java/net/firedevops/firemud/common/command/CommandTransitions.java) are internal to the existing [command status lifecycle](decisions/adr-0016-canonical-gameplay-command-status-lifecycle.md). Interactive intake is volatile. WAITING can become IN_BATCH, or end as NOT_APPLIED with a reason. A proven connection crash before staging records LOST_BEFORE_STAGING with NOT_APPLIED. Sealed moves finish as APPLIED with the next location version, REFUSED with a reason, or NEVER. Never infer non-application from a timeout.
+
+A connection transfer closes the old generation under the actor lock, then opens the new one on success or restores the old one on abort. Preserve saved commands, actor order, pace and path. Suppress output to superseded bindings. A session end marks the binding ended, drops waiting work under the region lock and lets sealed work finish before notifying teardown. A local NOT_SERVED requires consulting the connection holder. On no reply hold until the session deadline. On restart drop only the lost front-end generation's waiting work for sessions that have not transferred.
+
+The actor's last successful step plus the game delay rounded up to ticks determines when another step can run. Re-evaluate waiting steps at finish. A failed step, damage or combat start breaks the current path and drops waiting place-dependent commands on that path or earlier paths. Refuse late arrivals on broken paths. Advance the path when the player is told. A step back starts a new path and drops only lower paths. Never drop sealed commands this way.
+
+### Sealing, recovery and presentation
+
+Pick and idle use the same eligibility query. Inspect the first item in each independent order before testing its due time. A later place-dependent command cannot pass a paced step. Include timers, retries and follow-ups, reserve the effect lane, and apply [fair scheduling](decisions/adr-0065-deterministic-fair-entity-tick-scheduling.md) with actor order as `entity_enqueue_seq`. All producers take the shared region lock. For idle, lock free due regions and recheck eligibility, lease, owner, active state, tick and absence of an open batch in a fresh statement. Retry busy regions within milliseconds. Advance only the clock on an idle tick.
+
+Game Session owns the tick deadline. Game Logic reads routes once under a short deadline and returns one bound plan per pick. [Seal](../../services/common-platform-core/src/main/java/net/firedevops/firemud/common/command/BatchTransitions.java) under the region update lock for the same owner and tick with no open batch. Keep only unchanged waiting picks in order. Replan dependent operations. An empty seal consumes no tick. Recheck eligibility and pick again on this tick if needed. Persist fairness for actual members, local refusals, root allocations, and the exact World subset with original zero-based ordinals. [Manifest encoding](../../services/common-platform-core/src/main/java/net/firedevops/firemud/common/command/MoveBatchContract.java) fixes field order, big-endian integers and length-prefixed UTF-8. Wire digests are lowercase `sha256:` plus hex. SQL stores the 32 digest bytes. Never rebuild the subset from current queues.
+
+Each installation increments Game Session's owner count even across epochs. Revalidate the Redis lease after installing the fence and before every send. Settle alone installs World ownership, including first use. Apply and Settle lock the same World region through commit. After digest verification, replay stored matching answers before checking current owner, tick or live world. A fresh Apply needs the exact installed owner and a tick above the epoch's last batch tick. Validate active world, source version, room and exact exit, then commit all answers with the successful moves. A higher-count Settle retains stored answers or records NEVER for unanswered moves, and installs the new owner atomically. Counts can skip. Equal counts require identical requests. Reject lower counts. Send `nothing_for_world` only after the installed owner verifies there is no open batch or it contains only local refusals.
+
+Finish matches the current owner, exact open batch and immediately preceding tick. Join the stored World answers with local refusals exactly once, committing the command results, actor state, watermarks and notice together. A repeated finish returns the stored outcome. With only refusals, finish locally. On ambiguous dispatch resend the same subset under a rechecked lease. On exhaustion stall and alert with the batch open. Keep the latest World answers indefinitely and retain the tick watermark after deleting older answers. The current installation also pins its settlement answers for identical retries, even after a later Apply. Both owners require the ID window plus margin and clearance of all live references, retry, reconciliation, hold and restore obligations under [ADR 0163](decisions/adr-0163-service-owned-retention-classes-with-cross-service-safety.md) before cleanup.
+
+LOOK rechecks earlier steps after each save and finish. Wait only for unsaved, sealed or next-tick-due steps. At timeout report a pending step. Read the common scope, epoch, room and finished tick together with each service's last work tick and coverage of the intervening idle span. Game Logic reads World and Entity in parallel. Both prove the same floor with independent component versions. A room correction permits one retry of both reads without lowering the floor.
+
 ## Hybrid Tick Model
 
 FireMUD uses a **hybrid tick model** to balance real-time responsiveness with deterministic action resolution:
