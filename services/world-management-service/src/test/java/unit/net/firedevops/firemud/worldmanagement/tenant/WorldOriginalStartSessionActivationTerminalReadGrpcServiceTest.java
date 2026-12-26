@@ -12,6 +12,7 @@ import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Optional;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionEvidence;
@@ -29,6 +30,7 @@ import org.jooq.exception.DataAccessException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.TransientDataAccessResourceException;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Receiver denial ordering only; synthetic TLS context is not authenticated transport proof. */
@@ -148,7 +150,22 @@ class WorldOriginalStartSessionActivationTerminalReadGrpcServiceTest {
                 Status.Code.UNAVAILABLE,
                 "World activation terminal storage is unavailable"),
             new FailureCase(
-                new DataAccessException("private jOOQ storage detail"),
+                new CannotCreateTransactionException("private connection detail"),
+                Status.Code.UNAVAILABLE,
+                "World activation terminal storage is unavailable"),
+            new FailureCase(
+                new DataAccessException(
+                    "private lost connection detail", new SQLException("private", "08006")),
+                Status.Code.UNAVAILABLE,
+                "World activation terminal storage is unavailable"),
+            new FailureCase(
+                new DataAccessException(
+                    "private serialization detail", new SQLException("private", "40001")),
+                Status.Code.UNAVAILABLE,
+                "World activation terminal storage is unavailable"),
+            new FailureCase(
+                new DataAccessException(
+                    "private jOOQ storage detail", new SQLException("private", "42P01")),
                 Status.Code.INTERNAL,
                 "World activation terminal storage failed"),
             new FailureCase(

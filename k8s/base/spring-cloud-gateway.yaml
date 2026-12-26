@@ -198,10 +198,12 @@ spec:
   selector:
     app: spring-cloud-gateway
   ports:
-    - port: 80
+    - name: http
+      port: 80
       targetPort: 8080
       protocol: TCP
-    - port: 6565
+    - name: grpc
+      port: 6565
       targetPort: 6565
       protocol: TCP
   type: LoadBalancer

@@ -10,6 +10,7 @@ dependencies {
     implementation(libs.grpc.stub)
     implementation("tools.jackson.core:jackson-databind")
 
+    testImplementation(testFixtures(project(":common-test-support")))
     testImplementation(libs.spring.boot.starter.test)
 }
 

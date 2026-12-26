@@ -15,6 +15,8 @@ import net.firedevops.firemud.accountservice.service.session.AccountTenantCreati
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Outcome;
 import org.jooq.exception.DataAccessException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
@@ -23,6 +25,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Unregistered bounded creation orchestration; unknown delivery never authorizes another send. */
 final class AccountTenantCreationCoordinator {
+  private static final Logger LOG = LoggerFactory.getLogger(AccountTenantCreationCoordinator.class);
+
   private final AccountTenantCreationAdmissionOwner admission;
   private final AccountTenantCreationDispatchRepository dispatches;
   private final GameDesignAuthorizedTenantCreationClient creation;
@@ -175,8 +179,12 @@ final class AccountTenantCreationCoordinator {
       return outcomes.readOriginal(original.binding());
     } catch (StatusRuntimeException initial) {
       Status.Code code = initial.getStatus().getCode();
-      if (code != Status.Code.NOT_FOUND && code != Status.Code.FAILED_PRECONDITION) return null;
+      if (code != Status.Code.NOT_FOUND && code != Status.Code.FAILED_PRECONDITION) {
+        LOG.warn("Original tenant creation outcome is unavailable code={}", code);
+        return null;
+      }
     } catch (IllegalStateException uncertainRead) {
+      LOG.warn("Original tenant creation outcome is unavailable", uncertainRead);
       return null;
     }
     // An absent/nonterminal outcome can still belong to the valid in-flight initial dispatch.

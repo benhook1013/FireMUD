@@ -17,6 +17,7 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Date;
 import java.util.LinkedHashMap;
@@ -81,6 +82,40 @@ public final class LoopbackMtlsTestPki {
     return createInProcess(caCommonName, "localhost", leafStartOffset, leafEndOffset, identities);
   }
 
+  /**
+   * Issues one leaf per service as an installation does: valid as client and as server, with the
+   * service's workload URI and its name inside the cluster. Each alias is the service's name;
+   * {@code service#label} names another leaf of that service, such as its renewal, and {@code
+   * service#server-only} one that no client may use and {@code service#localhost-only} one without
+   * its name inside the cluster.
+   */
+  public static Pki createWorkloadsInProcess(
+      String caCommonName, String namespace, String... services) throws Exception {
+    return createInProcess(
+        caCommonName,
+        Duration.ofMinutes(-1),
+        Duration.ofDays(30),
+        Arrays.stream(services)
+            .map(alias -> {
+              String service = alias.split("#", 2)[0];
+              return new Leaf(
+                  alias,
+                  "spiffe://firemud/ns/" + namespace + "/sa/" + service,
+                  alias.endsWith("#localhost-only")
+                      ? List.of("localhost")
+                      : List.of(service + "." + namespace + ".svc.cluster.local", "localhost"),
+                  alias.endsWith("#server-only")
+                      ? new KeyPurposeId[] {KeyPurposeId.id_kp_serverAuth}
+                      : new KeyPurposeId[] {
+                        KeyPurposeId.id_kp_serverAuth, KeyPurposeId.id_kp_clientAuth
+                      });
+            })
+            .toList());
+  }
+
+  private record Leaf(
+      String alias, String workloadUri, List<String> dnsNames, KeyPurposeId... purposes) {}
+
   private static Pki createInProcess(
       String caCommonName,
       String serverAuthority,
@@ -91,6 +126,23 @@ public final class LoopbackMtlsTestPki {
     if (serverAuthority == null || serverAuthority.isBlank()) {
       throw new IllegalArgumentException("test server authority is required");
     }
+    return createInProcess(
+        caCommonName,
+        leafStartOffset,
+        leafEndOffset,
+        Arrays.stream(identities)
+            .map(spec ->
+                new Leaf(
+                    spec.alias(),
+                    spec.workloadUri(),
+                    List.of(spec.server() ? serverAuthority : "localhost"),
+                    spec.server() ? KeyPurposeId.id_kp_serverAuth : KeyPurposeId.id_kp_clientAuth))
+            .toList());
+  }
+
+  private static Pki createInProcess(
+      String caCommonName, Duration leafStartOffset, Duration leafEndOffset, List<Leaf> identities)
+      throws Exception {
     var keys = KeyPairGenerator.getInstance("RSA");
     keys.initialize(2048);
     var caKey = keys.generateKeyPair();
@@ -136,18 +188,15 @@ public final class LoopbackMtlsTestPki {
           Extension.keyUsage,
           false,
           new KeyUsage(KeyUsage.digitalSignature | KeyUsage.keyEncipherment));
-      leaf.addExtension(
-          Extension.extendedKeyUsage,
-          false,
-          new ExtendedKeyUsage(
-              spec.server() ? KeyPurposeId.id_kp_serverAuth : KeyPurposeId.id_kp_clientAuth));
+      leaf.addExtension(Extension.extendedKeyUsage, false, new ExtendedKeyUsage(spec.purposes()));
       var subjectAltNames = new ArrayList<GeneralName>();
       if (spec.workloadUri() != null) {
         subjectAltNames.add(
             new GeneralName(GeneralName.uniformResourceIdentifier, spec.workloadUri()));
       }
-      subjectAltNames.add(
-          new GeneralName(GeneralName.dNSName, spec.server() ? serverAuthority : "localhost"));
+      for (var name : spec.dnsNames()) {
+        subjectAltNames.add(new GeneralName(GeneralName.dNSName, name));
+      }
       subjectAltNames.add(new GeneralName(GeneralName.iPAddress, "127.0.0.1"));
       leaf.addExtension(
           Extension.subjectAlternativeName,

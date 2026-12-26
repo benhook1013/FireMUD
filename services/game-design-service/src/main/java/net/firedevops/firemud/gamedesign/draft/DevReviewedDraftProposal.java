@@ -25,14 +25,16 @@ import tools.jackson.databind.ObjectMapper;
 
 /**
  * The complete fixed first proposal for the playable-dev World: its rooms, one public realm that
- * accepts only assigned characters, and explicit declarations that it authors no Entity or
- * Automation content. The same operation over the same initial Draft always yields the same bytes,
- * so a lost reply can be recovered without storing a second copy. Building it grants no authority.
+ * accepts only assigned characters, the one game template a launch starts, and explicit
+ * declarations that it authors no Entity or Automation content. The same operation over the same
+ * initial Draft always yields the same bytes, so a lost reply can be recovered without storing a
+ * second copy. Building it grants no authority.
  */
 public final class DevReviewedDraftProposal {
   public static final String REALM_SLUG = "main";
   private static final String REALM_DISPLAY_NAME = "Main";
   private static final String REALM_LOGICAL_REVISION = "playable-dev-main-realm";
+  private static final String TEMPLATE_NAME = "Playable-dev world";
   private static final String IDENTITY_SCHEMA = "playable-dev-reviewed-draft-identity/v1";
   private static final int WORLD_REVISIONS = 6;
   private static final ObjectMapper JSON = new ObjectMapper();
@@ -62,6 +64,7 @@ public final class DevReviewedDraftProposal {
             TemplateConfigSource.ownerInventoryPayload(
                 Owner.AUTOMATION_SCRIPTING,
                 AutomationAuthoredSourceInventoryDeclaration.explicitEmpty())));
+    revisions.add(gameDesign(request, revisions.size(), "game-template", gameTemplate(request)));
     var world =
         PlayableDevTwoRoomWorldInput.build(
             DevOperatorAction.NAMESPACE,
@@ -124,6 +127,29 @@ public final class DevReviewedDraftProposal {
                 RealmEntryPolicy.StateScope.SHARED.name(),
                 "entryPolicy",
                 RealmEntryPolicy.EntryPolicy.PRESEEDED_ONLY.name())));
+  }
+
+  /** Launch must name a template; this one adds nothing to the published World and rules. */
+  private static String gameTemplate(ProposalRequest request) {
+    return TemplateConfigSource.createPayload(
+        TEMPLATE_NAME,
+        new TemplateConfigSource.Config(
+            JSON.writeValueAsString(
+                Map.of(
+                    "schemaVersion",
+                    1,
+                    "baseVersionId",
+                    request.initial().target().canonicalVersionId().toString(),
+                    "world",
+                    Map.of("regions", List.of(), "rooms", List.of()),
+                    "entity",
+                    Map.of("items", List.of(), "npcs", List.of()),
+                    "gameLogic",
+                    Map.of("inputs", List.of()),
+                    "automation",
+                    Map.of("scripts", List.of(), "scriptPatch", Map.of("presence", "ABSENT")),
+                    "supportedSettings",
+                    List.of()))));
   }
 
   private static RevisionPayload gameDesign(
