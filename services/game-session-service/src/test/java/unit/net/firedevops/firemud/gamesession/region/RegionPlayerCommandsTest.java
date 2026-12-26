@@ -364,7 +364,7 @@ class RegionPlayerCommandsTest {
     when(look.attempt(any(), anyLong(), any(), any(), any()))
         .thenAnswer(call -> {
           started.countDown();
-          release.await(5, TimeUnit.SECONDS);
+          assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
           return RegionPlayerLook.Pending.STOPPED;
         });
     var player = open(FIRST_SOCKET, this::save);

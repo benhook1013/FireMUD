@@ -92,7 +92,7 @@ final class RegionRunTest {
   private boolean refuse;
   private boolean loseReply;
   private Phase unavailable;
-  private long resumeAt;
+  private final AtomicLong resumeAt = new AtomicLong();
   private int applications;
   private RegionOwner installed;
   private Sealed open;
@@ -194,7 +194,7 @@ final class RegionRunTest {
   }
 
   private void checkOutage(Phase at) {
-    if (at == unavailable && time.get() < resumeAt) {
+    if (at == unavailable && time.get() < resumeAt.get()) {
       if (at == Phase.PLAN) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
       throw Status.UNAVAILABLE.asRuntimeException();
     }
@@ -561,7 +561,7 @@ final class RegionRunTest {
   @ValueSource(longs = {1750, 30000})
   void latePlanUsesTheSamePickAndFreshDeadline(long outageMs) {
     unavailable = Phase.PLAN;
-    resumeAt = TimeUnit.MILLISECONDS.toNanos(outageMs);
+    resumeAt.set(TimeUnit.MILLISECONDS.toNanos(outageMs));
     var run = start(REGION);
     tick(run);
     int failures = retryUntilResponsive(run);
@@ -578,7 +578,7 @@ final class RegionRunTest {
   @Test
   void settlementResumesWithoutReinstallingAndBeforeServingMoves() {
     unavailable = Phase.SETTLE;
-    resumeAt = TimeUnit.SECONDS.toNanos(30);
+    resumeAt.set(TimeUnit.SECONDS.toNanos(30));
     var run = new RegionRun(new Target(REGION, 1, Optional.empty(), 250), services, 0);
     run.run();
     var order = inOrder(recovery, sessions, calls);
@@ -601,7 +601,7 @@ final class RegionRunTest {
   @Test
   void lostWorldRepliesForThirtySecondsKeepOneDigestOneResultAndOneAlert() {
     unavailable = Phase.APPLY;
-    resumeAt = TimeUnit.SECONDS.toNanos(30);
+    resumeAt.set(TimeUnit.SECONDS.toNanos(30));
     var registry = new SimpleMeterRegistry();
     Metrics.addRegistry(registry);
     try {
@@ -631,7 +631,7 @@ final class RegionRunTest {
 
   private int retryUntilResponsive(RegionRun run) {
     int failures = 0;
-    while (time.get() < resumeAt) {
+    while (time.get() < resumeAt.get()) {
       assertThat(run.waiting()).isTrue();
       assertThat(run.lost()).isFalse();
       assertThat(run.phase).isEqualTo(unavailable);
@@ -664,7 +664,7 @@ final class RegionRunTest {
   void idleEligibilityFailureResumesWithOneTickAndNoCatchUpBurst() {
     count = 0;
     unavailable = Phase.DUE;
-    resumeAt = TimeUnit.SECONDS.toNanos(30);
+    resumeAt.set(TimeUnit.SECONDS.toNanos(30));
     var run = start(REGION);
     tick(run);
     retryUntilResponsive(run);
