@@ -1863,17 +1863,22 @@ jobs:
         env:
           QUICK_CHECKS: ${{ needs.changes.outputs.quick_checks }}
           ENFORCE_OUTCOME: ${{ steps.enforce.outcome }}
+          JOB_STATUS: ${{ job.status }}
         with:
           script: |
             const quick = process.env.QUICK_CHECKS === "true";
             const passed = process.env.ENFORCE_OUTCOME === "success";
-            const state = quick ? "pending" : (passed ? "success" : "failure");
+            // A cancelled run tested nothing to the end: say so rather than "did not pass".
+            const cancelled = process.env.JOB_STATUS === "cancelled";
+            const state = cancelled ? "error" : quick ? "pending" : (passed ? "success" : "failure");
             const pr = context.payload.pull_request;
             // Name the exact test merge and the comparison. The status is a summary
             // shared by every PR with this head; the run attempt it links to is the
             // proof, and branch names can move, so readers check that run.
             const merge = `merge ${context.sha}`;
-            const outcome = quick
+            const outcome = cancelled
+              ? `Full checks were cancelled, rerun them: ${merge}`
+              : quick
               ? `Quick checks only on ${merge}`
               : (passed ? `Full checks passed on ${merge}` : `Full checks did not pass on ${merge}`);
             const comparison = ` (#${pr.number} into ${pr.base.ref}`;

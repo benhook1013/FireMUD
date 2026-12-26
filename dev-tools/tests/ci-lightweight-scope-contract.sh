@@ -2133,11 +2133,12 @@ status_steps = [step for step in ci["jobs"]["validation-gate"]["steps"] if step.
 if len(status_steps) != 1 or ci["jobs"]["validation-gate"]["steps"][-1] is not status_steps[0]:
     raise SystemExit("Validation Gate must end by publishing the Full CI status")
 status_script = status_steps[0]["with"]["script"]
-for required in ('const state = quick ? "pending" : (passed ? "success" : "failure");', 'context: "Full CI"',
+for required in ('const state = cancelled ? "error" : quick ? "pending" : (passed ? "success" : "failure");', 'context: "Full CI"',
                  "sha: pr.head.sha", "github.rest.pulls.get(", "listCommitStatusesForRef("):
     if required not in status_script:
         raise SystemExit(f"Full CI status must keep {required}")
 require_equal(status_steps[0], ("env", "ENFORCE_OUTCOME"), "${{ steps.enforce.outcome }}", "ci workflow")
+require_equal(status_steps[0], ("env", "JOB_STATUS"), "${{ job.status }}", "ci workflow")
 require_equal(
     gate_enforcement_steps[0],
     ("env", "POSTGRES_RUNTIME_PROOF_CHANGED"),
@@ -2651,7 +2652,7 @@ const publish = new AsyncFunction("github", "context", "core", "process", step.w
 const head = "a".repeat(40);
 const url = "https://github.com/example/FireMUD/actions/runs/";
 async function run({runId = 200, attempt = "1", live = {}, statuses = [], pages = [statuses], pullError = false, statusError = false,
-    reads = [], quick = "false", base = "claude/parent"} = {}) {
+    reads = [], quick = "false", base = "claude/parent", jobStatus = "success"} = {}) {
   const written = [];
   const github = {rest: {
     pulls: {async get() {
@@ -2671,7 +2672,7 @@ async function run({runId = 200, attempt = "1", live = {}, statuses = [], pages 
   const context = {repo: {owner: "example", repo: "FireMUD"}, serverUrl: "https://github.com", runId, sha: "d".repeat(40),
     payload: {repository: {full_name: "example/FireMUD"},
       pull_request: {number: 42, head: {sha: head}, base: {ref: base}}}};
-  const env = {QUICK_CHECKS: quick, ENFORCE_OUTCOME: "success", GITHUB_RUN_ATTEMPT: attempt};
+  const env = {QUICK_CHECKS: quick, ENFORCE_OUTCOME: "success", GITHUB_RUN_ATTEMPT: attempt, JOB_STATUS: jobStatus};
   await publish(github, context, {notice() {}}, {env});
   return written;
 }
@@ -2716,6 +2717,11 @@ const other = count => Array.from({length: count}, (_, i) => ({context: `check $
   reads = [];
   assert.equal((await run({pages: Array.from({length: 12}, () => other(100)), reads})).length, 0);
   assert.equal(reads.length, 10, "stops at the page limit");
+  // A cancelled run says so, and never over a later run's result.
+  written = await run({jobStatus: "cancelled", quick: "true"});
+  assert.equal(written[0].state, "error");
+  assert.ok(written[0].description.startsWith("Full checks were cancelled, rerun them: merge "), written[0].description);
+  assert.equal((await run({jobStatus: "cancelled", statuses: [status(250, 1)]})).length, 0);
   // The description names the test merge, the PR and its base, within GitHub's 140 characters.
   written = await run();
   assert.equal(written[0].description, `Full checks passed on merge ${"d".repeat(40)} (#42 into claude/parent)`);
