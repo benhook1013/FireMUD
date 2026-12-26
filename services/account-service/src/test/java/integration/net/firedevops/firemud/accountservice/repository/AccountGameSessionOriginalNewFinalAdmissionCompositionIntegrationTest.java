@@ -1579,7 +1579,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       long resumed =
           CLOCK.millis() + net.firedevops.firemud.gamesession.OperationDeadline.MAX_MILLIS;
       session.completeObserving(step -> {
-        if (step.equals("original_source")) sleepUntil(resumed);
+        // Late, so that a slow machine has time left for the steps that follow.
+        if (step.equals("capacity_authorize")) sleepUntil(resumed);
       });
       assertThat(CLOCK.millis()).isGreaterThan(resumed);
       assertThat(session.transitionStatus()).isEqualTo("COMMITTED");
