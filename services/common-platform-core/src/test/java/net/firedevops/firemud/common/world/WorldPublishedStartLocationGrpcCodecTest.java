@@ -21,9 +21,9 @@ class WorldPublishedStartLocationGrpcCodecTest {
         .isEqualTo(expected.request());
 
     var firstResponse =
-        WorldPublishedStartLocationGrpcCodec.toResponse(expected.request(), expected);
+        AuthoringFixtures.startLocationResponse();
     var retryResponse =
-        WorldPublishedStartLocationGrpcCodec.toResponse(expected.request(), expected);
+        AuthoringFixtures.startLocationResponse();
     assertThat(retryResponse).isEqualTo(firstResponse);
     var first =
         WorldPublishedStartLocationGrpcCodec.fromResponse(expected.request(), firstResponse);
@@ -43,7 +43,7 @@ class WorldPublishedStartLocationGrpcCodecTest {
   void rejectsChangedSelectionAndSubstitutedReceiptAccountOrAppliedBytes() throws Exception {
     WorldPublishedStartLocationEvidence evidence = evidence();
     ReadWorldPublishedStartLocationResponse response =
-        WorldPublishedStartLocationGrpcCodec.toResponse(evidence.request(), evidence);
+        AuthoringFixtures.startLocationResponse();
 
     assertThatThrownBy(() ->
             WorldPublishedStartLocationGrpcCodec.fromResponse(
@@ -76,11 +76,13 @@ class WorldPublishedStartLocationGrpcCodecTest {
                     .build()))
         .isInstanceOf(IllegalArgumentException.class);
 
+    var owner =
+        AuthoringFixtures.committedFreshGraphReadback(AuthoringFixtures.freshGraphRequest());
     assertThatThrownBy(() ->
-            new WorldPublishedStartLocationEvidence(
+            WorldPublishedStartLocationEvidence.fromOwnerBytes(
                 evidence.request(),
                 evidence.selectorReceiptBytes(),
-                evidence.originalAccountBindingBytes(),
+                owner.fullBinding(),
                 new byte[] {1}))
         .isInstanceOf(IllegalArgumentException.class);
 
@@ -98,13 +100,13 @@ class WorldPublishedStartLocationGrpcCodecTest {
             evidence.request().appliedCommitId(),
             evidence.request().contentDigest(),
             evidence.request().digestSchemaVersion(),
-            evidence.request().worldAffectedTuples());
+            evidence.request().worldAffectedTuplesDigest());
     assertThatThrownBy(() ->
-            new WorldPublishedStartLocationEvidence(
+            WorldPublishedStartLocationEvidence.fromOwnerBytes(
                 changedIntake,
                 evidence.selectorReceiptBytes(),
-                evidence.originalAccountBindingBytes(),
-                evidence.appliedResultBytes()))
+                owner.fullBinding(),
+                owner.result()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("intake request");
   }
@@ -112,7 +114,9 @@ class WorldPublishedStartLocationGrpcCodecTest {
   @Test
   void requestCarrierSupportsSchemaFourAndUnboundedCanonicalDraftEpoch() throws Exception {
     WorldPublishedStartLocationEvidence.Request base = evidence().request();
-    var tuple = base.worldAffectedTuples().getFirst();
+    var tuple =
+        new WorldPublishedStartLocationEvidence.OwnedAffectedTuple(
+            "WORLD_MANAGEMENT", "region", "test-region", "aggregate", "test-region", "0");
     var largeEpochTuple =
         new WorldPublishedStartLocationEvidence.OwnedAffectedTuple(
             tuple.owner(),
@@ -142,7 +146,6 @@ class WorldPublishedStartLocationGrpcCodecTest {
 
     assertThat(roundTrip).isEqualTo(carrierRequest);
     assertThat(roundTrip.digestSchemaVersion()).isEqualTo(4);
-    assertThat(roundTrip.worldAffectedTuples().getFirst().expectedEpoch()).isEqualTo(LARGE_EPOCH);
 
     assertInvalidExpectedEpoch(tuple, null);
     assertInvalidExpectedEpoch(tuple, "-1");

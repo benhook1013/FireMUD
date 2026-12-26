@@ -40,6 +40,7 @@ import net.firedevops.firemud.gamedesign.publication.RealmPolicySourceRepository
 import net.firedevops.firemud.gamedesign.repository.GameRepository;
 import net.firedevops.firemud.gamedesign.repository.PublishAttemptRepository;
 import net.firedevops.firemud.gamedesign.repository.VersionRepository;
+import net.firedevops.firemud.gamedesign.service.impl.PublishedWorldSelectorFixtures;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.FlywayException;
@@ -727,7 +728,7 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
             draft.commitId(),
             draft.digest(),
             "ISOLATED-world-applied",
-            seed.world().appliedResultBytes(),
+            PublishedWorldSelectorFixtures.appliedResultBytes(draft),
             epochs);
     coordinator.recordOwnerOutcome(draft, outcome);
     IsolatedPublicationOwnerSetup.advanceIsolatedVisibility(dsl, draft, List.of(outcome));
@@ -1138,7 +1139,7 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
     var commit = selection.selectedCommit();
     var world = operation.world();
     var request = world.request();
-    var original = DraftAuthorizationFenceBinding.fromStored(world.originalAccountBindingBytes());
+    var receipt = world.selectorReceipt();
     String fixtureId =
         UUID.nameUUIDFromBytes("ISOLATED World inventory input".getBytes(StandardCharsets.UTF_8))
             .toString();
@@ -1162,7 +1163,7 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
             "intakeOperationId",
             fixtureId,
             "intakeRequestDigest",
-            sha256(world.originalAccountBindingBytes()),
+            receipt.accountBindingDigest(),
             "sourceOperationId",
             fixtureId,
             "sourceEvidenceDigest",
@@ -1173,7 +1174,7 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
         "selectedApplication",
         Map.of(
             "applicationOperationId",
-            original.operationId().toString(),
+            receipt.operationId().toString(),
             "applicationRequestId",
             commit.requestId().toString(),
             "appliedCommitId",
@@ -1181,7 +1182,7 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
             "bindingDigest",
             commit.digest(),
             "appliedResultDigest",
-            sha256(world.appliedResultBytes())));
+            world.appliedResultDigest()));
     result.put(
         "accountOrder",
         Map.of(

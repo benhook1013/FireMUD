@@ -197,36 +197,13 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
             new WorldSelectedDraftPublicationFreezeEvidence(request, acknowledgement),
             inventoryBytes,
             inventoryDigest);
-    var original =
-        net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.fromStored(
-            world.originalAccountBindingBytes());
-    var receipt =
-        net.firedevops.firemud.common.world.WorldDraftStartLocationEvidence.fromStored(
-            world.selectorReceiptBytes());
-    final tools.jackson.databind.JsonNode applied;
-    try {
-      applied = JSON.readTree(world.appliedResultBytes());
-    } catch (RuntimeException invalid) {
-      throw new IllegalArgumentException("Retained World APPLIED bytes are invalid", invalid);
-    }
-    byte[] operationBytes;
-    try {
-      operationBytes =
-          java.util.Base64.getDecoder().decode(applied.path("operationBytesBase64").textValue());
-    } catch (RuntimeException invalid) {
-      throw new IllegalArgumentException("Retained World APPLIED operation is invalid", invalid);
-    }
-    var operation =
-        new net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.FrameReader(
-            operationBytes);
-    operation.expect("world-draft-terminal-operation/v1");
-    String operationId = new String(operation.bytes(), java.nio.charset.StandardCharsets.UTF_8);
+    var receipt = world.selectorReceipt();
     var application = result.publicEvidence().selectedApplication();
-    if (!sha256(world.appliedResultBytes()).equals(application.appliedResultDigest())
-        || !original.operationId().equals(application.applicationOperationId())
-        || !application.applicationOperationId().toString().equals(operationId)
-        || !receipt.graphDigest().equals(result.publicEvidence().sourceModel().graphDigest())
-        || !receipt.graphDigest().equals(applied.path("graphDigest").textValue())) {
+    if (!world.appliedResultDigest().equals(application.appliedResultDigest())
+        || !receipt.operationId().equals(application.applicationOperationId())
+        || !receipt
+            .graphDigest()
+            .equals(result.publicEvidence().sourceModel().graphDigest())) {
       throw new IllegalArgumentException(
           "World inventory differs from exact selector APPLIED operation or graph");
     }

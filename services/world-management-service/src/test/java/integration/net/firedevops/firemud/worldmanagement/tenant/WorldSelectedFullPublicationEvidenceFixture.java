@@ -217,10 +217,10 @@ public final class WorldSelectedFullPublicationEvidenceFixture {
     var frozenRepository =
         new WorldCanonicalFrozenTopologyRepository(
             worldDsl, new WorldAuthoredGraphSnapshotRepository(worldDsl), topology, digestService);
-    var captured = frozenRepository.readCommitted(captureRequest).orElseThrow();
+    var captured = frozenRepository.readCommitted(captureRequest.selection()).orElseThrow();
     var publishedSource =
         new WorldPublishedStartLocationRepository(worldDsl, frozenRepository, applications)
-            .readCommitted(captureRequest)
+            .readCommitted(captureRequest.selection())
             .orElseThrow();
     var worldEvidence = publishedStartLocationEvidence(publishedSource);
     var worldDigest =
@@ -523,7 +523,7 @@ public final class WorldSelectedFullPublicationEvidenceFixture {
             freeze.contentDigest(),
             freeze.digestSchemaVersion(),
             tuples);
-    return new WorldPublishedStartLocationEvidence(
+    return WorldPublishedStartLocationEvidence.fromOwnerBytes(
         request,
         source.selectorReceipt().canonicalBytes(),
         source.appliedResult().application().operation().accountBindingBytes(),

@@ -372,7 +372,7 @@ class WorldSelectedPublicationPostgresIntegrationTest {
       WorldAuthoredGraphSnapshot.CaptureRequest selectorRequest =
           selectorRequest(appliedPlan, acknowledgement);
       WorldPublishedStartLocationSource selectorSource =
-          freezeFixture.selectorRepository().readCommitted(selectorRequest).orElseThrow();
+          freezeFixture.selectorRepository().readCommitted(selectorRequest.selection()).orElseThrow();
       assertThat(selectorSource.frozenTopology().status())
           .isEqualTo(WorldCanonicalFrozenTopology.STATUS);
       assertThat(selectorSource.frozenTopology().graphBytes())
@@ -476,7 +476,7 @@ class WorldSelectedPublicationPostgresIntegrationTest {
       assertThat(historicalJournal.readCommitted(originalRequest).orElseThrow().captureId())
           .isEqualTo(originalCapture.captureId());
       assertThat(
-              historicalJournal.readCommitted(originalRequest.freeze()).orElseThrow().resultBytes())
+              historicalJournal.readCommitted(originalRequest.freeze().selection()).orElseThrow().resultBytes())
           .containsExactly(originalCapture.resultBytes());
       assertThat(historicalService.capture(originalRequest).resultBytes())
           .containsExactly(originalCapture.resultBytes());
@@ -878,7 +878,7 @@ class WorldSelectedPublicationPostgresIntegrationTest {
     var source =
         fixture
             .selectorRepository()
-            .readCommitted(selectorRequest(plan, acknowledged))
+            .readCommitted(selectorRequest(plan, acknowledged).selection())
             .orElseThrow();
     var world = publishedStartLocationEvidence(source);
     var operation = new GameDesignPublicationOperationBinding(publication, world, inventory);
@@ -1208,7 +1208,7 @@ class WorldSelectedPublicationPostgresIntegrationTest {
                   .isEqualTo("repeatable read");
               assertThat(dsl.fetchSingle("SHOW transaction_read_only").get(0, String.class))
                   .isEqualTo("on");
-              return repository.readInOwnedSnapshot(request).orElseThrow();
+              return repository.readInOwnedSnapshot(request.selection()).orElseThrow();
             }));
     assertThat(actual.frozenTopology().captureId())
         .isEqualTo(retained.frozenTopology().captureId());
@@ -1220,7 +1220,7 @@ class WorldSelectedPublicationPostgresIntegrationTest {
         .containsExactly(retained.selectorReceipt().canonicalBytes());
 
     snapshot.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
-    assertThatThrownBy(() -> snapshot.execute(status -> repository.readInOwnedSnapshot(request)))
+    assertThatThrownBy(() -> snapshot.execute(status -> repository.readInOwnedSnapshot(request.selection())))
         .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class)
         .hasMessageContaining("read-only REPEATABLE READ owner transaction");
     assertThat(snapshotMutationRows(dsl)).isEqualTo(before);
@@ -1256,7 +1256,7 @@ class WorldSelectedPublicationPostgresIntegrationTest {
             freeze.contentDigest(),
             freeze.digestSchemaVersion(),
             tuples);
-    return new WorldPublishedStartLocationEvidence(
+    return WorldPublishedStartLocationEvidence.fromOwnerBytes(
         request,
         source.selectorReceipt().canonicalBytes(),
         source.appliedResult().application().operation().accountBindingBytes(),

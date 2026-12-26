@@ -5208,13 +5208,13 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var captured =
         new WorldCanonicalFrozenTopologyService(frozenRepository, world.manager())
             .capture(new WorldCanonicalFrozenTopology.Request(plan, captureRequest));
-    assertThat(frozenRepository.readCommitted(captureRequest).orElseThrow().graphBytes())
+    assertThat(frozenRepository.readCommitted(captureRequest.selection()).orElseThrow().graphBytes())
         .containsExactly(captured.graphBytes());
-    var selector =
-        publishedStartLocationEvidence(
-            new WorldPublishedStartLocationRepository(world.dsl(), frozenRepository, applications)
-                .readCommitted(captureRequest)
-                .orElseThrow());
+    var startLocation =
+        new WorldPublishedStartLocationRepository(world.dsl(), frozenRepository, applications)
+            .readCommitted(captureRequest.selection())
+            .orElseThrow();
+    var selector = publishedStartLocationEvidence(startLocation);
 
     // The published policy only takes its public realm values from this request.
     var catalogRequest =
@@ -5242,6 +5242,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             "controlled-generation-free",
             2L,
             selector,
+            startLocation.appliedResult(),
             inventoryEvidence);
     assertThat(
             GameDesignPublicationOperationBinding.fromStored(publishedSet.operationBytes())
@@ -6454,7 +6455,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             freeze.contentDigest(),
             freeze.digestSchemaVersion(),
             tuples);
-    return new WorldPublishedStartLocationEvidence(
+    return WorldPublishedStartLocationEvidence.fromOwnerBytes(
         request,
         source.selectorReceipt().canonicalBytes(),
         source.appliedResult().application().operation().accountBindingBytes(),
@@ -6471,6 +6472,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       String generationConfigRevision,
       long publicationVersionStateEpoch,
       WorldPublishedStartLocationEvidence seed,
+      WorldDraftGraphAppliedResult applied,
       WorldSelectedPublicationArtifactInventoryEvidence inventoryEvidence) {
     try {
       TargetProof target =
@@ -6482,12 +6484,13 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               source.sourceGameRowId(),
               source.sourceGameTenantKey(),
               source.provenanceKind());
-      var original = DraftAuthorizationFenceBinding.fromStored(seed.originalAccountBindingBytes());
+      var original = DraftAuthorizationFenceBinding.fromStored(
+              applied.application().operation().accountBindingBytes());
       var draft =
           DraftCommitBinding.fromStored(
               new String(original.gameDesignBinding(), StandardCharsets.UTF_8),
               original.inputDigest());
-      var selected = selection(draft, seed.appliedResultBytes(), publishRequestId);
+      var selected = selection(draft, applied.canonicalBytes(), publishRequestId);
       var account =
           publicationAccountBinding(
               source, original, selected, publishRequestId, canonicalVersionId);

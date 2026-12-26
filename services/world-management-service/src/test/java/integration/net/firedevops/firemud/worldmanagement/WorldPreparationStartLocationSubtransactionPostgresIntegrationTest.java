@@ -451,35 +451,31 @@ class WorldPreparationStartLocationSubtransactionPostgresIntegrationTest {
     selectedRequest.put("appliedCommitId", "controlled-commit");
     selectedRequest.put("contentDigest", "sha256:" + "d".repeat(64));
     selectedRequest.put("digestSchemaVersion", "4");
-    selectedRequest.put("worldAffectedTuples", List.of());
+    selectedRequest.put("worldAffectedTuplesDigest", "sha256:" + digestHex(new byte[0]));
     Map<String, Object> retainedRequest = new LinkedHashMap<>(selectedRequest);
     retainedRequest.put("versionStateEpoch", 7L);
 
     Map<String, Object> freezeRequest = new LinkedHashMap<>();
     selectedRequest.forEach((key, value) -> {
-      if (!key.equals("worldAffectedTuples")) freezeRequest.put(key, value);
+      if (!key.equals("worldAffectedTuplesDigest")) freezeRequest.put(key, value);
     });
     freezeRequest.remove("versionStateEpoch");
     freezeRequest.put("versionStateEpoch", 7L);
     freezeRequest.put("suppliedOwnedAffectedTuples", List.of());
 
     String receiptBytes64 = Base64.getEncoder().encodeToString(selectorReceiptBytes);
-    String accountBytes64 = Base64.getEncoder().encodeToString(accountBindingBytes);
-    String resultBytes64 = Base64.getEncoder().encodeToString(appliedResultBytes);
     Map<String, Object> evidence =
         Map.of(
-            "schema", "world-published-start-location-evidence/v1",
+            "schema", "world-published-start-location-evidence/v2",
             "request", selectedRequest,
             "selectorReceiptBytesBase64", receiptBytes64,
-            "originalAccountBindingBytesBase64", accountBytes64,
-            "appliedResultBytesBase64", resultBytes64);
+            "appliedResultDigest", resultDigest);
     byte[] evidenceBytes = json(evidence).getBytes(StandardCharsets.UTF_8);
     Map<String, Object> retainedEvidence =
         Map.of(
             "request", retainedRequest,
             "selectorReceiptBytes", receiptBytes64,
-            "originalAccountBindingBytes", accountBytes64,
-            "appliedResultBytes", resultBytes64);
+            "appliedResultDigest", resultDigest);
     String releaseAttestationJson =
         json(Map.of("schemaVersion", 4, "worldStartLocationEvidence", retainedEvidence));
     Map<String, Object> input =

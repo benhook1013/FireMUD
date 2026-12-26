@@ -66,16 +66,8 @@ public final class WorldPublicationTerminal {
       }
     }
 
-    public byte[] originalAccountBindingBytes() {
-      return worldEvidence().originalAccountBindingBytes();
-    }
-
     public byte[] selectorReceiptBytes() {
       return worldEvidence().selectorReceiptBytes();
-    }
-
-    public byte[] appliedResultBytes() {
-      return worldEvidence().appliedResultBytes();
     }
 
     public byte[] releaseContentBytes() {

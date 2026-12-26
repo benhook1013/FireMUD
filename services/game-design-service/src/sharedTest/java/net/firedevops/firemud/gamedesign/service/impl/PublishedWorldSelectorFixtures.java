@@ -25,11 +25,13 @@ import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 
 /** Stipulated original Account/APPLIED component bytes; no live producer/currentness proof. */
 public final class PublishedWorldSelectorFixtures {
+  public static final String DEFAULT_BASE_REFERENCE = "base-1";
+
   private final TargetProof target;
   private final String baseReference;
 
   private PublishedWorldSelectorFixtures(TargetProof target) {
-    this(target, "base-1");
+    this(target, DEFAULT_BASE_REFERENCE);
   }
 
   private PublishedWorldSelectorFixtures(TargetProof target, String baseReference) {
@@ -57,12 +59,29 @@ public final class PublishedWorldSelectorFixtures {
             original.appliedCommitId(),
             original.contentDigest(),
             digestSchemaVersion,
-            original.worldAffectedTuples());
+            original.worldAffectedTuplesDigest());
     return new WorldPublishedStartLocationEvidence(
         request,
         base.selectorReceiptBytes(),
-        base.originalAccountBindingBytes(),
-        base.appliedResultBytes());
+        base.appliedResultDigest());
+  }
+
+  /** The Draft that {@link #evidence(TargetProof, String)} selects. */
+  public static DraftCommitBinding freshDraft(TargetProof target, String baseReference)
+      throws Exception {
+    return new PublishedWorldSelectorFixtures(target, baseReference).freshGraphBinding();
+  }
+
+  /** The Account binding and APPLIED result behind World's stipulated evidence for this Draft. */
+  public static DraftAuthorizationFenceBinding.OwnerReadback originalOwner(DraftCommitBinding draft)
+      throws Exception {
+    return new PublishedWorldSelectorFixtures(draft.target(), draft.baseCommitId())
+        .ownerReadback(draft);
+  }
+
+  /** World's stipulated APPLIED result for this Draft, which the evidence names by digest. */
+  public static byte[] appliedResultBytes(DraftCommitBinding draft) throws Exception {
+    return originalOwner(draft).result();
   }
 
   public static WorldPublishedStartLocationEvidence evidence(TargetProof target) throws Exception {
@@ -150,6 +169,12 @@ public final class PublishedWorldSelectorFixtures {
         .toList();
   }
 
+  private DraftAuthorizationFenceBinding.OwnerReadback ownerReadback(DraftCommitBinding draft)
+      throws Exception {
+    return committedReadback(
+        WorldDraftTerminalReadEvidence.Request.create("test", accountBinding(draft)), true);
+  }
+
   private WorldPublishedStartLocationEvidence build() throws Exception {
     return build(freshGraphBinding());
   }
@@ -160,8 +185,7 @@ public final class PublishedWorldSelectorFixtures {
 
   private WorldPublishedStartLocationEvidence build(
       DraftCommitBinding draft, int attestationSchemaVersion) throws Exception {
-    var terminal = WorldDraftTerminalReadEvidence.Request.create("test", accountBinding(draft));
-    var result = committedReadback(terminal, true);
+    var result = ownerReadback(draft);
     var applied = JSON.readTree(result.result());
     var tuples =
         draft.affectedUnits(DraftCommitBinding.Owner.WORLD_MANAGEMENT).stream()
@@ -196,7 +220,7 @@ public final class PublishedWorldSelectorFixtures {
             "b".repeat(64),
             attestationSchemaVersion,
             tuples);
-    return new WorldPublishedStartLocationEvidence(
+    return WorldPublishedStartLocationEvidence.fromOwnerBytes(
         request,
         Base64.getDecoder().decode(applied.get("startLocationReceiptBase64").textValue()),
         result.fullBinding(),
@@ -207,7 +231,8 @@ public final class PublishedWorldSelectorFixtures {
   private final UUID REQUEST_ID = uuid("44444444-4444-4444-8444-444444444444");
   private final UUID COMMIT_ID = uuid("55555555-5555-4555-8555-555555555555");
   private final UUID FENCE_ID = uuid("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
-  private final UUID ACTOR_ID = uuid("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+  public static final UUID ACTOR_ID =
+      UUID.fromString("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
   private final UUID TENANT_ID;
   private final UUID VERSION_ID;
   private final UUID REVISION_ID = uuid("66666666-6666-4666-8666-666666666666");

@@ -982,13 +982,11 @@ public class VersionPublishCommandServiceImpl {
     AuthoredDraftPublishSelection selected = requireSelectedIntent(request);
     var evidence = bundle.worldPublishedStartLocationEvidence();
     var worldRequest = evidence.request();
-    var account = DraftAuthorizationFenceBinding.fromStored(evidence.originalAccountBindingBytes());
-    byte[] originalDraft = account.gameDesignBinding();
-    if (!Arrays.equals(originalDraft, selected.selectedCommit().canonicalBytes())
-        || !Arrays.equals(account.normalizedInput(), originalDraft)
-        || !selected.intent().selectedCommitDigest().equals(account.inputDigest())
-        || !selected.intent().selectedCommitRequestId().equals(account.requestId())
-        || !selected.intent().selectedCommitId().equals(account.commitId())
+    var receipt = evidence.selectorReceipt();
+    if (!selected.intent().selectedCommitDigest().equals(selected.selectedCommit().digest())
+        || !selected.intent().selectedCommitDigest().equals(receipt.bindingDigest())
+        || !selected.intent().selectedCommitRequestId().equals(receipt.requestId())
+        || !selected.intent().selectedCommitId().equals(receipt.commitId())
         || !selected.target().canonicalTenantId().equals(worldRequest.canonicalTenantId())
         || !selected.target().canonicalVersionId().equals(worldRequest.canonicalVersionId())
         || !selected.target().canonicalTenantId().equals(bundle.canonicalTenantId())

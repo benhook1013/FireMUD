@@ -2596,10 +2596,9 @@ class VersionPublishCommandServiceImplTest {
                 fixtureRequest.appliedCommitId(),
                 fixtureRequest.contentDigest(),
                 fixtureRequest.digestSchemaVersion(),
-                fixtureRequest.worldAffectedTuples()),
+                fixtureRequest.worldAffectedTuplesDigest()),
             fixtureEvidence.selectorReceiptBytes(),
-            fixtureEvidence.originalAccountBindingBytes(),
-            fixtureEvidence.appliedResultBytes());
+            fixtureEvidence.appliedResultDigest());
     List<PublishParticipantDigestDto> participantDigests =
         PublishedWorldSelectorFixtures.participants(
             10L, selectedEvidence, AuthoredWorldReleaseAttestationEvidence.SELECTOR_SCHEMA_VERSION);

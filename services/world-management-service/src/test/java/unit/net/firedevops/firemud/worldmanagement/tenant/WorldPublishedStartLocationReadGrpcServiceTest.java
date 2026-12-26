@@ -130,7 +130,7 @@ class WorldPublishedStartLocationReadGrpcServiceTest {
 
   private static ReadWorldPublishedStartLocationRequest request(String namespace) {
     return ReadWorldPublishedStartLocationRequest.newBuilder()
-        .setSchemaVersion(1)
+        .setSchemaVersion(2)
         .setTargetNamespace(namespace)
         .setCanonicalTenantId("11111111-1111-4111-8111-111111111111")
         .setCanonicalVersionId("22222222-2222-4222-8222-222222222222")
@@ -143,6 +143,7 @@ class WorldPublishedStartLocationReadGrpcServiceTest {
         .setAppliedCommitId("55555555-5555-4555-8555-555555555555")
         .setContentDigest("b".repeat(64))
         .setDigestSchemaVersion(3)
+        .setWorldAffectedTuplesDigest("sha256:" + "c".repeat(64))
         .build();
   }
 

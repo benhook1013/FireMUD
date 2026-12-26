@@ -1,14 +1,11 @@
 package net.firedevops.firemud.common.world;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
-import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -33,6 +30,10 @@ import tools.jackson.databind.json.JsonMapper;
 /**
  * Exact World selector readback for an immutable frozen publication selection.
  *
+ * <p>It names the selected world by digest and never repeats its content, because every launch and
+ * PLAY record carries it. {@link #fromOwnerBytes} checks the complete original bytes once, when they
+ * come from World.
+ *
  * <p>This evidence does not establish current Account permission, complete release evidence,
  * activation, or admission. Decoding and relation checks do not authenticate the producer. The
  * explicit mTLS client is responsible for authenticating World before accepting it.
@@ -40,16 +41,10 @@ import tools.jackson.databind.json.JsonMapper;
 public record WorldPublishedStartLocationEvidence(
     Request request,
     byte[] selectorReceiptBytes,
-    byte[] originalAccountBindingBytes,
-    byte[] appliedResultBytes) {
-  public static final String SCHEMA = "world-published-start-location-evidence/v1";
+    String appliedResultDigest) {
+  public static final String SCHEMA = "world-published-start-location-evidence/v2";
   private static final Set<String> EVIDENCE_FIELDS =
-      Set.of(
-          "schema",
-          "request",
-          "selectorReceiptBytesBase64",
-          "originalAccountBindingBytesBase64",
-          "appliedResultBytesBase64");
+      Set.of("schema", "request", "selectorReceiptBytesBase64", "appliedResultDigest");
   private static final Set<String> REQUEST_FIELDS =
       Set.of(
           "targetNamespace",
@@ -64,9 +59,7 @@ public record WorldPublishedStartLocationEvidence(
           "appliedCommitId",
           "contentDigest",
           "digestSchemaVersion",
-          "worldAffectedTuples");
-  private static final Set<String> TUPLE_FIELDS =
-      Set.of("owner", "aggregateType", "aggregateId", "scopeType", "scopeId", "expectedEpoch");
+          "worldAffectedTuplesDigest");
   private static final ObjectMapper JSON =
       JsonMapper.builder()
           .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
@@ -75,33 +68,42 @@ public record WorldPublishedStartLocationEvidence(
 
   private static final RecentlyDecoded<RecentlyDecoded.Bytes, WorldPublishedStartLocationEvidence>
       RECENT = RecentlyDecoded.ofBytes();
-  private static final RecentlyDecoded<Relation, Boolean> RECENT_RELATIONS =
-      new RecentlyDecoded<>((relation, valid) ->
-          (long) relation.receipt().capacity()
-              + relation.account().capacity()
-              + relation.applied().capacity());
   private static final RecentlyDecoded<WorldPublishedStartLocationEvidence, byte[]>
       RECENT_CANONICAL_BYTES = new RecentlyDecoded<>((evidence, canonical) -> canonical.length);
-
-  /** The complete input of the relation check. */
-  private record Relation(
-      Request request, ByteBuffer receipt, ByteBuffer account, ByteBuffer applied) {}
 
   public WorldPublishedStartLocationEvidence {
     Objects.requireNonNull(request, "request");
     selectorReceiptBytes = bytes(selectorReceiptBytes, "selectorReceiptBytes");
-    originalAccountBindingBytes = bytes(originalAccountBindingBytes, "originalAccountBindingBytes");
-    appliedResultBytes = bytes(appliedResultBytes, "appliedResultBytes");
-    byte[] receipt = selectorReceiptBytes;
-    byte[] account = originalAccountBindingBytes;
-    byte[] applied = appliedResultBytes;
-    RECENT_RELATIONS.get(
-        new Relation(
-            request, ByteBuffer.wrap(receipt), ByteBuffer.wrap(account), ByteBuffer.wrap(applied)),
-        () -> {
-          requireRelation(request, receipt, account, applied);
-          return true;
-        });
+    Request.requirePrefixedSha256(appliedResultDigest, "appliedResultDigest");
+    var receipt = WorldDraftStartLocationEvidence.fromStored(selectorReceiptBytes);
+    if (!receipt.targetNamespace().equals(request.targetNamespace())
+        || !receipt.commitId().toString().equals(request.appliedCommitId())
+        || !receipt.startLocation().tenantId().equals(request.canonicalTenantId())
+        || !receipt.startLocation().versionId().equals(request.canonicalVersionId())) {
+      throw new IllegalArgumentException(
+          "Published World selector receipt differs from selected APPLIED commit");
+    }
+  }
+
+  /** Checks World's complete original bytes against the selection and each other. */
+  public static WorldPublishedStartLocationEvidence fromOwnerBytes(
+      Request request,
+      byte[] selectorReceiptBytes,
+      byte[] originalAccountBindingBytes,
+      byte[] appliedResultBytes) {
+    Objects.requireNonNull(request, "request");
+    requireRelation(
+        request,
+        bytes(selectorReceiptBytes, "selectorReceiptBytes"),
+        bytes(originalAccountBindingBytes, "originalAccountBindingBytes"),
+        bytes(appliedResultBytes, "appliedResultBytes"));
+    return new WorldPublishedStartLocationEvidence(
+        request, selectorReceiptBytes, prefixedSha256(appliedResultBytes));
+  }
+
+  /** The original start-location receipt, which names the Account binding, draft and graph. */
+  public WorldDraftStartLocationEvidence selectorReceipt() {
+    return WorldDraftStartLocationEvidence.fromStored(selectorReceiptBytes);
   }
 
   @Override
@@ -110,32 +112,17 @@ public record WorldPublishedStartLocationEvidence(
   }
 
   @Override
-  public byte[] originalAccountBindingBytes() {
-    return originalAccountBindingBytes.clone();
-  }
-
-  @Override
-  public byte[] appliedResultBytes() {
-    return appliedResultBytes.clone();
-  }
-
-  @Override
   public boolean equals(Object other) {
     if (this == other) return true;
     if (!(other instanceof WorldPublishedStartLocationEvidence that)) return false;
     return request.equals(that.request)
         && Arrays.equals(selectorReceiptBytes, that.selectorReceiptBytes)
-        && Arrays.equals(originalAccountBindingBytes, that.originalAccountBindingBytes)
-        && Arrays.equals(appliedResultBytes, that.appliedResultBytes);
+        && appliedResultDigest.equals(that.appliedResultDigest);
   }
 
   @Override
   public int hashCode() {
-    int result = Objects.hash(request);
-    result = 31 * result + Arrays.hashCode(selectorReceiptBytes);
-    result = 31 * result + Arrays.hashCode(originalAccountBindingBytes);
-    result = 31 * result + Arrays.hashCode(appliedResultBytes);
-    return result;
+    return 31 * Objects.hash(request, appliedResultDigest) + Arrays.hashCode(selectorReceiptBytes);
   }
 
   /** Canonical, closed durable representation; this encoding does not authenticate World. */
@@ -149,10 +136,7 @@ public record WorldPublishedStartLocationEvidence(
     value.put("request", requestJson(request));
     value.put(
         "selectorReceiptBytesBase64", Base64.getEncoder().encodeToString(selectorReceiptBytes));
-    value.put(
-        "originalAccountBindingBytesBase64",
-        Base64.getEncoder().encodeToString(originalAccountBindingBytes));
-    value.put("appliedResultBytesBase64", Base64.getEncoder().encodeToString(appliedResultBytes));
+    value.put("appliedResultDigest", appliedResultDigest);
     try {
       return Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(value));
     } catch (IOException impossible) {
@@ -180,8 +164,7 @@ public record WorldPublishedStartLocationEvidence(
           new WorldPublishedStartLocationEvidence(
               parseRequest(root.get("request")),
               base64(root, "selectorReceiptBytesBase64"),
-              base64(root, "originalAccountBindingBytesBase64"),
-              base64(root, "appliedResultBytesBase64"));
+              text(root, "appliedResultDigest"));
       if (!Arrays.equals(stored, evidence.canonicalBytes())) {
         throw new IllegalArgumentException("Published World selector evidence is not canonical");
       }
@@ -222,15 +205,8 @@ public record WorldPublishedStartLocationEvidence(
                     unit.scopeType(),
                     unit.scopeId(),
                     unit.expectedEpoch()))
-            .sorted(
-                Comparator.comparing(OwnedAffectedTuple::owner)
-                    .thenComparing(OwnedAffectedTuple::aggregateType)
-                    .thenComparing(OwnedAffectedTuple::aggregateId)
-                    .thenComparing(OwnedAffectedTuple::scopeType)
-                    .thenComparing(OwnedAffectedTuple::scopeId)
-                    .thenComparing(OwnedAffectedTuple::expectedEpoch))
             .toList();
-    if (!request.worldAffectedTuples().equals(boundTuples)) {
+    if (!request.worldAffectedTuplesDigest().equals(OwnedAffectedTuple.digest(boundTuples))) {
       throw new IllegalArgumentException(
           "Published World selection changed the complete World affected set");
     }
@@ -303,24 +279,7 @@ public record WorldPublishedStartLocationEvidence(
 
   private static Request parseRequest(JsonNode node) {
     requireFields(node, REQUEST_FIELDS, "published World selector request");
-    JsonNode tuples = node.get("worldAffectedTuples");
-    if (tuples == null || !tuples.isArray()) {
-      throw new IllegalArgumentException("World affected tuple array is required");
-    }
-    List<OwnedAffectedTuple> affected = new ArrayList<>();
-    for (JsonNode tuple : tuples) {
-      requireFields(tuple, TUPLE_FIELDS, "World affected tuple");
-      affected.add(
-          new OwnedAffectedTuple(
-              text(tuple, "owner"),
-              text(tuple, "aggregateType"),
-              text(tuple, "aggregateId"),
-              text(tuple, "scopeType"),
-              text(tuple, "scopeId"),
-              text(tuple, "expectedEpoch")));
-    }
-    Request decoded =
-        new Request(
+    return new Request(
             text(node, "targetNamespace"),
             parseUuid(text(node, "canonicalTenantId"), "canonicalTenantId"),
             parseUuid(text(node, "canonicalVersionId"), "canonicalVersionId"),
@@ -333,11 +292,7 @@ public record WorldPublishedStartLocationEvidence(
             text(node, "appliedCommitId"),
             text(node, "contentDigest"),
             intValue(node, "digestSchemaVersion"),
-            affected);
-    if (!decoded.worldAffectedTuples().equals(affected)) {
-      throw new IllegalArgumentException("World affected tuples are not in canonical order");
-    }
-    return decoded;
+            text(node, "worldAffectedTuplesDigest"));
   }
 
   private static Map<String, Object> requestJson(Request request) {
@@ -354,20 +309,7 @@ public record WorldPublishedStartLocationEvidence(
     value.put("appliedCommitId", request.appliedCommitId());
     value.put("contentDigest", request.contentDigest());
     value.put("digestSchemaVersion", request.digestSchemaVersion());
-    value.put(
-        "worldAffectedTuples",
-        request.worldAffectedTuples().stream()
-            .map(tuple -> {
-              Map<String, Object> item = new LinkedHashMap<>();
-              item.put("owner", tuple.owner());
-              item.put("aggregateType", tuple.aggregateType());
-              item.put("aggregateId", tuple.aggregateId());
-              item.put("scopeType", tuple.scopeType());
-              item.put("scopeId", tuple.scopeId());
-              item.put("expectedEpoch", tuple.expectedEpoch());
-              return item;
-            })
-            .toList());
+    value.put("worldAffectedTuplesDigest", request.worldAffectedTuplesDigest());
     return value;
   }
 
@@ -451,8 +393,39 @@ public record WorldPublishedStartLocationEvidence(
       String appliedCommitId,
       String contentDigest,
       int digestSchemaVersion,
-      List<OwnedAffectedTuple> worldAffectedTuples) {
-    public static final int SCHEMA_VERSION = 1;
+      String worldAffectedTuplesDigest) {
+    public static final int SCHEMA_VERSION = 2;
+
+    /** Names the complete affected set by its digest. */
+    public Request(
+        String targetNamespace,
+        UUID canonicalTenantId,
+        UUID canonicalVersionId,
+        UUID intakeRequestId,
+        UUID publicationFence,
+        String publicationRequestId,
+        String requestDigest,
+        long versionStateEpoch,
+        String publishWorkflowId,
+        String appliedCommitId,
+        String contentDigest,
+        int digestSchemaVersion,
+        List<OwnedAffectedTuple> worldAffectedTuples) {
+      this(
+          targetNamespace,
+          canonicalTenantId,
+          canonicalVersionId,
+          intakeRequestId,
+          publicationFence,
+          publicationRequestId,
+          requestDigest,
+          versionStateEpoch,
+          publishWorkflowId,
+          appliedCommitId,
+          contentDigest,
+          digestSchemaVersion,
+          OwnedAffectedTuple.digest(worldAffectedTuples));
+    }
 
     public Request {
       if (!GrpcPeerIdentity.isValidNamespace(targetNamespace)) {
@@ -472,19 +445,7 @@ public record WorldPublishedStartLocationEvidence(
       if (digestSchemaVersion != 2 && digestSchemaVersion != 3 && digestSchemaVersion != 4) {
         throw new IllegalArgumentException("Unsupported World digest schema version");
       }
-      Objects.requireNonNull(worldAffectedTuples, "worldAffectedTuples");
-      List<OwnedAffectedTuple> ordered = new ArrayList<>(worldAffectedTuples);
-      ordered.sort(
-          Comparator.comparing(OwnedAffectedTuple::owner)
-              .thenComparing(OwnedAffectedTuple::aggregateType)
-              .thenComparing(OwnedAffectedTuple::aggregateId)
-              .thenComparing(OwnedAffectedTuple::scopeType)
-              .thenComparing(OwnedAffectedTuple::scopeId)
-              .thenComparing(OwnedAffectedTuple::expectedEpoch));
-      if (ordered.stream().distinct().count() != ordered.size()) {
-        throw new IllegalArgumentException("duplicate World affected tuple");
-      }
-      worldAffectedTuples = List.copyOf(ordered);
+      requirePrefixedSha256(worldAffectedTuplesDigest, "worldAffectedTuplesDigest");
     }
 
     private static void requireUuid(UUID value, String name) {
@@ -496,6 +457,12 @@ public record WorldPublishedStartLocationEvidence(
     private static void requireText(String value, String name) {
       if (value == null || value.isBlank())
         throw new IllegalArgumentException(name + " is required");
+    }
+
+    private static void requirePrefixedSha256(String value, String name) {
+      if (value == null || !value.matches("sha256:[0-9a-f]{64}")) {
+        throw new IllegalArgumentException(name + " must be a canonical SHA-256 digest");
+      }
     }
 
     private static void requireSha256(String value, String name) {
@@ -523,9 +490,37 @@ public record WorldPublishedStartLocationEvidence(
       if (scopeType.isEmpty() != scopeId.isEmpty()) {
         throw new IllegalArgumentException("scopeType and scopeId must both be present or absent");
       }
+      if ((aggregateType + aggregateId + scopeType + scopeId).matches("(?s).*[\\t\\n].*")) {
+        throw new IllegalArgumentException("World affected tuple contains a separator");
+      }
       if (expectedEpoch == null || !expectedEpoch.matches("0|[1-9][0-9]*")) {
         throw new IllegalArgumentException("expectedEpoch must be canonical non-negative decimal");
       }
+    }
+
+    /**
+     * One line per tuple in order, its fields separated by tabs. SQL calculates the same digest, so
+     * neither separator may be in a field.
+     */
+    static String digest(List<OwnedAffectedTuple> tuples) {
+      Objects.requireNonNull(tuples, "worldAffectedTuples");
+      List<String> lines =
+          tuples.stream()
+              .map(tuple ->
+                  String.join(
+                      "\t",
+                      tuple.owner,
+                      tuple.aggregateType,
+                      tuple.aggregateId,
+                      tuple.scopeType,
+                      tuple.scopeId,
+                      tuple.expectedEpoch))
+              .sorted()
+              .toList();
+      if (lines.stream().distinct().count() != lines.size()) {
+        throw new IllegalArgumentException("duplicate World affected tuple");
+      }
+      return prefixedSha256(String.join("\n", lines).getBytes(StandardCharsets.UTF_8));
     }
 
     private static void requireTupleText(String value, String name) {

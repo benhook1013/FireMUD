@@ -760,17 +760,20 @@ class AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest {
             "appliedCommitId", jsonString(selectedCommit.commitId().toString()),
             "contentDigest", jsonString(contentDigest),
             "digestSchemaVersion", "3",
-            "worldAffectedTuples", expectedTuples);
+            "worldAffectedTuplesDigest",
+                jsonString(sha256(utf8("WORLD_MANAGEMENT\tregion\ttest-region\taggregate\ttest-region\t0"))));
+    String receiptJson =
+        jsonObject(
+            "operationId", jsonString(applicationOperationId.toString()),
+            "bindingDigest", jsonString(selectedCommit.digest()),
+            "graphDigest", jsonString(graphDigest));
     String selectorJson =
         jsonObject(
-            "schema", jsonString("world-published-start-location-evidence/v1"),
+            "schema", jsonString("world-published-start-location-evidence/v2"),
             "request", selectorRequest,
             "selectorReceiptBytesBase64",
-                jsonString(Base64.getEncoder().encodeToString(utf8("test-only selector receipt"))),
-            "originalAccountBindingBytesBase64",
-                jsonString(Base64.getEncoder().encodeToString(accountBinding)),
-            "appliedResultBytesBase64",
-                jsonString(Base64.getEncoder().encodeToString(appliedBytes)));
+                jsonString(Base64.getEncoder().encodeToString(utf8(receiptJson))),
+            "appliedResultDigest", jsonString(sha256(appliedBytes)));
     byte[] selectorBytes = utf8(selectorJson);
     String regionFamilyCount = familyCount("REGION", regionRowCount);
     String modelJson =

@@ -167,7 +167,7 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
     var exact = new WorldCanonicalFrozenTopologyService(detached, manager);
     assertThat(detached.readCommitted(fixture.request()).orElseThrow().resultBytes())
         .containsExactly(captured.resultBytes());
-    assertThat(detached.readCommitted(fixture.request().freeze()).orElseThrow().captureId())
+    assertThat(detached.readCommitted(fixture.request().freeze().selection()).orElseThrow().captureId())
         .isEqualTo(captured.captureId());
     assertThat(exact.capture(fixture.request()).captureId()).isEqualTo(captured.captureId());
     assertThat(exact.readCommitted(fixture.request()).orElseThrow().graphBytes())
@@ -266,10 +266,10 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
           .hasMessageContaining("changed complete input or checkpoint");
       if (changed.freeze().equals(r)) {
         // The selector-only overload reconstructs its binding from retained history.
-        assertThat(journal.readCommitted(changed.freeze()).orElseThrow().captureId())
+        assertThat(journal.readCommitted(changed.freeze().selection()).orElseThrow().captureId())
             .isEqualTo(original.captureId());
       } else {
-        assertThatThrownBy(() -> journal.readCommitted(changed.freeze()))
+        assertThatThrownBy(() -> journal.readCommitted(changed.freeze().selection()))
             .hasMessageContaining("changed complete input or checkpoint");
       }
       assertThatThrownBy(() -> owner.capture(changed))
@@ -451,7 +451,7 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
       // Both real repository overloads first accept exactly the unmodified copied journal.
       assertThat(reader.readCommitted(fixture.request()).orElseThrow().resultBytes())
           .containsExactly(original.resultBytes());
-      assertThat(reader.readCommitted(fixture.request().freeze()).orElseThrow().graphBytes())
+      assertThat(reader.readCommitted(fixture.request().freeze().selection()).orElseThrow().graphBytes())
           .containsExactly(original.graphBytes());
       assertThat(
               clone.execute(
@@ -474,7 +474,7 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
       assertThatThrownBy(() -> reader.readCommitted(fixture.request()))
           .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class)
           .hasMessageContaining(diagnostic);
-      assertThatThrownBy(() -> reader.readCommitted(fixture.request().freeze()))
+      assertThatThrownBy(() -> reader.readCommitted(fixture.request().freeze().selection()))
           .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class)
           .hasMessageContaining(diagnostic);
       assertThat(
@@ -550,7 +550,7 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
                 clone, deniedOwner, topology(clone), deniedDigest);
         assertThat(reader.readCommitted(fixture.request()).orElseThrow().resultBytes())
             .containsExactly(original.resultBytes());
-        assertThat(reader.readCommitted(fixture.request().freeze()).orElseThrow().captureId())
+        assertThat(reader.readCommitted(fixture.request().freeze().selection()).orElseThrow().captureId())
             .isEqualTo(original.captureId());
         assertThat(
                 clone.execute(
@@ -566,7 +566,7 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
         assertThatThrownBy(() -> reader.readCommitted(fixture.request()))
             .as("complete original journal field %s", mutation.getKey())
             .isInstanceOf(RuntimeException.class);
-        assertThatThrownBy(() -> reader.readCommitted(fixture.request().freeze()))
+        assertThatThrownBy(() -> reader.readCommitted(fixture.request().freeze().selection()))
             .as("selector reconstructs and rejects changed journal field %s", mutation.getKey())
             .isInstanceOf(RuntimeException.class);
         assertThat(

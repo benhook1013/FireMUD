@@ -39,13 +39,12 @@ class GameDesignPublicationTerminalEvidenceCodecTest {
             oldRequest.appliedCommitId(),
             oldRequest.contentDigest(),
             AuthoredWorldReleaseAttestationEvidence.SELECTED_FULL_SCHEMA_VERSION,
-            oldRequest.worldAffectedTuples());
+            oldRequest.worldAffectedTuplesDigest());
     var selector =
         new WorldPublishedStartLocationEvidence(
             selectorRequest,
             previousSelector.selectorReceiptBytes(),
-            previousSelector.originalAccountBindingBytes(),
-            previousSelector.appliedResultBytes());
+            previousSelector.appliedResultDigest());
     var operation =
         new GameDesignPublicationOperationBinding(
             fixture.operation().account(),

@@ -25,6 +25,8 @@ import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldDraftStartLocationEvidence;
 import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
+import net.firedevops.firemud.common.world.WorldPublishedStartLocationGrpcCodec;
+import net.firedevops.firemud.worldmanagement.v1.ReadWorldPublishedStartLocationResponse;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
@@ -105,8 +107,19 @@ public final class AuthoringFixtures {
     var applied = JSON.readTree(committed.result());
     byte[] receipt =
         Base64.getDecoder().decode(applied.get("startLocationReceiptBase64").textValue());
-    return new WorldPublishedStartLocationEvidence(
+    return WorldPublishedStartLocationEvidence.fromOwnerBytes(
         request, receipt, committed.fullBinding(), committed.result());
+  }
+
+  /** World's complete original answer for {@link #startLocationEvidence()}. */
+  public static ReadWorldPublishedStartLocationResponse startLocationResponse() throws Exception {
+    var evidence = startLocationEvidence();
+    var owner = committedFreshGraphReadback(freshGraphRequest());
+    return WorldPublishedStartLocationGrpcCodec.toResponse(
+        evidence.request(),
+        evidence.selectorReceiptBytes(),
+        owner.fullBinding(),
+        owner.result());
   }
 
   public static WorldCanonicalInstanceLifecycleEvidence lifecycleEvidence(String status, long epoch)

@@ -282,8 +282,8 @@ public final class WorldPublicationTerminalRepository {
             + "digest_schema_version,outcome,publication_version_state_epoch,"
             + "published_release_bundle_ref,published_release_bundle_digest,operation_bytes,"
             + "terminal_evidence_bytes,terminal_evidence_digest,world_evidence_bytes,world_request_json,"
-            + "selector_receipt_bytes,original_account_binding_bytes,applied_result_bytes,release_content_bytes) "
-            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            + "selector_receipt_bytes,release_content_bytes) "
+            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         world.publicationFence(),
         world.targetNamespace(),
         world.canonicalTenantId(),
@@ -305,8 +305,6 @@ public final class WorldPublicationTerminalRepository {
         request.worldEvidenceBytes(),
         request.worldRequestJson(),
         request.selectorReceiptBytes(),
-        request.originalAccountBindingBytes(),
-        request.appliedResultBytes(),
         request.releaseContentBytes());
   }
 
@@ -406,11 +404,6 @@ public final class WorldPublicationTerminalRepository {
             request.worldRequestJson(), required(row, "world_request_json", String.class))
         || !Arrays.equals(
             request.selectorReceiptBytes(), required(row, "selector_receipt_bytes", byte[].class))
-        || !Arrays.equals(
-            request.originalAccountBindingBytes(),
-            required(row, "original_account_binding_bytes", byte[].class))
-        || !Arrays.equals(
-            request.appliedResultBytes(), required(row, "applied_result_bytes", byte[].class))
         || !Arrays.equals(
             request.releaseContentBytes(), required(row, "release_content_bytes", byte[].class))) {
       throw new InvalidPublicationTerminalEvidenceException(

@@ -62,7 +62,8 @@ public final class WorldPrivateFreshOperation {
     var plan = build.topology();
     if (!plan.sourceBinding()
         .freeze()
-        .equals(WorldPrivatePreparationBuildAssembly.capture(selected.selectedWorld().request())))
+        .selection()
+        .equals(selected.selectedWorld().request()))
       throw new IllegalArgumentException("Selected frozen graph differs from private build");
     if (!plan.generationRules().isEmpty() || !plan.spawnBindings().isEmpty())
       throw new IllegalArgumentException(

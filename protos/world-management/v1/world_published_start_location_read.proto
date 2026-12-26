@@ -11,15 +11,6 @@ service WorldPublishedStartLocationReadService {
       returns (ReadWorldPublishedStartLocationResponse);
 }
 
-message WorldPublishedStartLocationAffectedTuple {
-  string owner = 1;
-  string aggregate_type = 2;
-  string aggregate_id = 3;
-  string scope_type = 4;
-  string scope_id = 5;
-  string expected_epoch = 6;
-}
-
 message ReadWorldPublishedStartLocationRequest {
   int32 schema_version = 1;
   string target_namespace = 2;
@@ -34,7 +25,8 @@ message ReadWorldPublishedStartLocationRequest {
   string applied_commit_id = 11;
   string content_digest = 12;
   int32 digest_schema_version = 13;
-  repeated WorldPublishedStartLocationAffectedTuple world_affected_tuples = 14;
+  // Digest of the complete ordered World affected set.
+  string world_affected_tuples_digest = 14;
 }
 
 message ReadWorldPublishedStartLocationResponse {
@@ -52,7 +44,8 @@ message ReadWorldPublishedStartLocationResponse {
   string applied_commit_id = 11;
   string content_digest = 12;
   int32 digest_schema_version = 13;
-  repeated WorldPublishedStartLocationAffectedTuple world_affected_tuples = 14;
+  // Digest of the complete ordered World affected set.
+  string world_affected_tuples_digest = 14;
   // Exact original World receipt, Account binding, and APPLIED result bytes.
   bytes selector_receipt_bytes = 15;
   bytes original_account_binding_bytes = 16;

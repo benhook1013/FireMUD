@@ -1231,7 +1231,7 @@ class CanonicalGameplayAdmissionDecisionReadGrpcCodecTest {
   private static GameDesignPublicationOperationBinding publishedOperation(long epoch)
       throws Exception {
     var seed = AuthoringFixtures.startLocationEvidence();
-    var original = DraftAuthorizationFenceBinding.fromStored(seed.originalAccountBindingBytes());
+    var original = AuthoringFixtures.freshGraphRequest().accountBinding();
     var draft =
         DraftCommitBinding.fromStored(
             new String(original.gameDesignBinding(), StandardCharsets.UTF_8),
@@ -1293,10 +1293,9 @@ class CanonicalGameplayAdmissionDecisionReadGrpcCodecTest {
                 request.appliedCommitId(),
                 request.contentDigest(),
                 request.digestSchemaVersion(),
-                request.worldAffectedTuples()),
+                request.worldAffectedTuplesDigest()),
             seed.selectorReceiptBytes(),
-            seed.originalAccountBindingBytes(),
-            seed.appliedResultBytes());
+            seed.appliedResultDigest());
     return new GameDesignPublicationOperationBinding(
         account,
         world,

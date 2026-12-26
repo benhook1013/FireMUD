@@ -155,7 +155,7 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
       var reader =
           new WorldCanonicalFrozenTopologyRepository(
               pooled, new WorldAuthoredGraphSnapshotRepository(pooled), topology, digest);
-      assertThat(reader.readCommitted(request).orElseThrow().resultBytes())
+      assertThat(reader.readCommitted(request.selection()).orElseThrow().resultBytes())
           .containsExactly(history.frozen().resultBytes());
       // The unbounded historical API above has returned its connection. Observe only this read.
       var readReleased = new CountDownLatch(1);
@@ -191,7 +191,7 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
         var pending =
             callers.submit(() ->
                 context.call(() ->
-                    boundedReader.readCommitted(request, Deadline.after(30, TimeUnit.SECONDS))));
+                    boundedReader.readCommitted(request.selection(), Deadline.after(30, TimeUnit.SECONDS))));
         try {
           var lockBudget = Deadline.after(2, TimeUnit.SECONDS);
           while (!"Lock"
@@ -237,7 +237,7 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
       }
       assertThat(
               reader
-                  .readCommitted(request, Deadline.after(5, TimeUnit.SECONDS))
+                  .readCommitted(request.selection(), Deadline.after(5, TimeUnit.SECONDS))
                   .orElseThrow()
                   .resultBytes())
           .containsExactly(history.frozen().resultBytes());
@@ -274,7 +274,7 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
             : publishedEvidence(
                 new WorldPublishedStartLocationRepository(
                         sql, captures, new WorldDraftGraphApplicationRepository(sql, fence, mapper))
-                    .readCommitted(captureRequest)
+                    .readCommitted(captureRequest.selection())
                     .orElseThrow());
     var input = preparationInput(sql, write, f, frozen, selector);
     if (inputSchema == 2) retainHistoricalPublicationTerminal(sql, write, input, selection);
@@ -324,7 +324,7 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
           publishedEvidence(
               new WorldPublishedStartLocationRepository(
                       sql, captures, new WorldDraftGraphApplicationRepository(sql, fence, mapper))
-                  .readCommitted(captureRequest)
+                  .readCommitted(captureRequest.selection())
                   .orElseThrow());
       var changed = (tools.jackson.databind.node.ObjectNode) mapper.readTree(exactInput);
       changed.put("schemaVersion", 2);
@@ -513,7 +513,7 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
                     sql,
                     history.captures(),
                     new WorldDraftGraphApplicationRepository(sql, fence, mapper))
-                .readCommitted(freeze)
+                .readCommitted(freeze.selection())
                 .orElseThrow());
     var selected = exactSelector.request();
     if (changeCommit) {
@@ -524,7 +524,7 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
       assertThat(alternate.digest()).isNotEqualTo(selected.contentDigest());
     }
     var alternateSelector =
-        new WorldPublishedStartLocationEvidence(
+        WorldPublishedStartLocationEvidence.fromOwnerBytes(
             new WorldPublishedStartLocationEvidence.Request(
                 selected.targetNamespace(),
                 selected.canonicalTenantId(),
@@ -538,7 +538,7 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
                 alternateCommit.toString(),
                 alternate.digest(),
                 selected.digestSchemaVersion(),
-                selected.worldAffectedTuples()),
+                selected.worldAffectedTuplesDigest()),
             alternate.applied().startLocationReceipt().orElseThrow().canonicalBytes(),
             alternate.applied().application().operation().accountBindingBytes(),
             alternate.applied().canonicalBytes());
@@ -1368,7 +1368,12 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
                 .worldStartLocationEvidence());
     var account =
         isolatedPublicationAccountBinding(
-            world.originalAccountBindingBytes(), selection, world.request().publicationRequestId());
+            sql.fetchSingle(
+                    "SELECT account_binding_bytes FROM world_draft_graph_application "
+                        + "WHERE operation_id=?",
+                    world.selectorReceipt().operationId())
+                .get(0, byte[].class),
+            selection, world.request().publicationRequestId());
     var original = new ByteArrayOutputStream();
     DraftAuthorizationFenceBinding.frame(original, "game-design-publication-operation/v1");
     DraftAuthorizationFenceBinding.frame(original, account.canonicalBytes());
@@ -1429,8 +1434,8 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
             + "publish_workflow_id,freeze_version_state_epoch,applied_commit_id,content_digest,"
             + "digest_schema_version,outcome,publication_version_state_epoch,"
             + "published_release_bundle_ref,published_release_bundle_digest,operation_bytes,"
-            + "terminal_evidence_bytes,terminal_evidence_digest,world_evidence_bytes,world_request_json,selector_receipt_bytes,original_account_binding_bytes,applied_result_bytes,release_content_bytes)"
-            + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            + "terminal_evidence_bytes,terminal_evidence_digest,world_evidence_bytes,world_request_json,selector_receipt_bytes,release_content_bytes)"
+            + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         world.publicationFence(),
         world.targetNamespace(),
         world.canonicalTenantId(),
@@ -1452,15 +1457,13 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
         request.worldEvidenceBytes(),
         request.worldRequestJson(),
         request.selectorReceiptBytes(),
-        request.originalAccountBindingBytes(),
-        request.appliedResultBytes(),
         request.releaseContentBytes());
   }
 
   private static WorldPublishedStartLocationEvidence publishedEvidence(
       WorldPublishedStartLocationSource source) {
     var freeze = source.frozenTopology().request().freeze();
-    return new WorldPublishedStartLocationEvidence(
+    return WorldPublishedStartLocationEvidence.fromOwnerBytes(
         new WorldPublishedStartLocationEvidence.Request(
             freeze.targetNamespace(),
             freeze.canonicalTenantId(),

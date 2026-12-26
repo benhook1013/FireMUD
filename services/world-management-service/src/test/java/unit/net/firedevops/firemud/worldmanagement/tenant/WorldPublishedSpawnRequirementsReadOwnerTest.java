@@ -247,7 +247,7 @@ class WorldPublishedSpawnRequirementsReadOwnerTest {
     var fixture = publishedReadFixture();
     when(gameDesign.getComplete(eq(fixture.request().getLaunchBindingRequest())))
         .thenReturn(fixture.launchBinding());
-    when(published.readInOwnedSnapshot(eq(fixture.readCaptureRequest())))
+    when(published.readInOwnedSnapshot(eq(fixture.readCaptureRequest().selection())))
         .thenReturn(Optional.of(fixture.source()));
 
     WorldPublishedSpawnRequirementsEvidence evidence;
@@ -283,7 +283,7 @@ class WorldPublishedSpawnRequirementsReadOwnerTest {
         });
 
     verify(gameDesign).getComplete(eq(fixture.request().getLaunchBindingRequest()));
-    verify(published).readInOwnedSnapshot(eq(fixture.readCaptureRequest()));
+    verify(published).readInOwnedSnapshot(eq(fixture.readCaptureRequest().selection()));
   }
 
   @ParameterizedTest
@@ -293,7 +293,7 @@ class WorldPublishedSpawnRequirementsReadOwnerTest {
     var fixture = mismatchedPublishedReadFixture(mismatch);
     when(gameDesign.getComplete(eq(fixture.request().getLaunchBindingRequest())))
         .thenReturn(fixture.launchBinding());
-    when(published.readInOwnedSnapshot(eq(fixture.readCaptureRequest())))
+    when(published.readInOwnedSnapshot(eq(fixture.readCaptureRequest().selection())))
         .thenReturn(Optional.of(fixture.source()));
 
     try (var ignored = attach(peer("entity-management-service", fixture.namespace()))) {
@@ -310,7 +310,7 @@ class WorldPublishedSpawnRequirementsReadOwnerTest {
     }
 
     verify(gameDesign).getComplete(eq(fixture.request().getLaunchBindingRequest()));
-    verify(published).readInOwnedSnapshot(eq(fixture.readCaptureRequest()));
+    verify(published).readInOwnedSnapshot(eq(fixture.readCaptureRequest().selection()));
   }
 
   private enum ReleaseSourceMismatch {
@@ -915,7 +915,7 @@ class WorldPublishedSpawnRequirementsReadOwnerTest {
   private static WorldPublishedStartLocationEvidence selectorEvidence(
       WorldDraftGraphAppliedResult appliedResult, CaptureRequest captureRequest) {
     var receipt = appliedResult.startLocationReceipt().orElseThrow();
-    return new WorldPublishedStartLocationEvidence(
+    return WorldPublishedStartLocationEvidence.fromOwnerBytes(
         selectorRequest(captureRequest),
         receipt.canonicalBytes(),
         appliedResult.application().operation().accountBindingBytes(),

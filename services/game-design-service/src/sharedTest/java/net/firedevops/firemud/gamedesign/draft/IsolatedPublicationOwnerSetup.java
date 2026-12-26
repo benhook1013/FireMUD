@@ -29,6 +29,7 @@ import net.firedevops.firemud.gamedesign.repository.PublishAttemptRepository;
 import net.firedevops.firemud.gamedesign.repository.VersionAssetArtifactRepository;
 import net.firedevops.firemud.gamedesign.repository.VersionAssetPublicationRepository;
 import net.firedevops.firemud.gamedesign.repository.VersionRepository;
+import net.firedevops.firemud.gamedesign.service.impl.PublishedWorldSelectorFixtures;
 import org.jooq.DSLContext;
 
 /**
@@ -257,7 +258,7 @@ public final class IsolatedPublicationOwnerSetup {
             draft.commitId(),
             draft.digest(),
             "ISOLATED-world-applied",
-            seedWorld.appliedResultBytes(),
+            PublishedWorldSelectorFixtures.appliedResultBytes(draft),
             epochs);
     coordinator.markOwnerInProgress(draft, DraftCommitBinding.Owner.WORLD_MANAGEMENT);
     coordinator.recordOwnerOutcome(draft, outcome);

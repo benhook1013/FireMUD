@@ -31,41 +31,36 @@ public final class IsolatedPublicationOperationFixtures {
    */
   public static GameDesignPublicationOperation fresh(DraftCommitBinding.TargetProof target)
       throws Exception {
-    var seed = PublishedWorldSelectorFixtures.evidence(target);
-    return fresh(target, seed);
+    return fresh(
+        PublishedWorldSelectorFixtures.freshDraft(
+            target, PublishedWorldSelectorFixtures.DEFAULT_BASE_REFERENCE),
+        PublishedWorldSelectorFixtures.evidence(target),
+        3);
   }
 
   public static GameDesignPublicationOperation fresh(
       DraftCommitBinding.TargetProof target, String baseReference) throws Exception {
-    return fresh(target, PublishedWorldSelectorFixtures.evidence(target, baseReference));
+    return fresh(
+        PublishedWorldSelectorFixtures.freshDraft(target, baseReference),
+        PublishedWorldSelectorFixtures.evidence(target, baseReference),
+        3);
   }
 
   /** Fresh stipulated selected-full fixture; schema 4 is constructed before operation retention. */
   public static GameDesignPublicationOperation freshSelectedFull(
       DraftCommitBinding.TargetProof target, String baseReference) throws Exception {
     return fresh(
-        target,
+        PublishedWorldSelectorFixtures.freshDraft(target, baseReference),
         PublishedWorldSelectorFixtures.selectedFullSeed(target, baseReference),
         AuthoredWorldReleaseAttestationEvidence.SELECTED_FULL_SCHEMA_VERSION);
   }
 
   private static GameDesignPublicationOperation fresh(
-      DraftCommitBinding.TargetProof target, WorldPublishedStartLocationEvidence seed)
-      throws Exception {
-    return fresh(target, seed, 3);
-  }
-
-  private static GameDesignPublicationOperation fresh(
-      DraftCommitBinding.TargetProof target,
+      DraftCommitBinding draft,
       WorldPublishedStartLocationEvidence seed,
       int worldDigestSchemaVersion)
       throws Exception {
-    var originalDraftAccount =
-        DraftAuthorizationFenceBinding.fromStored(seed.originalAccountBindingBytes());
-    var draft =
-        DraftCommitBinding.fromStored(
-            new String(originalDraftAccount.gameDesignBinding(), StandardCharsets.UTF_8),
-            originalDraftAccount.inputDigest());
+    var target = draft.target();
     var appliedEpochs =
         draft.affectedUnits().stream()
             .map(unit ->
@@ -101,7 +96,9 @@ public final class IsolatedPublicationOperationFixtures {
                                 "resultIdentity",
                                 "ISOLATED-world-applied",
                                 "resultBytesBase64",
-                                Base64.getEncoder().encodeToString(seed.appliedResultBytes()),
+                                Base64.getEncoder()
+                                    .encodeToString(
+                                        PublishedWorldSelectorFixtures.appliedResultBytes(draft)),
                                 "appliedEpochs",
                                 appliedEpochs)))),
             StandardCharsets.UTF_8);
@@ -159,8 +156,6 @@ public final class IsolatedPublicationOperationFixtures {
       WorldPublishedStartLocationEvidence seed,
       boolean historicalV1,
       int worldDigestSchemaVersion) {
-    var originalDraftAccount =
-        DraftAuthorizationFenceBinding.fromStored(seed.originalAccountBindingBytes());
     var target = selected.target();
     var intent = selected.intent();
     var draft = selected.selectedCommit();
@@ -169,7 +164,7 @@ public final class IsolatedPublicationOperationFixtures {
             UUID.randomUUID(),
             UUID.randomUUID(),
             new AccountPublicationAuthorizationBinding.PreallocationInput(
-                originalDraftAccount.actorAccountId(), selected),
+                PublishedWorldSelectorFixtures.ACTOR_ID, selected),
             java.util.Arrays.stream(DraftAuthorizationFenceBinding.SourceKind.values())
                 .flatMap(kind -> {
                   if (kind == DraftAuthorizationFenceBinding.SourceKind.RECENT_REAUTH_POLICY) {
@@ -182,10 +177,10 @@ public final class IsolatedPublicationOperationFixtures {
                           kind,
                           switch (kind) {
                             case ACCOUNT, GLOBAL_ROLES ->
-                                originalDraftAccount.actorAccountId().toString();
+                                PublishedWorldSelectorFixtures.ACTOR_ID.toString();
                             case TENANT -> target.canonicalTenantId().toString();
                             case MEMBERSHIP ->
-                                originalDraftAccount.actorAccountId()
+                                PublishedWorldSelectorFixtures.ACTOR_ID
                                     + "/"
                                     + target.canonicalTenantId();
                             default -> "ISOLATED-" + kind;
@@ -216,10 +211,9 @@ public final class IsolatedPublicationOperationFixtures {
                 draft.commitId().toString(),
                 seed.request().contentDigest(),
                 worldDigestSchemaVersion,
-                seed.request().worldAffectedTuples()),
+                seed.request().worldAffectedTuplesDigest()),
             seed.selectorReceiptBytes(),
-            seed.originalAccountBindingBytes(),
-            seed.appliedResultBytes());
+            seed.appliedResultDigest());
     if (historicalV1) {
       var original = new ByteArrayOutputStream();
       DraftAuthorizationFenceBinding.frame(original, "game-design-publication-operation/v1");

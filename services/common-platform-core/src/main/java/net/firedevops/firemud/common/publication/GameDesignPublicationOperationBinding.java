@@ -80,10 +80,7 @@ public final class GameDesignPublicationOperationBinding {
         || !selection.digest().equals("sha256:" + freeze.requestDigest())
         || !intent.expectedVersionStateEpoch().equals(Long.toString(freeze.versionStateEpoch()))
         || !intent.selectedCommitId().toString().equals(freeze.appliedCommitId())
-        || !Arrays.equals(
-            selection.selectedCommit().canonicalBytes(),
-            DraftAuthorizationFenceBinding.fromStored(world.originalAccountBindingBytes())
-                .normalizedInput())) {
+        || !selection.selectedCommit().digest().equals(world.selectorReceipt().bindingDigest())) {
       throw new IllegalArgumentException("PUBLICATION_OPERATION_IDENTITY_CONFLICT");
     }
     if (!PublicationDigestRequestBinding.full(

@@ -144,7 +144,7 @@ public final class PublishedRealmPolicyEvidenceFixture {
     byte[] receipt =
         Base64.getDecoder().decode(applied.get("startLocationReceiptBase64").textValue());
     var world =
-        new WorldPublishedStartLocationEvidence(
+        WorldPublishedStartLocationEvidence.fromOwnerBytes(
             worldRequest, receipt, committed.fullBinding(), committed.result());
     var account = selectionAccount(selection);
     // Explicit stipulated consumer input; this fixture does not execute World's inventory producer.

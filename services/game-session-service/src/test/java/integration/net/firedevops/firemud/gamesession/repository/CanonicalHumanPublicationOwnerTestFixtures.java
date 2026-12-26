@@ -149,12 +149,11 @@ public final class CanonicalHumanPublicationOwnerTestFixtures {
               source.sourceGameRowId(),
               source.sourceGameTenantKey(),
               source.provenanceKind());
-      var seed = new WorldSeed(target, source.targetNamespace()).build();
-      var original = DraftAuthorizationFenceBinding.fromStored(seed.originalAccountBindingBytes());
-      var draft =
-          DraftCommitBinding.fromStored(
-              new String(original.gameDesignBinding(), StandardCharsets.UTF_8),
-              original.inputDigest());
+      var worldSeed = new WorldSeed(target, source.targetNamespace());
+      var draft = worldSeed.freshGraphBinding();
+      var worldOwner = worldSeed.ownerReadback(draft);
+      var seed = worldSeed.build(draft);
+      var original = DraftAuthorizationFenceBinding.fromStored(worldOwner.fullBinding());
       var appliedEpochs =
           draft.affectedUnits().stream()
               .map(unit ->
@@ -189,7 +188,7 @@ public final class CanonicalHumanPublicationOwnerTestFixtures {
                               "resultIdentity",
                               "TEST_ONLY-world-applied",
                               "resultBytesBase64",
-                              Base64.getEncoder().encodeToString(seed.appliedResultBytes()),
+                              Base64.getEncoder().encodeToString(worldOwner.result()),
                               "appliedEpochs",
                               appliedEpochs)))),
               StandardCharsets.UTF_8);
@@ -266,10 +265,9 @@ public final class CanonicalHumanPublicationOwnerTestFixtures {
                   draft.commitId().toString(),
                   seed.request().contentDigest(),
                   3,
-                  seed.request().worldAffectedTuples()),
+                  seed.request().worldAffectedTuplesDigest()),
               seed.selectorReceiptBytes(),
-              seed.originalAccountBindingBytes(),
-              seed.appliedResultBytes());
+              seed.appliedResultDigest());
       var operation =
           new GameDesignPublicationOperationBinding(
               account, world, IsolatedWorldPublicationInventoryFixtures.stipulated(account, world));
@@ -751,14 +749,14 @@ public final class CanonicalHumanPublicationOwnerTestFixtures {
       this.VERSION_ID = target.canonicalVersionId();
     }
 
-    private WorldPublishedStartLocationEvidence build() throws Exception {
-      return build(freshGraphBinding());
+    private DraftAuthorizationFenceBinding.OwnerReadback ownerReadback(DraftCommitBinding draft)
+        throws Exception {
+      return committedReadback(
+          WorldDraftTerminalReadEvidence.Request.create(namespace, accountBinding(draft)), true);
     }
 
     private WorldPublishedStartLocationEvidence build(DraftCommitBinding draft) throws Exception {
-      var terminal =
-          WorldDraftTerminalReadEvidence.Request.create(namespace, accountBinding(draft));
-      var result = committedReadback(terminal, true);
+      var result = ownerReadback(draft);
       var applied = JSON.readTree(result.result());
       var tuples =
           draft.affectedUnits(DraftCommitBinding.Owner.WORLD_MANAGEMENT).stream()
@@ -793,7 +791,7 @@ public final class CanonicalHumanPublicationOwnerTestFixtures {
               "b".repeat(64),
               3,
               tuples);
-      return new WorldPublishedStartLocationEvidence(
+      return WorldPublishedStartLocationEvidence.fromOwnerBytes(
           request,
           Base64.getDecoder().decode(applied.get("startLocationReceiptBase64").textValue()),
           result.fullBinding(),

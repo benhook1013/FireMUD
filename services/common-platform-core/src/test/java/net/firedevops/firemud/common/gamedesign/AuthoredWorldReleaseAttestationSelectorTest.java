@@ -35,10 +35,8 @@ class AuthoredWorldReleaseAttestationSelectorTest {
         .endsWith(Base64.getEncoder().encodeToString(selector.canonicalBytes()));
     assertThat(readback.worldStartLocationEvidence().selectorReceiptBytes())
         .containsExactly(selector.selectorReceiptBytes());
-    assertThat(readback.worldStartLocationEvidence().originalAccountBindingBytes())
-        .containsExactly(selector.originalAccountBindingBytes());
-    assertThat(readback.worldStartLocationEvidence().appliedResultBytes())
-        .containsExactly(selector.appliedResultBytes());
+    assertThat(readback.worldStartLocationEvidence().appliedResultDigest())
+        .isEqualTo(selector.appliedResultDigest());
   }
 
   @Test
@@ -331,10 +329,9 @@ class AuthoredWorldReleaseAttestationSelectorTest {
                 request.appliedCommitId(),
                 request.contentDigest(),
                 request.digestSchemaVersion(),
-                request.worldAffectedTuples()),
+                request.worldAffectedTuplesDigest()),
             selector.selectorReceiptBytes(),
-            selector.originalAccountBindingBytes(),
-            selector.appliedResultBytes());
+            selector.appliedResultDigest());
     assertThat(release(descriptor, other).evidenceDigest()).isNotEqualTo(release.evidenceDigest());
     assertThatThrownBy(() -> copy(release, 2, other).requireValid())
         .isInstanceOf(IllegalArgumentException.class);
@@ -353,10 +350,9 @@ class AuthoredWorldReleaseAttestationSelectorTest {
                 request.appliedCommitId(),
                 "c".repeat(64),
                 request.digestSchemaVersion(),
-                request.worldAffectedTuples()),
+                request.worldAffectedTuplesDigest()),
             selector.selectorReceiptBytes(),
-            selector.originalAccountBindingBytes(),
-            selector.appliedResultBytes());
+            selector.appliedResultDigest());
     assertThatThrownBy(() -> copy(release, 2, wrongCheckpoint))
         .isInstanceOf(IllegalArgumentException.class);
   }
@@ -490,12 +486,11 @@ class AuthoredWorldReleaseAttestationSelectorTest {
             original.appliedCommitId(),
             original.contentDigest(),
             digestSchemaVersion,
-            original.worldAffectedTuples());
+            original.worldAffectedTuplesDigest());
     return new WorldPublishedStartLocationEvidence(
         request,
         base.selectorReceiptBytes(),
-        base.originalAccountBindingBytes(),
-        base.appliedResultBytes());
+        base.appliedResultDigest());
   }
 
   static AuthoredWorldLaunchDescriptorEvidence descriptor(

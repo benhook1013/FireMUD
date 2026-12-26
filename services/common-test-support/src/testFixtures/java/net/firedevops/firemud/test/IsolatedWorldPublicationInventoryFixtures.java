@@ -38,9 +38,8 @@ public final class IsolatedWorldPublicationInventoryFixtures {
     var selected = account.input().selection();
     var commit = selected.selectedCommit();
     var request = world.request();
-    var original = DraftAuthorizationFenceBinding.fromStored(world.originalAccountBindingBytes());
-    var graph =
-        WorldDraftStartLocationEvidence.fromStored(world.selectorReceiptBytes()).graphDigest();
+    var receipt = world.selectorReceipt();
+    var graph = receipt.graphDigest();
     boolean closureQualified = request.digestSchemaVersion() == 4;
     String inventorySchema =
         closureQualified
@@ -92,16 +91,16 @@ public final class IsolatedWorldPublicationInventoryFixtures {
                 fixtureId,
                 request.intakeRequestId(),
                 fixtureId,
-                sha256(world.originalAccountBindingBytes()),
+                receipt.accountBindingDigest(),
                 fixtureId,
                 sha256(world.selectorReceiptBytes()),
                 sha256(world.selectorReceiptBytes())),
             new SelectedApplication(
-                original.operationId(),
+                receipt.operationId(),
                 commit.requestId(),
                 commit.commitId().toString(),
                 commit.digest(),
-                sha256(world.appliedResultBytes())),
+                world.appliedResultDigest()),
             new PublicAccountOrder(
                 account.operationId(),
                 account.fenceId(),

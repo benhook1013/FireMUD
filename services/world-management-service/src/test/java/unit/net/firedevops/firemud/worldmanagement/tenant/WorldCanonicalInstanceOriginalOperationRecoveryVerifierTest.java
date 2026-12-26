@@ -992,8 +992,7 @@ class WorldCanonicalInstanceOriginalOperationRecoveryVerifierTest {
             "requestId",
             selector == null
                 ? "a8888888-8888-4888-8888-888888888889"
-                : DraftAuthorizationFenceBinding.fromStored(selector.originalAccountBindingBytes())
-                    .requestId()
+                : selector.selectorReceipt().requestId()
                     .toString(),
             "commitId",
             COMMIT_ID.toString(),

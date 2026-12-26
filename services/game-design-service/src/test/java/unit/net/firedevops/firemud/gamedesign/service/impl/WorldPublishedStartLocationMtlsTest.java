@@ -71,6 +71,16 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class WorldPublishedStartLocationMtlsTest {
   private static final String NAMESPACE = "test";
+  private static final String BASE_REFERENCE = "genesis:8b0c1a0f-b8c9-4c4b-9021-381f57699003";
+  private static final TargetProof TARGET =
+      new TargetProof(
+          UUID.fromString("11111111-1111-4111-8111-111111111111"),
+          UUID.fromString("22222222-2222-4222-8222-222222222222"),
+          19L,
+          "tenant-key",
+          42L,
+          "tenant-key",
+          "NEW_GAME_ROW");
   private static final String GAME_DESIGN_PEER = "spiffe://firemud/ns/test/sa/game-design-service";
   private static final String WORLD_PEER = "spiffe://firemud/ns/test/sa/world-management-service";
   private static final AtomicLong CERTIFICATE_SERIAL = new AtomicLong(1L);
@@ -147,7 +157,7 @@ class WorldPublishedStartLocationMtlsTest {
   void exactWorldPeerCannotSubstituteSelectionOrOmitRetainedEvidence(@TempDir Path directory)
       throws Exception {
     var evidence = evidence();
-    var original = WorldPublishedStartLocationGrpcCodec.toResponse(evidence.request(), evidence);
+    var original = response(evidence);
     var tampered =
         List.of(
             original.toBuilder().setPublicationRequestId("substituted-request").build(),
@@ -181,7 +191,7 @@ class WorldPublishedStartLocationMtlsTest {
       throws Exception {
     return startReceiver(
         serverCertificate,
-        WorldPublishedStartLocationGrpcCodec.toResponse(evidence.request(), evidence));
+        response(evidence));
   }
 
   private static PhysicalServer startReceiver(
@@ -260,17 +270,20 @@ class WorldPublishedStartLocationMtlsTest {
         endpoints, tls, new GrpcChannelFactory(), NAMESPACE);
   }
 
+  private static ReadWorldPublishedStartLocationResponse response(
+      WorldPublishedStartLocationEvidence evidence) throws Exception {
+    var owner =
+        PublishedWorldSelectorFixtures.originalOwner(
+            PublishedWorldSelectorFixtures.freshDraft(TARGET, BASE_REFERENCE));
+    return WorldPublishedStartLocationGrpcCodec.toResponse(
+        evidence.request(),
+        evidence.selectorReceiptBytes(),
+        owner.fullBinding(),
+        owner.result());
+  }
+
   private static WorldPublishedStartLocationEvidence evidence() throws Exception {
-    return PublishedWorldSelectorFixtures.selectedFullSeed(
-        new TargetProof(
-            UUID.fromString("11111111-1111-4111-8111-111111111111"),
-            UUID.fromString("22222222-2222-4222-8222-222222222222"),
-            19L,
-            "tenant-key",
-            42L,
-            "tenant-key",
-            "NEW_GAME_ROW"),
-        "genesis:8b0c1a0f-b8c9-4c4b-9021-381f57699003");
+    return PublishedWorldSelectorFixtures.selectedFullSeed(TARGET, BASE_REFERENCE);
   }
 
   private static void stopServer(Server server) throws InterruptedException {

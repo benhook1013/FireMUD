@@ -6,6 +6,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
+import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -64,7 +65,7 @@ class WorldPublishedSourceSnapshotReadTest {
   @Test
   void existingCommittedApisContinueRejectingAmbientTransactions() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
-    assertThatThrownBy(() -> frozen.readCommitted((WorldAuthoredGraphSnapshot.CaptureRequest) null))
+    assertThatThrownBy(() -> frozen.readCommitted((WorldPublishedStartLocationEvidence.Request) null))
         .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class);
     assertThatThrownBy(() -> applications.readCommitted("test", new byte[0]))
         .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class);

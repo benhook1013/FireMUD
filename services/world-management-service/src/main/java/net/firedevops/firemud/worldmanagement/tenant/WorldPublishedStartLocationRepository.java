@@ -5,7 +5,7 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
-import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredGraphSnapshot.CaptureRequest;
+import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceRepository.ConflictException;
 import org.jooq.DSLContext;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -26,7 +26,7 @@ public final class WorldPublishedStartLocationRepository {
   }
 
   /** Immutable journals need no distributed transaction; absence never authorizes a fallback. */
-  public Optional<WorldPublishedStartLocationSource> readCommitted(CaptureRequest request) {
+  public Optional<WorldPublishedStartLocationSource> readCommitted(WorldPublishedStartLocationEvidence.Request request) {
     if (TransactionSynchronizationManager.isActualTransactionActive()) {
       throw new ConflictException("World published selector read requires no caller transaction");
     }
@@ -34,19 +34,19 @@ public final class WorldPublishedStartLocationRepository {
   }
 
   /** Joins both immutable journals within one caller-owned read-only RR snapshot. */
-  Optional<WorldPublishedStartLocationSource> readInOwnedSnapshot(CaptureRequest request) {
+  Optional<WorldPublishedStartLocationSource> readInOwnedSnapshot(WorldPublishedStartLocationEvidence.Request request) {
     requireOwnedReadOnlyRepeatableReadSnapshot();
     return readSource(Objects.requireNonNull(request, "request"), true);
   }
 
   private Optional<WorldPublishedStartLocationSource> readSource(
-      CaptureRequest request, boolean ownedSnapshot) {
+      WorldPublishedStartLocationEvidence.Request request, boolean ownedSnapshot) {
     var selected =
         ownedSnapshot ? frozen.readInOwnedSnapshot(request) : frozen.readCommitted(request);
     if (selected.isEmpty()) return Optional.empty();
     var capture = selected.orElseThrow();
     var plan = capture.request().plan();
-    if (!request.equals(capture.request().freeze())) {
+    if (!request.equals(capture.request().freeze().selection())) {
       throw new ConflictException("World published selector differs from exact frozen selection");
     }
     var rows =

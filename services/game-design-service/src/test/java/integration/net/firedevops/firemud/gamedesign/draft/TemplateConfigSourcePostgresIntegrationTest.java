@@ -572,7 +572,7 @@ class TemplateConfigSourcePostgresIntegrationTest {
     var worldSeed =
         IsolatedPublicationOperationFixtures.fresh(f.target, initial.commitId().toString());
     var selectedCommit = worldSeed.account().input().selection().selectedCommit();
-    applyIsolatedWorldSuccessor(f, selectedCommit, worldSeed.world());
+    applyIsolatedWorldSuccessor(f, selectedCommit);
     assertThat(selectedCommit.commitId()).isNotEqualTo(initial.commitId());
 
     // These isolated upstream bytes exercise this owner only; they do not prove authenticated
@@ -719,7 +719,7 @@ class TemplateConfigSourcePostgresIntegrationTest {
     var worldSeed =
         IsolatedPublicationOperationFixtures.fresh(f.target, initial.commitId().toString());
     var selectedCommit = worldSeed.account().input().selection().selectedCommit();
-    applyIsolatedWorldSuccessor(f, selectedCommit, worldSeed.world());
+    applyIsolatedWorldSuccessor(f, selectedCommit);
     assertThat(selectedCommit.commitId()).isNotEqualTo(initial.commitId());
 
     // The caller names the exact synchronized Draft; concurrent owner calls race only over the
@@ -959,7 +959,9 @@ class TemplateConfigSourcePostgresIntegrationTest {
 
   /** Retains controlled World owner/source inputs without reserving the publication under test. */
   private void applyIsolatedWorldSuccessor(
-      Fixture f, DraftCommitBinding binding, WorldPublishedStartLocationEvidence worldEvidence) {
+      Fixture f, DraftCommitBinding binding)
+      throws Exception {
+    byte[] appliedResult = PublishedWorldSelectorFixtures.appliedResultBytes(binding);
     f.tx.executeWithoutResult(ignored -> {
       var coordinator = new DraftCommitCoordinatorRepository(f.dsl);
       var reviewed = new GameDesignReviewedBaseRepository(f.dsl);
@@ -986,7 +988,7 @@ class TemplateConfigSourcePostgresIntegrationTest {
               binding.commitId(),
               binding.digest(),
               "ISOLATED-world-applied",
-              worldEvidence.appliedResultBytes(),
+              appliedResult,
               appliedEpochs);
       coordinator.recordOwnerOutcome(binding, outcome);
       coordinator.advanceSourceVisibilityFence(

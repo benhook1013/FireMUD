@@ -58,11 +58,12 @@ final class WorldCanonicalInstanceStartLocationReadback {
     if (original == null
         || !Arrays.equals(
             selector.selectorReceiptBytes(), required(original, "receipt_bytes", byte[].class))
-        || !Arrays.equals(
-            selector.originalAccountBindingBytes(),
-            required(original, "account_binding_bytes", byte[].class))
-        || !Arrays.equals(
-            selector.appliedResultBytes(), required(original, "result_bytes", byte[].class))
+        || !receipt
+            .accountBindingDigest()
+            .equals(digest(required(original, "account_binding_bytes", byte[].class)))
+        || !selector
+            .appliedResultDigest()
+            .equals(digest(required(original, "result_bytes", byte[].class)))
         || !Arrays.equals(graphBytes, required(original, "graph_bytes", byte[].class))
         || !receipt.graphDigest().equals(digest(graphBytes))
         || !receipt.graphDigest().equals(required(original, "graph_digest", String.class))) {

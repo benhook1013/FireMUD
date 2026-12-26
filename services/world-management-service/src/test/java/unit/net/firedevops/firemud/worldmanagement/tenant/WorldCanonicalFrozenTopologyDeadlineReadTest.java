@@ -60,6 +60,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import tools.jackson.databind.ObjectMapper;
 
 /**
  * Controlled JDBC acquisition/statements only; these cases do not prove physical PostgreSQL I/O.
@@ -70,7 +71,7 @@ class WorldCanonicalFrozenTopologyDeadlineReadTest {
   void expiredCancelledAndAmbientCallsNeverAcquire() throws Exception {
     var fixture = new Fixture(0, 1);
     assertThatThrownBy(() ->
-            fixture.repository.readCommitted(fixture.request, Deadline.after(-1, TimeUnit.SECONDS)))
+            fixture.repository.readCommitted(fixture.request.selection(), Deadline.after(-1, TimeUnit.SECONDS)))
         .isInstanceOfSatisfying(
             StatusRuntimeException.class,
             error ->
@@ -84,7 +85,7 @@ class WorldCanonicalFrozenTopologyDeadlineReadTest {
     try {
       assertThatThrownBy(() ->
               fixture.repository.readCommitted(
-                  fixture.request, Deadline.after(5, TimeUnit.SECONDS)))
+                  fixture.request.selection(), Deadline.after(5, TimeUnit.SECONDS)))
           .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class);
     } finally {
       TransactionSynchronizationManager.clearSynchronization();
@@ -193,7 +194,7 @@ class WorldCanonicalFrozenTopologyDeadlineReadTest {
       for (var read : reads) assertStatus(read, Status.Code.DEADLINE_EXCEEDED);
       assertThatThrownBy(() ->
               fixture.repository.readCommitted(
-                  fixture.request, Deadline.after(5, TimeUnit.SECONDS)))
+                  fixture.request.selection(), Deadline.after(5, TimeUnit.SECONDS)))
           .isInstanceOfSatisfying(
               StatusRuntimeException.class,
               error ->
@@ -210,7 +211,7 @@ class WorldCanonicalFrozenTopologyDeadlineReadTest {
     var cleanupBudget = Deadline.after(5, TimeUnit.SECONDS);
     while (true) {
       try {
-        assertThat(next.repository.readCommitted(next.request, cleanupBudget)).isEmpty();
+        assertThat(next.repository.readCommitted(next.request.selection(), cleanupBudget)).isEmpty();
         break;
       } catch (StatusRuntimeException busy) {
         assertThat(busy.getStatus().getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
@@ -237,7 +238,7 @@ class WorldCanonicalFrozenTopologyDeadlineReadTest {
     var fixture = new Fixture(0, 1);
     fixture.includeBinding = true;
     fixture.afterFirst = () -> now.set(TimeUnit.SECONDS.toNanos(4));
-    assertThat(fixture.repository.readCommitted(fixture.request, deadline)).isEmpty();
+    assertThat(fixture.repository.readCommitted(fixture.request.selection(), deadline)).isEmpty();
     assertThat(fixture.queryTimeouts).containsExactly(5, 1);
     assertThat(fixture.executions.get()).isEqualTo(2);
     assertThat(fixture.acquisitions.get()).isEqualTo(1);
@@ -259,7 +260,7 @@ class WorldCanonicalFrozenTopologyDeadlineReadTest {
     var fixture = new Fixture(0, 1);
     fixture.includeBinding = true;
     fixture.afterFirst = () -> now.set(TimeUnit.SECONDS.toNanos(6));
-    assertThatThrownBy(() -> fixture.repository.readCommitted(fixture.request, deadline))
+    assertThatThrownBy(() -> fixture.repository.readCommitted(fixture.request.selection(), deadline))
         .isInstanceOfSatisfying(
             StatusRuntimeException.class,
             error ->
@@ -306,7 +307,7 @@ class WorldCanonicalFrozenTopologyDeadlineReadTest {
       try {
         assertThatThrownBy(() ->
                 fixture.repository.readCommitted(
-                    fixture.request, Deadline.after(5, TimeUnit.SECONDS)))
+                    fixture.request.selection(), Deadline.after(5, TimeUnit.SECONDS)))
             .isInstanceOf(DataAccessException.class)
             .hasMessage("Controlled connection return failed");
       } finally {
@@ -325,7 +326,7 @@ class WorldCanonicalFrozenTopologyDeadlineReadTest {
       assertThat(capacity.availablePermits()).isZero();
       assertThatThrownBy(() ->
               fixture.repository.readCommitted(
-                  fixture.request, Deadline.after(5, TimeUnit.SECONDS)))
+                  fixture.request.selection(), Deadline.after(5, TimeUnit.SECONDS)))
           .isInstanceOfSatisfying(
               StatusRuntimeException.class,
               error ->
@@ -581,12 +582,14 @@ class WorldCanonicalFrozenTopologyDeadlineReadTest {
       Field<String> json = DSL.field("binding_json", String.class);
       Field<String> digest = DSL.field("binding_digest", String.class);
       Field<String> ownerJson = DSL.field("owner_binding_json", String.class);
-      Result<Record> rows = dsl.newResult(new Field<?>[] {json, digest, ownerJson});
+      Field<String> freezeJson = DSL.field("freeze_request_json", String.class);
+      Result<Record> rows = dsl.newResult(new Field<?>[] {json, digest, ownerJson, freezeJson});
       if (selector && includeBinding) {
-        Record row = dsl.newRecord(json, digest, ownerJson);
+        Record row = dsl.newRecord(json, digest, ownerJson, freezeJson);
         row.set(json, binding.canonicalJson());
         row.set(digest, binding.digest());
         row.set(ownerJson, WorldDraftTopologyCommitRepository.ownerBindingJson(owner));
+        row.set(freezeJson, new ObjectMapper().writeValueAsString(request));
         rows.add(row);
       }
       return new MockResult[] {new MockResult(rows.size(), rows)};
@@ -599,7 +602,7 @@ class WorldCanonicalFrozenTopologyDeadlineReadTest {
           .start(
               context.wrap(() -> {
                 try {
-                  value.complete(repository.readCommitted(request, deadline));
+                  value.complete(repository.readCommitted(request.selection(), deadline));
                 } catch (RuntimeException | Error failure) {
                   value.completeExceptionally(failure);
                 }

@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredGraphSnapshot.CaptureRequest;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalFrozenTopology.Request;
@@ -79,7 +80,7 @@ public class WorldCanonicalFrozenTopologyRepository {
   }
 
   /** Complete publication selection; owner and original commit are reconstructed internally. */
-  public Optional<WorldCanonicalFrozenTopology> readCommitted(CaptureRequest request) {
+  public Optional<WorldCanonicalFrozenTopology> readCommitted(WorldPublishedStartLocationEvidence.Request request) {
     if (TransactionSynchronizationManager.isActualTransactionActive()) {
       throw new ConflictException("Frozen topology readback requires no caller transaction");
     }
@@ -90,7 +91,7 @@ public class WorldCanonicalFrozenTopologyRepository {
    * The complete local read, including connection acquisition, shares the caller's absolute budget.
    */
   public Optional<WorldCanonicalFrozenTopology> readCommitted(
-      CaptureRequest request, Deadline deadline) {
+      WorldPublishedStartLocationEvidence.Request request, Deadline deadline) {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw new ConflictException("Frozen topology readback requires no caller transaction");
@@ -118,21 +119,21 @@ public class WorldCanonicalFrozenTopologyRepository {
   }
 
   /** Reads this immutable selector only inside the caller-owned read-only RR snapshot. */
-  Optional<WorldCanonicalFrozenTopology> readInOwnedSnapshot(CaptureRequest request) {
+  Optional<WorldCanonicalFrozenTopology> readInOwnedSnapshot(WorldPublishedStartLocationEvidence.Request request) {
     requireOwnedReadOnlyRepeatableReadSnapshot();
     return readFrozen(Objects.requireNonNull(request, "request"));
   }
 
-  private Optional<WorldCanonicalFrozenTopology> readFrozen(CaptureRequest request) {
+  private Optional<WorldCanonicalFrozenTopology> readFrozen(WorldPublishedStartLocationEvidence.Request request) {
     return readFrozen(request, dsl);
   }
 
   private Optional<WorldCanonicalFrozenTopology> readFrozen(
-      CaptureRequest request, DSLContext reader) {
+      WorldPublishedStartLocationEvidence.Request request, DSLContext reader) {
     Record row =
         reader
             .resultQuery(
-                "SELECT binding_json,binding_digest,owner_binding_json FROM world_canonical_frozen_topology WHERE publication_fence=?",
+                "SELECT binding_json,binding_digest,owner_binding_json,freeze_request_json FROM world_canonical_frozen_topology WHERE publication_fence=?",
                 request.publicationFence())
             .fetchOne();
     if (row == null) return Optional.empty();
@@ -142,9 +143,15 @@ public class WorldCanonicalFrozenTopologyRepository {
             required(row, "binding_digest", String.class));
     var ownerBinding =
         JSON.readValue(required(row, "owner_binding_json", String.class), OwnerBinding.class);
+    var freeze =
+        JSON.readValue(required(row, "freeze_request_json", String.class), CaptureRequest.class);
+    if (!freeze.selection().equals(request)) {
+      throw new ConflictException(
+          "Frozen topology request was reused with changed complete input or checkpoint");
+    }
     return Optional.ofNullable(
         find(
-            new Request(WorldDraftTopologyCommitPlan.create(binding, ownerBinding), request),
+            new Request(WorldDraftTopologyCommitPlan.create(binding, ownerBinding), freeze),
             reader));
   }
 
@@ -330,7 +337,7 @@ public class WorldCanonicalFrozenTopologyRepository {
    * until both resource and cancellation work end, so an unresponsive driver cannot grow this work.
    */
   private final class DeadlineRead {
-    private final CaptureRequest request;
+    private final WorldPublishedStartLocationEvidence.Request request;
     private final Deadline deadline;
     private final Context context;
     private final CompletableFuture<Optional<WorldCanonicalFrozenTopology>> result =
@@ -344,7 +351,7 @@ public class WorldCanonicalFrozenTopologyRepository {
     private boolean cancellationFinished;
     private boolean released;
 
-    private DeadlineRead(CaptureRequest request, Deadline deadline, Context context) {
+    private DeadlineRead(WorldPublishedStartLocationEvidence.Request request, Deadline deadline, Context context) {
       this.request = request;
       this.deadline = deadline;
       this.context = context;

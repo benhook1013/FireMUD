@@ -317,30 +317,6 @@ public final class WorldCanonicalInstancePreparation {
     var selector =
         Objects.requireNonNull(release.worldStartLocationEvidence(), "World selector evidence");
     var freeze = topologyPlan.sourceBinding().freeze();
-    var expected =
-        new WorldPublishedStartLocationEvidence.Request(
-            freeze.targetNamespace(),
-            freeze.canonicalTenantId(),
-            freeze.canonicalVersionId(),
-            freeze.intakeRequestId(),
-            freeze.publicationFence(),
-            freeze.publicationRequestId(),
-            freeze.requestDigest(),
-            freeze.versionStateEpoch(),
-            freeze.publishWorkflowId(),
-            freeze.appliedCommitId(),
-            freeze.contentDigest(),
-            freeze.digestSchemaVersion(),
-            freeze.suppliedOwnedAffectedTuples().stream()
-                .map(tuple ->
-                    new WorldPublishedStartLocationEvidence.OwnedAffectedTuple(
-                        tuple.owner(),
-                        tuple.aggregateType(),
-                        tuple.aggregateId(),
-                        tuple.scopeType(),
-                        tuple.scopeId(),
-                        tuple.expectedEpoch()))
-                .toList());
     var receipt = WorldDraftStartLocationEvidence.fromStored(selector.selectorReceiptBytes());
     var declaration =
         topologyPlan
@@ -351,7 +327,7 @@ public final class WorldCanonicalInstancePreparation {
             .orElseThrow(() ->
                 new IllegalArgumentException(
                     "Selected World graph has no original fresh declaration"));
-    if (!selector.request().equals(expected)
+    if (!selector.request().equals(freeze.selection())
         || !declaration.startLocation().equals(receipt.startLocation())
         || !receipt.bindingDigest().equals(topologyPlan.sourceBinding().plan().binding().digest())
         || topologyPlan.rooms().stream()

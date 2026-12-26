@@ -40,6 +40,7 @@ import net.firedevops.firemud.gamedesign.repository.GameAssetRepository;
 import net.firedevops.firemud.gamedesign.repository.GameRepository;
 import net.firedevops.firemud.gamedesign.repository.PublishAttemptRepository;
 import net.firedevops.firemud.gamedesign.repository.VersionRepository;
+import net.firedevops.firemud.gamedesign.service.impl.PublishedWorldSelectorFixtures;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
@@ -333,6 +334,7 @@ class BrandingSourcePostgresIntegrationTest {
     var seed = IsolatedPublicationOperationFixtures.fresh(f.target, original.commitId().toString());
     var selectedCommit = seed.account().input().selection().selectedCommit();
     var world = seed.world();
+    byte[] appliedResult = PublishedWorldSelectorFixtures.appliedResultBytes(selectedCommit);
     return Objects.requireNonNull(
         f.tx.execute(ignored -> {
           var coordinator = new DraftCommitCoordinatorRepository(f.dsl);
@@ -363,7 +365,7 @@ class BrandingSourcePostgresIntegrationTest {
                   selectedCommit.commitId(),
                   selectedCommit.digest(),
                   "ISOLATED-world-applied",
-                  world.appliedResultBytes(),
+                  appliedResult,
                   epochs);
           coordinator.recordOwnerOutcome(selectedCommit, outcome);
           coordinator.advanceVisibilityFence(

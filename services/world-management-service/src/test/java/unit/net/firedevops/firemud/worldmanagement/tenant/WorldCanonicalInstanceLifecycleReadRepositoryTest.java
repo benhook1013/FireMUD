@@ -414,12 +414,11 @@ class WorldCanonicalInstanceLifecycleReadRepositoryTest {
             request.appliedCommitId(),
             request.contentDigest(),
             schemaVersion,
-            request.worldAffectedTuples());
+            request.worldAffectedTuplesDigest());
     return new WorldPublishedStartLocationEvidence(
         selectedRequest,
         retained.selectorReceiptBytes(),
-        retained.originalAccountBindingBytes(),
-        retained.appliedResultBytes());
+        retained.appliedResultDigest());
   }
 
   private static List<AuthoredWorldReleaseAttestationEvidence.Participant>

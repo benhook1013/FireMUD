@@ -890,7 +890,7 @@ class GameSessionStartSessionTemplateAssociationRepositoryIntegrationTest {
               "b".repeat(64),
               3,
               tuples);
-      return new WorldPublishedStartLocationEvidence(
+      return WorldPublishedStartLocationEvidence.fromOwnerBytes(
           selectorRequest, receipt.canonicalBytes(), accountBytes, appliedBytes);
     } catch (IOException impossible) {
       throw new AssertionError(impossible);

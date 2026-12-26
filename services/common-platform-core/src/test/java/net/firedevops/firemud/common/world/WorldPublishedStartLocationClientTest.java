@@ -21,6 +21,7 @@ import net.firedevops.firemud.common.grpc.AbstractReloadingBlockingGrpcClient;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
+import net.firedevops.firemud.common.testing.AuthoringFixtures;
 import net.firedevops.firemud.worldmanagement.v1.WorldPublishedStartLocationReadServiceGrpc;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -87,7 +88,7 @@ class WorldPublishedStartLocationClientTest {
                   .WorldPublishedStartLocationReadServiceBlockingStub.class);
       when(stub.withDeadlineAfter(5L, TimeUnit.SECONDS)).thenReturn(stub);
       setStub(client, stub);
-      var response = WorldPublishedStartLocationGrpcCodec.toResponse(evidence.request(), evidence);
+      var response = AuthoringFixtures.startLocationResponse();
       when(stub.readWorldPublishedStartLocation(any())).thenReturn(response);
 
       TransactionSynchronizationManager.setActualTransactionActive(true);
@@ -160,7 +161,7 @@ class WorldPublishedStartLocationClientTest {
         source.appliedCommitId(),
         source.contentDigest(),
         source.digestSchemaVersion(),
-        source.worldAffectedTuples());
+        source.worldAffectedTuplesDigest());
   }
 
   private static CommonGrpcClientProperties tls(Path directory) throws Exception {

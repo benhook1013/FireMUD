@@ -498,7 +498,7 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
           .contains("coalesce(jsonb_agg(entry ORDER BY entry->>'regionTemplateId'), '[]'::JSONB)")
           .contains("coalesce(jsonb_agg(entry ORDER BY entry->>'bindingTemplateId'), '[]'::JSONB)")
           .contains(
-              "OR selector->'request'->'worldAffectedTuples' IS DISTINCT FROM expected_tuples")
+              "OR selector->'request'->>'worldAffectedTuplesDigest' IS DISTINCT FROM expected_tuples")
           .contains(
               "OR model->'appliedEpochs' IS DISTINCT FROM expected_epochs OR expected_epochs = '[]'::JSONB")
           .contains(
@@ -1469,7 +1469,7 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
                 .toList());
     return new Proof(
         selection,
-        new WorldPublishedStartLocationEvidence(
+        WorldPublishedStartLocationEvidence.fromOwnerBytes(
             worldRequest,
             receipt.canonicalBytes(),
             original.canonicalBytes(),

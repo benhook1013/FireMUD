@@ -24,7 +24,7 @@ import tools.jackson.databind.ObjectMapper;
  * repeats a name, a description or any other text.
  */
 public final class WorldContent {
-  public static final int MAX_FILE_BYTES = 256 * 1024;
+  public static final int MAX_FILE_BYTES = 1024 * 1024;
 
   /**
    * How much one world may hold, so that its evidence fits every step from publishing to a player's
@@ -33,7 +33,7 @@ public final class WorldContent {
    * and a line break five. Each zone, room and exit adds the evidence that its owners keep about
    * it.
    */
-  static final int MAX_SIZE = 24 * 1024;
+  static final int MAX_SIZE = 400 * 1024;
 
   private static final int PLACE_SIZE = 500;
 
