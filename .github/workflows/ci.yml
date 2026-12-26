@@ -249,6 +249,9 @@ jobs:
                 }
               }
             }
+            // Quick checks need a verified change scope; the complete-scope
+            // fallback below keeps every module test.
+            const scopeVerified = Boolean(outputs);
             if (!outputs) {
               core.warning("Exact change scope is unavailable; using complete validation scope.");
               outputs = {
@@ -285,7 +288,7 @@ jobs:
             outputs.quick_checks = false;
             outputs.quick_compile_modules = [];
             const stackedPr = context.payload?.pull_request;
-            if (context.eventName === "pull_request" && stackedPr &&
+            if (scopeVerified && context.eventName === "pull_request" && stackedPr &&
                 typeof stackedPr.base?.ref === "string" &&
                 !["main", "develop"].includes(stackedPr.base.ref) &&
                 typeof stackedPr.head?.repo?.full_name === "string" &&
@@ -1549,11 +1552,19 @@ jobs:
         env:
           QUICK_COMPILE_MODULES: ${{ needs.changes.outputs.quick_compile_modules }}
         run: |
-          mapfile -t tasks < <(jq -r '.[] | select(test("^[a-z0-9-]+$")) | ":\(.):testClasses"' <<<"$QUICK_COMPILE_MODULES")
-          if [[ "${#tasks[@]}" -eq 0 ]] || [[ "${#tasks[@]}" -ne "$(jq 'length' <<<"$QUICK_COMPILE_MODULES")" ]]; then
+          mapfile -t modules < <(jq -r '.[] | select(test("^[a-z0-9-]+$"))' <<<"$QUICK_COMPILE_MODULES")
+          if [[ "${#modules[@]}" -eq 0 ]] || [[ "${#modules[@]}" -ne "$(jq 'length' <<<"$QUICK_COMPILE_MODULES")" ]]; then
             echo "Quick compile received an invalid module list: $QUICK_COMPILE_MODULES" >&2
             exit 1
           fi
+          # The ordinary test suite excludes integration/ and crossservice/,
+          # which Gradle compiles as their own suites when they exist.
+          tasks=()
+          for module in "${modules[@]}"; do
+            tasks+=(":${module}:testClasses")
+            [[ -d "services/${module}/src/test/java/integration" ]] && tasks+=(":${module}:integrationTestClasses")
+            [[ -d "services/${module}/src/test/java/crossservice" ]] && tasks+=(":${module}:crossServiceTestClasses")
+          done
           bash ./dev-tools/validation/run-gradle-with-dependency-recovery.sh \
             --runner ./gradlew -- \
             --max-workers=4 \

@@ -167,6 +167,11 @@ const execute = new AsyncFunction("require", "github", "context", "core", comput
     const pullCalls = [];
     await runPullRequest({...stacked, baseRef: "develop", pullCalls});
     assert.deepEqual(pullCalls, [], "PRs into develop must not read the live PR for quick checks");
+    // A failed comparison falls back to the complete scope, which keeps every module test.
+    const fallback = await runPullRequest({...stacked, compareError: true});
+    assert.equal(fallback.quick_checks, "false", "a stacked PR without a verified scope must not get quick checks");
+    assert.deepEqual(JSON.parse(fallback.quick_compile_modules), []);
+    assert.deepEqual(JSON.parse(fallback.affected_modules), ALL_MODULES);
     const docs = await runPullRequest({...stacked, entries: [{filename: "services/account-service/README.md"}]});
     assert.equal(docs.quick_checks, "false");
     assert.equal(docs.lightweight_only, "true");
@@ -2111,6 +2116,13 @@ quick_job = ci["jobs"]["quick-compile"]
 require_equal(quick_job, ("needs",), ["changes"], "ci workflow")
 require_equal(quick_job, ("permissions",), {"contents": "read"}, "ci workflow")
 require_equal(quick_job, ("if",), "${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.quick_checks == 'true' }}", "ci workflow")
+compile_steps = [step for step in quick_job["steps"] if step.get("name") == "Compile affected modules"]
+if len(compile_steps) != 1:
+    raise SystemExit("Quick compile must have one Compile affected modules step")
+for required in (':testClasses"', ':integrationTestClasses"', ':crossServiceTestClasses"',
+                 'src/test/java/integration', 'src/test/java/crossservice'):
+    if required not in compile_steps[0]["run"]:
+        raise SystemExit(f"Quick compile must compile every test suite: missing {required}")
 status_steps = [step for step in ci["jobs"]["validation-gate"]["steps"] if step.get("name") == "Publish full-checks status"]
 if len(status_steps) != 1 or ci["jobs"]["validation-gate"]["steps"][-1] is not status_steps[0]:
     raise SystemExit("Validation Gate must end by publishing the Full CI status")
