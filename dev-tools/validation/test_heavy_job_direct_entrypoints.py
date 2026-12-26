@@ -10,7 +10,7 @@ from pathlib import Path
 DEV_TOOLS = Path(__file__).resolve().parents[1]
 CASES = (
     ("build-local-smoke-images.sh", ("a" * 40,)),
-    ("hosted/account-bootstrap/installed-smoke/build-migration-driver-image.sh", ("a" * 40,)),
+    ("hosted/account-bootstrap/first-walk/build-tool-images.sh", ("a" * 40,)),
     ("minio/build-and-smoke-images.sh", ("server image", "client image")),
     ("backups/smoke-backup-verifier-image.sh", ("backup image", "1.2.3")),
     ("hosted/controller/smoke-paused-controller-image.sh", ("controller image",)),

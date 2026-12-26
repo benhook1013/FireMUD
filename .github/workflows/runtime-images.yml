@@ -205,7 +205,12 @@ jobs:
               ".env.sample",
               "dev-tools/certs/ensure-dev-certs.sh",
               "dev-tools/smoke/",
+              "dev-tools/hosted/account-bootstrap/first-walk/",
               "dev-tools/hosted/account-bootstrap/installed-smoke/",
+              "k8s/account-jwt-materializer/",
+              "k8s/base/",
+              "k8s/game-session-migration-driver/",
+              "k8s/overlays/playable-dev/",
               "dev-tools/minio/",
             ];
             const fullRelevantFiles = new Set([
@@ -220,6 +225,7 @@ jobs:
                 ".github/workflows/smoke-full.yml",
               ".github/workflows/runtime-images.yml",
               ".github/workflows/publish-pr-runtime-images.yml",
+              "config/redis/redis.conf",
               "config/workflow-tool-versions.env",
               "config/python/smoke-requirements.txt",
               "config/python/smoke-requirements.in",
@@ -685,28 +691,21 @@ jobs:
                 if (!Array.isArray(data.jobs) || data.total_count !== data.jobs.length) return giveUp(`run ${run.id} job list is incomplete`);
                 // A skipped Smoke job keeps GitHub's unevaluated name, so match the prefix.
                 const jobs = data.jobs.filter(job => job.name.startsWith("PR Full-Stack Smoke (runtime-required="));
-                if (jobs.length === 0) return giveUp(`run ${run.id} has no Smoke jobs`);
-                let verdict;
-                for (const job of jobs) {
-                  if (job.run_id !== run.id || job.status !== "completed") return giveUp(`run ${run.id} Smoke is not complete`);
-                  if (job.conclusion === "skipped" || job.conclusion === "cancelled") continue;
-                  // Only the required Smoke, under its evaluated name, can supply a verdict.
-                  if (!/^PR Full-Stack Smoke \(runtime-required=true, (telnet|websocket)\)$/.test(job.name)) return giveUp(`run ${run.id} ran ${job.name}`);
-                  const step = name => {
-                    const matches = (job.steps ?? []).filter(candidate => candidate.name === name);
-                    return matches.length === 1 && matches[0].status === "completed" ? matches[0] : undefined;
-                  };
-                  // The smoke step reads as successful after continue-on-error. The terminal
-                  // guard makes a green job a pass; only the failure marker proves that
-                  // Smoke itself failed, rather than the build or the runner.
-                  const failed = step("Record failed installed PR Smoke")?.conclusion === "success";
-                  const completed = Date.parse(step("Run credential-free full-stack smoke")?.completed_at);
-                  if (!Number.isFinite(completed) || failed !== (job.conclusion === "failure")) return giveUp(`run ${run.id} Smoke outcome is unclear`);
-                  // One failed transport fails the merge; the last one to finish dates the verdict.
-                  verdict = {run, completed: Math.max(completed, verdict?.completed ?? 0), failed: failed || Boolean(verdict?.failed)};
-                }
-                if (!verdict) continue;
-                if (!verdict.failed && jobs.some(job => job.conclusion !== "success")) return giveUp(`run ${run.id} has an unfinished transport`);
+                if (jobs.length !== 1) return giveUp(`run ${run.id} has ${jobs.length} Smoke jobs`);
+                const [job] = jobs;
+                if (job.run_id !== run.id || job.status !== "completed") return giveUp(`run ${run.id} Smoke is not complete`);
+                if (job.conclusion === "skipped" || job.conclusion === "cancelled") continue;
+                // Only the required Smoke, under its evaluated name, can supply a verdict.
+                if (job.name !== "PR Full-Stack Smoke (runtime-required=true)") return giveUp(`run ${run.id} ran ${job.name}`);
+                const step = name => {
+                  const matches = (job.steps ?? []).filter(candidate => candidate.name === name);
+                  return matches.length === 1 && matches[0].status === "completed" ? matches[0] : undefined;
+                };
+                // The smoke step's own result tells a failed Smoke from a failed build or runner.
+                const smoke = step("Run credential-free full-stack smoke");
+                const completed = Date.parse(smoke?.completed_at);
+                if (!Number.isFinite(completed) || smoke.conclusion !== job.conclusion) return giveUp(`run ${run.id} Smoke outcome is unclear`);
+                const verdict = {run, completed, failed: smoke.conclusion === "failure"};
                 if (!latest || verdict.completed > latest.completed) latest = verdict;
                 else if (verdict.completed === latest.completed && verdict.failed !== latest.failed) return giveUp("two runs disagree at the same time");
               }
@@ -818,7 +817,12 @@ jobs:
                     "docker/",
                     "dev-tools/minio/",
                     "dev-tools/smoke/",
+                    "dev-tools/hosted/account-bootstrap/first-walk/",
                     "dev-tools/hosted/account-bootstrap/installed-smoke/",
+                    "k8s/account-jwt-materializer/",
+                    "k8s/base/",
+                    "k8s/game-session-migration-driver/",
+                    "k8s/overlays/playable-dev/",
                     "gradle/",
                     "protos/",
                     ".github/actions/load-workflow-tool-versions/",
@@ -1057,7 +1061,12 @@ jobs:
               "docker/",
               "dev-tools/minio/",
               "dev-tools/smoke/",
+              "dev-tools/hosted/account-bootstrap/first-walk/",
               "dev-tools/hosted/account-bootstrap/installed-smoke/",
+              "k8s/account-jwt-materializer/",
+              "k8s/base/",
+              "k8s/game-session-migration-driver/",
+              "k8s/overlays/playable-dev/",
               "gradle/",
               "protos/",
               ".github/actions/load-workflow-tool-versions/",
@@ -1074,6 +1083,7 @@ jobs:
               ".github/actions/load-workflow-tool-versions/action.yml",
               ".python-version",
               "build.gradle.kts",
+              "config/redis/redis.conf",
               "config/workflow-tool-versions.env",
               "config/python/smoke-requirements.txt",
               "config/python/smoke-requirements.in",
@@ -1660,6 +1670,7 @@ jobs:
             repo_root=.
           build-args: |
             BASE_IMAGE=ghcr.io/benhook1013/firemud-base@${{ needs.build-base-image.outputs.digest }}
+          labels: net.firedevops.firemud.play.source=${{ needs.image-meta.outputs.head_sha }}
           tags: ghcr.io/benhook1013/${{ matrix.service }}:${{ needs.image-meta.outputs.candidate_tag }}
           cache-from: |
             type=registry,ref=ghcr.io/benhook1013/${{ matrix.service }}:buildcache
@@ -1680,6 +1691,7 @@ jobs:
             repo_root=.
           build-args: |
             BASE_IMAGE=ghcr.io/benhook1013/firemud-base@${{ needs.build-base-image.outputs.digest }}
+          labels: net.firedevops.firemud.play.source=${{ needs.image-meta.outputs.head_sha }}
           tags: ghcr.io/benhook1013/${{ matrix.service }}:${{ needs.image-meta.outputs.candidate_tag }}
           cache-from: |
             type=registry,ref=ghcr.io/benhook1013/${{ matrix.service }}:buildcache
@@ -2032,7 +2044,7 @@ jobs:
         id: runtime-images-build
         env:
           MERGE_SHA: ${{ needs.image-meta.outputs.merge_sha }}
-          FIREMUD_BUILD_MIGRATION_DRIVER: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+          FIREMUD_BUILD_INSTALL_TOOL_IMAGES: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
         run: |
           set -euo pipefail
           bash ./dev-tools/build-local-smoke-images.sh "$MERGE_SHA"
@@ -2063,7 +2075,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
-      # Both transports test these exact images, and the preview archive exports them.
+      # Smoke tests these exact images, and the preview archive exports them.
       - name: Save the images under test
         env:
           MERGE_SHA: ${{ needs.image-meta.outputs.merge_sha }}
@@ -2083,10 +2095,11 @@ jobs:
             spring-cloud-gateway \
             tcp-proxy-service \
             world-management-service; do
-            images+=("ghcr.io/benhook1013/${service}:${SMOKE_IMAGE_TAG}")
+            # The install tool takes its images by the commit it installs.
+            images+=("ghcr.io/benhook1013/${service}:${SMOKE_IMAGE_TAG}" "ghcr.io/benhook1013/${service}:${MERGE_SHA}")
           done
           if [[ "$RUNTIME_SMOKE_REQUIRED" == true ]]; then
-            images+=("firemud-game-session-migration-driver:${MERGE_SHA}")
+            images+=("firemud-game-session-migration-driver:${MERGE_SHA}" "firemud-account-jwt-materializer:${MERGE_SHA}")
           fi
           docker save "${images[@]}" | zstd -T0 -3 > "$RUNNER_TEMP/pr-smoke-images.tar.zst"
 
@@ -2097,20 +2110,14 @@ jobs:
           path: ${{ runner.temp }}/pr-smoke-images.tar.zst
           compression-level: 0
           if-no-files-found: error
-          # A full re-run rebuilds them; a failed transport's re-run loads the same ones.
+          # A full re-run rebuilds them; a re-run of a failed Smoke loads the same ones.
           overwrite: true
           retention-days: 1
 
   pr-local-smoke:
-    name: PR Full-Stack Smoke (runtime-required=${{ needs.image-meta.outputs.runtime_smoke_required }}, ${{ matrix.transport }})
+    name: PR Full-Stack Smoke (runtime-required=${{ needs.image-meta.outputs.runtime_smoke_required }})
     needs: [image-meta, pr-smoke-images]
     if: ${{ (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.image-meta.outputs.head_current == 'true' && (github.run_attempt != '1' || needs.image-meta.outputs.smoke_owner == '')) || (github.event_name == 'repository_dispatch' && needs.image-meta.outputs.skip_build == 'false') }}
-    strategy:
-      # Each transport proves PLAY on the same images with its own cluster and player.
-      # Without runtime Smoke, one leg only exports the images.
-      fail-fast: false
-      matrix:
-        transport: ${{ fromJSON(needs.image-meta.outputs.runtime_smoke_required == 'true' && '["telnet","websocket"]' || '["build-only"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # No cancelling group: GitHub orders cancellation by arrival, so a delayed
@@ -2141,24 +2148,10 @@ jobs:
         uses: ./.github/actions/load-workflow-tool-versions
 
       - name: Set up canonical Python
-        if: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        if: ${{ needs.image-meta.outputs.runtime_smoke_required != 'false' }}
         uses: ./.github/actions/setup-python
         with:
           requirements: smoke
-
-      - name: Set up Java
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: 'temurin'
-          java-version: '25'
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
-        with:
-          build-scan-publish: true
-          build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
-          build-scan-terms-of-use-agree: 'yes'
-          cache-read-only: true
 
       - name: Download the images under test
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -2173,7 +2166,6 @@ jobs:
           rm -r -- "$RUNNER_TEMP/pr-smoke-images"
 
       - name: Build PR backup verifier image
-        if: ${{ matrix.transport != 'telnet' }}
         run: |
           docker build \
             --file docker/backup-verifier.Dockerfile \
@@ -2181,21 +2173,20 @@ jobs:
             .
 
       - name: Smoke PR backup verifier image
-        if: ${{ matrix.transport != 'telnet' }}
         env:
           VELERO_VERSION: ${{ steps.workflow-tool-versions.outputs.velero-version }}
         run: bash ./dev-tools/backups/smoke-backup-verifier-image.sh "$BACKUP_VERIFIER_IMAGE" "$VELERO_VERSION"
 
       - name: Prove the Logging and Admin image starts
-        if: ${{ matrix.transport == 'telnet' && needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        if: ${{ needs.image-meta.outputs.runtime_smoke_required != 'false' }}
         run: bash ./dev-tools/smoke/verify-logging-admin-image.sh "$SMOKE_IMAGE_TAG"
 
       - name: Set up canonical kubectl for installed PR Smoke
-        if: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        if: ${{ needs.image-meta.outputs.runtime_smoke_required != 'false' }}
         uses: ./.github/actions/setup-kubectl
 
       - name: Install pinned Kind tooling for installed PR Smoke
-        if: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        if: ${{ needs.image-meta.outputs.runtime_smoke_required != 'false' }}
         env:
           KIND_VERSION: ${{ steps.workflow-tool-versions.outputs.kind-version }}
           KIND_LINUX_AMD64_SHA256: ${{ steps.workflow-tool-versions.outputs.kind-linux-amd64-sha256 }}
@@ -2214,28 +2205,16 @@ jobs:
           chmod 0755 "$kind_binary"
 
       - name: Run credential-free full-stack smoke
-        id: runtime-smoke
-        # The terminal guard checks smoke outcome and authenticated cleanup.
-        continue-on-error: true
-        if: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
-        env:
-          KIND_NODE_IMAGE: ${{ steps.workflow-tool-versions.outputs.kind-node-image }}
-          MERGE_SHA: ${{ needs.image-meta.outputs.merge_sha }}
-          SMOKE_TRANSPORT: ${{ matrix.transport }}
+        if: ${{ needs.image-meta.outputs.runtime_smoke_required != 'false' }}
         run: |
-          python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
-            --repo "$GITHUB_WORKSPACE" --run-directory "$RUNNER_TEMP/firemud-installed-smoke" \
-            --kind-binary "$RUNNER_TEMP/firemud-installed-smoke-tools/kind" \
-            --node-image "$KIND_NODE_IMAGE" --image-tag "$SMOKE_IMAGE_TAG" --checkout-sha "$MERGE_SHA" \
-            --transport "$SMOKE_TRANSPORT"
+          python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_smoke.py \
+            --folder "$RUNNER_TEMP/first-walk" --kind "$RUNNER_TEMP/firemud-installed-smoke-tools/kind"
 
-      # One leg exports: the publisher takes the archive only when the whole run,
-      # so both transports, succeeded.
       # A recomputed retarget merge differs from the run title's merge, so the
       # publisher could never select its archive. The typed refresh publishes it,
       # or adding run-smoke again does for a develop PR whose refresh is held.
       - name: Export fixed-tag preview image artifact
-        if: ${{ success() && matrix.transport != 'telnet' && (needs.image-meta.outputs.runtime_smoke_required == 'false' || (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
+        if: ${{ success() && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
         run: |
           service_manifest=/tmp/pr-runtime-services.txt
           provenance=/tmp/pr-runtime-provenance.json
@@ -2301,7 +2280,7 @@ jobs:
           docker save "${images[@]}" | gzip -1 > /tmp/pr-runtime-images.tar.gz
 
       - name: Upload preview image artifact
-        if: ${{ success() && matrix.transport != 'telnet' && (needs.image-meta.outputs.runtime_smoke_required == 'false' || (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
+        if: ${{ success() && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pr-runtime-images-${{ needs.image-meta.outputs.image_tag }}
@@ -2313,7 +2292,7 @@ jobs:
           retention-days: 1
 
       - name: Summarize secure PR runtime artifact
-        if: ${{ success() && matrix.transport != 'telnet' && (needs.image-meta.outputs.runtime_smoke_required == 'false' || (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
+        if: ${{ success() && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
         env:
           PR_NUMBER: ${{ needs.image-meta.outputs.pr_number }}
           BASE_SHA: ${{ needs.image-meta.outputs.base_sha }}
@@ -2333,78 +2312,6 @@ jobs:
             echo
             echo "This read-only PR workflow built the PR merge commit and runs full-stack smoke when required by change scope. The trusted default-branch publisher uploads only the exact merge-scoped artifact from this successful run."
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Stop smoke stack
-        id: runtime-cleanup
-        if: ${{ always() && steps.runtime-smoke.outcome != 'skipped' && needs.image-meta.outputs.runtime_smoke_required == 'true' }}
-        run: |
-          cleanup_root="$RUNNER_TEMP/firemud-installed-smoke"
-          if [[ ! -e "$cleanup_root/smoke-cleanup-receipt.json" &&
-                ( -f "$cleanup_root/smoke-cleanup-intent.json" ||
-                  ( -f "$cleanup_root/first-open-terminal-receipt.json" &&
-                    -f "$cleanup_root/first-open-termination-receipt.json" &&
-                    -f "$cleanup_root/entity-actor-state-intent.json" ) ) ]] ||
-             [[ -f "$cleanup_root/stopped-cleanup-intent.json" && ! -e "$cleanup_root/stopped-cleanup-receipt.json" ]] ||
-             [[ -f "$cleanup_root/pre-open-cleanup-intent.json" && ! -e "$cleanup_root/pre-open-cleanup-receipt.json" ]]; then
-            # The runner rechecks the original private scope and owner proofs;
-            # file presence here only selects the bounded recovery entry point.
-            python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
-              --resume-cleanup "$cleanup_root" || exit $?
-          fi
-          python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
-            --verify-cleanup "$cleanup_root"
-
-      - name: Retain installed PR Smoke receipts
-        if: >-
-          ${{ always() && needs.image-meta.outputs.runtime_smoke_required == 'true' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: installed-pr-smoke-${{ matrix.transport }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/firemud-installed-smoke/first-open-terminal-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/catalog-provenance-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/positive-${{ matrix.transport }}-player-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/postgres-installation-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/game-session/first-open-runtime-role.json
-            ${{ runner.temp }}/firemud-installed-smoke/first-open-termination-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/smoke-cleanup-receipt.json
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Require successful runtime smoke and authenticated cleanup
-        id: runtime-smoke-verdict
-        if: ${{ always() }}
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-        env:
-          RUNTIME_SMOKE_REQUIRED: ${{ needs.image-meta.outputs.runtime_smoke_required }}
-          RUNTIME_SMOKE_OUTCOME: ${{ steps.runtime-smoke.outcome }}
-          RUNTIME_PLAY_QUALIFIED: ${{ steps.runtime-smoke.outputs.preview_artifact_qualified }}
-          RUNTIME_CLEANUP_OUTCOME: ${{ steps.runtime-cleanup.outcome }}
-        with:
-          script: |
-            const env = process.env;
-            const required = env.RUNTIME_SMOKE_REQUIRED;
-            if (required !== "true" && required !== "false") {
-              core.setFailed("Runtime smoke scope is unavailable or invalid.");
-              return;
-            }
-            if (required === "false") return;
-            if (env.RUNTIME_CLEANUP_OUTCOME !== "success") {
-              core.setFailed("Required runtime smoke needs successful authenticated cleanup.");
-              return;
-            }
-            if (env.RUNTIME_SMOKE_OUTCOME !== "success") {
-              core.setFailed("Required runtime smoke did not pass.");
-              return;
-            }
-            if (env.RUNTIME_PLAY_QUALIFIED !== "true") {
-              core.setFailed("Runtime smoke ended without proving LOGIN, PLAY and LOOK.");
-            }
-
-      # A refresh of this exact merge reads this marker instead of repeating the failure.
-      - name: Record failed installed PR Smoke
-        if: ${{ always() && steps.runtime-smoke.outcome == 'failure' }}
-        run: echo 'Installed required Smoke failed.'
 
   pr-controller-smoke:
     name: PR Hosted Identity Controller Smoke
@@ -2609,7 +2516,6 @@ jobs:
           CONTROLLER_SMOKE_RESULT: ${{ needs.pr-controller-smoke.result }}
           CONTROLLER_SMOKE_REQUIRED: ${{ needs.image-meta.outputs.controller_smoke_required }}
         run: |
-          # The terminal guard in PR Full-Stack Smoke requires successful qualification.
           if [[ "$IMAGE_META_RESULT" == success && "$LOCAL_SMOKE_RESULT" == success &&
             ( "$CONTROLLER_SMOKE_RESULT" == success ||
               ( "$CONTROLLER_SMOKE_REQUIRED" == false && "$CONTROLLER_SMOKE_RESULT" == skipped ) ) ]]; then
@@ -2636,7 +2542,7 @@ jobs:
             await github.rest.repos.createCommitStatus({
               ...context.repo, sha: head.sha, context: "PR Smoke", state: process.env.SMOKE_STATE,
               target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-              description: "LOGIN, PLAY and LOOK on Telnet and WebSocket",
+              description: "LOGIN, PLAY, LOOK and MOVE on Telnet and in a browser",
             });
 
   select-protected-runtime-digests:

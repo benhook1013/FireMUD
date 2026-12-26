@@ -21,7 +21,9 @@ public record CanonicalGameplayRosterOwnerReadEvidence(
     GameSessionCanonicalInitialAdmissionOwnerProof gameSessionOwnerProof,
     PublishedRealmEntryPolicySetEvidence publishedPolicySetEvidence) {
   public static final int MAX_OWNER_PROOF_BYTES = 16 * 1024;
-  public static final int MAX_POLICY_SET_BYTES = 2 * 1024 * 1024;
+
+  /** The published policies carry their release, which grows with the world's content. */
+  public static final int MAX_POLICY_SET_BYTES = 4 * 1024 * 1024;
 
   private static final UUID NIL_UUID = new UUID(0L, 0L);
   private static final Pattern POINTER_SNAPSHOT_DIGEST = Pattern.compile("[0-9a-f]{64}");

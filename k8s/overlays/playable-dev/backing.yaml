@@ -1,0 +1,213 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: playable-dev
+spec:
+  replicas: 0
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: postgres}
+  template:
+    metadata:
+      labels: {app: postgres}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: postgres
+          image: postgres
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          args:
+            - postgres
+            - -c
+            - max_connections=160
+            - -c
+            # Command rows live for a moment. At the default of 60 seconds their tables grew to several times the size.
+            - autovacuum_naptime=15s
+            - -c
+            - ssl=on
+            - -c
+            - ssl_cert_file=/tls/tls.crt
+            - -c
+            - ssl_key_file=/tls/tls.key
+          env:
+            - {name: PGDATA, value: /private-pg/data}
+          ports: [{containerPort: 5432}]
+          volumeMounts:
+            - {name: data, mountPath: /private-pg}
+            - {name: tls, mountPath: /tls, readOnly: true}
+          readinessProbe:
+            exec: {command: [pg_isready, -h, 127.0.0.1, -p, "5432"]}
+            periodSeconds: 2
+      volumes:
+        - {name: data, persistentVolumeClaim: {claimName: postgres-data}}
+        - {name: tls, secret: {secretName: postgres-tls, defaultMode: 0440}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: playable-dev
+spec:
+  selector: {app: postgres}
+  ports:
+    - {port: 5432, targetPort: 5432, protocol: TCP}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-coord
+  namespace: playable-dev
+spec:
+  replicas: 0
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: redis-coord}
+  template:
+    metadata:
+      labels: {app: redis-coord}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: redis-coord
+          image: redis
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          command: [redis-server, /etc/firemud/coordination-redis/redis.conf]
+          workingDir: /data
+          ports: [{containerPort: 6380}]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: tls, mountPath: /etc/firemud/coordination-redis, readOnly: true}
+          readinessProbe:
+            tcpSocket: {port: 6380}
+            periodSeconds: 2
+          resources: {limits: {memory: 512Mi}}
+      volumes:
+        - {name: data, persistentVolumeClaim: {claimName: redis-coord-data}}
+        - {name: tls, secret: {secretName: redis-coord-tls, defaultMode: 0440}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-coord-replica
+  namespace: playable-dev
+spec:
+  replicas: 0
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: redis-coord-replica}
+  template:
+    metadata:
+      labels: {app: redis-coord-replica}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: redis-coord-replica
+          image: redis
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          command: [redis-server, /etc/firemud/coordination-redis/redis.conf]
+          workingDir: /data
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: tls, mountPath: /etc/firemud/coordination-redis, readOnly: true}
+          resources: {limits: {memory: 512Mi}}
+      volumes:
+        - {name: data, persistentVolumeClaim: {claimName: redis-coord-replica-data}}
+        - {name: tls, secret: {secretName: redis-coord-replica-tls, defaultMode: 0440}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-cache
+  namespace: playable-dev
+spec:
+  replicas: 0
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: redis-cache}
+  template:
+    metadata:
+      labels: {app: redis-cache}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: redis-cache
+          image: redis
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          command: [redis-server, /etc/firemud/coordination-redis/redis.conf]
+          workingDir: /data
+          ports: [{containerPort: 6380}]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: tls, mountPath: /etc/firemud/coordination-redis, readOnly: true}
+          readinessProbe:
+            tcpSocket: {port: 6380}
+            periodSeconds: 2
+          resources: {limits: {memory: 512Mi}}
+      volumes:
+        - {name: data, persistentVolumeClaim: {claimName: redis-cache-data}}
+        - {name: tls, secret: {secretName: redis-cache-tls, defaultMode: 0440}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-coord
+  namespace: playable-dev
+spec:
+  selector: {app: redis-coord}
+  ports:
+    - {port: 6380, targetPort: 6380, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-cache
+  namespace: playable-dev
+spec:
+  selector: {app: redis-cache}
+  ports:
+    - {port: 6380, targetPort: 6380, protocol: TCP}

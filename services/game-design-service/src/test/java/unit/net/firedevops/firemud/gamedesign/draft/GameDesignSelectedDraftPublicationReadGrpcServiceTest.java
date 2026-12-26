@@ -164,7 +164,7 @@ class GameDesignSelectedDraftPublicationReadGrpcServiceTest {
                 original.fenceRequestId(),
                 original.fenceCommitId(),
                 original.fenceInputDigest(),
-                original.fenceResultVectorJson(),
+                "[]",
                 OffsetDateTime.parse(original.fenceCreatedAt())));
     when(repository.read(any(), any(), any())).thenReturn(Optional.of(snapshot(changed)));
     var service = new GameDesignSelectedDraftPublicationReadGrpcService(repository, NAMESPACE);

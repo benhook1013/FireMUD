@@ -33,8 +33,6 @@ import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayOriginalNewFinalAdmissionRedisScriptContribution;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -50,8 +48,6 @@ import tools.jackson.databind.json.JsonMapper;
  * issuer flow.
  */
 final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
-  private static final Logger LOG =
-      LoggerFactory.getLogger(CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.class);
   static final long CAPACITY_EXECUTION_AUTHORIZED = 3L;
   static final long CAPACITY_EXECUTION_CLOSED = 4L;
   static final long CAPACITY_EXECUTION_FENCED_INDETERMINATE = 5L;
@@ -462,7 +458,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       }
     } catch (RuntimeException failure) {
       if (finalized != null) finalized.close();
-      throw unavailable(failure);
+      throw unavailable();
     } finally {
       wipe(candidateBytes);
       wipe(characterBytes);
@@ -508,7 +504,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       finalized = null;
       return readback;
     } catch (RuntimeException failure) {
-      throw unavailable(failure);
+      throw unavailable();
     } finally {
       if (finalized != null) finalized.close();
       wipe(bytes);
@@ -1183,7 +1179,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       preparedSuccessfully = true;
       return install;
     } catch (RuntimeException preparationFailure) {
-      throw unavailable(preparationFailure);
+      throw unavailable();
     } finally {
       wipe(script);
       if (!preparedSuccessfully) {
@@ -1226,7 +1222,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
         requireReady();
         return command.getAsLong();
       } catch (RuntimeException dispatchFailure) {
-        throw unavailable(dispatchFailure);
+        throw unavailable();
       }
     }
 
@@ -1526,7 +1522,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       }
       return result;
     } catch (IOException | RuntimeException failure) {
-      throw unavailable(failure);
+      throw unavailable();
     }
   }
 
@@ -1585,7 +1581,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       }
       return descriptor;
     } catch (RuntimeException failure) {
-      throw unavailable(failure);
+      throw unavailable();
     }
   }
 
@@ -1604,7 +1600,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       }
       return bytes;
     } catch (IOException | RuntimeException failure) {
-      throw unavailable(failure);
+      throw unavailable();
     }
   }
 
@@ -1671,7 +1667,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
           cutoff,
           submit);
     } catch (RuntimeException failure) {
-      throw unavailable(failure);
+      throw unavailable();
     } finally {
       if (connection != null) closeScopedConnection(connection);
     }
@@ -1847,7 +1843,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       throw unavailable();
     } catch (ExecutionException | TimeoutException failure) {
       // A submitted write is indeterminate. Neither a timeout nor cleanup permits a retry.
-      throw unavailable(failure);
+      throw unavailable();
     } finally {
       // A result not handed to the caller (for example a session read that misses its
       // deadline) is wiped now or whenever it completes.
@@ -1938,7 +1934,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       readback = sessionBytes.clone();
       return readback;
     } catch (RuntimeException failure) {
-      throw unavailable(failure);
+      throw unavailable();
     } finally {
       wipe(sessionBytes);
       wipe(issuerFields);
@@ -2045,7 +2041,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       Thread.currentThread().interrupt();
       throw unavailable();
     } catch (ExecutionException | TimeoutException failure) {
-      throw unavailable(failure);
+      throw unavailable();
     }
   }
 
@@ -2083,7 +2079,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
     try {
       return HexFormat.of().formatHex(MessageDigest.getInstance(algorithm).digest(bytes));
     } catch (Exception failure) {
-      throw unavailable(failure);
+      throw unavailable();
     }
   }
 
@@ -2117,19 +2113,6 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
 
   private static IllegalStateException unavailable() {
     return new IllegalStateException(UNAVAILABLE_MESSAGE);
-  }
-
-  /** The caller learns nothing about the cause. The log gets its type, never a key or value. */
-  private static IllegalStateException unavailable(Throwable failure) {
-    if (!UNAVAILABLE_MESSAGE.equals(failure.getMessage())) {
-      var cause = failure.getCause();
-      LOG.warn(
-          "{}: {} caused by {}",
-          UNAVAILABLE_MESSAGE,
-          failure.getClass().getSimpleName(),
-          cause == null ? "nothing further" : cause.getClass().getSimpleName());
-    }
-    return unavailable();
   }
 
   /** The existing command wait has no whole millisecond left on the operation deadline. */

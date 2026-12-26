@@ -135,13 +135,15 @@ SET search_path = "${serviceSchema}", pg_catalog AS $$
     AND EXISTS (SELECT 1 FROM "${flyway:table}"
         WHERE version='1029' AND script='V1029__entity_mutation_request_digest.sql' AND success)
     AND EXISTS (SELECT 1 FROM "${flyway:table}"
-        WHERE version='1030' AND script='V1030__region_items.sql' AND success);
+        WHERE version='1030' AND script='V1030__unique_character_names.sql' AND success)
+    AND EXISTS (SELECT 1 FROM "${flyway:table}"
+        WHERE version='1031' AND script='V1031__region_items.sql' AND success);
 $$;
 DO $body$
 DECLARE
     definition TEXT;
-    marker CONSTANT TEXT := $marker$SELECT 'MIGRATION','catalog-installation:1029','V1029__entity_mutation_request_digest.sql'$marker$;
-    version_filter CONSTANT TEXT := $filter$AND version IS DISTINCT FROM '1029'$filter$;
+    marker CONSTANT TEXT := $marker$SELECT 'MIGRATION','catalog-installation:1030','V1030__unique_character_names.sql'$marker$;
+    version_filter CONSTANT TEXT := $filter$AND version IS DISTINCT FROM '1030'$filter$;
 BEGIN
     SELECT pg_get_functiondef('"${serviceSchema}".entity_runtime_family_catalog_bytes(bigint)'::REGPROCEDURE)
         INTO STRICT definition;
@@ -149,10 +151,10 @@ BEGIN
         OR length(definition) - length(replace(definition, version_filter, '')) <> length(version_filter) THEN
         RAISE EXCEPTION 'Unexpected Entity catalog census function for regional items';
     END IF;
-    definition := replace(definition, version_filter, version_filter || ' AND version IS DISTINCT FROM ''1030''');
+    definition := replace(definition, version_filter, version_filter || ' AND version IS DISTINCT FROM ''1031''');
     definition := replace(definition, marker, marker || $addition$
         UNION ALL
-        SELECT 'MIGRATION','catalog-installation:1030','V1030__region_items.sql'$addition$);
+        SELECT 'MIGRATION','catalog-installation:1031','V1031__region_items.sql'$addition$);
     EXECUTE definition;
 END;
 $body$;

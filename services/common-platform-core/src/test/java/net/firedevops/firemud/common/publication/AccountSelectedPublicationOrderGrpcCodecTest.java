@@ -222,7 +222,7 @@ class AccountSelectedPublicationOrderGrpcCodecTest {
             selection.fenceRequestId(),
             selection.fenceCommitId(),
             selection.fenceInputDigest(),
-            selection.fenceResultVectorJson(),
+            "[]",
             OffsetDateTime.parse(selection.fenceCreatedAt())));
   }
 

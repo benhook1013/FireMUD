@@ -41,7 +41,7 @@ JOIN game_session_initial_gameplay_login_journal login ON login.request_id = i.o
 JOIN game_session_canonical_account_coverage_control control ON control.account_id = i.account_id
 JOIN game_session_canonical_tenant_gameplay_tag tag ON tag.tenant_id = t.tenant_id
 JOIN game_session_tenant_canonical_claim claim
-    ON claim.canonical_tenant_id = t.tenant_id AND claim.target_namespace = 'dev'
+    ON claim.canonical_tenant_id = t.tenant_id AND claim.target_namespace = :'workload'
 JOIN game_session_fresh_tenant_association fresh
     USING (target_namespace, canonical_tenant_id, association_operation_id,
         association_request_id, association_kind)
@@ -133,6 +133,7 @@ def _read_original_initial_account(scope, request_id, actor_grant, seconds, quer
     variables = {
         "request": _uuid(request_id), "account": _uuid(actor_grant["canonicalAccountUuid"]),
         "tenant": _uuid(target["canonicalTenantUuid"]), "namespace": _uuid(target["playableStateNamespaceUuid"]),
+        "workload": "dev",
     }
     command = list(scope.kubectl("exec", "-i", "postgres", "--", "psql", "-qAXt", "-U", "postgres",
                                  "-d", _DATABASE, "-v", "ON_ERROR_STOP=1"))
@@ -140,6 +141,11 @@ def _read_original_initial_account(scope, request_id, actor_grant, seconds, quer
         command.extend(("-v", f"{key}={value}"))
     raw = query(command, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n" + _READ_CURRENT + "COMMIT;\n",
                 timeout=seconds).strip()
+    return decode_original_initial_account(raw)
+
+
+def decode_original_initial_account(raw):
+    """Check the one row of ``_READ_CURRENT`` against its own retained digests."""
     require(len(raw.splitlines()) == 1, "No exact current installed INITIAL Account owner")
     row = json.loads(raw)
     owner = row["owner"]

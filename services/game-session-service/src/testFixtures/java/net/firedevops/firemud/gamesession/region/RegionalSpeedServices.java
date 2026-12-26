@@ -179,7 +179,7 @@ public final class RegionalSpeedServices implements AutoCloseable {
       sql.execute(
           prefix(
               Path.of(
-                  "../entity-management-service/src/main/resources/db/migration/V1030__region_items.sql"),
+                  "../entity-management-service/src/main/resources/db/migration/V1031__region_items.sql"),
               "INSERT INTO entity_runtime_family_classification",
               "speed"));
       sql.execute(commandSchema("speed"));

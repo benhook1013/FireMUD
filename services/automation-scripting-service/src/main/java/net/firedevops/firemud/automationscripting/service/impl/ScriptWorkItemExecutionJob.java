@@ -5,12 +5,19 @@ import io.micrometer.core.annotation.Timed;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.automationscripting.config.ScriptOutboxProperties;
 import net.firedevops.firemud.automationscripting.service.ScriptWorkItemExecutionService;
+import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+/** Off in the ordinary first walk, whose registration names this writer as switched off. */
 @Component
+@ConditionalOnProperty(
+    name = FirstWalkWorkload.ENABLED,
+    havingValue = "false",
+    matchIfMissing = true)
 @SuppressFBWarnings(
     value = "EI_EXPOSE_REP2",
     justification = "Injected Spring collaborators are retained, not exposed externally.")
