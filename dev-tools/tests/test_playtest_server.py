@@ -1,0 +1,600 @@
+"""The playtest server's own steps, with a real git history and fake programs, and its public entrance in a real HAProxy."""
+
+import base64
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.client import HTTPSConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+SERVER = Path(__file__).resolve().parents[1] / "hosted/playtest/server"
+_SPEC = importlib.util.spec_from_file_location("playtest_server", SERVER / "playtest_server.py")
+playtest = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(playtest)
+
+DIGEST = "sha256:" + "a" * 64
+WEB = f"{playtest.REGISTRY}/firemud-web-client@{DIGEST}"
+
+
+def needs(*programs):
+    """CI installs them, and a missing one fails there instead of skipping the test."""
+    return unittest.skipUnless(os.environ.get("CI") or all(map(shutil.which, programs)), f"needs {programs}")
+
+
+def self_signed(name, certificate, key, days=1):
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                    "-days", str(days), "-subj", f"/CN={name}", "-addext", f"subjectAltName=DNS:{name}",
+                    "-keyout", str(key), "-out", str(certificate)], check=True, capture_output=True)
+
+
+def release_text(commit, **images):
+    names = {name: f"{playtest.REGISTRY}/{name}@{DIGEST}" for name in playtest.IMAGES}
+    return json.dumps({"schema": playtest.SCHEMA, "commit": commit, "images": {**names, **images}})
+
+
+class ReleaseFile(unittest.TestCase):
+    def test_refuses_anything_but_exact_images_of_one_commit(self):
+        commit = "b" * 40
+        self.assertEqual(commit, playtest.read_release(release_text(commit))["commit"])
+        name = "account-service"
+        for text in (release_text("develop"), release_text(commit, extra="x"),
+                     release_text(commit, **{name: f"{playtest.REGISTRY}/{name}:latest"}),
+                     release_text(commit, **{name: f"ghcr.io/other/{name}@{DIGEST}"}),
+                     release_text(commit, **{name: f"{playtest.REGISTRY}/tcp-proxy-service@{DIGEST}"}), "[]"):
+            with self.subTest(text=text[-90:]), self.assertRaises(playtest.Stopped):
+                playtest.read_release(text)
+
+
+class Tick(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        origin = self.root / "origin"
+        self.git("init", "--quiet", "--initial-branch", "develop", origin)
+        self.commits = []
+        for number in range(3):
+            self.git("-C", origin, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet",
+                     "--allow-empty", "--message", str(number))
+            self.commits.append(self.git("-C", origin, "rev-parse", "HEAD"))
+        for name in ("releases", "backups", "public", "world", "home"):
+            (self.root / name).mkdir()
+        self.git("clone", "--quiet", "--bare", origin, self.root / "source.git")
+        self.clock = 1_800_000_000
+        self.players, self.codes, self.calls = 0, {}, []
+        self.remote, self.upload_works, self.broken = {}, True, None
+        self.secret, self.edge = self.make_certificate(), "".join(self.make_certificate(days=90))
+        self.signed, self.built_from = True, None
+        # As in firemud-playtest-tick.service.
+        self.addCleanup(os.umask, os.umask(0o077))
+        real = playtest.run
+        patches = (mock.patch.object(playtest, "run", lambda command, **options: self.program(real, command, options)),
+                   mock.patch.object(playtest.os, "chown"),
+                   mock.patch.object(playtest.Server, "tool", lambda _, checkout, *arguments: self.tool(checkout, arguments)))
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.server = self.new_server()
+        self.publish(self.commits[0])
+        self.server.prepare(*self.server.fetch_release())
+        self.server.adopt(self.commits[0])
+        (self.root / "entrance.pem").write_text("".join(self.secret), encoding="ascii")
+        (self.root / "world/telnet-edge").mkdir()
+        for name in ("client.pem", "ca.crt"):
+            (self.root / "world/telnet-edge" / name).write_text(self.edge, encoding="ascii")
+        self.server.save(certificate=self.certificate_digest(), backup="20250101T000000Z", takenTime=self.clock)
+        self.calls.clear()
+
+    @staticmethod
+    def git(*arguments):
+        return subprocess.run(["git", *map(str, arguments)], check=True, text=True, capture_output=True).stdout.strip()
+
+    def new_server(self):
+        return playtest.Server({
+            "root": self.root, "uid": 1000, "gid": 1000, "dockerGid": 999, "python": "python3",
+            "certificateSecret": "space/name", "backupRecipient": "age1x",
+            "backupRemote": "one:folder"}, now=lambda: self.clock)
+
+    def publish(self, commit):
+        self.published = {"release.json": release_text(commit), "web-client": WEB + "\n"}
+
+    def certificate_digest(self):
+        return hashlib.sha256(("".join(self.secret) + self.edge * 2).encode()).hexdigest()
+
+    @staticmethod
+    def make_certificate(name=playtest.HOST, days=30):
+        """The certificate and its key."""
+        with tempfile.TemporaryDirectory() as folder:
+            files = Path(folder) / "crt", Path(folder) / "key"
+            self_signed(name, *files, days=days)
+            return tuple(file.read_text(encoding="ascii") for file in files)
+
+    def program(self, real, command, options):
+        name, text = str(command[0]), ""
+        if name == "git":
+            return real(command, **options)
+        if name == "ss":
+            text = "connection\n" * self.players
+        elif name == "docker":
+            if command[1] == "cp":
+                Path(command[-1]).write_text(self.published[command[-2].rsplit("/", 1)[1]], encoding="utf-8")
+            if command[1:3] == ["image", "inspect"]:
+                text = (f"{playtest.REGISTRY}/firemud-playable-release@{DIGEST}" if command[-1] == playtest.POINTER
+                        else self.built_from or json.loads(self.published["release.json"])["commit"])
+            else:
+                text = "container"
+        elif name == "gh":
+            playtest.require(self.signed and f"oci://{playtest.REGISTRY}/firemud-playable-release@{DIGEST}" in command,
+                             "gh failed (1)")
+        elif name == "k3s":
+            crt, key = (base64.b64encode(part.encode()).decode() for part in self.secret)
+            text = json.dumps({"data": {"tls.crt": crt, "tls.key": key}})
+        elif name == "openssl":
+            return real(command, **options)
+        elif name == "rclone":
+            if command[1] == "copyto":
+                playtest.require(self.upload_works, "rclone failed (1)")
+                self.remote[str(command[3]).rsplit("/", 1)[1]] = Path(command[2]).stat().st_size
+            elif command[1] == "deletefile":
+                del self.remote[str(command[2]).rsplit("/", 1)[1]]
+            else:
+                text = json.dumps([{"Name": key, "Size": size} for key, size in self.remote.items()])
+        else:
+            self.calls.append(" ".join(map(str, command[:3])))
+            playtest.require(self.calls[-1] != self.broken, "systemctl failed (1)")
+        return subprocess.CompletedProcess(command, 0, text, "")
+
+    def tool(self, checkout, arguments):
+        self.calls.append(f"tool {arguments[0]} {Path(checkout).parent.resolve().name[:7]}")
+        if arguments[0] == "backup":
+            (Path(arguments[2]) / "world.sql").write_text("world", encoding="utf-8")
+        return self.codes.get(arguments[0], 0)
+
+    def installed(self):
+        return self.server.state["commit"], self.server.current.resolve().name
+
+    def status(self):
+        return json.loads((self.root / "public/status.json").read_text(encoding="utf-8"))
+
+    stop, start = f"systemctl stop {playtest.GAME_UNIT}", f"systemctl start {playtest.GAME_UNIT}"
+
+    def test_installs_a_newer_release_once_nobody_plays(self):
+        old, new = self.commits[0], self.commits[2]
+        self.publish(new)
+        self.players = 1
+        self.server.tick()
+        self.assertEqual((old, old), self.installed())
+        self.assertNotIn(self.stop, self.calls)
+        self.assertEqual(new, self.status()["waitingCommit"])
+
+        self.players = 0
+        self.calls.clear()
+        self.server.tick()
+        self.assertEqual((new, new), self.installed())
+        self.assertEqual([self.stop, f"tool update {new[:7]}", self.start, f"systemctl restart {playtest.WEB_UNIT}"], self.calls)
+        self.assertEqual(new, self.git("-C", self.server.current / "checkout", "rev-parse", "HEAD"))
+        self.assertFalse((self.server.releases / old).exists())
+        self.assertEqual({"commit": new, "waitingCommit": None, "state": "ok"},
+                         {key: self.status()[key] for key in ("commit", "waitingCommit", "state")})
+        self.calls.clear()
+        self.server.tick()
+        self.assertEqual([], self.calls)
+
+    def test_a_service_that_did_not_start_is_started_again(self):
+        page = f"systemctl restart {playtest.WEB_UNIT}"
+        for commit, broken in zip(self.commits[1:], (self.start, page)):
+            with self.subTest(broken=broken):
+                self.publish(commit)
+                self.broken = broken
+                for _ in range(2):
+                    with self.assertRaisesRegex(playtest.Stopped, "systemctl failed"):
+                        self.server.tick()
+                    self.assertEqual("starting", self.status()["state"])
+                    self.server = self.new_server()
+                self.broken = None
+                self.calls.clear()
+                self.server.tick()
+                self.assertEqual([self.start, page], self.calls)
+                self.assertEqual((commit,) * 2, self.installed())
+                self.assertEqual("ok", self.status()["state"])
+
+        self.clock += 25 * 3600
+        self.broken = self.start
+        with self.assertRaisesRegex(playtest.Stopped, "systemctl failed"):
+            self.server.tick()
+        self.assertEqual([], list(self.server.backups.iterdir()))
+        self.broken = None
+        self.calls.clear()
+        self.server.tick()
+        self.assertEqual([self.start], self.calls)
+
+    def test_reads_its_state_only_once_no_other_run_can_change_it(self):
+        config = self.root / "config.json"
+        config.write_text(json.dumps({"root": str(self.root)}), encoding="utf-8")
+        with mock.patch.object(playtest, "CONFIG", config), mock.patch.object(playtest, "Server") as server, \
+                open(self.root / "lock", "w", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(1, playtest.main(["retry"]))
+            server.assert_not_called()
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            self.assertEqual(0, playtest.main(["retry"]))
+            server.return_value.retry.assert_called_once()
+
+    def test_a_stranger_who_stays_connected_cannot_hold_up_updates_for_ever(self):
+        self.publish(self.commits[1])
+        self.players = 1
+        for _ in range(2):
+            self.server.tick()
+            self.clock += 12 * 3600
+            self.server = self.new_server()
+        self.assertNotIn(self.stop, self.calls)
+        with mock.patch.object(playtest.Server, "seal"):
+            self.server.tick()
+        self.assertEqual((self.commits[1],) * 2, self.installed())
+
+    def test_a_version_that_needs_a_new_world_leaves_the_old_one_open_and_backed_up(self):
+        self.publish(self.commits[1])
+        self.codes["update"] = 10
+        self.server.tick()
+        self.assertEqual((self.commits[0],) * 2, self.installed())
+        self.assertEqual(self.start, self.calls[-1])
+        self.assertEqual("needs-new-world", self.status()["state"])
+        self.publish(self.commits[2])
+        self.clock += 25 * 3600
+        self.calls.clear()
+        with mock.patch.object(playtest.Server, "seal"):
+            self.server.tick()
+        self.assertEqual([self.stop, f"tool backup {self.commits[0][:7]}", self.start], self.calls)
+
+    def test_skips_a_version_that_failed_but_tries_the_next(self):
+        self.publish(self.commits[1])
+        self.codes["update"] = 20
+        self.server.tick()
+        self.assertEqual("update-failed", self.status()["state"])
+        self.calls.clear()
+        self.server.tick()
+        self.assertEqual([], self.calls)
+        self.publish(self.commits[2])
+        self.codes["update"] = 0
+        self.server.tick()
+        self.assertEqual((self.commits[2],) * 2, self.installed())
+        self.assertEqual("ok", self.status()["state"])
+
+    def test_waits_an_hour_after_a_fixable_stop(self):
+        self.publish(self.commits[1])
+        self.codes["update"] = 1
+        self.server.tick()
+        self.calls.clear()
+        self.server.tick()
+        self.assertEqual([], self.calls)
+        self.clock += 3601
+        self.server.tick()
+        self.assertIn(f"tool update {self.commits[1][:7]}", self.calls)
+
+    def test_an_unknown_end_or_a_cut_off_change_keeps_the_game_closed_for_a_person(self):
+        self.publish(self.commits[1])
+        self.codes["update"] = 30
+        with self.assertRaises(playtest.Stopped):
+            self.server.tick()
+        self.assertNotIn(self.start, self.calls)
+        self.server.retry()
+        self.server.save(changing="update")
+        self.server = self.new_server()
+        self.calls.clear()
+        with self.assertRaises(playtest.Stopped):
+            self.server.tick()
+        self.assertEqual([], self.calls)
+        self.assertEqual("needs-a-person", self.status()["state"])
+
+    def test_refuses_a_release_that_is_not_newer_develop(self):
+        self.publish(self.commits[1])
+        self.server.tick()
+        self.calls.clear()
+        for commit in (self.commits[0], "c" * 40):
+            self.publish(commit)
+            with self.assertRaises(playtest.Stopped):
+                self.server.tick()
+        self.assertNotIn(self.stop, self.calls)
+
+    def test_refuses_a_release_that_is_not_signed_or_mixes_commits(self):
+        self.publish(self.commits[1])
+        for changes in ({"signed": False}, {"signed": True, "built_from": self.commits[0]}):
+            for name, value in changes.items():
+                setattr(self, name, value)
+            with self.assertRaises(playtest.Stopped):
+                self.server.tick()
+            self.assertFalse((self.server.releases / self.commits[1]).exists())
+        self.assertEqual([], self.calls)
+
+    def test_the_games_user_can_read_but_not_change_a_new_version(self):
+        self.publish(self.commits[2])
+        self.server.tick()
+        for top in (self.server.releases / self.commits[2], self.server.source):
+            for path in (top, *top.rglob("*")):
+                mode, needed = path.lstat().st_mode & 0o777, 0o555 if path.is_dir() else 0o444
+                self.assertEqual((needed, 0), (mode & needed, mode & 0o022), path)
+
+    def test_the_game_opens_only_when_nothing_was_cut_off(self):
+        with mock.patch.object(playtest.os, "execv") as opened, mock.patch.object(playtest.os, "chdir"):
+            for mark in ({"changing": "update"}, {"changing": None, "blocked": "needs-a-person"},
+                         {"blocked": None, "commit": self.commits[1]}):
+                self.server.save(**mark)
+                with self.assertRaises(playtest.Stopped):
+                    self.server.open()
+            opened.assert_not_called()
+            self.server.save(commit=self.commits[0])
+            self.server.open()
+            opened.assert_called_once()
+
+    def test_hands_over_a_renewed_certificate_once_even_while_somebody_plays(self):
+        self.secret, self.players = self.make_certificate(), 1
+        self.server.tick()
+        self.assertEqual(["systemctl try-reload-or-restart haproxy.service"], self.calls)
+        self.assertEqual("".join(self.secret), (self.root / "entrance.pem").read_text(encoding="utf-8"))
+        self.assertEqual(0o600, (self.root / "entrance.pem").stat().st_mode & 0o777)
+        self.calls.clear()
+        self.server.tick()
+        self.assertEqual([], self.calls)
+        (self.root / "world/telnet-edge/ca.crt").write_text(
+            "".join(self.make_certificate(days=59)), encoding="ascii")
+        with self.assertRaisesRegex(playtest.Stopped, "within 60 days"):
+            self.server.tick()
+        self.assertEqual(["systemctl try-reload-or-restart haproxy.service"], self.calls)
+
+    def test_keeps_the_old_certificate_when_the_new_one_is_unusable(self):
+        first, other = self.secret, self.make_certificate()
+        for secret in ((first[0], other[1]), self.make_certificate("elsewhere.test"), self.make_certificate(days=1)):
+            self.secret = secret
+            with self.assertRaises(playtest.Stopped):
+                self.server.tick()
+        self.assertEqual("".join(first), (self.root / "entrance.pem").read_text(encoding="ascii"))
+        self.assertEqual([], self.calls)
+
+    def test_renews_the_certificate_while_updates_wait_for_a_person(self):
+        self.server.save(blocked="needs-a-person")
+        self.secret = self.make_certificate()
+        with self.assertRaises(playtest.Stopped):
+            self.server.tick()
+        self.assertEqual(["systemctl try-reload-or-restart haproxy.service"], self.calls)
+
+    @needs("age", "zstd")
+    def test_a_backup_is_encrypted_and_a_failed_upload_does_not_close_the_game_again(self):
+        with tempfile.TemporaryDirectory() as folder:
+            key = Path(folder) / "key"
+            subprocess.run(["age-keygen", "-o", str(key)], check=True, capture_output=True)
+            self.server.recipient = subprocess.run(
+                ["age-keygen", "-y", str(key)], check=True, text=True, capture_output=True).stdout.strip()
+            self.remote = {f"firemud-playtest-202601{day:02}T000000Z.tar.age": 1 for day in range(1, 21)}
+            self.remote["mine.txt"] = 1
+            self.clock += 25 * 3600
+            self.upload_works = False
+            with self.assertRaises(playtest.Stopped):
+                self.server.tick()
+            self.assertEqual(1, self.calls.count(self.stop))
+            sealed = list(self.server.backups.iterdir())
+            self.assertEqual([".age"], [path.suffix for path in sealed])
+            self.clock += 24 * 3600
+            with self.assertRaises(playtest.Stopped):
+                self.server.tick()
+            self.assertEqual(2, self.calls.count(self.stop))
+            self.assertEqual(2, len(self.server.sealed()))
+            self.upload_works = True
+            self.server.tick()
+            self.assertEqual(2, self.calls.count(self.stop))
+            plain = subprocess.run(["age", "--decrypt", "--identity", str(key), str(sealed[0])],
+                                   check=True, capture_output=True).stdout
+            names = subprocess.run(["tar", "--list", "--zstd"], input=plain, check=True, capture_output=True).stdout
+            self.assertIn(b"world.sql", names)
+            self.assertIn(b"release.json", names)
+        self.assertIn("mine.txt", self.remote)
+        self.assertEqual(15, len(self.remote))
+        self.assertLessEqual(set(self.server.sealed()), set(self.remote))
+        for number in range(playtest._KEEP_LOCAL + 2):
+            (self.server.backups / f"firemud-playtest-2025010{number}T000000Z.tar.age").touch()
+        (self.server.backups / "20250101T000000Z").mkdir()
+        (self.server.backups / "something-else").mkdir()
+        self.clock += 24 * 3600
+        with mock.patch.object(playtest.Server, "seal"):
+            self.server.tick()
+        self.assertEqual(playtest._KEEP_LOCAL, len(self.server.sealed()))
+        self.assertEqual({"something-else"}, {path.name for path in self.server.backups.iterdir() if path.is_dir()})
+        self.assertIn(f"firemud-playtest-{self.server.state['backup']}.tar.age", self.remote)
+
+    def test_a_failed_backup_opens_the_game_and_waits_an_hour(self):
+        self.clock += 25 * 3600
+        self.codes["backup"] = 1
+        with self.assertRaises(playtest.Stopped):
+            self.server.tick()
+        self.assertEqual(self.start, self.calls[-1])
+        self.assertEqual([], list(self.server.backups.iterdir()))
+        self.calls.clear()
+        self.server.tick()
+        self.assertEqual([], self.calls)
+
+
+class Echo(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def answer(self):
+        body = json.dumps({"from": self.server.name, "headers": {k.lower(): v for k, v in self.headers.items()}}).encode()
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = do_PUT = do_HEAD = answer
+
+    def log_message(self, *_):
+        pass
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@needs("haproxy")
+class Entrance(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        ports = {}
+        for name in ("game", "page"):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
+            server.name = name
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            ports[name] = server.server_port
+        self.telnet_backend = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(self.telnet_backend.close)
+        self.web, self.telnet = free_port(), free_port()
+        certificate = Path(self.folder.name) / "entrance.pem"
+        self_signed("play.test", certificate, certificate)
+        edge, listener = Path(self.folder.name) / "edge.pem", Path(self.folder.name) / "listener.pem"
+        self_signed("telnet-edge", edge, edge)
+        self_signed("tcp-proxy-service.playable-dev.svc.cluster.local", listener, listener)
+        self.proxy_tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=edge)
+        self.proxy_tls.verify_mode = ssl.CERT_REQUIRED
+        self.proxy_tls.load_cert_chain(listener)
+        self.tls = ssl.create_default_context(cafile=certificate)
+        self.page_tls = ssl.create_default_context(cafile=certificate)
+        self.page_tls.check_hostname = False
+        text = (SERVER / "haproxy.cfg").read_text(encoding="utf-8")
+        for old, new in ((":8443 ssl", f"127.0.0.1:{self.web} ssl"), (":32016", f"127.0.0.1:{self.telnet}"),
+                         ("127.0.0.1:8080", f"127.0.0.1:{ports['game']}"), ("127.0.0.1:18081", f"127.0.0.1:{ports['page']}"),
+                         (" /var/lib/firemud-playtest/entrance.pem", f" {certificate}"),
+                         ("/var/lib/firemud-playtest/world/telnet-edge/client.pem", str(edge)),
+                         ("/var/lib/firemud-playtest/world/telnet-edge/ca.crt", str(listener)),
+                         ("127.0.0.1:2325", f"127.0.0.1:{self.telnet_backend.getsockname()[1]}"),
+                         ("    user haproxy\n    group haproxy\n    chroot /var/lib/haproxy\n    log /dev/log local0\n", "")):
+            self.assertEqual(2 if old.endswith("entrance.pem") else 1, text.count(old), old)
+            text = text.replace(old, new)
+        config = Path(self.folder.name) / "haproxy.cfg"
+        config.write_text(text, encoding="utf-8")
+        process = subprocess.Popen(["haproxy", "-db", "-f", str(config)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.terminate)
+        for _ in range(100):
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", self.web)) == 0:
+                    return
+            time.sleep(0.05)
+        self.fail("HAProxy didn't start")
+
+    def ask(self, method, path, headers=None, body=None):
+        connection = HTTPSConnection("127.0.0.1", self.web, timeout=5, context=self.page_tls)
+        try:
+            connection.putrequest(method, path, skip_host=True)
+            sent = {"Host": "dev.preview.firedevops.net:8443", "Cookie": "Firemud-Connect-Token=t", **(headers or {})}
+            if body is not None:
+                sent.setdefault("Content-Length", str(len(body)))
+            for item in sent.items():
+                connection.putheader(*item)
+            connection.endheaders(body)
+            response = connection.getresponse()
+            data = response.read()
+            return response.status, json.loads(data) if response.status == 200 and data else None
+        finally:
+            connection.close()
+
+    def test_only_the_players_paths_get_through(self):
+        account = "/api/account/auth"
+        for method, path, owner in (
+                ("GET", "/play", "page"), ("GET", "/frontend-assets/a-1_b.js", "page"),
+                ("GET", "/server-status/status.json", "page"),
+                ("POST", f"{account}/player-bootstrap", "game"), ("POST", f"{account}/bootstrap/join", "game"),
+                ("POST", f"{account}/connect-token", "game"), ("GET", f"{account}/bootstrap/worlds", "game"),
+                ("GET", f"{account}/bootstrap/worlds/small/realms?tenantSlug=t%20x", "game"),
+                ("GET", f"{account}/bootstrap/worlds/small/realms/main/characters?tenantSlug=t", "game"),
+                ("GET", "/ws/game", "game")):
+            with self.subTest(path=path):
+                status, answer = self.ask(method, path, body=b"{}" if method == "POST" else None)
+                self.assertEqual((200, owner), (status, answer and answer["from"]))
+        for method, path in (
+                ("POST", f"{account}/register"), ("POST", "/api/account/accounts"), ("POST", f"{account}/login"),
+                ("POST", f"{account}/request-password-reset"), ("POST", f"{account}/complete-password-reset"),
+                ("GET", f"{account}/player-bootstrap"), ("PUT", f"{account}/connect-token"), ("GET", "/actuator/health"),
+                ("GET", "/api/account/actuator/env"), ("GET", "/index.html"), ("GET", "/api/design/games"),
+                ("POST", "/play"), ("GET", "/ws/game/other"), ("GET", "/ws"), ("GET", f"{account}/bootstrap/worlds/"),
+                ("POST", f"{account}/player-bootstrap/"), ("GET", "/frontend-assets/../api/account/auth/login"),
+                ("GET", "/play/../actuator"), ("POST", "//api/account/auth/login"), ("POST", "/%61pi/account/auth/login"),
+                ("POST", f"{account}/bootstrap/join;/../../register"), ("GET", "/play%2f..%2factuator")):
+            with self.subTest(refused=path):
+                self.assertIn(self.ask(method, path, body=b"{}" if method == "POST" else None)[0], (400, 404))
+        self.assertEqual(421, self.ask("GET", "/play", {"Host": "controller.firedevops.net"})[0])
+        self.assertEqual(302, self.ask("GET", "/")[0])
+        self.assertEqual(413, self.ask("POST", f"{account}/connect-token", body=b"x" * 20_000)[0])
+
+    def test_nobody_outside_can_send_headers_the_game_trusts(self):
+        _, answer = self.ask("GET", "/ws/game", {
+            "X-Forwarded-For": "10.1.2.3", "X-Firemud-Connect-Context": "a", "X-Tenant-Id": "t", "Forwarded": "for=10.1.2.3",
+            "X-Proxy-Client-IP": "10.1.2.3", "Authorization": "Bearer t"})
+        headers = answer["headers"]
+        self.assertEqual("127.0.0.1", headers["x-forwarded-for"])
+        self.assertEqual("Bearer t", headers["authorization"])
+        self.assertEqual({"x-forwarded-for", "x-forwarded-proto"},
+                         {name for name in headers if name.startswith("x-") or name == "forwarded"})
+
+    def test_sign_ins_and_game_connections_are_limited_separately(self):
+        path = "/api/account/auth/player-bootstrap"
+        for _ in range(12):
+            self.assertEqual(403, self.ask("GET", "/ws/game", {"Cookie": "other=t"})[0])
+        answers = [self.ask("POST", path, body=b"{}")[0] for _ in range(12)]
+        self.assertEqual([200] * 10 + [429] * 2, answers)
+        # Its own count, so that sign-ins can't use up the game connections or the other way round.
+        answers = [self.ask("GET", "/ws/game")[0] for _ in range(32)]
+        self.assertEqual([200] * 30 + [429] * 2, answers)
+        self.assertEqual(200, self.ask("GET", "/play")[0])
+
+    def connect(self):
+        return self.tls.wrap_socket(socket.create_connection(("127.0.0.1", self.telnet), timeout=5),
+                                    server_hostname="play.test")
+
+    def test_telnet_ends_tls_passes_the_address_on_and_limits_one_address(self):
+        clients, arrived = [], []
+        self.telnet_backend.settimeout(5)
+        try:
+            for number in range(5):
+                clients.append(self.connect())
+                clients[-1].sendall(str(number).encode())
+                arrived.append(self.telnet_backend.accept()[0])
+                arrived[-1].settimeout(5)
+                header = arrived[-1].recv(28, socket.MSG_WAITALL)
+                self.assertEqual(b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c", header[:16])  # Version 2, TCP over IPv4.
+                self.assertEqual(socket.inet_aton("127.0.0.1"), header[16:20])
+                self.assertEqual(clients[-1].getsockname()[1], int.from_bytes(header[24:26], "big"))
+                arrived[-1] = self.proxy_tls.wrap_socket(arrived[-1], server_side=True)
+                self.assertIn(((("commonName", "telnet-edge"),),), (arrived[-1].getpeercert()["subject"],))
+                self.assertEqual(str(number).encode(), arrived[-1].recv(1))
+            for _ in range(3):
+                # The refusal can arrive before or after connect() returns.
+                with (
+                    self.assertRaises((ConnectionError, EOFError)),
+                    self.connect() as refused,
+                ):
+                    if not refused.recv(1):
+                        raise EOFError
+            self.telnet_backend.settimeout(1)
+            with self.assertRaises(TimeoutError):
+                self.telnet_backend.accept()
+        finally:
+            for client in (*clients, *arrived):
+                client.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

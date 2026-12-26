@@ -56,6 +56,8 @@ import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuse
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.CredentialSourceContext;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Outcome;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Transport;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.session.AccountTenantCreationAdmissionCoordinationQualification.Lease;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.test.FiremudAuthTestProperties;
@@ -296,6 +298,27 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
           .isEqualTo(Outcome.FAILURE_RECORDED);
     }
     assertThat(limits.admit(source, "first@example.test").outcome()).isEqualTo(Outcome.RETRY_LATER);
+    assertThat(limits.admit(source, "second@example.test").outcome()).isEqualTo(Outcome.ADMITTED);
+    // Players spend their own counts, never the operator's.
+    var players = running.getBean(AccountPlayerSignInLimits.class);
+    for (int i = 0; i < 6; i++) {
+      String expected = i < 5 ? "AUTH_INVALID_CREDENTIALS" : "AUTH_RETRY_LATER";
+      assertThatThrownBy(() ->
+              players.signIn(
+                  "192.0.2.7",
+                  Transport.TCP_PROXY,
+                  "second@example.test",
+                  () -> {
+                    throw new AuthenticationException("AUTH_INVALID_CREDENTIALS", "Denied");
+                  }))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              refusal -> assertThat(refusal.getCode()).isEqualTo(expected));
+    }
+    assertThat(
+            players.<String>signIn(
+                "192.0.2.8", Transport.TCP_PROXY, "second@example.test", () -> "signed in"))
+        .isEqualTo("signed in");
     assertThat(limits.admit(source, "second@example.test").outcome()).isEqualTo(Outcome.ADMITTED);
 
     var qualification =

@@ -20,6 +20,7 @@ import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredS
 import net.firedevops.firemud.accountservice.repository.AccountTenantCreationBootstrapOperationRepository;
 import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.session.AccountOperatorAuthorizationFingerprintKeyring.KeyMaterial;
 import net.firedevops.firemud.accountservice.service.session.AccountOperatorAuthorizationFingerprintKeyring.OwnerKeySource;
 import net.firedevops.firemud.accountservice.service.session.AccountOperatorAuthorizationFingerprintKeyring.Snapshot;
@@ -113,6 +114,12 @@ class OrdinaryFirstWalkAccountOwners {
       DSLContext dsl,
       PlatformTransactionManager transactions) {
     return firstWalkSignInLimits.install(dsl, transactions);
+  }
+
+  @Bean
+  AccountPlayerSignInLimits.Attempts firstWalkPlayerSignInAttempts(
+      AccountFirstWalkCredentialAbuse firstWalkSignInLimits) {
+    return firstWalkSignInLimits.players();
   }
 
   @Bean

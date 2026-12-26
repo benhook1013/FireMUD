@@ -46,6 +46,11 @@ public final class AccountConnectTokenLoginVerifier {
   public CredentialVerifier forLogin(UUID loginRequestId, UUID accountId, UUID tokenJti) {
     return new CredentialVerifier() {
       @Override
+      public boolean checksPassword() {
+        return false;
+      }
+
+      @Override
       public void verifyAbsentAccountCredential(String presentedCredential) {
         // Nothing to equalize: only Game Session can ask, and it names an exact Account.
       }
