@@ -69,7 +69,14 @@ final class OrdinaryDevAdmissionPreparationOwner
             login.evidence().expiresAtEpochSecond(),
             join.scope().issued().connectScopeExpiresAtInstant(),
             clock);
-    var registered = requireServing(target, null, current, deadline);
+    final Result registered;
+    try {
+      registered = requireServing(target, null, current, deadline);
+    } catch (RuntimeException unread) {
+      // Only World's registration was read, so the player may simply log in again.
+      attempt.preparationHadNoEffects();
+      throw unread;
+    }
     var selected = roster.read(attempt, join, login, current);
     var request = runtimeRequest(target, account, selected);
     var actor = actors.read(request, deadline);
