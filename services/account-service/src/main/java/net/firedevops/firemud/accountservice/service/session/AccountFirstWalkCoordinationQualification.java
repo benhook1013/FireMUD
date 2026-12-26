@@ -16,9 +16,10 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 /**
  * Tenant creation may rely on playable-dev's Coordination Redis only while it is the exact primary
- * the installer recorded, and while the installer cannot reset, restore or promote it. The install
- * tool takes the same advisory lock exclusively before it does any of those, then raises the fence.
- * A lease holds that lock on its own connection, which can be lost at any moment, so a transaction
+ * the installer recorded. The install tool resets or restores its data only while no Account Pod
+ * runs, and never promotes the replica. It records a restarted primary under a higher fence, and
+ * takes the same advisory lock exclusively for that, so no tenant creation spans the change. A
+ * lease holds that lock on its own connection, which can be lost at any moment, so a transaction
  * that relies on the lease also holds it itself until it commits or rolls back.
  */
 final class AccountFirstWalkCoordinationQualification

@@ -345,8 +345,9 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
       transaction.executeWithoutResult(ignored -> {
         held.requireCurrent();
         terminate(installer, lease);
-        assertThatThrownBy(held::requireCurrent).hasMessageContaining("unavailable");
+        // Before any second check, which would itself join the lock.
         assertThat(installerCanResetNow()).isFalse();
+        assertThatThrownBy(held::requireCurrent).hasMessageContaining("unavailable");
       });
       assertThat(installerCanReset()).isTrue();
     }
