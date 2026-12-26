@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service.impl;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.net.InetAddress;
@@ -26,6 +27,10 @@ public final class AccountBrowserSignInGrpcService
   private final AccountService accounts;
   private final AccountPlayerSignInLimits limits;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification =
+          "Spring injects the shared Account service and sign-in limits for private use.")
   public AccountBrowserSignInGrpcService(
       AccountService accounts, AccountPlayerSignInLimits limits) {
     this.accounts = Objects.requireNonNull(accounts);
