@@ -111,7 +111,7 @@ public final class WorldFirstWalkInstallationArtifact {
 
   /** Every owner read selects the same registered artifact. */
   private static final RecentlyDecoded<RecentlyDecoded.Bytes, WorldFirstWalkInstallationArtifact>
-      RECENT = new RecentlyDecoded<>();
+      RECENT = RecentlyDecoded.ofBytes();
 
   private static final JsonMapper JSON =
       JsonMapper.builder()

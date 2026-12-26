@@ -34,11 +34,15 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 
 One a day, encrypted for a key that this server doesn't have. The newest 14 stay in their own OneDrive folder and the newest 7 on the server, also while OneDrive can't be reached. A backup contains the game's private keys and passwords. It can be put back only into the same cluster, with the version named in the `release.json` beside it.
 
+**These backups undo damage to the world. They don't replace a lost server:** the world is tied to its exact cluster, so without the cluster or `/var/lib/firemud-playtest/world` no backup can bring it back. Only a copy of the whole disk covers that, such as Hetzner's own server backups.
+
 ```bash
 age --decrypt --identity backup-key.txt firemud-playtest-<time>.tar.age | tar --extract --zstd
 ```
 
-Then stop `firemud-playtest` and use the install tool's `restore`.
+Decrypt it only in a folder with mode 700, and delete the result after the restore. If a backup is cut off, the next run of the timer removes its unencrypted copy, also after a restart of the server.
+
+To restore, stop `firemud-playtest` and use the install tool's `restore`.
 
 ## Install
 
@@ -65,12 +69,13 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
     "backupRecipient": "age1...", "backupRemote": "onedrive:FireMUD playtest backups"}
    ```
 
-   `dockerGid` is the number from `getent group docker`. Make the backup key with `age-keygen` on another computer and keep it in two places.
-6. Run `playtest_server.py prepare` with the variables from `firemud-playtest-tick.service`. It prints the release's folder. As `firemud`, install the game from its `checkout` with that `release.json`, the creator terms and the folder `/var/lib/firemud-playtest/world`. Then run its `public --origin https://dev.preview.firedevops.net:8443`, which also switches on the PROXY listener.
+   `dockerGid` is the number from `getent group docker`. Make the backup key with `age-keygen` on another computer, protect it with a passphrase (`age --passphrase`) and keep it in two places, never on this server or in OneDrive.
+6. Run `playtest_server.py prepare` with the variables from `firemud-playtest-tick.service`. It prints the release's folder. **Before you create a world that is to be kept**, check that this version holds [PR 3662](https://github.com/benhook1013/FireMUD/pull/3662) (limits at the entrance) and the change that raises the number of times a world can be entered in its life from 4,096 to 10,000. That number is fixed when the world is created, and no update can raise it. As `firemud`, install the game from its `checkout` with that `release.json`, the creator terms and the folder `/var/lib/firemud-playtest/world`. Then run its `public --origin https://dev.preview.firedevops.net:8443`, which also switches on the PROXY listener.
 7. Run `playtest_server.py adopt <commit>`, then `systemctl enable --now firemud-playtest firemud-playtest-web`.
 8. Try the entrance while it is closed: `kubectl apply -f certificate.yaml`, wait for the certificate, then `systemctl enable --now firemud-playtest-tick.timer`. When its first run has written `/var/lib/firemud-playtest/entrance.pem`, run `systemctl enable --now haproxy`. Forward ports 8443 and 32016 through SSH, point `dev.preview.firedevops.net` at `127.0.0.1` in your own `hosts` file, and play in the browser and over Telnet. Then check:
    - `sshd -T` shows `passwordauthentication no`.
    - Gateway's allowed origins hold only the public one.
    - From another machine only ports 22, 80 and 443 answer.
+   - The firewall refuses this server's own k3s to Docker: from the game's node, `curl -k https://<this server's address>:6443` gets no answer, and FireController still works.
    - A backup can be restored.
 9. **Opens it to the internet:** delete the marked line from `/etc/firemud-playtest/firewall.nft` and run `systemctl reload firemud-playtest-firewall`. Ports 8443 and 32016 should now be the only new ones that answer. Undo the line in your `hosts` file.

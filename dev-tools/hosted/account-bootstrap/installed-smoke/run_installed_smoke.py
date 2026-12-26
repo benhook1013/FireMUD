@@ -33,6 +33,7 @@ WORKLOADS = (
     "world-management-service",
 )
 _POD_BUDGET = 170
+_SUCCESS_REPORT_SECONDS = 60
 _DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 _FIXTURE_WS_PATH = "/ws/game/run-owned-fixture"
 # Every owner the real LOGIN, PLAY and LOOK proof needs. Local runs and CI select it with --transport.
@@ -376,7 +377,7 @@ def report_installed_fixture_command(scope, gs, deadline_seconds):
         r" step_ms=[0-9]{1,8} elapsed_ms=[0-9]{1,8}"
         r"|Installed fixture original NEW final attempt=[12] outcome=(?:complete|failed)"
         r" since_last_step_ms=[0-9]{1,8} elapsed_ms=[0-9]{1,8} cpu_throttled_ms=[0-9]{1,8}"
-        r" load_average=-?[0-9]{1,4}\.[0-9]{1,17} causes=[A-Za-z0-9_$@:,]{1,2048})$"
+        r" load_average=-?[0-9]{1,4}\.[0-9]{1,17} causes=[A-Za-z0-9_$@:,<\[\]]{1,2048})$"
     )
     create_failure = re.compile(
         r"Initial Account OPEN create attempt did not complete originalRequestId=[0-9a-f-]{36}"
@@ -481,7 +482,10 @@ def prove_installed_positive_player(scope, proxy, gs, selector, transport, deadl
         "ownerChecks": read_passed_play_window(scope.root),
     })
     print(f"Installed {transport} verified {' → '.join(expected_labels)}.", file=sys.stderr)
-    report_installed_fixture_command(scope, gs, deadline_seconds)
+    # The report reads the cluster three times. The World receiver still has to finish in the same
+    # window, so a passed proof reports only when there is ample time left.
+    if deadline_seconds(_SUCCESS_REPORT_SECONDS) == _SUCCESS_REPORT_SECONDS:
+        report_installed_fixture_command(scope, gs, deadline_seconds)
 
 
 def prove_held_clients(scope, gateway, proxy, gs, serve_initial_account=None, serve_final_region=None):

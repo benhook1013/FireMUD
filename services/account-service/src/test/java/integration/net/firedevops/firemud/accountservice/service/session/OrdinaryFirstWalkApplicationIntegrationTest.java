@@ -17,6 +17,9 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPairGenerator;
@@ -320,6 +323,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
                 "192.0.2.8", Transport.TCP_PROXY, "second@example.test", () -> "signed in"))
         .isEqualTo("signed in");
     assertThat(limits.admit(source, "second@example.test").outcome()).isEqualTo(Outcome.ADMITTED);
+    webSignInsShareOneCountPerName(players);
 
     var qualification =
         running.getBean(AccountTenantCreationAdmissionCoordinationQualification.class);
@@ -357,6 +361,39 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
   }
 
   /** The materializer's and readiness owners' normal steps, with Kubernetes' mounts by hand. */
+  /** Through the two real web routes, whose callers Account cannot tell apart. */
+  private void webSignInsShareOneCountPerName(AccountPlayerSignInLimits players) throws Exception {
+    for (int i = 0; i < 5; i++) {
+      assertThat(webSignIn(i % 2 == 0, "web@example.test")).isEqualTo(401);
+    }
+    assertThat(webSignIn(true, "WEB@example.test ")).isEqualTo(429);
+    assertThat(webSignIn(false, "web@example.test")).isEqualTo(429);
+    assertThat(webSignIn(true, "someone-else@example.test")).isEqualTo(401);
+    assertThat(
+            players.<String>signIn(
+                "192.0.2.9", Transport.TCP_PROXY, "web@example.test", () -> "signed in"))
+        .isEqualTo("signed in");
+  }
+
+  private int webSignIn(boolean bootstrap, String name) throws Exception {
+    String body =
+        bootstrap
+            ? "{\"accountIdentifier\":\"%s\",\"secret\":\"wrong-password\"}"
+            : "{\"username\":\"%s\",\"password\":\"wrong-password\"}";
+    var request =
+        HttpRequest.newBuilder(
+                URI.create(
+                    "http://127.0.0.1:"
+                        + running.getEnvironment().getProperty("local.server.port")
+                        + (bootstrap ? "/auth/player-bootstrap" : "/auth/login")))
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(body.formatted(name)))
+            .build();
+    try (var client = HttpClient.newHttpClient()) {
+      return client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+    }
+  }
+
   private void promoteFirstSigner() throws Exception {
     var tls = install.caller(directory.resolve("caller"), MATERIALIZER);
     ManagedChannel channel =
