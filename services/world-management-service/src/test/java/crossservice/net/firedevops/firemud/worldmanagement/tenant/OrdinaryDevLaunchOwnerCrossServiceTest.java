@@ -132,6 +132,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.transaction.TransactionExecution;
+import org.springframework.transaction.TransactionExecutionListener;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -592,9 +594,12 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    * Each size gets the same allowance per place and a fixed allowance for the operation. A
    * nested scan of every previous row per place will exceed it regardless of machine speed.
    */
-  private static final class WorldWork
-      implements org.springframework.transaction.TransactionExecutionListener {
+  private static final class WorldWork implements TransactionExecutionListener {
+    private record Sample(long writes, long reads) {}
+
     private final Database database;
+    private final Map<TransactionExecution, Map<String, Sample>> baselines =
+        new ConcurrentHashMap<>();
     private final Map<String, Long> reads = new ConcurrentHashMap<>();
     private final Map<String, Long> writes = new ConcurrentHashMap<>();
 
@@ -603,7 +608,27 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     }
 
     @Override
-    public void beforeCommit(org.springframework.transaction.TransactionExecution transaction) {
+    public void afterBegin(TransactionExecution transaction, Throwable failure) {
+      // A pooled backend can still have unflushed counts from the previous transaction.
+      if (failure == null) baselines.put(transaction, sample());
+    }
+
+    @Override
+    public void afterRollback(TransactionExecution transaction, Throwable failure) {
+      baselines.remove(transaction);
+    }
+
+    @Override
+    public void beforeCommit(TransactionExecution transaction) {
+      var start = baselines.remove(transaction);
+      sample().forEach((table, end) -> {
+        reads.merge(table, end.reads() - start.get(table).reads(), Long::sum);
+        writes.merge(table, end.writes() - start.get(table).writes(), Long::sum);
+      });
+    }
+
+    private Map<String, Sample> sample() {
+      var result = new java.util.HashMap<String, Sample>();
       for (var row :
           database.dsl().fetch(
               """
@@ -619,9 +644,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                   'world_canonical_instance_preparation_execution_manifest')
               """)) {
         String table = row.get(0, String.class);
-        reads.merge(table, row.get(2, Long.class), Long::sum);
-        writes.merge(table, row.get(1, Long.class), Long::sum);
+        result.put(table, new Sample(row.get(1, Long.class), row.get(2, Long.class)));
       }
+      return result;
     }
 
     void report(String phase, int rooms) {

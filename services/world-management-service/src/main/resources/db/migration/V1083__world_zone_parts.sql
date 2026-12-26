@@ -180,21 +180,29 @@ BEGIN
                         'name_localized_variants_json','','description_localized_variants_json',''));
                 ELSE
                     source_template := world_place_id(tenant,'room',room_row.key);
-                    SELECT m.private_row_key INTO STRICT source_key FROM world_authored_topology_identity m
-                    WHERE m.commit_id=commit_key AND m.family='ROOM'
-                        AND m.template_id=source_template;
+                    -- Keep family outside the exact key probe. Without statistics a family-first
+                    -- plan can visit every ROOM before filtering by the template UUID.
+                    SELECT m.private_row_key INTO STRICT source_key
+                    FROM (SELECT private_row_key,family FROM world_authored_topology_identity
+                        WHERE template_id=source_template AND commit_id=commit_key OFFSET 0) m
+                    WHERE m.family='ROOM';
                     FOR way IN SELECT key,value FROM jsonb_each(room_row.value->'exits') ORDER BY key COLLATE "C" LOOP
                         -- Compute both identifiers once per edge, independently of join order.
                         target_template := world_place_id(tenant,'room',way.value->>'room');
                         target_region := world_place_id(tenant,'region',way.value->>'region');
+                        WITH destination AS MATERIALIZED (
+                            SELECT private_row_key,family FROM world_authored_topology_identity
+                            WHERE template_id=target_template AND commit_id=commit_key
+                        )
                         SELECT dest.private_row_key INTO STRICT target_key
-                        FROM world_authored_topology_identity dest JOIN room r ON r.id=dest.private_row_key
-                        JOIN zone z ON z.id=r.zone_id JOIN world_authored_topology_identity destination_region
-                            ON destination_region.private_row_key=z.region_id AND destination_region.family='REGION'
-                        WHERE dest.commit_id=commit_key AND dest.family='ROOM'
-                            AND dest.template_id=target_template
-                            AND destination_region.commit_id=commit_key
-                            AND destination_region.template_id=target_region;
+                        FROM destination dest
+                        CROSS JOIN LATERAL (SELECT zone_id FROM room WHERE id=dest.private_row_key OFFSET 0) r
+                        CROSS JOIN LATERAL (SELECT region_id FROM zone WHERE id=r.zone_id OFFSET 0) z
+                        CROSS JOIN LATERAL (
+                            SELECT template_id,commit_id FROM world_authored_topology_identity
+                            WHERE private_row_key=z.region_id AND family='REGION' OFFSET 0
+                        ) parent
+                        WHERE dest.family='ROOM' AND parent.commit_id=commit_key AND parent.template_id=target_region;
                         PERFORM world_insert_part_place(p_owner,header,region_map,'ROOM_EXIT',
                             world_place_id(tenant,'exit',room_row.key || '/' || way.key),
                             jsonb_build_object('from_room_id',source_key,'to_room_id',target_key,
@@ -319,19 +327,24 @@ BEGIN
             CASE WHEN p_edges THEN nextval('room_instance_exit_id_seq')
                  ELSE nextval('room_instance_id_seq') END AS runtime_id,
             nextval('world_canonical_instance_topology_identity_id_seq') AS mapping_id
-        FROM world_authored_topology_identity m
-        WHERE m.revision_id=p_revision AND m.commit_id=p_capture.commit_id
-            AND m.request_id=p_capture.request_id AND m.family=place_family
+        FROM (SELECT template_id,private_row_key,request_id,family,version_identity_operation_id
+              FROM world_authored_topology_identity
+              WHERE revision_id=p_revision AND commit_id=p_capture.commit_id OFFSET 0) m
+        WHERE m.request_id=p_capture.request_id AND m.family=place_family
             AND m.version_identity_operation_id=p_identity.operation_id
         ORDER BY m.template_id
     ), places AS (
         SELECT m.*, to_jsonb(ROW(
             m.runtime_id,p_identity.local_tenant_key,p_local_game,m.runtime_id,m.private_row_key,
-            (SELECT ti.runtime_row_id FROM world_canonical_instance_topology_identity ti
-             WHERE ti.template_private_row_key=z.region_id AND ti.world_instance_id=p_world AND ti.family='REGION'),
+            (SELECT ti.runtime_row_id FROM (
+                SELECT runtime_row_id,family FROM world_canonical_instance_topology_identity
+                WHERE template_private_row_key=z.region_id AND world_instance_id=p_world OFFSET 0
+             ) ti WHERE ti.family='REGION'),
             r.name,r.description,r.name_localized_variants_json,r.description_localized_variants_json,0,
-            (SELECT ti.runtime_row_id FROM world_canonical_instance_topology_identity ti
-             WHERE ti.template_private_row_key=r.zone_id AND ti.world_instance_id=p_world AND ti.family='ZONE')
+            (SELECT ti.runtime_row_id FROM (
+                SELECT runtime_row_id,family FROM world_canonical_instance_topology_identity
+                WHERE template_private_row_key=r.zone_id AND world_instance_id=p_world OFFSET 0
+             ) ti WHERE ti.family='ZONE')
         )::room_instance) AS image
         FROM mappings m
         CROSS JOIN LATERAL (SELECT * FROM room WHERE id=m.private_row_key OFFSET 0) r
@@ -340,10 +353,14 @@ BEGIN
         UNION ALL
         SELECT m.*, to_jsonb(ROW(
             m.runtime_id,p_identity.local_tenant_key,p_local_game,
-            (SELECT ti.runtime_room_instance_id FROM world_canonical_instance_topology_identity ti
-             WHERE ti.template_private_row_key=e.from_room_id AND ti.world_instance_id=p_world AND ti.family='ROOM'),
-            (SELECT ti.runtime_room_instance_id FROM world_canonical_instance_topology_identity ti
-             WHERE ti.template_private_row_key=e.to_room_id AND ti.world_instance_id=p_world AND ti.family='ROOM'),
+            (SELECT ti.runtime_room_instance_id FROM (
+                SELECT runtime_room_instance_id,family FROM world_canonical_instance_topology_identity
+                WHERE template_private_row_key=e.from_room_id AND world_instance_id=p_world OFFSET 0
+             ) ti WHERE ti.family='ROOM'),
+            (SELECT ti.runtime_room_instance_id FROM (
+                SELECT runtime_room_instance_id,family FROM world_canonical_instance_topology_identity
+                WHERE template_private_row_key=e.to_room_id AND world_instance_id=p_world OFFSET 0
+             ) ti WHERE ti.family='ROOM'),
             e.direction,e.cost,0
         )::room_instance_exit)
         FROM mappings m
