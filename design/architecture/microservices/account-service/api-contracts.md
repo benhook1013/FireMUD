@@ -543,6 +543,12 @@ Every tenant-targeted request identifies its tenant in the route or request cont
 
 `/auth/login` and `/auth/player-bootstrap` may share the same underlying credential-verification and abuse-policy implementation, but they are separate authentication products. `/auth/login` establishes a `control-ui` control-plane session for admin/creator surfaces; `/auth/player-bootstrap` establishes only the short-lived `player-bootstrap` gameplay-discovery context. Neither endpoint may substitute one profile for the other.
 
+### Browser Sign-In on the First Walk
+
+With the [browser connection](../spring-cloud-gateway/configuration.md#browser-connection) on, Gateway handles `POST /api/account/auth/player-bootstrap`. It sends the two JSON strings `accountIdentifier` and `secret` and its verified HTTP client address to [`AccountBrowserSignInService/IssuePlayerBootstrap`](../../../../protos/account/v1/browser_sign_in.proto). Only the `playable-dev` Gateway workload can call it over mTLS. Account accepts one nonblank identifier of up to 254 characters, one nonblank secret of 6 to 100 characters and one canonical IP literal. It rejects missing, duplicate, malformed, unspecified or multicast addresses before checking credentials. The request limit is 8 KiB and the response limit is 20 KiB.
+
+Success returns the usual `data` fields `accountId`, `bootstrapToken`, `issuedAt` and `expiresAt`. A refusal carries no token. Gateway returns HTTP 401 for `AUTH_INVALID_CREDENTIALS` or `AUTH_ACCOUNT_LOCKED`, 429 for `AUTH_RETRY_LATER` and 503 for `AUTH_ABUSE_CONTROL_UNAVAILABLE`. An unavailable Account call returns 503 with `AUTH_UNAVAILABLE`. Account refuses direct web sign-ins on both `/auth/player-bootstrap` and `/auth/login` in this mode.
+
 ### Logout Retry and Idempotency
 
 The canonical token refresh, replacement, generation, revocation, fencing, logout, and retry contract is defined in [JWT and Token Contracts](../../system-architecture-jwt-and-token-contracts.md). At this Account boundary, `/auth/logout` and `/auth/logout-all` accept the declared request identity, apply the Account-owned durable registry/authority mutation, and publish the local audit/outbox consequence. Raw JWT values are not exposed in API responses or local evidence. The current legacy Account session-key implementation does not yet provide the target registry-backed retry proof.
@@ -643,12 +649,12 @@ The isolated `POST /billing/hosting/webhook` adapter requires actual HTTPS, one 
 The `/auth/login` REST endpoint and the gRPC `Authenticate` method currently expose structured `shared.v1.ErrorDetail` responses for the authentication failure cases below. Those codes remain Account-local expected credential-decision semantics where the service produces its declared result; the [gRPC owner contract](../../system-architecture-grpc.md#outcome-and-transport-classification) governs failures that prevent producing that result. The current gRPC blanket response shape is implementation drift pending exact classification and proof, and this document does not decide per-RPC status mappings:
 
 - `AUTH_INVALID_CREDENTIALS` - wrong username or unsupported/invalid login secret
-- `AUTH_RETRY_LATER` - a graduated credential-abuse throttle rejected the attempt, or too many password checks are already running; bounded retry metadata is supplied without confirming account existence
+- `AUTH_RETRY_LATER` - a graduated credential-abuse throttle rejected the attempt, or too many password checks are already running; the caller is asked to retry later without confirming account existence
 - `AUTH_ACCOUNT_LOCKED` - an active durable Account security lock denies authentication; its public outcome is disclosed only after sufficient identity proof or through the recovery path. The lock may be entered from verified or high-confidence compromise evidence, explicit Account security policy, or audited operator action; arbitrary failed attempts must not use this as an account-existence oracle
 - `AUTH_ABUSE_CONTROL_UNAVAILABLE` - shared credential-abuse enforcement is unavailable, so new player-facing authentication fails closed and may be retried
 - `AUTH_UNAVAILABLE` - the required authentication authority is unreachable or times out before authentication can complete; reachable stale, regressed, malformed, or mismatched authority evidence is a denial/revocation, not an availability result
 
-On `/auth/login` and `/auth/player-bootstrap`, `AUTH_RETRY_LATER` is HTTP 429 and `AUTH_ABUSE_CONTROL_UNAVAILABLE` is HTTP 503. They carry no retry time yet.
+On `/auth/login` and `/auth/player-bootstrap`, `AUTH_RETRY_LATER` is HTTP 429 and `AUTH_ABUSE_CONTROL_UNAVAILABLE` is HTTP 503. The current HTTP responses carry no `Retry-After` header or retry interval. The current gRPC responses and the translated text-protocol outcomes also carry no retry interval.
 
 The Game Session Service translates Account application errors into the text-protocol namespace: `AUTH_INVALID_CREDENTIALS`, `AUTH_RETRY_LATER`, `AUTH_ACCOUNT_LOCKED`, `AUTH_ABUSE_CONTROL_UNAVAILABLE`, and `AUTH_UNAVAILABLE` become `ERROR INVALID_CREDENTIALS`, `ERROR RETRY_LATER`, `ERROR ACCOUNT_LOCKED`, `ERROR ABUSE_CONTROL_UNAVAILABLE`, and `ERROR AUTH_UNAVAILABLE` respectively. Telnet and WebSocket clients therefore receive stable protocol codes without collapsing distinct retry throttling, abuse-control outage, account-state, and general availability failures.
 

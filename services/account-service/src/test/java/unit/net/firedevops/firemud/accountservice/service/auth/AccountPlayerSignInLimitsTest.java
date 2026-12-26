@@ -53,8 +53,29 @@ class AccountPlayerSignInLimitsTest {
               throw new IllegalStateException("hashing failed");
             }))
         .hasMessage("hashing failed");
-    for (int i = 0; i <= AccountPlayerSignInLimits.CONCURRENT_CHECKS; i++) {
-      assertThat(limits.<String>bounded(() -> "place returned")).isEqualTo("place returned");
+    var recovered = new CountDownLatch(AccountPlayerSignInLimits.CONCURRENT_CHECKS);
+    var releaseRecovered = new CountDownLatch(1);
+    try (var callers = Executors.newFixedThreadPool(AccountPlayerSignInLimits.CONCURRENT_CHECKS)) {
+      var checks =
+          IntStream.range(0, AccountPlayerSignInLimits.CONCURRENT_CHECKS)
+              .<Future<String>>mapToObj(ignored ->
+                  callers.submit(() ->
+                      limits.bounded(() -> {
+                        recovered.countDown();
+                        await(releaseRecovered);
+                        return "place returned";
+                      })))
+              .toList();
+      try {
+        assertThat(recovered.await(30, TimeUnit.SECONDS))
+            .as("all check slots are available after an exception")
+            .isTrue();
+      } finally {
+        releaseRecovered.countDown();
+      }
+      for (var check : checks) {
+        assertThat(check.get(30, TimeUnit.SECONDS)).isEqualTo("place returned");
+      }
     }
   }
 

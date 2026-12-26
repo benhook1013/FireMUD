@@ -89,6 +89,8 @@ It also reads its Coordination user from `account-coordination/`, the Control UI
 
 ### Browser Sign-In Tokens
 
+With both first-walk switches enabled, Account registers the [browser sign-in RPC](./api-contracts.md#browser-sign-in-on-the-first-walk) on its existing workload mTLS listener on port 6565. This method requires no player bearer. It accepts only the certificate identity `spiffe://firemud/ns/playable-dev/sa/spring-cloud-gateway`. Account's web listener returns 403 for direct login and bootstrap attempts. With the browser switch off, the RPC is absent and the usual HTTP handlers remain available.
+
 `firemud.first-walk.browser.enabled=true` also lets Account issue and later accept the single-use connect tokens of the [browser connection](../spring-cloud-gateway/configuration.md#browser-connection). It needs no further mount. Account's Coordination user must also be allowed `HGETALL` on `gateway:connect-token:{gateway-connect-token-replay-v1}:readiness`, because a token is issued only while Gateway's readiness record is OPEN and only for the fence that it shows.
 
 ## Proto Files

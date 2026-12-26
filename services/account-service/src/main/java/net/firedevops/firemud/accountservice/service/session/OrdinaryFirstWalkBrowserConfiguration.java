@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.service.session;
 
 import java.time.Clock;
+import net.firedevops.firemud.account.v1.AccountBrowserSignInServiceGrpc;
 import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
 import net.firedevops.firemud.accountservice.config.AccountTokenProperties;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
@@ -10,9 +11,13 @@ import net.firedevops.firemud.accountservice.repository.AccountConnectTokenIssua
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.AccountPublicBootstrapEntitlementOwner;
 import net.firedevops.firemud.accountservice.service.AccountPublicBootstrapWorldsOwner;
+import net.firedevops.firemud.accountservice.service.AccountService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
+import net.firedevops.firemud.accountservice.service.impl.AccountBrowserSignInGrpcService;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.security.JwtUtil;
+import net.firedevops.firemud.common.security.WorkloadGrpcMethods;
 import org.jooq.DSLContext;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -30,6 +35,17 @@ import org.springframework.transaction.PlatformTransactionManager;
     name = {FirstWalkWorkload.ENABLED, "firemud.first-walk.browser.enabled"},
     havingValue = "true")
 class OrdinaryFirstWalkBrowserConfiguration {
+
+  @Bean
+  WorkloadGrpcMethods firstWalkBrowserMethods() {
+    return WorkloadGrpcMethods.ofServices(AccountBrowserSignInServiceGrpc.getServiceDescriptor());
+  }
+
+  @Bean
+  AccountBrowserSignInGrpcService firstWalkBrowserSignIn(
+      AccountService accounts, AccountPlayerSignInLimits limits) {
+    return new AccountBrowserSignInGrpcService(accounts, limits);
+  }
 
   @Bean
   AccountPublicBootstrapWorldsOwner firstWalkBootstrapWorlds(
