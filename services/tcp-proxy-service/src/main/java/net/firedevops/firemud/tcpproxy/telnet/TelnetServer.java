@@ -626,7 +626,7 @@ public final class TelnetServer {
           refuse(ctx, "no client address");
           return;
         }
-        clientIp = InetAddress.ofLiteral(header.sourceAddress()).getHostAddress();
+        clientIp = canonicalEdgeClientIp(header.sourceAddress());
       } catch (IllegalArgumentException invalid) {
         refuse(ctx, "invalid client address");
         return;
@@ -902,7 +902,11 @@ public final class TelnetServer {
     }
   }
 
-  private String extractIp(InetSocketAddress remote) {
+  static String canonicalEdgeClientIp(String literal) {
+    return InetAddress.ofLiteral(literal).getHostAddress();
+  }
+
+  static String extractIp(InetSocketAddress remote) {
     if (remote == null) {
       return null;
     }
