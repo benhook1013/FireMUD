@@ -8,7 +8,12 @@ import first_walk_layout as layout
 from kind_native_backing import require, write_private
 
 PROXY_PORT = 2325  # TCP Proxy's listener for a proxy that already ended TLS and names the player's address.
-_LISTENER = "TCP_PROXY_PROXY_PROTOCOL_PORT"
+_LISTENER = {
+    "TCP_PROXY_PROXY_PROTOCOL_PORT": str(PROXY_PORT),
+    # The workload CA lies beside TCP Proxy's own Telnet certificate; only this one identity of it may connect.
+    "TCP_PROXY_PROXY_PROTOCOL_CLIENT_CA_CERT": "/telnet-tls/ca.crt",
+    "TCP_PROXY_PROXY_PROTOCOL_CLIENT_ID": layout.workload_uri(layout.TELNET_EDGE),
+}
 _ORIGINS = "FIREMUD_FIRST_WALK_BROWSER_ORIGINS"
 _ORIGIN = re.compile(r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]*[a-z0-9](?::[1-9][0-9]{0,4})?")
 
@@ -53,7 +58,7 @@ class PublicAddress:
             (setting,) = (entry for entry in container["env"] if entry["name"] == _ORIGINS)
             setting["value"] = origin
         else:
-            container["env"].append({"name": _LISTENER, "value": str(PROXY_PORT)})
+            container["env"] += [{"name": name, "value": value} for name, value in _LISTENER.items()]
         return row
 
 

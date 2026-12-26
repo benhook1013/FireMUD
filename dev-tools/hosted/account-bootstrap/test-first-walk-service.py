@@ -70,7 +70,10 @@ class PublicAddressTest(unittest.TestCase):
         self.assertEqual(web["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"],
                          f"https://{HOST}")
         self.assertEqual(telnet["spec"]["template"]["spec"]["containers"][0]["env"],
-                         [{"name": "A", "value": "b"}, {"name": "TCP_PROXY_PROXY_PROTOCOL_PORT", "value": "2325"}])
+                         [{"name": "A", "value": "b"}, {"name": "TCP_PROXY_PROXY_PROTOCOL_PORT", "value": "2325"},
+                          {"name": "TCP_PROXY_PROXY_PROTOCOL_CLIENT_CA_CERT", "value": "/telnet-tls/ca.crt"},
+                          {"name": "TCP_PROXY_PROXY_PROTOCOL_CLIENT_ID",
+                           "value": "spiffe://firemud/ns/playable-dev/sa/telnet-edge"}])
         self.assertIs(other, rows[2])
 
     def test_the_proxy_gets_a_client_certificate_of_the_workload_authority(self):
@@ -97,6 +100,7 @@ class PublicAddressTest(unittest.TestCase):
     def test_the_overlay_still_has_the_setting_this_changes(self):
         text = (layout.OVERLAY / "ingress-inputs.yaml").read_text(encoding="utf-8")
         self.assertEqual(text.count("name: FIREMUD_FIRST_WALK_BROWSER_ORIGINS"), 1)
+        self.assertIn("{name: telnet-tls, mountPath: /telnet-tls, readOnly: true}", text)
 
     def test_a_restart_applies_only_the_two_changed_objects(self):
         folder, events = private_temporary(self), []
