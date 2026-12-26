@@ -5,8 +5,6 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
-import net.firedevops.firemud.account.v1.WatchAuthorityChangesRequest;
-import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
 import java.sql.SQLException;
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -27,6 +25,8 @@ import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageRes
 import net.firedevops.firemud.account.v1.ReadGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.SettleExpiredGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.SettleExpiredGameplayAdmissionLeaseResponse;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesRequest;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionLeaseOwner;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwner;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionExpirySettlementGrpcCodec;
@@ -304,7 +304,8 @@ public final class AccountGameplayAdmissionLeaseGrpcService
 
   @Override
   public void watchAuthorityChanges(
-      WatchAuthorityChangesRequest request, StreamObserver<WatchAuthorityChangesResponse> observer) {
+      WatchAuthorityChangesRequest request,
+      StreamObserver<WatchAuthorityChangesResponse> observer) {
     try {
       workloadGuard.requireGameSessionCaller();
     } catch (StatusRuntimeException denied) {

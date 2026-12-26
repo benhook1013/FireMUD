@@ -5,10 +5,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
-import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
-import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse.Kind;
-import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
-import org.junit.jupiter.api.AfterEach;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -23,12 +19,16 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse.Kind;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.LineageCheck;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
+import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions.EndReason;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions.Ended;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions.Served;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 final class AdmittedSessionsTest {
@@ -71,7 +71,9 @@ final class AdmittedSessionsTest {
     var other = new Player();
     var all = List.of(both.lineage, sameAccount.lineage, sameTenant.lineage, other.lineage);
     sessions.recheck();
-    assertThat(asked).singleElement().satisfies(batch -> assertThat(batch).containsExactlyInAnyOrderElementsOf(all));
+    assertThat(asked)
+        .singleElement()
+        .satisfies(batch -> assertThat(batch).containsExactlyInAnyOrderElementsOf(all));
     asked.clear();
     checkScope(change("account/" + account), List.of(both.lineage, sameAccount.lineage));
     checkScope(change("tenant/" + tenant), List.of(both.lineage, sameTenant.lineage));
@@ -83,7 +85,9 @@ final class AdmittedSessionsTest {
     checkScope(WatchAuthorityChangesResponse.getDefaultInstance(), all);
     sessions.notice(change("tenant/" + tenant));
     sessions.notice(change("tenant/" + tenant));
-    checkScope(change("account/" + account), List.of(both.lineage, sameAccount.lineage, sameTenant.lineage));
+    checkScope(
+        change("account/" + account),
+        List.of(both.lineage, sameAccount.lineage, sameTenant.lineage));
     sessions.notice(change("issuer/" + GameSessionAccountDelegationProfile.ISSUER));
     for (var player : List.of(both, sameAccount, sameTenant, other)) player.served.close();
     assertThat(sessions.indexEmpty()).isTrue();
@@ -94,7 +98,9 @@ final class AdmittedSessionsTest {
   private void checkScope(WatchAuthorityChangesResponse notice, List<OriginalNewLineage> expected) {
     sessions.notice(notice);
     sessions.recheck();
-    assertThat(asked).singleElement().satisfies(batch -> assertThat(batch).containsExactlyInAnyOrderElementsOf(expected));
+    assertThat(asked)
+        .singleElement()
+        .satisfies(batch -> assertThat(batch).containsExactlyInAnyOrderElementsOf(expected));
     asked.clear();
   }
 
@@ -103,13 +109,14 @@ final class AdmittedSessionsTest {
     var player = new Player();
     pass(Duration.ofSeconds(10));
     var original = until(player);
-    answer = lineages -> {
-      if (asked.size() == 1) {
-        sessions.notice(change("account/" + player.account));
-        return new LineageCheck(Set.of(player.lineage), Set.of());
-      }
-      return new LineageCheck(Set.of(), Set.of());
-    };
+    answer =
+        lineages -> {
+          if (asked.size() == 1) {
+            sessions.notice(change("account/" + player.account));
+            return new LineageCheck(Set.of(player.lineage), Set.of());
+          }
+          return new LineageCheck(Set.of(), Set.of());
+        };
     sessions.recheck();
     assertThat(asked).containsExactly(List.of(player.lineage), List.of(player.lineage));
     assertThat(until(player)).isEqualTo(original);
@@ -120,10 +127,11 @@ final class AdmittedSessionsTest {
   @Test
   void anEarlierEndedAnswerStillEndsTheSessionAndDropsTheNewQuestion() throws Exception {
     var player = new Player();
-    answer = lineages -> {
-      sessions.notice(change("account/" + player.account));
-      return new LineageCheck(Set.of(), Set.of(player.lineage));
-    };
+    answer =
+        lineages -> {
+          sessions.notice(change("account/" + player.account));
+          return new LineageCheck(Set.of(), Set.of(player.lineage));
+        };
     sessions.recheck();
     assertThat(asked).hasSize(1);
     assertThat(player.ended.await(5, TimeUnit.SECONDS)).isTrue();
@@ -138,10 +146,11 @@ final class AdmittedSessionsTest {
     var ready = WatchAuthorityChangesResponse.newBuilder().setKind(Kind.KIND_READY).build();
     pass(Duration.ofSeconds(5));
     var original = until(target);
-    answer = lineages -> {
-      sessions.notice(ready);
-      return new LineageCheck(new HashSet<>(lineages), Set.of());
-    };
+    answer =
+        lineages -> {
+          sessions.notice(ready);
+          return new LineageCheck(new HashSet<>(lineages), Set.of());
+        };
     sessions.recheck();
     assertThat(until(target)).isEqualTo(original);
     asked.clear();
@@ -153,7 +162,10 @@ final class AdmittedSessionsTest {
       pass(Duration.ofMillis(250));
     }
     assertThat(asked).hasSize(10);
-    assertThat(asked.stream().flatMap(List::stream)).hasSize(99).doesNotHaveDuplicates().doesNotContain(target.lineage);
+    assertThat(asked.stream().flatMap(List::stream))
+        .hasSize(99)
+        .doesNotHaveDuplicates()
+        .doesNotContain(target.lineage);
   }
 
   @Test
@@ -162,7 +174,10 @@ final class AdmittedSessionsTest {
     sessions.recheck();
     pass(Duration.ofSeconds(1));
     sessions.notice(change("account/" + player.account));
-    answer = lineages -> { throw new IllegalStateException("Controlled outage"); };
+    answer =
+        lineages -> {
+          throw new IllegalStateException("Controlled outage");
+        };
     sessions.recheck();
     assertThat(asked).hasSize(2);
     pass(Duration.ofSeconds(48));
@@ -180,11 +195,12 @@ final class AdmittedSessionsTest {
     var reconnected = new CountDownLatch(1);
     var send = new CountDownLatch(1);
     var stop = new CountDownLatch(1);
-    answer = lineages -> {
-      if (send.getCount() == 0) return new LineageCheck(Set.of(), Set.of(player.lineage));
-      initial.countDown();
-      return new LineageCheck(Set.of(player.lineage), Set.of());
-    };
+    answer =
+        lineages -> {
+          if (send.getCount() == 0) return new LineageCheck(Set.of(), Set.of(player.lineage));
+          initial.countDown();
+          return new LineageCheck(Set.of(player.lineage), Set.of());
+        };
     sessions.watch(receive -> {
       try {
         if (attempts.incrementAndGet() == 1) {

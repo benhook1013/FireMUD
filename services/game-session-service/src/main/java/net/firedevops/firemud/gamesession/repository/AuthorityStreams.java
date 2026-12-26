@@ -8,8 +8,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
-import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.common.account.authority.AccountAuthoritySourceEventV1Codec;
+import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions.Session;
 import org.slf4j.Logger;
@@ -33,7 +33,8 @@ final class AuthorityStreams {
   }
 
   void add(CanonicalGameplayBindingIdentity identity, Session session) {
-    for (var key : keys(identity)) byStream.computeIfAbsent(key, ignored -> new HashSet<>()).add(session);
+    for (var key : keys(identity))
+      byStream.computeIfAbsent(key, ignored -> new HashSet<>()).add(session);
   }
 
   void remove(CanonicalGameplayBindingIdentity identity, Session session) {
@@ -50,7 +51,8 @@ final class AuthorityStreams {
 
   Iterable<Session> affected(WatchAuthorityChangesResponse notice, Iterable<Session> all) {
     var key = notice.getOutboxStreamKey();
-    var parts = key.startsWith(PREFIX) ? key.substring(PREFIX.length()).split("/", -1) : new String[]{""};
+    var parts =
+        key.startsWith(PREFIX) ? key.substring(PREFIX.length()).split("/", -1) : new String[] {""};
     var kind = parts[0];
     if (notice.getKind() == WatchAuthorityChangesResponse.Kind.KIND_CHANGE
         && SEQUENCE.matcher(notice.getOutboxSequence()).matches()
@@ -67,7 +69,8 @@ final class AuthorityStreams {
 
   private static boolean valid(String kind, String[] parts) {
     return switch (kind) {
-      case "issuer" -> parts.length == 2 && GameSessionAccountDelegationProfile.ISSUER.equals(parts[1]);
+      case "issuer" ->
+          parts.length == 2 && GameSessionAccountDelegationProfile.ISSUER.equals(parts[1]);
       case "account", "tenant" -> parts.length == 2 && canonicalId(parts[1]);
       case "membership" -> parts.length == 3 && canonicalId(parts[1]) && canonicalId(parts[2]);
       default -> false;
@@ -77,7 +80,8 @@ final class AuthorityStreams {
   private static boolean canonicalId(String text) {
     try {
       UUID id = UUID.fromString(text);
-      return id.toString().equals(text) && (id.getMostSignificantBits() != 0 || id.getLeastSignificantBits() != 0);
+      return id.toString().equals(text)
+          && (id.getMostSignificantBits() != 0 || id.getLeastSignificantBits() != 0);
     } catch (IllegalArgumentException malformed) {
       return false;
     }

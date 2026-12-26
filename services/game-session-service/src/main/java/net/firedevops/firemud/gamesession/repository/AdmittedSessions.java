@@ -2,26 +2,26 @@ package net.firedevops.firemud.gamesession.repository;
 
 import io.grpc.Context;
 import java.math.BigInteger;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
-import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
-import java.time.Clock;
-import java.time.Duration;
-import java.time.Instant;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Objects;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.LineageCheck;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
@@ -56,9 +56,11 @@ public final class AdmittedSessions implements AutoCloseable {
   private static final int CATCH_UP_GROUPS = 10;
   private final ConcurrentHashMap<UUID, Session> sessions = new ConcurrentHashMap<>();
   private final ScheduledExecutorService checker =
-      Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().name("admitted-session-recheck").factory());
+      Executors.newSingleThreadScheduledExecutor(
+          Thread.ofVirtual().name("admitted-session-recheck").factory());
   private final AtomicBoolean checking = new AtomicBoolean();
-  // The index, queues and doubt counters share one lock. Neither commands nor Account calls take it.
+  // The index, queues and doubt counters share one lock. Neither commands nor Account calls take
+  // it.
   private final AuthorityStreams streams = new AuthorityStreams();
   private final LinkedHashSet<Session> urgent = new LinkedHashSet<>();
   private final LinkedHashSet<Session> catchUp = new LinkedHashSet<>();
@@ -152,8 +154,10 @@ public final class AdmittedSessions implements AutoCloseable {
   }
 
   synchronized void watch(Watch client) {
-    watcher = Thread.ofVirtual().name("account-authority-watch")
-        .start(() -> lifetime.run(() -> listen(client)));
+    watcher =
+        Thread.ofVirtual()
+            .name("account-authority-watch")
+            .start(() -> lifetime.run(() -> listen(client)));
     wake();
   }
 
@@ -181,7 +185,8 @@ public final class AdmittedSessions implements AutoCloseable {
   synchronized void notice(WatchAuthorityChangesResponse notice) {
     if (lifetime.isCancelled()) return;
     if (notice.getKind() == WatchAuthorityChangesResponse.Kind.KIND_READY
-        && notice.getOutboxStreamKey().isEmpty() && notice.getOutboxSequence().isEmpty()) {
+        && notice.getOutboxStreamKey().isEmpty()
+        && notice.getOutboxSequence().isEmpty()) {
       // Invalidate outstanding questions now, even for the last group checked.
       for (var session : sessions.values()) {
         session.doubt++;
@@ -214,12 +219,15 @@ public final class AdmittedSessions implements AutoCloseable {
   private void wake() {
     if (watcher == null || urgent.isEmpty() || waking || checker.isShutdown()) return;
     waking = true;
-    checker.schedule(() -> {
-      synchronized (this) {
-        waking = false;
-      }
-      drain();
-    }, 5, TimeUnit.MILLISECONDS);
+    checker.schedule(
+        () -> {
+          synchronized (this) {
+            waking = false;
+          }
+          drain();
+        },
+        5,
+        TimeUnit.MILLISECONDS);
   }
 
   /** A slow Account must not delay the game tick or the end of an overdue session. */
@@ -245,7 +253,8 @@ public final class AdmittedSessions implements AutoCloseable {
           routine.remove(session);
           catchUp.remove(session);
           urgent.add(session);
-        } else if (!urgent.contains(session) && session.unconfirmedFor() >= RECHECK_AFTER.toNanos()) {
+        } else if (!urgent.contains(session)
+            && session.unconfirmedFor() >= RECHECK_AFTER.toNanos()) {
           due.add(session);
         }
       }
@@ -294,7 +303,8 @@ public final class AdmittedSessions implements AutoCloseable {
       try {
         answer = account.apply(lineages);
       } catch (RuntimeException unavailable) {
-        LOG.warn("Account did not answer a session recheck, sessions={}", batch.size(), unavailable);
+        LOG.warn(
+            "Account did not answer a session recheck, sessions={}", batch.size(), unavailable);
         synchronized (this) {
           for (var question : batch) question.session.retry = true;
         }

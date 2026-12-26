@@ -61,10 +61,12 @@ final class AccountAuthorityNoticesPostgresIntegrationTest {
         watcher.change(key, 1);
         watcher.change(key, 2);
       }
-      assertThat(dsl.fetchSingle(
-          "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
-              + " WHERE datname = current_database() AND application_name = 'account-authority-notices'")
-          .get(0, Boolean.class)).isTrue();
+      assertThat(
+              dsl.fetchSingle(
+                      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                          + " WHERE datname = current_database() AND application_name = 'account-authority-notices'")
+                  .get(0, Boolean.class))
+          .isTrue();
       first.ready();
       second.ready();
       transactions.executeWithoutResult(status -> append(outbox, key, "three"));
@@ -106,22 +108,30 @@ final class AccountAuthorityNoticesPostgresIntegrationTest {
   }
 
   private static final class Watcher {
-    private final LinkedBlockingQueue<WatchAuthorityChangesResponse> received = new LinkedBlockingQueue<>();
+    private final LinkedBlockingQueue<WatchAuthorityChangesResponse> received =
+        new LinkedBlockingQueue<>();
     private final LinkedBlockingQueue<Status.Code> failed = new LinkedBlockingQueue<>();
+
     @SuppressWarnings("unchecked")
     private final ServerCallStreamObserver<WatchAuthorityChangesResponse> stream =
         mock(ServerCallStreamObserver.class);
 
     private Watcher(boolean ready) {
       when(stream.isReady()).thenReturn(ready);
-      doAnswer(call -> {
-        received.add(call.getArgument(0));
-        return null;
-      }).when(stream).onNext(any());
-      doAnswer(call -> {
-        failed.add(Status.fromThrowable(call.getArgument(0)).getCode());
-        return null;
-      }).when(stream).onError(any());
+      doAnswer(
+              call -> {
+                received.add(call.getArgument(0));
+                return null;
+              })
+          .when(stream)
+          .onNext(any());
+      doAnswer(
+              call -> {
+                failed.add(Status.fromThrowable(call.getArgument(0)).getCode());
+                return null;
+              })
+          .when(stream)
+          .onError(any());
     }
 
     private void ready() throws InterruptedException {
@@ -131,8 +141,12 @@ final class AccountAuthorityNoticesPostgresIntegrationTest {
 
     private void change(String key, int sequence) throws InterruptedException {
       assertThat(received.poll(5, TimeUnit.SECONDS))
-          .isEqualTo(WatchAuthorityChangesResponse.newBuilder().setKind(Kind.KIND_CHANGE)
-              .setOutboxStreamKey(key).setOutboxSequence(Integer.toString(sequence)).build());
+          .isEqualTo(
+              WatchAuthorityChangesResponse.newBuilder()
+                  .setKind(Kind.KIND_CHANGE)
+                  .setOutboxStreamKey(key)
+                  .setOutboxSequence(Integer.toString(sequence))
+                  .build());
     }
   }
 }

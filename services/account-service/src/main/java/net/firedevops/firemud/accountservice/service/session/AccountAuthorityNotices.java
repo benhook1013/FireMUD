@@ -11,14 +11,14 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Semaphore;
-import org.springframework.context.event.ContextClosedEvent;
-import org.springframework.context.event.EventListener;
 import javax.sql.DataSource;
 import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
 import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse.Kind;
 import org.postgresql.PGConnection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.event.ContextClosedEvent;
+import org.springframework.context.event.EventListener;
 
 /** One PostgreSQL listener. Only a watcher's own thread ever writes to its gRPC stream. */
 public final class AccountAuthorityNotices implements AutoCloseable {
@@ -83,7 +83,9 @@ public final class AccountAuthorityNotices implements AutoCloseable {
           }
         }
       } catch (SQLException failure) {
-        if (!closed) LOG.warn("Reconnecting the Account authority listener, SQL state {}", failure.getSQLState());
+        if (!closed)
+          LOG.warn(
+              "Reconnecting the Account authority listener, SQL state {}", failure.getSQLState());
       } finally {
         synchronized (this) {
           listening = false;

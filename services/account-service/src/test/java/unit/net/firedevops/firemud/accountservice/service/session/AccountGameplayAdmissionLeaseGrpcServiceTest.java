@@ -15,12 +15,8 @@ import static org.mockito.Mockito.when;
 import com.google.protobuf.ByteString;
 import io.grpc.Context;
 import io.grpc.Status;
-import io.grpc.stub.StreamObserver;
 import io.grpc.stub.ServerCallStreamObserver;
-import javax.sql.DataSource;
-import net.firedevops.firemud.account.v1.WatchAuthorityChangesRequest;
-import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
-import org.mockito.ArgumentCaptor;
+import io.grpc.stub.StreamObserver;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -32,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import javax.sql.DataSource;
 import net.firedevops.firemud.account.v1.AbortGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.AbortNeverAdmittedGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.AbortNeverAdmittedGameplayAdmissionLeaseResponse;
@@ -46,6 +43,8 @@ import net.firedevops.firemud.account.v1.OriginalNewAdmissionConfirmationRespons
 import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageRequest;
 import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageResponse;
 import net.firedevops.firemud.account.v1.ReadGameplayAdmissionLeaseRequest;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesRequest;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionLeaseOwner;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwner;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
@@ -61,6 +60,7 @@ import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class AccountGameplayAdmissionLeaseGrpcServiceTest {
@@ -336,10 +336,14 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
   void onlyGameSessionCanOpenTheWatchAndItRequiresTheFirstWalkListener() {
     var watch = WatchAuthorityChangesRequest.getDefaultInstance();
     var refused = new Capture<WatchAuthorityChangesResponse>();
-    withPeer(peer(NAMESPACE, "world-management-service"), () -> service.watchAuthorityChanges(watch, refused));
+    withPeer(
+        peer(NAMESPACE, "world-management-service"),
+        () -> service.watchAuthorityChanges(watch, refused));
     assertThat(refused.code()).isEqualTo(Status.Code.PERMISSION_DENIED);
     var inactive = new Capture<WatchAuthorityChangesResponse>();
-    withPeer(peer(NAMESPACE, "game-session-service"), () -> service.watchAuthorityChanges(watch, inactive));
+    withPeer(
+        peer(NAMESPACE, "game-session-service"),
+        () -> service.watchAuthorityChanges(watch, inactive));
     assertThat(inactive.code()).isEqualTo(Status.Code.UNAVAILABLE);
     verifyNoInteractions(owner, credentialOwner);
   }
@@ -348,9 +352,15 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
   @SuppressWarnings("unchecked")
   void cancellationFreesAWatchSlotAndShutdownCompletesTheOthers() {
     var source = mock(DataSource.class);
-    var first = (ServerCallStreamObserver<WatchAuthorityChangesResponse>) mock(ServerCallStreamObserver.class);
-    var last = (ServerCallStreamObserver<WatchAuthorityChangesResponse>) mock(ServerCallStreamObserver.class);
-    var excess = (ServerCallStreamObserver<WatchAuthorityChangesResponse>) mock(ServerCallStreamObserver.class);
+    var first =
+        (ServerCallStreamObserver<WatchAuthorityChangesResponse>)
+            mock(ServerCallStreamObserver.class);
+    var last =
+        (ServerCallStreamObserver<WatchAuthorityChangesResponse>)
+            mock(ServerCallStreamObserver.class);
+    var excess =
+        (ServerCallStreamObserver<WatchAuthorityChangesResponse>)
+            mock(ServerCallStreamObserver.class);
     try (var notices = new AccountAuthorityNotices(source)) {
       notices.watch(first);
       for (int i = 1; i < AccountAuthorityNotices.MAX_WATCHERS; i++) {
@@ -359,11 +369,13 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
       notices.watch(excess);
       var error = ArgumentCaptor.forClass(Throwable.class);
       verify(excess).onError(error.capture());
-      assertThat(Status.fromThrowable(error.getValue()).getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+      assertThat(Status.fromThrowable(error.getValue()).getCode())
+          .isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
       var cancel = ArgumentCaptor.forClass(Runnable.class);
       verify(first).setOnCancelHandler(cancel.capture());
       cancel.getValue().run();
-      org.awaitility.Awaitility.await().until(() -> notices.watcherCount() < AccountAuthorityNotices.MAX_WATCHERS);
+      org.awaitility.Awaitility.await()
+          .until(() -> notices.watcherCount() < AccountAuthorityNotices.MAX_WATCHERS);
       notices.watch(last);
     }
     verify(last).onCompleted();

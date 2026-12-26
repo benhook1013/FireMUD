@@ -42,7 +42,8 @@ public final class AccountGameplayAdmissionLeaseManualFactory {
         Objects.requireNonNull(owner, "Account gameplay admission lease owner required"),
         Objects.requireNonNull(
             originalNewCredentialOwner, "Account original-new credential owner required"),
-        new AccountGameplayAdmissionLeaseWorkloadGuard(workloadNamespace), notices);
+        new AccountGameplayAdmissionLeaseWorkloadGuard(workloadNamespace),
+        notices);
   }
 
   /** Creates an unstarted TLS server with a finite ceiling and no production registration. */
@@ -68,7 +69,8 @@ public final class AccountGameplayAdmissionLeaseManualFactory {
       AccountGameplayAdmissionLeaseOwner owner,
       AccountOriginalNewBoundGameplayCredentialOwner originalNewCredentialOwner,
       String workloadNamespace) {
-    return createUnregisteredServer(address, keys, trust, owner, originalNewCredentialOwner, workloadNamespace, null);
+    return createUnregisteredServer(
+        address, keys, trust, owner, originalNewCredentialOwner, workloadNamespace, null);
   }
 
   public static Server createUnregisteredServer(

@@ -411,8 +411,12 @@ public class AccountPlatformRestrictionOperationPostgresIntegrationTest {
       DSLContext dsl,
       TransactionTemplate transaction,
       Account account) {
-    commitDraft(new Context(AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA, source, dsl, transaction),
-        account, Category.PLATFORM_ACCESS_BAN, RestrictionState.RESTRICTED);
+    commitDraft(
+        new Context(
+            AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA, source, dsl, transaction),
+        account,
+        Category.PLATFORM_ACCESS_BAN,
+        RestrictionState.RESTRICTED);
   }
 
   private static void commitDraft(
