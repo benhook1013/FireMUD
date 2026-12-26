@@ -705,6 +705,9 @@ ADR_ALLOCATION_EXPECTATIONS = {
     "design/architecture/decisions/adr-0187-redis-time-for-late-write-refusal-only.md": adr_allocation(
         "SF-2", "Accepted", "GR-1", "PO-4"
     ),
+    "design/architecture/decisions/adr-0188-one-kept-playtest-world-before-v1.md": adr_allocation(
+        "PO-4", "Proposed - Pending Human Review", "SF-2", "AR-1"
+    ),
 }
 MICROSERVICE_STANDARD_CLASSIFICATIONS = {
     "README.md": "Service overview",
