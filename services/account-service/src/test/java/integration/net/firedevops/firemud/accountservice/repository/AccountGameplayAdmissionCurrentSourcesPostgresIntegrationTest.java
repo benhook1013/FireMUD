@@ -333,6 +333,64 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         .hasMessage("Current Account lifecycle or insert provenance is unavailable");
   }
 
+  @Test
+  void confirmedLineageDistinguishesSupersededTenantFromContradictoryMembership() throws Exception {
+    Fixture fixture = newFixture();
+    var current = fixture.readCurrent(fixture.readCommittedCandidate());
+    var retained = current.leaseSourceFields();
+    var admitted = mock(AccountOriginalNewBoundGameplayIssuanceRepository.Genesis.class);
+    var json = tools.jackson.databind.json.JsonMapper.builder().build();
+    when(admitted.accountId()).thenReturn(fixture.account.getAccountUuid());
+    when(admitted.issuanceFence())
+        .thenReturn(Long.parseLong((String) retained.get("issuanceFence")));
+    when(admitted.authorityTupleCanonicalBytes())
+        .thenReturn(
+            net.firedevops.firemud.common.json.Rfc8785CanonicalJson.canonicalizeUtf8(
+                json.writeValueAsString(retained.get("authorityTuple"))));
+    when(admitted.membershipBaselineCanonicalBytes())
+        .thenReturn(
+            net.firedevops.firemud.common.json.Rfc8785CanonicalJson.canonicalizeUtf8(
+                json.writeValueAsString(retained.get("membershipBaseline"))));
+    assertThat(
+            fixture.<Boolean>inCurrentSources(
+                sources -> sources.currentAuthorityMatches(admitted, fixture.tenantUuid)))
+        .isTrue();
+
+    var active = fixture.readCurrentEntitlement();
+    fixture.disableTenantGameplay(active);
+    var disabled = fixture.readCurrentEntitlement();
+    assertThat(disabled.tenantAuthorityGeneration())
+        .isGreaterThan(active.tenantAuthorityGeneration());
+    assertThat(disabled.gameplayAvailable()).isFalse();
+    var after = fixture.sourceAndIssuanceImage();
+    assertThat(
+            fixture.<Boolean>inCurrentSources(
+                sources -> sources.currentAuthorityMatches(admitted, fixture.tenantUuid)))
+        .isFalse();
+    assertThat(fixture.sourceAndIssuanceImage()).isEqualTo(after);
+
+    // Positive admission still requires the current membership checkpoint.
+    assertThatThrownBy(() -> fixture.readCurrent(fixture.readCommittedCandidate()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("membership source tenantAuthorityGeneration current equality");
+
+    // A claimed admission at the new generation could not have used the old member event.
+    var contradictory = new java.util.LinkedHashMap<String, Object>();
+    contradictory.put(
+        "tenantAuthorityGeneration",
+        java.util.Map.of(
+            fixture.tenantUuid.toString(), Long.toString(disabled.tenantAuthorityGeneration())));
+    when(admitted.authorityTupleCanonicalBytes())
+        .thenReturn(
+            net.firedevops.firemud.common.json.Rfc8785CanonicalJson.canonicalizeUtf8(
+                json.writeValueAsString(contradictory)));
+    assertThatThrownBy(() ->
+            fixture.<Boolean>inCurrentSources(
+                sources -> sources.currentAuthorityMatches(admitted, fixture.tenantUuid)))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Retained membership tenant authority predates the admitted lineage");
+  }
+
   private static AccountAuthoritySourceEvidenceRepository.IssuerAccountSourceSnapshot
       advanceControlledClosedAccountSource(
           Fixture caller,
@@ -450,12 +508,14 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     int changed =
         nextLifecycle == null
             ? dsl.execute(
-                "UPDATE accounts SET email_verified = ? WHERE account_uuid = ? AND email_verified = ?",
+                "UPDATE accounts SET email_verified = ? WHERE account_uuid = ? AND email_verified ="
+                    + " ?",
                 afterState.emailVerified(),
                 account.getAccountUuid(),
                 beforeState.emailVerified())
             : dsl.execute(
-                "UPDATE accounts SET lifecycle_state = ? WHERE account_uuid = ? AND lifecycle_state = ?",
+                "UPDATE accounts SET lifecycle_state = ? WHERE account_uuid = ? AND lifecycle_state"
+                    + " = ?",
                 nextLifecycle.storageValue(),
                 account.getAccountUuid(),
                 current.getLifecycleState().storageValue());
