@@ -2,6 +2,8 @@ package net.firedevops.firemud.common.firstwalk;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -12,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
@@ -137,6 +140,30 @@ class FirstWalkWorkloadTest {
             }))
         .hasMessage("bind");
     assertThat(closed).containsExactly("second", "first");
+  }
+
+  @Test
+  void allStuckServersTogetherHoldUpAShutdownForAtMostFiveSeconds() throws Exception {
+    var waits = new ArrayList<Long>();
+    var closed = new ArrayList<String>();
+    var stuck = mock(Server.class);
+    when(stuck.awaitTermination(anyLong(), any()))
+        .thenAnswer(call -> {
+          waits.add(call.<TimeUnit>getArgument(1).toMillis(call.<Long>getArgument(0)));
+          Thread.sleep(50);
+          return false;
+        });
+    var listeners =
+        FirstWalkListeners.compose(composed -> {
+          composed.own(() -> closed.add("client"));
+          composed.add(stuck);
+          composed.add(stuck);
+        });
+    listeners.close();
+    assertThat(waits).hasSize(2);
+    assertThat(waits.getFirst()).isBetween(1L, 5_000L);
+    assertThat(waits.getLast()).isLessThanOrEqualTo(waits.getFirst() - 50);
+    assertThat(closed).containsExactly("client");
   }
 
   @Test
