@@ -206,11 +206,11 @@ class FakeTool:
     def __init__(self, folder):
         self.folder, self.events, self.said = folder, [], []
         self.cluster, self.journal = FakeCluster(self.events), state.Journal(folder)
-        self.keys = self.runner = None
+        self.keys, self.runner = SimpleNamespace(sign_in=lambda _person: self.maybe_miss("name")), None
         self.registration = registrations.Registration(self.cluster, None, self.journal)
         self.operators = SimpleNamespace(read_registration=lambda: {
             "artifact": json.dumps({"issuerCohort": {**SCRIPTS, "other": 1}})})
-        self.redis, self.fails, self.no_key, self.observer = "redis@1", None, False, "one"
+        self.redis, self.fails, self.no_key, self.observer = "redis@1", None, None, "one"
         self.journal.finish("images", self.images(OLD))
         self.journal.finish("characters", {"player": "Ash", "second-player": "Bryn"})
 
@@ -230,8 +230,7 @@ class FakeTool:
         return self.postgres
 
     def objects(self, _images):
-        if self.no_key:
-            raise KeyError("coord/new")
+        self.maybe_miss("coord/new")
         secrets = [{"kind": "Secret", "metadata": {"name": name}, "immutable": True, "data": {"key": value}}
                    for name, value in (("same", OLD), ("changed", NEW))]
         users = f"user coord_ops_ro {self.observer}\nuser gamesession_coord_app {NEW}\n"
@@ -239,6 +238,10 @@ class FakeTool:
                         "data": redis_files(users)})
         return [*secrets, *({"kind": kind, "metadata": {"name": name}} for kind, name in (
             ("PersistentVolume", "v"), ("Deployment", layout.WORLD), ("ConfigMap", "new")))]
+
+    def maybe_miss(self, key):
+        if self.no_key == key:
+            raise KeyError(key)
 
     def maybe_fail(self, name):
         if self.fails == name:
@@ -347,8 +350,9 @@ class UpdateTest(unittest.TestCase):
             ("Coordination Redis", lambda: setattr(self.tool, "redis", "redis@2")),
             ("PostgreSQL 20", lambda: setattr(self.tool, "postgres", "20")), ("Redis scripts", scripts),
             ("other settings", lambda: setattr(self.tool, "observer", "two")),
+            ("needs a key", lambda: setattr(self.tool, "no_key", "coord/new")),
+            ("needs a key or password", lambda: setattr(self.tool, "no_key", "name")),
             ("before characters had names.*new installation", lambda: self.tool.journal.attempt("characters")),
-            ("needs a key", lambda: setattr(self.tool, "no_key", True)),
         ):
             with self.subTest(words):
                 self.tool = FakeTool(private_temporary(self))

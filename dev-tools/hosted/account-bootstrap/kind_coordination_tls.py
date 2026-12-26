@@ -20,6 +20,7 @@ REPLICA_HOST = "redis-coord-replica"
 # The finite migration driver and the runtime fixture must use the same
 # protected Redis process, including its TLS port and server incarnation.
 REDIS_PORT = 6380
+REDIS_MAXMEMORY = 256 * 1024 * 1024  # Half of what each container may use. Full means refused, never evicted.
 ENDPOINT = f"{PRIMARY_HOST}:{REDIS_PORT}"
 REPLICA_PRINCIPAL = "coord_replica"
 OWNER_PRINCIPAL = "coord_fixture_owner"
@@ -345,6 +346,7 @@ def server_config(base, *, protected_mode):
         f"tls-cert-file {REDIS_ROOT / 'tls.crt'}\ntls-key-file {REDIS_ROOT / 'tls.key'}\n"
         f"tls-ca-cert-file {REDIS_ROOT / 'ca.crt'}\ntls-auth-clients no\ntls-replication yes\n"
         f"tls-protocols \"TLSv1.2 TLSv1.3\"\naclfile {REDIS_ROOT / 'users.acl'}\n"
+        f"maxmemory {REDIS_MAXMEMORY}\nmaxmemory-policy noeviction\n"
     ).encode()
 
 

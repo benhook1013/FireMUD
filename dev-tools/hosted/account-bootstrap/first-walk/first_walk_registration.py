@@ -141,6 +141,14 @@ def _redis_member(cluster, keys, base_config, member, row, pod, volume):
     }
 
 
+def processes(cluster):
+    """Which process each registered workload runs as, in one cheap read."""
+    return sorted(
+        (pod["metadata"]["labels"]["app"], pod["metadata"]["uid"], status.get("containerID"))
+        for pod in cluster.items("pods") if pod["metadata"].get("labels", {}).get("app") in _COVERED
+        for status in pod["status"].get("containerStatuses", ()))
+
+
 def observe(cluster, keys, base_config, *, installation_id, artifact_id):
     """Build the canonical artifact from live reads only. Two equal passes, so nothing was moving."""
     first = _observe_once(cluster, keys, base_config)

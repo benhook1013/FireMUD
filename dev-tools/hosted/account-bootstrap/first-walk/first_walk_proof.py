@@ -9,6 +9,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 import first_walk_layout as layout
+from first_walk_public import PublicAddress
 from kind_native_backing import require
 from smoke_common import open_telnet_socket, send_telnet_command_and_expect, send_websocket_command_and_expect
 
@@ -16,7 +17,7 @@ TELNET_PORT, WEBSOCKET_PORT = 2323, 8080
 _ROOMS = (layout.START_ROOM, layout.FAR_ROOM)
 _DIRECTION = {layout.START_ROOM: "EAST", layout.FAR_ROOM: "WEST"}
 _OTHER = {layout.START_ROOM: layout.FAR_ROOM, layout.FAR_ROOM: layout.START_ROOM}
-_ORIGIN = "http://localhost:8080"  # One of the overlay's allowed origins.
+LOCAL_ORIGIN = "http://localhost:8080"  # One of the overlay's allowed origins, unless a public one replaces them.
 _COOKIE = "Firemud-Connect-Token"
 _COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 _ROOM_LINE = re.compile(r"^Room: (.+?)(?: \(ID: [^)]*\))?$", re.MULTILINE)
@@ -40,8 +41,8 @@ class Player:
         self.log.append(label)
         return response
 
-    def join(self, person, password):
-        self.say(f"LOGIN {layout.PEOPLE[person][1]} {password}", "OK LOGIN", "LOGIN", 100)
+    def join(self, sign_in):
+        self.say(f"LOGIN {' '.join(sign_in)}", "OK LOGIN", "LOGIN", 100)
         self.say("WORLDS", layout.WORLD_CHOICE, "WORLDS")
         self.say(f"REALMS {layout.WORLD_CHOICE}", "OK REALMS", "REALMS")
         self.say(f"JOIN {layout.WORLD_CHOICE}", "OK JOIN", "JOIN", 65)
@@ -51,9 +52,9 @@ class Player:
         goodbye = ["DISCONNECT logout"] if self.transport == "telnet" else []
         self.say("LOGOUT", "OK LOGOUT", "LOGOUT", 30, *goodbye)
 
-    def enter(self, person, password, playing=nullcontext):
+    def enter(self, sign_in, playing=nullcontext):
         """JOIN of a member changes nothing, so every visit types the same lines."""
-        self.join(person, password)
+        self.join(sign_in)
         with playing():
             self.say(f"PLAY {layout.WORLD_CHOICE}", "OK PLAY", "PLAY", 110)
 
@@ -87,8 +88,9 @@ def telnet_player(cluster, keys):
 class BrowserPlayer(Player):
     """Signs in as the /play page does. The socket itself then takes the lines that Telnet takes."""
 
-    def __init__(self, port):
+    def __init__(self, port, origin=LOCAL_ORIGIN):
         super().__init__("websocket", self._line)
+        self._origin = origin
         self._port, self._responses, self._token, self.socket = port, [], None, None
 
     def _line(self, line, expected, label, timeout):
@@ -99,7 +101,7 @@ class BrowserPlayer(Player):
         """One Account call through Gateway's public port. Its answer is never printed: it can hold a token."""
         connection = http.client.HTTPConnection("127.0.0.1", self._port, timeout=30)
         try:
-            headers = {"Origin": _ORIGIN, "Content-Type": "application/json"}
+            headers = {"Origin": self._origin, "Content-Type": "application/json"}
             if self._token is not None:
                 headers["Authorization"] = f"Bearer {self._token}"
             connection.request("GET" if body is None else "POST", f"/api/account/auth{path}",
@@ -112,11 +114,11 @@ class BrowserPlayer(Player):
         self.log.append(label)
         return json.loads(raw)["data"], cookies
 
-    def enter(self, person, password, playing=nullcontext):
+    def enter(self, sign_in, playing=nullcontext):
         import websocket
 
         signed_in, _ = self._account("sign-in", "/player-bootstrap", {
-            "accountIdentifier": layout.PEOPLE[person][1], "secret": password})
+            "accountIdentifier": sign_in[0], "secret": sign_in[1]})
         self._token = signed_in["bootstrapToken"]
         (world,), _ = self._account("worlds", "/bootstrap/worlds")
         require(world["worldSlug"] == layout.WORLD_SLUG, "The browser was shown another world")
@@ -127,7 +129,7 @@ class BrowserPlayer(Player):
             "connectScopeId": realm["connectScopeId"], "requestId": request_id})
         (cookie,) = (row.split(";", 1)[0] for row in cookies if row.startswith(_COOKIE + "="))
         self.socket = websocket.create_connection(
-            f"ws://127.0.0.1:{self._port}/ws/game", timeout=30, origin=_ORIGIN, cookie=cookie,
+            f"ws://127.0.0.1:{self._port}/ws/game", timeout=30, origin=self._origin, cookie=cookie,
             subprotocols=["firemud.play", request_id])
         self.say("LOGIN", "OK LOGIN", "LOGIN", 100)
         with playing():
@@ -137,7 +139,7 @@ class BrowserPlayer(Player):
 @contextmanager
 def browser_player(cluster, _keys):
     with cluster.forward(layout.GATEWAY, WEBSOCKET_PORT) as forward:
-        player = BrowserPlayer(forward.port)
+        player = BrowserPlayer(forward.port, PublicAddress(cluster.folder).origin or LOCAL_ORIGIN)
         try:
             yield player
         finally:
@@ -165,18 +167,18 @@ def require_public_websocket_closed(cluster, _keys):
 def join_world(cluster, keys, person, *, telnet=telnet_player):
     """Become a member and leave again. Only a member can be assigned a character."""
     with telnet(cluster, keys) as player:
-        player.join(person, keys.password(person))
+        player.join(keys.sign_in(person))
         player.leave()
 
 
-def round_trip(player, person, password, *, expected=None, playing=nullcontext, checked=lambda _person: None,
+def round_trip(player, person, sign_in, *, expected=None, playing=nullcontext, checked=lambda _person: None,
                arrived=lambda: None):
     """Enter, check where the character is, walk there and back, and stop in the forest.
 
     ``checked`` is told before the first MOVE, because after that the start can never be checked again.
     ``arrived`` is told after every MOVE.
     """
-    player.enter(person, password, playing)
+    player.enter(sign_in, playing)
     room = player.look()
     require(expected in (None, room), f"The {person} started in {room}, expected {expected}")
     if expected is not None:
@@ -201,7 +203,7 @@ def still_there(cluster, keys, answering, *, out=print, telnet=telnet_player, tr
         for left in reversed(range(tries)):
             try:
                 with answering() as attestor, telnet(cluster, keys) as player:
-                    player.enter(person, keys.password(person), attestor.play)
+                    player.enter(keys.sign_in(person), attestor.play)
                     player.look()
                     player.leave()
                 break
@@ -222,7 +224,7 @@ def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_p
     first, second = layout.PLAYERS
 
     def start(connected, person, **options):
-        return round_trip(connected, person, keys.password(person), playing=playing, checked=checked, **options,
+        return round_trip(connected, person, keys.sign_in(person), playing=playing, checked=checked, **options,
                           expected=layout.START_ROOM if person in unchecked else None)
 
     with telnet(cluster, keys) as player:
@@ -235,7 +237,7 @@ def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_p
             sessions.append(start(other, second, arrived=stayed))
             other.leave()
         with browser(cluster, keys) as other:
-            sessions.append(round_trip(other, second, keys.password(second), expected=layout.FAR_ROOM,
+            sessions.append(round_trip(other, second, keys.sign_in(second), expected=layout.FAR_ROOM,
                                        playing=playing))
             other.leave()
         stayed()
@@ -244,7 +246,7 @@ def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_p
     restart()  # A stopped Game Session gives its hold on the region back, so the first PLAY must work at once.
     for person, connect in zip(layout.PLAYERS, (telnet, browser), strict=True):
         with connect(cluster, keys) as player:
-            player.enter(person, keys.password(person), playing)
+            player.enter(keys.sign_in(person), playing)
             room = player.look()
             require(room == layout.FAR_ROOM, f"The position of the {person} did not survive the restart: {room}")
             player.leave()
@@ -259,7 +261,7 @@ def smoke_proof(cluster, keys, *, playing=nullcontext, telnet=telnet_player, bro
     Both are connected at once, so the browser's walk must leave the Telnet player where it is.
     """
     def walk(connected, person):
-        connected.enter(person, keys.password(person), playing)
+        connected.enter(keys.sign_in(person), playing)
         room = connected.look()
         require(room == layout.START_ROOM, f"The {person} started in {room}, expected {layout.START_ROOM}")
         return {"transport": connected.transport, "player": person, "rooms": [room, connected.walk(room)]}

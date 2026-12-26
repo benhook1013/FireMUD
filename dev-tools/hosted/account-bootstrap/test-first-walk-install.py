@@ -50,6 +50,7 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from kind_coordination_live_readback import expected_installed_configuration
 from kind_coordination_tls import installed_issuer_partition_key
+from kind_play_check_window import RECEIPT
 
 A, B, C, D, E = (f"{n}{n}{n}{n}{n}{n}{n}{n}-1111-4111-8111-111111111111" for n in "abcde")
 SHA = "sha256:" + "1" * 64
@@ -192,6 +193,12 @@ class KeysTest(unittest.TestCase):
             usage = leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
             self.assertEqual(set(usage), {ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH})
             leaf.verify_directly_issued_by(authority)
+        for name, trusted in (("", True), ("7f000001.telnet-edge.", True), ("7f000001.", False)):
+            result = subprocess.run(
+                ["openssl", "verify", "-CAfile", keys.root / "workload-ca/ca.crt",
+                 "-verify_hostname", name + "tcp-proxy-service.playable-dev.svc.cluster.local",
+                 keys.root / "leaf/playable-dev-telnet-server/tls.crt"], capture_output=True, check=False)
+            self.assertEqual(result.returncode == 0, trusted, name)
         operator = x509.load_pem_x509_certificate(keys.read("operator/tls.crt"))
         with self.assertRaises(ValueError):
             operator.verify_directly_issued_by(authority)
@@ -229,11 +236,11 @@ class KeysTest(unittest.TestCase):
         final = keys.redis_files("redis-coord", base_config())["users.acl"].decode()
         self.assertNotIn("coord_migration_observer", final)
 
-    @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"), "Redis is not installed")
-    def test_each_service_may_run_what_the_walk_needs_and_no_more(self):
+    def redis_with(self, member):
+        """A local Redis with the installed logins of one member, and a function that runs one command there."""
         folder = private_temporary(self)
-        users = shared_keys().redis_files("redis-coord", base_config())["users.acl"].decode()
-        lines = "\n".join(row for row in users.splitlines() if row.split()[1].endswith("_coord_app"))
+        users = shared_keys().redis_files(member, base_config())["users.acl"].decode()
+        lines = "\n".join(row for row in users.splitlines() if row.split()[1] not in ("default", "coord_replica", "playable_dev_observer"))
         # Redis before 7.2 knows neither command, and no step under test uses them.
         lines = lines.replace(" +client|setinfo", "").replace(" +waitaof", "")
         (folder / "users.acl").write_text("user default on nopass ~* &* +@all\n" + lines + "\n")
@@ -244,14 +251,34 @@ class KeysTest(unittest.TestCase):
         self.addCleanup(server.wait, 10)
         self.addCleanup(server.terminate)
 
-        def redis(*command):
-            return subprocess.run(["redis-cli", "-s", endpoint, *command],
-                                  capture_output=True, text=True, timeout=10, check=False).stdout.strip()
+        def redis(*command, last=None):
+            """``last`` is a last argument with bytes that no command line can hold."""
+            return subprocess.run(["redis-cli", "-s", endpoint, *(["-x"] if last else []), *command], input=last,
+                                  capture_output=True, timeout=10, check=False).stdout.decode(errors="replace").strip()
 
         for _ in range(100):
             if redis("PING") == "PONG":
                 break
             time.sleep(0.05)
+        return redis
+
+    @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"), "Redis is not installed")
+    def test_a_service_may_use_its_cache_keys_in_both_forms_that_spring_writes(self):
+        redis = self.redis_with("redis-cache")
+        for user, key, allowed in (
+            (layout.ACCOUNT, b"session:auth:account:1:" + b"a" * 64, True), (layout.WORLD, b"room:1", True),
+            (layout.GAME_SESSION, b"sessionctx:1", True), (layout.WORLD, b"session:auth:account:1:a", False),
+            (layout.GAME_DESIGN, b"room:1", False), (layout.ACCOUNT, b"ratelimit:account-credential:v1:a", False),
+        ):
+            java = b"\xac\xed\x00\x05t" + len(key).to_bytes(2, "big") + key
+            for form in (key, java):
+                with self.subTest(user=user, form=form):
+                    answer = redis("ACL", "DRYRUN", user, "GET", last=form)
+                    self.assertEqual(answer, "OK") if allowed else self.assertIn("no permissions", answer)
+
+    @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"), "Redis is not installed")
+    def test_each_service_may_run_what_the_walk_needs_and_no_more(self):
+        redis = self.redis_with("redis-coord")
 
         def dry_run(*command, user="gamesession_coord_app"):
             return redis("ACL", "DRYRUN", user, *command)
@@ -302,6 +329,31 @@ class KeysTest(unittest.TestCase):
             with self.subTest(refused=command):
                 self.assertIn("no permissions", dry_run(*command))
 
+    def test_no_service_can_touch_the_cache_of_another(self):
+        users = {line.split()[1]: line.split() for line in shared_keys().redis_files(
+            "redis-cache", base_config())["users.acl"].decode().splitlines()}
+        for name in (*layout.DATABASES, layout.GATEWAY):
+            keys = [word for word in users[name] if word.startswith("~")]
+            self.assertIn("resetchannels", users[name])
+            self.assertNotIn("~*", keys)
+            if name != layout.ACCOUNT:
+                self.assertFalse([word for word in keys if word[1:].lstrip("?").startswith(("session:", "ratelimit:a", "ratelimit:*"))])
+        self.assertFalse([word for name in (layout.GAME_DESIGN, layout.GAME_LOGIC) for word in users[name] if "~" in word])
+
+    def test_coordination_redis_has_a_limit_and_never_evicts(self):
+        for member in ("redis-coord", "redis-coord-replica"):
+            lines = shared_keys().redis_files(member, base_config())["redis.conf"].decode().splitlines()
+            self.assertEqual([line for line in lines if line.startswith("maxmemory")],
+                             ["maxmemory 268435456", "maxmemory-policy noeviction"])
+
+    def test_the_names_of_the_people_differ_in_every_installation(self):
+        keys = shared_keys()
+        own = keys.password("name/player")
+        self.assertRegex(own, "^[0-9a-f]{10}$")
+        self.assertEqual(keys.account("player"), ("firstwalkplayer" + own, f"player-{own}@playable-dev.invalid"))
+        self.assertEqual(keys.sign_in("player"), (keys.account("player")[1], keys.password("player")))
+        self.assertEqual(len({keys.password("name/" + person) for person in layout.PEOPLE}), 3)
+
     def test_the_walk_test_runs_with_the_installed_coordination_grants(self):
         def grants(users):
             return [re.sub(r"#\S+", "#PASSWORD_SHA256", line) for line in users.splitlines()
@@ -343,7 +395,7 @@ class OverlayTest(unittest.TestCase):
         self.assertEqual(flagged, set(layout.SERVICES))
         (origins,) = (row["value"] for row in rows[layout.GATEWAY]["spec"]["template"]["spec"]["containers"][0]["env"]
                       if row["name"] == "FIREMUD_FIRST_WALK_BROWSER_ORIGINS")
-        self.assertIn(proof._ORIGIN, origins.split(","))
+        self.assertIn(proof.LOCAL_ORIGIN, origins.split(","))
 
     def test_every_mounted_secret_key_exists(self):
         keys = shared_keys()
@@ -960,6 +1012,8 @@ class AttestorTest(unittest.TestCase):
             serving.keep_answering(stopped)
             self.assertEqual(asked, [1, 1, 1])  # One complete check for each player's first answer.
             self.assertEqual(len(checks), 3 + 2 * 3)  # And one at each start; each end checks the answers too.
+            receipt = json.loads((self.folder / RECEIPT).read_text())
+            self.assertEqual(len(receipt["windows"]), 1)  # However long the game stays open.
             with self.assertRaisesRegex(RuntimeError, "installation changed"):
                 self.current = {**self.binding, "coordOpsRoAclDigest": SHA}
                 serving.keep_answering(stopped)
@@ -1032,7 +1086,7 @@ class AttestorTest(unittest.TestCase):
 class OpenForPlayersTest(unittest.TestCase):
     def setUp(self):
         self.folder, self.ports = private_temporary(self), []
-        self.keys = SimpleNamespace(root=self.folder / "keys", password=lambda person: f"secret-of-{person}")
+        self.keys = SimpleNamespace(root=self.folder / "keys", sign_in=lambda person: (person + "@x", f"secret-of-{person}"))
         self.cluster = SimpleNamespace(folder=self.folder)
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
@@ -1069,12 +1123,12 @@ class OpenForPlayersTest(unittest.TestCase):
         port._process.kill()
         port._process.wait()
         port._command = unready
-        port.keep()
-        port.keep()
+        self.assertFalse(port.keep())
+        self.assertFalse(port.keep())
         self.assertFalse(port._answers())
         port._command = command
-        port.keep()
-        port.keep()
+        self.assertTrue(port.keep())
+        self.assertTrue(port.keep())
         self.assertTrue(port._answers())
         port._process.kill()
         port._process.wait()
@@ -1110,8 +1164,8 @@ class OpenForPlayersTest(unittest.TestCase):
         def answering(stopped):
             self.assertFalse(stopped(0))
             lines = (self.folder / "sign-ins.txt").read_text()
-            self.assertEqual(lines, "LOGIN player@playable-dev.invalid secret-of-player\n"
-                                    "LOGIN second-player@playable-dev.invalid secret-of-second-player\n")
+            self.assertEqual(lines, "LOGIN player@x secret-of-player\n"
+                                    "LOGIN second-player@x secret-of-second-player\n")
             self.assertEqual((self.folder / "sign-ins.txt").stat().st_mode & 0o777, 0o600)
             os.kill(os.getpid(), signal.SIGINT)
             self.assertTrue(stopped(5))
@@ -1428,7 +1482,7 @@ class InstallOrderTest(unittest.TestCase):
     def run_tool(self, **options):
         for name, content in (("operator-terms.json", json.dumps(TERMS)), ("operator-terms.txt", "Your terms.")):
             (self.folder / name).write_text(content)
-        chosen = argparse.Namespace(**{
+        chosen = argparse.Namespace(service=False, **{
             "accept_creator_terms": True, "new_launch": False, "creator_terms": self.folder / "operator-terms.json",
             "creator_terms_document": self.folder / "operator-terms.txt", "characters": ["Ash", "Bryn"], **options})
         self.tool = installer.FirstWalkInstall(self.folder, chosen, sleep=self.sleeps.append, out=lambda _line: None)
@@ -2267,7 +2321,8 @@ class OperatorCallsTest(unittest.TestCase):
 
         self.now = 1_800_000_000
         self.operators = owners.Operators(
-            SimpleNamespace(forward=forward), SimpleNamespace(password=lambda name: f"secret of {name}"), self.journal,
+            SimpleNamespace(forward=forward), SimpleNamespace(
+                password=lambda name: f"secret of {name}", account=lambda name: (name, name + "@x")), self.journal,
             send=send, sleep=self.wait, clock=lambda: self.now)
 
     def wait(self, seconds):
@@ -2357,7 +2412,7 @@ class OperatorCallsTest(unittest.TestCase):
             (17669, "ReadPreseededReceipt")])
         # The creator signs in; the player is only named.
         order = wire.fields(self.calls[1][2], {1: ("v", int), **{n: (n, str) for n in (2, 3, 4, 5, 6)}})
-        self.assertEqual((order[3], order[4], order[5], order[6]), ("Ash", layout.PEOPLE["creator"][1], "secret of creator", E))
+        self.assertEqual((order[3], order[4], order[5], order[6]), ("Ash", "creator@x", "secret of creator", E))
         self.replies, self.calls[:] = [self.answer("COMMITTED")], []
         self.assign()
         self.assertEqual([row[1] for row in self.calls], ["ReadPreseededReceipt"])
@@ -2571,8 +2626,7 @@ class ScriptedWorld:
         def send(line, expected, _label, _timeout):
             verb = line.split()[0]
             if verb == "LOGIN":
-                (who[0],) = (row for row, (_, email) in layout.PEOPLE.items()
-                             if line == f"LOGIN {email} secret of {row}")
+                (who[0],) = (row for row in layout.PEOPLE if line == f"LOGIN {row}@x secret of {row}")
             self.lines.append(f"{who[0]}: {verb if verb == 'LOGIN' else line}")
             if verb == "JOIN":
                 self.members.add(who[0])
@@ -2602,7 +2656,7 @@ class ScriptedWorld:
 
 
 class WalkingProofTest(unittest.TestCase):
-    keys = SimpleNamespace(password=lambda name: f"secret of {name}")
+    keys = SimpleNamespace(sign_in=lambda name: (name + "@x", f"secret of {name}"))
 
     def walk(self, world, restart=lambda: None, unchecked=layout.PLAYERS):
         @contextmanager
@@ -2694,15 +2748,15 @@ class WalkingProofTest(unittest.TestCase):
         with (patch.dict(sys.modules, {"websocket": fake}),
               patch.object(proof, "send_websocket_command_and_expect",
                            lambda _ws, _seen, line, expected, *_a, **_k: typed.append(line) or expected[0])):
-            player.enter("second-player", "secret")
+            player.enter(("second@playable-dev.invalid", "secret"))
         self.assertEqual([(row[0], row[1]) for row in seen], [
             ("POST", "/player-bootstrap"), ("GET", "/bootstrap/worlds"),
             ("GET", f"/bootstrap/worlds/{layout.WORLD_SLUG}/realms?tenantSlug=first-walk"), ("POST", "/connect-token")])
-        self.assertEqual({row[2] for row in seen}, {proof._ORIGIN})
+        self.assertEqual({row[2] for row in seen}, {proof.LOCAL_ORIGIN})
         self.assertEqual([row[3] for row in seen], [None, *["Bearer t0ken"] * 3])
         self.assertEqual(seen[3][4]["connectScopeId"], A)
         self.assertEqual(opened, [(f"ws://127.0.0.1:{server.server_port}/ws/game", {
-            "timeout": 30, "origin": proof._ORIGIN, "cookie": "Firemud-Connect-Token=once",
+            "timeout": 30, "origin": proof.LOCAL_ORIGIN, "cookie": "Firemud-Connect-Token=once",
             "subprotocols": ["firemud.play", seen[3][4]["requestId"]]})])
         self.assertEqual(typed, ["LOGIN", f"PLAY first-walk/{layout.WORLD_SLUG}"])
         self.assertNotRegex(json.dumps(player.log), "t0ken|once|secret")
