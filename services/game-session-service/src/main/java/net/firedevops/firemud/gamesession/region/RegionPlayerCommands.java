@@ -421,7 +421,7 @@ public final class RegionPlayerCommands {
           failure("EARLIER_STEP_FAILED", "You stopped because an earlier step failed.");
       case "EXPIRED_UNKNOWN" ->
           failure("EXPIRED_UNKNOWN", "Your earlier step could not be confirmed.");
-      default -> failure("MOVE_NOT_APPLIED", "You can't move that way right now.");
+      default -> failure("MOVE_NOT_APPLIED", "You can't move that way right now");
     };
   }
 

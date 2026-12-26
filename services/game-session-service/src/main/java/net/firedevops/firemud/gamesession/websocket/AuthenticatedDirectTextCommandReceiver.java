@@ -24,6 +24,7 @@ import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionS
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.UnknownWorldSelectorException;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
+import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
@@ -285,10 +286,23 @@ public final class AuthenticatedDirectTextCommandReceiver {
             }
             yield failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
           }
-          case LOOK ->
-              ordinary != null || connection.joinedOrdinary != null
-                  ? failure("FEATURE_UNAVAILABLE", "Canonical gameplay command owner unavailable")
-                  : lookInstalledFixture(connection, command);
+          case LOOK, MOVE -> {
+            // An admitted regional command was already routed to the original socket.
+            if (ordinary == null && connection.joinedOrdinary == null) {
+              yield command.type() == TextCommandType.LOOK
+                  ? lookInstalledFixture(connection, command)
+                  : failure("FEATURE_UNAVAILABLE", "Command unavailable");
+            }
+            if (command.type() == TextCommandType.LOOK && !command.args().isEmpty())
+              yield failure("INVALID_ARGUMENT", "Usage: LOOK");
+            if (command.type() == TextCommandType.MOVE
+                && (command.args().size() != 1 || command.directionalPayload().isEmpty()))
+              yield failure("INVALID_ARGUMENT", "Usage: MOVE <direction>");
+            if (connection.admittedOrdinary == null)
+              yield failure(
+                  "ADMISSION_UNAVAILABLE", "Complete PLAY before " + command.type().name());
+            yield failure("FEATURE_UNAVAILABLE", "Canonical gameplay command owner unavailable");
+          }
           case LOGOUT -> {
             if ((connection.ordinaryAttempt != null || connection.admittedOrdinary != null)
                 && !connection.endOrdinaryAdmission()) {

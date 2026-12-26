@@ -446,6 +446,14 @@ class AuthenticatedDirectTextCommandReceiverTest {
         .isEqualTo("Run JOIN <world> before PLAY <world>");
     verify(connection).withLogin(any());
     verify(connection).endCommand();
+    for (var input :
+        List.of(
+            new TextCommand(TextCommandType.LOOK, List.of(), "LOOK"),
+            new TextCommand(TextCommandType.MOVE, List.of("north"), "MOVE north"))) {
+      var refusal = receiver.receive(socket, input).commandResult();
+      assertThat(refusal.errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
+      assertThat(refusal.errorMessage()).isEqualTo("Complete PLAY before " + input.type().name());
+    }
     verifyNoInteractions(ordinary);
   }
 
