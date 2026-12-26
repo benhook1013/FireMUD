@@ -36,7 +36,7 @@ Exactly one environment, the playtest server that runs current `develop`, keeps 
 
 ADR 0185 otherwise stands. No legacy tables, compatibility readers or mappings are written for the playtest world, and a schema change may still replace a representation or edit an unmerged migration. When a new version can't take the existing data, the update refuses before changing anything, the installed version keeps running, and the owner decides between a new world and waiting. Nothing resets the playtest world automatically.
 
-Updates run only while nobody is connected. A failed update restores the previous data and version. An encrypted copy goes off the server every day.
+Updates wait until nobody is connected, for at most a day. A connection needs no sign-in, so a stranger could otherwise hold them up for ever. A failed update restores the previous data and version. An encrypted backup is taken every day and copied off the server.
 
 ## Alternatives Considered
 

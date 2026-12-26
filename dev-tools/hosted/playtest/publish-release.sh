@@ -70,3 +70,5 @@ elif ! grep -qiE 'not found|manifest unknown' "$work/error"; then
 fi
 docker buildx imagetools create --prefer-index=false --tag "$pointer" "$published"
 echo "publish-release: $pointer is now $HEAD_SHA"
+# The workflow signs this digest, and the server refuses a release without that signature.
+echo "digest=${published#*@}" >>"${GITHUB_OUTPUT:?}"

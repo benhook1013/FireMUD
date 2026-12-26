@@ -4,6 +4,7 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import socket
 import ssl
@@ -12,7 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
-from http.client import HTTPConnection
+from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -62,6 +63,9 @@ class Tick(unittest.TestCase):
         self.players, self.codes, self.calls = 0, {}, []
         self.remote, self.upload_works = {}, True
         self.secret = "first"
+        self.signed, self.built_from = True, None
+        # As in firemud-playtest-tick.service.
+        self.addCleanup(os.umask, os.umask(0o077))
         real = playtest.run
         patches = (mock.patch.object(playtest, "run", lambda command, **options: self.program(real, command, options)),
                    mock.patch.object(playtest.os, "chown"),
@@ -73,7 +77,7 @@ class Tick(unittest.TestCase):
         self.publish(self.commits[0])
         self.server.prepare(*self.server.fetch_release())
         self.server.adopt(self.commits[0])
-        self.server.save(certificate=self.certificate_digest(), backup="x", taken="x", takenTime=self.clock)
+        self.server.save(certificate=self.certificate_digest(), backup="20250101T000000Z", takenTime=self.clock)
         self.calls.clear()
 
     @staticmethod
@@ -101,7 +105,14 @@ class Tick(unittest.TestCase):
         elif name == "docker":
             if command[1] == "cp":
                 Path(command[-1]).write_text(self.published[command[-2].rsplit("/", 1)[1]], encoding="utf-8")
-            text = "container"
+            if command[1:3] == ["image", "inspect"]:
+                text = (f"{playtest.REGISTRY}/firemud-playable-release@{DIGEST}" if command[-1] == playtest.POINTER
+                        else self.built_from or json.loads(self.published["release.json"])["commit"])
+            else:
+                text = "container"
+        elif name == "gh":
+            playtest.require(self.signed and f"oci://{playtest.REGISTRY}/firemud-playable-release@{DIGEST}" in command,
+                             "gh failed (1)")
         elif name == "k3s":
             encoded = base64.b64encode(self.secret.encode()).decode()
             text = json.dumps({"data": {"tls.crt": encoded, "tls.key": encoded}})
@@ -161,7 +172,7 @@ class Tick(unittest.TestCase):
             self.clock += 12 * 3600
             self.server = self.new_server()
         self.assertNotIn(self.stop, self.calls)
-        with mock.patch.object(playtest.Server, "send_backup"):
+        with mock.patch.object(playtest.Server, "seal"):
             self.server.tick()
         self.assertEqual((self.commits[1],) * 2, self.installed())
 
@@ -175,7 +186,7 @@ class Tick(unittest.TestCase):
         self.publish(self.commits[2])
         self.clock += 25 * 3600
         self.calls.clear()
-        with mock.patch.object(playtest.Server, "send_backup"):
+        with mock.patch.object(playtest.Server, "seal"):
             self.server.tick()
         self.assertEqual([self.stop, f"tool backup {self.commits[0][:7]}", self.start], self.calls)
 
@@ -229,12 +240,42 @@ class Tick(unittest.TestCase):
                 self.server.tick()
         self.assertNotIn(self.stop, self.calls)
 
+    def test_refuses_a_release_that_is_not_signed_or_mixes_commits(self):
+        self.publish(self.commits[1])
+        for changes in ({"signed": False}, {"signed": True, "built_from": self.commits[0]}):
+            for name, value in changes.items():
+                setattr(self, name, value)
+            with self.assertRaises(playtest.Stopped):
+                self.server.tick()
+            self.assertFalse((self.server.releases / self.commits[1]).exists())
+        self.assertEqual([], self.calls)
+
+    def test_the_games_user_can_read_but_not_change_a_new_version(self):
+        self.publish(self.commits[2])
+        self.server.tick()
+        for top in (self.server.releases / self.commits[2], self.server.source):
+            for path in (top, *top.rglob("*")):
+                mode, needed = path.lstat().st_mode & 0o777, 0o555 if path.is_dir() else 0o444
+                self.assertEqual((needed, 0), (mode & needed, mode & 0o022), path)
+
+    def test_the_game_opens_only_when_nothing_was_cut_off(self):
+        with mock.patch.object(playtest.os, "execv") as opened, mock.patch.object(playtest.os, "chdir"):
+            for mark in ({"changing": "update"}, {"changing": None, "blocked": "needs-a-person"},
+                         {"blocked": None, "commit": self.commits[1]}):
+                self.server.save(**mark)
+                with self.assertRaises(playtest.Stopped):
+                    self.server.open()
+            opened.assert_not_called()
+            self.server.save(commit=self.commits[0])
+            self.server.open()
+            opened.assert_called_once()
+
     def test_hands_over_a_renewed_certificate_once_even_while_somebody_plays(self):
         self.secret, self.players = "second", 1
         self.server.tick()
         self.assertEqual(["systemctl try-reload-or-restart haproxy.service"], self.calls)
-        self.assertEqual("second\nsecond\n", (self.root / "telnet.pem").read_text(encoding="utf-8"))
-        self.assertEqual(0o600, (self.root / "telnet.pem").stat().st_mode & 0o777)
+        self.assertEqual("second\nsecond\n", (self.root / "entrance.pem").read_text(encoding="utf-8"))
+        self.assertEqual(0o600, (self.root / "entrance.pem").stat().st_mode & 0o777)
         self.calls.clear()
         self.server.tick()
         self.assertEqual([], self.calls)
@@ -253,20 +294,33 @@ class Tick(unittest.TestCase):
             with self.assertRaises(playtest.Stopped):
                 self.server.tick()
             self.assertEqual(1, self.calls.count(self.stop))
-            self.upload_works = True
-            kept = []
-            real = Path.unlink
-            with mock.patch.object(Path, "unlink", lambda path, **options: (
-                    kept.append(path.read_bytes()) if path.suffix == ".age" else None, real(path, **options))[1]):
+            sealed = list(self.server.backups.iterdir())
+            self.assertEqual([".age"], [path.suffix for path in sealed])
+            self.clock += 24 * 3600
+            with self.assertRaises(playtest.Stopped):
                 self.server.tick()
-            self.assertEqual(1, self.calls.count(self.stop))
-            plain = subprocess.run(["age", "--decrypt", "--identity", str(key)], input=kept[0],
+            self.assertEqual(2, self.calls.count(self.stop))
+            self.assertEqual(2, len(self.server.sealed()))
+            self.upload_works = True
+            self.server.tick()
+            self.assertEqual(2, self.calls.count(self.stop))
+            plain = subprocess.run(["age", "--decrypt", "--identity", str(key), str(sealed[0])],
                                    check=True, capture_output=True).stdout
             names = subprocess.run(["tar", "--list", "--zstd"], input=plain, check=True, capture_output=True).stdout
             self.assertIn(b"world.sql", names)
-            self.assertIn(b"playtest-release.json", names)
+            self.assertIn(b"release.json", names)
         self.assertIn("mine.txt", self.remote)
         self.assertEqual(15, len(self.remote))
+        self.assertLessEqual(set(self.server.sealed()), set(self.remote))
+        for number in range(playtest._KEEP_LOCAL + 2):
+            (self.server.backups / f"firemud-playtest-2025010{number}T000000Z.tar.age").touch()
+        (self.server.backups / "20250101T000000Z").mkdir()
+        (self.server.backups / "something-else").mkdir()
+        self.clock += 24 * 3600
+        with mock.patch.object(playtest.Server, "seal"):
+            self.server.tick()
+        self.assertEqual(playtest._KEEP_LOCAL, len(self.server.sealed()))
+        self.assertEqual({"something-else"}, {path.name for path in self.server.backups.iterdir() if path.is_dir()})
         self.assertIn(f"firemud-playtest-{self.server.state['backup']}.tar.age", self.remote)
 
     def test_a_failed_backup_opens_the_game_and_waits_an_hour(self):
@@ -320,18 +374,20 @@ class Entrance(unittest.TestCase):
         self.telnet_backend = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(self.telnet_backend.close)
         self.web, self.telnet = free_port(), free_port()
-        certificate = Path(self.folder.name) / "telnet.pem"
+        certificate = Path(self.folder.name) / "entrance.pem"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
                         "-days", "1", "-subj", "/CN=play.test", "-addext", "subjectAltName=DNS:play.test",
                         "-keyout", str(certificate), "-out", str(certificate)], check=True, capture_output=True)
         self.tls = ssl.create_default_context(cafile=certificate)
+        self.page_tls = ssl.create_default_context(cafile=certificate)
+        self.page_tls.check_hostname = False
         text = (SERVER / "haproxy.cfg").read_text(encoding="utf-8")
-        for old, new in (("10.42.0.1:18080 transparent", f"127.0.0.1:{self.web}"), (":32016", f"127.0.0.1:{self.telnet}"),
+        for old, new in ((":8443 ssl", f"127.0.0.1:{self.web} ssl"), (":32016", f"127.0.0.1:{self.telnet}"),
                          ("127.0.0.1:8080", f"127.0.0.1:{ports['game']}"), ("127.0.0.1:18081", f"127.0.0.1:{ports['page']}"),
-                         ("/var/lib/firemud-playtest/telnet.pem", str(certificate)),
+                         (" /var/lib/firemud-playtest/entrance.pem", f" {certificate}"),
                          ("127.0.0.1:2325", f"127.0.0.1:{self.telnet_backend.getsockname()[1]}"),
                          ("    user haproxy\n    group haproxy\n    chroot /var/lib/haproxy\n    log /dev/log local0\n", "")):
-            self.assertEqual(1, text.count(old), old)
+            self.assertEqual(2 if old.endswith(".pem") else 1, text.count(old), old)
             text = text.replace(old, new)
         config = Path(self.folder.name) / "haproxy.cfg"
         config.write_text(text, encoding="utf-8")
@@ -346,10 +402,10 @@ class Entrance(unittest.TestCase):
         self.fail("HAProxy didn't start")
 
     def ask(self, method, path, headers=None, body=None):
-        connection = HTTPConnection("127.0.0.1", self.web, timeout=5)
+        connection = HTTPSConnection("127.0.0.1", self.web, timeout=5, context=self.page_tls)
         try:
             connection.putrequest(method, path, skip_host=True)
-            sent = {"Host": "dev.preview.firedevops.net", **(headers or {})}
+            sent = {"Host": "dev.preview.firedevops.net:8443", "Cookie": "Firemud-Connect-Token=t", **(headers or {})}
             if body is not None:
                 sent.setdefault("Content-Length", str(len(body)))
             for item in sent.items():
@@ -399,11 +455,15 @@ class Entrance(unittest.TestCase):
         self.assertEqual({"x-forwarded-for", "x-forwarded-proto"},
                          {name for name in headers if name.startswith("x-") or name == "forwarded"})
 
-    def test_sign_ins_are_limited(self):
+    def test_sign_ins_and_game_connections_are_limited_separately(self):
         path = "/api/account/auth/player-bootstrap"
-        answers = [self.ask("POST", path, body=b"{}")[0] for _ in range(65)]
-        self.assertEqual(200, answers[0])
-        self.assertEqual(429, answers[-1])
+        for _ in range(12):
+            self.assertEqual(403, self.ask("GET", "/ws/game", {"Cookie": "other=t"})[0])
+        answers = [self.ask("POST", path, body=b"{}")[0] for _ in range(12)]
+        self.assertEqual([200] * 10 + [429] * 2, answers)
+        # Its own count, so that sign-ins can't use up the game connections or the other way round.
+        answers = [self.ask("GET", "/ws/game")[0] for _ in range(32)]
+        self.assertEqual([200] * 30 + [429] * 2, answers)
         self.assertEqual(200, self.ask("GET", "/play")[0])
 
     def connect(self):

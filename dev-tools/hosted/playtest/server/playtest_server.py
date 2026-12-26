@@ -25,6 +25,8 @@ REGISTRY = "ghcr.io/benhook1013"
 POINTER = f"{REGISTRY}/firemud-playable-release:develop"
 REPOSITORY = "https://github.com/benhook1013/FireMUD.git"
 SCHEMA = "firemud-playable-release/v1"
+SOURCE_LABEL = "net.firedevops.firemud.play.source"
+PUBLISHER = "github.com/benhook1013/FireMUD/.github/workflows/runtime-images.yml"
 TOOL = "dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py"
 NODE = "firemud-playable-dev-control-plane"
 GAME_UNIT, WEB_UNIT = "firemud-playtest.service", "firemud-playtest-web.service"
@@ -41,7 +43,9 @@ _FREE_BYTES = 8 * 1024 ** 3
 _BACKUP_SECONDS = 24 * 3600
 _RETRY_SECONDS = 3600
 _BUSY_SECONDS = 24 * 3600
-_KEEP_LOCAL, _KEEP_REMOTE = 1, 14
+_KEEP_LOCAL, _KEEP_REMOTE = 7, 14
+_STAMP = re.compile(r"\d{8}T\d{6}Z")
+_SEALED = re.compile(rf"firemud-playtest-({_STAMP.pattern})\.tar\.age")
 
 # What the install tool's exit codes mean for `update`.
 UPDATED, FIXABLE, NEEDS_NEW_WORLD, ROLLED_BACK = 0, 1, 10, 20
@@ -109,7 +113,7 @@ class Server:
         self.source = self.root / "source.git"
         self.current = self.root / "current"
         self.backups = self.root / "backups"
-        self.telnet_certificate = self.root / "telnet.pem"
+        self.telnet_certificate = self.root / "entrance.pem"
         self.public = self.root / "public"
         self.state_file = self.root / "state.json"
         self.now = now
@@ -172,10 +176,18 @@ class Server:
     # Releases
 
     def fetch_release(self):
-        """The newest published release, or None when it is already installed."""
+        """The newest published release. Its publisher is proven before anything in it is read."""
         run(["docker", "pull", "--quiet", POINTER], stdout=subprocess.DEVNULL)
+        exact = output(["docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", POINTER])
+        match = _IMAGE.fullmatch(exact)
+        require(match and match[1] == "firemud-playable-release", "The release image has no exact digest")
+        # Anyone who can write packages can move the tag, but only that workflow on develop can sign.
+        run(["gh", "attestation", "verify", f"oci://{exact}", "--repo", "benhook1013/FireMUD", "--bundle-from-oci",
+             "--signer-workflow", PUBLISHER, "--source-ref", "refs/heads/develop",
+             "--predicate-type", "https://slsa.dev/provenance/v1", "--deny-self-hosted-runners"],
+            stdout=subprocess.DEVNULL)
         with tempfile.TemporaryDirectory(dir=self.root) as work:
-            container = output(["docker", "create", POINTER, "none"])
+            container = output(["docker", "create", exact, "none"])
             try:
                 for name in ("release.json", "web-client"):
                     run(["docker", "cp", "--quiet", f"{container}:/{name}", Path(work) / name],
@@ -193,7 +205,9 @@ class Server:
         """Everything slow, while the game stays open."""
         commit = release["commit"]
         require(shutil.disk_usage(self.root).free > _FREE_BYTES, "Less than 8 GB of disk space is free")
-        run(["git", "-C", self.source, "fetch", "--quiet", "origin", "+refs/heads/develop:refs/heads/develop"])
+        # The game's user reads the checkout and its history. The timer's own mask would hide them.
+        readable = {"umask": 0o022}
+        run(["git", "-C", self.source, "fetch", "--quiet", "origin", "+refs/heads/develop:refs/heads/develop"], **readable)
         ancestor = run(["git", "-C", self.source, "merge-base", "--is-ancestor", commit, "refs/heads/develop"],
                        check=False, stderr=subprocess.DEVNULL)
         require(ancestor.returncode == 0, "The release's commit isn't on develop")
@@ -203,16 +217,17 @@ class Server:
             require(newer.returncode == 0, "The release is older than the installed version")
         for reference in (*release["images"].values(), web):
             run(["docker", "pull", "--quiet", reference], stdout=subprocess.DEVNULL)
+            source = output(["docker", "image", "inspect", "--format", f'{{{{index .Config.Labels "{SOURCE_LABEL}"}}}}', reference])
+            require(source == commit, "An image in the release was built from another commit")
         target = self.releases / commit
         if not (target / "release.json").exists():
             run(["git", "-C", self.source, "worktree", "remove", "--force", target / "checkout"],
                 check=False, stderr=subprocess.DEVNULL)
             shutil.rmtree(target, ignore_errors=True)
             run(["git", "-C", self.source, "worktree", "prune"])
-            target.mkdir(mode=0o755)
-            run(["git", "-C", self.source, "worktree", "add", "--quiet", "--detach", target / "checkout", commit])
-        elif (target / "release.json").read_text(encoding="utf-8") == text:
-            return target
+            target.mkdir()
+            target.chmod(0o755)
+            run(["git", "-C", self.source, "worktree", "add", "--quiet", "--detach", target / "checkout", commit], **readable)
         # Also when GitHub published the same commit again with rebuilt images.
         write_atomic(target / "web-client", web + "\n", 0o644)
         write_atomic(target / "release.json", text, 0o644)
@@ -294,7 +309,7 @@ class Server:
     # Certificate
 
     def renew_certificate(self):
-        """HAProxy ends Telnet's TLS. A reload keeps the open connections, so this never closes the game."""
+        """HAProxy ends the TLS. A reload keeps the open connections, so this never closes the game."""
         namespace, name = self.certificate.split("/")
         secret = json.loads(output(["k3s", "kubectl", "--namespace", namespace, "get", "secret", name,
                                     "--output", "json"]))["data"]
@@ -311,56 +326,63 @@ class Server:
     # Backups
 
     def back_up(self):
-        """Take one a day and send it away encrypted. A failed upload never closes the game again."""
-        taken = self.state.get("taken")
-        if not taken or taken == self.state.get("backup"):
-            due = max(self.state.get("takenTime", 0) + _BACKUP_SECONDS,
-                      self.state.get("backupTried", 0) + _RETRY_SECONDS)
-            if self.now() < due or self.playing():
-                return
-            taken = self.take_backup()
-        self.send_backup(taken)
+        """Take one a day, also while the uploads fail. A failed upload never closes the game again."""
+        due = max(self.state.get("takenTime", 0) + _BACKUP_SECONDS, self.state.get("backupTried", 0) + _RETRY_SECONDS)
+        if self.now() >= due and not self.playing():
+            self.take_backup()
+        self.send_backups()
+
+    def sealed(self):
+        return sorted(item.name for item in self.backups.iterdir() if _SEALED.fullmatch(item.name))
 
     def take_backup(self):
+        # What a cut-off run left unencrypted.
+        for left in self.backups.iterdir():
+            if _STAMP.fullmatch(left.name):
+                shutil.rmtree(left)
+        require(shutil.disk_usage(self.backups).free > _FREE_BYTES, "Less than 8 GB of disk space is free")
         stamp = self.stamp()
         folder = self.backups / stamp
         folder.mkdir(mode=0o700)
         os.chown(folder, self.uid, self.gid)
         self.save(changing="backup", backupTried=self.now())
         run(["systemctl", "stop", GAME_UNIT])
+        code = self.tool(self.current / "checkout", "backup", "--to", folder)
+        self.save(changing=None)
+        run(["systemctl", "start", GAME_UNIT])
         try:
-            code = self.tool(self.current / "checkout", "backup", "--to", folder)
+            require(code == 0, f"The backup ended with {code}")
+            self.seal(stamp)
         finally:
-            run(["systemctl", "start", GAME_UNIT])
-        if code != 0:
             shutil.rmtree(folder)
-            self.save(changing=None)
-            raise Stopped(f"The backup ended with {code}")
-        # Which version made it: a restore needs the same one.
-        shutil.copy(self.current / "release.json", folder / "playtest-release.json")
-        self.save(changing=None, taken=stamp, takenTime=self.now())
-        return stamp
+        self.save(takenTime=self.now())
+        for old in self.sealed()[:-_KEEP_LOCAL]:
+            (self.backups / old).unlink()
 
-    def send_backup(self, stamp):
-        name = f"firemud-playtest-{stamp}.tar.age"
-        sealed = self.backups / name
-        tar = subprocess.Popen(["tar", "--create", "--zstd", "--directory", str(self.backups), stamp],
-                               stdout=subprocess.PIPE)
-        age = subprocess.run(["age", "--recipient", self.recipient, "--output", str(sealed)], stdin=tar.stdout, check=False)
+    def seal(self, stamp):
+        """Encrypt it for a key that this server doesn't have, together with the version that a restore needs."""
+        partial = self.backups / "unfinished"
+        partial.unlink(missing_ok=True)
+        tar = subprocess.Popen(["tar", "--create", "--zstd", "--directory", str(self.backups), stamp,
+                                "--directory", str(self.current.resolve()), "release.json"], stdout=subprocess.PIPE)
+        age = subprocess.run(["age", "--recipient", self.recipient, "--output", str(partial)], stdin=tar.stdout, check=False)
         tar.stdout.close()
         require(tar.wait() == 0 and age.returncode == 0, "The backup could not be encrypted")
-        run(["rclone", "copyto", sealed, f"{self.remote}/{name}"])
-        listed = json.loads(output(["rclone", "lsjson", "--files-only", self.remote]))
-        remote = {item["Name"]: item["Size"] for item in listed}
-        require(remote.get(name) == sealed.stat().st_size, "The uploaded backup isn't complete")
-        sealed.unlink()
-        self.save(backup=stamp)
-        # Old ones go only after a newer one has arrived, and only files with this exact kind of name.
-        ours = re.compile(r"firemud-playtest-\d{8}T\d{6}Z\.tar\.age")
-        for old in sorted(filter(ours.fullmatch, remote))[:-_KEEP_REMOTE]:
-            run(["rclone", "deletefile", f"{self.remote}/{old}"])
-        for old in sorted(item for item in self.backups.iterdir() if item.is_dir())[:-_KEEP_LOCAL]:
-            shutil.rmtree(old)
+        partial.chmod(0o600)
+        os.replace(partial, self.backups / f"firemud-playtest-{stamp}.tar.age")
+
+    def send_backups(self):
+        waiting = [name for name in self.sealed() if _SEALED.fullmatch(name)[1] > self.state.get("backup", "")]
+        for name in waiting:
+            sealed = self.backups / name
+            run(["rclone", "copyto", sealed, f"{self.remote}/{name}"])
+            listed = json.loads(output(["rclone", "lsjson", "--files-only", self.remote]))
+            remote = {item["Name"]: item["Size"] for item in listed}
+            require(remote.get(name) == sealed.stat().st_size, "The uploaded backup isn't complete")
+            self.save(backup=_SEALED.fullmatch(name)[1])
+            # Old ones go only after a newer one has arrived, and only files with this exact kind of name.
+            for old in sorted(filter(_SEALED.fullmatch, remote))[:-_KEEP_REMOTE]:
+                run(["rclone", "deletefile", f"{self.remote}/{old}"])
 
     def stamp(self):
         return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(self.now()))
@@ -396,6 +418,9 @@ class Server:
 
     def open(self):
         """The game's service. After a restart of the box or of Docker every process is new, and has to register."""
+        # systemd tries again every half minute, so the game opens by itself after `retry`.
+        require(not self.state.get("changing") and not self.state.get("blocked"), "The game stays closed for a person")
+        require(self.current.resolve().name == self.state.get("commit"), "The installed version isn't certain")
         checkout = self.current.resolve() / "checkout"
         command = [self.python, str(checkout / TOOL)]
         folder = ["--folder", str(self.folder)]
