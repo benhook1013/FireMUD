@@ -192,6 +192,21 @@ class RegionalPlanningTest {
   }
 
   @Test
+  void oneActorsUnreadableItemsRefuseOnlyTheirOwnCommand() {
+    var facts =
+        ItemFacts.newBuilder().setCommandId(GET_LAMP.getCommandId()).setUnreadable(true).build();
+    var planner =
+        parallel((query, limit) ->
+            completedFuture(
+                ReadItemFactsResponse.newBuilder().setTurn(TURN).addFacts(facts).build()));
+    var plans = planner.plan(mixed()).getPlansList();
+    // Unlike ITEM_UNAVAILABLE, this doesn't hold back everyone else's items.
+    assertThat(plans.getFirst().getRefusalReason()).isEqualTo("ITEMS_UNREADABLE");
+    assertThat(plans.get(1).hasSpeech()).isTrue();
+    assertThat(plans.getLast()).isEqualTo(ROUTE);
+  }
+
+  @Test
   void unavailableItemReadDefersOnlyTheItemAndMismatchedFactsFailThePlan() {
     for (var status : List.of(Status.UNAVAILABLE, Status.DEADLINE_EXCEEDED)) {
       var planner =

@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.region;
 import com.google.protobuf.Empty;
 import io.grpc.Deadline;
 import io.grpc.Status;
+import io.micrometer.core.instrument.Metrics;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -188,6 +189,7 @@ final class RegionRun {
     private boolean published;
     private boolean running;
     private long nextAttempt;
+    private int failures;
 
     EntityReadiness(long now) {
       nextAttempt = now;
@@ -211,6 +213,16 @@ final class RegionRun {
 
     synchronized void ready() {
       published = true;
+    }
+
+    synchronized int failed() {
+      return ++failures;
+    }
+
+    synchronized int recovered() {
+      int ended = failures;
+      failures = 0;
+      return ended;
     }
 
     synchronized void unavailable(long retryAt) {
@@ -408,6 +420,19 @@ final class RegionRun {
     return entity.due(time);
   }
 
+  /** Report the first failure and then about once a minute. Never the message of a failure. */
+  private void itemsFailed(String reason) {
+    Metrics.counter("firemud.regions.items", "event", "not_ready").increment();
+    int attempt = entity.failed();
+    if (attempt % 60 == 1) {
+      LOG.warn(
+          "Region {} has no items yet: {} (attempt {})",
+          target.region().getRegionId(),
+          reason,
+          attempt);
+    }
+  }
+
   // This job never occupies the tick or lease renewal workers. A stale owner
   // cannot publish readiness, even if the RPC finished immediately before takeover.
   void installEntity(Executor executor) {
@@ -423,14 +448,28 @@ final class RegionRun {
                   .build();
           var reply = services.calls.settleItems(request, recoveryDeadline());
           if (reply.hasStaleOwner()) retire();
-          if (!reply.hasInstalledWithoutItems()) return;
+          if (!reply.hasInstalledWithoutItems()) {
+            if (!reply.hasStaleOwner()) itemsFailed("answer " + reply.getOutcomeCase());
+            return;
+          }
           entity.settled();
         }
         if (!permitted()) return;
         services.recovery.entityReady(owner);
         entity.ready();
+        int failures = entity.recovered();
+        if (failures > 0) {
+          LOG.info(
+              "Region {} has items after {} failed attempts",
+              target.region().getRegionId(),
+              failures);
+        }
       } catch (RuntimeException unavailable) {
         // Retry independently. Selection keeps blocked items behind their own time gate.
+        itemsFailed(
+            unavailable.getClass().getSimpleName()
+                + " "
+                + Status.fromThrowable(unavailable).getCode());
       } finally {
         entity.ended(now() + TimeUnit.SECONDS.toNanos(1));
       }

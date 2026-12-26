@@ -410,4 +410,88 @@ class RegionPlayerLookIntegrationTest {
                         .setRoomInstanceId("R-102")))
         .build();
   }
+
+  private long rowsRead() {
+    return db.fetchSingle(
+            """
+            SELECT coalesce(sum(seq_tup_read+idx_tup_fetch),0) FROM pg_stat_user_tables
+            WHERE schemaname=current_schema() AND relname IN ('gs_command_actor','gs_command_session')
+            """)
+        .get(0, Long.class);
+  }
+
+  /** People who logged out where they stood keep their place, but have no session row. */
+  @Test
+  void peopleWhoLoggedOutHereDoNotSlowLookOrSpeech() throws Exception {
+    db.execute("ALTER TABLE gs_command_actor SET (autovacuum_enabled=false)");
+    db.execute(
+        "UPDATE gs_command_actor SET display_name='Ash',room_instance_id=101,location_version=1,lifecycle_epoch=1");
+    when(client.look(any(), any())).thenAnswer(call -> answer(call.getArgument(0)));
+    var owner =
+        net.firedevops.firemud.common.command.RegionCommandExamples.TURN.getOwner().toBuilder()
+            .setRegion(LOOK.getFloor().getRegion())
+            .setRegionEpoch(1)
+            .build();
+    var p = LOOK.getPlayer();
+    var pick =
+        net.firedevops.firemud.gamelogic.v1.PlanMovesRequest.newBuilder()
+            .setTurn(
+                net.firedevops.firemud.common.command.RegionCommandExamples.TURN.toBuilder()
+                    .setOwner(owner))
+            .addMoves(
+                net.firedevops.firemud.common.command.RegionCommandExamples.GET_LAMP.toBuilder()
+                    .setPlayer(p)
+                    .setPlace(
+                        net.firedevops.firemud.common.command.RegionCommandExamples.GET_LAMP
+                            .getPlace()
+                            .toBuilder()
+                            .setRoomInstanceId(101)))
+            .build();
+    var cost = new long[3][2];
+    int[] gone = {0, 2000, 18000};
+    for (int i = 0; i < 3; i++) {
+      db.execute(
+          """
+          INSERT INTO gs_command_actor (tenant_id, game_instance_id, region_id, region_epoch, namespace_id,
+              actor_id, display_name, room_instance_id, location_version, lifecycle_epoch)
+          SELECT r.tenant_id, r.game_instance_id, r.region_id, r.region_epoch, ?, gen_random_uuid(),
+              'Gone' || n || '-' || ?, 101, 1, 1 FROM gs_command_region r CROSS JOIN generate_series(1,?) n
+          """,
+          UUID.fromString(p.getPlayableStateNamespaceId()),
+          i,
+          gone[i]);
+      settle();
+      long before = rowsRead();
+      long at = System.nanoTime();
+      assertThat(attempt(0)).isInstanceOf(View.class);
+      long look = (System.nanoTime() - at) / 1000;
+      settle();
+      cost[i][0] = rowsRead() - before;
+      before = rowsRead();
+      at = System.nanoTime();
+      assertThat(RegionAudience.forPlanning(db, pick)).hasSize(1);
+      long pickUs = (System.nanoTime() - at) / 1000;
+      settle();
+      cost[i][1] = rowsRead() - before;
+      System.out.println(
+          "CROWD +"
+              + gone[i]
+              + " LOOK rows="
+              + cost[i][0]
+              + " us="
+              + look
+              + " PICK rows="
+              + cost[i][1]
+              + " us="
+              + pickUs);
+    }
+    assertThat(cost[2][0]).isLessThan(cost[0][0] + 100);
+    assertThat(cost[2][1]).isLessThan(cost[0][1] + 100);
+  }
+
+  private void settle() throws Exception {
+    db.execute("SELECT pg_stat_force_next_flush()");
+    Thread.sleep(50);
+    db.execute("SELECT pg_stat_clear_snapshot()");
+  }
 }

@@ -190,7 +190,9 @@ public final class RegionPlayerLook {
                   WHERE ? AND o.tenant_id = a.tenant_id AND o.game_instance_id = a.game_instance_id
                     AND o.region_id = a.region_id AND o.region_epoch = a.region_epoch
                     AND o.room_instance_id = coalesce(a.room_instance_id, ?) AND o.actor_id <> a.actor_id
-                    AND o.display_name IS NOT NULL AND o.open_binding_generation = os.binding_generation
+                    AND o.display_name IS NOT NULL
+                    AND o.open_binding_generation IS NOT NULL
+                    AND o.open_binding_generation = os.binding_generation
                   ORDER BY o.actor_id LIMIT 20
                 ) here ON true
                 WHERE r.tenant_id = ? AND r.game_instance_id = ? AND r.region_id = ? AND r.region_epoch = ?

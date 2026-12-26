@@ -95,7 +95,7 @@ public final class RegionalText {
           case "TELL" -> observer ? " tells you" : " tell " + target;
           default -> observer ? " says" : " say";
         };
-    String text = SpeechPresentationNormalizer.normalize(singleLine(line.getText()));
+    String text = SpeechPresentationNormalizer.normalize(RegionalWords.speech(line.getText()));
     String away =
         !observer && line.getAway() && !line.getKind().equals("SAY")
             ? " " + target + " is away."
@@ -113,6 +113,7 @@ public final class RegionalText {
           "Which do you mean: "
               + join(choices.stream().map(RegionalWords::singleLine).toList(), "or")
               + "?";
+      case "OUT_OF_USE" -> "You can't use that any more.";
       case "NOT_PORTABLE" -> "That isn't something you can take.";
       case "NOT_ENOUGH" -> "There aren't that many.";
       case "ITEM_CHANGED" -> "Someone else got to it first.";
@@ -132,8 +133,8 @@ public final class RegionalText {
       case "TOO_LONG" -> "That's too long to say.";
       case "TOO_MANY_LISTENERS" -> "There are too many people here to be heard.";
       case "LOST_BEFORE_STAGING" -> "You didn't do that, because an earlier step failed.";
-      // Neither was ever sent to the service that keeps the items.
-      case "ITEM_UNAVAILABLE", "PLACE_UNCONFIRMED" -> UNAVAILABLE;
+      // None of these changed anything.
+      case "ITEM_UNAVAILABLE", "ITEMS_UNREADABLE", "PLACE_UNCONFIRMED" -> UNAVAILABLE;
       default -> UNKNOWN;
     };
   }

@@ -65,14 +65,22 @@ public final class ItemReads {
   static final String DETAILS =
       """
       SELECT i.*, k.name, k.plural, k.words, k.can_carry, k.holds, k.worn_where AS slot,
-             k.game_version_id
+             k.game_version_id, k.unusable
       FROM (
       """;
+
+  /** The holder's current game version defines an item. Its own version only keeps its name. */
   static final String KIND =
       """
       ) i CROSS JOIN LATERAL (
-          SELECT * FROM entity_item_kind k
-          WHERE k.tenant_id=i.tenant_id AND k.kind_id=i.kind_id LIMIT 1
+          SELECT d.*, false AS unusable FROM entity_item_kind d
+          WHERE d.tenant_id=i.tenant_id AND d.kind_id=i.kind_id
+            AND d.game_version_id=h.canonical_version_uuid AND d.stacks=i.stacks
+          UNION ALL
+          SELECT d.*, true FROM entity_item_kind d
+          WHERE d.tenant_id=i.tenant_id AND d.kind_id=i.kind_id
+            AND d.game_version_id=i.kind_version_id AND i.kind_version_id<>h.canonical_version_uuid
+          ORDER BY unusable LIMIT 1
       ) k
       """;
 
@@ -174,9 +182,6 @@ public final class ItemReads {
         ReadCarriedResponse.newBuilder().setProof(RegionLookEvidence.proof(read, applied, version));
     for (var row : rows) {
       if (row.get("item_id") == null) continue;
-      if (!row.get("canonical_version_uuid", UUID.class)
-          .equals(row.get("game_version_id", UUID.class)))
-        throw Status.FAILED_PRECONDITION.asRuntimeException();
       result.addItems(fact(row, holder));
     }
     return result.build();
@@ -205,6 +210,7 @@ public final class ItemReads {
         .setContainerId(Objects.toString(row.get("container_id"), ""))
         .setWornWhere(Objects.toString(row.get("worn_where"), ""))
         .setKind(kind(row))
+        .setUnusable(row.get("unusable", Boolean.class))
         .build();
   }
 }

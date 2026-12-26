@@ -321,15 +321,17 @@ class RegionItemsPostgresIntegrationTest {
     assertThat(facts.getFacts(0).getItemsList()).contains(first);
     assertThatThrownBy(() -> items.facts(query.toBuilder().addMoves(get.getMove()).build()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() ->
-            items.facts(
-                query.toBuilder()
-                    .setMoves(
-                        0,
-                        get.getMove().toBuilder()
-                            .setPlayer(ash.toBuilder().setAccountId(bryn.getAccountId())))
-                    .build()))
-        .isInstanceOf(StatusRuntimeException.class);
+    var impostor = ash.toBuilder().setAccountId(bryn.getAccountId());
+    assertThat(
+            items
+                .facts(
+                    query.toBuilder()
+                        .setMoves(0, get.getMove().toBuilder().setPlayer(impostor))
+                        .build())
+                .getFactsList())
+        .singleElement()
+        .satisfies(answer -> assertThat(answer.getUnreadable()).isTrue())
+        .satisfies(answer -> assertThat(answer.getItemsList()).isEmpty());
     ok(get);
     setup.install(tenant, instance, version, kinds, ground);
     assertThatThrownBy(
@@ -476,20 +478,22 @@ class RegionItemsPostgresIntegrationTest {
   void packedRoomReadsOnlyTheSelectedBagOnceForBothPlayers() {
     dsl.execute(
         """
-        INSERT INTO entity_item(tenant_id,item_id,kind_id,stacks,quantity,version,game_instance_id,room_instance_id)
-        SELECT ?,uuidv7(),?,false,1,1,?,10 FROM generate_series(1,100)
+        INSERT INTO entity_item(tenant_id,item_id,kind_id,kind_version_id,stacks,quantity,version,game_instance_id,room_instance_id)
+        SELECT ?,uuidv7(),?,?,false,1,1,?,10 FROM generate_series(1,100)
         """,
         tenant,
         UUID.fromString(large.getKindId()),
+        version,
         instance);
     assertThat(
             dsl.execute(
                 """
-                INSERT INTO entity_item(tenant_id,item_id,kind_id,stacks,quantity,version,container_id)
-                SELECT tenant_id,uuidv7(),?,false,1,1,item_id FROM entity_item CROSS JOIN generate_series(1,200)
+                INSERT INTO entity_item(tenant_id,item_id,kind_id,kind_version_id,stacks,quantity,version,container_id)
+                SELECT tenant_id,uuidv7(),?,?,false,1,1,item_id FROM entity_item CROSS JOIN generate_series(1,200)
                 WHERE tenant_id=? AND game_instance_id=? AND room_instance_id=10
                 """,
                 UUID.fromString(lamp.getKindId()),
+                version,
                 tenant,
                 instance))
         .isEqualTo(20000);
@@ -747,11 +751,12 @@ class RegionItemsPostgresIntegrationTest {
     // No ANALYZE. These worlds and items do not belong to any requested holder.
     dsl.execute(
         """
-        INSERT INTO entity_item(tenant_id,item_id,kind_id,stacks,quantity,version,game_instance_id,room_instance_id)
-        SELECT ?,uuidv7(),?,false,1,1,gen_random_uuid(),9 FROM generate_series(1,20000)
+        INSERT INTO entity_item(tenant_id,item_id,kind_id,kind_version_id,stacks,quantity,version,game_instance_id,room_instance_id)
+        SELECT ?,uuidv7(),?,?,false,1,1,gen_random_uuid(),9 FROM generate_series(1,20000)
         """,
         tenant,
-        UUID.fromString(lamp.getKindId()));
+        UUID.fromString(lamp.getKindId()),
+        version);
     dsl.execute(
         """
         INSERT INTO entity_item_region(tenant_id,game_instance_id,region_id,region_epoch,executor_fence,owner_count)
@@ -790,5 +795,113 @@ class RegionItemsPostgresIntegrationTest {
             + " ms");
     assertThat(rows).isPositive().isLessThan(500L + people.size() * 30L);
     return count.get();
+  }
+
+  /** A replacement world keeps the namespace, so what a character carries comes with them. */
+  private void brynCarriesAnItemFromTheNextVersion() {
+    var next = UUID.randomUUID();
+    var relic = kind("a next relic", "next relics", "relic").setGameVersionId(next.toString());
+    setup.install(
+        tenant, UUID.randomUUID(), next, List.of(relic.build()), List.of(put(relic.build(), 1)));
+    assertThat(
+            dsl.execute(
+                """
+                UPDATE entity_item SET game_instance_id=NULL,room_instance_id=NULL,namespace_id=?,character_id=?
+                WHERE tenant_id=? AND kind_id=?
+                """,
+                namespace,
+                UUID.fromString(bryn.getCharacterId()),
+                tenant,
+                UUID.fromString(relic.getKindId())))
+        .isOne();
+  }
+
+  @Test
+  void anItemFromAnotherVersionDoesNotStopSomeoneElsesPlan() {
+    brynCarriesAnItemFromTheNextVersion();
+    var request =
+        ReadItemFactsRequest.newBuilder()
+            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick))
+            .addMoves(move(ash, GET, find(ground(), lamp), 1).getMove())
+            .addMoves(move(bryn, GET, find(ground(), coins), 1).getMove())
+            .build();
+    assertThat(items.facts(request).getFactsCount()).isEqualTo(2);
+  }
+
+  @Test
+  void anItemFromAnotherVersionDoesNotStopSomeoneElsesChange() {
+    brynCarriesAnItemFromTheNextVersion();
+    var answers = apply(create(ash, coins, 1), create(bryn, coins, 1));
+    assertThat(answers).hasSize(2);
+  }
+
+  @Test
+  void theNextVersionCanKeepTheSameItemKinds() {
+    var next = UUID.randomUUID();
+    var same = lamp.toBuilder().setGameVersionId(next.toString()).build();
+    setup.install(tenant, UUID.randomUUID(), next, List.of(same), List.of(put(same, 1)));
+  }
+
+  @Test
+  void carriedThingsFollowTheirKindIntoTheNextVersionAndTheRestIsKeptUnused() {
+    ok(create(ash, lamp, 1), create(bryn, bag, 1));
+    ok(create(ash, cloak, 1));
+    ok(action(ash, WEAR, cloak, 1, find(carried(ash), cloak), null));
+    var next = UUID.randomUUID();
+    var world = UUID.randomUUID();
+    var renamed =
+        lamp.toBuilder().setGameVersionId(next.toString()).setName("a polished lamp").build();
+    var coin = coins.toBuilder().setGameVersionId(next.toString()).build();
+    setup.install(tenant, world, next, List.of(renamed, coin), List.of(put(coin, 3)));
+    var former = ash;
+    ash = ItemPlayers.assign(characters, tenant, world, next, realm, namespace, 1);
+    // The fixture makes a new character for each world. Hand over what the old one carried.
+    dsl.execute(
+        "UPDATE entity_item SET character_id=? WHERE character_id=?",
+        UUID.fromString(ash.getCharacterId()),
+        UUID.fromString(former.getCharacterId()));
+    owner =
+        owner.toBuilder()
+            .setRegion(owner.getRegion().toBuilder().setGameInstanceId(world.toString()))
+            .build();
+    install(owner);
+    tick = 0;
+    var before = carried(ash);
+    assertThat(before).hasSize(2);
+    var old = find(before, renamed);
+    assertThat(old.getUnusable()).isFalse();
+    var kept = find(before, cloak);
+    assertThat(kept.getUnusable()).isTrue();
+    refused(move(ash, DROP, kept, 1), "OUT_OF_USE");
+    ok(move(ash, REMOVE, kept, 1));
+    ok(move(ash, DROP, old, 1));
+    assertThat(find(ground(), renamed).getItemId()).isEqualTo(old.getItemId());
+    assertThat(carried(ash)).singleElement().matches(ItemFact::getUnusable);
+  }
+
+  @Test
+  void anActorWithoutRecordsIsRefusedAlone() {
+    var stranger = bryn.toBuilder().setCharacterId(UUID.randomUUID().toString()).build();
+    var request =
+        ReadItemFactsRequest.newBuilder()
+            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick))
+            .addMoves(move(stranger, GET, find(ground(), lamp), 1).getMove())
+            .addMoves(move(ash, GET, find(ground(), lamp), 1).getMove())
+            .build();
+    var facts = items.facts(request).getFactsList();
+    assertThat(facts.getFirst().getUnreadable()).isTrue();
+    assertThat(facts.getLast().getItemsCount()).isPositive();
+    var answers = apply(create(stranger, coins, 1), create(ash, coins, 1));
+    assertThat(answers.getFirst().getRefusedReason()).isEqualTo("ITEMS_UNREADABLE");
+    assertThat(answers.getLast().hasApplied()).isTrue();
+  }
+
+  @Test
+  void aKindCannotStartStacking() {
+    var next = UUID.randomUUID();
+    var heap = lamp.toBuilder().setGameVersionId(next.toString()).setStacks(true).build();
+    assertThatThrownBy(
+            () -> setup.install(tenant, UUID.randomUUID(), next, List.of(heap), List.of()))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 }

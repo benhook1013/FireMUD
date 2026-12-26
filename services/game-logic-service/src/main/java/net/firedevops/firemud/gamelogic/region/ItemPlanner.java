@@ -57,6 +57,10 @@ final class ItemPlanner {
               "MISSING_HERE",
               item -> item.getHolder() == CARRIED || item.getHolder() == GROUND);
       if (bag == null) return;
+      if (bag.getUnusable()) {
+        plan.setRefusalReason("OUT_OF_USE");
+        return;
+      }
       if (bag.getKind().getHolds() <= 0) {
         plan.setRefusalReason("NOT_CONTAINER");
         return;
@@ -114,6 +118,8 @@ final class ItemPlanner {
   }
 
   private static String refusal(Kind kind, ItemFact item, List<ItemFact> facts, int amount) {
+    if (kind == Kind.REMOVE) return "";
+    if (item.getUnusable()) return "OUT_OF_USE";
     var type = item.getKind();
     if (!type.getCanCarry()) return "NOT_PORTABLE";
     if (amount > item.getQuantity()) return "NOT_ENOUGH";

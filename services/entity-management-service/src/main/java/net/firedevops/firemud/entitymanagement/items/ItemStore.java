@@ -6,6 +6,7 @@ import static net.firedevops.firemud.entitymanagement.items.ItemHolder.inside;
 
 import io.grpc.Status;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -13,6 +14,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import net.firedevops.firemud.common.command.ItemBatchContract;
 import net.firedevops.firemud.common.command.MoveBatchContract;
@@ -36,7 +38,8 @@ final class ItemStore {
   private static final String HOLDERS =
       """
       SELECT h.n, f.*
-      FROM jsonb_to_recordset(?::jsonb) h(n integer,tenant uuid,ns uuid,actor uuid,world uuid,room bigint,container uuid)
+      FROM jsonb_to_recordset(?::jsonb) h(n integer,tenant uuid,canonical_version_uuid uuid,
+          ns uuid,actor uuid,world uuid,room bigint,container uuid)
       CROSS JOIN LATERAL (
       """
           + ItemReads.DETAILS
@@ -93,13 +96,19 @@ final class ItemStore {
             owner.getOwnerCount(),
             turn.getTickId())
         .isEmpty()) throw Status.FAILED_PRECONDITION.asRuntimeException();
-    var version = version(moves, false);
-    var roots = load(region.getTenantId(), roots(moves), version);
+    var known = version(moves, false);
+    var version = known.id();
+    var roots =
+        load(region.getTenantId(), roots(moves.stream().filter(known::has).toList()), version);
     var names = new ItemNames();
     var response = ReadItemFactsResponse.newBuilder().setTurn(turn);
     var readers = new LinkedHashMap<ItemHolder, List<ItemFacts.Builder>>();
     for (var move : moves) {
       var facts = response.addFactsBuilder().setCommandId(move.getCommandId());
+      if (!known.has(move)) {
+        facts.setUnreadable(true);
+        continue;
+      }
       facts.addAllItems(roots.get(carried(move)).values());
       facts.addAllItems(roots.get(ground(move)).values());
       if (move.getAction().getKind() != Kind.TAKE) continue;
@@ -145,21 +154,32 @@ final class ItemStore {
         names.toString());
   }
 
-  private String version(List<PickedMove> moves, boolean write) {
+  /** The world's game version and the actors whose records agree with it. */
+  private record Version(String id, Set<String> actors) {
+    boolean has(PickedMove move) {
+      return actors.contains(move.getPlayer().getCharacterId());
+    }
+  }
+
+  /** One actor's missing or contradictory record never decides for the others. */
+  private Version version(List<PickedMove> moves, boolean write) {
     var players = JsonNodeFactory.instance.arrayNode();
     for (var move : moves) ItemReads.player(players.addObject(), move.getPlayer());
     var rows =
         dsl.fetch(
-            "SELECT a.canonical_version_uuid "
+            "SELECT q.actor,a.canonical_version_uuid "
                 + (write ? ItemReads.LOCK_PLAYERS : ItemReads.PLAYERS),
             players.toString());
-    if (rows.size() != moves.size()) throw Status.FAILED_PRECONDITION.asRuntimeException();
-    var version = rows.getFirst().get(0, String.class);
+    var actors = new TreeMap<String, Set<String>>();
     for (var row : rows) {
-      if (!version.equals(row.get(0, String.class)))
-        throw Status.FAILED_PRECONDITION.asRuntimeException();
+      actors
+          .computeIfAbsent(row.get(1, String.class), key -> new HashSet<>())
+          .add(row.get(0, String.class));
     }
-    return version;
+    return actors.entrySet().stream()
+        .max(Comparator.comparingInt(entry -> entry.getValue().size()))
+        .map(entry -> new Version(entry.getKey(), entry.getValue()))
+        .orElseGet(() -> new Version("", Set.of()));
   }
 
   private Map<ItemHolder, Map<String, ItemFact>> load(
@@ -169,7 +189,12 @@ final class ItemStore {
     var result = new HashMap<ItemHolder, Map<String, ItemFact>>();
     for (var key : keys) {
       int n = request.size();
-      key.put(request.addObject().put("n", n).put("tenant", tenant));
+      key.put(
+          request
+              .addObject()
+              .put("n", n)
+              .put("tenant", tenant)
+              .put("canonical_version_uuid", version));
       result.put(key, new LinkedHashMap<>());
     }
     if (!keys.isEmpty()) {
@@ -177,9 +202,8 @@ final class ItemStore {
         var key = keys.get(row.get("n", Integer.class));
         var item = ItemReads.fact(row, key.type());
         var current = result.get(key);
-        if (!version.equals(item.getKind().getGameVersionId())
-            || current.size() >= 200
-            || current.put(item.getItemId(), item) != null)
+        // The configured limits keep every holder under this bound.
+        if (current.size() >= 200 || current.put(item.getItemId(), item) != null)
           throw Status.FAILED_PRECONDITION.asRuntimeException();
       }
     }
@@ -189,6 +213,7 @@ final class ItemStore {
   ItemBatchAnswers apply(ItemBatch batch) {
     var tenant = batch.getTurn().getOwner().getRegion().getTenantId();
     var moves = batch.getMembersList().stream().map(SealedItem::getMove).toList();
+    // Take every lock before reading, as an unreadable actor is only known afterwards.
     var keys = roots(moves);
     var awards = new HashSet<String>();
     for (var member : batch.getMembersList()) {
@@ -197,10 +222,14 @@ final class ItemStore {
       if (member.getMove().getAction().getKind() == Kind.CREATE) awards.add(plan.getKindId());
     }
     lock(tenant, keys);
-    var version = version(moves, true);
-    var items = load(tenant, keys, version);
+    var known = version(moves, true);
+    var version = known.id();
+    Map<ItemHolder, Map<String, ItemFact>> items =
+        known.actors().isEmpty() ? new HashMap<>() : load(tenant, keys, version);
+    if (known.actors().isEmpty()) awards.clear();
     var changes =
-        new ItemChanges(items, kinds(dsl, tenant, version, awards), carryLimit, groundLimit);
+        new ItemChanges(
+            items, kinds(dsl, tenant, version, awards), known::has, carryLimit, groundLimit);
     var result = changes.apply(batch);
     changes.persist(this, batch);
     return result;
@@ -243,15 +272,16 @@ final class ItemStore {
     int changed =
         dsl.execute(
             """
-            INSERT INTO entity_item (tenant_id,item_id,kind_id,stacks,quantity,version,
+            INSERT INTO entity_item (tenant_id,item_id,kind_id,kind_version_id,stacks,quantity,version,
               namespace_id,character_id,game_instance_id,room_instance_id,container_id,worn_where)
-            SELECT ?,id,kind,stacks,qty,version,ns,actor,world,room,container,slot
-            FROM jsonb_to_recordset(?::jsonb) AS w(id uuid,kind uuid,stacks boolean,qty int,version bigint,
+            SELECT ?,id,kind,defined,stacks,qty,version,ns,actor,world,room,container,slot
+            FROM jsonb_to_recordset(?::jsonb) AS w(id uuid,kind uuid,defined uuid,stacks boolean,qty int,version bigint,
               ns uuid,actor uuid,world uuid,room bigint,container uuid,slot text)
             ON CONFLICT (tenant_id,item_id) DO UPDATE SET quantity=excluded.quantity,version=excluded.version,
               namespace_id=excluded.namespace_id,character_id=excluded.character_id,
               game_instance_id=excluded.game_instance_id,room_instance_id=excluded.room_instance_id,
-              container_id=excluded.container_id,worn_where=excluded.worn_where
+              container_id=excluded.container_id,worn_where=excluded.worn_where,
+              kind_version_id=excluded.kind_version_id
             WHERE entity_item.version<excluded.version AND entity_item.kind_id=excluded.kind_id
             """,
             tenant,

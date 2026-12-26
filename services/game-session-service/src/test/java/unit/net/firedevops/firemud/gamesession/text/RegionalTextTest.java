@@ -73,6 +73,8 @@ class RegionalTextTest {
         "TOO_MANY_LISTENERS|There are too many people here to be heard.",
         "NEVER|That may not have happened. Check before you try again.",
         "LOST_BEFORE_STAGING|You didn't do that, because an earlier step failed.",
+        "ITEMS_UNREADABLE|You can't do that right now.",
+        "OUT_OF_USE|You can't use that any more.",
         "ITEM_UNAVAILABLE|You can't do that right now."
       })
   void onlyTheActorSeesRefusals(String code, String expected) {
@@ -118,8 +120,8 @@ class RegionalTextTest {
             .setActor("Ash\r\nYou say")
             .setText("hello\u001b\u2028\u202eBryn?")
             .setObserver(true);
-    assertThat(render(line.build())).isEqualTo("Someone whispers to you, \"Hello   Bryn?\"");
+    assertThat(render(line.build())).isEqualTo("Someone whispers to you, \"Hello Bryn?\"");
     assertThat(render(line.setObserver(false).setTarget("Bryn\u001b").setAway(true).build()))
-        .isEqualTo("You whisper to Someone, \"Hello   Bryn?\" Someone is away.");
+        .isEqualTo("You whisper to Someone, \"Hello Bryn?\" Someone is away.");
   }
 }

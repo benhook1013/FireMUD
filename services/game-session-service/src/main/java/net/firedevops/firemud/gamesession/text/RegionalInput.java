@@ -4,6 +4,7 @@ import static net.firedevops.firemud.common.command.RegionalWords.singleLine;
 import static net.firedevops.firemud.common.command.RegionalWords.words;
 
 import java.util.List;
+import net.firedevops.firemud.common.command.RegionalWords;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.v1.PlayerAction;
 import net.firedevops.firemud.gamesession.v1.PlayerAction.Kind;
@@ -31,7 +32,7 @@ final class RegionalInput {
       if (target.isEmpty() || !target.equals(args.getFirst())) throw invalid(kind.name() + "_WHAT");
       action.setTarget(target);
     }
-    String text = singleLine(String.join(" ", args.subList(start, args.size())));
+    String text = RegionalWords.speech(String.join(" ", args.subList(start, args.size())));
     if (text.isBlank()) throw invalid(kind.name() + "_WHAT");
     if (text.codePointCount(0, text.length()) > 512) throw invalid("TOO_LONG");
     return action.setText(text).build();

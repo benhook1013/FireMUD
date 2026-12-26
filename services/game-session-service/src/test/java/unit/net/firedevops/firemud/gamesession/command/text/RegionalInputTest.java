@@ -71,7 +71,7 @@ class RegionalInputTest {
   @Test
   void speechIsOneLineBeforeSavingAndLengthIsMeasuredInCodePoints() {
     assertThat(parse("SAY\thello\r\nBryn\u001b\u0085\u2028\u2029\u202e!").getText())
-        .isEqualTo("hello  Bryn     !");
+        .isEqualTo("hello Bryn !");
     assertThat(parse("WHISPER\tBryn\tHello").getTarget()).isEqualTo("Bryn");
     String letters = new String(Character.toChars(0x10400)).repeat(512);
     assertThat(parse("TELL Bryn " + letters).getText()).isEqualTo(letters);
@@ -81,5 +81,26 @@ class RegionalInputTest {
           .hasMessage("That's too long to say.");
     }
     assertThatThrownBy(() -> parse("SAY \u202e\u2028")).hasMessage("Say what?");
+  }
+
+  private String heard(String line) {
+    return RegionalText.render(
+        net.firedevops.firemud.gamesession.v1.RegionalLine.newBuilder()
+            .setKind("SAY")
+            .setObserver(true)
+            .setActor("Ash")
+            .setText(parse(line).getText())
+            .build());
+  }
+
+  @Test
+  void paddingCannotPushAFakeLineToTheLeftEdge() {
+    var line = heard("SAY hi" + " ".repeat(68) + "Bryn drops a brass lamp.");
+    assertThat(line).doesNotContain("    ");
+  }
+
+  @Test
+  void aQuoteCannotEndTheSpeechAndStartAnotherSpeaker() {
+    assertThat(heard("SAY hi.\" Bryn says, \"I quit")).doesNotContain("\" Bryn says, \"");
   }
 }

@@ -556,6 +556,17 @@ class RegionPlayerCommandsTest {
   }
 
   @Test
+  void aSixthLineAtOnceHasToWait() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var say = new TextCommand(TextCommandType.SAY, List.of("hello"), "say hello");
+    for (int i = 0; i < 6; i++) assertThat(player.receive(say, replies::add)).isTrue();
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("You're talking too fast.");
+    assertThat(player.receive(step("north"), replies::add)).isTrue();
+    for (int i = 1; i <= 6; i++) assertThat(take().command().getSessionSequence()).isEqualTo(i);
+    assertThat(replies).isEmpty();
+  }
+
+  @Test
   void aFailedAwayMarkIsAnsweredAndNeverHoldsUpTheNextCommand() throws Exception {
     var player = open(FIRST_SOCKET, this::save);
     var afk = new TextCommand(TextCommandType.AFK, List.of(), "afk");

@@ -44,6 +44,7 @@ final class RegionAudience {
       ) s
       where a.tenant_id=?::uuid and a.game_instance_id=?::uuid
         and a.display_name is not null and a.room_instance_id is not null
+        and a.open_binding_generation is not null
         and a.open_binding_generation=s.binding_generation
       """;
 

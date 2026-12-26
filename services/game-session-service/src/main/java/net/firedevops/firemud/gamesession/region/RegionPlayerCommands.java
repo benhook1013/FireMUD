@@ -75,6 +75,8 @@ public final class RegionPlayerCommands {
       Runnable reportWait,
       Deadline slowAt) {}
 
+  private static final int SPEECH_LINES = 5;
+  private static final long SPEECH_INTERVAL_NS = TimeUnit.SECONDS.toNanos(1);
   private static final int MAX_OUTSTANDING = 32;
   private static final int SLOW_SECONDS = 3;
   private final Binding binding;
@@ -104,6 +106,8 @@ public final class RegionPlayerCommands {
   private Answer observer;
   private BooleanSupplier backedUp = () -> false;
   private volatile boolean away;
+  // When the speech allowance is full again. Each line moves it on by one interval.
+  private long speechFull = System.nanoTime();
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -136,6 +140,21 @@ public final class RegionPlayerCommands {
       return false;
     }
     away = value;
+    return true;
+  }
+
+  private static boolean isSpeech(TextCommandType type) {
+    return type == TextCommandType.SAY
+        || type == TextCommandType.WHISPER
+        || type == TextCommandType.TELL;
+  }
+
+  /** Five lines at once, then one a second. */
+  private boolean maySpeak() {
+    long now = System.nanoTime();
+    long full = speechFull - now < 0 ? now : speechFull;
+    if (full - now > (SPEECH_LINES - 1) * SPEECH_INTERVAL_NS) return false;
+    speechFull = full + SPEECH_INTERVAL_NS;
     return true;
   }
 
@@ -249,6 +268,9 @@ public final class RegionPlayerCommands {
                         + (action == null ? "steps" : "commands")
                         + " waiting. Try again shortly."));
           }
+          if (isSpeech(command.type()) && !maySpeak())
+            return immediate(
+                reply, failure("BUSY", "You're talking too fast. Wait a moment and try again."));
           // Snapshot both values at typing time. A retry can update only the destination.
           var step =
               step(

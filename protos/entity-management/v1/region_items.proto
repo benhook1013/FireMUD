@@ -43,6 +43,9 @@ message ItemFact {
   Holder holder = 5;
   string container_id = 6;
   string worn_where = 7;
+  // Carried from an earlier game version, and the current one has no such kind. The holder keeps
+  // it and can take it off, nothing more.
+  bool unusable = 8;
 }
 
 message ReadItemFactsRequest {
@@ -54,6 +57,8 @@ message ReadItemFactsRequest {
 message ItemFacts {
   string command_id = 1;
   repeated ItemFact items = 2;
+  // This actor's records can't be read. Refuse only this command.
+  bool unreadable = 3;
 }
 
 message ReadItemFactsResponse {

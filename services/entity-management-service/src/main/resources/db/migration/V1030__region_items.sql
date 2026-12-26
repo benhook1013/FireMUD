@@ -19,6 +19,7 @@ CREATE TABLE entity_item_region (
     CHECK (latest_batch_id <> settled_batch_id OR latest_answers = settled_answers)
 );
 
+-- The kind ID stays the same across game versions. Each version has its own definition.
 CREATE TABLE entity_item_kind (
     tenant_id UUID NOT NULL,
     kind_id UUID NOT NULL,
@@ -30,8 +31,8 @@ CREATE TABLE entity_item_kind (
     can_carry BOOLEAN NOT NULL,
     holds INTEGER NOT NULL CHECK (holds BETWEEN 0 AND 200),
     worn_where TEXT CHECK (length(worn_where) > 0),
-    PRIMARY KEY (tenant_id, kind_id),
-    UNIQUE (tenant_id, kind_id, stacks),
+    PRIMARY KEY (tenant_id, kind_id, game_version_id),
+    UNIQUE (tenant_id, kind_id, game_version_id, stacks),
     CHECK (NOT stacks OR (holds = 0 AND worn_where IS NULL))
 );
 
@@ -39,6 +40,8 @@ CREATE TABLE entity_item (
     tenant_id UUID NOT NULL,
     item_id UUID NOT NULL CHECK (uuid_extract_version(item_id) IS NOT DISTINCT FROM 7),
     kind_id UUID NOT NULL,
+    -- The definition it last changed under. Reads prefer the player's current version.
+    kind_version_id UUID NOT NULL,
     stacks BOOLEAN NOT NULL,
     quantity INTEGER NOT NULL CHECK (quantity > 0 AND (stacks OR quantity = 1)),
     version BIGINT NOT NULL CHECK (version >= 0),
@@ -49,7 +52,8 @@ CREATE TABLE entity_item (
     room_instance_id BIGINT CHECK (room_instance_id > 0),
     container_id UUID,
     PRIMARY KEY (tenant_id, item_id),
-    FOREIGN KEY (tenant_id, kind_id, stacks) REFERENCES entity_item_kind(tenant_id, kind_id, stacks),
+    FOREIGN KEY (tenant_id, kind_id, kind_version_id, stacks)
+        REFERENCES entity_item_kind(tenant_id, kind_id, game_version_id, stacks),
     FOREIGN KEY (tenant_id, container_id) REFERENCES entity_item(tenant_id, item_id),
     CHECK ((namespace_id IS NULL) = (character_id IS NULL)),
     CHECK ((game_instance_id IS NULL) = (room_instance_id IS NULL)),

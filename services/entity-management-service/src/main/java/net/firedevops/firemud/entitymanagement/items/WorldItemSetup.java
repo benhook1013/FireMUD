@@ -121,6 +121,15 @@ public final class WorldItemSetup {
             .isEmpty()) throw new IllegalArgumentException("Different setup for this instance");
         return;
       }
+      if (dsl.fetchOptional(
+              """
+              SELECT 1 FROM jsonb_to_recordset(?::jsonb) AS n(id uuid,stacks boolean)
+              JOIN entity_item_kind k ON k.tenant_id=? AND k.kind_id=n.id AND k.stacks<>n.stacks LIMIT 1
+              """,
+              definitions.toString(),
+              tenant)
+          .isPresent())
+        throw new IllegalArgumentException("An item kind can't start or stop stacking");
       dsl.execute(
           """
           INSERT INTO entity_item_kind (tenant_id,kind_id,game_version_id,name,plural,words,stacks,can_carry,holds,worn_where)
@@ -136,12 +145,13 @@ public final class WorldItemSetup {
       int inserted =
           dsl.execute(
               """
-              INSERT INTO entity_item(tenant_id,item_id,kind_id,stacks,quantity,version,game_instance_id,room_instance_id)
-              SELECT ?,uuidv7(),kind,stacks,CASE WHEN stacks THEN qty ELSE 1 END,1,?,room
+              INSERT INTO entity_item(tenant_id,item_id,kind_id,kind_version_id,stacks,quantity,version,game_instance_id,room_instance_id)
+              SELECT ?,uuidv7(),kind,?,stacks,CASE WHEN stacks THEN qty ELSE 1 END,1,?,room
               FROM jsonb_to_recordset(?::jsonb) AS p(room bigint,kind uuid,stacks boolean,qty int)
               CROSS JOIN LATERAL generate_series(1,CASE WHEN p.stacks THEN 1 ELSE p.qty END)
               """,
               tenant,
+              version,
               instance,
               placements.toString());
       if (inserted != expected) throw new IllegalStateException("Incomplete starting inventory");

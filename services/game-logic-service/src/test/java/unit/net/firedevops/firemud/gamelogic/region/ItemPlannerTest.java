@@ -175,4 +175,29 @@ class ItemPlannerTest {
     assertThat(plan(action(Kind.PUT, "cloak").setContainer("bag"), worn, BAG).getRefusalReason())
         .isEqualTo("WORN");
   }
+
+  @Test
+  void theWholeNameChoosesBetweenABrassLampAndABrassLampStand() {
+    var stand = item(9, "a brass lamp stand", "brass lamp stands").build();
+    assertThat(plan(action(Kind.GET, "brass lamp"), LAMP, stand).getItem())
+        .isEqualTo(PICKUP.getItem());
+  }
+
+  @Test
+  void aSpareCloakCanBeDroppedWhileTheOlderOneIsWorn() {
+    var worn = CLOAK.toBuilder().setWornWhere("body").build();
+    var spare = CLOAK.toBuilder().setItemId(id(5)).build();
+    assertThat(plan(action(Kind.DROP, "cloak"), worn, spare).getItem().getItemId())
+        .isEqualTo(id(5));
+  }
+
+  @Test
+  void anItemThisVersionNoLongerHasCanOnlyBeTakenOff() {
+    var worn = CLOAK.toBuilder().setWornWhere("back").setUnusable(true).build();
+    var bag = BAG.toBuilder().setUnusable(true).build();
+    assertThat(plan(action(Kind.REMOVE, "cloak"), worn).hasItem()).isTrue();
+    assertThat(plan(action(Kind.DROP, "cloak"), worn).getRefusalReason()).isEqualTo("OUT_OF_USE");
+    assertThat(plan(action(Kind.TAKE, "coin").setContainer("bag"), bag).getRefusalReason())
+        .isEqualTo("OUT_OF_USE");
+  }
 }

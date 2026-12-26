@@ -18,12 +18,13 @@ ALTER TABLE gs_command_session ADD COLUMN away BOOLEAN NOT NULL DEFAULT FALSE;
 -- Put the actor key first so a room probe cannot scan every session in the world.
 CREATE INDEX gs_command_session_open ON gs_command_session
     (namespace_id,actor_id,tenant_id,game_instance_id) WHERE end_reason IS NULL;
+-- Characters who left keep their row and place. Only connected ones belong in these lookups.
 CREATE INDEX gs_command_room ON gs_command_actor
     (tenant_id,game_instance_id,region_id,region_epoch,room_instance_id,actor_id)
-    WHERE display_name IS NOT NULL;
+    WHERE open_binding_generation IS NOT NULL;
 CREATE INDEX gs_command_named ON gs_command_actor
     (tenant_id,game_instance_id,lower(display_name),actor_id)
-    WHERE display_name IS NOT NULL;
+    WHERE open_binding_generation IS NOT NULL;
 
 ALTER TABLE gs_command_batch
     ADD COLUMN entity_count INTEGER NOT NULL DEFAULT 0 CHECK (entity_count >= 0),

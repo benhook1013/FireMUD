@@ -9,6 +9,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Predicate;
 import net.firedevops.firemud.entitymanagement.v1.ItemAnswer;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatch;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
@@ -16,6 +17,7 @@ import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.entitymanagement.v1.SealedItem;
+import net.firedevops.firemud.gamesession.v1.PickedMove;
 import net.firedevops.firemud.gamesession.v1.PlayerAction.Kind;
 import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.JsonNodeFactory;
@@ -24,6 +26,7 @@ import tools.jackson.databind.node.JsonNodeFactory;
 final class ItemChanges {
   private final Map<ItemHolder, Map<String, ItemFact>> holders;
   private final Map<String, ItemKind> kinds;
+  private final Predicate<PickedMove> readable;
   private final int carryLimit;
   private final int groundLimit;
   private final Map<String, ItemHolder> touched = new LinkedHashMap<>();
@@ -32,10 +35,12 @@ final class ItemChanges {
   ItemChanges(
       Map<ItemHolder, Map<String, ItemFact>> holders,
       Map<String, ItemKind> kinds,
+      Predicate<PickedMove> readable,
       int carryLimit,
       int groundLimit) {
     this.holders = holders;
     this.kinds = kinds;
+    this.readable = readable;
     this.carryLimit = carryLimit;
     this.groundLimit = groundLimit;
   }
@@ -77,6 +82,7 @@ final class ItemChanges {
 
   private String change(SealedItem member) {
     var move = member.getMove();
+    if (!readable.test(move)) return "ITEMS_UNREADABLE";
     var action = move.getAction().getKind();
     var plan = member.getMutation();
     var actor = carried(move);
@@ -102,22 +108,21 @@ final class ItemChanges {
         || !item.getKind().getKindId().equals(plan.getKindId())
         || (!item.getKind().getStacks() && item.getVersion() != plan.getExpectedVersion()))
       return "ITEM_CHANGED";
+    if (action == Kind.REMOVE) {
+      if (item.getWornWhere().isEmpty()) return "ITEM_CHANGED";
+      set(actor, item.toBuilder().clearWornWhere().setVersion(item.getVersion() + 1).build());
+      return null;
+    }
+    if (item.getUnusable()) return "OUT_OF_USE";
     var kind = item.getKind();
     if (!kind.getCanCarry()) return "NOT_PORTABLE";
     if (amount > item.getQuantity()) return "NOT_ENOUGH";
-    if (action == Kind.WEAR || action == Kind.REMOVE) {
+    if (action == Kind.WEAR) {
       String slot = kind.getWornWhere();
       if (slot.isEmpty() || kind.getStacks()) return "NOT_WEARABLE";
-      if (action == Kind.WEAR
-          && items(actor).values().stream().anyMatch(i -> slot.equals(i.getWornWhere())))
+      if (items(actor).values().stream().anyMatch(i -> slot.equals(i.getWornWhere())))
         return "SLOT_TAKEN";
-      if (action == Kind.REMOVE && !slot.equals(item.getWornWhere())) return "ITEM_CHANGED";
-      set(
-          actor,
-          item.toBuilder()
-              .setWornWhere(action == Kind.WEAR ? slot : "")
-              .setVersion(item.getVersion() + 1)
-              .build());
+      set(actor, item.toBuilder().setWornWhere(slot).setVersion(item.getVersion() + 1).build());
       return null;
     }
     if (!item.getWornWhere().isEmpty()) return "WORN";
@@ -128,6 +133,7 @@ final class ItemChanges {
       if (container == null
           || container.getVersion() != plan.getContainerVersion()
           || parent.type() != plan.getContainerHolder()) return "ITEM_CHANGED";
+      if (container.getUnusable()) return "OUT_OF_USE";
       int capacity = container.getKind().getHolds();
       if (capacity <= 0 || kind.getHolds() > 0) return "NOT_CONTAINER";
       if (action == Kind.PUT) limit = capacity;
@@ -223,6 +229,7 @@ final class ItemChanges {
                 .addObject()
                 .put("id", id)
                 .put("kind", item.getKind().getKindId())
+                .put("defined", item.getKind().getGameVersionId())
                 .put("stacks", item.getKind().getStacks())
                 .put("qty", item.getQuantity())
                 .put("version", item.getVersion());

@@ -161,6 +161,8 @@ public final class MovePlanner {
       if (!facts.getUnknownFields().asMap().isEmpty()
           || !facts.getCommandId().equals(request.getMoves(i).getCommandId()))
         throw Status.DATA_LOSS.asRuntimeException();
+      if (facts.getUnreadable() && facts.getItemsCount() > 0)
+        throw Status.DATA_LOSS.asRuntimeException();
       ItemPlanner.checkFacts(facts.getItemsList());
     }
     return response.getFactsList();
@@ -201,8 +203,11 @@ public final class MovePlanner {
       switch (kind) {
         case SAY, WHISPER, TELL -> SpeechPlanner.plan(plan, picked.getActorsList());
         default -> {
-          if (facts.hasNext()) planner.plan(plan, facts.next().getItemsList());
-          else plan.setRefusalReason("ITEM_UNAVAILABLE");
+          var known = facts.hasNext() ? facts.next() : null;
+          // Without any answer the region asks again. One unreadable actor holds up nobody else.
+          if (known == null) plan.setRefusalReason("ITEM_UNAVAILABLE");
+          else if (known.getUnreadable()) plan.setRefusalReason("ITEMS_UNREADABLE");
+          else planner.plan(plan, known.getItemsList());
         }
       }
     }
