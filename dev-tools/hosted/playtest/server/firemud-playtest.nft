@@ -1,0 +1,19 @@
+#!/usr/sbin/nft -f
+# Adds one table of its own and leaves the rules of Docker and k3s alone.
+table inet firemud_playtest
+delete table inet firemud_playtest
+table inet firemud_playtest {
+    chain input {
+        type filter hook input priority filter; policy accept;
+        # Until the opening, only this server itself reaches the entrance. Delete this line to open it.
+        iifname != "lo" tcp dport { 8443, 32016 } drop
+        # Nothing in Docker, the game's node included, has business with this server's own k3s.
+        iifname "docker0" tcp dport 6443 drop
+        iifname "br-*" tcp dport 6443 drop
+    }
+    chain output {
+        type filter hook output priority filter; policy accept;
+        # The game believes what these ports say about a player's address, so no other user may use them.
+        oifname "lo" ip daddr 127.0.0.1 tcp dport { 2323, 2325, 8080 } meta skuid != { root, haproxy, firemud } reject with tcp reset
+    }
+}

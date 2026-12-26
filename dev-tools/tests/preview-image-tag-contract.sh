@@ -155,11 +155,12 @@ for job_id, job in runtime["jobs"].items():
     if job.get("permissions", {}).get("packages") != "write":
         continue
     condition = job.get("if", "")
+    # The playtest server follows develop only, so its release needs no main branch.
+    branches = ("develop",) if job_id == "publish-playable-release" else ("main", "develop")
     for required in (
         "github.event_name != 'pull_request'",
         "github.event_name != 'repository_dispatch'",
-        "needs.image-meta.outputs.head_branch == 'main'",
-        "needs.image-meta.outputs.head_branch == 'develop'",
+        *(f"needs.image-meta.outputs.head_branch == '{branch}'" for branch in branches),
     ):
         if required not in condition:
             raise SystemExit(f"registry writer {job_id} is missing protected publication guard: {required}")
