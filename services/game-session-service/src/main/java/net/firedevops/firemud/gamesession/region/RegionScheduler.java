@@ -8,6 +8,8 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -37,6 +39,8 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
   private final ScheduledExecutorService discovery =
       Executors.newSingleThreadScheduledExecutor(
           Thread.ofPlatform().daemon().name("region-discovery").factory());
+  private final Map<Address, TeardownRetry> teardownRetries = new ConcurrentHashMap<>();
+  private final TeardownLog teardownLog = new TeardownLog();
   private final ExecutorService endings =
       Executors.newFixedThreadPool(4, Thread.ofVirtual().name("region-end-", 0).factory());
   private final ScheduledExecutorService teardown =
@@ -164,25 +168,67 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
     }
   }
 
+  private record TeardownRetry(int seconds, long due) {}
+
   void drain() {
     try {
-      var tasks = new ArrayList<java.util.concurrent.Callable<Void>>();
-      for (var address : services.recovery().drained()) {
-        tasks.add(() -> {
+      var drained = services.recovery().drained();
+      // A complete scan also retires retry state for work confirmed by another server.
+      if (!teardownRetries.isEmpty()) teardownRetries.keySet().retainAll(new HashSet<>(drained));
+      var tasks = new ArrayList<Callable<Void>>();
+      var retries = new ArrayList<Callable<Void>>();
+      long now = services.time().getAsLong();
+      for (var address : drained) {
+        var retry = teardownRetries.get(address);
+        if (retry != null && now - retry.due() < 0) continue;
+        var queue = retry == null ? tasks : retries;
+        queue.add(() -> {
           try {
             services.sessions().teardown(address);
             services.recovery().acknowledgeTeardown(address);
+            teardownRetries.remove(address);
           } catch (RuntimeException unavailable) {
-            LOG.warn("Will retry session teardown");
+            int seconds = retry == null ? 1 : Math.min(5, retry.seconds() * 2);
+            long due = services.time().getAsLong() + TimeUnit.SECONDS.toNanos(seconds);
+            teardownRetries.put(address, new TeardownRetry(seconds, due));
+            teardownLog.failed("session teardown");
           }
           return null;
         });
       }
+      // First attempts get the four workers before any retry. No worker sleeps between scans.
+      tasks.addAll(retries);
       endings.invokeAll(tasks);
+      if (teardownRetries.isEmpty()) teardownLog.recovered();
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
     } catch (RuntimeException unavailable) {
-      LOG.warn("Will retry drained-session lookup");
+      teardownLog.failed("drained-session lookup");
+    }
+  }
+
+  /** One report across all four workers, independent of the region scheduler monitor. */
+  private final class TeardownLog {
+    private long failures;
+    private long lastWarning;
+
+    synchronized void failed(String operation) {
+      long now = services.time().getAsLong();
+      failures++;
+      if (failures == 1) {
+        LOG.warn("Will retry {}", operation);
+      } else if (now - lastWarning >= TimeUnit.SECONDS.toNanos(30)) {
+        LOG.warn("Session teardown still pending (failures={})", failures);
+      } else {
+        return;
+      }
+      lastWarning = now;
+    }
+
+    synchronized void recovered() {
+      if (failures == 0) return;
+      LOG.info("Session teardown recovered (failures={})", failures);
+      failures = 0;
     }
   }
 

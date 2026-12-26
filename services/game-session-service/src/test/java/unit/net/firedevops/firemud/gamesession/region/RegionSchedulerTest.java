@@ -10,6 +10,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -18,7 +19,11 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.google.protobuf.Empty;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
@@ -46,6 +51,7 @@ import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 
 class RegionSchedulerTest {
@@ -319,16 +325,96 @@ class RegionSchedulerTest {
     }
   }
 
-  @Test
-  void independentTeardownsRunTogether() throws Exception {
-    var holder =
+  private static Address generation(long generation) {
+    return new Address(
+        REGION,
+        "front",
         CommandHolder.newBuilder()
             .setSessionId(NORTH.getPlayer().getSessionId())
             .setBindingGeneration("1")
-            .setFrontEndGeneration(3)
-            .build();
-    var first = new Address(REGION, "front", holder);
-    var second = new Address(REGION, "front", holder.toBuilder().setFrontEndGeneration(4).build());
+            .setFrontEndGeneration(generation)
+            .build());
+  }
+
+  @Test
+  void teardownBacksOffOnlyTheFailedGenerationAndResetsAfterConfirmation() {
+    var failed = generation(3);
+    var healthy = generation(4);
+    var attempts = new ArrayList<Long>();
+    when(recovery.drained())
+        .thenAnswer(call -> time.get() == TimeUnit.SECONDS.toNanos(2)
+            ? List.of(failed, healthy) : List.of(failed));
+    doAnswer(
+            call -> {
+              long second = TimeUnit.NANOSECONDS.toSeconds(time.get());
+              attempts.add(second);
+              if (second < 17 || second == 18) throw new IllegalStateException();
+              return null;
+            })
+        .when(sessions)
+        .teardown(failed);
+    try (var scheduler = clock(250)) {
+      for (int second = 0; second <= 19; second++) {
+        time.set(TimeUnit.SECONDS.toNanos(second));
+        scheduler.drain();
+        if (second == 2) verify(recovery).acknowledgeTeardown(healthy);
+      }
+      assertThat(attempts).containsExactly(0L, 1L, 3L, 7L, 12L, 17L, 18L, 19L);
+      verify(recovery, times(2)).acknowledgeTeardown(failed);
+    }
+  }
+
+  @Test
+  void concurrentFailuresShareWarningsUntilAllTeardownsAreConfirmed() {
+    var first = generation(3);
+    var second = generation(4);
+    when(recovery.drained()).thenReturn(List.of(first, second));
+    doThrow(new IllegalStateException()).when(sessions).teardown(second);
+    doThrow(new IllegalStateException()).when(recovery).acknowledgeTeardown(first);
+    var logger = (Logger) LoggerFactory.getLogger(RegionScheduler.class);
+    var log = new ListAppender<ILoggingEvent>();
+    log.start();
+    logger.addAppender(log);
+    try (var scheduler = clock(250)) {
+      for (int secondOfRun : List.of(0, 1, 2, 3, 7, 25, 29)) {
+        time.set(TimeUnit.SECONDS.toNanos(secondOfRun));
+        scheduler.drain();
+      }
+      verify(recovery, times(5)).acknowledgeTeardown(first);
+      verify(sessions, times(5)).teardown(second);
+      assertThat(log.list)
+          .extracting(ILoggingEvent::getFormattedMessage)
+          .containsExactly("Will retry session teardown");
+
+      // Another server finished the second. The first still needs an acknowledgement.
+      when(recovery.drained()).thenReturn(List.of(first));
+      time.set(TimeUnit.SECONDS.toNanos(30));
+      scheduler.drain();
+      time.set(TimeUnit.SECONDS.toNanos(31));
+      scheduler.drain();
+      assertThat(log.list).hasSize(2);
+      doNothing().when(recovery).acknowledgeTeardown(first);
+      time.set(TimeUnit.SECONDS.toNanos(35));
+      scheduler.drain();
+      assertThat(log.list).hasSize(3);
+      when(recovery.drained()).thenReturn(List.of());
+      scheduler.drain();
+      assertThat(log.list)
+          .extracting(ILoggingEvent::getFormattedMessage)
+          .containsExactly(
+              "Will retry session teardown",
+              "Session teardown still pending (failures=11)",
+              "Session teardown recovered (failures=11)");
+    } finally {
+      logger.detachAppender(log);
+      log.stop();
+    }
+  }
+
+  @Test
+  void independentTeardownsRunTogether() throws Exception {
+    var first = generation(3);
+    var second = generation(4);
     var both = new CountDownLatch(2);
     when(recovery.drained()).thenReturn(List.of(first, second));
     org.mockito.Mockito.doAnswer(
