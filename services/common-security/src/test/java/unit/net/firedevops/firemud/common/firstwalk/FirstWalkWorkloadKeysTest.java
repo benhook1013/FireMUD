@@ -41,6 +41,7 @@ import org.springframework.mock.env.MockEnvironment;
 class FirstWalkWorkloadKeysTest {
   private static final String WORLD = "world-management-service";
   private static final String RENEWED = WORLD + "#renewed";
+  private static final String SERVER_ONLY = WORLD + "#server-only";
   private static final String STRANGER = "account-service";
   private static final String CALLER = "game-session-service";
   @TempDir Path temporary;
@@ -53,7 +54,7 @@ class FirstWalkWorkloadKeysTest {
   void mount() throws Exception {
     pki =
         LoopbackMtlsTestPki.createWorkloadsInProcess(
-            "first-walk-renewal-ca", "playable-dev", WORLD, RENEWED, STRANGER, CALLER);
+            "first-walk-renewal-ca", "playable-dev", WORLD, RENEWED, SERVER_ONLY, STRANGER, CALLER);
     install = FirstWalkTestInstall.create(temporary, pki, WORLD);
   }
 
@@ -71,6 +72,9 @@ class FirstWalkWorkloadKeysTest {
     mountPair(STRANGER, STRANGER);
     assertThat(presented()).isEqualTo(certificate(WORLD));
     mountPair(RENEWED, WORLD);
+    assertThat(presented()).isEqualTo(certificate(WORLD));
+    // The same pair also opens this workload's own channels, so a listener's use is not enough.
+    mountPair(SERVER_ONLY, SERVER_ONLY);
     assertThat(presented()).isEqualTo(certificate(WORLD));
 
     mountPair(RENEWED, RENEWED);

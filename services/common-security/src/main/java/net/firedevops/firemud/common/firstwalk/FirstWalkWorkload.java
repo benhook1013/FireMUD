@@ -34,6 +34,8 @@ public final class FirstWalkWorkload {
   public static final String NAMESPACE = DevOperatorAction.NAMESPACE;
   public static final String PREFIX = "firemud.first-walk";
   public static final String ENABLED = PREFIX + ".enabled";
+  private static final String CLIENT_AUTH = "1.3.6.1.5.5.7.3.2";
+  private static final String ANY_USAGE = "2.5.29.37.0";
   private static final String FIXTURE = "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED";
   private static final int MAX_CERTIFICATE_BYTES = 64 * 1024;
   private final Environment environment;
@@ -273,6 +275,7 @@ public final class FirstWalkWorkload {
     throw refused(what + " is not a canonical UUID");
   }
 
+  /** The same pair serves this workload's listeners and its outgoing channels. */
   private void requireOwnLeaf(X509Certificate leaf) throws GeneralSecurityException {
     leaf.checkValidity();
     leaf.verify(workloadCa.getPublicKey());
@@ -280,6 +283,10 @@ public final class FirstWalkWorkload {
         .filter(peer -> peer.isInNamespace(NAMESPACE) && peer.isService(service))
         .isEmpty()) {
       throw new GeneralSecurityException("Another workload's certificate");
+    }
+    var usages = leaf.getExtendedKeyUsage();
+    if (usages != null && !usages.contains(CLIENT_AUTH) && !usages.contains(ANY_USAGE)) {
+      throw new GeneralSecurityException("The certificate cannot be used for outgoing channels");
     }
   }
 
