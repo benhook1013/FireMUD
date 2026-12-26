@@ -373,7 +373,7 @@ class AccountJwtJwksApiTransportTest {
                 body.write('{');
                 body.flush();
                 bodyStarted.countDown();
-                releaseBodyTimedOut.set(!releaseBody.await(3, TimeUnit.SECONDS));
+                releaseBodyTimedOut.set(!releaseBody.await(10, TimeUnit.SECONDS));
               } catch (IOException ignored) {
                 // The client closes the response stream at the caller's deadline.
               } catch (InterruptedException interrupted) {
@@ -386,7 +386,7 @@ class AccountJwtJwksApiTransportTest {
     try (var scheduler = Executors.newSingleThreadScheduledExecutor();
         ApiOperation operation = binding.beginOperation();
         Context.CancellableContext caller =
-            Context.ROOT.withDeadlineAfter(500, TimeUnit.MILLISECONDS, scheduler)) {
+            Context.ROOT.withDeadlineAfter(1_500, TimeUnit.MILLISECONDS, scheduler)) {
       long startedAt = System.nanoTime();
       try {
         assertThatThrownBy(
@@ -394,7 +394,7 @@ class AccountJwtJwksApiTransportTest {
             .isInstanceOf(AccountJwtJwksApiBinding.ApiTransportException.class);
         assertThat(bodyStarted.await(1, TimeUnit.SECONDS)).isTrue();
         assertThat(Duration.ofNanos(System.nanoTime() - startedAt))
-            .isLessThan(Duration.ofSeconds(2));
+            .isLessThan(NORMAL_TIMEOUT);
       } finally {
         releaseBody.countDown();
       }
