@@ -1,0 +1,297 @@
+package net.firedevops.firemud.gamesession.region;
+
+import static net.firedevops.firemud.common.command.RegionCommandExamples.LOOK;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+import io.grpc.Deadline;
+import io.grpc.StatusRuntimeException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import net.firedevops.firemud.common.command.RegionLookEvidence;
+import net.firedevops.firemud.gamelogic.v1.LookExit;
+import net.firedevops.firemud.gamelogic.v1.LookResult;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
+import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
+import net.firedevops.firemud.gamesession.client.RegionLookClient;
+import net.firedevops.firemud.gamesession.command.text.LookTextRenderer;
+import net.firedevops.firemud.gamesession.config.PresentationProperties;
+import net.firedevops.firemud.gamesession.presentation.TextPlayerOutputRenderer;
+import net.firedevops.firemud.gamesession.region.RegionPlayerLook.Pending;
+import net.firedevops.firemud.gamesession.region.RegionPlayerLook.Target;
+import net.firedevops.firemud.gamesession.region.RegionPlayerLook.View;
+import net.firedevops.firemud.gamesession.v1.CommandHolder;
+import net.firedevops.firemud.gamesession.v1.LookRead;
+import net.firedevops.firemud.shared.v1.RoomInstanceRef;
+import net.firedevops.firemud.test.TestContainerImages;
+import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
+import org.jooq.SQLDialect;
+import org.jooq.impl.DSL;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+@Testcontainers(disabledWithoutDocker = true)
+class RegionPlayerLookIntegrationTest {
+  @Container
+  static PostgreSQLContainer<?> postgres =
+      new PostgreSQLContainer<>(TestContainerImages.postgres());
+
+  private final AtomicInteger queries = new AtomicInteger();
+  private final RegionLookClient client = mock(RegionLookClient.class);
+  private final AtomicBoolean served = new AtomicBoolean(true);
+  private final String schema = "look_" + UUID.randomUUID().toString().replace("-", "");
+  private DSLContext db;
+  private RegionPlayerLook look;
+
+  @BeforeEach
+  void start() throws Exception {
+    var source =
+        new DriverManagerDataSource(
+            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+    try (Connection connection = source.getConnection();
+        var statement = connection.createStatement()) {
+      statement.execute("CREATE SCHEMA " + schema);
+      connection.setSchema(schema);
+      statement.execute(Files.readString(Path.of("src/contract/V1093__region_commands.sql")));
+    }
+    source.setSchema(schema);
+    db = DSL.using(source, SQLDialect.POSTGRES);
+    var p = LOOK.getPlayer();
+    db.execute(
+        """
+        INSERT INTO gs_command_region (tenant_id, game_instance_id, region_id, region_epoch,
+            executor_fence, owner_count, tick_interval_ms, last_tick, last_batch_tick,
+            world_work_tick, entity_work_tick, state)
+        VALUES (?, ?, ?, 1, 'f', 1, 250, 9, 8, 8, 3, 'ACTIVE')
+        """,
+        UUID.fromString(p.getTenantId()),
+        UUID.fromString(p.getGameInstanceId()),
+        target(0).regionId());
+    db.execute(
+        """
+        INSERT INTO gs_command_session (tenant_id, game_instance_id, namespace_id, actor_id, session_id,
+            subject_id, binding_generation, connection_server, front_end_generation, capacity)
+        SELECT tenant_id, game_instance_id, ?, ?, ?, ?, 2, 'front', 3, 5 FROM gs_command_region
+        """,
+        UUID.fromString(p.getPlayableStateNamespaceId()),
+        UUID.fromString(p.getCharacterId()),
+        UUID.fromString(p.getSessionId()),
+        UUID.fromString(p.getAccountId()));
+    db.execute(
+        """
+        INSERT INTO gs_command_actor (tenant_id, game_instance_id, region_id, region_epoch,
+            namespace_id, actor_id, open_binding_generation)
+        SELECT r.tenant_id, r.game_instance_id, r.region_id, r.region_epoch,
+            s.namespace_id, s.actor_id, s.binding_generation
+        FROM gs_command_region r CROSS JOIN gs_command_session s
+        """);
+    look =
+        new RegionPlayerLook(
+            DSL.using(
+                db.configuration()
+                    .deriveAppending(
+                        ExecuteListener.onExecuteStart(ctx -> queries.incrementAndGet()))),
+            client);
+  }
+
+  @AfterEach
+  void stop() {
+    if (db != null) db.dropSchemaIfExists(DSL.name(schema)).cascade().execute();
+  }
+
+  @Test
+  void northEastLookWaitsForTheFirstStepOnlyAndUsesOneSnapshotAndOneCall() {
+    assertThat(attempt(2)).isEqualTo(Pending.WAIT);
+    save(1, 10);
+    assertThat(attempt(2)).isEqualTo(Pending.WAIT);
+    save(2, 10);
+    assertThat(attempt(2)).isEqualTo(Pending.WAIT);
+    assertThat(look.attempt(target(2), 101, "", Deadline.after(0, TimeUnit.SECONDS), served::get))
+        .isEqualTo(Pending.STEP_UNDER_WAY);
+    verifyNoInteractions(client);
+    // First step has finished. The next waits for pace until 14. A later command isn't a barrier.
+    db.execute("DELETE FROM gs_region_command WHERE session_sequence = 1");
+    db.execute("UPDATE gs_region_command SET first_tick = 14");
+    db.execute(
+        "UPDATE gs_command_region SET last_tick = 10, last_batch_tick = 10, world_work_tick = 10");
+    save(3, 11);
+    queries.set(0);
+    when(client.look(any(), any()))
+        .thenAnswer(call -> {
+          ResolveRegionLookRequest request = call.getArgument(0);
+          assertThat(request.getFloor().getCommittedTick()).isEqualTo(10);
+          assertThat(request.getWorld().getLastWorkTick()).isEqualTo(10);
+          assertThat(request.getEntity().getLastWorkTick()).isEqualTo(3);
+          assertThat(request.getEntity().getNoLaterWorkThroughTick()).isEqualTo(10);
+          assertThat(request.getPlayer()).isEqualTo(LOOK.getPlayer());
+          return answer(request);
+        });
+    var view = (View) attempt(2);
+    assertThat(queries.get()).isOne();
+    verify(client).look(any(), any());
+    assertThat(view.room()).isEqualTo(102);
+    assertThat(view.output())
+        .isEqualTo(new LookTextRenderer().toPlayerOutput(answer(LOOK).getLook()));
+    var renderer =
+        new TextPlayerOutputRenderer(
+            new PresentationProperties(
+                "en-NZ",
+                PresentationProperties.ColorMode.NONE,
+                false,
+                new PresentationProperties.Prompt(false, true, 150L)));
+    assertThat(renderer.render(view.output()))
+        .isEqualTo(
+            "Room: Mill Pond (ID: R-102)\n"
+                + "Short: Still water.\n"
+                + "Long: Still water.\n"
+                + "Exits: north (path)\n"
+                + "Entities:");
+  }
+
+  @Test
+  void northLookWaitsThroughSeal() {
+    save(1, 10);
+    assertThat(attempt(1)).isEqualTo(Pending.WAIT);
+    db.execute(
+        """
+        INSERT INTO gs_command_batch (tenant_id, game_instance_id, region_id, region_epoch, tick_id,
+            batch_id, executor_fence, owner_count, member_count, world_count, sealed_at)
+        SELECT tenant_id, game_instance_id, region_id, region_epoch, 10, gen_random_uuid(),
+            executor_fence, owner_count, 1, 0, now() FROM gs_command_region
+        """);
+    db.execute(
+        """
+        UPDATE gs_region_command SET state = 'IN_BATCH', batch_id = (SELECT batch_id FROM gs_command_batch),
+            ordinal = 0, plan_cost = 1, step_delay_ms = 1000, plan_refusal = 'closed'
+        """);
+    assertThat(attempt(1)).isEqualTo(Pending.WAIT);
+    verifyNoInteractions(client);
+    db.execute("DELETE FROM gs_region_command");
+    when(client.look(org.mockito.ArgumentMatchers.eq(LOOK), any())).thenReturn(answer(LOOK));
+    assertThat(attempt(1))
+        .isInstanceOfSatisfying(View.class, view -> assertThat(view.room()).isEqualTo(102));
+  }
+
+  @Test
+  void disconnectDuringReadOrSupersededGenerationSuppressesTheView() {
+    when(client.look(any(), any()))
+        .thenAnswer(call -> {
+          served.set(false);
+          return answer(LOOK);
+        });
+    assertThat(attempt(0)).isEqualTo(Pending.STOPPED);
+    assertThat(attempt(0)).isEqualTo(Pending.STOPPED);
+    served.set(true);
+    db.execute("UPDATE gs_command_session SET front_end_generation = 4");
+    assertThat(attempt(0)).isEqualTo(Pending.STOPPED);
+    verify(client).look(any(), any());
+  }
+
+  @Test
+  void refusesAProofForAnotherEpochOrAViewFromAnotherInstance() {
+    var good = answer(LOOK);
+    var wrongProof =
+        good.getWorld().toBuilder()
+            .setFloor(good.getWorld().getFloor().toBuilder().setRegionEpoch(2));
+    var wrongRoom =
+        good.getLook().getRoomInstance().toBuilder()
+            .setGameInstanceId(UUID.randomUUID().toString());
+    when(client.look(any(), any()))
+        .thenReturn(
+            good.toBuilder().setWorld(wrongProof).build(),
+            good.toBuilder()
+                .setLook(good.getLook().toBuilder().setRoomInstance(wrongRoom))
+                .build());
+    assertThatThrownBy(() -> attempt(0)).isInstanceOf(StatusRuntimeException.class);
+    assertThatThrownBy(() -> attempt(0)).isInstanceOf(StatusRuntimeException.class);
+  }
+
+  private static Target target(long sequence) {
+    var holder =
+        CommandHolder.newBuilder()
+            .setSessionId(LOOK.getPlayer().getSessionId())
+            .setBindingGeneration("2")
+            .setFrontEndGeneration(3)
+            .build();
+    return new Target(
+        LOOK.getPlayer(),
+        holder,
+        "front",
+        UUID.fromString(LOOK.getFloor().getRegion().getRegionId()),
+        1,
+        sequence);
+  }
+
+  private RegionPlayerLook.Outcome attempt(long sequence) {
+    return look.attempt(
+        target(sequence), 101, "", Deadline.after(2, TimeUnit.SECONDS), served::get);
+  }
+
+  private void save(long sequence, long tick) {
+    db.execute(
+        """
+        INSERT INTO gs_region_command (tenant_id, game_instance_id, command_id, region_id, region_epoch,
+            namespace_id, subject_id, actor_id, session_id, front_end_generation, session_sequence,
+            command_revision, actor_order, due_tick_id, first_tick, path_number, accepted_at, priority,
+            cost, depends_on_place, is_step, playable_state_scope, binding_generation,
+            content_fingerprint, normalized_request, source_kind, lane, state)
+        SELECT r.tenant_id, r.game_instance_id, uuidv7(), r.region_id, r.region_epoch,
+            s.namespace_id, s.subject_id, s.actor_id, s.session_id, s.front_end_generation,
+            ?, 1, ?, ?, ?, 1, now(), 1, 1, true, true, 'SHARED', s.binding_generation,
+            sha256('step'::bytea), 'step'::bytea, 'PLAYER', 'ACTION', 'WAITING'
+        FROM gs_command_region r CROSS JOIN gs_command_session s
+        """,
+        sequence,
+        sequence,
+        tick,
+        tick);
+    db.execute("UPDATE gs_command_actor SET last_settled_sequence = ?", sequence);
+  }
+
+  private static ResolveRegionLookResponse answer(ResolveRegionLookRequest request) {
+    var floor = request.getFloor().toBuilder().setRoomInstanceId(102);
+    var read = LookRead.newBuilder().setFloor(floor).setPlayer(request.getPlayer());
+    return ResolveRegionLookResponse.newBuilder()
+        .setWorld(
+            RegionLookEvidence.proof(
+                read.setWork(request.getWorld()).build(),
+                request.getWorld().getLastWorkTick(),
+                "w"))
+        .setEntity(
+            RegionLookEvidence.proof(
+                read.setWork(request.getEntity()).build(),
+                request.getEntity().getLastWorkTick(),
+                "e"))
+        .setLook(
+            LookResult.newBuilder()
+                .setRoomName("Mill Pond")
+                .setShortDescription("Still water.")
+                .setLongDescription("Still water.")
+                .setWorldSnapshotId("w")
+                .setEntitySnapshotId("e")
+                .setLookSnapshotId("composite")
+                .addExits(LookExit.newBuilder().setLabel("north").setDescription("path"))
+                .setRoomInstance(
+                    RoomInstanceRef.newBuilder()
+                        .setTenantId(request.getPlayer().getTenantId())
+                        .setGameInstanceId(request.getPlayer().getGameInstanceId())
+                        .setRoomInstanceId("R-102")))
+        .build();
+  }
+}

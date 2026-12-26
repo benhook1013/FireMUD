@@ -129,6 +129,10 @@ grpcurl -plaintext -d '{"tenant_id":"demo","session_id":"demo","command":"look"}
 
 ## LOOK Aggregation and Formatting
 
+The [regional LOOK contract](../../system-architecture-ticks.md#look-and-contract-checks) has a separate read implementation for the new command path. Game Session supplies the admitted player, last known room, committed tick and both work spans. Within one `ResolveRegionLook`, Game Logic starts World and Entity reads together. A World room correction discards both reads and permits one new pair with the corrected room. The epoch, tick, spans and deadline stay fixed. A second correction, different scope or incomplete proof stops the read.
+
+[World](../world-management-service/api-contracts.md#regional-look) and [Entity](../entity-management-service/api-contracts.md#regional-look) each report their own component version. Game Logic validates both proofs against the common floor and keeps both versions in the composite result, as [ADR 0059](../../decisions/adr-0059-causal-floor-cross-service-presentation-reads.md) requires. The ordinary player view uses the existing room and exit projection. Game Session owns the text. These handlers do not enable a listener by themselves.
+
 The protected `RunOwnedFixtureLookService/ResolveRunOwnedFixtureLook` read serves the run-owned starter-room view for an already admitted Game Session caller. It combines the exact current World snapshot with Entity's qualified empty-ground read, checks the World response again, and returns the ordinary structured `LookResult`. The scope markers identify the fixture data. The target causal-floor contract below governs durable runtime reads.
 
 For installed actor-aware LOOK, Game Logic brackets the unchanged World/ground/World observation with direct installed Entity receipt reads. Both must match the actor placement, fixture seal, and terminal Game Session proof digest, and their exact closed responses must agree before projection. Missing, mismatched, or changed receipts refuse LOOK; World does not make a nested Entity receipt call for this installed route.

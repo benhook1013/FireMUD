@@ -26,6 +26,7 @@ dependencies {
         project(mapOf("path" to ":game-design-service", "configuration" to "gameDesignClassesProof"))
     )
     testImplementation(testFixtures(project(":common-test-support")))
+    testImplementation(testFixtures(project(":common-platform-core")))
     add("crossServiceTestImplementation", libs.bouncycastle.pkix)
     add("crossServiceTestImplementation", "io.grpc:grpc-util:${libs.versions.grpc.get()}")
 }

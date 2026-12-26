@@ -212,6 +212,11 @@ import net.firedevops.firemud.gamesession.service.impl.CanonicalInitialAdmission
 import net.firedevops.firemud.gamesession.service.impl.HistoricalOriginalStartSessionOwnerEvidenceReadGrpcService;
 import net.firedevops.firemud.gamesession.service.impl.OriginalStartSessionCurrentAttemptReadGrpcService;
 import net.firedevops.firemud.gamesession.service.impl.ProtectedCanonicalInitialAdmissionCoordinator;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.LookFloor;
+import net.firedevops.firemud.gamesession.v1.LookRead;
+import net.firedevops.firemud.gamesession.v1.LookWorkSpan;
+import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -225,9 +230,11 @@ import net.firedevops.firemud.worldmanagement.repository.RoomExitRepository;
 import net.firedevops.firemud.worldmanagement.repository.RoomRepository;
 import net.firedevops.firemud.worldmanagement.repository.WorldEntitySpawnBindingRepository;
 import net.firedevops.firemud.worldmanagement.repository.ZoneRepository;
+import net.firedevops.firemud.worldmanagement.service.impl.RegionLookRoom;
 import net.firedevops.firemud.worldmanagement.service.impl.WorldDraftDesignDigestServiceImpl;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceEvidence.OwnerBinding;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomRequest;
 import net.firedevops.firemud.worldmanagement.v1.RegionDesignMutation;
 import net.firedevops.firemud.worldmanagement.v1.RoomDesignMutation;
 import net.firedevops.firemud.worldmanagement.v1.RoomExitDesignMutation;
@@ -243,6 +250,7 @@ import net.firedevops.firemud.worldmanagement.v1.ZoneDesignMutation;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.database.postgresql.PostgreSQLConfigurationExtension;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
 import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
@@ -3956,6 +3964,100 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     }
   }
 
+  private static void exerciseRegionLook(
+      Database world,
+      CanonicalInitialPlayerLocationRequest placement,
+      UUID regionId,
+      long epoch,
+      long room,
+      long destination) {
+    var target = placement.getExpectedTarget();
+    var player =
+        PlayerExecutionContext.newBuilder()
+            .setTenantId(target.getCanonicalTenantUuid())
+            .setGameInstanceId(target.getGameInstanceId())
+            .setCharacterId(placement.getCharacterUuid())
+            .setAccountId(placement.getCanonicalAccountUuid())
+            .setPlayableStateNamespaceId(target.getPlayableStateNamespaceUuid())
+            .setPlayableStateScope("SHARED")
+            .setRealmId(target.getRealmUuid())
+            .setSessionId(UUID.randomUUID().toString())
+            .setRequestId("look")
+            .build();
+    var floor =
+        LookFloor.newBuilder()
+            .setRegion(
+                CommandRegion.newBuilder()
+                    .setTenantId(player.getTenantId())
+                    .setGameInstanceId(player.getGameInstanceId())
+                    .setRegionId(regionId.toString()))
+            .setRegionEpoch(epoch)
+            .setRoomInstanceId(room)
+            .setCommittedTick(9)
+            .build();
+    var read =
+        LookRead.newBuilder()
+            .setPlayer(player)
+            .setFloor(floor)
+            .setWork(LookWorkSpan.newBuilder().setLastWorkTick(8).setNoLaterWorkThroughTick(9))
+            .build();
+    var request = ReadLookRoomRequest.newBuilder().setRead(read).build();
+    world
+        .dsl()
+        .transaction(configuration -> {
+          var db = DSL.using(configuration);
+          // Only the not-yet-installed batch watermark is supplied by the test. The player, live
+          // lifecycle, instance, region, current location, topology and exits come from the owners.
+          db.execute(
+              """
+              CREATE TEMP TABLE world_move_region (tenant_id uuid, game_instance_id uuid,
+                  region_id uuid, region_epoch bigint, last_batch_tick bigint) ON COMMIT DROP
+              """);
+          db.execute(
+              "INSERT INTO world_move_region VALUES (?, ?, ?, ?, 8)",
+              UUID.fromString(player.getTenantId()),
+              UUID.fromString(player.getGameInstanceId()),
+              regionId,
+              epoch);
+          var count = new AtomicInteger();
+          var reader =
+              new RegionLookRoom(
+                  DSL.using(
+                      configuration.deriveAppending(
+                          ExecuteListener.onExecuteStart(ctx -> count.incrementAndGet()))),
+                  JSON);
+          var response = reader.read(request).getRoom();
+          assertThat(count.get()).isOne();
+          assertThat(response.getSnapshot().getRoomInstanceId()).isEqualTo("R-" + room);
+          assertThat(response.getSnapshot().getExitsList())
+              .anyMatch(exit -> exit.getTargetRoomInstanceId().equals("R-" + destination));
+          assertThat(response.getProof().getFloor()).isEqualTo(floor);
+          assertThat(response.getProof().getComponentVersion())
+              .isEqualTo(response.getSnapshot().getWorldSnapshotId());
+          assertThat(response.getProof().getAppliedWorkTick()).isEqualTo(8);
+          assertThat(response.getProof().getServedThroughTick()).isEqualTo(9);
+          var stale = read.toBuilder().setFloor(floor.toBuilder().setRoomInstanceId(destination));
+          var corrected = reader.read(request.toBuilder().setRead(stale).build());
+          assertThat(corrected.getCorrectedRoomInstanceId()).isEqualTo(room);
+          assertThat(corrected.hasRoom()).isFalse();
+          for (var wrong :
+              List.of(
+                  read.toBuilder().setFloor(floor.toBuilder().setRegionEpoch(epoch + 1)),
+                  read.toBuilder().setWork(read.getWork().toBuilder().setLastWorkTick(9)),
+                  read.toBuilder()
+                      .setPlayer(player.toBuilder().setRealmId(UUID.randomUUID().toString())),
+                  read.toBuilder()
+                      .setPlayer(player.toBuilder().setAccountId(UUID.randomUUID().toString())))) {
+            assertThatThrownBy(() -> reader.read(request.toBuilder().setRead(wrong).build()))
+                .isInstanceOfSatisfying(
+                    StatusRuntimeException.class,
+                    failure ->
+                        assertThat(failure.getStatus().getCode())
+                            .isEqualTo(Status.Code.FAILED_PRECONDITION));
+          }
+        });
+  }
+
   private static void exerciseWorldLocalMovement(
       Database gs,
       Database world,
@@ -4064,6 +4166,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     assertThat(observedRoute.getFromLocationVersion()).isEqualTo(from.version());
     assertThat(observedRoute.getLifecycleEpoch()).isEqualTo(startingLocation.lifecycleEpoch());
     long destination = observedRoute.getToRoomInstanceId();
+    exerciseRegionLook(world, placement, regionId, regionEpoch, from.roomInstanceId(), destination);
     var route =
         new CanonicalGameplayRegionOwnerCompositionFixture.MovementRoute(
             regionId,
