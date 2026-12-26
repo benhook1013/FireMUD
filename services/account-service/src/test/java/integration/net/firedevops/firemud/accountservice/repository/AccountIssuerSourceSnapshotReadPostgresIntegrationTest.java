@@ -426,23 +426,26 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
       try (var reads = new AccountIssuerSourceReadPool(main);
           var callers = Executors.newVirtualThreadPerTaskExecutor()) {
         var owner = reads.owner(NAMESPACE);
-        pool = (HikariDataSource) Objects.requireNonNull(ReflectionTestUtils.getField(reads, "pool"));
+        pool =
+            (HikariDataSource) Objects.requireNonNull(ReflectionTestUtils.getField(reads, "pool"));
         var stats = pool.getHikariPoolMXBean();
         assertThat(stats.getTotalConnections()).isZero();
         assertThat(pool.getMaximumPoolSize()).isEqualTo(4);
         assertThat(pool.getMinimumIdle()).isZero();
         assertThat(pool.getConnectionTimeout()).isLessThanOrEqualTo(5_000);
-        assertThat(pool.getDataSourceProperties()).containsEntry("connectTimeout", "3")
+        assertThat(pool.getDataSourceProperties())
+            .containsEntry("connectTimeout", "3")
             .containsEntry("socketTimeout", "6");
         var results = new ArrayList<Future<Duration>>();
         for (int i = 0; i < readers; i++) {
-          results.add(callers.submit(() -> {
-            long start = System.nanoTime();
-            assertStatus(
-                Status.Code.DEADLINE_EXCEEDED,
-                () -> withPeer(() -> owner.read(request(UUID.randomUUID()))));
-            return Duration.ofNanos(System.nanoTime() - start);
-          }));
+          results.add(
+              callers.submit(() -> {
+                long start = System.nanoTime();
+                assertStatus(
+                    Status.Code.DEADLINE_EXCEEDED,
+                    () -> withPeer(() -> owner.read(request(UUID.randomUUID()))));
+                return Duration.ofNanos(System.nanoTime() - start);
+              }));
         }
         assertThat(relay.awaitStalls()).as(command).isTrue();
         long stalledAt = System.nanoTime();
@@ -450,7 +453,8 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
         assertThat(slots.availablePermits()).isEqualTo(4 - readers);
         if (readers == 4) {
           assertStatus(
-              Status.Code.UNAVAILABLE, () -> withPeer(() -> owner.read(request(UUID.randomUUID()))));
+              Status.Code.UNAVAILABLE,
+              () -> withPeer(() -> owner.read(request(UUID.randomUUID()))));
         }
         for (var result : results) {
           // Allow half a second for dispatch of the five-second caller deadline on busy CI.
@@ -460,11 +464,15 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
         // cleanup within the six-second socket timeout plus one second for scheduling.
         Awaitility.await()
             .atMost(Duration.ofSeconds(7).minusNanos(System.nanoTime() - stalledAt))
-            .until(() -> relay.clientsDisconnected()
-                && stats.getTotalConnections() == 0 && slots.availablePermits() == 4);
+            .until(() ->
+                relay.clientsDisconnected()
+                    && stats.getTotalConnections() == 0
+                    && slots.availablePermits() == 4);
         relay.resume();
-        assertThat(withPeer(() -> owner.read(request(UUID.randomUUID()))).evidence()
-                .issuerAuthGeneration())
+        assertThat(
+                withPeer(() -> owner.read(request(UUID.randomUUID())))
+                    .evidence()
+                    .issuerAuthGeneration())
             .isEqualTo("1");
         assertThat(stats.getTotalConnections()).isOne();
       }

@@ -10,7 +10,10 @@ import org.jooq.impl.DSL;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 
-/** Private connection lifetime for the two issuer reads. Never a candidate for Flyway or other owners. */
+/**
+ * Private connection lifetime for the two issuer reads. Never a candidate for Flyway or other
+ * owners.
+ */
 public final class AccountIssuerSourceReadPool implements AutoCloseable {
   private final HikariDataSource pool;
 
@@ -32,7 +35,8 @@ public final class AccountIssuerSourceReadPool implements AutoCloseable {
     // PostgreSQL owns the transaction deadline. Bound a silent socket even during commit or
     // rollback, without changing the deadline on a borrowed connection or closing it early.
     config.addDataSourceProperty(
-        "socketTimeout", Integer.toString(AccountIssuerSourceSnapshotReadOwner.MAX_READ_SECONDS + 1));
+        "socketTimeout",
+        Integer.toString(AccountIssuerSourceSnapshotReadOwner.MAX_READ_SECONDS + 1));
     pool = new HikariDataSource(config);
   }
 
