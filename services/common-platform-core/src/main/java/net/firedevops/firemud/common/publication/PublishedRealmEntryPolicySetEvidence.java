@@ -49,9 +49,9 @@ public record PublishedRealmEntryPolicySetEvidence(
     String policySetDigest,
     List<PublishedRealmEntryPolicyEvidence> policies) {
   private static final RecentlyDecoded<RecentlyDecoded.Bytes, PublishedRealmEntryPolicySetEvidence>
-      RECENT = new RecentlyDecoded<>();
+      RECENT = RecentlyDecoded.ofBytes();
   private static final RecentlyDecoded<PublishedRealmEntryPolicySetEvidence, byte[]>
-      RECENT_CANONICAL = new RecentlyDecoded<>();
+      RECENT_CANONICAL = new RecentlyDecoded<>((evidence, canonical) -> canonical.length);
 
   public static final String POLICY_DIGEST_SCHEMA = "game-design-published-realm-policy/v1";
   public static final String SET_DIGEST_SCHEMA = "game-design-published-realm-policy-set/v1";
