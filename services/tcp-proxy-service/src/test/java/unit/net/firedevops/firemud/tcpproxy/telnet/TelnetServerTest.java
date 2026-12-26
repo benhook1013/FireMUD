@@ -356,11 +356,13 @@ class TelnetServerTest {
       direct.setSoTimeout(TLS_READ_TIMEOUT_MILLIS);
       try (Socket tls = overTls(direct, "nobody", "")) {
         assertGuidance(tls.getInputStream());
+        assertEquals(1.0, server.getTotalConnections());
         assertEquals(1, server.getActiveConnectionCount());
         try (Socket edge = connectEdge(edgeAddress, "edge")) {
           assertClosed(edge);
         }
         awaitActiveConnections(1);
+        assertEquals(1.0, server.getTotalConnections());
         assertEquals(1, server.getActiveConnectionCount());
       }
     }
@@ -371,11 +373,13 @@ class TelnetServerTest {
 
     try (Socket edge = connectEdge(edgeAddress, "edge")) {
       assertGuidance(edge.getInputStream());
+      assertEquals(2.0, server.getTotalConnections());
       assertEquals(1, server.getActiveConnectionCount());
       try (Socket same = connectEdge(sameAddress, "edge")) {
         assertClosed(same);
       }
       awaitActiveConnections(1);
+      assertEquals(2.0, server.getTotalConnections());
       assertEquals(1, server.getActiveConnectionCount());
     }
     TestAsyncAssertions.assertEventually(
@@ -384,6 +388,7 @@ class TelnetServerTest {
         () -> server.getActiveConnectionCount() == 0);
     try (Socket same = connectEdge(sameAddress, "edge")) {
       assertGuidance(same.getInputStream());
+      assertEquals(3.0, server.getTotalConnections());
     }
     assertEquals(2.0, registry.get("tcpproxy.connections.limit.exceeded").counter().count());
     assertEquals(0.0, proxyProtocolDiscards(registry));
@@ -1144,6 +1149,7 @@ class TelnetServerTest {
         registry.find("tcpproxy.telnet.discarded").counters().stream()
             .allMatch(counter -> counter.getId().getTag("reason") != null));
     assertEquals(0, server.getActiveConnectionCount());
+    assertEquals(0.0, server.getTotalConnections());
   }
 
   private void awaitActiveConnections(int expected) throws Exception {

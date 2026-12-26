@@ -906,7 +906,6 @@ public final class TelnetServer {
         ipKey = key;
       }
       admitted = true;
-      connectionCounter.increment();
       return true;
     }
 
