@@ -9,6 +9,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Optional;
+import net.firedevops.firemud.common.command.CommandTransitions.NoticeRecipient;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
@@ -219,18 +220,14 @@ final class CommandCompletion {
     try {
       var payload = TickNoticePayload.parseFrom(row.get("payload", byte[].class));
       List<Result> results = new ArrayList<>();
+      var recipient = NoticeRecipient.valueOf(text(row, "recipient_kind"));
       for (var e : payload.getEntriesList()) {
+        require(recipient.accepts(e));
         var address =
             e.hasHolder()
                 ? Optional.of(new Address(region(row), text(row, "recipient"), e.getHolder()))
                 : Optional.<Address>empty();
-        boolean pathOnly = e.getCommandId().isEmpty();
-        require(
-            !pathOnly
-                || (e.hasHolder()
-                    && e.hasBrokenPath()
-                    && e.getBrokenPath() > 0
-                    && e.getState().isEmpty()));
+        boolean pathOnly = !e.hasCommandId();
         results.add(
             new Result(
                 address,
