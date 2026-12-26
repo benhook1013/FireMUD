@@ -254,8 +254,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
                 return failure(
                     "INVALID_ARGUMENT", "Use REALMS <world> before JOIN of a different world");
               if (serialize) connection.requireNoOrdinaryAttempt();
-              joinSelected(connection, ordinary, original, result);
-              connection.pendingBrowserJoin = null;
+              joinSelected(connection, ordinary, original, result, request.worldSelector());
               if (ordinary == null && fixturePlacements != null) {
                 var placement = fixturePlacements.getIfAvailable();
                 if (placement != null) {
@@ -493,7 +492,15 @@ public final class AuthenticatedDirectTextCommandReceiver {
       AuthenticatedDirectTextSessions.Connection connection,
       OrdinaryGameplayAdmissionOwner ordinary,
       InitialGameplayLoginAttemptCoordinates original,
-      CanonicalGameplayLoginResult result) {
+      CanonicalGameplayLoginResult result,
+      String worldSelector) {
+    if (ordinary != null && connection.connectContext().isPresent()) {
+      // Both an explicit browser JOIN and the JOIN inside PLAY may lose their readback.
+      // Keep the selection before the lobby freezes or dispatches the request.
+      connection.pendingBrowserJoin =
+          new AuthenticatedDirectTextSessions.PendingBrowserJoin(
+              worldSelector, connection.menu, connection.selectedScope);
+    }
     connection.joinedFixture = null;
     connection.admittedFixture = null;
     connection.joinedOrdinary = null;
@@ -509,6 +516,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
     if (!observation.scopeRecordId().equals(connection.selectedScope.recordId())) {
       throw new IllegalStateException("Current ordinary JOIN scope differs");
     }
+    connection.pendingBrowserJoin = null;
     connection.joinedOrdinary =
         new AuthenticatedDirectTextSessions.JoinedOrdinary(
             connection.selectedScope, observation.requestId());
@@ -552,10 +560,6 @@ public final class AuthenticatedDirectTextCommandReceiver {
         var selected = required(lobbies).realms(original, result, connection, menu, worldSelector);
         connection.menu = menu;
         connection.selectedScope = selected;
-        // Pin the selection before the lobby can freeze or dispatch JOIN. An interrupted
-        // readback must reach that same durable request on the next PLAY.
-        connection.pendingBrowserJoin =
-            new AuthenticatedDirectTextSessions.PendingBrowserJoin(worldSelector, menu, selected);
       } else {
         if (!pending.selector().equals(worldSelector)) {
           return Optional.of(failure("INVALID_ARGUMENT", "Use the original joined world for PLAY"));
@@ -569,8 +573,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
           return Optional.of(scopeMismatch());
         }
       }
-      joinSelected(connection, owner, original, result);
-      connection.pendingBrowserJoin = null;
+      joinSelected(connection, owner, original, result, worldSelector);
       return Optional.empty();
     });
   }
