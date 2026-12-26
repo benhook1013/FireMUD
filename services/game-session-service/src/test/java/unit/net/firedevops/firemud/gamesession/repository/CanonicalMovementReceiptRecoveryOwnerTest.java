@@ -76,6 +76,7 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     order.verify(prepared.world).settle(prepared.move, prepared.deadline);
     order.verify(prepared.batches).abandon(prepared.owner, prepared.active, prepared.plan);
     order.verify(prepared.batches).markCleared(prepared.owner, prepared.committed);
+    assertThat(prepared.ended).containsExactly(prepared.batchId);
     verify(prepared.batches, never()).commit(any(), any(), any(), any());
     prepared.requireNoDispatchOrStage();
 
@@ -165,6 +166,7 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     assertThatThrownBy(fixture::recover).isInstanceOf(IllegalStateException.class);
     verify(fixture.batches).commit(fixture.owner, fixture.active, fixture.plan, fixture.receipt);
     verify(fixture.batches, never()).markCleared(any(), any());
+    assertThat(fixture.ended).isEmpty();
     fixture.requireNoDispatchOrStage();
   }
 
@@ -201,8 +203,9 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     private final CanonicalGameplayOriginalNewCapacityExecutionBudget budget = mock();
     private final OperationDeadline deadline = mock();
     private final OperationDeadline grantDeadline = mock();
+    private final java.util.List<UUID> ended = new java.util.ArrayList<>();
     private final CanonicalMovementReceiptRecoveryOwner recovery =
-        new CanonicalMovementReceiptRecoveryOwner(batches, world);
+        new CanonicalMovementReceiptRecoveryOwner(batches, world, ended::add);
 
     private Fixture(long fence, State state) {
       owner =

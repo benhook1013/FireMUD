@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.repository;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionExecutionCurrentness.Phase;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
@@ -19,11 +20,19 @@ import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootReposi
 final class CanonicalMovementReceiptRecoveryOwner {
   private final CanonicalMovementBatchRepository batches;
   private final CanonicalWorldMovementClient world;
+  private final Consumer<UUID> ended;
 
+  /**
+   * @param ended told the batch ID once a batch is durably over, so that the process's movement
+   *     owner stops remembering it
+   */
   CanonicalMovementReceiptRecoveryOwner(
-      CanonicalMovementBatchRepository batches, CanonicalWorldMovementClient world) {
+      CanonicalMovementBatchRepository batches,
+      CanonicalWorldMovementClient world,
+      Consumer<UUID> ended) {
     this.batches = Objects.requireNonNull(batches);
     this.world = Objects.requireNonNull(world);
+    this.ended = Objects.requireNonNull(ended);
   }
 
   /**
@@ -109,6 +118,7 @@ final class CanonicalMovementReceiptRecoveryOwner {
           batches.forBudget(budget).markCleared(owner, committed);
           return null;
         });
+    ended.accept(committed.batchId());
   }
 
   private static void requireLive(OperationDeadline deadline) {

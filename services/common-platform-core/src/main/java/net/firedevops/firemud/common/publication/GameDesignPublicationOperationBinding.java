@@ -9,7 +9,7 @@ import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 /** Original closed publication input; byte integrity never authenticates its producer. */
 public final class GameDesignPublicationOperationBinding {
   private static final RecentlyDecoded<RecentlyDecoded.Bytes, GameDesignPublicationOperationBinding>
-      RECENT = new RecentlyDecoded<>();
+      RECENT = RecentlyDecoded.ofBytes();
 
   public static final String SCHEMA = "game-design-publication-operation/v2";
   public static final int MAX_OPERATION_BYTES = 4 * 1024 * 1024;

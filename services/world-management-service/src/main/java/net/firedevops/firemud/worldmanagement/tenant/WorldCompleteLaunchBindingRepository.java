@@ -24,9 +24,9 @@ import tools.jackson.databind.json.JsonMapper;
 public class WorldCompleteLaunchBindingRepository {
   private static final Table<?> BINDING = DSL.table(DSL.name("world_complete_launch_binding"));
   private static final RecentlyDecoded<String, AuthoredWorldLaunchDescriptorEvidence>
-      RECENT_DESCRIPTORS = new RecentlyDecoded<>();
+      RECENT_DESCRIPTORS = new RecentlyDecoded<>((json, evidence) -> json.length());
   private static final RecentlyDecoded<String, AuthoredWorldReleaseAttestationEvidence>
-      RECENT_ATTESTATIONS = new RecentlyDecoded<>();
+      RECENT_ATTESTATIONS = new RecentlyDecoded<>((json, evidence) -> json.length());
   private static final JsonMapper CLOSED_JSON =
       JsonMapper.builder()
           .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)

@@ -170,9 +170,13 @@ class OrdinaryFirstWalkGameplayConfiguration {
 
   @Bean
   CanonicalMovementReceiptRecoveryOwner firstWalkMovementRecovery(
-      DSLContext dsl, CanonicalWorldMovementClient firstWalkWorldMovement) {
+      DSLContext dsl,
+      CanonicalWorldMovementClient firstWalkWorldMovement,
+      CanonicalMovementReceivingOwner firstWalkMovementOwner) {
     return new CanonicalMovementReceiptRecoveryOwner(
-        new CanonicalMovementBatchRepository(dsl), firstWalkWorldMovement);
+        new CanonicalMovementBatchRepository(dsl),
+        firstWalkWorldMovement,
+        firstWalkMovementOwner::forget);
   }
 
   @Bean(destroyMethod = "close")
