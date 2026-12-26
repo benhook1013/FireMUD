@@ -1,0 +1,144 @@
+== spread500 rate=500/s spread 300s players=1000  sent=150000 finished=150000 left=0 repeats refused=4450
+ answer ms {'n': 150000, 'avg': 136.3, 'p50': 138.3, 'p99': 260.2, 'p999': 267.1, 'max': 298.8}
+ region work ms {'n': 14306, 'avg': 5.9, 'p50': 5.8, 'p99': 10.8, 'p999': 18.6, 'max': 41.2} moves/tick 10.5 over80 0
+ parts p50/p99: pick+read 0.6 1.8 seal 1.8 4.0 world 1.6 3.5 finish 1.6 3.7
+ intake save ms {'n': 87383, 'avg': 0.7, 'p50': 0.6, 'p99': 2.3, 'p999': 4.3, 'max': 46.0}
+ idle ms {'n': 1211, 'avg': 2.4, 'p50': 1.7, 'p99': 5.2, 'p999': 37.3, 'max': 45.9} advanced 106794 ticks skipped because still busy 0 lock retries 277
+ delete ms {'n': 2207, 'avg': 13.9, 'p50': 20.8, 'p99': 26.2, 'p999': 28.9, 'max': 29.3} rows 2240563
+ wal MB/s 3.6 full pages 80220 checkpoints 1
+ answer p99 in last 30 s 260.0
+ slow (>25ms) samples: [(('gs', 'Timeout:VacuumDelay', 'autovacuum: VACUUM ANALYZE p'), 1759), (('gs', None, 'autovacuum: VACUUM ANALYZE p'), 110), (('gs', 'Timeout:VacuumDelay', 'autovacuum: VACUUM public.cm'), 40), (('ws', 'Timeout:VacuumDelay', 'autovacuum: VACUUM ANALYZE p'), 32), (('ws', None, 'autovacuum: VACUUM ANALYZE p'), 20), (('gs', 'IO:DataFileTruncate', 'autovacuum: VACUUM ANALYZE p'), 8), (('gs', 'IO:DataFileWrite', 'autovacuum: VACUUM ANALYZE p'), 7)]
+ slowest region work at s: [(175.75, 41), (175.75, 40), (175.75, 40), (84.0, 39), (175.75, 39), (84.0, 39), (175.75, 38), (84.0, 38)]
+== together500 rate=500/s together 300s players=500  sent=150000 finished=150000 left=0 repeats refused=35
+ answer ms {'n': 150000, 'avg': 267.6, 'p50': 266.9, 'p99': 277.9, 'p999': 288.6, 'max': 291.1}
+ region work ms {'n': 5540, 'avg': 6.7, 'p50': 6.9, 'p99': 16.1, 'p999': 21.2, 'max': 23.6} moves/tick 27.1 over80 0
+ parts p50/p99: pick+read 0.5 2.2 seal 2.1 6.0 world 1.7 5.2 finish 2.0 5.8
+ intake save ms {'n': 600, 'avg': 5.1, 'p50': 5.0, 'p99': 7.1, 'p999': 9.0, 'max': 9.0}
+ idle ms {'n': 1211, 'avg': 2.1, 'p50': 2.0, 'p99': 3.2, 'p999': 5.8, 'max': 14.3} advanced 115560 ticks skipped because still busy 0 lock retries 0
+ delete ms {'n': 2231, 'avg': 14.8, 'p50': 20.1, 'p99': 31.0, 'p999': 32.1, 'max': 32.5} rows 2240000
+ wal MB/s 3.8 full pages 85378 checkpoints 2
+ answer p99 in last 30 s 275.0
+ slow (>25ms) samples: [(('gs', 'Timeout:VacuumDelay', 'autovacuum: VACUUM ANALYZE p'), 1952), (('gs', None, 'autovacuum: VACUUM ANALYZE p'), 114), (('gs', 'Timeout:VacuumDelay', 'autovacuum: VACUUM public.cm'), 45), (('ws', 'Timeout:VacuumDelay', 'autovacuum: VACUUM ANALYZE p'), 42), (('ws', None, 'autovacuum: VACUUM ANALYZE p'), 19), (('gs', None, 'delete from member where cti'), 11), (('gs', 'IO:WalSync', 'autovacuum: VACUUM ANALYZE p'), 10)]
+ slowest region work at s: [(65.25, 24), (0.26, 23), (117.25, 23), (117.25, 23), (117.25, 22), (0.26, 21), (0.26, 21), (0.26, 20)]
+== check rate=500/s spread 20s players=1000  sent=10000 finished=10000 left=0 repeats refused=308
+ answer ms {'n': 10000, 'avg': 137.1, 'p50': 138.6, 'p99': 262.8, 'p999': 299.6, 'max': 326.2}
+ region work ms {'n': 967, 'avg': 5.8, 'p50': 5.6, 'p99': 11.3, 'p999': 20.6, 'max': 20.6} moves/tick 10.3 over80 0
+ parts p50/p99: pick+read 0.6 2.0 seal 1.7 3.7 world 1.5 3.5 finish 1.5 3.8
+ intake save ms {'n': 5819, 'avg': 0.7, 'p50': 0.6, 'p99': 1.7, 'p999': 3.4, 'max': 100.5} commands per save 1.8 deferred 240
+ answer by region p99 {0: 261.7, 1: 263.1, 2: 264.2, 3: 262.0, 4: 265.6, 5: 258.8}
+ idle ms {'n': 91, 'avg': 2.7, 'p50': 1.7, 'p99': 35.0, 'p999': 35.0, 'max': 35.0} advanced 8133 ticks skipped because still busy 0 lock retries 19
+ delete ms {'n': 420, 'avg': 2.5, 'p50': 2.5, 'p99': 4.8, 'p999': 5.1, 'max': 5.1} rows 420000
+ sizes MB {'cmd': 279, 'member': 258, 'region': 0} dead [('region', 359, 9100, 9100, 0), ('cmd', 20000, 0, 20000, 0), ('member', 424933, 9226, 10000, 0)]
+ wal MB/s 7.2 full pages 11670 checkpoints 0
+ answer p99 in last 30 s 262.8
+ slow (>25ms) samples: [(('gs', 'IO:WalSync', 'COMMIT'), 7), (('gs', 'LWLock:WALWrite', 'COMMIT'), 7)]
+ slowest region work at s: [(0.26, 21), (0.26, 18), (0.26, 17), (0.26, 17), (0.26, 13), (0.26, 13), (0.5, 13), (10.5, 11)]
+== one region locked 3x2s rate=500/s spread 30s players=1000  sent=15000 finished=15000 left=0 repeats refused=489
+ answer ms {'n': 15000, 'avg': 164.9, 'p50': 140.7, 'p99': 1634.5, 'p999': 2210.6, 'max': 2259.8}
+ region work ms {'n': 1416, 'avg': 10.1, 'p50': 5.8, 'p99': 12.6, 'p999': 1998.2, 'max': 2000.8} moves/tick 10.6 over80 3
+ parts p50/p99: pick+read 0.6 1.9 seal 1.9 4.3 world 1.6 3.6 finish 1.6 3.7
+ intake save ms {'n': 8730, 'avg': 0.8, 'p50': 0.7, 'p99': 1.7, 'p999': 3.1, 'max': 30.3} commands per save 1.6 deferred 102807
+ answer by region p99 {0: 259.4, 1: 261.0, 2: 262.4, 3: 257.2, 4: 260.5, 5: 2210.6}
+ idle ms {'n': 131, 'avg': 2.4, 'p50': 1.9, 'p99': 6.0, 'p999': 6.4, 'max': 6.4} advanced 11660 ticks skipped because still busy 24 lock retries 22
+ delete ms {'n': 620, 'avg': 3.2, 'p50': 3.1, 'p99': 6.7, 'p999': 9.1, 'max': 9.1} rows 620000
+ sizes MB {'cmd': 282, 'member': 260, 'region': 0} dead [('region', 576, 12824, 13076, 0), ('cmd', 30000, 0, 30000, 0), ('member', 629034, 12838, 15000, 0)]
+ wal MB/s 7.1 full pages 17104 checkpoints 0
+ answer p99 in last 30 s 1634.5
+ slow (>25ms) samples: [(('gs', 'Lock:transactionid', 'select 1 from region where i'), 572)]
+ slowest region work at s: [(8.01, 2001), (18.02, 1998), (13.01, 1998), (0.26, 21), (0.26, 20), (0.26, 19), (0.26, 17), (0.26, 16)]
+== hot region 80 percent rate=500/s spread 30s players=1000  sent=15000 finished=15000 left=0 repeats refused=453
+ answer ms {'n': 15000, 'avg': 142.0, 'p50': 143.6, 'p99': 264.7, 'p999': 269.4, 'max': 274.3}
+ region work ms {'n': 524, 'avg': 5.9, 'p50': 4.4, 'p99': 14.9, 'p999': 18.0, 'max': 18.0} moves/tick 28.6 over80 0
+ parts p50/p99: pick+read 0.6 3.7 seal 1.7 4.7 world 0.0 3.7 finish 1.4 5.4
+ intake save ms {'n': 8628, 'avg': 0.7, 'p50': 0.7, 'p99': 1.3, 'p999': 2.2, 'max': 9.5} commands per save 1.7 deferred 505
+ answer by region p99 {0: 264.9, 5: 253.7}
+ idle ms {'n': 131, 'avg': 2.5, 'p50': 1.8, 'p99': 5.6, 'p999': 7.6, 'max': 7.6} advanced 12576 ticks skipped because still busy 0 lock retries 29
+ delete ms {'n': 620, 'avg': 2.7, 'p50': 2.5, 'p99': 5.4, 'p999': 9.2, 'max': 9.2} rows 620000
+ sizes MB {'cmd': 284, 'member': 261, 'region': 0} dead [('region', 214, 13100, 13100, 0), ('cmd', 30000, 0, 30000, 0), ('member', 634289, 1555, 15000, 0)]
+ wal MB/s 7.3 full pages 17073 checkpoints 0
+ answer p99 in last 30 s 264.7
+ slow (>25ms) samples: []
+ slowest region work at s: [(0.26, 18), (1.75, 16), (20.26, 15), (17.75, 15), (0.5, 15), (19.75, 15), (1.25, 15), (9.01, 15)]
+== 100 small busy regions rate=500/s spread 40s players=1000  sent=20000 finished=20000 left=0 repeats refused=588
+ answer ms {'n': 20000, 'avg': 147.3, 'p50': 147.4, 'p99': 300.6, 'p999': 322.6, 'max': 343.9}
+ region work ms {'n': 11356, 'avg': 5.6, 'p50': 5.5, 'p99': 9.4, 'p999': 13.2, 'max': 19.1} moves/tick 1.8 over80 0
+ parts p50/p99: pick+read 0.5 1.3 seal 1.3 2.8 world 1.8 3.4 finish 1.8 3.8
+ intake save ms {'n': 11625, 'avg': 0.8, 'p50': 0.7, 'p99': 2.2, 'p999': 3.9, 'max': 14.1} commands per save 1.8 deferred 270
+ answer by region p99 {0: 317.1, 1: 293.1, 2: 302.0, 3: 279.8, 4: 310.4, 5: 302.3}
+ idle ms {'n': 171, 'avg': 1.9, 'p50': 1.6, 'p99': 4.9, 'p999': 5.6, 'max': 5.6} advanced 5744 ticks skipped because still busy 0 lock retries 15
+ delete ms {'n': 760, 'avg': 6.4, 'p50': 6.0, 'p99': 15.1, 'p999': 20.1, 'max': 20.1} rows 760000
+ sizes MB {'cmd': 281, 'member': 260, 'region': 0} dead [('region', 132, 17100, 17100, 0), ('cmd', 40000, 0, 40000, 0), ('member', 761117, 19828, 20000, 0)]
+ wal MB/s 6.9 full pages 20902 checkpoints 0
+ answer p99 in last 30 s 300.9
+ slow (>25ms) samples: []
+ slowest region work at s: [(0.26, 19), (0.26, 17), (0.26, 16), (0.26, 15), (39.5, 15), (28.76, 14), (31.01, 14), (0.26, 14)]
+== rate2000 rate=2000/s spread 40s players=2000  sent=80000 finished=80000 left=0 repeats refused=1355
+ answer ms {'n': 80000, 'avg': 139.9, 'p50': 137.7, 'p99': 269.5, 'p999': 279.6, 'max': 306.6}
+ region work ms {'n': 1911, 'avg': 10.5, 'p50': 10.6, 'p99': 19.6, 'p999': 26.6, 'max': 30.4} moves/tick 41.9 over80 0
+ parts p50/p99: pick+read 0.9 2.6 seal 3.3 7.5 world 2.6 6.1 finish 3.3 7.7
+ intake save ms {'n': 25041, 'avg': 0.8, 'p50': 0.7, 'p99': 2.3, 'p999': 3.7, 'max': 21.3} commands per save 3.2 deferred 3323
+ answer by region p99 {0: 272.9, 1: 266.8, 2: 266.9, 3: 269.7, 4: 266.1, 5: 268.1}
+ idle ms {'n': 171, 'avg': 2.4, 'p50': 1.6, 'p99': 8.2, 'p999': 15.9, 'max': 15.9} advanced 15189 ticks skipped because still busy 0 lock retries 37
+ delete ms {'n': 800, 'avg': 3.4, 'p50': 3.3, 'p99': 7.7, 'p999': 11.9, 'max': 11.9} rows 800000
+ sizes MB {'cmd': 317, 'member': 295, 'region': 0} dead [('region', 449, 17100, 17100, 0), ('cmd', 160000, 0, 160000, 0), ('member', 879949, 1230, 80000, 0)]
+ wal MB/s 11.5 full pages 22102 checkpoints 0
+ answer p99 in last 30 s 268.9
+ slow (>25ms) samples: []
+ slowest region work at s: [(0.27, 30), (0.27, 27), (0.27, 26), (0.27, 23), (19.0, 22), (19.0, 22), (0.75, 22), (0.27, 22)]
+== rate5000 rate=5000/s spread 40s players=5000  sent=200000 finished=200000 left=0 repeats refused=1519
+ answer ms {'n': 200000, 'avg': 154.1, 'p50': 152.1, 'p99': 291.4, 'p999': 307.1, 'max': 329.4}
+ region work ms {'n': 1911, 'avg': 20.7, 'p50': 21.7, 'p99': 37.3, 'p999': 47.9, 'max': 48.8} moves/tick 104.7 over80 0
+ parts p50/p99: pick+read 1.5 4.2 seal 6.5 13.0 world 5.2 11.3 finish 7.6 15.7
+ intake save ms {'n': 28365, 'avg': 0.9, 'p50': 0.7, 'p99': 3.4, 'p999': 5.4, 'max': 25.6} commands per save 7.0 deferred 19424
+ answer by region p99 {0: 296.4, 1: 289.0, 2: 290.6, 3: 293.6, 4: 284.2, 5: 292.6}
+ idle ms {'n': 171, 'avg': 3.3, 'p50': 1.8, 'p99': 11.1, 'p999': 12.5, 'max': 12.5} advanced 15189 ticks skipped because still busy 0 lock retries 83
+ delete ms {'n': 800, 'avg': 3.7, 'p50': 3.5, 'p99': 9.3, 'p999': 15.5, 'max': 15.5} rows 800000
+ sizes MB {'cmd': 384, 'member': 356, 'region': 0} dead [('region', 338, 17100, 17100, 0), ('cmd', 400000, 0, 400000, 0), ('member', 1000000, 39, 200000, 0)]
+ wal MB/s 21.7 full pages 29197 checkpoints 1
+ answer p99 in last 30 s 291.6
+ slow (>25ms) samples: []
+ slowest region work at s: [(0.26, 49), (0.26, 48), (0.26, 47), (36.5, 43), (39.76, 41), (0.26, 41), (34.26, 40), (28.76, 40)]
+== rate10000 rate=10000/s spread 40s players=10000  sent=400000 finished=400000 left=0 repeats refused=1371
+ answer ms {'n': 400000, 'avg': 181.2, 'p50': 178.6, 'p99': 340.7, 'p999': 362.2, 'max': 387.6}
+ region work ms {'n': 1946, 'avg': 40.7, 'p50': 45.1, 'p99': 70.3, 'p999': 80.3, 'max': 83.2} moves/tick 205.5 over80 2
+ parts p50/p99: pick+read 2.6 6.8 seal 12.4 23.3 world 9.8 21.4 finish 18.4 34.6
+ intake save ms {'n': 25727, 'avg': 1.5, 'p50': 1.0, 'p99': 6.2, 'p999': 12.4, 'max': 52.7} commands per save 15.5 deferred 110013
+ answer by region p99 {0: 342.4, 1: 341.7, 2: 338.9, 3: 338.8, 4: 338.6, 5: 339.5}
+ idle ms {'n': 171, 'avg': 3.1, 'p50': 1.8, 'p99': 10.1, 'p999': 15.2, 'max': 15.2} advanced 15154 ticks skipped because still busy 0 lock retries 68
+ delete ms {'n': 780, 'avg': 4.3, 'p50': 3.7, 'p99': 13.7, 'p999': 35.3, 'max': 35.3} rows 780000
+ sizes MB {'cmd': 497, 'member': 456, 'region': 0} dead [('region', 374, 17100, 17100, 0), ('cmd', 800000, 0, 800000, 0), ('member', 1180000, 69, 400000, 0)]
+ wal MB/s 38.8 full pages 43761 checkpoints 2
+ answer p99 in last 30 s 340.9
+ slow (>25ms) samples: [(('gs', 'LWLock:WALWrite', 'COMMIT'), 6), (('gs', 'IO:WalSync', 'COMMIT'), 3), (('gs', 'IO:WalSync', 'delete from member where cti'), 1)]
+ slowest region work at s: [(24.75, 83), (0.26, 80), (16.0, 79), (28.0, 79), (32.5, 77), (38.06, 77), (32.5, 75), (32.5, 75)]
+== rate15000 rate=15000/s spread 40s players=15000  sent=600000 finished=600000 left=0 repeats refused=1094
+ answer ms {'n': 600000, 'avg': 224.6, 'p50': 215.9, 'p99': 440.3, 'p999': 682.9, 'max': 904.2}
+ region work ms {'n': 1907, 'avg': 70.2, 'p50': 77.8, 'p99': 143.8, 'p999': 223.6, 'max': 248.9} moves/tick 314.6 over80 883
+ parts p50/p99: pick+read 4.2 10.3 seal 18.8 41.6 world 15.5 33.3 finish 36.0 74.2
+ intake save ms {'n': 20437, 'avg': 2.6, 'p50': 1.6, 'p99': 10.4, 'p999': 17.5, 'max': 129.2} commands per save 29.2 deferred 425595
+ answer by region p99 {0: 504.5, 1: 439.6, 2: 428.8, 3: 448.9, 4: 422.3, 5: 470.4}
+ idle ms {'n': 171, 'avg': 4.3, 'p50': 2.1, 'p99': 17.6, 'p999': 36.5, 'max': 36.5} advanced 15182 ticks skipped because still busy 11 lock retries 122
+ delete ms {'n': 760, 'avg': 5.6, 'p50': 4.6, 'p99': 21.0, 'p999': 53.0, 'max': 53.0} rows 760000
+ sizes MB {'cmd': 617, 'member': 559, 'region': 0} dead [('region', 273, 17089, 17089, 0), ('cmd', 1200000, 0, 1200000, 0), ('member', 1360000, 25, 600000, 0)]
+ wal MB/s 59.0 full pages 75532 checkpoints 4
+ answer p99 in last 30 s 460.3
+ slow (>25ms) samples: [(('gs', None, 'update member m set result=1'), 584), (('gs', 'LWLock:WALWrite', 'COMMIT'), 56), (('gs', 'LWLock:WALBufMapping', 'update member m set result=1'), 23), (('gs', 'IO:WalSync', 'COMMIT'), 14), (('gs', 'Lock:transactionid', 'select 1 from region where i'), 12), (('gs', 'LWLock:WALInsert', 'update member m set result=1'), 4), (('gs', 'LWLock:WALWrite', 'delete from member where cti'), 3)]
+ slowest region work at s: [(35.95, 249), (35.92, 224), (35.88, 215), (35.3, 211), (35.76, 201), (35.31, 198), (35.94, 198), (35.76, 191)]
+== rate20000 rate=20000/s spread 40s players=20000  sent=800000 finished=799739 left=261 repeats refused=800
+ answer ms {'n': 799739, 'avg': 24817.5, 'p50': 26427.9, 'p99': 50252.4, 'p999': 50760.7, 'max': 50975.5}
+ region work ms {'n': 1128, 'avg': 470.6, 'p50': 194.5, 'p99': 1738.7, 'p999': 2203.8, 'max': 2324.1} moves/tick 709.0 over80 901
+ parts p50/p99: pick+read 1.3 76.5 seal 139.5 763.7 world 0.0 170.2 finish 6.9 929.9
+ intake save ms {'n': 14043, 'avg': 5.3, 'p50': 2.7, 'p99': 39.7, 'p999': 68.9, 'max': 108.3} commands per save 54.9 deferred 13707665
+ answer by region p99 {0: 49189.1, 1: 49591.7, 2: 50286.2, 3: 50237.9, 4: 50505.4, 5: 50596.3}
+ idle ms {'n': 359, 'avg': 11.8, 'p50': 5.8, 'p99': 89.6, 'p999': 98.9, 'max': 98.9} advanced 28892 ticks skipped because still busy 5873 lock retries 523
+ delete ms {'n': 680, 'avg': 12.4, 'p50': 11.0, 'p99': 49.2, 'p999': 101.9, 'max': 101.9} rows 680000
+ sizes MB {'cmd': 754, 'member': 663, 'region': 0} dead [('region', 562, 29821, 30020, 1), ('cmd', 607839, 0, 1599478, 1), ('member', 1479739, 23, 799739, 0)]
+ wal MB/s 86.6 full pages 151090 checkpoints 7
+ answer p99 in last 30 s 50341.6
+ slow (>25ms) samples: [(('gs', None, 'update member m set result=1'), 9196), (('gs', None, 'update cmd set state=1 where'), 5735), (('gs', 'LWLock:WALBufMapping', 'update member m set result=1'), 133), (('gs', None, 'update cmd set state=2,resul'), 117), (('gs', 'Lock:transactionid', 'select 1 from region where i'), 113), (('gs', 'IO:DataFileWrite', 'update cmd set state=1 where'), 110), (('gs', 'LWLock:WALBufMapping', 'update cmd set state=1 where'), 90)]
+ slowest region work at s: [(37.82, 2324), (35.69, 2204), (38.01, 2080), (34.81, 2001), (35.83, 1988), (37.9, 1950), (37.13, 1912), (32.94, 1872)]
+
+== later runs, summary (session-row lock and counter added)
+500/s, 60 s: answer p99 261 ms; region work p99 11.8 ms
+5,000 at the same moment: answer p99 791 ms; region work p99 54, max 67 ms
+disk alone, no database running: 1 in 1,000 syncs 7.6 ms, worst 72 ms
