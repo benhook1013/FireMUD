@@ -17,7 +17,7 @@ class PublicAddress:
     """Kept in the install folder, so every later version gets the same name."""
 
     def __init__(self, folder):
-        self._path = folder / "public.json"
+        self._path, self.edge = folder / "public.json", folder / "telnet-edge"
 
     @property
     def origin(self):
@@ -27,13 +27,16 @@ class PublicAddress:
     def keep(self, origin):
         require(_ORIGIN.fullmatch(origin), "The origin must look like https://play.example.org, "
                                            "in lower case and without a path")
-        pending = self._path.with_suffix(".pending")
-        pending.unlink(missing_ok=True)
-        write_private(pending, json.dumps({"origin": origin}))
-        pending.replace(self._path)
+        _replace(self._path, json.dumps({"origin": origin}))
+
+    def write_edge(self, keys):
+        """What the proxy needs to prove itself to TCP Proxy's listener. Only ``public`` ever replaces these files."""
+        self.edge.mkdir(mode=0o700, exist_ok=True)
+        _replace(self.edge / "ca.crt", keys.read("workload-ca/ca.crt"))
+        _replace(self.edge / "client.pem", keys.edge_client())
 
     def applied(self, objects):
-        """The same objects with the public page as a second allowed origin and TCP Proxy's listener for the proxy."""
+        """The same objects with the public page as the only allowed origin and TCP Proxy's listener for the proxy."""
         origin = self.origin
         return [self._change(row, origin) for row in objects] if origin else objects
 
@@ -48,7 +51,15 @@ class PublicAddress:
         (container,) = row["spec"]["template"]["spec"]["containers"]
         if row["metadata"]["name"] == layout.GATEWAY:
             (setting,) = (entry for entry in container["env"] if entry["name"] == _ORIGINS)
-            setting["value"] += "," + origin
+            setting["value"] = origin
         else:
             container["env"].append({"name": _LISTENER, "value": str(PROXY_PORT)})
         return row
+
+
+def _replace(path, content):
+    """The final name only ever holds the whole file."""
+    pending = path.with_name(path.name + ".pending")
+    pending.unlink(missing_ok=True)
+    write_private(pending, content)
+    pending.replace(path)

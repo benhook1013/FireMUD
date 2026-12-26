@@ -115,7 +115,7 @@ class Operators:
     def register_person(self, person):
         """Account's own registration. The same operation ID with the same details is its exact retry."""
         operation = self.journal.operation(person)
-        name, email = layout.PEOPLE[person]
+        name, email = self.keys.account(person)
         try:
             answer = fields(self._call(layout.ACCOUNT, f"{_ACCOUNT}/RegisterHuman", message(
                 (1, 1), (2, operation), (3, name), (4, email), (5, self.keys.password(person)))),
@@ -129,7 +129,7 @@ class Operators:
 
     def _primary(self, request=None, context=None):
         """A new sign-in for each call, unless its IDs are given. The owner issues its own short credential."""
-        return message((1, request or str(uuid4())), (2, context or str(uuid4())), (3, layout.PEOPLE["creator"][1]),
+        return message((1, request or str(uuid4())), (2, context or str(uuid4())), (3, self.keys.account("creator")[1]),
                        (4, self.keys.password("creator")))
 
     def _phase(self, method, *body, reply, timeout=180, sign_in=()):
@@ -287,7 +287,7 @@ class Operators:
         except OutcomeUnknown:
             # Nothing is settled yet. Repeating the order never renews or duplicates it.
             found = self._assignment(retained, "AssignPreseeded", message(
-                (1, 1), (2, operation), (3, layout.CHARACTER_CHOICE), (4, layout.PEOPLE["creator"][1]),
+                (1, 1), (2, operation), (3, layout.CHARACTER_CHOICE), (4, self.keys.account("creator")[1]),
                 (5, self.keys.password("creator")), (6, exact_uuid(player_account_id))))
         if found["outcome"] != "COMMITTED":
             require(found["outcome"] == "HELD", f"Account ended the assignment as {found['outcome']}")

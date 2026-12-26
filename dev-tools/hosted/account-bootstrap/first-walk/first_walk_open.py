@@ -105,7 +105,7 @@ def write_sign_ins(folder, keys):
     """The players' passwords go into one private file and never onto the screen."""
     path = folder / _SIGN_INS
     path.unlink(missing_ok=True)
-    write_private(path, "".join(f"LOGIN {layout.PEOPLE[person][1]} {keys.password(person)}\n"
+    write_private(path, "".join(f"LOGIN {' '.join(keys.sign_in(person))}\n"
                                 for person in layout.PLAYERS))
     return path
 

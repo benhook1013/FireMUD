@@ -19,10 +19,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "first-walk"))
 import first_walk_backup as backups
 import first_walk_cluster as clusters
 import first_walk_install as installer
+import first_walk_keys as keyring
 import first_walk_layout as layout
 import first_walk_open as opened
 import first_walk_state as state
 import first_walk_update as updates
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding, load_pem_private_key
+from cryptography.x509.oid import ExtendedKeyUsageOID
 from first_walk_public import PublicAddress
 
 HOST = "play.example.org"
@@ -49,7 +53,7 @@ class PublicAddressTest(unittest.TestCase):
         address.keep(f"https://{HOST}")
         self.assertEqual((address.origin, address._path.stat().st_mode & 0o777), (f"https://{HOST}", 0o600))
 
-    def test_it_adds_one_origin_and_the_listener_for_the_proxy(self):
+    def test_it_allows_only_its_own_origin_and_adds_the_listener_for_the_proxy(self):
         address = PublicAddress(private_temporary(self))
 
         def deployment(name, env):
@@ -64,10 +68,31 @@ class PublicAddressTest(unittest.TestCase):
         web, telnet, other = address.applied(rows)
         self.assertEqual(rows, before)
         self.assertEqual(web["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"],
-                         f"http://localhost:5173,https://{HOST}")
+                         f"https://{HOST}")
         self.assertEqual(telnet["spec"]["template"]["spec"]["containers"][0]["env"],
                          [{"name": "A", "value": "b"}, {"name": "TCP_PROXY_PROXY_PROTOCOL_PORT", "value": "2325"}])
         self.assertIs(other, rows[2])
+
+    def test_the_proxy_gets_a_client_certificate_of_the_workload_authority(self):
+        keys = keyring.InstallKeys(private_temporary(self))
+        key = keyring._new_key()
+        authority = keyring._certificate("workloads", key, None, key, authority=True)
+        keys._write("workload-ca/ca.crt", authority.public_bytes(Encoding.PEM))
+        keys._write("workload-ca/ca.key", keyring._private_pem(key))
+        address = PublicAddress(keys.root.parent)
+        for _ in range(2):  # Every ``public`` makes a new one.
+            address.write_edge(keys)
+        self.assertEqual({path.name: path.stat().st_mode & 0o777 for path in address.edge.iterdir()},
+                         {"ca.crt": 0o600, "client.pem": 0o600})
+        pem = (address.edge / "client.pem").read_bytes()
+        leaf = x509.load_pem_x509_certificate(pem)
+        leaf.verify_directly_issued_by(authority)
+        self.assertEqual(load_pem_private_key(pem, None).public_key(), leaf.public_key())
+        names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        self.assertEqual(names.get_values_for_type(x509.UniformResourceIdentifier),
+                         ["spiffe://firemud/ns/playable-dev/sa/telnet-edge"])
+        self.assertEqual(list(leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value),
+                         [ExtendedKeyUsageOID.CLIENT_AUTH])
 
     def test_the_overlay_still_has_the_setting_this_changes(self):
         text = (layout.OVERLAY / "ingress-inputs.yaml").read_text(encoding="utf-8")

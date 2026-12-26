@@ -505,6 +505,7 @@ SELECT json_build_object(
         self.bind()
         self._finish_update()
         self.address.keep(self.options.origin)
+        self.address.write_edge(self.keys)
         self.out(f"public: {self.options.origin}; restarting the services")
         self.restart_services()
 
