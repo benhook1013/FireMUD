@@ -46,7 +46,7 @@ The regional command design was approved on 26 December 2026. The existing playe
 
 | Owner | Contract |
 | --- | --- |
-| Game Session | [Forwarding, region ownership, picked commands and LOOK evidence](../../protos/game-session/v1/region_command.proto). [Cutoff, region, session, actor, working command, history, batch and notice tables](../../services/game-session-service/src/contract/V1093__region_commands.sql). |
+| Game Session | [Forwarding, region ownership, picked commands and LOOK evidence](../../protos/game-session/v1/region_command.proto). [Cutoff, region, session, actor, working command, history, batch and notice tables](../../services/game-session-service/src/contract/V1094__region_commands.sql). |
 | Game Logic | [Planning and LOOK composition](../../protos/game-logic/v1/region_planning.proto). |
 | World | [Route facts, sealed moves, answers, settlement and room reads](../../protos/world-management/v1/region_moves.proto). [Region owner and retained answer sets](../../services/world-management-service/src/contract/V1081__region_move_answers.sql). |
 | Entity | [Room entity and ground reads](../../protos/entity-management/v1/region_look.proto). |

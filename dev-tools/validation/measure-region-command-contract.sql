@@ -8,7 +8,7 @@
 \set ON_ERROR_STOP on
 CREATE SCHEMA measure_session;
 SET search_path = measure_session;
-\ir ../../services/game-session-service/src/contract/V1093__region_commands.sql
+\ir ../../services/game-session-service/src/contract/V1094__region_commands.sql
 SELECT version();
 SELECT name, setting, unit FROM pg_settings
 WHERE name IN ('block_size','shared_buffers','default_toast_compression','autovacuum','fsync','synchronous_commit');
