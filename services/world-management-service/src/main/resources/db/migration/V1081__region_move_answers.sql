@@ -6,7 +6,7 @@ CREATE TABLE world_move_region (
     region_id UUID NOT NULL,
     PRIMARY KEY (tenant_id, game_instance_id, region_id),
     region_epoch BIGINT NOT NULL CHECK (region_epoch > 0),
-    executor_fence TEXT NOT NULL CHECK (executor_fence <> ''),
+    executor_fence TEXT NOT NULL CHECK (length(executor_fence) > 0),
     owner_count BIGINT NOT NULL CHECK (owner_count > 0),
     -- Installing a higher epoch resets this to -1 before tick zero.
     last_batch_tick BIGINT NOT NULL DEFAULT -1 CHECK (last_batch_tick >= -1),
