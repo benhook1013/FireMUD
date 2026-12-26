@@ -84,16 +84,18 @@ Cache/Rate‑Limit Redis (gateway rate limiting, caches):
 | `FIREMUD_REDIS_CACHE_USERNAME` / `FIREMUD_REDIS_CACHE_PASSWORD` | Cache/Rate‑Limit Redis login, when the server requires one |
 | `FIREMUD_REDIS_CACHE_USE_SSL` / `FIREMUD_REDIS_CACHE_START_TLS` / `FIREMUD_REDIS_CACHE_VERIFY_PEER` | Cache/Rate‑Limit Redis TLS settings |
 
-Precedence rule:
+Precedence rule for the shared role clients:
 
 - For either role (`COORD` or `CACHE`), a nonblank `FIREMUD_REDIS_*_URL` supplies the host, port, database, credentials and TLS mode. The corresponding separate `*_HOST`, `*_PORT`, `*_USERNAME`, `*_PASSWORD`, `*_USE_SSL` and `*_START_TLS` settings do not override the URL or supply missing credentials. The role's `*_VERIFY_PEER` still controls peer verification when TLS is enabled. In particular, a plain `redis://` URL with `*_USE_SSL=true` still selects plaintext; use a TLS URL (`rediss://`) when TLS is required. Without a URL, the separate role settings determine the connection.
+
+- **Gateway rate limiting is a separate native Spring Redis client.** Its packaged [application configuration](../../../services/spring-cloud-gateway/src/main/resources/application.yml) binds `spring.data.redis.host` and `spring.data.redis.port` from `FIREMUD_REDIS_CACHE_HOST` and `FIREMUD_REDIS_CACHE_PORT` (fallbacks `redis` and `6379`). It does not bind `FIREMUD_REDIS_CACHE_URL` or the role-specific username/password/TLS settings to this client. Set the cache host and port explicitly for Gateway even when a role URL is supplied elsewhere, and validate the actual native client endpoint. Any native Spring authentication/TLS settings required by the selected deployment need separate configuration and qualification; the shared role settings do not establish them. The packaged fallbacks are not evidence of the required role separation.
 
 Precedence and safety rules:
 
 - All deployments (dev and non‑dev), except the explicitly labelled one-shot ephemeral test/CI exception below, **must** configure explicit, **distinct** endpoints for coordination and cache/rate-limit traffic. Individual services configure the role or roles they use:
-  - Coordination clients resolve their connection from `FIREMUD_REDIS_COORD_URL` (if set) or `FIREMUD_REDIS_COORD_HOST` / `FIREMUD_REDIS_COORD_PORT`.
-  - Cache/rate‑limit clients resolve their connection from `FIREMUD_REDIS_CACHE_URL` (if set) or `FIREMUD_REDIS_CACHE_HOST` / `FIREMUD_REDIS_CACHE_PORT`.
-- Services **fail fast at startup** if:
+  - Shared Coordination role clients resolve their connection from `FIREMUD_REDIS_COORD_URL` (if set) or `FIREMUD_REDIS_COORD_HOST` / `FIREMUD_REDIS_COORD_PORT`.
+  - Shared Cache/Rate-Limit role clients resolve their connection from `FIREMUD_REDIS_CACHE_URL` (if set) or `FIREMUD_REDIS_CACHE_HOST` / `FIREMUD_REDIS_CACHE_PORT`; Gateway's native rate-limiter uses the separate host/port wiring above.
+- Services using the shared role clients **fail fast at startup** if:
   - They require Coordination Redis but lack either `FIREMUD_REDIS_COORD_URL` or `FIREMUD_REDIS_COORD_HOST` / `FIREMUD_REDIS_COORD_PORT`, or
   - They require Cache/Rate‑Limit Redis but lack either `FIREMUD_REDIS_CACHE_URL` or `FIREMUD_REDIS_CACHE_HOST` / `FIREMUD_REDIS_CACHE_PORT`.
 - It is **not supported** to point Coordination and Cache/Rate‑Limit roles at the same resolved endpoint in any **non-ephemeral or player-facing** environment, including local development, staging, production, and hosted `pr-preview`. This prohibition applies regardless of whether configuration uses `*_URL` or `*_HOST`/`*_PORT`. Coordination and cache/rate‑limit roles run on separate Redis deployments (for example, two containers on the same developer machine). The [role clients](../system-architecture-redis-usage-and-profiles.md#redis-role-clients) reject a detected endpoint collision when both role settings are present in the same service outside the ephemeral exception. The Coordination startup gate always checks the Coordination no-eviction policy, and also compares Redis process identities when the Cache endpoint is configured outside that exception. Neither endpoint comparison nor process-identity comparison can detect a shared server when the roles are configured only in different services. Independently validate the resolved role endpoints and actual Redis processes across the entire deployment; a successful service startup is not deployment-wide isolation evidence.
