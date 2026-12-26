@@ -1,0 +1,180 @@
+package net.firedevops.firemud.common.command;
+
+import java.util.List;
+import java.util.Optional;
+import net.firedevops.firemud.gamesession.v1.LookFloor;
+import net.firedevops.firemud.gamesession.v1.LookProof;
+import net.firedevops.firemud.gamesession.v1.LookWorkSpan;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
+
+/** Pure predicates on already scoped records. Callers own locks, authority and persistence. */
+public final class CommandTransitions {
+  private CommandTransitions() {}
+
+  public enum State {
+    WAITING,
+    IN_BATCH,
+    APPLIED,
+    REFUSED,
+    NEVER,
+    NOT_APPLIED,
+    LOST_BEFORE_STAGING;
+
+    public boolean permits(State next) {
+      return switch (this) {
+        case WAITING -> next == IN_BATCH || next == NOT_APPLIED || next == LOST_BEFORE_STAGING;
+        case IN_BATCH -> next == APPLIED || next == REFUSED || next == NEVER;
+        default -> false;
+      };
+    }
+  }
+
+  /** NOT_SERVED is a local lookup miss. It cannot appear in an end notification. */
+  public enum EndReason {
+    ENDED_BY_ACCOUNT,
+    UNCONFIRMED,
+    CONTINUITY_OVER,
+    LOGOUT,
+    DISCONNECTED
+  }
+
+  public enum HolderEvidence {
+    SERVED,
+    NOT_SERVED,
+    NO_REPLY,
+    GONE,
+    CRASHED,
+    REPLACED
+  }
+
+  public enum Disposition {
+    KEEP,
+    ASK_HOLDER,
+    WAIT,
+    DROP,
+    LOST
+  }
+
+  public static Disposition waitingAfterHandoff(HolderEvidence evidence, boolean expired) {
+    return switch (evidence) {
+      case NOT_SERVED -> Disposition.ASK_HOLDER;
+      case NO_REPLY -> expired ? Disposition.DROP : Disposition.WAIT;
+      case SERVED -> expired ? Disposition.DROP : Disposition.KEEP;
+      case GONE -> Disposition.DROP;
+      case REPLACED -> Disposition.KEEP;
+      case CRASHED -> Disposition.LOST;
+    };
+  }
+
+  public static boolean lostWithServer(
+      State state, long savedGeneration, long lostGeneration, boolean transferred) {
+    return state == State.WAITING && savedGeneration == lostGeneration && !transferred;
+  }
+
+  public static long resumedPath(long lastPath, long brokenPath) {
+    return lastPath > brokenPath ? lastPath : Math.incrementExact(brokenPath);
+  }
+
+  public static boolean installsSuccessor(RegionOwner prior, RegionOwner next) {
+    return MoveBatchContract.validOwner(prior)
+        && MoveBatchContract.validOwner(next)
+        && prior.getRegion().equals(next.getRegion())
+        && next.getRegionEpoch() >= prior.getRegionEpoch()
+        && !next.getExecutorFence().isBlank()
+        && !prior.getExecutorFence().equals(next.getExecutorFence())
+        && prior.getOwnerCount() > 0
+        && prior.getOwnerCount() < Long.MAX_VALUE
+        && next.getOwnerCount() == prior.getOwnerCount() + 1;
+  }
+
+  /** The immediate next tick is the only legal idle advance. Test after acquiring the lock. */
+  public static boolean canAdvanceIdle(
+      RegionOwner installed,
+      RegionOwner expected,
+      long lastTick,
+      long tick,
+      boolean active,
+      boolean leaseCurrent,
+      boolean openBatch,
+      boolean eligibleWork) {
+    return installed.equals(expected)
+        && active
+        && leaseCurrent
+        && !openBatch
+        && !eligibleWork
+        && tick >= 0
+        && tick == lastTick + 1;
+  }
+
+  public static long firstStepTick(
+      long nextTick, Optional<Long> lastStep, long delayMs, int tickMs) {
+    if (nextTick < 0 || delayMs < 0 || tickMs <= 0) {
+      throw new IllegalArgumentException("Invalid step timing");
+    }
+    return lastStep
+        .map(tick -> Math.max(nextTick, Math.addExact(tick, Math.ceilDiv(delayMs, tickMs))))
+        .orElse(nextTick);
+  }
+
+  /** Only preceding steps from this connection enter the LOOK barrier. */
+  public enum Step {
+    UNSAVED,
+    WAITING,
+    SEALED,
+    FINISHED;
+
+    public boolean holdsLook(long firstTick, long nextTick) {
+      return this == UNSAVED || this == SEALED || (this == WAITING && firstTick <= nextTick);
+    }
+  }
+
+  public record PrecedingStep(Step state, long firstTick) {}
+
+  public enum LookDecision {
+    READ,
+    WAIT,
+    STEP_UNDER_WAY
+  }
+
+  /** Re-evaluate the remaining preceding steps after every save or finish. */
+  public static LookDecision look(List<PrecedingStep> steps, long nextTick, boolean expired) {
+    if (steps.stream().noneMatch(s -> s.state().holdsLook(s.firstTick(), nextTick))) {
+      return LookDecision.READ;
+    }
+    return expired ? LookDecision.STEP_UNDER_WAY : LookDecision.WAIT;
+  }
+
+  public record Queued(State state, long path, boolean dependsOnPlace) {
+    public boolean droppedByFailure(long brokenPath) {
+      return state == State.WAITING && dependsOnPlace && path <= brokenPath;
+    }
+
+    public boolean droppedByStepBack(long newPath) {
+      return state == State.WAITING && dependsOnPlace && path < newPath;
+    }
+  }
+
+  /** Both pick and the fresh idle check use the head of each independent order. */
+  public static boolean eligible(boolean firstInLine, long firstTick, long tick) {
+    return firstInLine && firstTick <= tick;
+  }
+
+  public static boolean provesFloor(LookFloor floor, LookWorkSpan span, LookProof proof) {
+    return floor.hasRegion()
+        && floor.getRegionEpoch() > 0
+        && floor.getRoomInstanceId() > 0
+        && floor.hasCommittedTick()
+        && floor.getCommittedTick() >= -1
+        && span.hasLastWorkTick()
+        && span.getLastWorkTick() >= -1
+        && span.getLastWorkTick() <= floor.getCommittedTick()
+        && span.hasNoLaterWorkThroughTick()
+        && span.getNoLaterWorkThroughTick() == floor.getCommittedTick()
+        && floor.equals(proof.getFloor())
+        && proof.hasAppliedWorkTick()
+        && proof.getAppliedWorkTick() >= span.getLastWorkTick()
+        && proof.hasServedThroughTick()
+        && proof.getServedThroughTick() >= floor.getCommittedTick()
+        && !proof.getComponentVersion().isBlank();
+  }
+}
