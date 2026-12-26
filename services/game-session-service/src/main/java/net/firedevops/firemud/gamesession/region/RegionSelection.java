@@ -77,7 +77,7 @@ final class RegionSelection {
           result.putAll(pick(db, group, budget));
         } catch (DataAccessException badRegion) {
           if (group.size() != 1) throw badRegion;
-          // Retry this turn alone. Its scheduler owns the failure count and stall decision.
+          // Retry this turn alone. Repeated errors without an answer do not prove a conflict.
         }
       }
       return Map.copyOf(result);

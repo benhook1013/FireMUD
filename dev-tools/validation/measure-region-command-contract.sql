@@ -118,13 +118,15 @@ BEGIN
     COMMIT;
 
     IF (k+1)%300=0 OR k+1=run.ticks THEN
-        UPDATE gs_command_cutoff SET refuse_before=greatest(refuse_before,clock_timestamp()-keep_for);
+        UPDATE gs_command_cutoff SET refuse_before=greatest(refuse_before,clock_timestamp()-keep_for)
+        WHERE singleton AND NOT restore_pending;
         COMMIT;
         -- No external recovery or hold readers exist in this disposable run.
         FOR expired IN 0..((k+1)/300-9) LOOP
             CONTINUE WHEN to_regclass('history_'||expired) IS NULL;
             high_id := boundary(run.origin_ms+(expired+1)*75000);
-            IF (SELECT refuse_before FROM gs_command_cutoff)>=to_timestamp((run.origin_ms+(expired+1)*75000)/1000.0)
+            IF (SELECT refuse_before FROM gs_command_cutoff WHERE singleton AND NOT restore_pending FOR UPDATE)
+               >=to_timestamp((run.origin_ms+(expired+1)*75000)/1000.0)
                AND NOT EXISTS (SELECT FROM gs_region_command WHERE command_id<high_id)
                AND NOT EXISTS (SELECT FROM gs_command_history h CROSS JOIN gs_command_cutoff c
                    WHERE h.command_id<high_id AND h.finished_at>transaction_timestamp()-c.result_keep_for) THEN

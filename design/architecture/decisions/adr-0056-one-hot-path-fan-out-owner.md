@@ -30,7 +30,7 @@ Current gameplay paths have bounded orchestration seams, but the universal one-o
 
 The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.
 
-- Game Session is the fan-out owner of `MOVE`. It asks Game Logic to plan the tick's moves, seals the result, sends the sealed batch directly to World and records World's answers. It owns retries and the time limit for the whole operation.
+- Game Session is the fan-out owner of `MOVE`. It asks Game Logic to plan the tick's moves, seals the result, sends the sealed batch directly to World and records World's answers. It owns retries and the time limit for the whole operation. If that deadline passes without an answer, the sealed batch remains pending for [reconciliation](../system-architecture-ticks.md#planning-sealing-and-finishing).
 - Game Logic still decides each move by the game's rules. It does not send the change to World.
 - The two authoritative participants are Game Logic and World. While planning, Game Logic makes one read of World for the whole batch. World is already counted, so this adds no third participant. No other nested call is allowed.
 - `LOOK` is unchanged: Game Logic composes World and Entity.

@@ -11,6 +11,7 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
@@ -44,6 +45,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Runs from the fixed preset's real placement in an isolated, migrated PostgreSQL schema. */
 public final class RegionMovePostgresProof {
+  private static final Random EVIDENCE_RANDOM = new Random(31);
+
   private final DSLContext sql;
   private final AtomicInteger statements = new AtomicInteger();
   private final TransactionTemplate tx;
@@ -188,7 +191,7 @@ public final class RegionMovePostgresProof {
               + " WHERE initial_location_operation_id=?",
           placement);
       byte[] evidence = new byte[247000];
-      new java.util.Random(31).nextBytes(evidence);
+      EVIDENCE_RANDOM.nextBytes(evidence);
       sql.execute(
           """
           INSERT INTO character_location
