@@ -15,6 +15,7 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayloa
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionBinding;
+import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence.OwnedAffectedTuple;
 import net.firedevops.firemud.gamedesign.draft.AuthoredDraftPublishSelection;
 import net.firedevops.firemud.gamedesign.draft.AuthoredDraftPublishSelection.PublishIntent;
 import net.firedevops.firemud.gamedesign.draft.DraftCommitCoordinatorRepository.PublicationEvidence;
@@ -71,16 +72,16 @@ class AuthoredDraftPublishSelectionTest {
         .contains("\"sourceGameRowId\":\"9007199254740995\"")
         .contains("\"expectedVersionStateEpoch\":\"" + LARGE_COUNTER + "\"");
     assertThat(restored.selectedCommit()).isEqualTo(binding.reference());
-    assertThat(restored.fenceResultVectorDigest()).isEqualTo(fence.resultVectorJson());
+    assertThat(restored.fenceResultVectorDigest()).isEqualTo(sha256(fence.resultVectorJson()));
     assertThat(restored.fenceCreatedAt()).isEqualTo("2026-10-05T00:00:00Z");
-    // Independent original V43 object layout. Extraction must preserve its exact bytes/digest.
-    byte[] legacy =
+    // Independent layout of the stored object.
+    byte[] expected =
         Rfc8785CanonicalJson.canonicalizeUtf8(
             new ObjectMapper()
                 .writeValueAsString(
                     Map.of(
                         "schemaVersion",
-                        "1",
+                        "2",
                         "intent",
                         Map.of(
                             "canonicalTenantId",
@@ -115,10 +116,10 @@ class AuthoredDraftPublishSelectionTest {
                             target.sourceGameTenantKey(),
                             "sourceProvenanceKind",
                             target.sourceProvenanceKind()),
-                        "selectedCommitBindingJson",
-                        binding.canonicalJson(),
-                        "selectedCommitDigest",
-                        binding.digest(),
+                        "worldAffectedTuplesDigest",
+                        OwnedAffectedTuple.digest(binding),
+                        "helpTopicsDigest",
+                        sha256("{\"topics\":{}}"),
                         "synchronizedFence",
                         Map.of(
                             "requestId",
@@ -127,16 +128,16 @@ class AuthoredDraftPublishSelectionTest {
                             fence.commitId().toString(),
                             "inputDigest",
                             fence.inputDigest(),
-                            "resultVectorJson",
-                            fence.resultVectorJson(),
+                            "resultVectorDigest",
+                            sha256(fence.resultVectorJson()),
                             "createdAt",
                             "2026-10-05T00:00:00Z"))));
-    assertThat(selection.canonicalBytes()).containsExactly(legacy);
-    assertThat(selection.digest()).isEqualTo(DraftAuthorizationFenceBinding.digest(legacy));
+    assertThat(selection.canonicalBytes()).containsExactly(expected);
+    assertThat(selection.digest()).isEqualTo(DraftAuthorizationFenceBinding.digest(expected));
     var shared =
         AuthoredDraftPublishSelectionBinding.fromStored(
             selection.canonicalJson(), selection.digest());
-    assertThat(shared.canonicalBytes()).containsExactly(legacy);
+    assertThat(shared.canonicalBytes()).containsExactly(expected);
   }
 
   @Test
@@ -158,6 +159,11 @@ class AuthoredDraftPublishSelectionTest {
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("positive canonical decimal");
     assertThat(original).isNotEqualTo(intent(target, binding, "changed notes"));
+  }
+
+  private static String sha256(String text) {
+    return DraftAuthorizationFenceBinding.digest(
+        text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
   }
 
   private static TargetProof target() {

@@ -20,7 +20,7 @@ import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalResponse;
  * message contains a credential, and neither response is an owner outcome.
  */
 public final class DevReviewedDraftGrpcCodec {
-  public static final int MAX_BINDING_BYTES = 256 * 1024;
+  public static final int MAX_BINDING_BYTES = 512 * 1024;
 
   /** The Account binding embeds the proposal twice, beside bounded Account source evidence. */
   public static final int MAX_ACCOUNT_BINDING_BYTES = 1024 * 1024;

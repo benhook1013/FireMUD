@@ -125,15 +125,15 @@ public class PublishedRealmEntryPolicySetEvidenceTest {
         });
 
     ObjectNode corrupted = (ObjectNode) JSON.readTree(selection.canonicalJson());
-    corrupted.put("selectedCommitBindingJson", "{}");
+    corrupted.put("helpTopicsDigest", "{}");
     String corruptedJson = JSON.writeValueAsString(corrupted);
     assertThatThrownBy(() ->
             AuthoredDraftPublishSelectionBinding.fromStored(corruptedJson, selection.digest()))
         .isInstanceOf(IllegalArgumentException.class)
         .satisfies(failure -> {
           assertThat(failure.getCause())
-              .isInstanceOf(IllegalStateException.class)
-              .hasMessageContaining("corrupt");
+              .isInstanceOf(IllegalArgumentException.class)
+              .hasMessageContaining("helpTopicsDigest");
         });
   }
 

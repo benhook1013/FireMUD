@@ -144,7 +144,7 @@ class SelectedDraftGameLogicReceiptTest {
                     "0",
                     UUID.randomUUID(),
                     DraftCommitBinding.Owner.GAME_DESIGN_CONTROL_PLANE,
-                    "{}")),
+                    "{\"revisionKind\":\"GAMEPLAY_RULE\"}")),
             List.of(
                 new DraftCommitBinding.AffectedUnit(
                     DraftCommitBinding.Owner.GAME_DESIGN_CONTROL_PLANE,

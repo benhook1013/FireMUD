@@ -33,7 +33,7 @@ public final class WorldContent {
    * and a line break five. Each zone, room and exit adds the evidence that its owners keep about
    * it.
    */
-  static final int MAX_SIZE = 400 * 1024;
+  static final int MAX_SIZE = 320 * 1024;
 
   private static final int PLACE_SIZE = 500;
 

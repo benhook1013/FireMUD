@@ -75,13 +75,13 @@ class WorldContentTest {
   @Test
   void refusesMoreThanItsBounds() {
     var topics = new StringBuilder();
-    for (int topic = 0; topic < 11; topic++) {
+    for (int topic = 0; topic < 21; topic++) {
       topics
           .append(topic == 0 ? "" : ",")
           .append("\"topic-")
           .append(topic)
           .append("\":{\"title\":\"t\",\"aliases\":[],\"body\":\"")
-          .append("x".repeat(4000))
+          .append("\\n".repeat(3999) + "x")
           .append("\"}");
     }
     assertRefused(
@@ -89,7 +89,7 @@ class WorldContentTest {
             + "\"description\":\"A\",\"exits\":{}}},\"topics\":{"
             + topics
             + "}}",
-        "the world is too large to publish: its size is 46119, at most 24576");
+        "the world is too large to publish: its size is 422875, at most 327680");
     assertThatThrownBy(() -> WorldContent.parse(new byte[WorldContent.MAX_FILE_BYTES + 1]))
         .isInstanceOf(InvalidWorldContentException.class);
     assertThatThrownBy(() -> WorldContent.parse(new byte[] {(byte) 0xff}))
