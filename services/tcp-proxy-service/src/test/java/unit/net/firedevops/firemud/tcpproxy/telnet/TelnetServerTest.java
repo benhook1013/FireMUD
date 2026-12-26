@@ -209,7 +209,7 @@ class TelnetServerTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"203.0.113.7", "2001:db8:0:0:0:0:0:7"})
+  @ValueSource(strings = {"203.0.113.7", "2001:db8:0:0:0:0:0:7", "2001:db8::7"})
   void theEdgeNamesTheClientForLimitsAndForTheGateway(String client) throws Exception {
     GatewayWebSocketClient gateway = gatewayClient();
     var registry = new SimpleMeterRegistry();
@@ -221,7 +221,7 @@ class TelnetServerTest {
       assertGuidance(first.getInputStream());
       Mockito.verify(gateway, Mockito.timeout(5_000))
           .connect(
-              Mockito.eq(client),
+              Mockito.eq(InetAddress.ofLiteral(client).getHostAddress()),
               Mockito.anyString(),
               Mockito.any(),
               Mockito.any(),
@@ -240,6 +240,56 @@ class TelnetServerTest {
         assertEquals(0.0, proxyProtocolDiscards(registry));
       }
     }
+  }
+
+  static Stream<Arguments> directEdgeAddressPairs() {
+    return Stream.of(
+        Arguments.of("::1", "::1", "0:0:0:0:0:0:0:1"),
+        Arguments.of("127.0.0.1", "::ffff:7f00:1", "127.0.0.1"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("directEdgeAddressPairs")
+  void directAndEdgeIpShareOneSlotAndReleaseTheSameKey(
+      String directAddress, String edgeAddress, String sameAddress) throws Exception {
+    var registry = new SimpleMeterRegistry();
+    server = newServerWithEdgeListener(gatewayClient(), registry);
+    server.start();
+
+    // Connect from an actual loopback socket, not a simulated remote address.
+    try (Socket direct = new Socket(InetAddress.ofLiteral(directAddress), server.getPort())) {
+      direct.setSoTimeout(TLS_READ_TIMEOUT_MILLIS);
+      try (Socket tls = overTls(direct, "nobody", "")) {
+        assertGuidance(tls.getInputStream());
+        assertEquals(1, server.getActiveConnectionCount());
+        try (Socket edge = connectEdge(edgeAddress, "edge")) {
+          assertClosed(edge);
+        }
+        assertEquals(1, server.getActiveConnectionCount());
+      }
+    }
+    TestAsyncAssertions.assertEventually(
+        "the direct socket releases its canonical slot",
+        Duration.ofSeconds(5),
+        () -> server.getActiveConnectionCount() == 0);
+
+    try (Socket edge = connectEdge(edgeAddress, "edge")) {
+      assertGuidance(edge.getInputStream());
+      assertEquals(1, server.getActiveConnectionCount());
+      try (Socket same = connectEdge(sameAddress, "edge")) {
+        assertClosed(same);
+      }
+      assertEquals(1, server.getActiveConnectionCount());
+    }
+    TestAsyncAssertions.assertEventually(
+        "the edge socket releases its canonical slot",
+        Duration.ofSeconds(5),
+        () -> server.getActiveConnectionCount() == 0);
+    try (Socket same = connectEdge(sameAddress, "edge")) {
+      assertGuidance(same.getInputStream());
+    }
+    assertEquals(2.0, registry.get("tcpproxy.connections.limit.exceeded").counter().count());
+    assertEquals(0.0, proxyProtocolDiscards(registry));
   }
 
   @ParameterizedTest
