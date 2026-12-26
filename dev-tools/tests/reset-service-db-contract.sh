@@ -18,7 +18,7 @@ grep -q "  gateway.route_config" <<<"$gateway_output"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
-mkdir "$TMP_DIR/bin"
+mkdir "$TMP_DIR/bin" "$TMP_DIR/left"
 cat >"$TMP_DIR/bin/docker" <<'SH'
 #!/usr/bin/env bash
 arguments="$*"
@@ -85,10 +85,15 @@ expect() {
   while [[ "$1" != "--" ]]; do settings+=("$1"); shift; done
   shift
   : >"$FAKE_CHANGES"
-  if env PATH="$TMP_DIR/bin:$PATH" "${settings[@]}" "$@" </dev/null >"$TMP_DIR/output" 2>&1; then actual=pass; fi
+  if env PATH="$TMP_DIR/bin:$PATH" TMPDIR="$TMP_DIR/left" "${settings[@]}" "$@" </dev/null >"$TMP_DIR/output" 2>&1; then actual=pass; fi
   if [[ "$actual" != "$outcome" || "$(paste -sd' ' "$FAKE_CHANGES")" != "$changes" ]]; then
     echo "${settings[*]} $*: expected $outcome with '$changes', got $actual with '$(paste -sd' ' "$FAKE_CHANGES")'" >&2
     cat "$TMP_DIR/output" >&2
+    exit 1
+  fi
+  # A downloaded or unpacked dump holds Account's data, so no script may leave one behind.
+  if [[ -n "$(ls -A "$TMP_DIR/left")" ]]; then
+    echo "${settings[*]} $*: left temporary files behind" >&2
     exit 1
   fi
   if [[ "$outcome" == "refuse" && -z "$changes" ]]; then

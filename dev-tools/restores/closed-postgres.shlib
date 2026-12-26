@@ -67,6 +67,9 @@ close_compose_postgres() {
 open_compose_postgres() {
   local status=$?
   trap - EXIT
+  if [[ -n "${RESTORE_TMP_DIR:-}" ]]; then
+    rm -rf -- "$RESTORE_TMP_DIR"
+  fi
   if compose_postgres psql -Xqc "ALTER SYSTEM RESET listen_addresses" -v ON_ERROR_STOP=1 </dev/null \
     && docker compose "${COMPOSE_FILES[@]}" restart postgres >/dev/null \
     && wait_for_compose_postgres; then

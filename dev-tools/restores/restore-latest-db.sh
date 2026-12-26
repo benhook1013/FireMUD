@@ -17,6 +17,10 @@ command -v aws >/dev/null 2>&1 || {
 }
 
 TMP_DIR=$(mktemp -d)
+trap 'rm -rf -- "$TMP_DIR"' EXIT
+# Closing the database replaces that trap, so its own one deletes the folder too.
+# shellcheck disable=SC2034 # closed-postgres.shlib uses it.
+RESTORE_TMP_DIR="$TMP_DIR"
 FILE="$TMP_DIR/latest.sql.gz"
 
 AWS_ENDPOINT_ARGS=()
