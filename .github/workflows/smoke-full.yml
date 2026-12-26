@@ -178,6 +178,10 @@ jobs:
               subprocess.run(["docker", "tag", image + ref, f"{image}:{os.environ['SMOKE_IMAGE_TAG']}"], check=True)
           PY
 
+      - name: Prove the Logging and Admin image starts
+        if: ${{ matrix.transport == 'telnet' }}
+        run: bash ./dev-tools/smoke/verify-logging-admin-image.sh "$SMOKE_IMAGE_TAG"
+
       - name: Build the Game Session migration driver
         run: bash ./dev-tools/hosted/account-bootstrap/installed-smoke/build-migration-driver-image.sh "$(git rev-parse HEAD)"
 
