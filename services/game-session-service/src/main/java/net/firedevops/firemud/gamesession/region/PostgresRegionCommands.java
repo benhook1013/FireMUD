@@ -301,6 +301,59 @@ public final class PostgresRegionCommands
         });
   }
 
+  // With the prescribed pauses the last automatic send can start at 86,397.75 seconds.
+  private static final int MAX_WORLD_ATTEMPTS = 17_284;
+
+  @Override
+  public Retry reserveRetry(RegionOwner owner, String batchId) {
+    return transaction(
+        db,
+        tx -> {
+          var region = lock(tx, owner);
+          require(
+              List.of("ACTIVE", "SETTLING").contains(text(region, "state"))
+                  && batchId.equals(text(region, "open_batch_id")));
+          var batch =
+              tx.fetchSingle(
+                  """
+                  select attempts, sealed_at + interval '24 hours' <= statement_timestamp() as expired,
+                         floor(extract(epoch from statement_timestamp()-last_attempt_at)*1000)::bigint as elapsed
+                    from gs_command_batch
+                   where batch_id=?::uuid and finished_at is null and world_count>0
+                   for update
+                  """,
+                  batchId);
+          int attempts = batch.get("attempts", Integer.class);
+          if (attempts >= MAX_WORLD_ATTEMPTS || batch.get("expired", Boolean.class)) {
+            require(
+                tx.execute(
+                        """
+                        update gs_command_region set state='STALLED'
+                         where open_batch_id=?::uuid and executor_fence=? and owner_count=?
+                        """,
+                        batchId,
+                        owner.getExecutorFence(),
+                        owner.getOwnerCount())
+                    == 1);
+            return new Retry(attempts, 0, true);
+          }
+          if (attempts > 0) {
+            long pause = RegionBackoff.delayMs(attempts);
+            long remaining = pause - Math.max(0L, number(batch, "elapsed"));
+            if (remaining > 0) return new Retry(attempts, remaining, false);
+          }
+          require(
+              tx.execute(
+                      """
+                      update gs_command_batch set attempts=attempts+1,last_attempt_at=statement_timestamp()
+                       where batch_id=?::uuid and finished_at is null
+                      """,
+                      batchId)
+                  == 1);
+          return new Retry(attempts + 1, 0, false);
+        });
+  }
+
   @Override
   public void stall(RegionOwner owner, String reason) {
     transaction(

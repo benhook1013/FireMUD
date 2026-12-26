@@ -25,18 +25,28 @@ final class RegionBackoff {
     return attempts > 0;
   }
 
-  synchronized long failed(long now, String phase, Status.Code code) {
+  static long delayMs(int attempts) {
+    return Math.min(5000L, 250L << Math.min(5, attempts - 1));
+  }
+
+  long failed(long now, String phase, Status.Code code) {
+    return failed(now, phase, code, 0);
+  }
+
+  synchronized long failed(long now, String phase, Status.Code code, int durableAttempts) {
     if (attempts == 0) {
       operation = phase;
       since = now;
     }
+    boolean alerted = attempts >= alertAfter;
     if (attempts < Integer.MAX_VALUE) attempts++;
-    if (attempts == alertAfter) {
+    attempts = Math.max(attempts, durableAttempts);
+    if (!alerted && attempts >= alertAfter) {
       LOG.warn(
           "Region {} waiting for {} after {} attempts ({})", regionId, operation, attempts, code);
       count("waiting");
     }
-    return now + TimeUnit.MILLISECONDS.toNanos(Math.min(5000L, 250L << Math.min(5, attempts - 1)));
+    return now + TimeUnit.MILLISECONDS.toNanos(delayMs(attempts));
   }
 
   synchronized void recovered(long now) {

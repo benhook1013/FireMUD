@@ -467,6 +467,68 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
+  void retryAgeSurvivesRestartWithTheManifestOpenAndNoCommandResult() {
+    save(player(OWNER, 3));
+    var batch = seal(pick(OWNER, 0), false);
+    assertThat(
+            db.fetchSingle("select attempts=1 and last_attempt_at=sealed_at from gs_command_batch")
+                .get(0, Boolean.class))
+        .isTrue();
+    db.execute(
+        """
+        update gs_command_batch set sealed_at=statement_timestamp()-interval '24 hours',
+          attempts=41,last_attempt_at=statement_timestamp()-interval '5 seconds'
+        """);
+    var original = db.fetchSingle("select * from gs_command_batch");
+    var restarted = connect();
+    var successor = EIGHT.toBuilder().setOwnerCount(2).build();
+    var target = restarted.targets().iterator().next();
+    assertThat(restarted.install(target, successor, "b".repeat(64)).open()).contains(batch);
+    assertThatThrownBy(() -> store.reserveRetry(OWNER, batch.id()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> restarted.reserveRetry(successor, UUID.randomUUID().toString()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(restarted.reserveRetry(successor, batch.id()))
+        .isEqualTo(new RegionCommands.Retry(41, 0, true));
+    assertThat(db.fetchSingle("select * from gs_command_batch")).isEqualTo(original);
+    assertThat(
+            db.fetchSingle(
+                    """
+                    select state='STALLED' and last_tick=-1 and open_batch_id=?::uuid from gs_command_region
+                    """,
+                    batch.id())
+                .get(0, Boolean.class))
+        .isTrue();
+    assertThat(db.fetchSingle("select state from gs_region_command").get(0, String.class))
+        .isEqualTo("IN_BATCH");
+    assertThat(db.fetchCount(DSL.table("gs_command_history"))).isZero();
+    assertThat(db.fetchCount(DSL.table("gs_tick_notice"))).isZero();
+    assertThat(connect().targets()).isEmpty();
+  }
+
+  @Test
+  void restartCannotShortenBackoffOrReplenishTheLastAttempt() {
+    save(player(OWNER, 3));
+    var batch = seal(pick(OWNER, 0), false);
+    db.execute(
+        """
+        update gs_command_batch set attempts=17282, last_attempt_at=statement_timestamp()
+        """);
+    var restarted = connect();
+    var pause = restarted.reserveRetry(OWNER, batch.id());
+    assertThat(pause.waitMs()).isBetween(1L, 5000L);
+    assertThat(pause.attempts()).isEqualTo(17_282);
+    db.execute(
+        "update gs_command_batch set attempts=17283,last_attempt_at=statement_timestamp()-interval"
+            + " '6 seconds'");
+    assertThat(restarted.reserveRetry(OWNER, batch.id()))
+        .isEqualTo(new RegionCommands.Retry(17_284, 0, false));
+    assertThat(connect().reserveRetry(OWNER, batch.id()))
+        .isEqualTo(new RegionCommands.Retry(17_284, 0, true));
+    assertThat(connect().targets()).isEmpty();
+  }
+
+  @Test
   void pausedOwnerCannotSealOrFinishAndSuccessorRecoversExactBytes() {
     var c = player(OWNER, 3);
     save(c);

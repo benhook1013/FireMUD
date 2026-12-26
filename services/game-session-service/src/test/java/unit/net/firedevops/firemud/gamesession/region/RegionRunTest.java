@@ -118,6 +118,8 @@ final class RegionRunTest {
                     Optional.of(installed),
                     250)));
     when(recovery.activate(any(), any())).thenReturn(true);
+    when(recovery.reserveRetry(any(), anyString()))
+        .thenReturn(new RegionCommands.Retry(2, 0, false));
     when(calls.settle(any(), any()))
         .thenAnswer(i -> {
           checkRecoveryDeadline(i.getArgument(1));
@@ -724,6 +726,57 @@ final class RegionRunTest {
     verify(recovery).stall(installed, "PLAN DATA_LOSS");
     verify(db, never()).seal(any(), any());
     verify(lease).retire();
+  }
+
+  @Test
+  void restartHonorsPersistedPauseThenStopsBeforeSendingAnExpiredBatch() {
+    var before = start(REGION);
+    loseReply = true;
+    tick(before);
+    var preserved = open;
+    var next =
+        new RegionRun(new Target(REGION, 1, Optional.of(installed), 250), services, time.get());
+    when(recovery.reserveRetry(any(), eq(preserved.id())))
+        .thenReturn(new RegionCommands.Retry(40, 900, false))
+        .thenReturn(new RegionCommands.Retry(40, 0, true));
+    next.run();
+    assertThat(next.phase).isEqualTo(Phase.SETTLE);
+    assertThat(next.retryAt).isEqualTo(TimeUnit.MILLISECONDS.toNanos(900));
+    time.set(next.retryAt);
+    next.run();
+    assertThat(next.lost()).isTrue();
+    assertThat(open).isSameAs(preserved);
+    assertThat(outcome).isNull();
+    verify(calls).settle(any(), any()); // Only the initial installation.
+    verify(calls).apply(any(), any(), anyBoolean());
+    verify(recovery, never()).finish(any(), any(), any());
+    verify(lease).retire();
+  }
+
+  @Test
+  void anExhaustedApplyNeverDispatchesAnotherCopyOrInventsAReply() {
+    loseReply = true;
+    var run = start(REGION);
+    tick(run);
+    when(recovery.reserveRetry(installed, open.id()))
+        .thenReturn(new RegionCommands.Retry(17_284, 0, true));
+    time.set(run.retryAt);
+    run.run();
+    assertThat(run.lost()).isTrue();
+    assertThat(open).isNotNull();
+    assertThat(outcome).isNull();
+    verify(calls).apply(any(), any(), anyBoolean());
+    verify(db, never()).finish(any(), any(), any());
+    verify(recovery, never()).finish(any(), any(), any());
+  }
+
+  @Test
+  void maximumSendCountMatchesOneDayOfBackoff() {
+    long elapsed = 0;
+    for (int attempts = 1; attempts < 17_284; attempts++)
+      elapsed += RegionBackoff.delayMs(attempts);
+    assertThat(elapsed).isLessThan(TimeUnit.DAYS.toMillis(1));
+    assertThat(elapsed + RegionBackoff.delayMs(17_284)).isGreaterThan(TimeUnit.DAYS.toMillis(1));
   }
 
   @Test
