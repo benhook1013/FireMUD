@@ -1928,6 +1928,11 @@ jobs:
               if (currentRun > context.runId || (currentRun === context.runId && currentAttempt > attempt)) {
                 return `a later run (${currentRun} attempt ${currentAttempt}) already reported`;
               }
+              // A cancelled run keeps a finished result for the same test merge.
+              if (cancelled && ["success", "failure"].includes(current.state) &&
+                  (current.description ?? "").includes(`${merge} `)) {
+                return "this run was cancelled and the same merge already has a finished result";
+              }
               return null;
             })();
             if (decision) {

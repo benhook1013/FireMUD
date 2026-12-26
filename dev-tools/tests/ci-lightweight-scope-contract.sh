@@ -2722,6 +2722,26 @@ const other = count => Array.from({length: count}, (_, i) => ({context: `check $
   assert.equal(written[0].state, "error");
   assert.ok(written[0].description.startsWith("Full checks were cancelled, rerun them: merge "), written[0].description);
   assert.equal((await run({jobStatus: "cancelled", statuses: [status(250, 1)]})).length, 0);
+  // A cancelled run leaves a finished result for the same merge in place; a real failure replaces it.
+  const merged = `merge ${"d".repeat(40)} (#42 into claude/parent)`;
+  const earlier = (state, text) => ({...status(150), state, description: `Full checks passed on ${text}`});
+  assert.equal((await run({jobStatus: "cancelled", statuses: [earlier("success", merged)]})).length, 0);
+  assert.equal((await run({jobStatus: "cancelled", statuses: [earlier("failure", merged)]})).length, 0);
+  written = await run({jobStatus: "cancelled", statuses: [earlier("pending", merged)]});
+  assert.equal(written[0].state, "error", "a pending result is not finished");
+  written = await run({jobStatus: "cancelled", statuses: [earlier("success", `merge ${"e".repeat(40)} (#42 into claude/parent)`)]});
+  assert.equal(written[0].state, "error", "another merge's result is replaced");
+  const failed = await (async () => {
+    const github = {rest: {pulls: {async get() { return {data: {state: "open", head: {sha: head, repo: {full_name: "example/FireMUD"}}, base: {ref: "claude/parent"}}}; }},
+      repos: {async listCommitStatusesForRef() { return {data: [earlier("success", merged)]}; }, async createCommitStatus(o) { failed.push(o); }}}};
+    const failed = [];
+    const context = {repo: {owner: "example", repo: "FireMUD"}, serverUrl: "https://github.com", runId: 200, sha: "d".repeat(40),
+      payload: {repository: {full_name: "example/FireMUD"}, pull_request: {number: 42, head: {sha: head}, base: {ref: "claude/parent"}}}};
+    await publish(github, context, {notice() {}}, {env: {QUICK_CHECKS: "false", ENFORCE_OUTCOME: "failure", GITHUB_RUN_ATTEMPT: "1", JOB_STATUS: "failure"}});
+    return failed;
+  })();
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0].state, "failure", "a real failure after an earlier success still shows");
   // The description names the test merge, the PR and its base, within GitHub's 140 characters.
   written = await run();
   assert.equal(written[0].description, `Full checks passed on merge ${"d".repeat(40)} (#42 into claude/parent)`);
