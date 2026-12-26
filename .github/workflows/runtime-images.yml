@@ -1672,7 +1672,6 @@ jobs:
             BASE_IMAGE=ghcr.io/benhook1013/firemud-base@${{ needs.build-base-image.outputs.digest }}
           labels: net.firedevops.firemud.play.source=${{ needs.image-meta.outputs.head_sha }}
           tags: ghcr.io/benhook1013/${{ matrix.service }}:${{ needs.image-meta.outputs.candidate_tag }}
-          labels: net.firedevops.firemud.play.source=${{ needs.image-meta.outputs.head_sha }}
           cache-from: |
             type=registry,ref=ghcr.io/benhook1013/${{ matrix.service }}:buildcache
             type=registry,ref=ghcr.io/benhook1013/${{ matrix.service }}:latest
@@ -1694,7 +1693,6 @@ jobs:
             BASE_IMAGE=ghcr.io/benhook1013/firemud-base@${{ needs.build-base-image.outputs.digest }}
           labels: net.firedevops.firemud.play.source=${{ needs.image-meta.outputs.head_sha }}
           tags: ghcr.io/benhook1013/${{ matrix.service }}:${{ needs.image-meta.outputs.candidate_tag }}
-          labels: net.firedevops.firemud.play.source=${{ needs.image-meta.outputs.head_sha }}
           cache-from: |
             type=registry,ref=ghcr.io/benhook1013/${{ matrix.service }}:buildcache
             type=registry,ref=ghcr.io/benhook1013/${{ matrix.service }}:latest

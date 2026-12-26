@@ -12,6 +12,7 @@ Not implemented. The server tooling is in [`dev-tools/hosted/playtest`](../../..
 
 - [CI/CD](../system-architecture-cicd.md)
 - [Database Migrations](../system-architecture-database-migrations.md)
+- [Backup & Disaster Recovery](../system-architecture-backup-recovery.md)
 
 ## Decision Record
 
@@ -39,6 +40,8 @@ An update keeps the world when the new version only adds migrations after the on
 ADR 0185 otherwise stands. No legacy tables, compatibility readers or mappings are written for the playtest world, and a schema change may still replace a representation or edit an unmerged migration. When a version is refused, for this or any other reason that it can't take the existing data, the installed version keeps running, and the owner decides between a new world and waiting. Nothing resets the playtest world automatically.
 
 Updates wait until nobody is connected, for at most a day. A connection needs no sign-in, so a stranger could otherwise hold them up for ever. A failed update restores the previous data and version. An encrypted backup is taken every day and copied off the server.
+
+On this single-server installation, backup and restore move PostgreSQL and Coordination Redis together, taken at one moment with every service stopped, and never one without the other. This differs from [ADR 0015](./adr-0015-online-backup-and-environment-wide-cold-start-recovery.md) and from [Redis Persistence](../system-architecture-backup-recovery.md#redis-persistence), which say that Redis is never restored from a backup and that PostgreSQL comes back with an empty Coordination Redis. Those rules stay in force everywhere else. Here PLAY needs records from both stores, and an empty Redis would refuse every player.
 
 ## Alternatives Considered
 
