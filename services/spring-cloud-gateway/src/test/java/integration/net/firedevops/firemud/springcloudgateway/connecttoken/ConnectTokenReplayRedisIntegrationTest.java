@@ -437,7 +437,8 @@ class ConnectTokenReplayRedisIntegrationTest {
     var token = verified(token(before.replayAdmissionFence(), 0));
     var acknowledgements = new AtomicInteger();
     var newer = new AtomicReference<Readiness>();
-    try (var metrics = new SimpleMeterRegistry()) {
+    var metrics = new SimpleMeterRegistry();
+    try {
       var operator =
           observingReopen(
               metrics,
@@ -459,6 +460,8 @@ class ConnectTokenReplayRedisIntegrationTest {
       assertThat(newer.get().replayAdmissionFence()).isGreaterThan(before.replayAdmissionFence());
       assertThat(owner.observe()).isEqualTo(newer.get());
       assertNoExit(metrics);
+    } finally {
+      metrics.close();
     }
   }
 
@@ -469,7 +472,8 @@ class ConnectTokenReplayRedisIntegrationTest {
     var before = owner.observe();
     var infos = new AtomicInteger();
     var writes = new AtomicInteger();
-    try (var metrics = new SimpleMeterRegistry()) {
+    var metrics = new SimpleMeterRegistry();
+    try {
       var operator =
           observingReopen(
               metrics,
@@ -491,6 +495,8 @@ class ConnectTokenReplayRedisIntegrationTest {
       assertThat(writes.get()).isEqualTo(2); // Only the probe write and cleanup.
       assertThat(owner.observe()).isEqualTo(before);
       assertNoExit(metrics);
+    } finally {
+      metrics.close();
     }
   }
 
@@ -533,7 +539,8 @@ class ConnectTokenReplayRedisIntegrationTest {
             "aof_last_write_status:err",
             "maxmemory_policy:allkeys-lru")) {
       var reads = new AtomicInteger();
-      try (var metrics = new SimpleMeterRegistry()) {
+      var metrics = new SimpleMeterRegistry();
+      try {
         var operator =
             observingReopen(
                 metrics,
@@ -548,6 +555,8 @@ class ConnectTokenReplayRedisIntegrationTest {
         assertThat(reads.get()).isEqualTo(2);
         assertThat(owner.observe()).isEqualTo(before);
         assertNoExit(metrics);
+      } finally {
+        metrics.close();
       }
     }
   }
