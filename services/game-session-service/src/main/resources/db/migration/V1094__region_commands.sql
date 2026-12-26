@@ -142,7 +142,7 @@ BEGIN
     SELECT state INTO region_state FROM gs_command_region
     WHERE (tenant_id,game_instance_id,region_id,region_epoch,open_batch_id) =
           (OLD.tenant_id,OLD.game_instance_id,OLD.region_id,OLD.region_epoch,OLD.batch_id)
-    FOR UPDATE;
+    FOR NO KEY UPDATE;
     IF region_state IS NULL OR OLD.finished_at IS NOT NULL THEN
         RAISE EXCEPTION 'Retry requires the open batch' USING ERRCODE = '23514';
     END IF;
