@@ -1,5 +1,7 @@
 package net.firedevops.firemud.gamesession.region;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -10,8 +12,10 @@ import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
 import net.firedevops.firemud.gamesession.region.RegionCommands.RecipientKind;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
 import net.firedevops.firemud.gamesession.v1.ForwardedCommand;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.gamesession.v1.RegionalLine;
 
 /** One process's exact output addresses. A replacement never inherits an older socket's answers. */
 public final class RegionConnections implements RegionSessions {
@@ -113,20 +117,42 @@ public final class RegionConnections implements RegionSessions {
     return missing.apply(address);
   }
 
+  private static final class Outputs {
+    final ArrayList<Result> own = new ArrayList<>();
+    final ArrayList<RegionalLine> others = new ArrayList<>();
+    long tick = -1;
+  }
+
   @Override
   public boolean deliver(Notice notice) {
     if (notice.recipientKind() != RecipientKind.CONNECTION || !server.equals(notice.recipient()))
       return false;
     boolean confirmed = true;
-    for (var result : notice.results()) {
-      var address = result.address().orElseThrow();
+    var groups = new LinkedHashMap<Address, Outputs>();
+    for (var result : notice.results())
+      groups
+          .computeIfAbsent(result.address().orElseThrow(), ignored -> new Outputs())
+          .own
+          .add(result);
+    for (var line : notice.observers()) {
+      for (var address : line.recipients()) {
+        var group = groups.computeIfAbsent(address, ignored -> new Outputs());
+        group.tick = line.tick();
+        group.others.add(line.line());
+      }
+    }
+    for (var entry : groups.entrySet()) {
+      var address = entry.getKey();
+      var outputs = entry.getValue();
       var player = live.get(address);
       try {
         // A settling installation can probe holders but cannot retire their notices.
         if (!current(address)) {
           if (!superseded(address)) confirmed = false;
         } else if (player != null && player.served()) {
-          if (!player.result(result)) confirmed = false;
+          if (notice.tick() == null) {
+            for (var result : outputs.own) if (!player.result(result)) confirmed = false;
+          } else if (!player.results(outputs.own, outputs.tick, outputs.others)) confirmed = false;
         } else {
           var status = localEvidence(address);
           if (status != HolderEvidence.GONE && status != HolderEvidence.REPLACED) confirmed = false;

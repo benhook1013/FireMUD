@@ -1,9 +1,11 @@
 package net.firedevops.firemud.gamesession.region;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -17,7 +19,9 @@ import java.util.function.Predicate;
 import net.firedevops.firemud.common.command.CommandIntake.Admission;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.common.command.MoveBatchContract;
+import net.firedevops.firemud.common.command.MovePlanChecks;
 import net.firedevops.firemud.gamesession.v1.ForwardedCommand;
+import net.firedevops.firemud.gamesession.v1.PlayerAction;
 
 /** The connection holder retains one outstanding group per generation until it is settled. */
 public final class RegionIntake {
@@ -76,8 +80,49 @@ public final class RegionIntake {
       return new Input(command, Kind.STEP, null, 0, 1, 0, stepDelayMs);
     }
 
+    public static Input action(ForwardedCommand command) {
+      var action = decode(command.getNormalizedRequest());
+      var kind =
+          switch (action.getKind()) {
+            case WEAR, REMOVE, TELL -> Kind.INDEPENDENT;
+            default -> Kind.PLACE;
+          };
+      return new Input(command, kind, null, 0, 1, 0, 0);
+    }
+
+    boolean item() {
+      var bytes = command.getNormalizedRequest();
+      if (!bytes.startsWith(ACTION)) return false;
+      return switch (decode(bytes).getKind()) {
+        case SAY, TELL, WHISPER -> false;
+        default -> true;
+      };
+    }
+
     boolean place() {
       return kind != Kind.INDEPENDENT;
+    }
+  }
+
+  private static final ByteString ACTION = ByteString.copyFromUtf8("v1:action:");
+
+  static ByteString normalize(PlayerAction action) {
+    if (!MovePlanChecks.validAction(action) || action.getKind() == PlayerAction.Kind.CREATE)
+      throw new IllegalArgumentException("Invalid player action");
+    return ACTION.concat(ByteString.copyFrom(Base64.getEncoder().encode(action.toByteArray())));
+  }
+
+  static PlayerAction decode(ByteString bytes) {
+    try {
+      if (!bytes.startsWith(ACTION)) throw new IllegalArgumentException("Missing player action");
+      var action =
+          PlayerAction.parseFrom(
+              Base64.getDecoder().decode(bytes.substring(ACTION.size()).toByteArray()));
+      if (!normalize(action).equals(bytes))
+        throw new IllegalArgumentException("Invalid player action");
+      return action;
+    } catch (InvalidProtocolBufferException invalid) {
+      throw new IllegalArgumentException("Invalid player action");
     }
   }
 

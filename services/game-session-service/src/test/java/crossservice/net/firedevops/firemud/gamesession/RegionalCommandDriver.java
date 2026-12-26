@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import net.firedevops.firemud.common.command.BatchTransitions.Sealed;
 import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
@@ -262,7 +263,19 @@ final class RegionalCommandDriver implements CommandDriver {
       @Override
       public List<Outcome> finish(
           RegionOwner owner, Sealed batch, Optional<MoveBatchAnswers> answers) {
-        var result = commands.finish(owner, batch, answers);
+        return measured(batch, commands.finish(owner, batch, answers));
+      }
+
+      @Override
+      public List<Outcome> finishItems(
+          RegionOwner owner,
+          Sealed batch,
+          Optional<MoveBatchAnswers> answers,
+          ItemBatchAnswers items) {
+        return measured(batch, commands.finishItems(owner, batch, answers, items));
+      }
+
+      private List<Outcome> measured(Sealed batch, List<Outcome> result) {
         Long start = starts.remove(batch.turn());
         if (start != null) work.add(System.nanoTime() - start);
         return result;
@@ -371,7 +384,8 @@ final class RegionalCommandDriver implements CommandDriver {
         && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10)) Thread.sleep(10);
     long receipts = world.fetchCount(DSL.table("world_player_movement_receipt"));
     System.out.printf(
-        "REGIONAL SPEED post-drain answers=%d submitted=%d applied=%d refused=%d receipts=%d active-tick-p99=%s%n",
+        "REGIONAL SPEED post-drain answers=%d submitted=%d applied=%d refused=%d receipts=%d"
+            + " active-tick-p99=%s%n",
         answers.sum(),
         submitted.sum(),
         applied.sum(),

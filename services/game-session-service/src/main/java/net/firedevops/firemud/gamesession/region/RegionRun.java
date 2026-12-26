@@ -9,6 +9,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import net.firedevops.firemud.common.command.BatchTransitions;
@@ -16,8 +19,12 @@ import net.firedevops.firemud.common.command.BatchTransitions.Sealed;
 import net.firedevops.firemud.common.command.CommandTransitions;
 import net.firedevops.firemud.common.command.CommandTransitions.Disposition;
 import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
+import net.firedevops.firemud.common.command.ItemBatchContract;
 import net.firedevops.firemud.common.command.MoveBatchContract;
 import net.firedevops.firemud.common.command.MovePlanChecks;
+import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchRequest;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
+import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Target;
@@ -66,6 +73,12 @@ final class RegionRun {
   private PlanMovesRequest pick;
   private Sealed batch;
   private Optional<MoveBatchAnswers> answers = Optional.empty();
+  private Optional<ItemBatchAnswers> items = Optional.empty();
+  private boolean settledWorld;
+  private volatile boolean entityInstalled;
+  private volatile boolean entityPublished;
+  private volatile boolean installingEntity;
+  private volatile long nextEntityAttempt;
   private Deadline deadline;
   private boolean takeover;
   private boolean recheckAssignment;
@@ -86,7 +99,7 @@ final class RegionRun {
     control =
         new LeaseControl(
             new RegionBackoff(target.region(), services.settings.alertAfterAttempts()));
-    due = retryAt = now;
+    nextEntityAttempt = due = retryAt = now;
     owner =
         RegionOwner.newBuilder()
             .setRegion(target.region())
@@ -348,35 +361,48 @@ final class RegionRun {
     settle();
   }
 
+  boolean needsEntity(long time) {
+    return !installingEntity && !entityPublished && time - nextEntityAttempt >= 0;
+  }
+
+  // This job never occupies the tick or lease renewal workers. A stale owner
+  // cannot publish readiness, even if the RPC finished immediately before takeover.
+  void installEntity(Executor executor) {
+    installingEntity = true;
+    executor.execute(() -> {
+      try {
+        if (!current()) return;
+        if (!entityInstalled) {
+          var request =
+              SettleItemRegionRequest.newBuilder()
+                  .setInstalling(owner)
+                  .setNothingForEntity(Empty.getDefaultInstance())
+                  .build();
+          var reply = services.calls.settleItems(request, recoveryDeadline());
+          if (reply.hasStaleOwner()) retire();
+          if (!reply.hasInstalledWithoutItems()) return;
+          entityInstalled = true;
+        }
+        if (!permitted()) return;
+        services.recovery.entityReady(owner);
+        entityPublished = true;
+      } catch (RuntimeException unavailable) {
+        // Retry independently. Selection keeps blocked items behind their own time gate.
+      } finally {
+        nextEntityAttempt = now() + TimeUnit.SECONDS.toNanos(1);
+        installingEntity = false;
+      }
+    });
+  }
+
   private void settle() {
-    var request = SettleRegionRequest.newBuilder().setInstalling(owner);
-    if (batch == null || batch.world().isEmpty()) {
-      request.setNothingForWorld(Empty.getDefaultInstance());
-    } else {
-      request.setOpenBatch(batch.world().orElseThrow());
-    }
-    var message = request.build();
-    if (BatchTransitions.settle(Optional.empty(), message, Optional.empty())
-        == BatchTransitions.Settle.CONFLICT) {
-      stall("invalid settlement");
-      return;
-    }
     if (!current()) return;
-    if (message.hasOpenBatch() && !reserveRetry()) return;
-    var result = services.calls.settle(message, recoveryDeadline());
+    boolean owesWorld = !settledWorld && batch != null && batch.world().isPresent();
+    boolean owesItems = batch != null && batch.entity().isPresent() && items.isEmpty();
+    if ((owesWorld || owesItems) && !reserveRetry()) return;
+    dispatch(true, true, !settledWorld, owesItems);
+    if (lost() || phase == Phase.STALL) return;
     sendAttempt = 0;
-    if (result.hasStaleOwner()) {
-      retire();
-      return;
-    }
-    if (message.hasOpenBatch()
-        && result.hasSettled()
-        && MoveBatchContract.answersMatch(message.getOpenBatch(), result.getSettled())) {
-      answers = Optional.of(result.getSettled());
-    } else if (!message.hasNothingForWorld() || !result.hasInstalledWithoutMoves()) {
-      stall("unproven settlement");
-      return;
-    }
     retry.recovered(now());
     if (batch != null) {
       phase = Phase.FINISH;
@@ -384,6 +410,99 @@ final class RegionRun {
     } else {
       phase = Phase.HOLDERS;
     }
+  }
+
+  private void sendWorld(boolean settling, boolean recovering, Deadline limit) {
+    if (settling) {
+      var request = SettleRegionRequest.newBuilder().setInstalling(owner);
+      if (batch == null || batch.world().isEmpty())
+        request.setNothingForWorld(Empty.getDefaultInstance());
+      else request.setOpenBatch(batch.world().orElseThrow());
+      var message = request.build();
+      if (BatchTransitions.settle(Optional.empty(), message, Optional.empty())
+          == BatchTransitions.Settle.CONFLICT) {
+        stall("invalid settlement");
+        return;
+      }
+      var reply = services.calls.settle(message, limit);
+      if (reply.hasStaleOwner()) {
+        retire();
+        return;
+      }
+      if (message.hasOpenBatch()
+          && reply.hasSettled()
+          && MoveBatchContract.answersMatch(message.getOpenBatch(), reply.getSettled())) {
+        answers = Optional.of(reply.getSettled());
+      } else if (!message.hasNothingForWorld() || !reply.hasInstalledWithoutMoves()) {
+        stall("unproven settlement");
+        return;
+      }
+      settledWorld = true;
+      return;
+    }
+    var world = batch.world().orElseThrow();
+    var reply =
+        services.calls.apply(
+            ApplyMoveBatchRequest.newBuilder().setBatch(world).build(), limit, recovering);
+    if (reply.hasNotOwner()) retire();
+    else if (reply.hasStored() && MoveBatchContract.answersMatch(world, reply.getStored()))
+      answers = Optional.of(reply.getStored());
+    else stall("unproven apply");
+  }
+
+  private ItemBatchAnswers sendItems(boolean settling, boolean recovering, Deadline limit) {
+    var subset = batch.entity().orElseThrow();
+    if (settling) {
+      var request =
+          SettleItemRegionRequest.newBuilder().setInstalling(owner).setOpenBatch(subset).build();
+      if (BatchTransitions.settle(Optional.empty(), request, Optional.empty())
+          != BatchTransitions.Settle.CONFLICT) {
+        var reply = services.calls.settleItems(request, limit);
+        if (reply.hasStaleOwner()) retire();
+        if (reply.hasSettled() && ItemBatchContract.answersMatch(subset, reply.getSettled()))
+          return reply.getSettled();
+      }
+    } else {
+      var request = ApplyItemBatchRequest.newBuilder().setBatch(subset).build();
+      var reply = services.calls.applyItems(request, limit, recovering);
+      if (reply.hasNotOwner()) retire();
+      if (reply.hasStored() && ItemBatchContract.answersMatch(subset, reply.getStored()))
+        return reply.getStored();
+    }
+    throw Status.DATA_LOSS.asRuntimeException();
+  }
+
+  // Join both calls before changing phase, retaining a verified reply even if
+  // its peer times out. Each retry consumes one shared reservation.
+  private void dispatch(boolean settling, boolean recovering, boolean world, boolean entity) {
+    var limit = recovering ? recoveryDeadline() : deadline;
+    if (!entity) {
+      if (world) sendWorld(settling, recovering, limit);
+      return;
+    }
+    var pending = new FutureTask<>(() -> sendItems(settling, recovering, limit));
+    if (world) Thread.startVirtualThread(pending);
+    else pending.run();
+    RuntimeException worldFailure = null;
+    try {
+      if (world) sendWorld(settling, recovering, limit);
+    } catch (RuntimeException failure) {
+      worldFailure = failure;
+    }
+    try {
+      items = Optional.of(pending.get());
+      if (settling) entityInstalled = true;
+    } catch (InterruptedException interrupted) {
+      pending.cancel(true);
+      Thread.currentThread().interrupt();
+      retire();
+    } catch (ExecutionException failure) {
+      if (lost() || phase == Phase.STALL) return;
+      if (worldFailure != null && contradictory(Status.fromThrowable(worldFailure).getCode()))
+        throw worldFailure;
+      throw Status.fromThrowable(failure).asRuntimeException();
+    }
+    if (worldFailure != null) throw worldFailure;
   }
 
   private void holders() {
@@ -465,6 +584,11 @@ final class RegionRun {
       retire();
       return;
     }
+    if (planned.getPlansList().stream()
+        .anyMatch(plan -> "ITEM_UNAVAILABLE".equals(plan.getRefusalReason()))) {
+      nextEntityAttempt = now() + TimeUnit.SECONDS.toNanos(1);
+      entityPublished = false;
+    }
     if (sealed.isEmpty()) {
       phase = Phase.DUE;
       retryAt = now() + TimeUnit.MILLISECONDS.toNanos(3);
@@ -478,7 +602,7 @@ final class RegionRun {
       stall("invalid seal");
       return;
     }
-    if (batch.world().isEmpty()) {
+    if (batch.world().isEmpty() && batch.entity().isEmpty()) {
       phase = Phase.FINISH;
       finish(false);
     } else {
@@ -507,22 +631,15 @@ final class RegionRun {
   }
 
   private void apply(boolean recovering) {
-    var world = batch.world().orElseThrow();
-    var request = ApplyMoveBatchRequest.newBuilder().setBatch(world).build();
     if (!current()) return;
     if (recovering && !reserveRetry()) return;
-    var result =
-        services.calls.apply(request, recovering ? recoveryDeadline() : deadline, recovering);
+    dispatch(
+        false,
+        recovering,
+        batch.world().isPresent() && answers.isEmpty(),
+        batch.entity().isPresent() && items.isEmpty());
+    if (lost() || phase == Phase.STALL) return;
     sendAttempt = 0;
-    if (result.hasNotOwner()) {
-      retire();
-      return;
-    }
-    if (!result.hasStored() || !MoveBatchContract.answersMatch(world, result.getStored())) {
-      stall("unproven apply");
-      return;
-    }
-    answers = Optional.of(result.getStored());
     retry.recovered(now());
     phase = Phase.FINISH;
     finish(recovering);
@@ -531,12 +648,15 @@ final class RegionRun {
   private void finish(boolean recovering) {
     if (!permitted() || (retry.waiting() && !current())) return;
     var progress = new BatchTransitions.Progress(owner, lastTick, Optional.of(batch.id()));
-    if (BatchTransitions.finish(progress, owner, batch, false, answers)
+    if (BatchTransitions.finish(progress, owner, batch, false, answers, items)
         != BatchTransitions.Finish.COMMIT) {
       stall("invalid finish");
       return;
     }
-    if (recovering) services.recovery.finish(owner, batch, answers);
+    if (items.isPresent()) {
+      if (recovering) services.recovery.finishItems(owner, batch, answers, items.get());
+      else services.commands.finishItems(owner, batch, answers, items.get());
+    } else if (recovering) services.recovery.finish(owner, batch, answers);
     else services.commands.finish(owner, batch, answers);
     // Hint the reader. The committed notice is the only address authority.
     finished = true;
@@ -552,6 +672,7 @@ final class RegionRun {
     batch = null;
     pick = null;
     answers = Optional.empty();
+    items = Optional.empty();
     retry.recovered(now());
     isolated = false;
   }
@@ -561,16 +682,19 @@ final class RegionRun {
     // A transport error proves nothing about the outcome. Only a definite rejection from
     // the private RPC or invalid returned evidence can fence the region for investigation.
     if ((phase == Phase.PLAN || phase == Phase.APPLY || phase == Phase.SETTLE)
-        && switch (code) {
-          case INVALID_ARGUMENT, DATA_LOSS, FAILED_PRECONDITION, ALREADY_EXISTS, OUT_OF_RANGE ->
-              true;
-          default -> false;
-        }) {
+        && contradictory(code)) {
       stall(phase.name() + " " + code.name());
       return;
     }
     retryAt = retry.failed(now(), phase.name(), code, sendAttempt);
     sendAttempt = 0;
+  }
+
+  private static boolean contradictory(Status.Code code) {
+    return switch (code) {
+      case INVALID_ARGUMENT, DATA_LOSS, FAILED_PRECONDITION, ALREADY_EXISTS, OUT_OF_RANGE -> true;
+      default -> false;
+    };
   }
 
   private void stall(String reason) {

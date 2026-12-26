@@ -92,12 +92,21 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     var connection = require(socket);
     var player = connection.player;
     if (player == null) return false;
-    player.receive(
+    return player.receive(
         command,
         locale,
         result -> offerRegional(socket, connection, player, () -> output.write(result)),
         () -> offerRegional(socket, connection, player, reportWait));
-    return true;
+  }
+
+  void observeRegional(WebSocketSession socket, RegionPlayerCommands.Answer output) {
+    if (regional == null) return;
+    var connection = require(socket);
+    var player = connection.player;
+    if (player != null)
+      player.observe(
+          result -> offerRegional(socket, connection, player, () -> output.write(result)),
+          connection.output::congested);
   }
 
   /** Progress and results go only to the original live socket, including at write time. */
@@ -246,6 +255,10 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
 
     SocketOutput(Runnable disconnect) {
       this.disconnect = disconnect;
+    }
+
+    synchronized boolean congested() {
+      return pending.size() >= 16;
     }
 
     synchronized boolean offer(BooleanSupplier write) {

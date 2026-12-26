@@ -9,12 +9,14 @@ import net.firedevops.firemud.common.command.BatchTransitions.Sealed;
 import net.firedevops.firemud.common.command.CommandTransitions.Disposition;
 import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.gamesession.v1.RegionalLine;
 import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
 
 /**
@@ -30,6 +32,9 @@ public interface RegionCommands {
 
   /** Repeating this exact finish is read-only. Read outcomes from history. */
   List<Outcome> finish(RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers);
+
+  List<Outcome> finishItems(
+      RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers, ItemBatchAnswers items);
 
   /**
    * Separate count and cost reserves. No effect work may borrow the action budget or vice versa.
@@ -57,10 +62,33 @@ public interface RegionCommands {
     SERVICE
   }
 
-  record Notice(String id, RecipientKind recipientKind, String recipient, List<Result> results) {
+  @SuppressFBWarnings(value = "EI_EXPOSE_REP", justification = "Immutable typed presentation.")
+  record Observation(long tick, int ordinal, RegionalLine line, List<Address> recipients) {
+    public Observation {
+      recipients = List.copyOf(recipients);
+    }
+  }
+
+  record Notice(
+      String id,
+      RecipientKind recipientKind,
+      String recipient,
+      List<Result> results,
+      List<Observation> observers,
+      Long tick) {
+    public Notice(String id, RecipientKind recipientKind, String recipient, List<Result> results) {
+      this(id, recipientKind, recipient, results, List.of(), null);
+    }
+
     public Notice {
       results = List.copyOf(results);
-      if (recipientKind == null || recipient.isBlank() || results.isEmpty()) {
+      observers = List.copyOf(observers);
+      for (var line : observers) {
+        if (recipientKind != RecipientKind.CONNECTION
+            || line.recipients().stream().anyMatch(a -> !recipient.equals(a.server())))
+          throw new IllegalArgumentException("Observer belongs to a different server");
+      }
+      if (recipientKind == null || recipient.isBlank()) {
         throw new IllegalArgumentException("Missing notice recipient or results");
       }
       for (var result : results) {
@@ -81,7 +109,19 @@ public interface RegionCommands {
       Optional<Long> brokenPath,
       String reason,
       Optional<Long> appliedVersion,
-      Optional<Long> room) {}
+      Optional<Long> room,
+      Optional<RegionalLine> line) {
+    public Result(
+        Optional<Address> address,
+        String commandId,
+        State state,
+        Optional<Long> brokenPath,
+        String reason,
+        Optional<Long> appliedVersion,
+        Optional<Long> room) {
+      this(address, commandId, state, brokenPath, reason, appliedVersion, room, Optional.empty());
+    }
+  }
 
   /** Discovery is independent of command arrival. Prior is empty only on first use. */
   @SuppressFBWarnings(value = "EI_EXPOSE_REP", justification = "Immutable protobuf value")
@@ -102,10 +142,19 @@ public interface RegionCommands {
      */
     Installed install(Target target, RegionOwner installing, String tokenCorrelation);
 
-    /** Reserve an exact World retry, or quarantine the open batch under the same lock. */
+    /** Publish the empty settlement only under this installed owner. */
+    void entityReady(RegionOwner owner);
+
+    /** Reserve an exact participant retry, or quarantine the open batch under the same lock. */
     Retry reserveRetry(RegionOwner owner, String batchId);
 
     List<Outcome> finish(RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers);
+
+    List<Outcome> finishItems(
+        RegionOwner writer,
+        Sealed batch,
+        Optional<MoveBatchAnswers> answers,
+        ItemBatchAnswers items);
 
     /** Governing generations of waiting player commands only. Hold transfers until resolved. */
     List<Address> waiting(RegionOwner owner);

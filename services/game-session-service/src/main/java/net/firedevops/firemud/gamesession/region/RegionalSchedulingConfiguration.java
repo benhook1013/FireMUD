@@ -40,6 +40,8 @@ public class RegionalSchedulingConfiguration {
     endpoints.setGameLogicService(
         FirstWalkWorkload.endpoint(
             "game-logic-service", FirstWalkPorts.GAME_LOGIC_REGION_PLANNING));
+    endpoints.setEntityManagementService(
+        FirstWalkWorkload.endpoint("entity-management-service", FirstWalkPorts.ENTITY_REGION_LOOK));
     endpoints.setWorldManagementService(
         FirstWalkWorkload.endpoint("world-management-service", FirstWalkPorts.WORLD_REGION_MOVES));
     return new RegionGrpcCalls(

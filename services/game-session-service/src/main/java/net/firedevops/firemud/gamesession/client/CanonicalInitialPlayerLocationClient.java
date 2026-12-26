@@ -154,6 +154,12 @@ public final class CanonicalInitialPlayerLocationClient
   /** Reads the same actor's current World location, including after movement. */
   public CanonicalCurrentPlacedPlayerLocationResponse readCurrentPlacedPlayerLocation(
       CanonicalInitialPlayerLocationRequest request) {
+    return readCurrentPlacedPlayerLocation(
+        request, Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS));
+  }
+
+  public CanonicalCurrentPlacedPlayerLocationResponse readCurrentPlacedPlayerLocation(
+      CanonicalInitialPlayerLocationRequest request, Deadline operationDeadline) {
     requireNoAmbientSql("Current player location RPC requires no ambient SQL");
     requireRequest(request);
     if (request.getSerializedSize() > MAX_REGION_REQUEST_BYTES) {
@@ -163,7 +169,9 @@ public final class CanonicalInitialPlayerLocationClient
         withPublishedInitializedStub(
             "World current player location client is unavailable",
             stub ->
-                stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                stub.withDeadline(
+                        operationDeadline.minimum(
+                            Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)))
                     .withMaxInboundMessageSize(MAX_REGION_RESPONSE_BYTES)
                     .withMaxOutboundMessageSize(MAX_REGION_REQUEST_BYTES)
                     .readCurrentPlacedPlayerLocation(request));

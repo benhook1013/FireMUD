@@ -16,11 +16,14 @@ import net.firedevops.firemud.common.command.CommandTransitions.LookDecision;
 import net.firedevops.firemud.common.command.CommandTransitions.PrecedingStep;
 import net.firedevops.firemud.common.command.CommandTransitions.Step;
 import net.firedevops.firemud.common.command.RegionLookEvidence;
+import net.firedevops.firemud.gamelogic.v1.ResolveInventoryRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
 import net.firedevops.firemud.gamesession.command.text.LookTextRenderer;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
+import net.firedevops.firemud.gamesession.text.RegionalText;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.LookFloor;
@@ -81,6 +84,40 @@ public final class RegionPlayerLook {
 
   public Outcome attempt(
       Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
+    return read(target, room, locale, deadline, stillServed, false);
+  }
+
+  public Outcome inventory(
+      Target target, long room, Deadline deadline, BooleanSupplier stillServed) {
+    return read(target, room, "", deadline, stillServed, true);
+  }
+
+  boolean away(PlayerExecutionContext player, Address address, boolean value) {
+    return dsl.execute(
+            """
+            update gs_command_session set away=?
+            where (tenant_id,game_instance_id,namespace_id,actor_id,session_id,binding_generation,front_end_generation,
+              connection_server)=(?::uuid,?::uuid,?::uuid,?::uuid,?::uuid,?::numeric,?,?) and end_reason is null
+            """,
+            value,
+            player.getTenantId(),
+            player.getGameInstanceId(),
+            player.getPlayableStateNamespaceId(),
+            player.getCharacterId(),
+            player.getSessionId(),
+            address.holder().getBindingGeneration(),
+            address.holder().getFrontEndGeneration(),
+            address.server())
+        == 1;
+  }
+
+  private Outcome read(
+      Target target,
+      long room,
+      String locale,
+      Deadline deadline,
+      BooleanSupplier stillServed,
+      boolean inventory) {
     var world =
         worlds.computeIfAbsent(
             target.player().getGameInstanceId(), ignored -> new Semaphore(16, true));
@@ -88,7 +125,7 @@ public final class RegionPlayerLook {
     try {
       acquire(server, deadline);
       try {
-        return resolve(target, room, locale, deadline, stillServed);
+        return resolve(target, room, locale, deadline, stillServed, inventory);
       } finally {
         server.release();
       }
@@ -108,7 +145,12 @@ public final class RegionPlayerLook {
   }
 
   private Outcome resolve(
-      Target target, long room, String locale, Deadline deadline, BooleanSupplier stillServed) {
+      Target target,
+      long room,
+      String locale,
+      Deadline deadline,
+      BooleanSupplier stillServed,
+      boolean inventory) {
     if (!stillServed.getAsBoolean()) return Pending.STOPPED;
     var player = target.player();
     var holder = target.holder();
@@ -118,7 +160,7 @@ public final class RegionPlayerLook {
         dsl.resultQuery(
                 """
                 SELECT r.state, r.last_tick, r.world_work_tick, r.entity_work_tick, a.last_settled_sequence,
-                       prior.sealed, prior.first_step
+                       prior.sealed, prior.first_step,a.room_instance_id
                 FROM gs_command_region r
                 JOIN gs_command_actor a USING (tenant_id, game_instance_id, region_id, region_epoch)
                 JOIN gs_command_session s ON s.tenant_id = a.tenant_id AND s.game_instance_id = a.game_instance_id
@@ -131,7 +173,7 @@ public final class RegionPlayerLook {
                   WHERE c.tenant_id = a.tenant_id AND c.game_instance_id = a.game_instance_id
                     AND c.region_id = a.region_id AND c.region_epoch = a.region_epoch
                     AND c.namespace_id = a.namespace_id AND c.actor_id = a.actor_id
-                    AND c.source_kind = 'PLAYER' AND c.is_step AND c.depends_on_place
+                    AND c.source_kind = 'PLAYER'
                     AND (c.state = 'WAITING' OR c.batch_id = r.open_batch_id)
                     AND (c.session_id <> s.session_id OR c.binding_generation <> s.binding_generation
                       OR c.front_end_generation <> s.front_end_generation OR c.session_sequence <= ?)
@@ -174,6 +216,7 @@ public final class RegionPlayerLook {
     if (decision == LookDecision.STEP_UNDER_WAY) return Pending.STEP_UNDER_WAY;
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
 
+    if (row.get("room_instance_id") != null) room = row.get("room_instance_id", Long.class);
     var floor =
         LookFloor.newBuilder()
             .setRegion(
@@ -185,12 +228,44 @@ public final class RegionPlayerLook {
             .setCommittedTick(tick)
             .setRoomInstanceId(room)
             .build();
+    var work = span(row.get("entity_work_tick", Long.class), tick);
+    if (inventory) {
+      var read = LookRead.newBuilder().setPlayer(player).setFloor(floor).setWork(work);
+      var inventoryResult =
+          logic.inventory(ResolveInventoryRequest.newBuilder().setRead(read).build(), deadline);
+      if (!stillServed.getAsBoolean()) return Pending.STOPPED;
+      if (deadline.isExpired()
+          || !CommandTransitions.provesFloor(floor, work, inventoryResult.getProof()))
+        throw Status.UNAVAILABLE.asRuntimeException();
+      return new View(room, PlayerOutput.message(RegionalText.inventory(inventoryResult)));
+    }
+    var occupants =
+        dsl.fetch(
+            """
+            select a.actor_id,a.display_name,a.room_instance_id,s.away,count(*) over() as total
+            from gs_command_actor a join gs_command_session s using(tenant_id,game_instance_id,namespace_id,actor_id)
+            where a.tenant_id=?::uuid and a.game_instance_id=?::uuid and a.region_id=?::uuid and a.region_epoch=?
+              and a.room_instance_id=? and a.actor_id<>?::uuid and a.display_name is not null
+              and a.open_binding_generation=s.binding_generation and s.end_reason is null
+            order by a.actor_id limit 20
+            """,
+            player.getTenantId(),
+            player.getGameInstanceId(),
+            target.regionId(),
+            target.epoch(),
+            room,
+            player.getCharacterId());
     var request =
         ResolveRegionLookRequest.newBuilder()
+            .addAllActors(occupants.map(RegionAudience::actor))
+            .setOthers(
+                occupants.isEmpty()
+                    ? 0
+                    : occupants.getFirst().get("total", Integer.class) - occupants.size())
             .setPlayer(player)
             .setFloor(floor)
             .setWorld(span(row.get("world_work_tick", Long.class), tick))
-            .setEntity(span(row.get("entity_work_tick", Long.class), tick))
+            .setEntity(work)
             .setPreferredLocale(locale)
             .build();
     var response = logic.look(request, deadline);

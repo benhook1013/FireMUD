@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.region;
 import static net.firedevops.firemud.common.command.RegionCommandExamples.*;
 import static org.assertj.core.api.Assertions.*;
 
+import com.google.protobuf.Empty;
 import com.zaxxer.hikari.HikariDataSource;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -24,8 +25,13 @@ import net.firedevops.firemud.common.command.CommandIntake.Admission;
 import net.firedevops.firemud.common.command.CommandTransitions.Disposition;
 import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
+import net.firedevops.firemud.entitymanagement.v1.ItemAnswer;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
+import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
+import net.firedevops.firemud.gamelogic.v1.SpeechPlan;
+import net.firedevops.firemud.gamesession.region.PostgresRegionCommands.Placement;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Budget;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Target;
@@ -35,7 +41,10 @@ import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerTest
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.gamesession.v1.ForwardedCommand;
+import net.firedevops.firemud.gamesession.v1.PlayerAction;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.gamesession.v1.RegionalLine;
+import net.firedevops.firemud.gamesession.v1.TickNoticePayload;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.v1.MoveAnswer;
 import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
@@ -1017,5 +1026,192 @@ class RegionCommandPostgresIntegrationTest {
     assertThat(save(next(c, 3).toBuilder().setExpectedOwner(next).build()).decision())
         .isEqualTo(Admission.ACCEPT);
     assertThat(pick(next, 0).getMovesCount()).isOne();
+  }
+
+  private PostgresRegionCommands.Resume place(
+      ForwardedCommand c, String name, long room, long version) {
+    var p = c.getPlayer();
+    return store.open(
+        OWNER,
+        address(c),
+        p.getPlayableStateNamespaceId(),
+        p.getCharacterId(),
+        p.getAccountId(),
+        4,
+        new Placement(name, room, version, 1));
+  }
+
+  private static Input action(ForwardedCommand command, PlayerAction action) {
+    var request = RegionIntake.normalize(action);
+    return Input.action(
+        command.toBuilder()
+            .setNormalizedRequest(request)
+            .setContentFingerprint(CommandIntake.fingerprint(request))
+            .build());
+  }
+
+  private static Input say(ForwardedCommand command) {
+    return action(
+        command, PlayerAction.newBuilder().setKind(PlayerAction.Kind.SAY).setText("hello").build());
+  }
+
+  private static PlanMovesResponse mixed(PlanMovesRequest pick) {
+    var result = PlanMovesResponse.newBuilder().setTurn(pick.getTurn());
+    for (var move : pick.getMovesList()) {
+      if (!move.hasAction()) result.addPlans(ROUTE.toBuilder().setMove(move));
+      else if (move.getAction().getKind() == PlayerAction.Kind.GET)
+        result.addPlans(PICKUP.toBuilder().setMove(move));
+      else {
+        var speech = SpeechPlan.newBuilder();
+        var line = RegionalLine.newBuilder().setKind("SAY");
+        for (var actor : pick.getActorsList()) {
+          if (actor.getCharacterId().equals(move.getPlayer().getCharacterId()))
+            line.setActor(actor.getName());
+          else if (actor.getRoomInstanceId() == move.getPlace().getRoomInstanceId())
+            speech.addListeners(actor.getCharacterId());
+        }
+        result.addPlans(
+            MovePlan.newBuilder().setMove(move).setCost(1).setSpeech(speech).setPresentation(line));
+      }
+    }
+    return result.build();
+  }
+
+  @Test
+  void returningPlayCannotReplaceNewerPlaceAndStaleRouteBlocksItemsUntilReconfirmed() {
+    var c = player(OWNER, 4);
+    place(c, "Ash", 101, 5);
+    save(c);
+    var batch = seal(pick(OWNER, 0), false);
+    store.finish(OWNER, batch, answers(batch));
+    assertThat(place(c, "Ash", 101, 5).room()).isEqualTo(102L);
+    assertThat(scalar("select location_version from gs_command_actor")).isEqualTo(6);
+    var later = next(c, 2);
+    save(later);
+    db.execute("update gs_region_command set first_tick=due_tick_id");
+    var second = seal(pick(OWNER, 1), false);
+    var refused = answers(second).orElseThrow();
+    store.finish(
+        OWNER,
+        second,
+        Optional.of(
+            refused.toBuilder()
+                .setAnswers(0, refused.getAnswers(0).toBuilder().setRefusedReason("STALE_ROUTE"))
+                .build()));
+    store.entityReady(OWNER);
+    store.save(
+        List.of(action(next(c, 3).toBuilder().setPathNumber(2).build(), GET_LAMP.getAction())));
+    assertThat(pick(OWNER, 2).getMovesList()).isEmpty();
+    assertThat(scalar("select count(*) from gs_command_history where reason='PLACE_UNCONFIRMED'"))
+        .isOne();
+    place(c, "Ash", 102, 6);
+    var last = next(c, 4).toBuilder().setPathNumber(2).build();
+    store.save(List.of(action(last, GET_LAMP.getAction())));
+    assertThat(pick(OWNER, 3).getMovesCount()).isOne();
+  }
+
+  @Test
+  void unavailableItemsHoldOnlyTheirOwnPlaceOrderAndNeverBreakThePath() {
+    var ash = player(OWNER, 4);
+    var bryn = player(OWNER, 4);
+    place(ash, "Ash", 101, 5);
+    place(bryn, "Bryn", 101, 5);
+    store.save(List.of(action(ash, GET_LAMP.getAction()), step(next(ash, 2)), say(bryn)));
+    var pick = pick(OWNER, 0);
+    assertThat(pick.getMovesCount()).isOne();
+    assertThat(pick.getMoves(0).getAction().getKind()).isEqualTo(PlayerAction.Kind.SAY);
+    store.finish(OWNER, store.seal(pick, mixed(pick)).orElseThrow(), Optional.empty());
+    assertThat(scalar("select count(*) from gs_region_command")).isEqualTo(2);
+    db.execute("update gs_region_command set accepted_at=now()-interval '6 seconds' where is_item");
+    assertThat(pick(OWNER, 1).getMovesCount()).isZero();
+    assertThat(scalar("select count(*) from gs_command_history where reason='ITEM_UNAVAILABLE'"))
+        .isOne();
+    assertThat(scalar("select max(broken_path) from gs_command_actor")).isZero();
+    store.entityReady(OWNER);
+    store.save(List.of(action(next(bryn, 2), GET_LAMP.getAction())));
+    var resumed = pick(OWNER, 2);
+    assertThat(resumed.getMovesCount()).isEqualTo(2);
+    assertThat(resumed.getMovesList()).anyMatch(m -> !m.hasAction()).anyMatch(m -> m.hasAction());
+  }
+
+  @Test
+  void mixedBatchRecoversExactSubsetsAcrossMissingAnswersAndLostFinish() {
+    var ash = player(OWNER, 4);
+    var bryn = player(OWNER, 4);
+    var other = player(OWNER, 4);
+    place(ash, "Ash", 101, 5);
+    place(bryn, "Bryn", 101, 5);
+    place(other, "Speaker", 101, 5);
+    store.entityReady(OWNER);
+    store.save(List.of(step(ash), action(bryn, GET_LAMP.getAction()), say(other)));
+    var pick = pick(OWNER, 0);
+    var sealed = store.seal(pick, mixed(pick)).orElseThrow();
+    var subset = sealed.entity().orElseThrow();
+    var member = subset.getMembers(0);
+    var entity =
+        ItemBatchAnswers.newBuilder()
+            .setBatchId(sealed.id())
+            .setDigest(subset.getDigest())
+            .addAnswers(
+                ItemAnswer.newBuilder()
+                    .setOrdinal(member.getOrdinal())
+                    .setCommandId(bryn.getCommandId())
+                    .setEffectId(member.getEffectId())
+                    .setApplied(Empty.getDefaultInstance()))
+            .build();
+    var recovery = connect();
+    var next = installNext(recovery, sealed);
+    assertThatThrownBy(() -> recovery.finish(next, sealed, answers(sealed)))
+        .isInstanceOf(RuntimeException.class);
+    assertThatThrownBy(() -> recovery.finishItems(next, sealed, Optional.empty(), entity))
+        .isInstanceOf(RuntimeException.class);
+    assertThat(scalar("select count(*) from gs_command_history")).isZero();
+    var outcomes = recovery.finishItems(next, sealed, answers(sealed), entity);
+    assertThat(outcomes).hasSize(3).allMatch(o -> o.state() == State.APPLIED);
+    assertThat(connect().finishItems(next, sealed, answers(sealed), entity)).isEqualTo(outcomes);
+    assertThat(scalar("select count(*) from gs_command_history where effect_id is null and speech"))
+        .isOne();
+    assertThat(
+            scalar(
+                "select count(*) from gs_command_region where entity_work_tick=0 and"
+                    + " world_work_tick=0"))
+        .isOne();
+    assertThat(
+            scalar(
+                "select count(*) from gs_command_batch where world_manifest is null and"
+                    + " entity_manifest is null"))
+        .isOne();
+    assertThat(scalar("select count(*) from gs_tick_notice")).isOne();
+    assertThat(scalar("select count(*) from gs_region_command")).isZero();
+  }
+
+  @Test
+  void oneHundredSpeakersStoreOneHundredLinesAndExpireOnlyTheAudience() throws Exception {
+    var inputs = new ArrayList<Input>();
+    for (int i = 0; i < 100; i++) {
+      var c = player(OWNER, 4);
+      place(c, "Ash" + i, 101, 5);
+      inputs.add(say(c));
+    }
+    store.save(inputs);
+    var pick = pick(OWNER, 0);
+    assertThat(pick.getActorsCount()).isEqualTo(100);
+    var sealed = store.seal(pick, mixed(pick)).orElseThrow();
+    assertThat(sealed.entity()).isEmpty();
+    store.finish(OWNER, sealed, Optional.empty());
+    var payload =
+        TickNoticePayload.parseFrom(
+            db.fetchSingle("select payload from gs_tick_notice").get(0, byte[].class));
+    assertThat(payload.getConnectionsCount()).isEqualTo(100);
+    assertThat(payload.getEntriesList())
+        .hasSize(100)
+        .allMatch(e -> e.hasLineIndex() && !e.hasLine());
+    assertThat(payload.getObserversList()).hasSize(100).allMatch(e -> e.getRecipientsCount() == 99);
+    db.execute("update gs_tick_notice set created_at=now()-interval '11 seconds'");
+    var stale = store.pending(1).iterator().next();
+    assertThat(stale.observers()).isEmpty();
+    assertThat(stale.results())
+        .hasSize(100)
+        .allMatch(e -> e.line().orElseThrow().getText().equals("hello"));
   }
 }

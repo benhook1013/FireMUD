@@ -67,7 +67,7 @@ CREATE UNIQUE INDEX speed_projection ON entity_preseeded_actor_runtime_projectio
 CREATE TABLE entity_preseeded_actor_assignment_operations AS
 SELECT actor assignment_uuid,actor character_uuid,tenant tenant_uuid,namespace playable_state_namespace_id,
     instance::text game_instance_id,actor intent_digest,actor published_owner_proof_digest, account account_uuid,
-    realm realm_uuid, player+1 source_account_row_id,'Actor '||player display_name, 'PLAYABLE_STATE_SCOPE_SHARED'::text playable_state_scope,
+    realm realm_uuid, version canonical_version_uuid, player+1 source_account_row_id,'Actor '||player display_name, 'PLAYABLE_STATE_SCOPE_SHARED'::text playable_state_scope,
     'ASSIGNED'::text status,now() completed_at,'PLAYER'::text actor_kind,'CANONICAL_UUID'::text publication_evidence_format,
     actor original_grant_digest FROM players;
 CREATE UNIQUE INDEX speed_assignment ON entity_preseeded_actor_assignment_operations(assignment_uuid);

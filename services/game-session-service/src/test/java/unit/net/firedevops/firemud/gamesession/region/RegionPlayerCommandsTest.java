@@ -31,11 +31,13 @@ import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Observation;
 import net.firedevops.firemud.gamesession.region.RegionCommands.RecipientKind;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
 import net.firedevops.firemud.gamesession.region.RegionIntake.Input;
 import net.firedevops.firemud.gamesession.region.RegionIntake.Reply;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.gamesession.v1.RegionalLine;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -413,5 +415,58 @@ class RegionPlayerCommandsTest {
       assertThat(commands.receive(new TextCommand(kind, List.of(), kind.name()), replies::add))
           .isFalse();
     }
+  }
+
+  @Test
+  void aTickWritesOnceAndOnlyDropsBystanderLinesWhenCongested() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var busy = new AtomicBoolean();
+    player.observe(replies::add, busy::get);
+    var line =
+        RegionalLine.newBuilder()
+            .setActor("Bryn")
+            .setKind("SAY")
+            .setText("hello")
+            .setObserver(true)
+            .build();
+    var crowd =
+        java.util.stream.IntStream.range(0, 99)
+            .mapToObj(i -> new Observation(10, i, line, List.of(FIRST_SOCKET)))
+            .toList();
+    player.receive(step("north"), replies::add);
+    var tick =
+        new Notice(
+            "tick", RecipientKind.CONNECTION, "front", List.of(applied(take(), 102)), crowd, 10L);
+    assertThat(connections.deliver(tick)).isTrue();
+    assertThat(connections.deliver(tick)).isTrue();
+    assertThat(replies).hasSize(1);
+    var output = replies.remove().outputs();
+    assertThat(output).hasSize(100);
+    assertThat(output.getFirst().payload().toString()).contains("You move north.");
+    busy.set(true);
+    player.receive(step("south"), replies::add);
+    var slow =
+        new Notice(
+            "slow",
+            RecipientKind.CONNECTION,
+            "front",
+            List.of(applied(take(), 101)),
+            List.of(new Observation(11, 1, line, List.of(FIRST_SOCKET))),
+            11L);
+    assertThat(connections.deliver(slow)).isTrue();
+    assertThat(replies.remove().outputs()).hasSize(1);
+    busy.set(false);
+    var fresh =
+        new Notice(
+            "fresh",
+            RecipientKind.CONNECTION,
+            "front",
+            List.of(),
+            List.of(new Observation(12, 1, line, List.of(FIRST_SOCKET))),
+            12L);
+    assertThat(connections.deliver(fresh)).isTrue();
+    assertThat(connections.deliver(slow)).isTrue();
+    assertThat(replies).hasSize(1);
+    assertThat(replies.remove().outputs()).hasSize(2);
   }
 }

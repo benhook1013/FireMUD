@@ -6,6 +6,7 @@ import com.google.protobuf.ByteString;
 import java.util.UUID;
 import java.util.function.Function;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
+import net.firedevops.firemud.gamesession.v1.ActorPlace;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.PickedMove;
@@ -88,6 +89,10 @@ final class CommandSql {
   }
 
   static PickedMove move(Record r) {
+    return move(r, null);
+  }
+
+  static PickedMove move(Record r, ActorPlace sealedPlace) {
     var player =
         PlayerExecutionContext.newBuilder()
             .setAccountId(text(r, "subject_id"))
@@ -101,15 +106,25 @@ final class CommandSql {
     var request = ByteString.copyFrom(r.get("normalized_request", byte[].class));
     if (!request.isValidUtf8() || !request.toStringUtf8().startsWith("v1:"))
       throw new IllegalStateException("Unknown normalized command version");
-    return PickedMove.newBuilder()
-        .setPlayer(player)
-        .setCommandId(text(r, "command_id"))
-        .setCommandRevision(number(r, "command_revision"))
-        .setActorOrder(number(r, "actor_order"))
-        .setBindingGeneration(text(r, "binding_generation"))
-        .setContentFingerprint(ByteString.copyFrom(r.get("content_fingerprint", byte[].class)))
-        .setDirection(request.toStringUtf8().substring(3))
-        .build();
+    var pick =
+        PickedMove.newBuilder()
+            .setPlayer(player)
+            .setCommandId(text(r, "command_id"))
+            .setCommandRevision(number(r, "command_revision"))
+            .setActorOrder(number(r, "actor_order"))
+            .setBindingGeneration(text(r, "binding_generation"))
+            .setContentFingerprint(ByteString.copyFrom(r.get("content_fingerprint", byte[].class)));
+    if (r.get("is_step", Boolean.class))
+      return pick.setDirection(request.toStringUtf8().substring(3)).build();
+    var place =
+        sealedPlace != null
+            ? sealedPlace
+            : ActorPlace.newBuilder()
+                .setRoomInstanceId(number(r, "room_instance_id"))
+                .setLocationVersion(number(r, "location_version"))
+                .setLifecycleEpoch(number(r, "lifecycle_epoch"))
+                .build();
+    return pick.setPlace(place).setAction(RegionIntake.decode(request)).build();
   }
 
   static final String REGION = " (tenant_id,game_instance_id,region_id)=(?::uuid,?::uuid,?::uuid) ";

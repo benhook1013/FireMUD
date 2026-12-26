@@ -104,6 +104,7 @@ final class CommandAdmission {
       int cost,
       boolean place,
       boolean step,
+      boolean item,
       String group_key) {}
 
   private record Update(
@@ -230,6 +231,7 @@ final class CommandAdmission {
                 input.cost(),
                 input.place(),
                 step,
+                input.item(),
                 input.groupKey()));
         used++;
         waiting.add(new Waiting(id, input.groupKey(), c.getPathNumber(), input.place()));
@@ -427,15 +429,15 @@ final class CommandAdmission {
                   insert into gs_region_command(tenant_id,game_instance_id,region_id,namespace_id,actor_id,command_id,
                     subject_id,session_id,playable_state_scope,realm_id,binding_generation,connection_server,
                     front_end_generation,session_sequence,path_number,region_epoch,actor_order,due_tick_id,first_tick,
-                    normalized_request,content_fingerprint,priority,cost,depends_on_place,is_step,group_key,
+                    normalized_request,content_fingerprint,priority,cost,depends_on_place,is_step,is_item,group_key,
                     command_revision,source_kind,lane,state,accepted_at)
                   select k.tenant_id,k.game_instance_id,k.region_id,k.namespace_id,k.actor_id,k.command_id,
                     i.subject,i.session,i.scope,i.realm,i.generation,i.server,i.front,i.sequence,i.path,i.epoch,
                     i.actor_order,i.due,i.first_tick,decode(i.request,'base64'),sha256(decode(i.request,'base64')),
-                    i.priority,i.cost,i.place,i.step,i.group_key,1,'PLAYER','ACTION','WAITING',statement_timestamp()
+                    i.priority,i.cost,i.place,i.step,i.item,i.group_key,1,'PLAYER','ACTION','WAITING',statement_timestamp()
                   from jsonb_to_recordset(?::jsonb) as i(key jsonb,subject uuid,session uuid,scope text,realm uuid,
                     generation numeric,server text,front bigint,sequence bigint,path bigint,epoch bigint,actor_order bigint,
-                    due bigint,first_tick bigint,request text,priority int,cost int,place boolean,step boolean,group_key text)
+                    due bigint,first_tick bigint,request text,priority int,cost int,place boolean,step boolean,item boolean,group_key text)
                   cross join lateral jsonb_to_record(i.key) as k(tenant_id uuid,game_instance_id uuid,region_id uuid,
                     namespace_id uuid,actor_id uuid,command_id uuid)
                   """,

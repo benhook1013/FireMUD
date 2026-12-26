@@ -28,6 +28,7 @@ import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.Cap
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayRuntimeActorReference.AssignmentOrigin;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.gamesession.region.PostgresRegionCommands.Placement;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
@@ -121,7 +122,17 @@ public final class OrdinaryGameplayAdmissionOwner {
       CanonicalInitialPlayerLocationRequest placement,
       CanonicalGameplayRegionLeaseOwner.Installation regionInstallation,
       long observedRoom,
-      Supplier<TenantCapacityAdmission.Request> capacityRequest) {}
+      Supplier<TenantCapacityAdmission.Request> capacityRequest,
+      Placement place) {
+    PreparedOriginal(
+        CanonicalGameplayAdmissionDecision decision,
+        CanonicalInitialPlayerLocationRequest placement,
+        CanonicalGameplayRegionLeaseOwner.Installation regionInstallation,
+        long observedRoom,
+        Supplier<TenantCapacityAdmission.Request> capacityRequest) {
+      this(decision, placement, regionInstallation, observedRoom, capacityRequest, null);
+    }
+  }
 
   public Attempt begin(CurrentJoin join) {
     return new Attempt(this, join);
@@ -693,6 +704,10 @@ public final class OrdinaryGameplayAdmissionOwner {
     AdmittedSessions.Binding binding() {
       var decision = attempt.prepared.decision();
       return new AdmittedSessions.Binding(decision.candidate(), decision.bindingGeneration());
+    }
+
+    Placement place() {
+      return Objects.requireNonNull(attempt.prepared.place());
     }
 
     long observedRoom() {

@@ -210,11 +210,43 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
     if (authenticatedDirectText(session)) {
       TextCommand command = parser.parse(message.getPayload());
       if (command.type() == TextCommandType.NOOP) return;
-      if ((command.type() == TextCommandType.MOVE || command.type() == TextCommandType.LOOK)
-          && authenticatedSessions.receiveRegional(
+      if (authenticatedSessions.receiveRegional(
+          session,
+          command,
+          resolveLocaleTag(session),
+          result -> {
+            try {
+              sendProtocolMessage(
+                  session,
+                  outputProjector.projectCommandResponse(
+                      session,
+                      command,
+                      result,
+                      result.outputs(),
+                      resolveLocaleTag(session),
+                      settingsResolver.presentation(null),
+                      null));
+              return true;
+            } catch (IOException gone) {
+              return false;
+            }
+          },
+          () -> reportMoveWait(session))) return;
+      var interpretation = authenticatedReceiver.receive(session, command);
+      try {
+        sendProtocolMessage(
+            session,
+            outputProjector.projectCommandResponse(
+                session,
+                command,
+                interpretation,
+                interpretation.outputs(),
+                resolveLocaleTag(session),
+                settingsResolver.presentation(null),
+                null));
+        if (command.type() == TextCommandType.PLAY && interpretation.commandResult().accepted()) {
+          authenticatedSessions.observeRegional(
               session,
-              command,
-              resolveLocaleTag(session),
               result -> {
                 try {
                   sendProtocolMessage(
@@ -231,20 +263,8 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
                 } catch (IOException gone) {
                   return false;
                 }
-              },
-              () -> reportMoveWait(session))) return;
-      var interpretation = authenticatedReceiver.receive(session, command);
-      try {
-        sendProtocolMessage(
-            session,
-            outputProjector.projectCommandResponse(
-                session,
-                command,
-                interpretation,
-                interpretation.outputs(),
-                resolveLocaleTag(session),
-                settingsResolver.presentation(null),
-                null));
+              });
+        }
       } finally {
         if (command.type() == TextCommandType.LOGOUT && interpretation.commandResult().accepted())
           authenticatedSessions.close(session, new CloseStatus(1000, "logout"));
