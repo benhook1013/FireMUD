@@ -1212,6 +1212,24 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
+  void returningPlayUsesTheGrantTheSchedulerAlreadyAcquiredAfterRestart() throws Exception {
+    try (Session session = new Session(CLOCK, 2, 4, true)) {
+      var first = session.complete();
+      session.restartCapacityServerWithRetirement();
+      session.gs.teardown(session.accountRetirement(), CLOCK, true).end(first.transitionId());
+      assertThat(session.gs.servingIndexImage()).isEmpty();
+
+      session.gs.withSchedulerFirstAfterRestart(() -> {
+        var next = session.gs.prepareReturningAdmission("after-restart");
+        assertThat(next.candidate().characterId()).isEqualTo(session.gs.candidate().characterId());
+        assertThat(next.candidate().sessionId()).isNotEqualTo(session.gs.candidate().sessionId());
+        var returned = completeSecond(session, next, session.prepareSecondCapacityRequest(next));
+        assertPhysicalSession(next.physicalSession(), returned);
+      });
+    }
+  }
+
+  @Test
   void endedAdmissionLetsTheSameCharacterPlayAgainAndRetiresItsCapacityOnce() throws Exception {
     try (Session session = new Session(CLOCK, 2, 4, true)) {
       var first = session.complete();

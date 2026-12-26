@@ -143,6 +143,7 @@ class OrdinaryFirstWalkPlayConfiguration {
   OrdinaryFirstWalkAdmission firstWalkAdmission(
       DSLContext dsl,
       RuntimeIdentity runtime,
+      RegionalLeaseOwner scheduler,
       OrdinaryFirstWalkPlayerSources players,
       AccountPlayerAdmissionEntitlementClient entitlements,
       AccountGameplayAdmissionLeaseClient leases,
@@ -161,6 +162,7 @@ class OrdinaryFirstWalkPlayConfiguration {
         dsl,
         firstWalkCoordinationRedis.uri(),
         runtime,
+        scheduler,
         REGION_LEASE,
         new OrdinaryFirstWalkAdmission.AccountSources(entitlements, leases, capacity, jwks),
         new OrdinaryFirstWalkAdmission.WorldSources(
