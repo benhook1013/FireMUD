@@ -11,12 +11,15 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.command.CommandIntake;
 import net.firedevops.firemud.common.command.CommandIntake.Admission;
 import net.firedevops.firemud.common.command.CommandTransitions;
@@ -32,6 +35,7 @@ import net.firedevops.firemud.gamesession.region.RegionCommands.RecipientKind;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
 import net.firedevops.firemud.gamesession.region.RegionIntake.Input;
 import net.firedevops.firemud.gamesession.region.RegionIntake.Reply;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -57,6 +61,11 @@ class RegionPlayerCommandsTest {
   }
 
   private RegionPlayerCommands open(Address address, RegionIntake.Store store) {
+    return open(address, store, () -> EIGHT);
+  }
+
+  private RegionPlayerCommands open(
+      Address address, RegionIntake.Store store, Supplier<RegionOwner> refresh) {
     var player =
         FIRST.getPlayer().toBuilder().setSessionId(address.holder().getSessionId()).build();
     var commands =
@@ -68,7 +77,7 @@ class RegionPlayerCommandsTest {
             new RegionIntake(connections::serves, store, workers, 100),
             look,
             workers,
-            () -> EIGHT);
+            refresh);
     connections.open(commands);
     return commands;
   }
@@ -159,6 +168,54 @@ class RegionPlayerCommandsTest {
     assertThat(connections.deliver(done)).isTrue();
     assertThat(connections.deliver(done)).isTrue();
     assertThat(replies).hasSize(1);
+  }
+
+  @Test
+  void aPathBreakDuringOwnerLookupChangesOnlySubsequentSteps() throws Exception {
+    var lookup = new CountDownLatch(1);
+    var nextOwner = new CompletableFuture<RegionOwner>();
+    var commands =
+        open(
+            FIRST_SOCKET,
+            inputs -> {
+              if (inputs.getFirst().command().getExpectedOwner().equals(SEVEN)) {
+                saved.addAll(inputs);
+                return List.of(
+                    Optional.of(new Reply(Admission.NOT_OWNER, Optional.empty(), "", 0)));
+              }
+              return save(inputs);
+            },
+            () -> {
+              lookup.countDown();
+              return nextOwner.orTimeout(4, TimeUnit.SECONDS).join();
+            });
+
+    assertThat(commands.receive(step("north"), replies::add)).isTrue();
+    var first = take().command();
+    try {
+      assertThat(lookup.await(2, TimeUnit.SECONDS)).isTrue();
+      assertThat(first.getPathNumber()).isOne();
+      assertThat(first.getExpectedOwner()).isEqualTo(SEVEN);
+      var broken =
+          new Result(
+              Optional.of(FIRST_SOCKET),
+              "",
+              State.NOT_APPLIED,
+              Optional.of(1L),
+              "PATH_BROKEN",
+              Optional.empty(),
+              Optional.empty());
+      assertThat(connections.deliver(notice(broken))).isTrue();
+      assertThat(commands.receive(step("east"), replies::add)).isTrue();
+    } finally {
+      nextOwner.complete(EIGHT);
+    }
+    assertThat(take().command()).isEqualTo(first.toBuilder().setExpectedOwner(EIGHT).build());
+    var second = take().command();
+    assertThat(second.getPathNumber()).isEqualTo(2);
+    assertThat(second.getSessionSequence()).isEqualTo(2);
+    assertThat(second.getExpectedOwner()).isEqualTo(EIGHT);
+    assertThat(replies).isEmpty();
   }
 
   @Test

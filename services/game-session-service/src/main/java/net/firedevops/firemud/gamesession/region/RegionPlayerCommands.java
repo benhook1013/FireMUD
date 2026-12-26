@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.region;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
 import java.math.BigDecimal;
 import java.util.ArrayDeque;
@@ -38,6 +39,9 @@ public final class RegionPlayerCommands {
     boolean write(TextCommandInterpretationResult result);
   }
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Immutable player protobuf and address")
   public record Binding(
       Address address,
       PlayerExecutionContext player,
@@ -74,6 +78,7 @@ public final class RegionPlayerCommands {
   // The only command IDs eligible for a reply. Remove on acknowledged write, never on timeout.
   private final Map<String, Step> unanswered = new HashMap<>();
   private final Set<Read> reads = new HashSet<>();
+  private final Object inputLock = new Object();
   private final Object delivery = new Object();
   private RegionOwner owner;
   private volatile boolean stopped;
@@ -83,6 +88,9 @@ public final class RegionPlayerCommands {
   private long roomVersion;
   private boolean saving;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "Immutable region owner protobuf and shared command services")
   public RegionPlayerCommands(
       Binding binding,
       RegionOwner owner,
@@ -121,7 +129,7 @@ public final class RegionPlayerCommands {
 
   void stop() {
     stopped = true;
-    synchronized (this) {
+    synchronized (inputLock) {
       unsaved.clear();
       unanswered.clear();
       reads.clear();
@@ -135,7 +143,7 @@ public final class RegionPlayerCommands {
 
   public boolean receive(TextCommand command, String locale, Answer reply) {
     if (!served()) return false;
-    synchronized (this) {
+    synchronized (inputLock) {
       if (stopped) return false;
       switch (command.type()) {
         case MOVE -> {
@@ -148,14 +156,28 @@ public final class RegionPlayerCommands {
           if (unanswered.size() >= MAX_OUTSTANDING || unsaved.size() >= MAX_OUTSTANDING) {
             return immediate(reply, failure("BUSY", "Too many steps waiting. Try again shortly."));
           }
-          move(payload.orElseThrow().direction(), reply);
+          // Snapshot both values at typing time. A retry can update only the destination.
+          var step =
+              step(
+                  payload.orElseThrow().direction(),
+                  reply,
+                  owner,
+                  path,
+                  Math.incrementExact(sequence));
+          sequence = step.command().getSessionSequence();
+          unanswered.put(step.command().getCommandId(), step);
+          unsaved.addLast(step);
+          if (!saving) {
+            saving = true;
+            workers.execute(this::nextGroup);
+          }
         }
         case LOOK -> {
           if (!command.args().isEmpty())
             return immediate(reply, failure("INVALID_ARGUMENT", "Usage: LOOK"));
           if (reads.size() >= MAX_OUTSTANDING)
             return immediate(reply, failure("BUSY", "Too many room requests."));
-          var read = new Read(reply, locale);
+          var read = new Read(reply, locale, owner.getRegionEpoch(), sequence);
           reads.add(read);
           read.wake();
           workers.schedule(read::expire, 2, TimeUnit.SECONDS);
@@ -175,30 +197,24 @@ public final class RegionPlayerCommands {
     return true;
   }
 
-  private void move(String direction, Answer reply) {
+  private Step step(
+      String direction, Answer reply, RegionOwner destination, long typedPath, long number) {
     var holder = address().holder();
     var normalized = RegionIntake.normalize(direction);
     var id = commandId();
     var command =
         ForwardedCommand.newBuilder()
-            .setExpectedOwner(owner)
+            .setExpectedOwner(destination)
             .setPlayer(binding.player())
             .setCommandId(id)
-            .setSessionSequence(Math.incrementExact(sequence))
+            .setSessionSequence(number)
             .setBindingGeneration(holder.getBindingGeneration())
             .setFrontEndGeneration(holder.getFrontEndGeneration())
-            .setPathNumber(path)
+            .setPathNumber(typedPath)
             .setNormalizedRequest(normalized)
             .setContentFingerprint(CommandIntake.fingerprint(normalized))
             .build();
-    var step = new Step(command, direction, reply);
-    sequence = command.getSessionSequence();
-    unanswered.put(id, step);
-    unsaved.addLast(step);
-    if (!saving) {
-      saving = true;
-      workers.execute(this::nextGroup);
-    }
+    return new Step(command, direction, reply);
   }
 
   private static String commandId() {
@@ -213,7 +229,7 @@ public final class RegionPlayerCommands {
 
   private void nextGroup() {
     List<Step> group;
-    synchronized (this) {
+    synchronized (inputLock) {
       if (unsaved.isEmpty()) {
         saving = false;
         return;
@@ -230,17 +246,20 @@ public final class RegionPlayerCommands {
         retry(group, reroute);
         return;
       }
-      if (reroute) {
-        var updated = refresh.get();
-        synchronized (this) {
-          if (!updated.getRegion().equals(address().region())
+      var updated = reroute ? refresh.get() : null;
+      RegionOwner destination;
+      synchronized (inputLock) {
+        if (stopped) return;
+        if (reroute) {
+          if (updated == null
+              || !updated.getRegion().equals(address().region())
               || updated.getRegionEpoch() != owner.getRegionEpoch()) {
             throw new IllegalStateException("Command route changed scope");
           }
           owner = updated;
         }
+        destination = owner;
       }
-      var destination = owner;
       var inputs =
           group.stream()
               .map(step ->
@@ -278,28 +297,33 @@ public final class RegionPlayerCommands {
   }
 
   private void retry(List<Step> group, boolean reroute) {
-    if (stopped) return;
-    long delay = retryMs;
-    retryMs = Math.min(delay * 2, 1000);
+    long delay;
+    synchronized (inputLock) {
+      if (stopped) return;
+      delay = retryMs;
+      retryMs = Math.min(delay * 2, 1000);
+    }
     workers.schedule(() -> submit(group, reroute), delay, TimeUnit.MILLISECONDS);
   }
 
-  private synchronized void settled(List<Step> group, List<Reply> replies) {
-    if (stopped) return;
-    retryMs = 25;
-    for (int i = 0; i < group.size(); i++) {
-      Step step = unsaved.removeFirst();
-      Reply reply = replies.get(i);
-      path = CommandTransitions.resumedPath(path, reply.brokenPath());
-      // Stored commands answer exclusively via the transactional notice, even when a retry
-      // returned a terminal record. A definite pre-admission refusal has no notice.
-      if (reply.stored().isEmpty()
-          && reply.decision() != Admission.ACCEPT
-          && unanswered.remove(step.command().getCommandId()) != null) {
-        immediate(step.reply(), refusal(reply.reason()));
+  private void settled(List<Step> group, List<Reply> replies) {
+    synchronized (inputLock) {
+      if (stopped) return;
+      retryMs = 25;
+      for (int i = 0; i < group.size(); i++) {
+        Step step = unsaved.removeFirst();
+        Reply reply = replies.get(i);
+        path = CommandTransitions.resumedPath(path, reply.brokenPath());
+        // Stored commands answer exclusively via the transactional notice, even when a retry
+        // returned a terminal record. A definite pre-admission refusal has no notice.
+        if (reply.stored().isEmpty()
+            && reply.decision() != Admission.ACCEPT
+            && unanswered.remove(step.command().getCommandId()) != null) {
+          immediate(step.reply(), refusal(reply.reason()));
+        }
       }
+      changed();
     }
-    changed();
     workers.execute(this::nextGroup);
   }
 
@@ -313,12 +337,12 @@ public final class RegionPlayerCommands {
     synchronized (delivery) {
       Step step;
       String id = result.commandId();
-      synchronized (this) {
+      synchronized (inputLock) {
         // Output can stop between the connection lookup and this delivery. Retry for proof.
         if (stopped) return false;
-        result
-            .brokenPath()
-            .ifPresent(broken -> path = CommandTransitions.resumedPath(path, broken));
+        if (result.brokenPath().isPresent()) {
+          path = CommandTransitions.resumedPath(path, result.brokenPath().orElseThrow());
+        }
         if (id.isEmpty()) {
           if (result.brokenPath().isEmpty()) return false;
           changed();
@@ -345,7 +369,7 @@ public final class RegionPlayerCommands {
                       "You move " + step.direction() + ".", "message.gameplay.received"))
               : refusal(result.reason());
       if (!step.reply().write(response)) return false;
-      synchronized (this) {
+      synchronized (inputLock) {
         unanswered.remove(id);
         changed();
       }
@@ -361,7 +385,7 @@ public final class RegionPlayerCommands {
     private boolean running;
     private boolean dirty;
 
-    Read(Answer reply, String locale) {
+    Read(Answer reply, String locale, long epoch, long lastStep) {
       this.reply = reply;
       this.locale = locale == null ? "" : locale;
       target =
@@ -370,12 +394,12 @@ public final class RegionPlayerCommands {
               address().holder(),
               address().server(),
               UUID.fromString(address().region().getRegionId()),
-              owner.getRegionEpoch(),
-              sequence);
+              epoch,
+              lastStep);
     }
 
     void expire() {
-      synchronized (RegionPlayerCommands.this) {
+      synchronized (inputLock) {
         if (reads.contains(this)) wake();
       }
     }
@@ -391,7 +415,7 @@ public final class RegionPlayerCommands {
     @Override
     public void run() {
       long hint;
-      synchronized (RegionPlayerCommands.this) {
+      synchronized (inputLock) {
         if (stopped) return;
         dirty = false;
         hint = room;
@@ -400,7 +424,7 @@ public final class RegionPlayerCommands {
       try {
         var result =
             look.attempt(target, hint, locale, deadline, RegionPlayerCommands.this::served);
-        synchronized (RegionPlayerCommands.this) {
+        synchronized (inputLock) {
           if (result == RegionPlayerLook.Pending.WAIT) {
             running = false;
             if (dirty) wake();
@@ -418,7 +442,7 @@ public final class RegionPlayerCommands {
       } catch (RuntimeException failure) {
         response = failure("LOOK_UNAVAILABLE", "You can't look around right now.");
       }
-      synchronized (RegionPlayerCommands.this) {
+      synchronized (inputLock) {
         reads.remove(this);
       }
       if (served()) reply.write(response);
