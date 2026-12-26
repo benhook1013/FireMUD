@@ -255,7 +255,7 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
                       "UPDATE accounts SET role = 'admin' WHERE id = ?", f.account.getId())))
           .isInstanceOf(org.jooq.exception.DataAccessException.class);
 
-      var committed = proof.selection().selectedCommit();
+      var committed = proof.commit();
       String publishRequestId = proof.selection().intent().publishRequestId();
       var otherCommit =
           DraftCommitBinding.create(
@@ -364,8 +364,7 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
       var service =
           new AccountPublicationAuthorizationService(issued.actors(), f.fences, repository);
       var first = service.authorize(issued.compact(), proof.selection(), issued.environment());
-      var secondSelection =
-          selection(proof.selection().selectedCommit(), "other order", "another-publication");
+      var secondSelection = selection(proof.commit(), "other order", "another-publication");
       var second = service.authorize(issued.compact(), secondSelection, issued.environment());
       var operation = operation(first, proof.world());
       var terminal =
@@ -896,7 +895,7 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
       assertThatThrownBy(
               () -> f.tx(() -> f.dsl.execute("DELETE FROM account_selected_publication_sources")))
           .isInstanceOf(org.jooq.exception.DataAccessException.class);
-      var changed = selection(proof.selection().selectedCommit(), "changed notes");
+      var changed = selection(proof.commit(), "changed notes");
       assertThatThrownBy(() -> service.authorize(issued.compact(), changed, issued.environment()))
           .isInstanceOf(IllegalArgumentException.class);
       assertThatThrownBy(() ->
@@ -1253,6 +1252,7 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
   }
 
   record Proof(
+      DraftCommitBinding commit,
       AuthoredDraftPublishSelectionBinding selection,
       WorldPublishedStartLocationEvidence world,
       DraftAuthorizationFenceBinding original) {}
@@ -1468,6 +1468,7 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
                         u.expectedEpoch()))
                 .toList());
     return new Proof(
+        draft,
         selection,
         WorldPublishedStartLocationEvidence.fromOwnerBytes(
             worldRequest,

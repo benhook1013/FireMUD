@@ -97,7 +97,7 @@ class GameDesignReviewedBasePostgresIntegrationTest {
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("REVIEWED_BASE_STORED_EVIDENCE_CONFLICT");
     assertThat(fixture.coordinator().read(fixture.target(), binding.requestId())).contains(claim);
-    var retained = fixture.reviewed().requireCurrentRetained(binding);
+    var retained = fixture.reviewed().requireCurrentRetained(binding.reference());
     assertThat(retained.canonicalBytes()).containsExactly(actual.canonicalBytes());
     assertThat(retained.digest()).isEqualTo(actual.digest());
   }
@@ -157,7 +157,7 @@ class GameDesignReviewedBasePostgresIntegrationTest {
             throw new IllegalStateException(failure);
           }
         });
-    var selected = operation.account().input().selection().selectedCommit();
+    var selected = IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), operation);
     assertThat(fixture.coordinator().readVisibilityFence(fixture.target()).orElseThrow().commitId())
         .isEqualTo(selected.commitId());
     assertThat(fixture.reviewed().read(selected)).isEmpty();

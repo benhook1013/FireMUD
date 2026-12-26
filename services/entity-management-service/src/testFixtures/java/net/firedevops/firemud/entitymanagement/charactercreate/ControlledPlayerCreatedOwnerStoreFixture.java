@@ -129,7 +129,7 @@ public final class ControlledPlayerCreatedOwnerStoreFixture {
     if (!Objects.equals(authoredName, displayName)) {
       throw new IllegalArgumentException("Display name must match the authenticated authored core");
     }
-    DraftCommitBinding selected =
+    DraftCommitBinding.Reference selected =
         GameDesignPublicationOperationBinding.fromStored(
                 source.publishedPolicySet().operationBytes())
             .account()
@@ -137,13 +137,16 @@ public final class ControlledPlayerCreatedOwnerStoreFixture {
             .selection()
             .selectedCommit();
     if (!selected.target().canonicalTenantId().equals(source.target().tenantUuid())
-        || !selected.target().canonicalVersionId().equals(source.target().canonicalVersionUuid())) {
+        || !selected.target().canonicalVersionId().equals(source.target().canonicalVersionUuid())
+        || !selected.names(wireFixture.selectedCommit())) {
       throw new IllegalStateException("Controlled selected binding differs from source target");
     }
     if (sourceReceipt == null) {
       var intake =
           ControlledSelectedSourceIntakeFixtureBuilder.create(
-              "1", selected, source.response().getRequest().getTargetNamespace());
+              "1",
+              wireFixture.selectedCommit(),
+              source.response().getRequest().getTargetNamespace());
       var inputs = intake.inputs();
       String digest =
           EntityEmptySelectedSourceIntakeReceipt.requestDigest(
@@ -331,7 +334,7 @@ public final class ControlledPlayerCreatedOwnerStoreFixture {
     var catalog = source.response().getCatalog();
     var pointer = source.response().getPointer();
     var projection = source.authored().projections().getFirst();
-    DraftCommitBinding sourceSelected =
+    DraftCommitBinding.Reference sourceSelected =
         GameDesignPublicationOperationBinding.fromStored(
                 source.publishedPolicySet().operationBytes())
             .account()
@@ -344,7 +347,7 @@ public final class ControlledPlayerCreatedOwnerStoreFixture {
         || !entitySource.selectedCommitId().equals(projection.selectedCommitId())
         || !sourceSelected.commitId().equals(projection.selectedCommitId())
         || !sourceSelected.digest().equals(projection.selectedCommitDigest())
-        || !entitySource.authorizationBinding().selected().equals(sourceSelected)) {
+        || !sourceSelected.names(entitySource.authorizationBinding().selected())) {
       throw new IllegalArgumentException(
           "Controlled Entity writer fixture does not match authenticated source binding");
     }

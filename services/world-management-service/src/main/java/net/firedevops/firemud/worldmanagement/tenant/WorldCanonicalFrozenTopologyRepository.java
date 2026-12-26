@@ -80,7 +80,8 @@ public class WorldCanonicalFrozenTopologyRepository {
   }
 
   /** Complete publication selection; owner and original commit are reconstructed internally. */
-  public Optional<WorldCanonicalFrozenTopology> readCommitted(WorldPublishedStartLocationEvidence.Request request) {
+  public Optional<WorldCanonicalFrozenTopology> readCommitted(
+      WorldPublishedStartLocationEvidence.Request request) {
     if (TransactionSynchronizationManager.isActualTransactionActive()) {
       throw new ConflictException("Frozen topology readback requires no caller transaction");
     }
@@ -119,12 +120,14 @@ public class WorldCanonicalFrozenTopologyRepository {
   }
 
   /** Reads this immutable selector only inside the caller-owned read-only RR snapshot. */
-  Optional<WorldCanonicalFrozenTopology> readInOwnedSnapshot(WorldPublishedStartLocationEvidence.Request request) {
+  Optional<WorldCanonicalFrozenTopology> readInOwnedSnapshot(
+      WorldPublishedStartLocationEvidence.Request request) {
     requireOwnedReadOnlyRepeatableReadSnapshot();
     return readFrozen(Objects.requireNonNull(request, "request"));
   }
 
-  private Optional<WorldCanonicalFrozenTopology> readFrozen(WorldPublishedStartLocationEvidence.Request request) {
+  private Optional<WorldCanonicalFrozenTopology> readFrozen(
+      WorldPublishedStartLocationEvidence.Request request) {
     return readFrozen(request, dsl);
   }
 
@@ -351,7 +354,8 @@ public class WorldCanonicalFrozenTopologyRepository {
     private boolean cancellationFinished;
     private boolean released;
 
-    private DeadlineRead(WorldPublishedStartLocationEvidence.Request request, Deadline deadline, Context context) {
+    private DeadlineRead(
+        WorldPublishedStartLocationEvidence.Request request, Deadline deadline, Context context) {
       this.request = request;
       this.deadline = deadline;
       this.context = context;

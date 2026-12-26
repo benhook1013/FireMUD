@@ -195,8 +195,6 @@ public final class PlayerCreatedPublishedPolicyFixtures {
         Map.of(
             "schema",
             PublishedRealmEntryPolicySetEvidence.SNAPSHOT_SCHEMA,
-            "bindingJson",
-            prepared.selected().canonicalJson(),
             "bindingDigest",
             prepared.selected().digest(),
             "sourceEpoch",

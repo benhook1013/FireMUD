@@ -167,7 +167,11 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
     var exact = new WorldCanonicalFrozenTopologyService(detached, manager);
     assertThat(detached.readCommitted(fixture.request()).orElseThrow().resultBytes())
         .containsExactly(captured.resultBytes());
-    assertThat(detached.readCommitted(fixture.request().freeze().selection()).orElseThrow().captureId())
+    assertThat(
+            detached
+                .readCommitted(fixture.request().freeze().selection())
+                .orElseThrow()
+                .captureId())
         .isEqualTo(captured.captureId());
     assertThat(exact.capture(fixture.request()).captureId()).isEqualTo(captured.captureId());
     assertThat(exact.readCommitted(fixture.request()).orElseThrow().graphBytes())
@@ -451,7 +455,11 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
       // Both real repository overloads first accept exactly the unmodified copied journal.
       assertThat(reader.readCommitted(fixture.request()).orElseThrow().resultBytes())
           .containsExactly(original.resultBytes());
-      assertThat(reader.readCommitted(fixture.request().freeze().selection()).orElseThrow().graphBytes())
+      assertThat(
+              reader
+                  .readCommitted(fixture.request().freeze().selection())
+                  .orElseThrow()
+                  .graphBytes())
           .containsExactly(original.graphBytes());
       assertThat(
               clone.execute(
@@ -550,7 +558,11 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
                 clone, deniedOwner, topology(clone), deniedDigest);
         assertThat(reader.readCommitted(fixture.request()).orElseThrow().resultBytes())
             .containsExactly(original.resultBytes());
-        assertThat(reader.readCommitted(fixture.request().freeze().selection()).orElseThrow().captureId())
+        assertThat(
+                reader
+                    .readCommitted(fixture.request().freeze().selection())
+                    .orElseThrow()
+                    .captureId())
             .isEqualTo(original.captureId());
         assertThat(
                 clone.execute(

@@ -514,7 +514,7 @@ class TemplateConfigSourceTest {
     // Stipulated upstream fixture tests encoding only, not owner participation or publication
     // proof.
     var operation = IsolatedPublicationOperationFixtures.fresh(authored.target());
-    var selected = operation.account().input().selection().selectedCommit();
+    var selected = IsolatedPublicationOperationFixtures.selectedCommit(operation);
     var inherited =
         new TemplateConfigSourceSnapshot(
             selected, "1", authored.commitId(), snapshot.genesisReceiptId(), entries);

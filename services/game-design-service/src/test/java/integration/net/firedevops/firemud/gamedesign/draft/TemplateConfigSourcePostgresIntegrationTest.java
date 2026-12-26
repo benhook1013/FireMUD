@@ -161,7 +161,7 @@ class TemplateConfigSourcePostgresIntegrationTest {
     assertThat(capture.ownerSourceInventoryDeclarations().getFirst().sourceBinding())
         .isEqualTo(declaration);
     assertThat(capture.binding())
-        .isEqualTo(operation.account().input().selection().selectedCommit());
+        .isEqualTo(IsolatedPublicationOwnerSetup.selectedCommit(f.dsl, operation));
     assertThat(capture.entries().getFirst().sourceBinding()).isEqualTo(actualTemplate);
   }
 
@@ -571,7 +571,9 @@ class TemplateConfigSourcePostgresIntegrationTest {
     apply(f, initial);
     var worldSeed =
         IsolatedPublicationOperationFixtures.fresh(f.target, initial.commitId().toString());
-    var selectedCommit = worldSeed.account().input().selection().selectedCommit();
+    var selectedCommit =
+        IsolatedPublicationOperationFixtures.selectedCommit(
+            worldSeed, initial.commitId().toString());
     applyIsolatedWorldSuccessor(f, selectedCommit);
     assertThat(selectedCommit.commitId()).isNotEqualTo(initial.commitId());
 
@@ -718,7 +720,9 @@ class TemplateConfigSourcePostgresIntegrationTest {
     apply(f, initial);
     var worldSeed =
         IsolatedPublicationOperationFixtures.fresh(f.target, initial.commitId().toString());
-    var selectedCommit = worldSeed.account().input().selection().selectedCommit();
+    var selectedCommit =
+        IsolatedPublicationOperationFixtures.selectedCommit(
+            worldSeed, initial.commitId().toString());
     applyIsolatedWorldSuccessor(f, selectedCommit);
     assertThat(selectedCommit.commitId()).isNotEqualTo(initial.commitId());
 
@@ -958,9 +962,7 @@ class TemplateConfigSourcePostgresIntegrationTest {
   }
 
   /** Retains controlled World owner/source inputs without reserving the publication under test. */
-  private void applyIsolatedWorldSuccessor(
-      Fixture f, DraftCommitBinding binding)
-      throws Exception {
+  private void applyIsolatedWorldSuccessor(Fixture f, DraftCommitBinding binding) throws Exception {
     byte[] appliedResult = PublishedWorldSelectorFixtures.appliedResultBytes(binding);
     f.tx.executeWithoutResult(ignored -> {
       var coordinator = new DraftCommitCoordinatorRepository(f.dsl);

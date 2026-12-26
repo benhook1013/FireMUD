@@ -221,7 +221,8 @@ public final class ControlledPlayerCreatedRosterSourceFixture {
       ReadPlayerCreatedRosterSourceResponse response,
       AuthoredInitialActorCoreReadEvidence.ReadResult authored,
       WorldCanonicalInstanceLifecycleEvidence world,
-      PublishedRealmEntryPolicySetEvidence policySet) {
+      PublishedRealmEntryPolicySetEvidence policySet,
+      DraftCommitBinding selectedCommit) {
     @SuppressFBWarnings(
         value = "EI_EXPOSE_REP2",
         justification =
@@ -537,7 +538,7 @@ public final class ControlledPlayerCreatedRosterSourceFixture {
             .setPublishedPolicySetEvidence(ByteString.copyFrom(policySet.canonicalBytes()))
             .setWorldLifecycleEvidence(ByteString.copyFrom(world.canonicalBytes()))
             .build();
-    return new WireFixture(request, response, authored, world, policySet);
+    return new WireFixture(request, response, authored, world, policySet, prepared.selected());
   }
 
   private static StartSessionPostAuthorizationExecutionTuple postTuple(

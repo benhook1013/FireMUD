@@ -5208,7 +5208,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var captured =
         new WorldCanonicalFrozenTopologyService(frozenRepository, world.manager())
             .capture(new WorldCanonicalFrozenTopology.Request(plan, captureRequest));
-    assertThat(frozenRepository.readCommitted(captureRequest.selection()).orElseThrow().graphBytes())
+    assertThat(
+            frozenRepository.readCommitted(captureRequest.selection()).orElseThrow().graphBytes())
         .containsExactly(captured.graphBytes());
     var startLocation =
         new WorldPublishedStartLocationRepository(world.dsl(), frozenRepository, applications)
@@ -6484,7 +6485,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               source.sourceGameRowId(),
               source.sourceGameTenantKey(),
               source.provenanceKind());
-      var original = DraftAuthorizationFenceBinding.fromStored(
+      var original =
+          DraftAuthorizationFenceBinding.fromStored(
               applied.application().operation().accountBindingBytes());
       var draft =
           DraftCommitBinding.fromStored(

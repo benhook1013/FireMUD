@@ -20,10 +20,8 @@ class WorldPublishedStartLocationGrpcCodecTest {
     assertThat(WorldPublishedStartLocationGrpcCodec.fromRequest(wireRequest))
         .isEqualTo(expected.request());
 
-    var firstResponse =
-        AuthoringFixtures.startLocationResponse();
-    var retryResponse =
-        AuthoringFixtures.startLocationResponse();
+    var firstResponse = AuthoringFixtures.startLocationResponse();
+    var retryResponse = AuthoringFixtures.startLocationResponse();
     assertThat(retryResponse).isEqualTo(firstResponse);
     var first =
         WorldPublishedStartLocationGrpcCodec.fromResponse(expected.request(), firstResponse);
@@ -42,8 +40,7 @@ class WorldPublishedStartLocationGrpcCodecTest {
   @Test
   void rejectsChangedSelectionAndSubstitutedReceiptAccountOrAppliedBytes() throws Exception {
     WorldPublishedStartLocationEvidence evidence = evidence();
-    ReadWorldPublishedStartLocationResponse response =
-        AuthoringFixtures.startLocationResponse();
+    ReadWorldPublishedStartLocationResponse response = AuthoringFixtures.startLocationResponse();
 
     assertThatThrownBy(() ->
             WorldPublishedStartLocationGrpcCodec.fromResponse(

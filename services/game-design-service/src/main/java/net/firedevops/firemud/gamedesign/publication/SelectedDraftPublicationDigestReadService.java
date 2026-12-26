@@ -161,7 +161,8 @@ public final class SelectedDraftPublicationDigestReadService {
 
     DesignControlPlaneDigestDto designDigest =
         SelectedDraftControlPlaneDigest.compute(
-                synchronizedSources.command().binding(), synchronizedSources).toDto();
+                synchronizedSources.command().binding(), synchronizedSources)
+            .toDto();
     var worldAcknowledgement = operation.inventory().freezeEvidence().acknowledgement();
     if (!selected.commitId().toString().equals(worldAcknowledgement.appliedCommitId())) {
       throw new IllegalStateException("Retained World freeze differs from selected Draft commit");

@@ -60,10 +60,7 @@ public final class WorldPrivateFreshOperation {
         sourceBytes, PrivateWorldPreparationReadGrpcCodec.stableBytes(held.source().snapshot())))
       throw new IllegalArgumentException("Protection differs from exact selected source");
     var plan = build.topology();
-    if (!plan.sourceBinding()
-        .freeze()
-        .selection()
-        .equals(selected.selectedWorld().request()))
+    if (!plan.sourceBinding().freeze().selection().equals(selected.selectedWorld().request()))
       throw new IllegalArgumentException("Selected frozen graph differs from private build");
     if (!plan.generationRules().isEmpty() || !plan.spawnBindings().isEmpty())
       throw new IllegalArgumentException(

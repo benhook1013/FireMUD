@@ -488,9 +488,7 @@ class AuthoredWorldReleaseAttestationSelectorTest {
             digestSchemaVersion,
             original.worldAffectedTuplesDigest());
     return new WorldPublishedStartLocationEvidence(
-        request,
-        base.selectorReceiptBytes(),
-        base.appliedResultDigest());
+        request, base.selectorReceiptBytes(), base.appliedResultDigest());
   }
 
   static AuthoredWorldLaunchDescriptorEvidence descriptor(

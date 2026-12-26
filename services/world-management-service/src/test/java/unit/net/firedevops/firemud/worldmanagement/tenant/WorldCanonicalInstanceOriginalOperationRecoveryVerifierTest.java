@@ -19,7 +19,6 @@ import java.util.UUID;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationHistoricalReadClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationHistoricalReadEvidence;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationHistoricalReadRequest;
-import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
 import net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence;
@@ -992,8 +991,7 @@ class WorldCanonicalInstanceOriginalOperationRecoveryVerifierTest {
             "requestId",
             selector == null
                 ? "a8888888-8888-4888-8888-888888888889"
-                : selector.selectorReceipt().requestId()
-                    .toString(),
+                : selector.selectorReceipt().requestId().toString(),
             "commitId",
             COMMIT_ID.toString(),
             "freezeRequestId",

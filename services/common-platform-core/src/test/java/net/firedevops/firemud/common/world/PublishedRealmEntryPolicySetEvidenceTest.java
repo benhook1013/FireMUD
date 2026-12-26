@@ -547,7 +547,7 @@ public class PublishedRealmEntryPolicySetEvidenceTest {
 
   private static byte[] capture(
       GameDesignPublicationOperationBinding operation,
-      DraftCommitBinding binding,
+      DraftCommitBinding.Reference binding,
       String sourceEpoch,
       List<Source> sources)
       throws IOException {
@@ -564,7 +564,6 @@ public class PublishedRealmEntryPolicySetEvidenceTest {
             .toList();
     Map<String, Object> snapshot = new LinkedHashMap<>();
     snapshot.put("schema", PublishedRealmEntryPolicySetEvidence.SNAPSHOT_SCHEMA);
-    snapshot.put("bindingJson", binding.canonicalJson());
     snapshot.put("bindingDigest", binding.digest());
     snapshot.put("sourceEpoch", sourceEpoch);
     snapshot.put("policies", policies);
@@ -709,7 +708,7 @@ public class PublishedRealmEntryPolicySetEvidenceTest {
   record Fixture(
       DraftCommitBinding.TargetProof target,
       GameDesignPublicationOperationBinding operation,
-      DraftCommitBinding sourceBinding,
+      DraftCommitBinding.Reference sourceBinding,
       GameDesignPublicationTerminalEvidence terminal,
       byte[] captureBytes,
       List<Source> sources,

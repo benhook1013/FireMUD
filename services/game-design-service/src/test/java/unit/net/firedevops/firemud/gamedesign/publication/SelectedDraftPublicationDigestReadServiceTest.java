@@ -451,7 +451,7 @@ class SelectedDraftPublicationDigestReadServiceTest {
                 42L,
                 "tenant-key",
                 "NEW_GAME_ROW"));
-    var binding = operation.account().input().selection().selectedCommit();
+    var binding = IsolatedPublicationOperationFixtures.selectedCommit(operation);
     var sources = sources(binding);
     var capture =
         new GameDesignSourceRepository.Capture(

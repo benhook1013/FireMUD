@@ -191,7 +191,8 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
         var pending =
             callers.submit(() ->
                 context.call(() ->
-                    boundedReader.readCommitted(request.selection(), Deadline.after(30, TimeUnit.SECONDS))));
+                    boundedReader.readCommitted(
+                        request.selection(), Deadline.after(30, TimeUnit.SECONDS))));
         try {
           var lockBudget = Deadline.after(2, TimeUnit.SECONDS);
           while (!"Lock"
@@ -1373,7 +1374,8 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
                         + "WHERE operation_id=?",
                     world.selectorReceipt().operationId())
                 .get(0, byte[].class),
-            selection, world.request().publicationRequestId());
+            selection,
+            world.request().publicationRequestId());
     var original = new ByteArrayOutputStream();
     DraftAuthorizationFenceBinding.frame(original, "game-design-publication-operation/v1");
     DraftAuthorizationFenceBinding.frame(original, account.canonicalBytes());

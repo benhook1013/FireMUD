@@ -71,7 +71,8 @@ class WorldCanonicalFrozenTopologyDeadlineReadTest {
   void expiredCancelledAndAmbientCallsNeverAcquire() throws Exception {
     var fixture = new Fixture(0, 1);
     assertThatThrownBy(() ->
-            fixture.repository.readCommitted(fixture.request.selection(), Deadline.after(-1, TimeUnit.SECONDS)))
+            fixture.repository.readCommitted(
+                fixture.request.selection(), Deadline.after(-1, TimeUnit.SECONDS)))
         .isInstanceOfSatisfying(
             StatusRuntimeException.class,
             error ->
@@ -211,7 +212,8 @@ class WorldCanonicalFrozenTopologyDeadlineReadTest {
     var cleanupBudget = Deadline.after(5, TimeUnit.SECONDS);
     while (true) {
       try {
-        assertThat(next.repository.readCommitted(next.request.selection(), cleanupBudget)).isEmpty();
+        assertThat(next.repository.readCommitted(next.request.selection(), cleanupBudget))
+            .isEmpty();
         break;
       } catch (StatusRuntimeException busy) {
         assertThat(busy.getStatus().getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
@@ -260,7 +262,8 @@ class WorldCanonicalFrozenTopologyDeadlineReadTest {
     var fixture = new Fixture(0, 1);
     fixture.includeBinding = true;
     fixture.afterFirst = () -> now.set(TimeUnit.SECONDS.toNanos(6));
-    assertThatThrownBy(() -> fixture.repository.readCommitted(fixture.request.selection(), deadline))
+    assertThatThrownBy(
+            () -> fixture.repository.readCommitted(fixture.request.selection(), deadline))
         .isInstanceOfSatisfying(
             StatusRuntimeException.class,
             error ->

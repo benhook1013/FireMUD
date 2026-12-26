@@ -25,7 +25,7 @@ class SelectedDraftGameLogicReceiptTest {
   @Test
   void retainsExactSelectionIntakeAndReceiptOutsideAuthoredBytes() {
     var receipt = fixture();
-    byte[] before = receipt.selection().selectedCommit().canonicalBytes();
+    byte[] before = receipt.selection().canonicalBytes();
     var recovered =
         new SelectedDraftGameLogicReceipt(
             AuthoredDraftPublishSelection.fromStored(
@@ -37,7 +37,7 @@ class SelectedDraftGameLogicReceiptTest {
     recovered.requireExactRequest(receipt.selection(), receipt.authorization());
     assertThat(recovered.receipt().canonicalBytes())
         .containsExactly(receipt.receipt().canonicalBytes());
-    assertThat(recovered.selection().selectedCommit().canonicalBytes()).containsExactly(before);
+    assertThat(recovered.selection().canonicalBytes()).containsExactly(before);
     assertThat(recovered.workflowIdentity())
         .isEqualTo("publish:" + receipt.authorization().tenantId() + ":publish-request:publish-1");
   }

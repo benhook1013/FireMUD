@@ -693,7 +693,10 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
         baseReference == null
             ? IsolatedPublicationOperationFixtures.fresh(target)
             : IsolatedPublicationOperationFixtures.fresh(target, baseReference);
-    var draft = seed.account().input().selection().selectedCommit();
+    var draft =
+        baseReference == null
+            ? IsolatedPublicationOperationFixtures.selectedCommit(seed)
+            : IsolatedPublicationOperationFixtures.selectedCommit(seed, baseReference);
     var coordinator = new DraftCommitCoordinatorRepository(dsl);
     coordinator.claim(draft);
     if (reviewedGenesis != null) {
@@ -1282,24 +1285,7 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
     model.put("spawnBindingInputs", List.of());
     model.put("generationRuleInputCount", 0);
     model.put("spawnBindingCount", 0);
-    model.put(
-        "appliedEpochs",
-        commit.affectedUnits(DraftCommitBinding.Owner.WORLD_MANAGEMENT).stream()
-            .map(unit ->
-                Map.of(
-                    "aggregateType",
-                    unit.aggregateType(),
-                    "aggregateId",
-                    unit.aggregateId(),
-                    "scopeType",
-                    unit.scopeType(),
-                    "scopeId",
-                    unit.scopeId(),
-                    "expectedEpoch",
-                    unit.expectedEpoch(),
-                    "resultingEpoch",
-                    new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
-            .toList());
+    model.put("worldAffectedTuplesDigest", selection.worldAffectedTuplesDigest());
     result.put("sourceModel", model);
     result.put(
         "artifactDecisions",

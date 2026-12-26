@@ -116,10 +116,7 @@ public final class AuthoringFixtures {
     var evidence = startLocationEvidence();
     var owner = committedFreshGraphReadback(freshGraphRequest());
     return WorldPublishedStartLocationGrpcCodec.toResponse(
-        evidence.request(),
-        evidence.selectorReceiptBytes(),
-        owner.fullBinding(),
-        owner.result());
+        evidence.request(), evidence.selectorReceiptBytes(), owner.fullBinding(), owner.result());
   }
 
   public static WorldCanonicalInstanceLifecycleEvidence lifecycleEvidence(String status, long epoch)

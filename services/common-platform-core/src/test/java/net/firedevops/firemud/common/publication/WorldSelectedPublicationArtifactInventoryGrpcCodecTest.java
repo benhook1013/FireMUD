@@ -4,14 +4,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.UnknownFieldSet;
-import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
-import net.firedevops.firemud.common.authoring.DraftCommitBinding;
-import net.firedevops.firemud.common.gamedesign.DraftSynchronizedVisibilityEvidence.AppliedEpoch;
 import net.firedevops.firemud.common.publication.WorldSelectedDraftPublicationFreezeEvidence.Acknowledgement;
 import net.firedevops.firemud.common.publication.WorldSelectedDraftPublicationFreezeEvidence.OwnerFreezePhase;
 import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifactInventoryEvidence.ArtifactDecision;
@@ -287,7 +284,7 @@ class WorldSelectedPublicationArtifactInventoryGrpcCodecTest {
             model.spawnBindingInputs(),
             model.generationRuleInputCount(),
             model.spawnBindingCount(),
-            model.appliedEpochs());
+            model.worldAffectedTuplesDigest());
     assertThatThrownBy(() ->
             new PublicEvidence(
                 fixture.publicEvidence().schema(),
@@ -371,16 +368,7 @@ class WorldSelectedPublicationArtifactInventoryGrpcCodecTest {
             List.of(),
             0,
             0,
-            commit.affectedUnits(DraftCommitBinding.Owner.WORLD_MANAGEMENT).stream()
-                .map(unit ->
-                    new AppliedEpoch(
-                        unit.aggregateType(),
-                        unit.aggregateId(),
-                        unit.scopeType(),
-                        unit.scopeId(),
-                        unit.expectedEpoch(),
-                        new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
-                .toList());
+            selected.worldAffectedTuplesDigest());
     var publicEvidence =
         new PublicEvidence(
             WorldSelectedPublicationArtifactInventoryEvidence.SCHEMA,
@@ -486,7 +474,7 @@ class WorldSelectedPublicationArtifactInventoryGrpcCodecTest {
             prior.spawnBindingInputs(),
             prior.generationRuleInputCount(),
             prior.spawnBindingCount(),
-            prior.appliedEpochs(),
+            prior.worldAffectedTuplesDigest(),
             inboundClosure);
     return new PublicEvidence(
         WorldSelectedPublicationArtifactInventoryEvidence.INBOUND_CLOSURE_SCHEMA,

@@ -127,7 +127,7 @@ class SelectedDraftControlPlaneDigestTest {
   }
 
   private static DraftCommitBinding selectedBinding() throws Exception {
-    var selected = operation().account().input().selection().selectedCommit();
+    var selected = IsolatedPublicationOperationFixtures.selectedCommit(operation());
     // Payload JSON is stored as text in the binding; normalize unordered fixture maps first.
     var revisions = new java.util.ArrayList<DraftCommitBinding.RevisionPayload>();
     for (var revision : selected.revisions()) {

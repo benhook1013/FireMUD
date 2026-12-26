@@ -211,7 +211,7 @@ class CommandSourceTest {
   @Test
   void snapshotRoundTripAndCaptureBindTheActualSelectedCommit() throws Exception {
     GameDesignPublicationOperation operation = IsolatedPublicationOperationFixtures.fresh(TARGET);
-    var selected = operation.account().input().selection().selectedCommit();
+    var selected = IsolatedPublicationOperationFixtures.selectedCommit(operation);
     var snapshot = new CommandSnapshot(selected, "0", null, "sha256:" + "a".repeat(64), List.of());
     String canonicalJson = snapshot.canonicalJson();
     assertThat(CommandSnapshot.fromStored(canonicalJson)).isEqualTo(snapshot);

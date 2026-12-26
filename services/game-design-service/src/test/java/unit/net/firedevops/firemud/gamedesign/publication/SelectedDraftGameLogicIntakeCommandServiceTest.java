@@ -32,7 +32,7 @@ class SelectedDraftGameLogicIntakeCommandServiceTest {
   @Test
   void verifiesImmutableSelectionThenAuthorizesAndRetainsOutsideSqlInOrder() {
     var value = SelectedDraftGameLogicReceiptTest.fixture();
-    var request = request(value.selection());
+    var request = request(value);
     var authorization = authorizationFor(value, request);
     var expectedReceipt = receiptFor(value.selection(), authorization);
     var account = mock(GameLogicIntakeAuthorizationClient.class);
@@ -97,12 +97,12 @@ class SelectedDraftGameLogicIntakeCommandServiceTest {
             "other",
             UUID.randomUUID(),
             UUID.randomUUID(),
-            value.selection().selectedCommit().canonicalBytes());
+            value.authorization().source().binding().canonicalBytes());
     assertThatThrownBy(
             () -> service.authorizeAndRetain(value.selection(), wrongNamespace, CREDENTIAL))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("namespace");
-    var wrongSelectedBinding = request(SelectedDraftGameLogicReceiptTest.fixture().selection());
+    var wrongSelectedBinding = request(SelectedDraftGameLogicReceiptTest.fixture());
     assertThatThrownBy(
             () -> service.authorizeAndRetain(value.selection(), wrongSelectedBinding, CREDENTIAL))
         .isInstanceOf(IllegalArgumentException.class)
@@ -127,7 +127,7 @@ class SelectedDraftGameLogicIntakeCommandServiceTest {
             "test");
     assertThatThrownBy(() ->
             changedSelectionService.authorizeAndRetain(
-                value.selection(), request(value.selection()), CREDENTIAL))
+                value.selection(), request(value), CREDENTIAL))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("immutable selection");
 
@@ -138,7 +138,7 @@ class SelectedDraftGameLogicIntakeCommandServiceTest {
   @Test
   void rejectsChangedResponseTransportCorrelationBeforeReceiptRetention() {
     var value = SelectedDraftGameLogicReceiptTest.fixture();
-    var request = request(value.selection());
+    var request = request(value);
     var changedResponseRequest =
         new GameLogicIntakeAuthorizationEvidence.Request(
             request.schemaVersion(),
@@ -173,7 +173,7 @@ class SelectedDraftGameLogicIntakeCommandServiceTest {
   void rejectsAuthorizationWhoseSourceDoesNotMatchExactRequest() {
     var value = SelectedDraftGameLogicReceiptTest.fixture();
     var other = SelectedDraftGameLogicReceiptTest.fixture();
-    var request = request(value.selection());
+    var request = request(value);
     var changedAuthorization = authorizationFor(other, request);
     var response = mock(GameLogicIntakeAuthorizationEvidence.Result.class);
     when(response.request()).thenReturn(request);
@@ -232,7 +232,7 @@ class SelectedDraftGameLogicIntakeCommandServiceTest {
         assertThatThrownBy(
                 () -> {
                   var selection = value.selection();
-                  var request = request(selection);
+                  var request = request(value);
                   if (recover) {
                     service.recoverAndRetain(selection, request, CREDENTIAL);
                   } else {
@@ -250,7 +250,7 @@ class SelectedDraftGameLogicIntakeCommandServiceTest {
   @Test
   void reservedAndAbortedRecoveryNeverCreatesReceipt() {
     var value = SelectedDraftGameLogicReceiptTest.fixture();
-    var request = request(value.selection());
+    var request = request(value);
     var account = mock(GameLogicIntakeAuthorizationClient.class);
     var reserved = response(request, GameLogicIntakeAuthorizationEvidence.Outcome.RESERVED);
     var aborted = response(request, GameLogicIntakeAuthorizationEvidence.Outcome.ABORTED);
@@ -278,7 +278,7 @@ class SelectedDraftGameLogicIntakeCommandServiceTest {
   @Test
   void exactRecoveryUsesCallerIntakeIdentityWithoutIssuingAnotherAuthorization() {
     var value = SelectedDraftGameLogicReceiptTest.fixture();
-    var request = request(value.selection());
+    var request = request(value);
     var authorization = authorizationFor(value, request);
     var expectedReceipt = receiptFor(value.selection(), authorization);
     var account = mock(GameLogicIntakeAuthorizationClient.class);
@@ -313,9 +313,9 @@ class SelectedDraftGameLogicIntakeCommandServiceTest {
   }
 
   private static GameLogicIntakeAuthorizationEvidence.Request request(
-      AuthoredDraftPublishSelection selection) {
+      SelectedDraftGameLogicReceipt receipt) {
     return GameLogicIntakeAuthorizationEvidence.Request.create(
-        "test", UUID.randomUUID(), selection.selectedCommit());
+        "test", UUID.randomUUID(), receipt.authorization().source().binding());
   }
 
   private static GameLogicIntakeAuthorizationBinding authorizationFor(

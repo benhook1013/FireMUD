@@ -635,9 +635,7 @@ public final class WorldSelectedPublicationArtifactInventory {
         || !isHexDigest(freeze.requestDigest())
         || !isSha256(sourceModel.graphDigest())
         || !isSha256(sourceModel.topologyResultDigest())
-        || !selected
-            .worldAffectedTuplesDigest()
-            .equals(sourceModel.worldAffectedTuplesDigest())
+        || !selected.worldAffectedTuplesDigest().equals(sourceModel.worldAffectedTuplesDigest())
         || !accountBinding.operationId().equals(account.operationId())) {
       throw new ConflictException(
           "World artifact inventory differs from exact Account order, selected graph, or freeze");

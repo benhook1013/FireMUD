@@ -122,8 +122,7 @@ public final class WorldSelectedFullPublicationEvidenceFixture {
     Objects.requireNonNull(freezeEvidence, "freezeEvidence");
 
     var target = selection.target();
-    DraftCommitBinding binding = selection.selectedCommit();
-    if (!binding.reference().equals(worldGraph.selectedCommit())
+    if (!selection.selectedCommit().names(worldGraph.selectedCommit())
         || !namespace.equals(worldGraph.sourceIntake().targetNamespace())
         || !target.canonicalTenantId().equals(worldGraph.sourceIntake().canonicalTenantId())
         || !target.canonicalVersionId().equals(worldGraph.versionIdentity().canonicalVersionId())

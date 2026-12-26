@@ -634,7 +634,6 @@ public final class PublishedRealmPolicyEvidenceFixture {
               .toList();
       var snapshot = new LinkedHashMap<String, Object>();
       snapshot.put("schema", PublishedRealmEntryPolicySetEvidence.SNAPSHOT_SCHEMA);
-      snapshot.put("bindingJson", binding.canonicalJson());
       snapshot.put("bindingDigest", binding.digest());
       snapshot.put("sourceEpoch", sourceEpoch);
       snapshot.put("policies", entries);

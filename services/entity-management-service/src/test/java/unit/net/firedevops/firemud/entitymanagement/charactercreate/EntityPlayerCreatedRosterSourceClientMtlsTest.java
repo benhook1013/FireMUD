@@ -301,9 +301,7 @@ class EntityPlayerCreatedRosterSourceClientMtlsTest {
     var otherReleaseSet =
         PlayerCreatedPublishedPolicyFixtures.seal(
             new PlayerCreatedPublishedPolicyFixtures.Prepared(
-                operation.account().input().selection().selectedCommit(),
-                operation.account(),
-                operation.world()),
+                fixture.selectedCommit(), operation.account(), operation.world()),
             operation.inventory(),
             changedRelease,
             authored.projections().getFirst());

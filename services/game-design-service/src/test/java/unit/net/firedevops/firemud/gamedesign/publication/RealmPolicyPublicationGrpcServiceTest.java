@@ -290,17 +290,19 @@ class RealmPolicyPublicationGrpcServiceTest {
     var policy = JSON.readTree(source.policy().canonicalJson());
     var snapshot =
         Map.of(
-            "schema", PublishedRealmEntryPolicySetEvidence.SNAPSHOT_SCHEMA,
-            "bindingJson", operation.account().input().selection().selectedCommit().canonicalJson(),
-            "bindingDigest", operation.account().input().selection().selectedCommit().digest(),
-            "sourceEpoch", epoch,
+            "schema",
+            PublishedRealmEntryPolicySetEvidence.SNAPSHOT_SCHEMA,
+            "bindingDigest",
+            operation.account().input().selection().selectedCommit().digest(),
+            "sourceEpoch",
+            epoch,
             "policies",
-                List.of(
-                    Map.of(
-                        "commitId", source.commitId().toString(),
-                        "revisionId", source.revisionId().toString(),
-                        "logicalRevisionId", source.logicalRevisionId(),
-                        "policy", policy)));
+            List.of(
+                Map.of(
+                    "commitId", source.commitId().toString(),
+                    "revisionId", source.revisionId().toString(),
+                    "logicalRevisionId", source.logicalRevisionId(),
+                    "policy", policy)));
     byte[] snapshotBytes = Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(snapshot));
     ByteArrayOutputStream capture = new ByteArrayOutputStream();
     DraftAuthorizationFenceBinding.frame(

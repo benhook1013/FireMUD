@@ -31,17 +31,15 @@ import tools.jackson.databind.json.JsonMapper;
  * Exact World selector readback for an immutable frozen publication selection.
  *
  * <p>It names the selected world by digest and never repeats its content, because every launch and
- * PLAY record carries it. {@link #fromOwnerBytes} checks the complete original bytes once, when they
- * come from World.
+ * PLAY record carries it. {@link #fromOwnerBytes} checks the complete original bytes once, when
+ * they come from World.
  *
  * <p>This evidence does not establish current Account permission, complete release evidence,
  * activation, or admission. Decoding and relation checks do not authenticate the producer. The
  * explicit mTLS client is responsible for authenticating World before accepting it.
  */
 public record WorldPublishedStartLocationEvidence(
-    Request request,
-    byte[] selectorReceiptBytes,
-    String appliedResultDigest) {
+    Request request, byte[] selectorReceiptBytes, String appliedResultDigest) {
   public static final String SCHEMA = "world-published-start-location-evidence/v2";
   private static final Set<String> EVIDENCE_FIELDS =
       Set.of("schema", "request", "selectorReceiptBytesBase64", "appliedResultDigest");
@@ -269,19 +267,19 @@ public record WorldPublishedStartLocationEvidence(
   private static Request parseRequest(JsonNode node) {
     requireFields(node, REQUEST_FIELDS, "published World selector request");
     return new Request(
-            text(node, "targetNamespace"),
-            parseUuid(text(node, "canonicalTenantId"), "canonicalTenantId"),
-            parseUuid(text(node, "canonicalVersionId"), "canonicalVersionId"),
-            parseUuid(text(node, "intakeRequestId"), "intakeRequestId"),
-            parseUuid(text(node, "publicationFence"), "publicationFence"),
-            text(node, "publicationRequestId"),
-            text(node, "requestDigest"),
-            positiveLong(text(node, "versionStateEpoch"), "versionStateEpoch"),
-            text(node, "publishWorkflowId"),
-            text(node, "appliedCommitId"),
-            text(node, "contentDigest"),
-            intValue(node, "digestSchemaVersion"),
-            text(node, "worldAffectedTuplesDigest"));
+        text(node, "targetNamespace"),
+        parseUuid(text(node, "canonicalTenantId"), "canonicalTenantId"),
+        parseUuid(text(node, "canonicalVersionId"), "canonicalVersionId"),
+        parseUuid(text(node, "intakeRequestId"), "intakeRequestId"),
+        parseUuid(text(node, "publicationFence"), "publicationFence"),
+        text(node, "publicationRequestId"),
+        text(node, "requestDigest"),
+        positiveLong(text(node, "versionStateEpoch"), "versionStateEpoch"),
+        text(node, "publishWorkflowId"),
+        text(node, "appliedCommitId"),
+        text(node, "contentDigest"),
+        intValue(node, "digestSchemaVersion"),
+        text(node, "worldAffectedTuplesDigest"));
   }
 
   private static Map<String, Object> requestJson(Request request) {

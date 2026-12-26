@@ -150,37 +150,33 @@ class AuthoredDraftPublishSelectionReadGrpcCodecTest {
     return AuthoredDraftPublishSelectionReadEvidence.Request.create("test", binding);
   }
 
-  static AuthoredDraftPublishSelectionBinding binding() {
+  static DraftCommitBinding selectedCommit() {
     UUID tenant = uuid("22222222-2222-4222-8222-222222222222");
     UUID version = uuid("33333333-3333-4333-8333-333333333333");
     var target =
         new DraftCommitBinding.TargetProof(
             tenant, version, 19L, "tenant-key", 42L, "tenant-key", "NEW_GAME_ROW");
-    var commit =
-        DraftCommitBinding.create(
-            target,
-            uuid("44444444-4444-4444-8444-444444444444"),
-            uuid("55555555-5555-4555-8555-555555555555"),
-            "base-1",
-            List.of(
-                new RevisionPayload(
-                    "0",
-                    uuid("66666666-6666-4666-8666-666666666666"),
-                    Owner.WORLD_MANAGEMENT,
-                    "{}")),
-            List.of(
-                new AffectedUnit(
-                    Owner.WORLD_MANAGEMENT,
-                    "WORLD_TEMPLATE",
-                    "world-1",
-                    "ROOM_SCOPE",
-                    "room-1",
-                    "0")));
+    return DraftCommitBinding.create(
+        target,
+        uuid("44444444-4444-4444-8444-444444444444"),
+        uuid("55555555-5555-4555-8555-555555555555"),
+        "base-1",
+        List.of(
+            new RevisionPayload(
+                "0", uuid("66666666-6666-4666-8666-666666666666"), Owner.WORLD_MANAGEMENT, "{}")),
+        List.of(
+            new AffectedUnit(
+                Owner.WORLD_MANAGEMENT, "WORLD_TEMPLATE", "world-1", "ROOM_SCOPE", "room-1", "0")));
+  }
+
+  static AuthoredDraftPublishSelectionBinding binding() {
+    var commit = selectedCommit();
+    var target = commit.target();
     var selected =
         AuthoredDraftPublishSelectionBinding.capture(
             new PublishIntent(
-                tenant,
-                version,
+                target.canonicalTenantId(),
+                target.canonicalVersionId(),
                 "publication-request",
                 "5",
                 "test selection",

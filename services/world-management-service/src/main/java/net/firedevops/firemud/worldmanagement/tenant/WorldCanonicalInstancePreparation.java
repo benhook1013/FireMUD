@@ -8,7 +8,6 @@ import net.firedevops.firemud.common.operator.StartSessionOperatorAction;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
 import net.firedevops.firemud.common.world.RoomTemplateRef;
 import net.firedevops.firemud.common.world.WorldDraftStartLocationEvidence;
-import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 
 /**
  * Typed input and storage result for the owner-private canonical instance materialization cut.

@@ -61,9 +61,7 @@ public final class PublishedWorldSelectorFixtures {
             digestSchemaVersion,
             original.worldAffectedTuplesDigest());
     return new WorldPublishedStartLocationEvidence(
-        request,
-        base.selectorReceiptBytes(),
-        base.appliedResultDigest());
+        request, base.selectorReceiptBytes(), base.appliedResultDigest());
   }
 
   /** The Draft that {@link #evidence(TargetProof, String)} selects. */
@@ -231,8 +229,7 @@ public final class PublishedWorldSelectorFixtures {
   private final UUID REQUEST_ID = uuid("44444444-4444-4444-8444-444444444444");
   private final UUID COMMIT_ID = uuid("55555555-5555-4555-8555-555555555555");
   private final UUID FENCE_ID = uuid("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
-  public static final UUID ACTOR_ID =
-      UUID.fromString("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+  public static final UUID ACTOR_ID = UUID.fromString("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
   private final UUID TENANT_ID;
   private final UUID VERSION_ID;
   private final UUID REVISION_ID = uuid("66666666-6666-4666-8666-666666666666");

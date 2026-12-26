@@ -2,7 +2,6 @@ package net.firedevops.firemud.common.publication;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import java.io.IOException;
-import java.math.BigInteger;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
@@ -13,7 +12,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
-import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.publication.WorldSelectedDraftPublicationFreezeEvidence.Acknowledgement;
@@ -204,9 +202,7 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
             .equals(result.publicEvidence().sourceModel().worldAffectedTuplesDigest())
         || !world.appliedResultDigest().equals(application.appliedResultDigest())
         || !receipt.operationId().equals(application.applicationOperationId())
-        || !receipt
-            .graphDigest()
-            .equals(result.publicEvidence().sourceModel().graphDigest())) {
+        || !receipt.graphDigest().equals(result.publicEvidence().sourceModel().graphDigest())) {
       throw new IllegalArgumentException(
           "World inventory differs from exact selector APPLIED operation or graph");
     }
@@ -254,9 +250,7 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
         || !owner.canonicalTenantId().equals(request.canonicalTenantId())
         || !owner.canonicalVersionId().equals(request.canonicalVersionId())
         || !owner.intakeRequestId().equals(acknowledgement.intakeRequestId())
-        || !sourceModel
-            .worldAffectedTuplesDigest()
-            .equals(selection.worldAffectedTuplesDigest())
+        || !sourceModel.worldAffectedTuplesDigest().equals(selection.worldAffectedTuplesDigest())
         || !application.applicationRequestId().equals(selectedCommit.requestId())
         || !application.appliedCommitId().equals(selectedCommit.commitId().toString())
         || !application.bindingDigest().equals(selectedCommit.digest())

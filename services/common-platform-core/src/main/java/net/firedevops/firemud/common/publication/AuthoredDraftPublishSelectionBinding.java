@@ -153,7 +153,9 @@ public final class AuthoredDraftPublishSelectionBinding {
       String storedJson, String storedDigest) {
     try {
       JsonNode root = JSON.readTree(storedJson);
-      if (root == null || !root.isObject() || !SCHEMA_VERSION.equals(requiredText(root, "schemaVersion"))) {
+      if (root == null
+          || !root.isObject()
+          || !SCHEMA_VERSION.equals(requiredText(root, "schemaVersion"))) {
         throw new IllegalArgumentException("Unsupported authored Draft selection schema");
       }
       JsonNode intentNode = requiredObject(root, "intent");

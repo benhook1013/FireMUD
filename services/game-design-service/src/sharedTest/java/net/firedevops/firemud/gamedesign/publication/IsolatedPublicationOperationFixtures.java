@@ -55,6 +55,22 @@ public final class IsolatedPublicationOperationFixtures {
         AuthoredWorldReleaseAttestationEvidence.SELECTED_FULL_SCHEMA_VERSION);
   }
 
+  /** The full commit {@link #fresh} made for an operation, which names it only by digest. */
+  public static DraftCommitBinding selectedCommit(
+      GameDesignPublicationOperation operation, String baseReference) throws Exception {
+    var selected = operation.account().input().selection().selectedCommit();
+    var commit = PublishedWorldSelectorFixtures.freshDraft(selected.target(), baseReference);
+    if (!selected.names(commit)) {
+      throw new IllegalArgumentException("Operation selects another fixture commit");
+    }
+    return commit;
+  }
+
+  public static DraftCommitBinding selectedCommit(GameDesignPublicationOperation operation)
+      throws Exception {
+    return selectedCommit(operation, PublishedWorldSelectorFixtures.DEFAULT_BASE_REFERENCE);
+  }
+
   private static GameDesignPublicationOperation fresh(
       DraftCommitBinding draft,
       WorldPublishedStartLocationEvidence seed,

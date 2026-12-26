@@ -215,7 +215,7 @@ class BrandingSourcePostgresIntegrationTest {
     var f = fixture(null);
     var operation = retainFreshV2CaptureWithoutBranding(f);
     assertThat(new BrandingSourceRepository(f.dsl).readGenesis(f.target)).isPresent();
-    var selectedCommit = operation.account().input().selection().selectedCommit();
+    var selectedCommit = IsolatedPublicationOwnerSetup.selectedCommit(f.dsl, operation);
     assertThat(
             new RealmPolicySourceRepository(f.dsl)
                 .readSnapshot(f.target, selectedCommit.commitId())
@@ -332,7 +332,8 @@ class BrandingSourcePostgresIntegrationTest {
   private GameDesignPublicationOperation retainPreBrandingV2Capture(
       Fixture f, DraftCommitBinding original) throws Exception {
     var seed = IsolatedPublicationOperationFixtures.fresh(f.target, original.commitId().toString());
-    var selectedCommit = seed.account().input().selection().selectedCommit();
+    var selectedCommit =
+        IsolatedPublicationOperationFixtures.selectedCommit(seed, original.commitId().toString());
     var world = seed.world();
     byte[] appliedResult = PublishedWorldSelectorFixtures.appliedResultBytes(selectedCommit);
     return Objects.requireNonNull(

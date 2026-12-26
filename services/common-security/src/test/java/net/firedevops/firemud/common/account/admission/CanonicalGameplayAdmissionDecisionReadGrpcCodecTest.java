@@ -967,8 +967,6 @@ class CanonicalGameplayAdmissionDecisionReadGrpcCodecTest {
         Map.of(
             "schema",
             PublishedRealmEntryPolicySetEvidence.SNAPSHOT_SCHEMA,
-            "bindingJson",
-            sourceBinding.canonicalJson(),
             "bindingDigest",
             sourceBinding.digest(),
             "sourceEpoch",

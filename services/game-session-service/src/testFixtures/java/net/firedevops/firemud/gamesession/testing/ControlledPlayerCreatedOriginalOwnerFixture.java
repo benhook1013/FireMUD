@@ -424,7 +424,9 @@ public final class ControlledPlayerCreatedOriginalOwnerFixture {
     var actualWorld =
         net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence.fromStored(
             response.getWorldLifecycleEvidence().toByteArray());
-    wireFixture = new WireFixture(request, response, authored, actualWorld, policySet);
+    wireFixture =
+        new WireFixture(
+            request, response, authored, actualWorld, policySet, supplied.selectedCommit());
     referenceRepository =
         new CanonicalGameplayRosterReferenceRepository(dsl, Objects.requireNonNull(policy));
     publishedRouteReader =

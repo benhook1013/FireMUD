@@ -761,7 +761,9 @@ class AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest {
             "contentDigest", jsonString(contentDigest),
             "digestSchemaVersion", "3",
             "worldAffectedTuplesDigest",
-                jsonString(sha256(utf8("WORLD_MANAGEMENT\tregion\ttest-region\taggregate\ttest-region\t0"))));
+                jsonString(
+                    sha256(
+                        utf8("WORLD_MANAGEMENT\tregion\ttest-region\taggregate\ttest-region\t0"))));
     String receiptJson =
         jsonObject(
             "operationId", jsonString(applicationOperationId.toString()),

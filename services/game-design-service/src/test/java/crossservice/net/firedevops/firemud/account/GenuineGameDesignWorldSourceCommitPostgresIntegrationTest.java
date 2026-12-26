@@ -541,7 +541,7 @@ class GenuineGameDesignWorldSourceCommitPostgresIntegrationTest {
                   reviewedBaseOwner.resolve(
                       gd.target(), DraftBaseReference.parse(binding.baseCommitId()));
               draftSources.claimReviewed(binding, reviewedBase);
-              var retained = reviewedBaseOwner.requireCurrentRetained(binding);
+              var retained = reviewedBaseOwner.requireCurrentRetained(binding.reference());
               assertThat(retained.canonicalBytes()).containsExactly(reviewedBase.canonicalBytes());
               assertThat(retained.digest()).isEqualTo(reviewedBase.digest());
               return null;

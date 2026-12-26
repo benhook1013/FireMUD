@@ -11,7 +11,6 @@ import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.gamesession.CurrentPrivatePlaytestLifecycleReadEvidence.Scope;
 import net.firedevops.firemud.common.gamesession.PrivateWorldPreparationBuildGrpcCodec.Build;
 import net.firedevops.firemud.common.gamesession.PrivateWorldPreparationReadGrpcCodec;
-import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Resolves the actual frozen World graph from exact retained build provenance; writes nothing. */

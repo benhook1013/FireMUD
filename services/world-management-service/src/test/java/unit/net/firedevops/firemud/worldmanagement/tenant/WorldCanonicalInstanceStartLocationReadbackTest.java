@@ -14,8 +14,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
-import net.firedevops.firemud.common.testing.AuthoringFixtures;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
+import net.firedevops.firemud.common.testing.AuthoringFixtures;
 import net.firedevops.firemud.common.world.WorldDraftStartLocationEvidence;
 import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import org.jooq.DSLContext;
@@ -69,8 +69,7 @@ class WorldCanonicalInstanceStartLocationReadbackTest {
             Map.entry(
                 "account_binding_bytes",
                 bytesWithLastByteChanged(fixture.original().fullBinding())),
-            Map.entry(
-                "result_bytes", bytesWithLastByteChanged(fixture.original().result())),
+            Map.entry("result_bytes", bytesWithLastByteChanged(fixture.original().result())),
             Map.entry("graph_bytes", bytesWithLastByteChanged(fixture.graphBytes())),
             Map.entry("graph_digest", "sha256:" + "f".repeat(64)))) {
       Map<String, Object> changedRow = originalRow(fixture);
@@ -194,8 +193,7 @@ class WorldCanonicalInstanceStartLocationReadbackTest {
         WorldDraftStartLocationEvidence.fromStored(selector.selectorReceiptBytes());
     byte[] graphBytes =
         Base64.getDecoder()
-            .decode(
-                JSON.readTree(original.result()).get("graphBytesBase64").textValue());
+            .decode(JSON.readTree(original.result()).get("graphBytesBase64").textValue());
     return new Fixture(selector, original, receipt, graphBytes);
   }
 

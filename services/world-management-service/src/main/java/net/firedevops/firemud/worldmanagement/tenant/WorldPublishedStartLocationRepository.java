@@ -26,7 +26,8 @@ public final class WorldPublishedStartLocationRepository {
   }
 
   /** Immutable journals need no distributed transaction; absence never authorizes a fallback. */
-  public Optional<WorldPublishedStartLocationSource> readCommitted(WorldPublishedStartLocationEvidence.Request request) {
+  public Optional<WorldPublishedStartLocationSource> readCommitted(
+      WorldPublishedStartLocationEvidence.Request request) {
     if (TransactionSynchronizationManager.isActualTransactionActive()) {
       throw new ConflictException("World published selector read requires no caller transaction");
     }
@@ -34,7 +35,8 @@ public final class WorldPublishedStartLocationRepository {
   }
 
   /** Joins both immutable journals within one caller-owned read-only RR snapshot. */
-  Optional<WorldPublishedStartLocationSource> readInOwnedSnapshot(WorldPublishedStartLocationEvidence.Request request) {
+  Optional<WorldPublishedStartLocationSource> readInOwnedSnapshot(
+      WorldPublishedStartLocationEvidence.Request request) {
     requireOwnedReadOnlyRepeatableReadSnapshot();
     return readSource(Objects.requireNonNull(request, "request"), true);
   }

@@ -55,6 +55,7 @@ import net.firedevops.firemud.common.authoring.GameDesignDraftTerminalReadClient
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityClient;
 import net.firedevops.firemud.common.authoring.WorldContent;
 import net.firedevops.firemud.common.authoring.WorldDraftTerminalReadClient;
+import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalClient;
@@ -616,19 +617,19 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
         .isEqualTo(PublishOutcome.PUBLISHED);
 
     assertPublished();
-    // Game Session reads HELP topics from this evidence.
+    // Game Session reads the topics whose digest this evidence carries.
     var published =
         gameDesign
             .dsl()
             .fetchSingle("SELECT request_bytes FROM game_design_publication_operation")
             .get(0, byte[].class);
+    var selection =
+        GameDesignPublicationOperationBinding.fromStored(published).account().input().selection();
     var selected =
-        GameDesignPublicationOperationBinding.fromStored(published)
-            .account()
-            .input()
-            .selection()
-            .selectedCommit();
+        net.firedevops.firemud.gamedesign.draft.IsolatedPublicationOwnerSetup.selectedCommit(
+            gameDesign.dsl(), selection.selectedCommit());
     assertThat(TemplateConfigSourceValues.content(selected)).contains(content);
+    assertThat(selection.helpTopicsDigest()).isEqualTo(WorldHelpTopics.of(selected).digest());
   }
 
   private void commit(UUID operation) {

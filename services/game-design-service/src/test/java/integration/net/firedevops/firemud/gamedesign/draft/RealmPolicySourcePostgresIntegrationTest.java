@@ -912,7 +912,8 @@ class RealmPolicySourcePostgresIntegrationTest {
         var operation = IsolatedPublicationOwnerSetup.retain(fixture.dsl(), fixture.target(), 1);
         fixture
             .policies()
-            .captureSynchronized(operation.account().input().selection().selectedCommit());
+            .captureSynchronized(
+                IsolatedPublicationOwnerSetup.selectedCommit(fixture.dsl(), operation));
         return operation;
       } catch (Exception failure) {
         throw new IllegalStateException(failure);

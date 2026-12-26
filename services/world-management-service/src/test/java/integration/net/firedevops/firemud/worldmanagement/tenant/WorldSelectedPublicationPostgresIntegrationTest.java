@@ -372,7 +372,10 @@ class WorldSelectedPublicationPostgresIntegrationTest {
       WorldAuthoredGraphSnapshot.CaptureRequest selectorRequest =
           selectorRequest(appliedPlan, acknowledgement);
       WorldPublishedStartLocationSource selectorSource =
-          freezeFixture.selectorRepository().readCommitted(selectorRequest.selection()).orElseThrow();
+          freezeFixture
+              .selectorRepository()
+              .readCommitted(selectorRequest.selection())
+              .orElseThrow();
       assertThat(selectorSource.frozenTopology().status())
           .isEqualTo(WorldCanonicalFrozenTopology.STATUS);
       assertThat(selectorSource.frozenTopology().graphBytes())
@@ -476,7 +479,10 @@ class WorldSelectedPublicationPostgresIntegrationTest {
       assertThat(historicalJournal.readCommitted(originalRequest).orElseThrow().captureId())
           .isEqualTo(originalCapture.captureId());
       assertThat(
-              historicalJournal.readCommitted(originalRequest.freeze().selection()).orElseThrow().resultBytes())
+              historicalJournal
+                  .readCommitted(originalRequest.freeze().selection())
+                  .orElseThrow()
+                  .resultBytes())
           .containsExactly(originalCapture.resultBytes());
       assertThat(historicalService.capture(originalRequest).resultBytes())
           .containsExactly(originalCapture.resultBytes());
@@ -1220,7 +1226,8 @@ class WorldSelectedPublicationPostgresIntegrationTest {
         .containsExactly(retained.selectorReceipt().canonicalBytes());
 
     snapshot.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
-    assertThatThrownBy(() -> snapshot.execute(status -> repository.readInOwnedSnapshot(request.selection())))
+    assertThatThrownBy(
+            () -> snapshot.execute(status -> repository.readInOwnedSnapshot(request.selection())))
         .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class)
         .hasMessageContaining("read-only REPEATABLE READ owner transaction");
     assertThat(snapshotMutationRows(dsl)).isEqualTo(before);

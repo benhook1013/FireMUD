@@ -2511,7 +2511,7 @@ class VersionPublishCommandServiceImplTest {
     delegateGateAssertionsToRealGate();
     SelectionSnapshot seedReservation = fixture.reservation();
     AuthoredDraftPublishSelection seedSelection = seedReservation.selection();
-    DraftCommitBinding seedCommit = seedSelection.selectedCommit();
+    DraftCommitBinding seedCommit = reservedCommit();
     DraftCommitBinding expandedCommit =
         PublishedWorldSelectorFixtures.withIsolatedFreshWorldGraph(seedCommit);
     List<RevisionPayload> graphRevisions = new java.util.ArrayList<>();
@@ -2578,8 +2578,7 @@ class VersionPublishCommandServiceImplTest {
     // This fixture stipulates historical Account/APPLIED bytes; it proves no live owner authority.
     WorldPublishedStartLocationEvidence fixtureEvidence =
         PublishedWorldSelectorFixtures.evidence(
-            fixture.reservation().selection().target(),
-            fixture.reservation().selection().selectedCommit());
+            fixture.reservation().selection().target(), typedCommit);
     WorldPublishedStartLocationEvidence.Request fixtureRequest = fixtureEvidence.request();
     WorldPublishedStartLocationEvidence selectedEvidence =
         new WorldPublishedStartLocationEvidence(
@@ -2906,7 +2905,7 @@ class VersionPublishCommandServiceImplTest {
     return selectedReservation().selection().intent();
   }
 
-  private SelectionSnapshot selectedReservation() {
+  private DraftCommitBinding reservedCommit() {
     UUID requestId = UUID.fromString("33333333-3333-4333-8333-333333333333");
     UUID commitId = UUID.fromString("44444444-4444-4444-8444-444444444444");
     TargetProof target =
@@ -2918,26 +2917,27 @@ class VersionPublishCommandServiceImplTest {
             1L,
             "tenant-1",
             "NEW_GAME_ROW");
-    DraftCommitBinding binding =
-        DraftCommitBinding.create(
-            target,
-            requestId,
-            commitId,
-            "base-commit-1",
-            List.of(
-                new RevisionPayload(
-                    "0",
-                    UUID.fromString("55555555-5555-4555-8555-555555555555"),
-                    Owner.WORLD_MANAGEMENT,
-                    "{}")),
-            List.of(
-                new AffectedUnit(
-                    Owner.WORLD_MANAGEMENT,
-                    "WORLD_TEMPLATE",
-                    "world-1",
-                    "ROOM_SCOPE",
-                    "room-1",
-                    "1")));
+    return DraftCommitBinding.create(
+        target,
+        requestId,
+        commitId,
+        "base-commit-1",
+        List.of(
+            new RevisionPayload(
+                "0",
+                UUID.fromString("55555555-5555-4555-8555-555555555555"),
+                Owner.WORLD_MANAGEMENT,
+                "{}")),
+        List.of(
+            new AffectedUnit(
+                Owner.WORLD_MANAGEMENT, "WORLD_TEMPLATE", "world-1", "ROOM_SCOPE", "room-1", "1")));
+  }
+
+  private SelectionSnapshot selectedReservation() {
+    DraftCommitBinding binding = reservedCommit();
+    TargetProof target = binding.target();
+    UUID requestId = binding.requestId();
+    UUID commitId = binding.commitId();
     PublishIntent intent =
         new PublishIntent(
             CANONICAL_TENANT_ID,

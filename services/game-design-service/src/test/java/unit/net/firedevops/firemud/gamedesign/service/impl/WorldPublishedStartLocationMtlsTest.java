@@ -189,9 +189,7 @@ class WorldPublishedStartLocationMtlsTest {
   private static PhysicalServer startReceiver(
       TestCertificate serverCertificate, WorldPublishedStartLocationEvidence evidence)
       throws Exception {
-    return startReceiver(
-        serverCertificate,
-        response(evidence));
+    return startReceiver(serverCertificate, response(evidence));
   }
 
   private static PhysicalServer startReceiver(
@@ -276,10 +274,7 @@ class WorldPublishedStartLocationMtlsTest {
         PublishedWorldSelectorFixtures.originalOwner(
             PublishedWorldSelectorFixtures.freshDraft(TARGET, BASE_REFERENCE));
     return WorldPublishedStartLocationGrpcCodec.toResponse(
-        evidence.request(),
-        evidence.selectorReceiptBytes(),
-        owner.fullBinding(),
-        owner.result());
+        evidence.request(), evidence.selectorReceiptBytes(), owner.fullBinding(), owner.result());
   }
 
   private static WorldPublishedStartLocationEvidence evidence() throws Exception {

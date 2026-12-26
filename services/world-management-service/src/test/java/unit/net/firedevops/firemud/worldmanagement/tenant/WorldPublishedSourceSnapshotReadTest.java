@@ -65,7 +65,8 @@ class WorldPublishedSourceSnapshotReadTest {
   @Test
   void existingCommittedApisContinueRejectingAmbientTransactions() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
-    assertThatThrownBy(() -> frozen.readCommitted((WorldPublishedStartLocationEvidence.Request) null))
+    assertThatThrownBy(
+            () -> frozen.readCommitted((WorldPublishedStartLocationEvidence.Request) null))
         .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class);
     assertThatThrownBy(() -> applications.readCommitted("test", new byte[0]))
         .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class);

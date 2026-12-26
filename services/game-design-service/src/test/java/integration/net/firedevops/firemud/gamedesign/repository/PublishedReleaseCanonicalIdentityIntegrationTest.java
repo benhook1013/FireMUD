@@ -660,10 +660,7 @@ class PublishedReleaseCanonicalIdentityIntegrationTest {
           participants,
           "selected publication is absent, sealed, or changed");
     }
-    for (String field :
-        java.util.List.of(
-            "selectorReceiptBytesBase64",
-            "appliedResultDigest")) {
+    for (String field : java.util.List.of("selectorReceiptBytesBase64", "appliedResultDigest")) {
       var changed = (tools.jackson.databind.node.ObjectNode) json.readTree(original);
       changed.remove(field);
       assertSelectedFullMutationRejected(
