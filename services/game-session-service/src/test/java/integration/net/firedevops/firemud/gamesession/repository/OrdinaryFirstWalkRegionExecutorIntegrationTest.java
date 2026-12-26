@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -70,6 +71,7 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
   private OriginalNewFinalAdmissionSource committed;
   private CanonicalMovementBatchRepository batches;
   private GameplayCommandRepository commands;
+  private CanonicalMovementExecutor movement;
 
   @Override
   GenericContainer<?> redisContainer() {
@@ -240,6 +242,28 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
     verify(world, times(1)).commit(any(), any());
   }
 
+  /** The region outlives its moves, so an ended one must not stay in this process's memory. */
+  @Test
+  void aMoveEndedByRecoveryBeforeItsSendIsForgotten() {
+    doThrow(new IllegalStateException("World receipts are unavailable"))
+        .when(world)
+        .readReceipt(any(), any());
+    try (var executor = executor(regionBinding.installation(), () -> {})) {
+      executor.start();
+      for (int ended = 0; ended < 2; ended++) {
+        awaitOutcome(queue("move north"), "FAILED");
+        // The command settles just before the batch is cleared.
+        Awaitility.await()
+            .atMost(Duration.ofSeconds(20))
+            .untilAsserted(() ->
+                assertThat((java.util.Set<?>) ReflectionTestUtils.getField(movement, "unsent"))
+                    .isEmpty());
+      }
+    }
+    verify(world, times(2)).settle(any(), any());
+    verify(world, times(0)).commit(any(), any());
+  }
+
   @Test
   void restartSettlesTheMoveThatWasPendingWithoutSendingItAgain() throws Exception {
     var command = queue("move north");
@@ -324,7 +348,7 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
               fixture.dsl(),
               custody,
               serving,
-              new CanonicalMovementReceiptRecoveryOwner(batches, world),
+              new CanonicalMovementReceiptRecoveryOwner(batches, world, ignored -> {}),
               CLOCK);
       // The earlier process may still be alive while its grant is.
       assertThatThrownBy(() -> moves.settle(fixture.transitionId()))
@@ -360,7 +384,7 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
               fixture.dsl(),
               custody,
               serving,
-              new CanonicalMovementReceiptRecoveryOwner(batches, world),
+              new CanonicalMovementReceiptRecoveryOwner(batches, world, ignored -> {}),
               CLOCK)
           .settle(fixture.transitionId());
     }
@@ -715,18 +739,13 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
 
   private OrdinaryFirstWalkRegionExecutor executor(
       String namespace, Installation installation, Runnable requireRegistration) {
-    var receiving =
-        new CanonicalMovementReceivingOwner(
-            "test",
-            reader(),
-            new CanonicalMovementExecutor(new CanonicalMovementRootRepository(fixture.dsl())),
-            planner,
-            world);
+    movement = new CanonicalMovementExecutor(new CanonicalMovementRootRepository(fixture.dsl()));
+    var receiving = new CanonicalMovementReceivingOwner("test", reader(), movement, planner, world);
     return new OrdinaryFirstWalkRegionExecutor(
         namespace,
         installation,
         receiving,
-        new CanonicalMovementReceiptRecoveryOwner(batches, world),
+        new CanonicalMovementReceiptRecoveryOwner(batches, world, receiving::forget),
         batches,
         commands,
         builtInParser(),

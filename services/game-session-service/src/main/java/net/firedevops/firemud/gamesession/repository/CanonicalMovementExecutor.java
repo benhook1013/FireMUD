@@ -4,6 +4,7 @@ import java.math.BigInteger;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
@@ -321,6 +322,11 @@ final class CanonicalMovementExecutor {
   /** Uses up the one send of this batch. Call World next, and never again after it. */
   void claimSend(Batch batch) {
     if (!unsent.remove(batch)) throw unavailable();
+  }
+
+  /** Drops a batch that recovery ended, because nothing will send it any more. */
+  void forget(UUID batchId) {
+    unsent.removeIf(batch -> batch.batchId().equals(batchId));
   }
 
   private static Batch stagedFrom(Batch prepared) {
