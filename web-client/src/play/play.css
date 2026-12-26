@@ -1,0 +1,86 @@
+:root {
+  color-scheme: light dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+}
+
+#play {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  height: 100vh;
+  height: 100dvh;
+  max-width: 60rem;
+  margin: 0 auto;
+  padding: 0.75rem;
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+p {
+  margin: 0;
+}
+
+/* 16px stops phones from zooming in on a focused box. */
+input,
+button {
+  font: inherit;
+  font-size: 16px;
+  padding: 0.4rem 0.6rem;
+}
+
+#sign-in {
+  display: grid;
+  gap: 0.4rem;
+  max-width: 24rem;
+}
+
+#realms {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.4rem;
+}
+
+#game {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-height: 0;
+}
+
+#output {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0.5rem;
+  border: 1px solid;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+#command-form {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+#command {
+  flex: 1;
+  min-width: 0;
+}

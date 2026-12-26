@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package account.v1;
+
+option java_package = "net.firedevops.firemud.account.v1";
+option java_multiple_files = true;
+
+// Standalone, unregistered Game Session-to-Account settlement of one original admission
+// protection. The request is lookup-only: it carries no terminal, currentness claim, or release
+// instruction. Account reads the exact terminal from Game Session itself.
+service AccountStartSessionAdmissionProtectionSettlementService {
+  rpc SettleOriginalStartSessionAdmissionProtection(
+      SettleOriginalStartSessionAdmissionProtectionRequest)
+      returns (SettleOriginalStartSessionAdmissionProtectionResponse);
+}
+
+// Each repeated field must occur exactly once. Repetition preserves duplicate scalar occurrences
+// so the closed receiver can reject them after parsing.
+message SettleOriginalStartSessionAdmissionProtectionRequest {
+  repeated int32 schema_version = 1;
+  repeated string target_namespace = 2;
+  repeated string settlement_request_id = 3;
+  repeated string account_protection_id = 4;
+  // Canonical positive unsigned-decimal text bounded by a positive signed Java long.
+  repeated string account_protection_fence = 5;
+}
+
+message SettleOriginalStartSessionAdmissionProtectionResponse {
+  repeated int32 schema_version = 1;
+  repeated string settlement_request_id = 2;
+  // Complete immutable Account settlement: the exact protection and Game Session terminal.
+  repeated bytes settlement_evidence_canonical_bytes = 3;
+}

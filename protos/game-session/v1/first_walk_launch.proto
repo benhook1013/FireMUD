@@ -1,0 +1,60 @@
+syntax = "proto3";
+
+package game_session.v1;
+
+option java_package = "net.firedevops.firemud.gamesession.v1";
+option java_multiple_files = true;
+option java_outer_classname = "FirstWalkLaunchProto";
+
+// Loopback playable-dev install-tool listener; dedicated operator mTLS only.
+service FirstWalkLaunchOperatorService {
+  // Launches, continues or reads back the one launch of a creator's LAUNCH_FIRST_WALK operation.
+  // Repeat it with the same operation id after an unknown outcome.
+  rpc LaunchFirstWalkRealm(LaunchFirstWalkRealmRequest) returns (LaunchFirstWalkRealmResponse);
+}
+
+message LaunchFirstWalkRealmRequest {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+}
+
+message LaunchFirstWalkRealmResponse {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+  // Canonical ordinary-first-walk-launch-result/v1.
+  bytes canonical_launch_receipt = 3;
+  string receipt_digest = 4;
+}
+
+// Private launch read listener; Account peer only. It answers only for a launch that finished or was
+// refused for good.
+service FirstWalkLaunchReceiptReadService {
+  rpc ReadFirstWalkLaunchReceipt(ReadFirstWalkLaunchReceiptRequest)
+      returns (ReadFirstWalkLaunchReceiptResponse);
+  // After the creator's Account grant expired: returns the finished launch, or durably refuses the
+  // operation so that it can never launch. A launch that may still finish has no answer.
+  rpc ResolveExpiredFirstWalkLaunch(ResolveExpiredFirstWalkLaunchRequest)
+      returns (ReadFirstWalkLaunchReceiptResponse);
+}
+
+message ReadFirstWalkLaunchReceiptRequest {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+  string request_digest = 3;
+}
+
+message ResolveExpiredFirstWalkLaunchRequest {
+  uint32 schema_version = 1;
+  // Canonical ordinary-first-walk-launch-refusal/v1 naming the request and its expired grant.
+  bytes canonical_refusal = 2;
+  // Account has established that World never activated this launch's instance and never can.
+  bool activation_excluded = 3;
+}
+
+// Exactly one of the two canonical results is present.
+message ReadFirstWalkLaunchReceiptResponse {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+  bytes canonical_launch_receipt = 3;
+  bytes canonical_refusal = 4;
+}

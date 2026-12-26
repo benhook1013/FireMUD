@@ -216,12 +216,12 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
               .getValues(0, String.class);
       var upgraded = migration(f.dataSource, f.schema, null);
       upgraded.migrate();
-      assertThat(upgraded.info().current().getVersion().getVersion()).isEqualTo("1079");
+      assertThat(upgraded.info().current().getVersion().getVersion()).isEqualTo("1080");
       assertThat(f.rows()).isEqualTo(rows);
       assertAppendedMigrationHistory(
           f.dsl, history, "1050", "1070", "1070.1", "1070.2", "1070.3", "1070.4", "1070.5",
           "1070.6", "1070.7", "1070.8", "1070.9", "1070.10", "1071", "1072", "1073", "1074", "1075",
-          "1076", "1077", "1078", "1079");
+          "1076", "1077", "1078", "1079", "1080");
       assertThat(
               f.dsl
                   .fetch(
@@ -427,14 +427,14 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
       assertAppendedMigrationHistory(
           f.dsl, history, "1049", "1050", "1070", "1070.1", "1070.2", "1070.3", "1070.4", "1070.5",
           "1070.6", "1070.7", "1070.8", "1070.9", "1070.10", "1071", "1072", "1073", "1074", "1075",
-          "1076", "1077", "1078", "1079");
+          "1076", "1077", "1078", "1079", "1080");
       assertThatThrownBy(() -> oldOwner.readExact(oldSnapshot.request()))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       var catalog =
           new WorldRuntimeFamilyCatalogRepository(f.dsl, f.manager, f.schema, NS)
               .read(new WorldRuntimeFamilyCatalog.Request(UUID.randomUUID(), NS))
               .catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(25);
+      assertThat(catalog.catalogEpoch()).isEqualTo(26);
       assertThat(catalog.families())
           .extracting(WorldRuntimeFamilyCatalog.Family::familyId)
           .contains(

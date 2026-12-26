@@ -16,6 +16,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec;
 import net.firedevops.firemud.common.world.RoomTemplateRef;
@@ -62,6 +63,10 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
               INPUT_FIELDS_WITHOUT_START_LOCATION.stream(),
               java.util.stream.Stream.of("worldStartLocationEvidenceBase64"))
           .collect(java.util.stream.Collectors.toUnmodifiableSet());
+  private static final RecentlyDecoded<String, JsonNode> RECENT_INPUTS =
+      new RecentlyDecoded<>((json, input) -> json.length());
+  private static final RecentlyDecoded<java.lang.Record, String> RECENT_EVIDENCE_JSON =
+      new RecentlyDecoded<>((evidence, json) -> json.length());
   private static final JsonMapper CLOSED_JSON =
       JsonMapper.builder()
           .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
@@ -1169,7 +1174,12 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
         && request.expectedReleaseAttestationDigest().equals(release.evidenceDigest());
   }
 
+  /** The preparation row is retained unchanged; callers only read the parsed tree. */
   private static JsonNode parseInput(String inputJson) {
+    return RECENT_INPUTS.get(inputJson, () -> decodeInput(inputJson));
+  }
+
+  private static JsonNode decodeInput(String inputJson) {
     try {
       JsonNode input = CLOSED_JSON.readTree(inputJson);
       if (input == null || !input.isObject()) {
@@ -1300,9 +1310,13 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
     return "sha256:" + HexFormat.of().formatHex(sha256(bytes));
   }
 
-  private static String writeClosedEvidenceJson(Object value) {
+  private static String writeClosedEvidenceJson(java.lang.Record value) {
+    return RECENT_EVIDENCE_JSON.get(value, () -> encodeEvidence(value));
+  }
+
+  private static String encodeEvidence(java.lang.Record value) {
     try {
-      return CLOSED_JSON.writeValueAsString(Objects.requireNonNull(value, "value"));
+      return CLOSED_JSON.writeValueAsString(value);
     } catch (tools.jackson.core.JacksonException invalid) {
       throw new InvalidLifecycleEvidenceException(
           "Original World evidence cannot be encoded for exact preparation comparison", invalid);

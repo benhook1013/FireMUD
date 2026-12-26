@@ -46,9 +46,21 @@ SIGKILL, WSL shutdown, unresponsive Docker, and cleanup exceeding the cancellati
 - If a local `PLAY` run stops after owner work starts but before its termination receipt, disposal refuses and keeps the cluster. To remove it, run `python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py --abandon-run ATTEMPT_DIR RUN_ID`, where `ATTEMPT_DIR` is the attempt's own folder, such as `RUN_DIR/telnet`, and `RUN_ID` is the cluster name in its `scope.json`. It saves the database, Redis files and pod logs in that folder first, deletes nothing if a save fails or an installed store is missing, and records the run as abandoned with an unknown outcome. It refuses in CI and never counts as a passed or verified run. The database dump is taken just before the cluster is paused, so it can miss the last few writes. The database's own files are copied during the pause with the rest, and hold those writes too. The saved files can hold run credentials, so keep them private.
 - Treat `77.42.29.156` (`firemud`, runner label `preview`) as preview infrastructure; check live host or runner state before heavier use.
 
-## PR Smoke Pause
+## PR Smoke
 
-Until `PLAY` is built, PR runtime Smoke runs only for PRs into `main` and PRs labelled `preview:priority` (Ben, 24 Dec 2026). It almost never passed before then. PRs with qualifying runtime-image changes still build their images while paused, but publish none: preview images are published only after Smoke runs and passes for that comparison. To resume a paused PR into `develop`, add `preview:priority` and use **Re-run all jobs** on the substantive Build Runtime Images PR run for its current head/base/merge, or push an updated PR head. Adding the label alone does not start a native runtime build for a PR into `develop`; the label-only build exception applies to eligible same-repository stacked PRs. The `image-meta` job reads the PR's base and labels live, turns runtime Smoke off with a notice, and the Smoke Gate summary says Smoke was skipped without changing the gate's result. If the label lookup fails, Smoke runs. Remove the pause once `PLAY` is built.
+PR Smoke runs the real `LOGIN`, `PLAY` and `LOOK` through the installed services, once over Telnet and once over WebSocket. One job builds the PR's images. Each transport is then its own job: it loads that same set, installs it in a temporary Kind cluster, plays, and then proves its cleanup. Telnet enters through the public Telnet listener. WebSocket connects straight to Game Session as the run's fixture, so it does not cover the browser's public route through Gateway. The Logging and Admin service has no part in that proof, so the Telnet job first checks that its image starts and becomes ready against Postgres and Redis ([`verify-logging-admin-image.sh`](../../dev-tools/smoke/verify-logging-admin-image.sh)). Both jobs must pass. Preview images are published only after that, and they are the images both transports tested. The jobs run `run_installed_smoke.py --transport <telnet|websocket>`; [`play-proof.sh`](../../dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh) runs the same proof locally.
+
+When it runs, for a change that affects the running services:
+
+| PR | When |
+| --- | --- |
+| Into `main`, or labelled `preview:priority` | Every push |
+| Into `develop` | Once, when its reviews close |
+| Stacked on another PR | Not until it targets `develop` or `main` |
+
+A `develop` PR shows a pending `PR Smoke` status and no `Smoke Gate` until then, so it counts as waiting, not passed. The `run-smoke` label starts the run. For now, add it yourself once the reviews close; take it off and add it again for a fresh run and images of the current merge. While the label is on, every push runs Smoke, so take it off when the run reports. Any later push then waits again and needs its own run. FireController is planned to add and remove the label itself.
+
+After a push to `develop` or `main`, [`smoke-full.yml`](../../.github/workflows/smoke-full.yml) runs the same proof on the exact image digests just built. The commit and branch tags are assigned only if both transports pass.
 
 ## Develop Push Reuse
 

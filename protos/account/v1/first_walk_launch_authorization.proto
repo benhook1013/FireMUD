@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package account.v1;
+
+option java_package = "net.firedevops.firemud.account.v1";
+option java_multiple_files = true;
+option java_outer_classname = "FirstWalkLaunchAuthorizationProto";
+
+// Private playable-dev Game Session peer only. The caller names one held LAUNCH_FIRST_WALK operator
+// operation and supplies no actor, credential or action: Account reads those from its own custody.
+service FirstWalkLaunchAuthorizationService {
+  // Issues, or returns again exactly, the one StartSession authorization of a still-current hold.
+  rpc AuthorizeFirstWalkLaunch(AuthorizeFirstWalkLaunchRequest)
+      returns (AuthorizeFirstWalkLaunchResponse);
+  // Settles the hold only from the terminal launch receipt that Account reads back itself.
+  rpc SettleFirstWalkLaunch(SettleFirstWalkLaunchRequest) returns (SettleFirstWalkLaunchResponse);
+}
+
+message AuthorizeFirstWalkLaunchRequest {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+}
+
+message AuthorizeFirstWalkLaunchResponse {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+  // The canonical request the creator's operation was claimed for.
+  bytes canonical_launch_request = 3;
+  // Transient one-time reference; never logged or stored by the caller.
+  string operator_authorization_reference = 4;
+  // The playable-dev launch version of postAuthorizationExecutionTuple.
+  bytes original_account_post_authorization_tuple = 5;
+}
+
+message SettleFirstWalkLaunchRequest {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+}
+
+message SettleFirstWalkLaunchResponse {
+  uint32 schema_version = 1;
+  string operator_operation_id = 2;
+  string receipt_digest = 3;
+}

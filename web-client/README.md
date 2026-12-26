@@ -51,6 +51,12 @@ The accessibility audit depends on Google Chrome. See [Developer Setup](../DEVEL
 - Keep browser auth/session handling aligned with the canonical architecture docs.
 - When frontend architecture changes, update both this README and the high-level docs in `design/architecture/`.
 
+## Play page
+
+`/play` is a plain text window for the game: sign in, one scrolling text area, one input line. It is a separate Vite page (`play.html`, `src/play/`) in plain TypeScript, without React or Material UI, and carries no design worth keeping. The sign-in stays in the page's memory, the connect token is a cookie that the page cannot read, and every reply is shown as text.
+
+It needs Account, Gateway and Game Session to serve the [ADR 0029](../design/architecture/decisions/adr-0029-single-use-gameplay-connect-token-carriage.md) browser connection, which they do not do yet: until then every connection is refused. The page, `/api` and `/ws/game` must share one origin. Locally `npm run dev` provides that at `http://localhost:5173/play`, forwarding to Gateway on port 8080. Run `npm run test:play` for its tests.
+
 ## Account email links
 
 `/verify-email#token=…` and `/reset-password#token=…` capture and scrub the fragment before mounting. A user must explicitly submit the verification or new password; loading the document never dispatches a mutation. Completion uses the public Account POSTs via `/api/account/auth/`, with local Vite forwarding `/api` to Gateway on port 8080. Existing `/account/` hosting checkout routes remain separate. Run `npm run test:email-link` for the focused token, request and uncertain-result tests.

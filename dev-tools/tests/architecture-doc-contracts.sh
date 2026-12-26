@@ -1024,12 +1024,12 @@ require_contains(
 require_contains(
     "design/architecture/system-architecture-cicd.md",
     [
-        "builds pull-request images locally and runs held-admission qualification when required by runtime scope, without a registry-write token",
-        "A build-only archive carries no held-admission smoke proof.",
-        "Successful smoke preserves direct backend `LOGIN` -> `PLAY` -> `LOOK` proof and verifies Gateway/Telnet fail closed; it does not establish successful public admission.",
+        "builds pull-request images locally and runs [PR Smoke](../developer-workflows/validation-and-runtime-proof.md#pr-smoke) when required by runtime scope, without a registry-write token",
+        "A build-only archive carries no smoke proof.",
+        "Successful smoke proves `LOGIN` -> `PLAY` -> `LOOK` for the run's own fixture player, through the public Telnet edge and through Game Session's fixture WebSocket.",
         "The full-stack smoke job's terminal guard requires both the smoke step and authenticated cleanup to succeed whenever runtime smoke is required.",
-        "A staged held-admission milestone does not qualify full Smoke;",
-        "a failed direct-backend PLAY or any other runtime failure fails the Smoke run, including an optional base refresh.",
+        "A run that ends without the transport's player receipt does not qualify;",
+        "a failed `PLAY` or any other runtime failure fails the Smoke run, including an optional base refresh.",
         "Required checks on `develop` remain Validation, Security, License and CodeQL; Smoke is a merge gate only for `main`.",
         "Image export and upload require successful runtime smoke and preview-artifact qualification where runtime smoke is required;",
         "Trusted publication additionally requires the final successful source-workflow verdict, including authenticated cleanup when required.",
@@ -1042,7 +1042,7 @@ require_contains(
 require_contains(
     "design/architecture/infrastructure/deployment-environments.md",
     [
-        "builds PR merge images locally and runs held-admission smoke when required by runtime scope, without registry credentials",
+        "builds PR merge images locally and runs PR Smoke when required by runtime scope, without registry credentials",
         "verifies their exact base/head/merge provenance and publishes immutable",
     ],
 )

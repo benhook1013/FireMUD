@@ -2571,6 +2571,11 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
             " initializerId=22222222-2222-2222-2222-222222222222 failureType=java.lang.IllegalStateException"
         )
         create_diagnostic = "Installed fixture initial Account OPEN create failureType=java.lang.IllegalStateException"
+        step = "Installed fixture original NEW final step attempt=1 step=capacity_commit step_ms=812 elapsed_ms=3120"
+        finished = (
+            "Installed fixture original NEW final attempt=1 outcome=failed since_last_step_ms=950 elapsed_ms=5003"
+            " cpu_throttled_ms=0 load_average=11.42 causes=IllegalStateException@Owner:1045"
+        )
         with (
             patch.object(scope_module.RetainedPod, "read", return_value=pod) as read,
             patch.object(subprocess, "check_output", return_value=(
@@ -2578,15 +2583,16 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
                 f"WARN {diagnostic} private suffix\n"
                 f"WARN {observation} private suffix\nWARN {refusal}\n"
                 f"WARN {refusal} private suffix\nWARN {create_failure}\n"
+                f"INFO {step}\nINFO {step} private suffix\nINFO {finished}\nINFO {finished} private suffix\n"
             )),
             patch("builtins.print") as output,
         ):
-            runner["report_installed_fixture_command_failure"](scope, pod, lambda value: value)
+            runner["report_installed_fixture_command"](scope, pod, lambda value: value)
 
         self.assertEqual(read.call_count, 2)
         self.assertEqual(
             [record.args[0] for record in output.call_args_list],
-            [diagnostic, observation, refusal, create_diagnostic],
+            [diagnostic, observation, refusal, create_diagnostic, step, finished],
         )
 
 
@@ -2633,6 +2639,42 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
                         self.assertEqual(read.call_count, len(responses))
                         output.assert_any_call("Installed fixture command diagnostics unavailable.", file=sys.stderr)
                         self.assertNotIn(diagnostic, [call.args[0] for call in output.call_args_list])
+
+
+    def test_passed_proof_reports_only_with_ample_time_left(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        smoke = installed_smoke.parents[2] / "smoke"
+        with patch.object(sys, "path", [str(installed_smoke), str(smoke), *sys.path]):
+            smoke_common = importlib.import_module("smoke_common")
+            check_window = importlib.import_module("kind_play_check_window")
+            runner = runpy.run_path(str(installed_smoke / "run_installed_smoke.py"))
+            prove = runner["prove_installed_positive_player"]
+            selector = "world/realm"
+
+            def play(_scope, _pod, plan, *, step_results, **_options):
+                for _line, _expected, label, _timing in plan:
+                    step_results.append({"label": label, "response": f"OK {label}"})
+
+            for remaining, reported in ((600, 1), (59, 0)):
+                report = Mock()
+                with (
+                    self.subTest(remaining=remaining),
+                    tempfile.TemporaryDirectory() as root,
+                    patch.dict(prove.__globals__, {
+                        "fixture_websocket_probe": play,
+                        "report_installed_fixture_command": report,
+                    }),
+                    patch.object(check_window, "read_passed_play_window", return_value={}),
+                    patch.object(smoke_common, "fixture_worlds_response_contains_selector", return_value=True),
+                    patch("builtins.print"),
+                ):
+                    pod = Mock(uid="uid")
+                    prove(
+                        Mock(root=Path(root)), pod, pod, selector, "websocket",
+                        lambda cap, remaining=remaining: min(cap, remaining),
+                    )
+                    self.assertTrue((Path(root) / "positive-websocket-player-receipt.json").exists())
+                self.assertEqual(report.call_count, reported)
 
 
 class NativeCurrentReadDeadlineTest(unittest.TestCase):
@@ -2856,9 +2898,9 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
         installed_smoke = Path(__file__).with_name("installed-smoke")
         with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
             migrations = importlib.import_module("native_owner_migrations")
-        targets = {"game-session-service": ("game_session_service", "1078")}
+        targets = {"game-session-service": ("game_session_service", "1090")}
         backing = {"podUid": "fixture-pod", "gameSessionMigration": {"fixture": "verified"}}
-        for live_version in ("1078", "1074"):
+        for live_version in ("1090", "1074"):
             with self.subTest(live_version=live_version):
                 tunnel = Mock()
                 tunnel.poll.return_value = None
@@ -2884,12 +2926,12 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
                     patch.object(migrations.subprocess, "Popen", return_value=nullcontext(tunnel)),
                     patch.object(migrations.subprocess, "run") as gradle,
                 ):
-                    if live_version == "1078":
+                    if live_version == "1090":
                         self.assertEqual("receipt", migrations.migrate_owners(
                             Path("/fixture/repo"), Path("/fixture"), targets, "receipt.json",
                         ))
                         receipt.assert_called_once_with(Path("/fixture"), "receipt.json", {
-                            "ownerMigrations": {"game-session-service": "1078"},
+                            "ownerMigrations": {"game-session-service": "1090"},
                             "postgresPodUid": "fixture-pod", "fresh": True,
                         })
                         self.assertEqual(events, ["pod", "timed-pod", "pod", "verified", "version", "pod"])
@@ -2916,14 +2958,14 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
         with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
             migrations = importlib.import_module("native_owner_migrations")
         receipt = {
-            "ownerMigrations": {"game-session-service": "1078", "world-management-service": "1079"},
+            "ownerMigrations": {"game-session-service": "1090", "world-management-service": "1080"},
             "postgresPodUid": "fixture-pod", "fresh": True,
         }
         raw = json.dumps(receipt).encode()
         digest = "sha256:" + sha256(raw).hexdigest()
         self.assertEqual(migrations.first_open_migration_bindings(raw, "fixture-pod"), [
-            {"name": "world-management-service", "version": "1079", "digest": digest},
-            {"name": "game-session-service", "version": "1078", "digest": digest},
+            {"name": "world-management-service", "version": "1080", "digest": digest},
+            {"name": "game-session-service", "version": "1090", "digest": digest},
         ])
         with self.assertRaisesRegex(ValueError, "differ from the installed PostgreSQL receipt"):
             migrations.first_open_migration_bindings(raw, "wrong-pod")

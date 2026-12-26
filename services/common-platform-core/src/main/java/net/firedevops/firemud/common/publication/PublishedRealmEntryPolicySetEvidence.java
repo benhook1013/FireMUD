@@ -48,6 +48,11 @@ public record PublishedRealmEntryPolicySetEvidence(
     int policyCount,
     String policySetDigest,
     List<PublishedRealmEntryPolicyEvidence> policies) {
+  private static final RecentlyDecoded<RecentlyDecoded.Bytes, PublishedRealmEntryPolicySetEvidence>
+      RECENT = RecentlyDecoded.ofBytes();
+  private static final RecentlyDecoded<PublishedRealmEntryPolicySetEvidence, byte[]>
+      RECENT_CANONICAL = new RecentlyDecoded<>((evidence, canonical) -> canonical.length);
+
   public static final String POLICY_DIGEST_SCHEMA = "game-design-published-realm-policy/v1";
   public static final String SET_DIGEST_SCHEMA = "game-design-published-realm-policy-set/v1";
   public static final String CARRIER_SCHEMA = "game-design-published-realm-policy-evidence/v1";
@@ -209,12 +214,16 @@ public record PublishedRealmEntryPolicySetEvidence(
 
   /** Returns a defensive copy of the exact canonical carrier bytes. */
   public byte[] canonicalBytes() {
-    return canonicalize(toJsonObject());
+    return RECENT_CANONICAL.get(this, () -> canonicalize(toJsonObject())).clone();
   }
 
   /** Strictly decodes the complete owner evidence and rejects unknown or noncanonical bytes. */
   public static PublishedRealmEntryPolicySetEvidence fromStored(byte[] stored) {
     Objects.requireNonNull(stored, "stored");
+    return RecentlyDecoded.bytes(RECENT, stored, () -> decodeStored(stored));
+  }
+
+  private static PublishedRealmEntryPolicySetEvidence decodeStored(byte[] stored) {
     try {
       String json = strictUtf8(stored);
       if (!Arrays.equals(stored, Rfc8785CanonicalJson.canonicalizeUtf8(json))) {

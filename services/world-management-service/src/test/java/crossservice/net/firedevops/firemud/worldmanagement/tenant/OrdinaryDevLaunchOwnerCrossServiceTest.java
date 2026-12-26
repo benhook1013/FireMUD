@@ -1,0 +1,1307 @@
+package net.firedevops.firemud.worldmanagement.tenant;
+
+import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.completeBinding;
+import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.controlledSource;
+import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.database;
+import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.digestService;
+import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.firstWalkArtifact;
+import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.publishWorld;
+import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.rows;
+import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.templateRead;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import integration.net.firedevops.firemud.gamesession.repository.CanonicalHumanPublicationOwnerTestFixtures;
+import io.grpc.CallOptions;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
+import io.grpc.ForwardingClientCall;
+import io.grpc.ForwardingClientCallListener;
+import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
+import io.grpc.Server;
+import io.grpc.ServerInterceptors;
+import io.grpc.ServerServiceDefinition;
+import io.grpc.Status;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
+import io.grpc.stub.ServerCalls;
+import io.grpc.stub.StreamObserver;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.opentelemetry.api.OpenTelemetry;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import net.firedevops.firemud.accountservice.service.session.AccountControlUiOriginalOrderFixture;
+import net.firedevops.firemud.accountservice.service.session.AccountOrdinaryDevLaunchProtectionRegistration;
+import net.firedevops.firemud.accountservice.service.session.AccountOriginalStartSessionAuthorizationProofFixture;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationAcquisitionClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationHistoricalReadClient;
+import net.firedevops.firemud.common.account.startsession.GrpcAccountInitialAdmissionSettlementReadClient;
+import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionAcquisitionClient;
+import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionSettlementClient;
+import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionWorldParticipationSettlementClient;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
+import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
+import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorClient;
+import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
+import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorGrpcCodec;
+import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
+import net.firedevops.firemud.common.gamedesign.StartSessionLaunchDescriptorGrpcCodec;
+import net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadGrpcCodec;
+import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationClient;
+import net.firedevops.firemud.common.gamesession.GrpcOriginalStartSessionCurrentAttemptClient;
+import net.firedevops.firemud.common.gamesession.HistoricalOriginalStartSessionOwnerEvidenceReadClient;
+import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
+import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
+import net.firedevops.firemud.common.grpc.LoggingInterceptor;
+import net.firedevops.firemud.common.grpc.MetricsInterceptor;
+import net.firedevops.firemud.common.grpc.TracingInterceptor;
+import net.firedevops.firemud.common.operator.StartSessionAuthorityEvidenceBundle;
+import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
+import net.firedevops.firemud.common.publication.PublishedRealmEntryPolicyEvidence;
+import net.firedevops.firemud.common.publication.PublishedRealmEntryPolicyReadGrpcCodec;
+import net.firedevops.firemud.common.publication.PublishedRealmEntryPolicySetEvidence;
+import net.firedevops.firemud.common.runtime.RuntimeIdentity;
+import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
+import net.firedevops.firemud.common.tenant.AuthoredWorldSourceGrpcCodec;
+import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
+import net.firedevops.firemud.common.world.GrpcWorldOriginalStartSessionActivationTerminalReadClient;
+import net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminalReadClient;
+import net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.GameDesignServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.GameDesignStartSessionLaunchDescriptorServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.GameDesignStartSessionTemplateAssociationReadServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.GetLaunchDescriptorResponse;
+import net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.ResolveFreshTenantCreationResponse;
+import net.firedevops.firemud.gamedesign.v1.ResolveLaunchDescriptorResponse;
+import net.firedevops.firemud.gamedesign.v1.TenantIdentityServiceGrpc;
+import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunchAssociationRepository;
+import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionRepository;
+import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
+import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalAdmissionPointerRepository;
+import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCatalogRepository;
+import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository;
+import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository.AttemptClaim;
+import net.firedevops.firemud.gamesession.repository.GameplayAdmissionPointerEventRepository;
+import net.firedevops.firemud.gamesession.service.CanonicalPlayerRouteReadService;
+import net.firedevops.firemud.gamesession.service.OrdinaryDevLaunchOwner;
+import net.firedevops.firemud.gamesession.service.OrdinaryDevLaunchOwnerManualFactory;
+import net.firedevops.firemud.gamesession.service.impl.OrdinaryDevLaunchReadRegistration;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
+import net.firedevops.firemud.test.TestContainerImages;
+import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionCanonicalInitialAdmissionOwnerClient;
+import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.Database;
+import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.PublishedWorld;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.Network;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import tools.jackson.databind.json.JsonMapper;
+
+/**
+ * The ordinary launch owner over the real Game Session, World and Account owners, their SQL and
+ * their private mTLS listeners. Account's held first-walk authorization issues the version 2 tuple.
+ * Game Design's answers are controlled: a mTLS server returns the evidence of one world that
+ * World's own owners froze and published here. The Account actor and Logging claim are the existing
+ * issuer fixture's, and the installation is synthetic.
+ */
+@Testcontainers(disabledWithoutDocker = true)
+@SuppressWarnings("resource")
+class OrdinaryDevLaunchOwnerCrossServiceTest {
+  private static final String NAMESPACE = OrdinaryFirstWalkLaunchRequest.NAMESPACE;
+  private static final String ACCOUNT_SERVICE = "account-service";
+  private static final String GAME_DESIGN = "game-design-service";
+  private static final String GAME_SESSION = "game-session-service";
+  private static final String WORLD_SERVICE = "world-management-service";
+  private static final long TEMPLATE_ID = 91L;
+  private static final Network NETWORK = Network.newNetwork();
+
+  @Container
+  static final PostgreSQLContainer<?> WORLD =
+      new PostgreSQLContainer<>(TestContainerImages.postgres());
+
+  @Container
+  static final PostgreSQLContainer<?> GS =
+      new PostgreSQLContainer<>(TestContainerImages.postgres());
+
+  @Container
+  static final PostgreSQLContainer<?> ACCOUNT =
+      new PostgreSQLContainer<>(TestContainerImages.postgres())
+          .withCommand("postgres", "-c", "fsync=on", "-c", "synchronous_commit=on");
+
+  @Container
+  static final GenericContainer<?> REDIS =
+      new GenericContainer<>(TestContainerImages.redis())
+          .withNetwork(NETWORK)
+          .withNetworkAliases("ordinary-launch-primary")
+          .withExposedPorts(6379)
+          .withCommand(
+              "redis-server",
+              "--bind",
+              "0.0.0.0",
+              "--protected-mode",
+              "no",
+              "--appendonly",
+              "yes",
+              "--appendfsync",
+              "always");
+
+  @Container
+  static final GenericContainer<?> REPLICA =
+      new GenericContainer<>(TestContainerImages.redis())
+          .withNetwork(NETWORK)
+          .dependsOn(REDIS)
+          .withCommand(
+              "redis-server",
+              "--bind",
+              "0.0.0.0",
+              "--protected-mode",
+              "no",
+              "--appendonly",
+              "yes",
+              "--appendfsync",
+              "always",
+              "--replicaof",
+              "ordinary-launch-primary",
+              "6379");
+
+  @TempDir Path temporary;
+
+  @Test
+  void launchReachesRunningWithTheFirstOpenPointerAndRepeatsToTheSameReceipt() throws Exception {
+    try (var launch = new Composition(temporary, new LossyChannels())) {
+      assertThatThrownBy(() -> launch.owner().continueRetained(launch.request))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("no retained launch");
+
+      var result = launch.owner().launch(launch.claim, launch.request);
+
+      launch.assertCommitted(result);
+      var before = launch.ownerRows();
+      assertThat(launch.owner().launch(launch.claim, launch.request)).isEqualTo(result);
+      launch.restartGameSession();
+      assertThat(launch.owner().continueRetained(launch.request)).isEqualTo(result);
+      assertThat(launch.owner().read(launch.request.operatorOperationId())).contains(result);
+      assertThat(launch.ownerRows()).isEqualTo(before);
+
+      var changed = launch.withRealmSlug("another-realm");
+      assertThatThrownBy(() -> launch.owner().continueRetained(changed))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("different request");
+      assertThat(launch.ownerRows()).isEqualTo(before);
+    }
+  }
+
+  /**
+   * Account's own sweep asks Game Session over its private listener. The refusal frees the
+   * creator's hold and stops the authorization that was already redeemed.
+   */
+  @Test
+  void anExpiredUnusedLaunchIsRefusedForGoodAndAFinishedOneIsSettledByItsReceipt()
+      throws Exception {
+    try (var unused = new Composition(temporary, new LossyChannels(), SHORT_ATTEMPT)) {
+      UUID operation = unused.request.operatorOperationId();
+      // Game Session's clock still finds the grant current, so Account keeps the hold.
+      assertThat(unused.sweepAccount()).isNull();
+      assertThat(count(unused.gameSession, "game_session_refused_first_walk_launch")).isZero();
+
+      assertThat(unused.sweepAccountUntilSettled()).isEqualTo("NOT_APPLIED");
+      assertThat(count(unused.gameSession, "game_session_refused_first_walk_launch")).isOne();
+      assertThatThrownBy(() -> unused.owner().launch(unused.claim, unused.request))
+          .isInstanceOf(RuntimeException.class);
+      assertThat(unused.owner().read(operation)).isEmpty();
+      assertThat(count(unused.gameSession, "game_instances")).isZero();
+      assertThat(count(unused.world, "world_instance")).isZero();
+    }
+    try (var finished = new Composition(temporary.resolve("finished"), new LossyChannels())) {
+      finished.assertCommitted(finished.owner().launch(finished.claim, finished.request));
+      assertThat(finished.sweepAccount()).isEqualTo("COMMITTED");
+    }
+  }
+
+  /**
+   * The original attempt ends while the launch is partway through World's steps. Account's sweep
+   * has World exclude the unfinished step, Game Session refuses the launch, and nothing stays held,
+   * so the creator can launch the same world again.
+   */
+  @ParameterizedTest
+  @EnumSource(StuckStep.class)
+  void aLaunchThatEndedPartwayIsRefusedForGoodAndTheWorldCanBeLaunchedAgain(StuckStep stuck)
+      throws Exception {
+    var channels = new LossyChannels();
+    try (var launch = new Composition(temporary, channels, SHORT_ATTEMPT)) {
+      if (stuck.reaches) channels.loseFirstReplyOf(stuck.method);
+      else channels.refuseCallsOf(stuck.method);
+      assertThatThrownBy(() -> launch.owner().launch(launch.claim, launch.request))
+          .isInstanceOf(RuntimeException.class);
+      assertThat(channels.interrupted).contains(stuck.method);
+      channels.restore();
+      var stopped = launch.request;
+      assertThat(
+              launch
+                  .gameSession
+                  .dsl()
+                  .fetchSingle(
+                      "SELECT activation_input_bytes IS NOT NULL"
+                          + " FROM game_session_ordinary_first_walk_launch")
+                  .get(0, Boolean.class))
+          .isEqualTo(stuck.activationRetained);
+
+      assertThat(launch.sweepAccount()).as("the attempt is still live").isNull();
+      assertThat(count(launch.gameSession, "game_session_refused_first_walk_launch")).isZero();
+
+      assertThat(launch.sweepAccountUntilSettled()).isEqualTo("NOT_APPLIED");
+      launch.assertNothingProtected();
+      assertThat(launch.activeWorldInstances()).isZero();
+      launch.restartGameSession();
+      assertThatThrownBy(() -> launch.owner().continueRetained(stopped))
+          .isInstanceOf(RuntimeException.class);
+      assertThat(launch.activeWorldInstances()).isZero();
+      assertThat(count(launch.gameSession, "gameplay_admission_pointer")).isZero();
+
+      launch.authorizeAgain();
+      var result = launch.owner().launch(launch.claim, launch.request);
+      assertThat(result.operatorOperationId()).isNotEqualTo(stopped.operatorOperationId());
+      assertThat(launch.activeWorldInstances()).isEqualTo(1L);
+      assertThat(launch.currentTarget().canonicalGameInstanceId())
+          .isEqualTo(result.gameInstanceId());
+      launch.assertNothingProtected();
+      assertThat(launch.sweepAccount()).isEqualTo("COMMITTED");
+    }
+  }
+
+  /**
+   * World's ACTIVE instance outlives the original attempt. Nobody may then call the launch not
+   * applied, so the creator's hold stays.
+   */
+  @Test
+  void aLaunchWhoseWorldIsActiveIsNeverRefused() throws Exception {
+    var channels = new LossyChannels();
+    try (var launch = new Composition(temporary, channels, SHORT_ATTEMPT)) {
+      channels.loseFirstReplyOf("ActivateOriginalStartSessionProtected");
+      assertThatThrownBy(() -> launch.owner().launch(launch.claim, launch.request))
+          .isInstanceOf(RuntimeException.class);
+      channels.restore();
+      assertThat(launch.activeWorldInstances()).isEqualTo(1L);
+
+      Thread.sleep(SHORT_ATTEMPT);
+      assertThat(launch.sweepAccount()).isNull();
+      launch.assertNothingProtected();
+      assertThat(count(launch.gameSession, "game_session_refused_first_walk_launch")).isZero();
+      assertThat(launch.activeWorldInstances()).isEqualTo(1L);
+      assertThatThrownBy(() -> launch.owner().continueRetained(launch.request))
+          .isInstanceOf(RuntimeException.class);
+    }
+  }
+
+  private static final Duration SHORT_ATTEMPT = Duration.ofSeconds(45);
+
+  private enum StuckStep {
+    PARTICIPATION_TAKEN_BUT_WORLD_NEVER_PREPARED(
+        "AcquireStartSessionWorldParticipation", true, false),
+    WORLD_PREPARED_BUT_ACTIVATION_NEVER_RETAINED("PrepareCanonicalWorldInstance", true, false),
+    ACTIVATION_RETAINED_BUT_NEVER_PROTECTED(
+        "AcquireOriginalStartSessionActivationProtection", false, true),
+    ACTIVATION_PROTECTED_BUT_WORLD_NEVER_FINISHED(
+        "AcquireOriginalStartSessionActivationProtection", true, true);
+
+    private final String method;
+    private final boolean reaches;
+    private final boolean activationRetained;
+
+    StuckStep(String method, boolean reaches, boolean activationRetained) {
+      this.method = method;
+      this.reaches = reaches;
+      this.activationRetained = activationRetained;
+    }
+  }
+
+  /** Every call of the launch loses its first reply after the other owner finished it. */
+  @Test
+  void launchResumesAfterALostReplyAtEveryRemoteStepAndAcrossRestarts() throws Exception {
+    var channels = new LossyChannels();
+    try (var launch = new Composition(temporary, channels)) {
+      channels.loseFirstReplies();
+      OrdinaryFirstWalkLaunchResult result = null;
+      boolean restarted = false;
+      for (int attempt = 0; result == null; attempt++) {
+        assertThat(attempt).as("lost %s", channels.lost).isLessThan(60);
+        int lostBefore = channels.lost.size();
+        try {
+          result =
+              restarted
+                  ? launch.owner().continueRetained(launch.request)
+                  : launch.owner().launch(launch.claim, launch.request);
+        } catch (RuntimeException interrupted) {
+          // A run may only stop because a reply was lost during it.
+          if (channels.lost.size() == lostBefore) throw interrupted;
+          if (launch.templatePinned()) {
+            launch.restartGameSession();
+            restarted = true;
+          }
+        }
+      }
+
+      assertThat(restarted).isTrue();
+      assertThat(channels.lost).containsAll(REMOTE_STEPS);
+      launch.assertCommitted(result);
+      assertThat(launch.owner().continueRetained(launch.request)).isEqualTo(result);
+    }
+  }
+
+  /**
+   * Restarting before the template pin leaves only the live claim able to continue, and without the
+   * current World registration no instance starts, activates or opens.
+   */
+  @Test
+  void launchRefusesALostClaimAndAMissingRegistrationWithoutOpeningAnything() throws Exception {
+    var channels = new LossyChannels();
+    try (var launch = new Composition(temporary, channels)) {
+      channels.loseFirstReplyOf("ReadStartSessionTemplateAssociation");
+      assertThatThrownBy(() -> launch.owner().launch(launch.claim, launch.request))
+          .hasMessageContaining("reply lost");
+      launch.restartGameSession();
+      assertThatThrownBy(() -> launch.owner().continueRetained(launch.request))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("reconciliation only");
+
+      launch.revokeRegistration();
+      assertThatThrownBy(() -> launch.owner().launch(launch.claim, launch.request))
+          .isInstanceOf(RuntimeException.class);
+      assertThat(count(launch.gameSession, "game_instances")).isZero();
+      assertThat(count(launch.world, "world_instance")).isZero();
+
+      launch.world.firstWalk().register(firstWalkArtifact(UUID.randomUUID()));
+      channels.loseFirstReplyOf("PrepareCanonicalWorldInstance");
+      // The JVM's first preparation can also outlast its own five-second deadline on a busy
+      // machine. Either way Game Session does not know the outcome.
+      assertThatThrownBy(() -> launch.owner().launch(launch.claim, launch.request))
+          .hasMessageMatching("(?s).*(reply lost|DEADLINE_EXCEEDED).*");
+      launch.revokeRegistration();
+      assertThatThrownBy(() -> launch.owner().continueRetained(launch.request))
+          .isInstanceOf(RuntimeException.class);
+      // The lost preparation may never have reached World, so there may be no row at all.
+      assertThat(launch.activeWorldInstances()).isZero();
+      assertThat(count(launch.gameSession, "gameplay_admission_pointer")).isZero();
+
+      launch.world.firstWalk().register(firstWalkArtifact(UUID.randomUUID()));
+      launch.assertCommitted(launch.owner().continueRetained(launch.request));
+    }
+  }
+
+  private static long count(Database database, String table) {
+    return database.dsl().fetchSingle("SELECT count(*) FROM " + table).get(0, Long.class);
+  }
+
+  private static final Set<String> REMOTE_STEPS =
+      Set.of(
+          "ResolveAuthoredWorldSource",
+          "ResolveFreshTenantCreation",
+          "ListPublishedRealmEntryPolicies",
+          "ReadStartSessionTemplateAssociation",
+          "ResolveStartSessionLaunchDescriptor",
+          "ResolveLaunchDescriptor",
+          "GetLaunchDescriptor",
+          "GetCompleteLaunchBinding",
+          "ReadCurrentFirstWalkIssuerCohort",
+          "PrepareCanonicalWorldInstance",
+          "ActivateOriginalStartSessionProtected",
+          "AcquireCanonicalInitialAdmissionHold",
+          "SettleCanonicalInitialAdmissionHold",
+          "AcquireStartSessionAdmissionProtection",
+          "SettleOriginalStartSessionAdmissionProtection",
+          "AcquireStartSessionWorldParticipation",
+          "SettleOriginalStartSessionWorldParticipation",
+          "AcquireOriginalStartSessionActivationProtection",
+          "SettleOriginalStartSessionActivationProtection");
+
+  /** The owners, their listeners and one published world with its redeemed StartSession. */
+  private static final class Composition implements AutoCloseable {
+    private final Deque<AutoCloseable> opened = new ArrayDeque<>();
+    private final Path directory;
+    private final LossyChannels channels;
+    private final LoopbackMtlsTestPki.Pki pki;
+    private final Database world;
+    private final Database gameSession;
+    private final AccountControlUiOriginalOrderFixture account;
+    private final AccountOriginalStartSessionAuthorizationProofFixture issuer;
+    private final Duration attemptLifetime;
+    private OrdinaryFirstWalkLaunchRequest request;
+    private AttemptClaim claim;
+    private final OrdinaryDevLaunchOwnerManualFactory.Endpoints endpoints;
+    private final ServiceEndpointsProperties gameSessionReads = new ServiceEndpointsProperties();
+    private AccountOrdinaryDevLaunchProtectionRegistration.OwnerClients accountClients;
+    private OrdinaryDevLaunchOwnerManualFactory.Components launch;
+
+    private Composition(Path directory, LossyChannels channels) throws Exception {
+      this(directory, channels, Duration.ofMinutes(5));
+    }
+
+    /** {@code attemptLifetime} bounds Account's authorization and Game Session's original lease. */
+    private Composition(Path directory, LossyChannels channels, Duration attemptLifetime)
+        throws Exception {
+      this.attemptLifetime = attemptLifetime;
+      this.directory = directory;
+      this.channels = channels;
+      try {
+        pki =
+            LoopbackMtlsTestPki.createInProcess(
+                "Ordinary launch test CA",
+                List.of(ACCOUNT_SERVICE, GAME_DESIGN, GAME_SESSION, WORLD_SERVICE).stream()
+                    .flatMap(service ->
+                        List.of(
+                            new IdentitySpec(service + "-server", uri(service), true),
+                            new IdentitySpec(service + "-client", uri(service), false))
+                            .stream())
+                    .toArray(IdentitySpec[]::new));
+        var tenant = UUID.randomUUID();
+        var source = controlledSource("ordinary-launch", tenant);
+        var creation = CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(source);
+        account =
+            open(
+                new AccountControlUiOriginalOrderFixture(
+                    ACCOUNT.getJdbcUrl(),
+                    ACCOUNT.getUsername(),
+                    ACCOUNT.getPassword(),
+                    REDIS.getHost(),
+                    REDIS.getMappedPort(6379),
+                    directory.resolve("account"),
+                    creation,
+                    true));
+        world = open(database(WORLD, WORLD_SERVICE, true, true));
+        gameSession = open(database(GS, GAME_SESSION, true));
+        issuer =
+            new AccountOriginalStartSessionAuthorizationProofFixture(
+                account, directory.resolve("issuer"), NAMESPACE, attemptLifetime);
+        var published = publishWorld(world, issuer.creatorAccountId(), source, "PRESEEDED_ONLY");
+        var set = published.publishedSet();
+        request =
+            new OrdinaryFirstWalkLaunchRequest(
+                UUID.randomUUID(),
+                tenant,
+                issuer.creatorAccountId(),
+                published.version().canonicalVersionId(),
+                TEMPLATE_ID,
+                source.operationId(),
+                published.intake().intakeRequestId(),
+                creation.creationRequestId(),
+                creation.requestDigest(),
+                source.worldSlug(),
+                source.worldSlug(),
+                set.publishWorkflowId(),
+                set.publishedReleaseBundleDigest());
+        var attempts = attempts();
+        claim = redeem(attempts);
+
+        var gameDesign = new ServiceEndpointsProperties();
+        var accountProtections = new ServiceEndpointsProperties();
+        var accountAuthority = new ServiceEndpointsProperties();
+        var worldRuntime = new ServiceEndpointsProperties();
+        var worldRegistration = new ServiceEndpointsProperties();
+        endpoints =
+            new OrdinaryDevLaunchOwnerManualFactory.Endpoints(
+                gameDesign, worldRuntime, worldRegistration, accountProtections, accountAuthority);
+        int worldPort = freePort();
+        worldRuntime.setWorldManagementService("localhost:" + worldPort);
+
+        gameDesign.setGameDesignService(
+            "localhost:"
+                + start(
+                        server(
+                            GAME_DESIGN,
+                            0,
+                            new ControlledGameDesign(published, creation).services()))
+                    .getPort());
+        accountAuthority.setAccountService(
+            "localhost:"
+                + start(server(ACCOUNT_SERVICE, 0, List.of(issuer.grpcService().bindService())))
+                    .getPort());
+        gameSessionReads.setGameSessionService(
+            "localhost:"
+                + start(
+                        OrdinaryDevLaunchReadRegistration.createUnstarted(
+                            true,
+                            NAMESPACE,
+                            "127.0.0.1:" + freePort(),
+                            pki.keyManagerFactory(pki.identity(GAME_SESSION + "-server")),
+                            pki.trustManagerFactory(),
+                            logging(GAME_SESSION),
+                            metrics(),
+                            tracing(),
+                            gameSession.dsl(),
+                            gameSession.manager(),
+                            attempts))
+                    .getPort());
+        accountClients = accountClients(gameSessionReads, worldRuntime);
+        accountProtections.setAccountService(
+            "localhost:"
+                + start(
+                        issuer.launchProtectionServer(
+                            "127.0.0.1:" + freePort(),
+                            pki.keyManagerFactory(pki.identity(ACCOUNT_SERVICE + "-server")),
+                            pki.trustManagerFactory(),
+                            logging(ACCOUNT_SERVICE),
+                            metrics(),
+                            tracing(),
+                            accountClients))
+                    .getPort());
+        var lifecycle =
+            new WorldCanonicalInstanceLifecycleReadRepository(
+                world.dsl(),
+                world.manager(),
+                new WorldCanonicalInstanceAssociationRepository(
+                    world.dsl(),
+                    new WorldCompleteLaunchBindingRepository(world.dsl()),
+                    new WorldAuthoredSourceIntakeRepository(world.dsl()),
+                    new WorldAuthoredVersionIdentityRepository(world.dsl())));
+        worldRegistration.setWorldManagementService(
+            "localhost:"
+                + start(
+                        WorldFirstWalkReadRpcRegistration.createUnstarted(
+                            true,
+                            NAMESPACE,
+                            "127.0.0.1:" + freePort(),
+                            pki.keyManagerFactory(pki.identity(WORLD_SERVICE + "-server")),
+                            pki.trustManagerFactory(),
+                            logging(WORLD_SERVICE),
+                            metrics(),
+                            tracing(),
+                            lifecycle,
+                            world.firstWalk()))
+                    .getPort());
+        start(
+            worldLaunchServer(
+                "127.0.0.1:" + worldPort, gameDesign, gameSessionReads, accountProtections));
+        restartGameSession();
+      } catch (Exception | Error failure) {
+        close();
+        throw failure;
+      }
+    }
+
+    private String sweepAccount() throws Exception {
+      var channel =
+          new GrpcChannelFactory()
+              .buildChannelWithoutRetries(
+                  gameSessionReads.getGameSessionService(), 6565, client(ACCOUNT_SERVICE), true);
+      try {
+        return issuer.sweepExpiredLaunch(request.operatorOperationId(), channel, accountClients);
+      } finally {
+        channel.shutdownNow();
+      }
+    }
+
+    private String sweepAccountUntilSettled() throws Exception {
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+      String outcome = null;
+      while (outcome == null && System.nanoTime() < deadline) {
+        Thread.sleep(1_000L);
+        outcome = sweepAccount();
+      }
+      return outcome;
+    }
+
+    /** The creator asks for the same published world again, under a new operation. */
+    private void authorizeAgain() {
+      request =
+          new OrdinaryFirstWalkLaunchRequest(
+              UUID.randomUUID(),
+              request.canonicalTenantId(),
+              request.creatorAccountId(),
+              request.canonicalVersionId(),
+              request.gameTemplateId(),
+              request.sourceOperationId(),
+              request.worldIntakeRequestId(),
+              request.tenantCreationRequestId(),
+              request.tenantCreationRequestDigest(),
+              request.worldSlug(),
+              request.realmSlug(),
+              request.publishWorkflowId(),
+              request.publishedReleaseDigest());
+      claim = redeem(attempts());
+    }
+
+    private long activeWorldInstances() {
+      return world
+          .dsl()
+          .fetchSingle("SELECT count(*) FROM world_instance WHERE status = 'ACTIVE'")
+          .get(0, Long.class);
+    }
+
+    private void assertNothingProtected() {
+      for (var kind :
+          List.of("world_participation", "activation_protection", "admission_protection")) {
+        var parent = "account_start_session_" + kind;
+        assertThat(issuer.sourceDsl().fetchCount(org.jooq.impl.DSL.table(parent + "s")))
+            .as(kind)
+            .isEqualTo(
+                issuer.sourceDsl().fetchCount(org.jooq.impl.DSL.table(parent + "_settlements")));
+      }
+    }
+
+    private OrdinaryDevLaunchOwner owner() {
+      return launch.owner();
+    }
+
+    /** Replaces every Game Session object of the launch, as a new process would. */
+    private void restartGameSession() throws Exception {
+      if (launch != null) launch.close();
+      launch =
+          OrdinaryDevLaunchOwnerManualFactory.create(
+              true,
+              NAMESPACE,
+              gameSession.dsl(),
+              gameSession.manager(),
+              attempts(),
+              endpoints,
+              client(GAME_SESSION),
+              channels);
+    }
+
+    /** Game Session's own current route, read the way the first walk's LOGIN and PLAY read it. */
+    private CanonicalPlayableTarget currentTarget() {
+      var catalogs =
+          new GameSessionCanonicalRealmCatalogRepository(
+              gameSession.dsl(), gameSession.manager(), NAMESPACE);
+      var admissions =
+          new CanonicalInitialAdmissionRepository(
+              gameSession.dsl(),
+              catalogs,
+              new GameSessionCanonicalAdmissionPointerRepository(
+                  gameSession.dsl(),
+                  catalogs,
+                  new GameplayAdmissionPointerEventRepository(gameSession.dsl())));
+      return new CanonicalPlayerRouteReadService(
+              NAMESPACE,
+              catalogs,
+              admissions,
+              new CanonicalGameInstanceLaunchAssociationRepository(gameSession.dsl(), NAMESPACE))
+          .readCurrentTarget(request.canonicalTenantId());
+    }
+
+    private GameSessionStartSessionOperatorAttemptRepository attempts() {
+      return new GameSessionStartSessionOperatorAttemptRepository(
+          gameSession.dsl(), attemptLifetime);
+    }
+
+    private AttemptClaim redeem(GameSessionStartSessionOperatorAttemptRepository attempts) {
+      var reserved = new AtomicReference<AttemptClaim>();
+      var redeemed =
+          issuer.issueAndRedeemFirstWalkLaunch(
+              request,
+              new AccountOriginalStartSessionAuthorizationProofFixture.OwnerAttemptLifecycle() {
+                @Override
+                public AccountOriginalStartSessionAuthorizationProofFixture.OwnerClaim reserve(
+                    StartSessionPostAuthorizationExecutionTuple tuple) {
+                  var retained =
+                      Objects.requireNonNull(
+                              gameSession.write().execute(status -> attempts.reserve(tuple)))
+                          .claim()
+                          .orElseThrow();
+                  reserved.set(retained);
+                  return new AccountOriginalStartSessionAuthorizationProofFixture.OwnerClaim(
+                      retained.ownerAttemptId(), retained.ownerMutationId(), retained.ownerFence());
+                }
+
+                @Override
+                public void attachAccountRedemptionProjection(
+                    AccountOriginalStartSessionAuthorizationProofFixture.OwnerClaim owner,
+                    StartSessionPostAuthorizationExecutionTuple tuple) {
+                  gameSession
+                      .write()
+                      .executeWithoutResult(status ->
+                          attempts.attachAccountRedemptionProjection(
+                              reserved.get(),
+                              new GameSessionStartSessionOperatorAttemptRepository
+                                  .AccountRedemptionProjection(
+                                  tuple.authorizationReferenceFingerprint(),
+                                  tuple.authorityEvidenceBundleBytes(),
+                                  StartSessionAuthorityEvidenceBundle.decode(
+                                          tuple.authorityEvidenceBundleBytes())
+                                      .issuanceOperationId(),
+                                  Long.parseLong(tuple.issuanceFence()),
+                                  tuple.canonicalBytes())));
+                }
+              });
+      // World, Account and Game Session below all accept exactly this first-walk launch version.
+      assertThat(redeemed.canonicalJson())
+          .contains("\"tupleSchemaVersion\":\"2\"")
+          .contains(uri(GAME_SESSION));
+      return reserved.get();
+    }
+
+    private AccountOrdinaryDevLaunchProtectionRegistration.OwnerClients accountClients(
+        ServiceEndpointsProperties gameSessionReads, ServiceEndpointsProperties worldRuntime)
+        throws Exception {
+      var tls = client(ACCOUNT_SERVICE);
+      var launches =
+          open(
+              new CanonicalGameInstanceLaunchAssociationClient(
+                  gameSessionReads, tls, channels, NAMESPACE));
+      launches.init();
+      var attempt =
+          open(
+              new GrpcOriginalStartSessionCurrentAttemptClient(
+                  gameSessionReads, tls, channels, NAMESPACE));
+      attempt.init();
+      var admissions =
+          open(
+              new GrpcAccountInitialAdmissionSettlementReadClient(
+                  gameSessionReads, tls, channels, NAMESPACE));
+      admissions.init();
+      var preparations =
+          open(
+              new WorldStartSessionExecutionTerminalReadClient(
+                  worldRuntime, tls, channels, NAMESPACE));
+      preparations.init();
+      var activations =
+          open(
+              new GrpcWorldOriginalStartSessionActivationTerminalReadClient(
+                  worldRuntime, tls, channels, NAMESPACE));
+      activations.init();
+      return new AccountOrdinaryDevLaunchProtectionRegistration.OwnerClients(
+          launches, attempt, admissions, preparations, activations);
+    }
+
+    private Server worldLaunchServer(
+        String address,
+        ServiceEndpointsProperties gameDesign,
+        ServiceEndpointsProperties gameSessionReads,
+        ServiceEndpointsProperties accountProtections)
+        throws Exception {
+      var tls = client(WORLD_SERVICE);
+      var sources = open(new AuthoredWorldSourceClient(gameDesign, tls, channels, NAMESPACE));
+      sources.init();
+      var versions =
+          open(new AuthoredWorldVersionStateClient(gameDesign, tls, channels, NAMESPACE));
+      versions.init();
+      var descriptors =
+          open(new AuthoredWorldLaunchDescriptorClient(gameDesign, tls, channels, NAMESPACE));
+      descriptors.init();
+      var launches =
+          open(
+              new CanonicalGameInstanceLaunchAssociationClient(
+                  gameSessionReads, tls, channels, NAMESPACE));
+      launches.init();
+      var history =
+          open(
+              new HistoricalOriginalStartSessionOwnerEvidenceReadClient(
+                  gameSessionReads, tls, channels, NAMESPACE));
+      history.init();
+      var admissions =
+          open(
+              new GrpcGameSessionCanonicalInitialAdmissionOwnerClient(
+                  gameSessionReads, tls, channels, NAMESPACE));
+      admissions.init();
+      var participation =
+          open(
+              new AccountStartSessionWorldParticipationAcquisitionClient(
+                  accountProtections, tls, channels, NAMESPACE));
+      participation.init();
+      var participationHistory =
+          open(
+              new AccountStartSessionWorldParticipationHistoricalReadClient(
+                  accountProtections, tls, channels, NAMESPACE));
+      participationHistory.init();
+      var participationSettlement =
+          open(
+              new GrpcAccountStartSessionWorldParticipationSettlementClient(
+                  accountProtections, tls, channels, NAMESPACE));
+      participationSettlement.init();
+      var activation =
+          open(
+              new GrpcAccountStartSessionActivationProtectionAcquisitionClient(
+                  accountProtections, tls, channels, NAMESPACE));
+      activation.init();
+      var activationSettlement =
+          open(
+              new GrpcAccountStartSessionActivationProtectionSettlementClient(
+                  accountProtections, tls, channels, NAMESPACE));
+      activationSettlement.init();
+      return OrdinaryDevWorldLaunchRegistration.createUnstarted(
+          true,
+          NAMESPACE,
+          address,
+          pki.keyManagerFactory(pki.identity(WORLD_SERVICE + "-server")),
+          pki.trustManagerFactory(),
+          logging(WORLD_SERVICE),
+          metrics(),
+          tracing(),
+          world.dsl(),
+          world.manager(),
+          Duration.ofSeconds(10),
+          new WorldCanonicalFrozenTopologyRepository(
+              world.dsl(),
+              new WorldAuthoredGraphSnapshotRepository(world.dsl()),
+              new WorldDraftTopologyCommitRepository(
+                  world.dsl(),
+                  new WorldDesignPublicationFenceRepository(
+                      world.dsl(), new WorldAuthoredSourceIntakeRepository(world.dsl())),
+                  JsonMapper.builder().build()),
+              digestService(world.dsl())),
+          world.firstWalk(),
+          new WorldAuthoredRuntimeManualFactory.OwnerClients(
+              sources,
+              versions,
+              descriptors,
+              launches,
+              participation,
+              participationHistory,
+              history,
+              activation,
+              admissions),
+          participationSettlement,
+          activationSettlement);
+    }
+
+    private void revokeRegistration() {
+      var current = world.firstWalk().current().identity();
+      world.firstWalk().revoke(current.revision(), current.digest());
+    }
+
+    private boolean templatePinned() {
+      return count(gameSession, "game_session_start_session_template_association_pin") == 1L;
+    }
+
+    private OrdinaryFirstWalkLaunchRequest withRealmSlug(String realmSlug) {
+      return new OrdinaryFirstWalkLaunchRequest(
+          request.operatorOperationId(),
+          request.canonicalTenantId(),
+          request.creatorAccountId(),
+          request.canonicalVersionId(),
+          request.gameTemplateId(),
+          request.sourceOperationId(),
+          request.worldIntakeRequestId(),
+          request.tenantCreationRequestId(),
+          request.tenantCreationRequestDigest(),
+          request.worldSlug(),
+          realmSlug,
+          request.publishWorkflowId(),
+          request.publishedReleaseDigest());
+    }
+
+    /** One instance in each owner, the first OPEN pointer, and nothing left protected. */
+    private void assertCommitted(OrdinaryFirstWalkLaunchResult result) {
+      assertThat(result.operatorOperationId()).isEqualTo(request.operatorOperationId());
+      assertThat(result.requestDigest()).isEqualTo(request.digest());
+      assertThat(result.pointerVersion()).isEqualTo(1L);
+      var instance =
+          gameSession.dsl().fetchSingle("SELECT game_instance_uuid,status FROM game_instances");
+      assertThat(instance.get("game_instance_uuid", UUID.class)).isEqualTo(result.gameInstanceId());
+      assertThat(instance.get("status", String.class)).isEqualTo("RUNNING");
+      // Its region executors run a source-bound instance, never the numeric tick.
+      assertThat(new GameInstanceRepository(gameSession.dsl()).findRunningForNumericTick())
+          .isEmpty();
+      var pointer =
+          gameSession
+              .dsl()
+              .fetchSingle(
+                  "SELECT admission_state,pointer_version FROM gameplay_admission_pointer");
+      assertThat(pointer.get("admission_state", String.class)).isEqualTo("OPEN");
+      assertThat(pointer.get("pointer_version", Long.class)).isEqualTo(1L);
+      assertThat(world.dsl().fetchSingle("SELECT status FROM world_instance").get(0, String.class))
+          .isEqualTo("ACTIVE");
+      assertThat(count(world, "initial_admission_bind_hold")).isEqualTo(1L);
+      for (var table :
+          List.of(
+              "account_start_session_world_participation_settlements",
+              "account_start_session_activation_protection_settlements",
+              "account_start_session_admission_protection_settlements")) {
+        assertThat(issuer.sourceDsl().fetchCount(org.jooq.impl.DSL.table(table)))
+            .as(table)
+            .isEqualTo(1);
+      }
+    }
+
+    private Map<String, List<String>> ownerRows() {
+      var result =
+          new java.util.TreeMap<>(
+              rows(
+                  gameSession.dsl(),
+                  "game_instances",
+                  "gameplay_admission_pointer",
+                  "gameplay_admission_pointer_event",
+                  "game_session_canonical_instance_launch",
+                  "game_session_ordinary_first_walk_launch"));
+      result.putAll(rows(world.dsl(), "world_instance", "initial_admission_bind_hold"));
+      return result;
+    }
+
+    private CommonGrpcClientProperties client(String service) throws Exception {
+      return pki.clientProperties(directory, pki.identity(service + "-client"));
+    }
+
+    private Server server(String service, int port, List<ServerServiceDefinition> services)
+        throws Exception {
+      var identity = pki.identity(service + "-server");
+      var builder =
+          NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", port))
+              .sslContext(
+                  GrpcSslContexts.configure(
+                          SslContextBuilder.forServer(
+                              identity.privateKey(), identity.certificate()))
+                      .trustManager(pki.caCertificate())
+                      .clientAuth(ClientAuth.REQUIRE)
+                      .build());
+      for (var definition : services) {
+        builder.addService(
+            ServerInterceptors.intercept(definition, new GrpcPeerIdentityInterceptor()));
+      }
+      return builder.build();
+    }
+
+    private Server start(Server server) throws Exception {
+      server.start();
+      opened.push(() -> {
+        server.shutdownNow();
+        assertThat(server.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+      });
+      return server;
+    }
+
+    private <T extends AutoCloseable> T open(T resource) {
+      opened.push(resource);
+      return resource;
+    }
+
+    @Override
+    public void close() throws Exception {
+      if (launch != null) launch.close();
+      Exception failure = null;
+      while (!opened.isEmpty()) {
+        try {
+          opened.pop().close();
+        } catch (Exception closeFailure) {
+          if (failure == null) failure = closeFailure;
+          else failure.addSuppressed(closeFailure);
+        }
+      }
+      if (failure != null) throw failure;
+    }
+
+    private static int freePort() throws Exception {
+      try (var socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+        return socket.getLocalPort();
+      }
+    }
+
+    private static String uri(String service) {
+      return "spiffe://firemud/ns/" + NAMESPACE + "/sa/" + service;
+    }
+
+    private static LoggingInterceptor logging(String service) {
+      return new LoggingInterceptor(
+          new RuntimeIdentity(
+              service, "fixture", "localhost", Instant.EPOCH, "test", "test", "test"));
+    }
+
+    private static MetricsInterceptor metrics() {
+      return new MetricsInterceptor(new SimpleMeterRegistry());
+    }
+
+    private static TracingInterceptor tracing() {
+      return new TracingInterceptor(OpenTelemetry.noop().getTracer("ordinary-launch-test"));
+    }
+  }
+
+  /** Controlled Game Design answers for one published world, over its real wire contracts. */
+  private record ControlledGameDesign(PublishedWorld world, FreshTenantCreationEvidence creation) {
+    private List<ServerServiceDefinition> services() {
+      return List.of(
+          ServerServiceDefinition.builder(AuthoredWorldSourceReadServiceGrpc.SERVICE_NAME)
+              .addMethod(
+                  AuthoredWorldSourceReadServiceGrpc.getResolveAuthoredWorldSourceMethod(),
+                  answer(wire ->
+                      AuthoredWorldSourceGrpcCodec.toReadResponse(
+                          AuthoredWorldSourceGrpcCodec.fromReadRequest(NAMESPACE, wire),
+                          world.source())))
+              .build(),
+          ServerServiceDefinition.builder(
+                  io.grpc.ServiceDescriptor.newBuilder(TenantIdentityServiceGrpc.SERVICE_NAME)
+                      .addMethod(TenantIdentityServiceGrpc.getResolveFreshTenantCreationMethod())
+                      .build())
+              .addMethod(
+                  TenantIdentityServiceGrpc.getResolveFreshTenantCreationMethod(),
+                  answer(wire ->
+                      ResolveFreshTenantCreationResponse.newBuilder()
+                          .setSchemaVersion(creation.schemaVersion())
+                          .setTargetNamespace(creation.targetNamespace())
+                          .setCreationRequestId(creation.creationRequestId().toString())
+                          .setOperationId(creation.operationId().toString())
+                          .setRequestDigest(creation.requestDigest())
+                          .setCanonicalTenantId(creation.canonicalTenantId().toString())
+                          .setSourceGameRowId(creation.sourceGameRowId())
+                          .setSourceGameTenantKey(creation.sourceGameTenantKey())
+                          .setProvenanceKind(creation.provenanceKind())
+                          .setEvidenceDigest(creation.evidenceDigest())
+                          .build()))
+              .build(),
+          ServerServiceDefinition.builder(PublishedRealmEntryPolicyServiceGrpc.SERVICE_NAME)
+              .addMethod(
+                  PublishedRealmEntryPolicyServiceGrpc.getListPublishedRealmEntryPoliciesMethod(),
+                  answer(wire ->
+                      PublishedRealmEntryPolicyReadGrpcCodec.toResponse(
+                          PublishedRealmEntryPolicyReadGrpcCodec.fromRequest(wire), policies())))
+              .build(),
+          ServerServiceDefinition.builder(
+                  GameDesignStartSessionTemplateAssociationReadServiceGrpc.SERVICE_NAME)
+              .addMethod(
+                  GameDesignStartSessionTemplateAssociationReadServiceGrpc
+                      .getReadStartSessionTemplateAssociationMethod(),
+                  answer(wire -> {
+                    var read = StartSessionTemplateAssociationReadGrpcCodec.fromRequest(wire);
+                    return StartSessionTemplateAssociationReadGrpcCodec.toResponse(
+                        templateRead(
+                            read,
+                            world.source(),
+                            world.publishedSet(),
+                            world.intake(),
+                            descriptor(descriptorRequest(read.decodedTuple()))));
+                  }))
+              .build(),
+          ServerServiceDefinition.builder(
+                  GameDesignStartSessionLaunchDescriptorServiceGrpc.SERVICE_NAME)
+              .addMethod(
+                  GameDesignStartSessionLaunchDescriptorServiceGrpc
+                      .getResolveStartSessionLaunchDescriptorMethod(),
+                  answer(wire -> {
+                    var read = StartSessionLaunchDescriptorGrpcCodec.fromRequest(wire);
+                    var descriptor = descriptor(descriptorRequest(read.decodedTuple()));
+                    return StartSessionLaunchDescriptorGrpcCodec.toDescriptorResponse(
+                        read,
+                        templateRead(
+                            read, world.source(), world.publishedSet(), world.intake(), descriptor),
+                        descriptor);
+                  }))
+              .build(),
+          ServerServiceDefinition.builder(GameDesignServiceGrpc.SERVICE_NAME)
+              .addMethod(
+                  GameDesignServiceGrpc.getResolveLaunchDescriptorMethod(),
+                  answer(wire -> {
+                    // Game Design keeps one descriptor per control-plane request.
+                    var expected = descriptorRequest(wire.getControlPlaneRequestId());
+                    if (!AuthoredWorldLaunchDescriptorGrpcCodec.toResolveRequest(expected)
+                        .equals(wire)) {
+                      throw new IllegalArgumentException("Descriptor request differs");
+                    }
+                    return ResolveLaunchDescriptorResponse.newBuilder()
+                        .setLaunchDescriptor(
+                            AuthoredWorldLaunchDescriptorGrpcCodec.toLaunchDescriptorMessage(
+                                descriptor(expected)))
+                        .build();
+                  }))
+              .addMethod(
+                  GameDesignServiceGrpc.getGetLaunchDescriptorMethod(),
+                  answer(wire ->
+                      GetLaunchDescriptorResponse.newBuilder()
+                          .setRequestId(wire.getRequestId())
+                          .setLaunchDescriptor(
+                              AuthoredWorldLaunchDescriptorGrpcCodec.toLaunchDescriptorMessage(
+                                  descriptor(descriptorRequest(wire.getControlPlaneRequestId()))))
+                          .build()))
+              .addMethod(
+                  GameDesignServiceGrpc.getGetCompleteLaunchBindingMethod(),
+                  answer(wire ->
+                      AuthoredWorldLaunchDescriptorGrpcCodec.toCompleteResponse(
+                          wire,
+                          completeBinding(
+                              descriptor(descriptorRequest(wire.getControlPlaneRequestId())),
+                              world.publishedSet()))))
+              .build());
+    }
+
+    private AuthoredWorldLaunchDescriptorEvidence.Request descriptorRequest(
+        StartSessionPostAuthorizationExecutionTuple tuple) {
+      return descriptorRequest(tuple.controlPlaneRequestId());
+    }
+
+    /** What Game Design's StartSession descriptor producer records for a launch. */
+    private AuthoredWorldLaunchDescriptorEvidence.Request descriptorRequest(
+        String controlPlaneRequestId) {
+      return new AuthoredWorldLaunchDescriptorEvidence.Request(
+          NAMESPACE,
+          controlPlaneRequestId,
+          world.source().canonicalTenantId(),
+          world.source().worldSlug(),
+          world.source().operationId(),
+          world.source().evidenceDigest(),
+          TEMPLATE_ID,
+          false,
+          null,
+          false,
+          null,
+          false,
+          null,
+          true,
+          "{}");
+    }
+
+    private AuthoredWorldLaunchDescriptorEvidence descriptor(
+        AuthoredWorldLaunchDescriptorEvidence.Request request) {
+      return AuthoredWorldLaunchDescriptorEvidence.create(
+          request,
+          "controlled-ordinary-descriptor",
+          world.version().gameDesignVersionId(),
+          false,
+          null,
+          "{}",
+          "controlled-generation-free",
+          world.publishedSet().publicationVersionStateEpoch(),
+          92L,
+          world.publishedSet().publishedReleaseBundleRef(),
+          false,
+          null);
+    }
+
+    private PublishedRealmEntryPolicySetEvidence policies() {
+      var set = world.publishedSet();
+      return new PublishedRealmEntryPolicySetEvidence(
+          set.target(),
+          set.versionNumber(),
+          set.sourceCommitId(),
+          set.sourceEpoch(),
+          set.publishedReleaseBundleRef(),
+          set.publishedReleaseBundleDigest(),
+          set.publishWorkflowId(),
+          set.manifestHash(),
+          set.publicationVersionStateEpoch(),
+          set.operationBytes(),
+          set.captureBytes(),
+          set.terminalEvidenceBytes(),
+          set.policyCount(),
+          set.policySetDigest(),
+          set.policies().stream()
+              .map(policy ->
+                  new PublishedRealmEntryPolicyEvidence(
+                      policy.policyId(),
+                      policy.source().commitId(),
+                      policy.source().revisionId(),
+                      policy.source().logicalRevisionId(),
+                      policy.source().policy(),
+                      policy.policyDigest()))
+              .toList());
+    }
+
+    private static <Q, R> io.grpc.ServerCallHandler<Q, R> answer(Function<Q, R> owner) {
+      return ServerCalls.asyncUnaryCall((Q wire, StreamObserver<R> observer) -> {
+        final R reply;
+        try {
+          reply = owner.apply(wire);
+        } catch (RuntimeException refused) {
+          observer.onError(
+              Status.FAILED_PRECONDITION
+                  .withDescription("Controlled Game Design refused: " + refused.getMessage())
+                  .asRuntimeException());
+          return;
+        }
+        observer.onNext(reply);
+        observer.onCompleted();
+      });
+    }
+  }
+
+  /**
+   * Real channels that can drop the first reply of each method after the called owner answered, so
+   * its effect is committed and the caller only sees an unavailable peer.
+   */
+  private static final class LossyChannels extends GrpcChannelFactory {
+    private final Set<String> lost = ConcurrentHashMap.newKeySet();
+    private final Set<String> interrupted = ConcurrentHashMap.newKeySet();
+    private volatile Predicate<String> losing = method -> false;
+    private volatile Predicate<String> refusing = method -> false;
+
+    /** The called owner never sees these calls. */
+    private void refuseCallsOf(String chosen) {
+      refusing = chosen::equals;
+    }
+
+    private void restore() {
+      losing = method -> false;
+      refusing = method -> false;
+    }
+
+    private void loseFirstReplies() {
+      losing = method -> true;
+    }
+
+    private void loseFirstReplyOf(String chosen) {
+      losing = chosen::equals;
+    }
+
+    @Override
+    protected NettyChannelBuilder createTlsBuilder(String resolved, int defaultPort) {
+      return super.createTlsBuilder(resolved, defaultPort).intercept(new LoseReply());
+    }
+
+    private final class LoseReply implements ClientInterceptor {
+      @Override
+      public <Q, R> ClientCall<Q, R> interceptCall(
+          MethodDescriptor<Q, R> method, CallOptions options, io.grpc.Channel next) {
+        return new ForwardingClientCall.SimpleForwardingClientCall<>(
+            next.newCall(method, options)) {
+          @Override
+          public void start(Listener<R> listener, Metadata headers) {
+            if (refusing.test(method.getBareMethodName())) {
+              interrupted.add(method.getBareMethodName());
+              throw Status.UNAVAILABLE.withDescription("call refused").asRuntimeException();
+            }
+            super.start(
+                new ForwardingClientCallListener.SimpleForwardingClientCallListener<>(listener) {
+                  private R reply;
+
+                  @Override
+                  public void onMessage(R message) {
+                    reply = message;
+                  }
+
+                  @Override
+                  public void onClose(Status status, Metadata trailers) {
+                    if (reply != null
+                        && status.isOk()
+                        && losing.test(method.getBareMethodName())
+                        && lost.add(method.getBareMethodName())) {
+                      interrupted.add(method.getBareMethodName());
+                      super.onClose(
+                          Status.UNAVAILABLE.withDescription("reply lost"), new Metadata());
+                      return;
+                    }
+                    if (reply != null) super.onMessage(reply);
+                    super.onClose(status, trailers);
+                  }
+                },
+                headers);
+          }
+        };
+      }
+    }
+  }
+}

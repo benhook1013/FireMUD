@@ -64,7 +64,10 @@ stage = AccountApiProjectionStage(
     "account-service",
     "account-service",
     "https://kubernetes.default.svc.cluster.local",
-    600,
+    # Kubelet replaces a token once 80% of its life has passed, and Account refuses a
+    # Kubernetes read that spans the change. At 600 seconds that fell in the one-time
+    # signer delivery, eight to nine and a half minutes after the Pod starts.
+    3600,
     "account-api-token",
     "account-api-trust",
     trust_name,

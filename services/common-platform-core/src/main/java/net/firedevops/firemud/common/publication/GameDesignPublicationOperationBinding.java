@@ -8,6 +8,9 @@ import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 
 /** Original closed publication input; byte integrity never authenticates its producer. */
 public final class GameDesignPublicationOperationBinding {
+  private static final RecentlyDecoded<RecentlyDecoded.Bytes, GameDesignPublicationOperationBinding>
+      RECENT = RecentlyDecoded.ofBytes();
+
   public static final String SCHEMA = "game-design-publication-operation/v2";
   public static final int MAX_OPERATION_BYTES = 4 * 1024 * 1024;
 
@@ -133,6 +136,10 @@ public final class GameDesignPublicationOperationBinding {
   }
 
   public static GameDesignPublicationOperationBinding fromStored(byte[] bytes) {
+    return RecentlyDecoded.bytes(RECENT, bytes, () -> decodeStored(bytes));
+  }
+
+  private static GameDesignPublicationOperationBinding decodeStored(byte[] bytes) {
     if (bytes == null || bytes.length == 0)
       throw new IllegalArgumentException("Original publication operation required");
     var reader = new DraftAuthorizationFenceBinding.FrameReader(bytes);

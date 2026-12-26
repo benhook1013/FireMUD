@@ -601,7 +601,7 @@ for job in \
   assert_job_condition ci.yml "$job" "$required_condition"
 done
 
-assert_job_condition runtime-images.yml changes '${{ github.event_name != '\''pull_request'\'' || (!(github.event.action == '\''edited'\'' && github.event.changes.base.ref == null) && !(github.event.action == '\''labeled'\'' && !(github.event.label.name == '\''preview:priority'\'' && !(github.event.pull_request.base.ref == '\''main'\'' || github.event.pull_request.base.ref == '\''develop'\'') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) }}'
+assert_job_condition runtime-images.yml changes '${{ github.event_name != '\''pull_request'\'' || (!(github.event.action == '\''edited'\'' && github.event.changes.base.ref == null) && !(github.event.action == '\''labeled'\'' && !(((github.event.label.name == '\''preview:priority'\'' && !(github.event.pull_request.base.ref == '\''main'\'' || github.event.pull_request.base.ref == '\''develop'\'')) || (github.event.label.name == '\''run-smoke'\'' && github.event.pull_request.base.ref == '\''develop'\'')) && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) }}'
 
 # Protected bases retain the required Smoke Gate. Stacked/label-only runs have
 # an optional context; verified in-flight duplicates use the follower name.
@@ -614,7 +614,7 @@ runtime = yaml.load(Path(sys.argv[1]).read_text(), Loader=yaml.BaseLoader)
 assert set(runtime["on"]["pull_request"]) == {"types"}
 assert "branches" not in runtime["on"]["workflow_run"]
 gate = runtime["jobs"]["smoke-gate"]
-assert gate["name"] == "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || (github.event.action != 'labeled' && (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) && 'Smoke Gate' || 'Optional stacked Smoke' }}"
+assert gate["name"] == "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || needs.changes.outputs.run_smoke_full == 'held' && 'Smoke waiting for review close' || ((github.event.action != 'labeled' && github.event.pull_request.base.ref == 'main') || (github.event.pull_request.base.ref == 'develop' && needs.changes.result != 'skipped')) && 'Smoke Gate' || 'Optional stacked Smoke' }}"
 assert gate["if"] == "${{ always() && github.event_name == 'pull_request' }}"
 assert set(gate["needs"]) == {"changes", "image-meta", "pr-local-smoke", "pr-controller-smoke"}
 assert "needs.changes.outputs.run_smoke_full == 'true'" in runtime["jobs"]["image-meta"]["if"]
@@ -638,7 +638,7 @@ runtime = yaml.load(runtime_path.read_text(encoding="utf-8"), Loader=yaml.BaseLo
 
 runtime_jobs = runtime["jobs"]
 metadata_guard = "github.event.action != 'edited' || github.event.changes.base.ref != null"
-for job_name in ("image-meta", "pr-local-smoke", "pr-controller-smoke"):
+for job_name in ("image-meta", "pr-smoke-images", "pr-local-smoke", "pr-controller-smoke"):
     condition = runtime_jobs[job_name].get("if", "")
     if metadata_guard not in condition:
         raise SystemExit(f"{job_name} can run for a metadata-only edited event")
@@ -657,7 +657,7 @@ if "github.event_name == 'workflow_run'" not in dispatch_condition:
 pull_request_selector = "format('pr-{0}-run-{1}', github.event.pull_request.number, github.run_id)"
 if pull_request_selector not in concurrency_group:
     raise SystemExit("pull_request runtime concurrency must be per PR run")
-for job_name in ("pr-local-smoke", "pr-controller-smoke"):
+for job_name in ("pr-smoke-images", "pr-local-smoke", "pr-controller-smoke"):
     # GitHub orders group cancellation by arrival, so a delayed older run could
     # cancel the current one: smoke jobs have no cancelling group, and a
     # superseded comparison skips smoke instead.
@@ -1537,20 +1537,23 @@ done
 require_contains "$ROOT_DIR/dev-tools/hosted/preview/write-preview-summary.sh" '## ✅ Preview Removed'
 require_contains "$ROOT_DIR/dev-tools/hosted/preview/write-preview-summary.sh" '- Web: pending'
 require_contains "$ROOT_DIR/dev-tools/hosted/preview/write-preview-summary.sh" '- TCP: pending'
-for job in image-meta pr-local-smoke; do
+for job in image-meta pr-smoke-images pr-local-smoke; do
   assert_job_condition runtime-images.yml "$job" "$required_condition"
 done
-assert_job_contains runtime-images.yml pr-local-smoke 'timeout-minutes: 45'
+assert_job_contains runtime-images.yml pr-local-smoke 'timeout-minutes: 60'
 
 for job in build-base-image build-runtime-images smoke-full; do
   assert_job_contains runtime-images.yml "$job" "github.event_name != 'pull_request'"
 done
 
-assert_job_contains runtime-images.yml pr-local-smoke 'SMOKE_IMAGE_LOCAL_ONLY:'
-assert_job_contains runtime-images.yml pr-local-smoke 'build-local-smoke-images.sh'
-assert_job_contains runtime-images.yml pr-local-smoke 'actions/upload-artifact@'
-for forbidden in 'packages: write' 'docker/login-action@' 'push: true' 'type=registry,ref='; do
-  assert_job_excludes runtime-images.yml pr-local-smoke "$forbidden"
+assert_job_contains runtime-images.yml pr-smoke-images 'build-local-smoke-images.sh'
+# The transports test the one built set instead of building their own.
+assert_job_excludes runtime-images.yml pr-local-smoke 'build-local-smoke-images.sh'
+for job in pr-smoke-images pr-local-smoke; do
+  assert_job_contains runtime-images.yml "$job" 'actions/upload-artifact@'
+  for forbidden in 'packages: write' 'docker/login-action@' 'push: true' 'type=registry,ref='; do
+    assert_job_excludes runtime-images.yml "$job" "$forbidden"
+  done
 done
 
 require_contains "$pr_image_publisher_path" 'workflow_run:'

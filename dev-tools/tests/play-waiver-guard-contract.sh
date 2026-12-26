@@ -24,7 +24,7 @@ assert str(guard.get("continue-on-error", "false")).lower() == "false"
 assert guard["env"] == {
     "RUNTIME_SMOKE_REQUIRED": "${{ needs.image-meta.outputs.runtime_smoke_required }}",
     "RUNTIME_SMOKE_OUTCOME": "${{ steps.runtime-smoke.outcome }}",
-    "RUNTIME_HELD_PLAY_PHASE": "${{ steps.runtime-smoke.outputs.held_play_phase }}",
+    "RUNTIME_PLAY_QUALIFIED": "${{ steps.runtime-smoke.outputs.preview_artifact_qualified }}",
     "RUNTIME_CLEANUP_OUTCOME": "${{ steps.runtime-cleanup.outcome }}",
 }, guard["env"]
 assert workflow["jobs"]["pr-local-smoke"]["permissions"] == {"contents": "read"}
@@ -56,17 +56,18 @@ assert election["if"] == "${{ github.event_name == 'pull_request' && steps.meta.
 assert metadata["steps"][-1]["name"] == "Admit native Smoke ${{ steps.smoke_admission.outputs.identity }}"
 assert metadata["steps"][-1]["if"] == "${{ steps.smoke_admission.outputs.identity != '' && steps.smoke_admission.outputs.owner == '' }}"
 follower, = (step for step in workflow["jobs"]["smoke-gate"]["steps"] if step.get("id") == "smoke_follower")
+held = "needs.changes.outputs.run_smoke_full == 'held' && 'Smoke waiting for review close'"
 protected_primary = (
-    "(github.event.action != 'labeled' && (github.event.pull_request.base.ref == 'main' "
-    "|| github.event.pull_request.base.ref == 'develop'))"
+    "((github.event.action != 'labeled' && github.event.pull_request.base.ref == 'main') "
+    "|| (github.event.pull_request.base.ref == 'develop' && needs.changes.result != 'skipped'))"
 )
 assert workflow["jobs"]["smoke-gate"]["name"] == (
-    follower["if"][:-3] + " && 'Smoke duplicate follower' || " + protected_primary
+    follower["if"][:-3] + " && 'Smoke duplicate follower' || " + held + " || " + protected_primary
     + " && 'Smoke Gate' || 'Optional stacked Smoke' }}"
 )
 assert follower["env"]["SMOKE_OWNER"] == "${{ needs.image-meta.outputs.smoke_owner }}"
 assert "$SMOKE_OWNER" in follower["run"]
-for job_id in ("pr-local-smoke", "pr-controller-smoke"):
+for job_id in ("pr-smoke-images", "pr-local-smoke", "pr-controller-smoke"):
     condition = workflow["jobs"][job_id]["if"]
     assert "&& (github.run_attempt != '1' || needs.image-meta.outputs.smoke_owner == '')" in condition
     assert "(github.event_name == 'repository_dispatch' && needs.image-meta.outputs.skip_build == 'false')" in condition
@@ -170,7 +171,7 @@ async function decide(options = {}) {
     assert.equal((await decide({...second, runs: [current, completed]})).owner, undefined, `terminal owner ${conclusion}`);
     assert.equal((await decide({...second, fresh: {[earlier.id]: completed}})).owner, undefined, `owner completed during lookup ${conclusion}`);
   }
-  for (const name of ["Smoke Gate", "PR Hosted Identity Controller Smoke", "PR Full-Stack Smoke (runtime-required=true)"]) {
+  for (const name of ["Smoke Gate", "PR Smoke Images", "PR Hosted Identity Controller Smoke", "PR Full-Stack Smoke (runtime-required=true, telnet)"]) {
     assert.equal((await decide({...second, jobs: {[earlier.id]: [
       ...second.jobs[earlier.id], {name, status: "completed", conclusion: "failure"},
     ]}})).owner, undefined, name);
@@ -209,7 +210,7 @@ async function run(env) {
   }}}};
   await guard(github, {repo: {owner: "o", repo: "r"}},
     {setFailed: m => failures.push(m), warning: m => warnings.push(m)},
-    {env: {RUNTIME_SMOKE_REQUIRED: "true", RUNTIME_CLEANUP_OUTCOME: "success", ...env}});
+    {env: {RUNTIME_SMOKE_REQUIRED: "true", RUNTIME_CLEANUP_OUTCOME: "success", RUNTIME_PLAY_QUALIFIED: "true", ...env}});
   assert.deepEqual(reads, [], "terminal guard must not read PR labels");
   assert.deepEqual(warnings, [], "terminal guard does not waive failures");
   return failures;
@@ -219,9 +220,9 @@ async function run(env) {
   assert.deepEqual(await run({RUNTIME_SMOKE_OUTCOME: "success"}), [], "passing smoke qualifies");
   assert.deepEqual(await run({RUNTIME_SMOKE_REQUIRED: "false"}), [], "out-of-scope smoke passes");
   assert.equal((await run({RUNTIME_SMOKE_REQUIRED: ""})).length, 1, "unknown scope fails");
-  for (const phase of ["before-first-open", "login"]) {
-    assert.equal((await run({RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_HELD_PLAY_PHASE: phase})).length,
-      1, `partial ${phase} phase cannot qualify full Smoke`);
+  for (const qualified of ["false", "", undefined]) {
+    assert.deepEqual(await run({RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_PLAY_QUALIFIED: qualified}),
+      ["Runtime smoke ended without proving LOGIN, PLAY and LOOK."], `unproven PLAY (${qualified}) fails`);
   }
   for (const outcome of ["failure", "cancelled", "skipped", ""]) {
     assert.equal((await run({RUNTIME_SMOKE_OUTCOME: outcome})).length, 1, `unqualified ${outcome} fails`);

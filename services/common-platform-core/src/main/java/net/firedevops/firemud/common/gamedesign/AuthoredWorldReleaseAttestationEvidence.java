@@ -19,6 +19,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 
@@ -78,6 +79,18 @@ public record AuthoredWorldReleaseAttestationEvidence(
           "GAME_DESIGN_CONTROL_PLANE", 1);
   private static final Comparator<String> UNSIGNED_UTF8_ORDER =
       AuthoredWorldReleaseAttestationEvidence::compareUnsignedUtf8;
+
+  private static final RecentlyDecoded<AuthoredWorldReleaseAttestationEvidence, SizedDigest>
+      RECENT_DIGESTS = new RecentlyDecoded<>((evidence, digest) -> digest.preimageLength());
+
+  /** The preimage holds every field, so its length is the size of the evidence. */
+  private record SizedDigest(String value, int preimageLength) {
+    static SizedDigest of(AuthoredWorldReleaseAttestationEvidence evidence) {
+      byte[] preimage = evidencePreimage(evidence);
+      return new SizedDigest(
+          "sha256:" + HexFormat.of().formatHex(sha256(preimage)), preimage.length);
+    }
+  }
 
   private record Field(String name, String value) {}
 
@@ -585,7 +598,7 @@ public record AuthoredWorldReleaseAttestationEvidence(
 
   /** Recomputes the closed evidence digest after construction or deserialization. */
   public void requireValid() {
-    if (!computeEvidenceDigest(this).equals(evidenceDigest)) {
+    if (!RECENT_DIGESTS.get(this, () -> SizedDigest.of(this)).value().equals(evidenceDigest)) {
       throw new IllegalArgumentException(
           "Evidence digest does not match the exact release attestation");
     }
@@ -621,7 +634,7 @@ public record AuthoredWorldReleaseAttestationEvidence(
   /** Computes the digest using the schema-specific domain and exhaustive field order. */
   public static String computeEvidenceDigest(AuthoredWorldReleaseAttestationEvidence evidence) {
     Objects.requireNonNull(evidence, "evidence");
-    return "sha256:" + HexFormat.of().formatHex(sha256(evidencePreimage(evidence)));
+    return SizedDigest.of(evidence).value();
   }
 
   /** Returns the exact strict-UTF-8 preimage for cross-language codec proof. */

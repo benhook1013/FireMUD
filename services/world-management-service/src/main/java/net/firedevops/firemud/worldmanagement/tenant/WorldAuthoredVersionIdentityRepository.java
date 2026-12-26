@@ -7,6 +7,7 @@ import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.gamedesign.v1.VersionLifecycleState;
 import org.jooq.DSLContext;
@@ -23,6 +24,8 @@ import tools.jackson.databind.json.JsonMapper;
 public class WorldAuthoredVersionIdentityRepository {
   private static final Table<?> VERSION_IDENTITY =
       DSL.table(DSL.name("world_authored_version_identity"));
+  private static final RecentlyDecoded<String, AuthoredWorldVersionStateEvidence> RECENT_EVIDENCE =
+      new RecentlyDecoded<>((json, evidence) -> json.length());
   private static final JsonMapper CLOSED_JSON =
       JsonMapper.builder()
           .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
@@ -354,6 +357,10 @@ public class WorldAuthoredVersionIdentityRepository {
   }
 
   private static AuthoredWorldVersionStateEvidence readJson(String json) {
+    return RECENT_EVIDENCE.get(json, () -> decodeJson(json));
+  }
+
+  private static AuthoredWorldVersionStateEvidence decodeJson(String json) {
     try {
       AuthoredWorldVersionStateEvidence evidence =
           CLOSED_JSON.readValue(json, AuthoredWorldVersionStateEvidence.class);

@@ -158,7 +158,7 @@ if "actions: read" not in resolver or any(value in resolver for value in ["actio
     raise SystemExit("source resolver must be no-checkout and read-only")
 if "workflow_dispatch:" in workflow or "types: [pr-runtime-image-publication]" not in workflow:
     raise SystemExit("publisher handoff must retain default-branch repository dispatch")
-for job in ["pr-local-smoke", "pr-controller-smoke"]:
+for job in ["pr-smoke-images", "pr-local-smoke", "pr-controller-smoke"]:
     section = re.split(r"\n  [a-z][a-z-]*:", runtime_workflow.split("  " + job + ":\n", 1)[1], maxsplit=1)[0]
     if "contents: read" not in section or "contents: write" in section or "packages: write" in section:
         raise SystemExit("PR source jobs must remain read-only")
@@ -210,18 +210,16 @@ const diagnosticPaths = [
   "dev-tools/validation/collect-gradle-compile-failure.py",
   "dev-tools/validation/compile-failure-facts.init.gradle",
 ];
-async function smokeScopes(paths, earlier = "false", baseRef = "main", priority = false) {
+async function smokeScopes(paths, earlier = "false") {
   const entries = paths.map(filename => ({filename}));
   const outputs = {};
   const base = "a".repeat(40);
   process.env.VERIFIED_BASE_SHA = base;
   process.env.EARLIER_TEST_MERGE = earlier;
-  process.env.VERIFIED_BASE_REF = baseRef;
-  process.env.EVENT_PR_NUMBER = "42";
   process.env.VERIFIED_MERGE_SHA = "c".repeat(40);
   let comparisons = 0;
   await smokeScope(
-    {rest: {pulls: {get: async () => ({data: {labels: priority ? [{name: "preview:priority"}] : []}})}}, request: async (route, args) => {
+    {request: async (route, args) => {
       comparisons++;
       assert.ok(route.includes("/compare/{basehead}") && args.basehead === `${base}...${"c".repeat(40)}`, "scope must compare the verified base and merge");
       return {data: {base_commit: {sha: base}, merge_base_commit: {sha: base}, status: "ahead", files: entries}};
@@ -250,7 +248,7 @@ const handoffCondition = runtimeWorkflow.split("  dispatch-pr-runtime-publicatio
   .replace(/needs\.([a-z-]+)/g, (_, key) => `needs[${JSON.stringify(key)}]`);
 const admitted = new Function("github", "needs", "always", "cancelled", "format", `return ${handoffCondition};`);
 const trigger = {event_name: "repository_dispatch", event: {action: "pr-runtime-base-refresh", repository}, ref: "refs/heads/develop"};
-const success = {"image-meta": {result: "success", outputs: {controller_smoke_required: "false"}}, "pr-local-smoke": {result: "success", outputs: {publishable: "true"}}, "pr-controller-smoke": {result: "skipped"}};
+const success = {"image-meta": {result: "success", outputs: {controller_smoke_required: "false"}}, "pr-local-smoke": {result: "success"}, "pr-controller-smoke": {result: "skipped"}};
 function admits(event = trigger, results = success, cancelled = false) {
   return admitted(event, results, () => true, () => cancelled, (pattern, value) => pattern.replace("{0}", value));
 }
@@ -263,9 +261,6 @@ for (const job of ["image-meta", "pr-local-smoke", "pr-controller-smoke"]) {
 assert.equal(admits(trigger, {...success, "image-meta": {result: "success", outputs: {controller_smoke_required: "true"}}}), false);
 assert.equal(admits(trigger, {...success, "image-meta": {result: "success", outputs: {}}}), false);
 assert.equal(admits(trigger, success, true), false);
-for (const publishable of ["false", "", undefined]) {
-  assert.equal(admits(trigger, {...success, "pr-local-smoke": {result: "success", outputs: {publishable}}}), false);
-}
 (async () => {
   for (const path of diagnosticPaths) {
     assert.equal(await smokeDecision([path]), "false", `${path} must not require runtime smoke`);
@@ -274,21 +269,15 @@ for (const publishable of ["false", "", undefined]) {
   assert.equal(await smokeDecision(diagnosticPaths), "false", "diagnostics-only changes must not require runtime smoke");
   assert.equal(await refreshDecision(diagnosticPaths), false, "diagnostics-only changes must not select a runtime refresh");
   assert.deepEqual(await smokeScopes(["README.md"]), {
-    runtime_smoke_required: "false", runtime_smoke_paused: "false", controller_smoke_required: "false",
+    runtime_smoke_required: "false", controller_smoke_required: "false",
   });
   // The earlier parent can already contain a runtime and controller change
   // absent from the event base. Tree equality is not proof of scope equality.
   assert.deepEqual(await smokeScopes(["README.md"], "true"), {
-    runtime_smoke_required: "true", runtime_smoke_paused: "false", controller_smoke_required: "true",
-  });
-  assert.deepEqual(await smokeScopes(["README.md"], "true", "develop"), {
-    runtime_smoke_required: "false", runtime_smoke_paused: "true", controller_smoke_required: "true",
-  });
-  assert.deepEqual(await smokeScopes(["README.md"], "true", "stack", true), {
-    runtime_smoke_required: "true", runtime_smoke_paused: "false", controller_smoke_required: "true",
+    runtime_smoke_required: "true", controller_smoke_required: "true",
   });
   assert.deepEqual(await smokeScopes(["README.md"], ""), {
-    runtime_smoke_required: "true", runtime_smoke_paused: "false", controller_smoke_required: "true",
+    runtime_smoke_required: "true", controller_smoke_required: "true",
   });
   // Unpackaged Markdown on main/develop deploys base images; stacked PRs still refresh.
   assert.equal(await refreshDecision(["services/account-service/README.md"]), false);
@@ -304,14 +293,9 @@ for (const publishable of ["false", "", undefined]) {
   const direct = await resolve();
   assert.deepEqual((await resolve({artifacts: []})).output, {}, "a run without the titled archive has nothing to publish");
   await assert.rejects(resolve({artifacts: [{...archive, expired: true}]}), /has expired/);
-  await assert.rejects(resolve({artifacts: [], jobs: [{name: "PR Full-Stack Smoke (runtime-required=true)", steps: [
+  await assert.rejects(resolve({artifacts: [], jobs: [{name: "PR Full-Stack Smoke (runtime-required=true, websocket)", steps: [
     {name: "Upload preview image artifact", status: "completed", conclusion: "success"}]}]}), /uploaded but is gone/);
   await assert.rejects(resolve({artifactError: true}), /artifact lookup unavailable/);
-  const exceptionJob = {name: "PR Full-Stack Smoke (runtime-required=true)", steps: [{
-    name: "Known canonical transition PLAY failure with successful authenticated cleanup",
-    status: "completed", conclusion: "success"}]};
-  assert.deepEqual((await resolve({jobs: [exceptionJob]})).output, {});
-  assert.equal((await resolve({jobs: [{...exceptionJob, steps: [{...exceptionJob.steps[0], conclusion: "skipped"}]}]})).output.title, title);
   const pending = {...source, status: "in_progress", conclusion: null};
   assert.equal((await resolve({runs: [pending, source]})).reads, 2);
   const callbackContext = {...baseContext, eventName: "workflow_run", payload: {repository, workflow_run: source}};
@@ -882,10 +866,8 @@ import yaml
 root, fixture = map(Path, sys.argv[1:3])
 merge_sha, feature_base_sha = sys.argv[3:5]
 workflow = yaml.load((root / ".github/workflows/runtime-images.yml").read_text(), Loader=yaml.BaseLoader)
-job = workflow["jobs"]["pr-local-smoke"]
+job = workflow["jobs"]["pr-smoke-images"]
 assert job["permissions"] == {"contents": "read"}
-assert job["env"]["SMOKE_IMAGE_LOCAL_ONLY"] == "true"
-assert job["env"]["SMOKE_MINIO_LOCAL_ONLY"] == "true"
 gradle_setup = [step for step in job["steps"] if step.get("uses", "").startswith("gradle/actions/setup-gradle@")]
 assert len(gradle_setup) == 1 and gradle_setup[0]["with"]["cache-read-only"] == "true"
 build_step = next(step for step in job["steps"] if step.get("name") == "Build local PR runtime images")
@@ -2031,7 +2013,8 @@ async function smokeFull(parents, baseRef = "develop", labels = []) {
 }
 (async () => {
   assert.equal(await smokeFull([base, head]), "false", "an exact docs-only merge skips smoke");
-  assert.equal(await smokeFull(["e".repeat(40), head]), "true", "a stale event merge runs smoke");
+  assert.equal(await smokeFull(["e".repeat(40), head]), "held", "a stale event merge still needs smoke at review close");
+  assert.equal(await smokeFull(["e".repeat(40), head], "main"), "true", "a stale event merge into main runs smoke");
   assert.equal(await smokeFull(["e".repeat(40), head], "feature/parent"), "false", "a stacked PR needs no smoke");
   assert.equal(await smokeFull(["e".repeat(40), head], "feature/parent", [{name: "preview:priority"}]), "true",
     "a preview:priority stacked PR keeps smoke for its preview");

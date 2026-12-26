@@ -25,6 +25,12 @@ public final class AuthoredDraftPublishSelectionBinding {
   private static final ObjectMapper JSON = new ObjectMapper();
   private static final UUID NIL_UUID = new UUID(0L, 0L);
 
+  private static final int MAX_REMEMBERED_LENGTH = 1024 * 1024;
+  private static final RecentlyDecoded<Stored, AuthoredDraftPublishSelectionBinding> RECENT =
+      new RecentlyDecoded<>((stored, binding) -> stored.json().length());
+
+  private record Stored(String json, String digest) {}
+
   private final PublishIntent intent;
   private final TargetProof target;
   private final DraftCommitBinding selectedCommit;
@@ -90,6 +96,16 @@ public final class AuthoredDraftPublishSelectionBinding {
       String storedJson, String storedDigest) {
     Objects.requireNonNull(storedJson, "storedJson");
     Objects.requireNonNull(storedDigest, "storedDigest");
+    // Publication notes have no size limit, so a large selection is decoded every time.
+    if (storedJson.length() > MAX_REMEMBERED_LENGTH) {
+      return decodeStored(storedJson, storedDigest);
+    }
+    return RECENT.get(
+        new Stored(storedJson, storedDigest), () -> decodeStored(storedJson, storedDigest));
+  }
+
+  private static AuthoredDraftPublishSelectionBinding decodeStored(
+      String storedJson, String storedDigest) {
     try {
       JsonNode root = JSON.readTree(storedJson);
       if (root == null || !root.isObject() || !"1".equals(requiredText(root, "schemaVersion"))) {

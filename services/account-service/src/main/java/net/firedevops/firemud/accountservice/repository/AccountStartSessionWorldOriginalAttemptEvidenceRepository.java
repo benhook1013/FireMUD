@@ -171,6 +171,17 @@ public class AccountStartSessionWorldOriginalAttemptEvidenceRepository {
     return Optional.of(stored);
   }
 
+  /** The first retained observation of one participation, for its recovery after expiry only. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public Optional<StoredEvidence> findHistorical(StoredParticipation participation) {
+    requireWritableReadCommittedTransaction();
+    Objects.requireNonNull(participation, "exact Account World participation is required");
+    StoredParticipation historical = readExactParent(participation, false);
+    if (historical == null) return Optional.empty();
+    Record row = selectEvidence(historical.participationId(), false);
+    return row == null ? Optional.empty() : Optional.of(decodeStoredEvidence(row, historical));
+  }
+
   private StoredParticipation lockExactParent(StoredParticipation expected) {
     StoredParticipation stored = readExactParent(expected, true);
     if (stored == null) throw unavailable();

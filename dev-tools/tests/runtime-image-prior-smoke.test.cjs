@@ -15,24 +15,25 @@ const head = 'a'.repeat(40);
 const base = 'b'.repeat(40);
 const merge = 'c'.repeat(40);
 const title = `Build Runtime Images pr-17 base-${base} head-${head} merge-${merge} mode-required`;
-const required = 'PR Full-Stack Smoke (runtime-required=true)';
+const required = (transport) => `PR Full-Stack Smoke (runtime-required=true, ${transport})`;
 // GitHub keeps this unevaluated name when the Smoke job is skipped.
-const unevaluated = 'PR Full-Stack Smoke (runtime-required=${{ needs.image-meta.outputs.runtime_smoke_required }})';
+const unevaluated = 'PR Full-Stack Smoke (runtime-required=${{ needs.image-meta.outputs.runtime_smoke_required }}, ${{ matrix.transport }})';
 
 const run = (id, conclusion) => ({
   id, run_attempt: 1, conclusion, status: 'completed', display_title: title,
   path: '.github/workflows/runtime-images.yml', repository: { full_name: 'example/game' },
 });
-const smokeStep = (conclusion, at) => ({ name: 'Run credential-free full-stack smoke', status: 'completed', conclusion, completed_at: at });
-const failedSmoke = (id, at) => ({
-  id: id * 10, run_id: id, name: required, status: 'completed', conclusion: 'failure',
-  steps: [smokeStep('failure', at), { name: 'Dump Docker Compose logs on failure', status: 'completed', conclusion: 'success' }],
+const smoke = (id, transport, conclusion, at, marker = conclusion === 'failure' ? 'success' : 'skipped') => ({
+  id: id * 10 + (transport === 'telnet' ? 1 : 2), run_id: id, name: required(transport), status: 'completed', conclusion,
+  steps: [
+    // continue-on-error makes the API report this step as successful either way.
+    { name: 'Run credential-free full-stack smoke', status: 'completed', conclusion: 'success', completed_at: at },
+    { name: 'Record failed installed PR Smoke', status: 'completed', conclusion: marker },
+  ],
 });
-const passedSmoke = (id, at) => ({
-  id: id * 10, run_id: id, name: required, status: 'completed', conclusion: 'success',
-  steps: [smokeStep('success', at), { name: 'Export fixed-tag preview image artifact', status: 'completed', conclusion: 'success' }],
-});
-const skippedSmoke = (id) => ({ id: id * 10, run_id: id, name: unevaluated, status: 'completed', conclusion: 'skipped', steps: [] });
+const failedSmoke = (id, at) => [smoke(id, 'telnet', 'success', at), smoke(id, 'websocket', 'failure', at)];
+const passedSmoke = (id, at) => [smoke(id, 'telnet', 'success', at), smoke(id, 'websocket', 'success', at)];
+const skippedSmoke = (id) => [{ id: id * 10, run_id: id, name: unevaluated, status: 'completed', conclusion: 'skipped', steps: [] }];
 
 async function evaluate(runs, jobs) {
   const outputs = {};
@@ -42,7 +43,7 @@ async function evaluate(runs, jobs) {
       actions: {
         listWorkflowRuns: async ({ event }) => ({ data: { workflow_runs: event === 'repository_dispatch' ? runs : [] } }),
         listJobsForWorkflowRunAttempt: async ({ run_id }) => {
-          const list = [jobs[run_id]];
+          const list = jobs[run_id];
           return { data: { total_count: list.length, jobs: list } };
         },
       },
@@ -76,9 +77,28 @@ test('a later pass wins over an earlier failure', async () => {
   assert.equal(got.failedRun, undefined);
 });
 
+test('the last transport to finish dates a run', async () => {
+  const got = await evaluate([run(1, 'failure'), run(3, 'success')], {
+    1: failedSmoke(1, '2026-12-23T01:10:00Z'),
+    3: [smoke(3, 'telnet', 'success', '2026-12-23T01:05:00Z'), smoke(3, 'websocket', 'success', '2026-12-23T01:20:00Z')],
+  });
+  assert.equal(got.failedRun, undefined);
+});
+
+test('one passed transport beside an unfinished one is not a verdict', async () => {
+  const at = '2026-12-23T01:30:00Z';
+  for (const other of [smoke(5, 'websocket', 'cancelled', at), smoke(5, 'websocket', 'failure', at, 'skipped')]) {
+    const got = await evaluate([run(1, 'failure'), run(5, 'failure')], {
+      1: failedSmoke(1, '2026-12-23T01:19:00Z'), 5: [smoke(5, 'telnet', 'success', at), other],
+    });
+    assert.equal(got.failedRun, undefined);
+    assert.match(got.info.join('\n'), /Not reusing an earlier Smoke verdict \(run 5 /);
+  }
+});
+
 test('a Smoke that ran under another name gives up and says why', async () => {
-  const other = { ...passedSmoke(4, '2026-12-23T01:30:00Z'), name: 'PR Full-Stack Smoke (runtime-required=false)' };
+  const other = [{ ...smoke(4, 'telnet', 'success', '2026-12-23T01:30:00Z'), name: 'PR Full-Stack Smoke (runtime-required=false, build-only)' }];
   const got = await evaluate([run(1, 'failure'), run(4, 'success')], { 1: failedSmoke(1, '2026-12-23T01:19:00Z'), 4: other });
   assert.equal(got.failedRun, undefined);
-  assert.match(got.info.join('\n'), /Not reusing an earlier Smoke verdict \(run 4 ran PR Full-Stack Smoke \(runtime-required=false\)\)/);
+  assert.match(got.info.join('\n'), /Not reusing an earlier Smoke verdict \(run 4 ran PR Full-Stack Smoke \(runtime-required=false, build-only\)\)/);
 });

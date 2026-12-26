@@ -1131,6 +1131,10 @@ jobs:
         run: npm run test:email-link
         working-directory: web-client
 
+      - name: Run play page tests
+        run: npm run test:play
+        working-directory: web-client
+
       - name: Run first-invoice checkout regression tests
         run: npm run test:checkout
         working-directory: web-client

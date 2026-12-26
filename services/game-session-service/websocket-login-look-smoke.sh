@@ -43,7 +43,7 @@ if [[ -n "$held_play_phase" ]]; then
   if [[ ( "$held_play_phase" != before-first-open && "$held_play_phase" != login ) ||
         "${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-baseline}" != held ||
         "${GITHUB_ACTIONS:-}" != true || "${GITHUB_EVENT_NAME:-}" != pull_request ||
-        "${SMOKE_IMAGE_LOCAL_ONLY:-}" != true || -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ||
+        "${SMOKE_IMAGE_LOCAL_ONLY:-}" != true ||
         "$SMOKE_MUTATION_EXTENSION" != false ]]; then
     echo "The held PLAY phase requires the current PR's held local-image smoke fixture." >&2
     exit 1
@@ -63,7 +63,6 @@ SMOKE_WS_FIXTURE_MODE=false
 if [[ "${FIREMUD_SMOKE_CANONICAL_TRANSPORT_FIXTURE_ENABLED:-false}" == true \
     && "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" == true \
     && "${FIREMUD_SMOKE_ADMISSION_QUALIFICATION:-baseline}" == baseline \
-    && -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" \
     && -n "${FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256:-}" \
     && "$SMOKE_MUTATION_EXTENSION" != true ]]; then
   fixture_url=wss://127.0.0.1:18444/ws/game/run-owned-fixture
