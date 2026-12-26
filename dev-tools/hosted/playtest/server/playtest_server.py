@@ -317,7 +317,9 @@ class Server:
                                     "--output", "json"]))["data"]
         pem = "".join(base64.b64decode(secret[item], validate=True).decode("ascii").strip() + "\n"
                       for item in ("tls.crt", "tls.key"))
-        digest = hashlib.sha256(pem.encode()).hexdigest()
+        # HAProxy also reads the install tool's certificate for TCP Proxy, and an update may replace that.
+        edge = "".join((self.folder / "telnet-edge" / name).read_text(encoding="ascii") for name in ("client.pem", "ca.crt"))
+        digest = hashlib.sha256((pem + edge).encode()).hexdigest()
         installed = self.entrance_certificate
         if digest == self.state.get("certificate") and installed.exists() and installed.read_text(encoding="ascii") == pem:
             return
@@ -416,7 +418,7 @@ class Server:
         if self.state.get("blocked"):
             raise Stopped(f"Stopped for a person ({self.state['blocked']}); see README.md, then run `retry`")
         require(self.state.get("commit"), "The game isn't installed yet")
-        for step in (self.back_up, self.update):
+        for step in (self.back_up, self.update, self.renew_certificate):
             self.attempt(step, failures)
             if self.state.get("changing") or self.state.get("blocked"):
                 break

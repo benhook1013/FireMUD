@@ -89,6 +89,9 @@ class Tick(unittest.TestCase):
         self.server.prepare(*self.server.fetch_release())
         self.server.adopt(self.commits[0])
         (self.root / "entrance.pem").write_text("".join(self.secret), encoding="ascii")
+        (self.root / "world/telnet-edge").mkdir()
+        for name, text in (("client.pem", "edge"), ("ca.crt", "ca")):
+            (self.root / "world/telnet-edge" / name).write_text(text, encoding="ascii")
         self.server.save(certificate=self.certificate_digest(), backup="20250101T000000Z", takenTime=self.clock)
         self.calls.clear()
 
@@ -106,7 +109,7 @@ class Tick(unittest.TestCase):
         self.published = {"release.json": release_text(commit), "web-client": WEB + "\n"}
 
     def certificate_digest(self):
-        return hashlib.sha256("".join(self.secret).encode()).hexdigest()
+        return hashlib.sha256(("".join(self.secret) + "edgeca").encode()).hexdigest()
 
     @staticmethod
     def make_certificate(name=playtest.HOST, days=30):
@@ -301,6 +304,9 @@ class Tick(unittest.TestCase):
         self.calls.clear()
         self.server.tick()
         self.assertEqual([], self.calls)
+        (self.root / "world/telnet-edge/client.pem").write_text("new", encoding="ascii")
+        self.server.tick()
+        self.assertEqual(["systemctl try-reload-or-restart haproxy.service"], self.calls)
 
     def test_keeps_the_old_certificate_when_the_new_one_is_unusable(self):
         first, other = self.secret, self.make_certificate()
@@ -414,6 +420,12 @@ class Entrance(unittest.TestCase):
         self.web, self.telnet = free_port(), free_port()
         certificate = Path(self.folder.name) / "entrance.pem"
         self_signed("play.test", certificate, certificate)
+        edge, listener = Path(self.folder.name) / "edge.pem", Path(self.folder.name) / "listener.pem"
+        self_signed("telnet-edge", edge, edge)
+        self_signed("tcp-proxy-service.playable-dev.svc.cluster.local", listener, listener)
+        self.proxy_tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=edge)
+        self.proxy_tls.verify_mode = ssl.CERT_REQUIRED
+        self.proxy_tls.load_cert_chain(listener)
         self.tls = ssl.create_default_context(cafile=certificate)
         self.page_tls = ssl.create_default_context(cafile=certificate)
         self.page_tls.check_hostname = False
@@ -421,9 +433,11 @@ class Entrance(unittest.TestCase):
         for old, new in ((":8443 ssl", f"127.0.0.1:{self.web} ssl"), (":32016", f"127.0.0.1:{self.telnet}"),
                          ("127.0.0.1:8080", f"127.0.0.1:{ports['game']}"), ("127.0.0.1:18081", f"127.0.0.1:{ports['page']}"),
                          (" /var/lib/firemud-playtest/entrance.pem", f" {certificate}"),
+                         ("/var/lib/firemud-playtest/world/telnet-edge/client.pem", str(edge)),
+                         ("/var/lib/firemud-playtest/world/telnet-edge/ca.crt", str(listener)),
                          ("127.0.0.1:2325", f"127.0.0.1:{self.telnet_backend.getsockname()[1]}"),
                          ("    user haproxy\n    group haproxy\n    chroot /var/lib/haproxy\n    log /dev/log local0\n", "")):
-            self.assertEqual(2 if old.endswith(".pem") else 1, text.count(old), old)
+            self.assertEqual(2 if old.endswith("entrance.pem") else 1, text.count(old), old)
             text = text.replace(old, new)
         config = Path(self.folder.name) / "haproxy.cfg"
         config.write_text(text, encoding="utf-8")
@@ -519,6 +533,8 @@ class Entrance(unittest.TestCase):
                 self.assertEqual(b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c", header[:16])  # Version 2, TCP over IPv4.
                 self.assertEqual(socket.inet_aton("127.0.0.1"), header[16:20])
                 self.assertEqual(clients[-1].getsockname()[1], int.from_bytes(header[24:26], "big"))
+                arrived[-1] = self.proxy_tls.wrap_socket(arrived[-1], server_side=True)
+                self.assertIn(((("commonName", "telnet-edge"),),), (arrived[-1].getpeercert()["subject"],))
                 self.assertEqual(str(number).encode(), arrived[-1].recv(1))
             for _ in range(3):
                 # The refusal can arrive before or after connect() returns.
