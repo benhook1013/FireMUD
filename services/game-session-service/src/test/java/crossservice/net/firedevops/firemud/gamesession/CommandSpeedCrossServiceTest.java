@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
+import java.nio.file.Path;
 import java.util.Properties;
 import java.util.TreeMap;
 import java.util.stream.Stream;
@@ -11,6 +12,7 @@ import net.firedevops.firemud.gamesession.CommandScenario.Mode;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -36,6 +38,49 @@ import org.testcontainers.containers.PostgreSQLContainer;
  */
 @Execution(ExecutionMode.SAME_THREAD)
 class CommandSpeedCrossServiceTest {
+  @Test
+  void regionalWalk(@TempDir Path scratch) throws Exception {
+    try (var driver = new RegionalCommandDriver(scratch)) {
+      driver.enter(1, 1);
+      driver.verifyOrder();
+    }
+  }
+
+  /** Run both arrival patterns on one named machine, with fresh databases for each row. */
+  @ParameterizedTest
+  @EnabledIfEnvironmentVariable(named = "FIREMUD_COMMAND_SPEED", matches = "regional")
+  @MethodSource("regionalLoads")
+  void regional(int players, int worlds, SteadyLoad.Arrival arrival, @TempDir Path scratch)
+      throws Exception {
+    int seconds = Integer.parseInt(System.getenv().getOrDefault("FIREMUD_SPEED_SECONDS", "300"));
+    if (seconds < 4 || seconds % 4 != 0)
+      throw new IllegalArgumentException("Use complete four-second cycles");
+    String machine = java.net.InetAddress.getLocalHost().getHostName();
+    var scenario = new CommandScenario(players, worlds, Mode.STEADY);
+    try (var driver = new RegionalCommandDriver(scratch)) {
+      var result = SteadyLoad.run(driver, scenario, seconds, arrival);
+      System.out.printf(
+          "REGIONAL SPEED machine=%s processors=%d %s rooms/world=3000 seconds=%d arrival=%s %s%n",
+          machine,
+          Runtime.getRuntime().availableProcessors(),
+          scenario,
+          seconds,
+          arrival,
+          result.report());
+      assertEquals(players * seconds, result.sent());
+      driver.verify(result.sent() - result.looks());
+    }
+  }
+
+  static Stream<org.junit.jupiter.params.provider.Arguments> regionalLoads() {
+    return Stream.of(1, 10)
+        .flatMap(worlds ->
+            Stream.of(SteadyLoad.Arrival.values())
+                .map(arrival ->
+                    org.junit.jupiter.params.provider.Arguments.of(
+                        worlds == 1 ? 50 : 1000, worlds, arrival)));
+  }
+
   @Test
   void quick() throws Exception {
     Properties limits = new Properties();
