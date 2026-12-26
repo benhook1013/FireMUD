@@ -79,6 +79,12 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
                 .setGameInstanceId(GAME_INSTANCE_ID_A.toString())
                 .setRegionId(OPERATIONAL_REGION_ID.toString())
                 .build();
+        var requests = new java.util.HashMap<CommandRegion, Long>();
+        scheduler.onTransferRequest(requests::put);
+        scheduler.requestTransfer(source, 7);
+        assertThat(requests).containsExactly(java.util.Map.entry(region, 7L));
+        assertThat(scheduler.forTransfer(source, 7, identity("play"))).isEmpty();
+        assertThat(redis.admin().dbsize()).isZero();
         seedMeta(redis.admin(), source);
         var original = play.acquire(source, 7, Duration.ofSeconds(30), identity("play"));
         var key = ascii(original.key());
