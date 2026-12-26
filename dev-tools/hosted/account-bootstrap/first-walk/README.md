@@ -176,7 +176,13 @@ All services restart once, and later versions keep the name. From then on Gatewa
 
 `backup --to DIR` writes the world, the accounts, the characters and the positions to a new or empty folder with mode 0700. The game stops for a few minutes, because PostgreSQL and Redis must be copied at the same moment. A folder without `backup.json` is not a complete backup. It also holds everything secret about the installation, in `installation.tar.gz`, all keys and passwords, the public proxy's certificate and Account's signing key, and in `cluster.tar.gz`, Kubernetes' own store and keys. Whoever has a backup can act as the server, so encrypt it before it leaves the machine.
 
-`restore --from DIR` replaces the installed data with a backup and starts the game on it. Everything that happened after the backup is lost, so make a new backup first if the current data may still be needed. The installed version stays; it may be newer than the backup as long as it only added migrations.
+`restore --from DIR` replaces the installed data with a backup and starts the game on it. Everything that happened after the backup is lost, so say what becomes of the present world: `--to DIR` saves it as a new backup first, and `--discard-current` loses it for good. Use the second one if the present world no longer starts. The installed version stays; it may be newer than the backup as long as it only added migrations.
+
+**After a restore, repeat what protected an account.** The accounts return as they were at the time of the backup: an old password works again, a blocked account is open again, and a sign-in that was ended may be valid again until it runs out. Before players come back, repeat every block and password change made since the backup. If someone broke in, change all passwords.
+
+If `backup` is cut off, delete its target folder. It can hold keys although it isn't a complete backup.
+
+Restore only a backup that you know is yours. The digests in `backup.json` show damage, but not whether somebody replaced the files. `restore` refuses data with anything but plain files and folders of the four stores.
 
 A backup returns only to the installation it came from. World's launch is tied to this exact cluster and namespace, and `restore` can't move it to another one yet. Each backup already holds what such a move would need and what can't be made again: `installation.tar.gz` and `cluster.tar.gz`. `restore` checks that all files of the backup are whole, and changes nothing if one is not.
 
