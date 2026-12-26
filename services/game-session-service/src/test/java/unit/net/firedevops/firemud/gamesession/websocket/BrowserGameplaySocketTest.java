@@ -147,6 +147,22 @@ class BrowserGameplaySocketTest {
   }
 
   @Test
+  void retryWithAMissingLocalSelectionCannotStartAnotherJoin() throws Exception {
+    var player = new Player(ACCOUNT, 30_000L);
+    player.realmIs(INSTANCE);
+    var selected = player.scope.recordId();
+    when(player.lobbies.join(any(), any(), eq(player.connection), eq(selected)))
+        .thenThrow(new IllegalStateException("Lost JOIN answer"));
+    assertThat(player.type("PLAY world").errorCode()).isEqualTo("UNAVAILABLE");
+
+    player.connection.selectedScope = null;
+    assertThat(player.type("PLAY world").errorCode()).isEqualTo("CONNECT_SCOPE_MISMATCH");
+    verify(player.selections).browse();
+    verify(player.lobbies).realms(any(), any(), eq(player.connection), any(), eq("world"));
+    verify(player.lobbies).join(any(), any(), eq(player.connection), eq(selected));
+  }
+
+  @Test
   void anotherOrRelaunchedRealmIsAScopeMismatch() throws Exception {
     var player = new Player(ACCOUNT, 30_000L);
     player.realmIs(UUID.randomUUID());

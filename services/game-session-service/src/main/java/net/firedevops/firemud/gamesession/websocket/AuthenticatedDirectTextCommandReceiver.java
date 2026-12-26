@@ -255,6 +255,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
                     "INVALID_ARGUMENT", "Use REALMS <world> before JOIN of a different world");
               if (serialize) connection.requireNoOrdinaryAttempt();
               joinSelected(connection, ordinary, original, result);
+              connection.pendingBrowserJoin = null;
               if (ordinary == null && fixturePlacements != null) {
                 var placement = fixturePlacements.getIfAvailable();
                 if (placement != null) {
@@ -545,11 +546,31 @@ public final class AuthenticatedDirectTextCommandReceiver {
       String worldSelector,
       OrdinaryGameplayAdmissionOwner owner) {
     return connection.withLogin((original, result) -> {
-      connection.menu = required(selections).browse().orElseThrow();
-      var selected =
-          required(lobbies).realms(original, result, connection, connection.menu, worldSelector);
-      connection.selectedScope = selected;
+      var pending = connection.pendingBrowserJoin;
+      if (pending == null) {
+        var menu = required(selections).browse().orElseThrow();
+        var selected = required(lobbies).realms(original, result, connection, menu, worldSelector);
+        connection.menu = menu;
+        connection.selectedScope = selected;
+        // Pin the selection before the lobby can freeze or dispatch JOIN. An interrupted
+        // readback must reach that same durable request on the next PLAY.
+        connection.pendingBrowserJoin =
+            new AuthenticatedDirectTextSessions.PendingBrowserJoin(worldSelector, menu, selected);
+      } else {
+        if (!pending.selector().equals(worldSelector)) {
+          return Optional.of(failure("INVALID_ARGUMENT", "Use the original joined world for PLAY"));
+        }
+        if (connection.menu != pending.menu()
+            || connection.selectedScope != pending.scope()
+            || required(selections)
+                .resolve(pending.menu(), worldSelector)
+                .filter(pending.scope().publicTarget()::equals)
+                .isEmpty()) {
+          return Optional.of(scopeMismatch());
+        }
+      }
       joinSelected(connection, owner, original, result);
+      connection.pendingBrowserJoin = null;
       return Optional.empty();
     });
   }
