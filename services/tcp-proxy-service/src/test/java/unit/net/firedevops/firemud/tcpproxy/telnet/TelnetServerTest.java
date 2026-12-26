@@ -311,7 +311,8 @@ class TelnetServerTest {
     server.start();
     String address = "203.0.113.7";
 
-    try (Socket first = connectEdgePort(); Socket second = connectEdgePort()) {
+    try (Socket first = connectEdgePort();
+        Socket second = connectEdgePort()) {
       awaitActiveConnections(2);
       send(first, proxyHeader(address));
       send(second, proxyHeader(address));
@@ -924,8 +925,7 @@ class TelnetServerTest {
   void separateProjectedEdgeCaRotationReloadsTrustAndReadiness(@TempDir Path tempDir)
       throws Exception {
     var files = EDGE_PKI.clientProperties(edgeFiles, EDGE_PKI.identity("telnet"));
-    var strangerFiles =
-        STRANGER_PKI.clientProperties(tempDir, STRANGER_PKI.identity("stranger"));
+    var strangerFiles = STRANGER_PKI.clientProperties(tempDir, STRANGER_PKI.identity("stranger"));
     Path caMount = Files.createDirectory(tempDir.resolve("edge-ca"));
     Path first = Files.createDirectory(caMount.resolve("..first"));
     Files.copy(Path.of(files.getCaCert()), first.resolve("ca.crt"));
