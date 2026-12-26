@@ -1,14 +1,17 @@
 -- Disposable PostgreSQL 19 only. Build :common-platform-core:testFixturesClasses.
 -- With main classes, fixtures and protobuf-java on the classpath, run each case
 -- in a separate empty cluster so WAL measurements cannot overlap. Use 1 or 100 regions.
+-- From the repository root with awk on the client.
 -- java net.firedevops.firemud.common.command.RegionCommandStorageSample 100 7200 |
---   psql -X -q -v ON_ERROR_STOP=1 -f measure-region-command-contract.sql -f -
+--   psql -X -q -v ON_ERROR_STOP=1 -f dev-tools/validation/measure-region-command-contract.sql -f -
 -- 125 commands every 250 ms for three 10-minute windows. Scale 15-minute
 -- pieces to 75 seconds to preserve eight pieces per retention window.
 \set ON_ERROR_STOP on
 CREATE SCHEMA measure_session;
 SET search_path = measure_session;
-\ir ../../services/game-session-service/src/contract/V1094__region_commands.sql
+-- Load only the tables and indexes. The fixture sets its own cutoff.
+\set session_ddl `awk '/^INSERT INTO gs_command_cutoff/ {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1094__region_commands.sql`
+SELECT :'session_ddl' \gexec
 SELECT version();
 SELECT name, setting, unit FROM pg_settings
 WHERE name IN ('block_size','shared_buffers','default_toast_compression','autovacuum','fsync','synchronous_commit');

@@ -1,11 +1,14 @@
--- Run with psql -X -v ON_ERROR_STOP=1 -f against an isolated PostgreSQL database.
+-- From the repository root against an isolated PostgreSQL database with awk on the client.
+-- psql -X -v ON_ERROR_STOP=1 -f dev-tools/validation/test-region-command-contract.sql
 -- All objects and examples are rolled back. Keep the owners' schemas separate.
 BEGIN;
 SET LOCAL lock_timeout = '500ms';
 CREATE SCHEMA contract_session;
 SET LOCAL search_path = contract_session;
 CREATE TABLE existing_data AS SELECT 42 AS value;
-\ir ../../services/game-session-service/src/contract/V1094__region_commands.sql
+-- Load only the tables and indexes. The fixture sets its own cutoff.
+\set session_ddl `awk '/^INSERT INTO gs_command_cutoff/ {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1094__region_commands.sql`
+SELECT :'session_ddl' \gexec
 
 -- Adjacent 15-minute pieces using the high 48 bits of UUIDv7.
 CREATE TABLE history_first PARTITION OF gs_command_history
