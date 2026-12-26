@@ -30,7 +30,6 @@ SOURCE_LABEL = "net.firedevops.firemud.play.source"
 HOST = "dev.preview.firedevops.net"
 PUBLISHER = "github.com/benhook1013/FireMUD/.github/workflows/runtime-images.yml"
 TOOL = "dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py"
-NODE = "firemud-playable-dev-control-plane"
 GAME_UNIT, WEB_UNIT = "firemud-playtest.service", "firemud-playtest-web.service"
 ENTRANCE_UNIT = "haproxy.service"
 # HAProxy uses the second one. The first is for a person on the server itself.
@@ -458,21 +457,13 @@ class Server:
         self.save(blocked=None, changing=None, newWorld=None, failed=None, backupTried=None, fixable=None, fixableUntil=None)
 
     def open(self):
-        """The game's service. After a restart of the box or of Docker every process is new, and has to register."""
+        """The game's service. The tool itself starts the stopped node and registers the game after a restart."""
         # systemd tries again every half minute, so the game opens by itself after `retry`.
         require(not self.state.get("changing") and not self.state.get("blocked"), "The game stays closed for a person")
         require(self.current.resolve().name == self.state.get("commit"), "The installed version isn't certain")
         checkout = self.current.resolve() / "checkout"
-        command = [self.python, str(checkout / TOOL)]
-        folder = ["--folder", str(self.folder)]
-        run(["docker", "start", NODE], stdout=subprocess.DEVNULL)
-        started = output(["docker", "inspect", "--format", "{{.State.StartedAt}}", NODE])
-        seen = self.folder.parent / "home" / "registered-node"
-        if not seen.exists() or seen.read_text(encoding="utf-8") != started:
-            run([*command, "reregister", *folder], cwd=checkout)
-            write_atomic(seen, started)
         os.chdir(checkout)
-        os.execv(self.python, [*command, "play", *folder, "--service",
+        os.execv(self.python, [self.python, str(checkout / TOOL), "play", "--folder", str(self.folder), "--service",
                                "--telnet-port", str(TELNET_PORT), "--telnet-proxy-port", str(TELNET_PROXY_PORT),
                                "--gateway-port", str(GATEWAY_PORT)])
 

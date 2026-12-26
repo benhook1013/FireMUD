@@ -34,6 +34,8 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 
 One a day, encrypted for a key that this server doesn't have. The newest 14 stay in their own OneDrive folder and the newest 7 on the server, also while OneDrive can't be reached. A backup contains the game's private keys and passwords. It can be put back only into the same cluster, with the version named in the `release.json` beside it.
 
+**These backups undo damage to the world. They don't replace a lost server:** the world is tied to its exact cluster, so without the cluster or `/var/lib/firemud-playtest/world` no backup can bring it back. Only a copy of the whole disk covers that, such as Hetzner's own server backups.
+
 ```bash
 age --decrypt --identity backup-key.txt firemud-playtest-<time>.tar.age | tar --extract --zstd
 ```
