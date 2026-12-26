@@ -587,15 +587,60 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
 
   void renew(LeaseGrant grant, Duration leaseTtl) {
     requireNoAmbientTransaction();
-    long outcome =
-        execute(
+    if (!grant.beginRenewal()) {
+      // PLAY still checks a serving grant during bridge and FINAL. After handoff it can
+      // only prove coverage of its existing bounded operation, never extend the grant.
+      if (handoffDeadline == null || handoffDeadline.isExpiredIncludingWallCutoff(handoffClock)) {
+        throw unavailable();
+      }
+      long required = Math.ceilDiv(handoffDeadline.remainingNanos(), 1_000_000L);
+      long ttl =
+          execute(
+              CanonicalGameplayRegionLeaseRedisScriptContribution.READ_ID,
+              CanonicalGameplayRegionLeaseRedisScriptContribution.READ_PATH,
+              READ_ARGUMENTS,
+              grant,
+              0L,
+              false,
+              READ_TTL_SCHEMA);
+      if (ttl <= required + 1 || handoffDeadline.isExpiredIncludingWallCutoff(handoffClock)) {
+        throw unavailable();
+      }
+      return;
+    }
+    try {
+      long outcome =
+          execute(
+              CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID,
+              CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_PATH,
+              LEASE_ARGUMENTS,
+              Objects.requireNonNull(grant, "grant"),
+              ttlMillis(leaseTtl),
+              true);
+      if (outcome != 1L) throw unavailable();
+    } finally {
+      grant.endRenewal();
+    }
+  }
+
+  /** Only the bounded frozen transfer needs a real extension for its SQL deadline. */
+  void renewForTransfer(LeaseGrant grant, Duration leaseTtl) {
+    requireNoAmbientTransaction();
+    if (handoffDeadline == null || handoffDeadline.isExpiredIncludingWallCutoff(handoffClock))
+      throw unavailable();
+    if (!grant.borrowed) {
+      renew(grant, leaseTtl);
+      return;
+    }
+    long ttl = Math.max(ttlMillis(leaseTtl), grant.recipient.transferTtl(grant));
+    if (execute(
             CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID,
             CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_PATH,
             LEASE_ARGUMENTS,
-            Objects.requireNonNull(grant, "grant"),
-            ttlMillis(leaseTtl),
-            true);
-    if (outcome != 1L) throw unavailable();
+            grant,
+            ttl,
+            true)
+        != 1L) throw unavailable();
   }
 
   void renew(LeaseGrant grant, Duration leaseTtl, Clock clock, OperationDeadline freshness) {
@@ -2023,6 +2068,51 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     private final String ownerService;
     private final String ownerInstanceId;
     private final String key;
+
+    private int renewing;
+    private boolean relinquished;
+    private RegionalLeaseOwner recipient;
+    private boolean borrowed;
+
+    static LeaseGrant fromScheduler(
+        CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+        long epoch,
+        RuntimeIdentity identity,
+        RegionalLeaseOwner owner,
+        String token) {
+      var grant =
+          new LeaseGrant(
+              source, epoch, token, requireOwnerService(identity), requireOwnerInstance(identity));
+      grant.recipient = Objects.requireNonNull(owner);
+      grant.borrowed = true;
+      grant.relinquished = true;
+      return grant;
+    }
+
+    long regionEpoch() {
+      return regionEpoch;
+    }
+
+    private synchronized boolean beginRenewal() {
+      if (relinquished) return false;
+      renewing++;
+      return true;
+    }
+
+    private synchronized void endRenewal() {
+      renewing--;
+    }
+
+    /** Relinquish before publishing. A crash in between leaves the key to expire. */
+    synchronized void handoffTo(RegionalLeaseOwner owner) {
+      Objects.requireNonNull(owner);
+      if (recipient == owner) return;
+      if (relinquished || renewing != 0) throw unavailable();
+      relinquished = true;
+      owner.accept(
+          source.tenantId(), source.gameInstanceId(), source.regionId(), regionEpoch, token);
+      recipient = owner;
+    }
 
     private LeaseGrant(
         CanonicalGameplayRegionRuntimeStatusRepository.Source source,

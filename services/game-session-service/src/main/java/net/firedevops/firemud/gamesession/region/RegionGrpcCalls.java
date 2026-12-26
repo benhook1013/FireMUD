@@ -1,0 +1,99 @@
+package net.firedevops.firemud.gamesession.region;
+
+import io.grpc.Deadline;
+import io.grpc.ManagedChannel;
+import java.util.ArrayList;
+import java.util.List;
+import javax.net.ssl.SSLException;
+import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
+import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
+import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
+import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
+import net.firedevops.firemud.gamelogic.v1.RegionPlanningServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchRequest;
+import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchResponse;
+import net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.SettleRegionRequest;
+import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+/** Only the scheduler retries. A settle never waits for a stream on the busy Apply channel. */
+final class RegionGrpcCalls implements RegionCalls, AutoCloseable {
+  private final List<ManagedChannel> channels = new ArrayList<>();
+  private final RegionPlanningServiceGrpc.RegionPlanningServiceBlockingStub logic;
+  private final RegionMovesServiceGrpc.RegionMovesServiceBlockingStub world;
+  private final RegionMovesServiceGrpc.RegionMovesServiceBlockingStub recovery;
+
+  RegionGrpcCalls(
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tls,
+      GrpcChannelFactory factory,
+      String namespace)
+      throws SSLException {
+    if (tls.isPlaintext()) throw new IllegalArgumentException("Regional RPCs require mTLS");
+    String prefix = "spiffe://firemud/ns/" + namespace + "/sa/";
+    try {
+      var peer = prefix + "game-logic-service";
+      logic =
+          RegionPlanningServiceGrpc.newBlockingStub(
+                  open(factory, tls, endpoints.getGameLogicService()))
+              .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
+              .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer));
+      world = moves(open(factory, tls, endpoints.getWorldManagementService()), prefix);
+      recovery = moves(open(factory, tls, endpoints.getWorldManagementService()), prefix);
+    } catch (SSLException | RuntimeException failure) {
+      close();
+      throw failure;
+    }
+  }
+
+  private ManagedChannel open(
+      GrpcChannelFactory factory, CommonGrpcClientProperties tls, String target)
+      throws SSLException {
+    var channel = factory.buildNonRetryingChannel(target, 6565, tls, false);
+    channels.add(channel);
+    return channel;
+  }
+
+  private static RegionMovesServiceGrpc.RegionMovesServiceBlockingStub moves(
+      ManagedChannel channel, String prefix) {
+    var peer = prefix + "world-management-service";
+    return RegionMovesServiceGrpc.newBlockingStub(channel)
+        .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
+        .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer));
+  }
+
+  private static void check() {
+    if (TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isSynchronizationActive()) {
+      throw new IllegalStateException("Regional RPC inside transaction");
+    }
+  }
+
+  @Override
+  public PlanMovesResponse plan(PlanMovesRequest request, Deadline deadline) {
+    check();
+    return logic.withDeadline(deadline).planMoves(request);
+  }
+
+  @Override
+  public ApplyMoveBatchResponse apply(
+      ApplyMoveBatchRequest request, Deadline deadline, boolean recovering) {
+    check();
+    return (recovering ? recovery : world).withDeadline(deadline).applyMoveBatch(request);
+  }
+
+  @Override
+  public SettleRegionResponse settle(SettleRegionRequest request, Deadline deadline) {
+    check();
+    return recovery.withDeadline(deadline).settleRegion(request);
+  }
+
+  @Override
+  public void close() {
+    channels.forEach(ManagedChannel::shutdownNow);
+  }
+}
