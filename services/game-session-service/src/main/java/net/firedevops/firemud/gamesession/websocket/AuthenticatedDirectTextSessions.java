@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.websocket;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -10,11 +11,14 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
@@ -92,9 +96,16 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         command,
         locale,
         result -> {
-          synchronized (socket) {
-            return connection.player == player && player.served() && output.write(result);
-          }
+          if (connection.player != player || !connection.isCurrent() || !player.served())
+            return false;
+          return connection.output.offer(() -> {
+            synchronized (socket) {
+              return connection.player == player
+                  && connection.isCurrent()
+                  && player.served()
+                  && output.write(result);
+            }
+          });
         });
     return true;
   }
@@ -219,8 +230,68 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
 
   record JoinedOrdinary(DirectTextAuthenticatedLobbyScope scope, UUID joinRequestId) {}
 
+  /** Accepting a reply commits this socket to writing it in order or closing the connection. */
+  static final class SocketOutput {
+    private final ArrayDeque<BooleanSupplier> pending = new ArrayDeque<>();
+    private final Runnable disconnect;
+    private boolean writing;
+    private boolean failed;
+
+    SocketOutput(Runnable disconnect) {
+      this.disconnect = disconnect;
+    }
+
+    synchronized boolean offer(BooleanSupplier write) {
+      if (failed) return false;
+      if (pending.size() >= 32) {
+        fail();
+        return false;
+      }
+      pending.addLast(write);
+      if (!writing) {
+        writing = true;
+        Thread.startVirtualThread(this::drain);
+      }
+      return true;
+    }
+
+    private void drain() {
+      while (true) {
+        BooleanSupplier write;
+        synchronized (this) {
+          write = pending.pollFirst();
+          if (write == null) {
+            writing = false;
+            return;
+          }
+        }
+        var send = new FutureTask<Boolean>(write::getAsBoolean);
+        Thread.startVirtualThread(send);
+        try {
+          if (send.get(2, TimeUnit.SECONDS)) continue;
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+        } catch (java.util.concurrent.ExecutionException
+            | java.util.concurrent.TimeoutException unavailable) {
+          // This transport can no longer guarantee delivery of an accepted answer.
+        }
+        send.cancel(true);
+        fail();
+        return;
+      }
+    }
+
+    private synchronized void fail() {
+      if (failed) return;
+      failed = true;
+      pending.clear();
+      Thread.startVirtualThread(disconnect);
+    }
+  }
+
   public final class Connection implements DirectTextAuthenticatedLobbyCustody {
     private final WebSocketSession socket;
+    private final SocketOutput output;
     private final AuthenticatedDirectTextIngress ingress;
     private volatile Connection predecessor;
     private final ReentrantReadWriteLock lifetime = new ReentrantReadWriteLock(true);
@@ -252,6 +323,10 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     private Connection(
         WebSocketSession socket, AuthenticatedDirectTextIngress ingress, Connection predecessor) {
       this.socket = socket;
+      this.output =
+          new SocketOutput(() ->
+              AuthenticatedDirectTextSessions.this.close(
+                  socket, new CloseStatus(1013, "output_unavailable")));
       this.ingress = ingress;
       this.predecessor = predecessor;
     }

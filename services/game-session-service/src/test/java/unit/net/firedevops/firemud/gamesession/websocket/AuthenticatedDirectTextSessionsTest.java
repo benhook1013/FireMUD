@@ -804,6 +804,65 @@ class AuthenticatedDirectTextSessionsTest {
   }
 
   @Test
+  void oneBlockedSocketCannotDelayAHundredOthers() throws Exception {
+    var blocked = new CountDownLatch(1);
+    var started = new CountDownLatch(1);
+    var closed = new CountDownLatch(1);
+    var slow = new AuthenticatedDirectTextSessions.SocketOutput(closed::countDown);
+    try {
+      assertThat(
+              slow.offer(() -> {
+                started.countDown();
+                await(blocked);
+                return true;
+              }))
+          .isTrue();
+      assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+      var answered = new CountDownLatch(100);
+      for (int i = 0; i < 100; i++) {
+        var healthy =
+            new AuthenticatedDirectTextSessions.SocketOutput(() -> {
+              throw new AssertionError("Healthy socket was closed");
+            });
+        assertThat(
+                healthy.offer(() -> {
+                  answered.countDown();
+                  return true;
+                }))
+            .isTrue();
+      }
+      assertThat(answered.await(1, TimeUnit.SECONDS)).isTrue();
+      assertThat(closed.await(4, TimeUnit.SECONDS)).isTrue();
+      assertThat(slow.offer(() -> true)).isFalse();
+    } finally {
+      blocked.countDown();
+    }
+  }
+
+  @Test
+  void aFullSocketQueueClosesOnlyThatSocket() throws Exception {
+    var blocked = new CountDownLatch(1);
+    var started = new CountDownLatch(1);
+    var closed = new CountDownLatch(1);
+    var output = new AuthenticatedDirectTextSessions.SocketOutput(closed::countDown);
+    try {
+      assertThat(
+              output.offer(() -> {
+                started.countDown();
+                await(blocked);
+                return true;
+              }))
+          .isTrue();
+      assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+      for (int i = 0; i < 32; i++) assertThat(output.offer(() -> true)).isTrue();
+      assertThat(output.offer(() -> true)).isFalse();
+      assertThat(closed.await(1, TimeUnit.SECONDS)).isTrue();
+    } finally {
+      blocked.countDown();
+    }
+  }
+
+  @Test
   void replacingTheTransportClosesOnlyItsOriginalRegionalOutputAndDefersTeardown()
       throws Exception {
     var teardown = mock(AdmittedGameplayTeardown.class);
