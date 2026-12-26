@@ -47,7 +47,7 @@ public final class AccountCredentialAbuseRedisStore
       Pattern.compile(
           Pattern.quote(PREFIX) + "pressure:" + IDENTIFIER + ":" + IDENTIFIER + ":([0-9]{1,16})");
   private final Supplier<CompletableFuture<StatefulRedisConnection<byte[], byte[]>>> reopen;
-  // The invocation lock owns all connection and lifecycle state.
+  // The invocation lock owns all connection and lifecycle state. Null until the first one opens.
   private StatefulRedisConnection<byte[], byte[]> connection;
   private volatile boolean fenced; // State transitions still require invocation ownership.
   private volatile boolean preparationTransportSuspect; // State transitions require the same lock.
@@ -81,7 +81,19 @@ public final class AccountCredentialAbuseRedisStore
       StatefulRedisConnection<byte[], byte[]> connection,
       Supplier<CompletableFuture<StatefulRedisConnection<byte[], byte[]>>> reopen) {
     return new AccountCredentialAbuseRedisStore(
-        connection, System::nanoTime, Objects.requireNonNull(reopen));
+        Objects.requireNonNull(connection, "Explicit credential-abuse connection required"),
+        System::nanoTime,
+        Objects.requireNonNull(reopen));
+  }
+
+  /**
+   * As {@link #recovering}, but the first invocation opens the connection too, so its decision time
+   * covers connecting as well.
+   */
+  public static AccountCredentialAbuseRedisStore connecting(
+      Supplier<CompletableFuture<StatefulRedisConnection<byte[], byte[]>>> open) {
+    return new AccountCredentialAbuseRedisStore(
+        null, System::nanoTime, Objects.requireNonNull(open));
   }
 
   AccountCredentialAbuseRedisStore(
@@ -90,8 +102,10 @@ public final class AccountCredentialAbuseRedisStore
       Supplier<CompletableFuture<StatefulRedisConnection<byte[], byte[]>>> reopen) {
     this.reopen = reopen;
     this.monotonicNanos = Objects.requireNonNull(monotonicNanos);
-    this.connection =
-        Objects.requireNonNull(connection, "Explicit credential-abuse connection required");
+    if (reopen == null) {
+      Objects.requireNonNull(connection, "Explicit credential-abuse connection required");
+    }
+    this.connection = connection;
     this.catalog =
         RedisScriptCatalog.fromContributions(
             List.of(new AccountCredentialAbuseRedisScriptContribution()));
@@ -310,15 +324,18 @@ public final class AccountCredentialAbuseRedisStore
   }
 
   private boolean recoverIfFenced(Attempt attempt) throws Exception {
-    if (!fenced && !preparationTransportSuspect && connection.isOpen()) return true;
+    if (connection != null && !fenced && !preparationTransportSuspect && connection.isOpen())
+      return true;
     if (reopen == null) return false;
     // Start recovery on a fresh invocation only. Retirement proves local transport custody,
     // not whether Redis applied the old command. Never replay, refund or settle that command.
     attempt.remainingNanos();
-    if (retirement == null) retirement = Objects.requireNonNull(connection.closeAsync());
-    retirement.get(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
-    if (connection.isOpen()) return false;
-    attempt.remainingNanos();
+    if (connection != null) {
+      if (retirement == null) retirement = Objects.requireNonNull(connection.closeAsync());
+      retirement.get(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
+      if (connection.isOpen()) return false;
+      attempt.remainingNanos();
+    }
     if (opening == null) opening = Objects.requireNonNull(reopen.get());
     StatefulRedisConnection<byte[], byte[]> replacement;
     try {

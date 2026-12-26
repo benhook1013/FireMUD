@@ -104,8 +104,6 @@ class TelnetGatewayGameSessionAccountCrossServiceIntegrationTest {
     registry.add(
         "TCP_PROXY_DEFAULT_GAME_INSTANCE_ID", () -> String.valueOf(DEFAULT_GAME_INSTANCE_ID));
     registry.add("TCP_PROXY_DEFAULT_TENANT_ID", () -> String.valueOf(TENANT_ID));
-    registry.add("firemud.redis.host", REDIS::getHost);
-    registry.add("firemud.redis.port", () -> REDIS.getMappedPort(6379));
   }
 
   @AfterAll
@@ -729,7 +727,7 @@ class TelnetGatewayGameSessionAccountCrossServiceIntegrationTest {
                       "firemud.auth.jwt-secret",
                       CROSS_SERVICE_TEST_JWT_SECRET,
                       "management.endpoint.health.group.readiness.include",
-                      "readinessState,db,redis,gameplayPathReadiness"))
+                      "readinessState,db,coordinationRedis,cacheRedis,gameplayPathReadiness"))
               .withGameLogicConfigs(NestedReadinessOverrides.class)
               .withGameSessionConfigs(
                   GatewayBackedGameSessionTestOverrides.class, NestedReadinessOverrides.class)

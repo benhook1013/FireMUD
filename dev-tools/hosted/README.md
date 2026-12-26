@@ -20,9 +20,6 @@ This directory contains tooling for FireMUD's hosted Kubernetes environments.
   - fixed `develop` environment helpers
   - dev-demo-specific namespace labels, value rendering, and summary output
 
-- `playtest/`
-  - the always-on `develop` server for playing: [release publication, updates, backups and its public entrance](playtest/README.md)
-
 ## Rollout Failure Contract
 
 When a hosted deploy fails after cluster access is available, start with `shared/show-rollout-diagnostics.sh`.

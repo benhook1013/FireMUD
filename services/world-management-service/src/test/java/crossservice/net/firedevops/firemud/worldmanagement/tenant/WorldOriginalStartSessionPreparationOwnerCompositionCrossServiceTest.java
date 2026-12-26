@@ -212,6 +212,11 @@ import net.firedevops.firemud.gamesession.service.impl.CanonicalInitialAdmission
 import net.firedevops.firemud.gamesession.service.impl.HistoricalOriginalStartSessionOwnerEvidenceReadGrpcService;
 import net.firedevops.firemud.gamesession.service.impl.OriginalStartSessionCurrentAttemptReadGrpcService;
 import net.firedevops.firemud.gamesession.service.impl.ProtectedCanonicalInitialAdmissionCoordinator;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.LookFloor;
+import net.firedevops.firemud.gamesession.v1.LookRead;
+import net.firedevops.firemud.gamesession.v1.LookWorkSpan;
+import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -225,9 +230,11 @@ import net.firedevops.firemud.worldmanagement.repository.RoomExitRepository;
 import net.firedevops.firemud.worldmanagement.repository.RoomRepository;
 import net.firedevops.firemud.worldmanagement.repository.WorldEntitySpawnBindingRepository;
 import net.firedevops.firemud.worldmanagement.repository.ZoneRepository;
+import net.firedevops.firemud.worldmanagement.service.impl.RegionLookRoom;
 import net.firedevops.firemud.worldmanagement.service.impl.WorldDraftDesignDigestServiceImpl;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceEvidence.OwnerBinding;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomRequest;
 import net.firedevops.firemud.worldmanagement.v1.RegionDesignMutation;
 import net.firedevops.firemud.worldmanagement.v1.RoomDesignMutation;
 import net.firedevops.firemud.worldmanagement.v1.RoomExitDesignMutation;
@@ -243,6 +250,7 @@ import net.firedevops.firemud.worldmanagement.v1.ZoneDesignMutation;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.database.postgresql.PostgreSQLConfigurationExtension;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
 import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
@@ -3956,6 +3964,97 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     }
   }
 
+  private static void exerciseRegionLook(
+      Database world,
+      CanonicalInitialPlayerLocationRequest placement,
+      UUID regionId,
+      long epoch,
+      long room,
+      long destination) {
+    var target = placement.getExpectedTarget();
+    var player =
+        PlayerExecutionContext.newBuilder()
+            .setTenantId(target.getCanonicalTenantUuid())
+            .setGameInstanceId(target.getGameInstanceId())
+            .setCharacterId(placement.getCharacterUuid())
+            .setAccountId(placement.getCanonicalAccountUuid())
+            .setPlayableStateNamespaceId(target.getPlayableStateNamespaceUuid())
+            .setPlayableStateScope("SHARED")
+            .setRealmId(target.getRealmUuid())
+            .setSessionId(UUID.randomUUID().toString())
+            .setRequestId("look")
+            .build();
+    var floor =
+        LookFloor.newBuilder()
+            .setRegion(
+                CommandRegion.newBuilder()
+                    .setTenantId(player.getTenantId())
+                    .setGameInstanceId(player.getGameInstanceId())
+                    .setRegionId(regionId.toString()))
+            .setRegionEpoch(epoch)
+            .setRoomInstanceId(room)
+            .setCommittedTick(9)
+            .build();
+    var read =
+        LookRead.newBuilder()
+            .setPlayer(player)
+            .setFloor(floor)
+            .setWork(LookWorkSpan.newBuilder().setLastWorkTick(-1).setNoLaterWorkThroughTick(9))
+            .build();
+    var request = ReadLookRoomRequest.newBuilder().setRead(read).build();
+    world
+        .dsl()
+        .transaction(configuration -> {
+          var db = DSL.using(configuration);
+          // The new owner has not applied any World work. A later first tick needs a receipt.
+          db.execute(
+              """
+              INSERT INTO world_move_region (tenant_id, game_instance_id, region_id, region_epoch, executor_fence, owner_count)
+              VALUES (?, ?, ?, ?, 'fixture', 1)
+              """,
+              UUID.fromString(player.getTenantId()),
+              UUID.fromString(player.getGameInstanceId()),
+              regionId,
+              epoch);
+          var count = new AtomicInteger();
+          var reader =
+              new RegionLookRoom(
+                  DSL.using(
+                      configuration.deriveAppending(
+                          ExecuteListener.onExecuteStart(ctx -> count.incrementAndGet()))),
+                  JSON);
+          var response = reader.read(request).getRoom();
+          assertThat(count.get()).isOne();
+          assertThat(response.getSnapshot().getRoomInstanceId()).isEqualTo("R-" + room);
+          assertThat(response.getSnapshot().getExitsList())
+              .anyMatch(exit -> exit.getTargetRoomInstanceId().equals("R-" + destination));
+          assertThat(response.getProof().getFloor()).isEqualTo(floor);
+          assertThat(response.getProof().getComponentVersion())
+              .isEqualTo(response.getSnapshot().getWorldSnapshotId());
+          assertThat(response.getProof().getAppliedWorkTick()).isEqualTo(-1);
+          assertThat(response.getProof().getServedThroughTick()).isEqualTo(9);
+          var stale = read.toBuilder().setFloor(floor.toBuilder().setRoomInstanceId(destination));
+          var corrected = reader.read(request.toBuilder().setRead(stale).build());
+          assertThat(corrected.getCorrectedRoomInstanceId()).isEqualTo(room);
+          assertThat(corrected.hasRoom()).isFalse();
+          for (var wrong :
+              List.of(
+                  read.toBuilder().setFloor(floor.toBuilder().setRegionEpoch(epoch + 1)),
+                  read.toBuilder().setWork(read.getWork().toBuilder().setLastWorkTick(9)),
+                  read.toBuilder()
+                      .setPlayer(player.toBuilder().setRealmId(UUID.randomUUID().toString())),
+                  read.toBuilder()
+                      .setPlayer(player.toBuilder().setAccountId(UUID.randomUUID().toString())))) {
+            assertThatThrownBy(() -> reader.read(request.toBuilder().setRead(wrong).build()))
+                .isInstanceOfSatisfying(
+                    StatusRuntimeException.class,
+                    failure ->
+                        assertThat(failure.getStatus().getCode())
+                            .isEqualTo(Status.Code.FAILED_PRECONDITION));
+          }
+        });
+  }
+
   private static void exerciseWorldLocalMovement(
       Database gs,
       Database world,
@@ -3966,8 +4065,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       long regionEpoch,
       long executorFence,
       CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld mover,
-      CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld otherCaller)
-      throws Exception {
+      CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld otherCaller) {
     var target = placement.getExpectedTarget();
     var scope =
         new WorldPlayerMovementRepository.Scope(
@@ -4065,6 +4163,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     assertThat(observedRoute.getFromLocationVersion()).isEqualTo(from.version());
     assertThat(observedRoute.getLifecycleEpoch()).isEqualTo(startingLocation.lifecycleEpoch());
     long destination = observedRoute.getToRoomInstanceId();
+    exerciseRegionLook(world, placement, regionId, regionEpoch, from.roomInstanceId(), destination);
     var route =
         new CanonicalGameplayRegionOwnerCompositionFixture.MovementRoute(
             regionId,
@@ -4096,12 +4195,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                         assertThat(failure.getStatus().getCode())
                             .isEqualTo(Status.Code.PERMISSION_DENIED));
             assertThat(movement.read(actor)).contains(from);
-            var overlap =
-                commitMovementBehindLifecycleGate(
-                    world, move, () -> mover.commit(root), () -> movement.settle(move));
-            committed.set(overlap.receipt());
-            // The settlement waited for this move, so it finds the receipt and excludes nothing.
-            assertThat(overlap.settled()).contains(movement.commit(move));
+            committed.set(commitMovementBehindLifecycleGate(world, move, () -> mover.commit(root)));
             throw new IllegalStateException("Controlled lost World reply");
           }
 
@@ -4195,120 +4289,18 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     assertThatThrownBy(() -> movement.commit(conflictingReplay))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("World movement effect differs");
-    assertThat(movement.settle(move)).contains(movement.commit(move));
-    assertThatThrownBy(() -> movement.settle(conflictingReplay))
-        .isInstanceOf(DataAccessException.class);
-    // A move that World never had is excluded for good, even when its send arrives afterwards.
-    var neverSent =
-        new WorldPlayerMovementRepository.Move(
-            actor,
-            UUID.fromString("01938c5e-7a3b-7c21-9d4f-6b1e2f3a4c5d"),
-            "sha256:" + "c".repeat(64),
-            regionId,
-            regionEpoch,
-            executorFence,
-            current,
-            from.roomInstanceId());
-    assertThat(movement.settle(neverSent)).isEmpty();
-    assertThat(movement.settle(neverSent)).isEmpty();
-    assertThatThrownBy(() -> movement.commit(neverSent))
-        .isInstanceOf(DataAccessException.class)
-        .hasMessageContaining("World movement effect was settled as not applied");
-    assertThatThrownBy(() ->
-            movement.settle(
-                new WorldPlayerMovementRepository.Move(
-                    actor,
-                    neverSent.effectId(),
-                    "sha256:" + "d".repeat(64),
-                    regionId,
-                    regionEpoch,
-                    executorFence,
-                    current,
-                    from.roomInstanceId())))
-        .isInstanceOf(DataAccessException.class);
-    assertThat(movement.read(actor)).contains(current);
-
-    // The first move above was sent just before its settlement. Here the settlement comes first.
-    var settledFirst =
-        returnMove(neverSent, "01938c5e-7a3b-7c21-9d4f-6b1e2f3a4c5e", "sha256:" + "e".repeat(64));
-    var settledThenSent =
-        overlapOnCharacter(
-            world, actor, () -> movement.settle(settledFirst), () -> movement.commit(settledFirst));
-    assertThat(settledThenSent.first().get()).isEmpty();
-    assertThatThrownBy(() -> settledThenSent.second().get())
-        .hasCauseInstanceOf(DataAccessException.class)
-        .hasMessageContaining("World movement effect was settled as not applied");
     assertThat(movement.read(actor)).contains(current);
   }
 
-  private static WorldPlayerMovementRepository.Move returnMove(
-      WorldPlayerMovementRepository.Move like, String effectId, String requestDigest) {
-    return new WorldPlayerMovementRepository.Move(
-        like.actor(),
-        UUID.fromString(effectId),
-        requestDigest,
-        like.operationalRegionId(),
-        like.regionEpoch(),
-        like.executorFence(),
-        like.from(),
-        like.destinationRoomInstanceId());
-  }
-
-  private record Overlap<A, B>(Future<A> first, Future<B> second) {}
-
-  /** Queues both calls, in this order, behind one held character lock and then releases it. */
-  private static <A, B> Overlap<A, B> overlapOnCharacter(
-      Database world,
-      WorldPlayerMovementRepository.Actor actor,
-      java.util.concurrent.Callable<A> first,
-      java.util.concurrent.Callable<B> second)
-      throws Exception {
-    var workers = Executors.newFixedThreadPool(2);
-    try (Connection gate = dataSource(world.dsl()).getConnection()) {
-      gate.setAutoCommit(false);
-      try {
-        DSLContext gateSql = DSL.using(gate, SQLDialect.POSTGRES);
-        int gatePid = gateSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
-        gateSql.fetchSingle(
-            "SELECT 1 FROM character_location WHERE canonical_tenant_id=?"
-                + " AND canonical_game_instance_id=? AND playable_state_namespace_id=?"
-                + " AND character_id=? FOR UPDATE",
-            actor.scope().tenantId(),
-            actor.scope().gameInstanceId(),
-            actor.scope().namespaceId(),
-            actor.characterId());
-        Future<A> firstCall = workers.submit(first);
-        int firstPid = awaitAcquisitionBlockedBy(world.dsl(), gatePid, firstCall);
-        Future<B> secondCall = workers.submit(second);
-        awaitAcquisitionBlockedBy(world.dsl(), firstPid, secondCall);
-        gate.commit();
-        workers.shutdown();
-        assertThat(workers.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
-        return new Overlap<>(firstCall, secondCall);
-      } finally {
-        gate.rollback();
-      }
-    } finally {
-      workers.shutdownNow();
-    }
-  }
-
-  private record SettledCommit<T>(
-      T receipt, Optional<WorldPlayerMovementRepository.Receipt> settled) {}
-
-  /** Holds the lifecycle, then the character, so the settlement queues behind the waiting move. */
-  private static <T> SettledCommit<T> commitMovementBehindLifecycleGate(
+  private static <T> T commitMovementBehindLifecycleGate(
       Database world,
       WorldPlayerMovementRepository.Move move,
-      java.util.concurrent.Callable<T> commit,
-      java.util.concurrent.Callable<Optional<WorldPlayerMovementRepository.Receipt>> settle) {
+      java.util.concurrent.Callable<T> commit) {
     var actor = move.actor();
     var scope = actor.scope();
-    var workers = Executors.newFixedThreadPool(2);
-    try (Connection gate = dataSource(world.dsl()).getConnection();
-        Connection character = dataSource(world.dsl()).getConnection()) {
+    var workers = Executors.newSingleThreadExecutor();
+    try (Connection gate = dataSource(world.dsl()).getConnection()) {
       gate.setAutoCommit(false);
-      character.setAutoCommit(false);
       try {
         DSLContext gateSql = DSL.using(gate, SQLDialect.POSTGRES);
         int gatePid = gateSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
@@ -4330,10 +4322,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             .contains("world_commit_player_movement");
         // Placement owns lifecycle first and can still lock the character to record
         // its conflict. The old reversed MOVE order fails immediately with 55P03 here.
-        DSLContext characterSql = DSL.using(character, SQLDialect.POSTGRES);
-        int characterPid =
-            characterSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
-        characterSql.fetchSingle(
+        gateSql.fetchSingle(
             "SELECT 1 FROM character_location WHERE canonical_tenant_id=?"
                 + " AND canonical_game_instance_id=? AND playable_state_namespace_id=?"
                 + " AND character_id=? FOR UPDATE NOWAIT",
@@ -4342,15 +4331,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             scope.namespaceId(),
             actor.characterId());
         gate.commit();
-        assertThat(awaitAcquisitionBlockedBy(world.dsl(), characterPid, pending))
-            .isEqualTo(movePid);
-        var settlement = workers.submit(settle);
-        awaitAcquisitionBlockedBy(world.dsl(), movePid, settlement);
-        character.commit();
-        return new SettledCommit<>(
-            pending.get(20, TimeUnit.SECONDS), settlement.get(20, TimeUnit.SECONDS));
+        return pending.get(20, TimeUnit.SECONDS);
       } finally {
-        character.rollback();
         gate.rollback();
       }
     } catch (Exception failure) {

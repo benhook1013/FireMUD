@@ -10,6 +10,7 @@ import json
 from base64 import b64decode
 
 import first_walk_layout as layout
+from first_walk_cluster import wait_until
 from first_walk_proof import still_there
 from first_walk_registration import installed_scripts
 from first_walk_release import applied_migrations, conflicts, image_migrations, pending
@@ -23,6 +24,14 @@ _FIXED = {"Namespace", "PersistentVolume", "PersistentVolumeClaim", "StorageClas
 _SERVER_FIELDS = ("creationTimestamp", "generation", "managedFields", "resourceVersion", "selfLink", "uid")
 _POSITIONS = ("SELECT coalesce(json_object_agg(character_id, runtime_room_instance_id), '{}'::json)"
               " FROM character_location;")
+# Game Session keeps every old command record while this is set.
+_GAME = layout.DATABASES[layout.GAME_SESSION]
+_RESTORED = f"UPDATE {_GAME}.gs_command_cutoff SET restore_pending = true;"
+_IS_RESTORED = f"SELECT restore_pending FROM {_GAME}.gs_command_cutoff;"
+_SETTLED = (f"UPDATE {_GAME}.gs_command_cutoff SET restore_pending = false"
+            f" WHERE NOT EXISTS (SELECT FROM {_GAME}.gs_region_command)"
+            f" AND NOT EXISTS (SELECT FROM {_GAME}.gs_command_region WHERE open_batch_id IS NOT NULL)"
+            " RETURNING 'settled';")
 
 
 class NeedsNewWorld(RuntimeError):
@@ -201,9 +210,26 @@ def put_back(tool):
             # The copy was made after the revocation, so the old database says revoked too.
             tool.journal.registration = None
         tool.cluster.start(*layout.BACKING)
+        if tool.cluster.has_copy():
+            tool.cluster.admin_sql(_GAME, _RESTORED)  # Before Game Session starts and could clean anything up.
         tool.start_services()
     tool.journal.finish(STEP, {"putBack": True})
     _clean_up(tool)
+
+
+def settle_restored(tool, seconds=120):
+    """Lets Game Session clean up old command records again, once data that was put back has no open work.
+
+    The copy was made of every store at one moment with every service stopped, so nothing else can disagree. World
+    must be registered, because it answers what was still open. If that takes too long, the next command tries again.
+    """
+    if tool.cluster.sql(_GAME, _IS_RESTORED) != "t":
+        return
+    try:
+        wait_until(lambda: tool.cluster.uncovered_sql(_GAME, _SETTLED) == "settled", seconds,
+                   "the commands that were open in the data put back")
+    except RuntimeError:
+        tool.out("Some commands from the data put back are still open, so old command records are kept for now")
 
 
 def _clean_up(tool, more=lambda: None):

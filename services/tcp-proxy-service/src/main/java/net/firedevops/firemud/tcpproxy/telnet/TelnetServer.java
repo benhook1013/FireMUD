@@ -44,7 +44,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import java.util.function.UnaryOperator;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
@@ -362,20 +361,16 @@ public final class TelnetServer {
             + " TCP_PROXY_PROXY_PROTOCOL_CLIENT_CA_CERT and TCP_PROXY_PROXY_PROTOCOL_CLIENT_ID");
   }
 
+  private record ServerSslContexts(SslContext telnet, SslContext edge) {}
+
   private void loadServerSslContexts() throws SSLException {
-    // Both listeners change certificate together, or not at all.
-    SslContext telnet = buildServerSslContext(builder -> builder);
-    SslContext edge =
-        proxyProtocolPort == NO_PORT
-            ? null
-            : buildServerSslContext(builder ->
-                builder.trustManager(new File(edgeCaPath)).clientAuth(ClientAuth.REQUIRE));
-    sslContext = telnet;
-    edgeSslContext = edge;
+    ServerSslContexts loaded = buildServerSslContexts();
+    sslContext = loaded.telnet();
+    edgeSslContext = loaded.edge();
   }
 
-  private SslContext buildServerSslContext(UnaryOperator<SslContextBuilder> settings)
-      throws SSLException {
+  /** Both listeners get the same certificate and key, read once. */
+  private ServerSslContexts buildServerSslContexts() throws SSLException {
     Path certificatePath = Path.of(certPath).toAbsolutePath().normalize();
     Path privateKeyPath = Path.of(keyPath).toAbsolutePath().normalize();
     boolean certificateProjected = isProjectedSecretFile(certificatePath);
@@ -404,11 +399,19 @@ public final class TelnetServer {
             "TCP proxy Telnet TLS certificate and key resolve to different Secret generations");
       }
 
-      SslContext candidate =
+      ServerSslContexts candidate =
           TlsServerCredentialCheck.withUsableServerCredentials(
               certificateSnapshot,
               privateKeySnapshot,
-              (key, chain) -> settings.apply(SslContextBuilder.forServer(key, chain)).build());
+              (key, chain) ->
+                  new ServerSslContexts(
+                      SslContextBuilder.forServer(key, chain).build(),
+                      proxyProtocolPort == NO_PORT
+                          ? null
+                          : SslContextBuilder.forServer(key, chain)
+                              .trustManager(new File(edgeCaPath))
+                              .clientAuth(ClientAuth.REQUIRE)
+                              .build()));
 
       if (!certificateSnapshot.equals(certificatePath.toRealPath())
           || !privateKeySnapshot.equals(privateKeyPath.toRealPath())) {

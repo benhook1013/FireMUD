@@ -1,0 +1,340 @@
+package net.firedevops.firemud.gamesession.region;
+
+import static net.firedevops.firemud.common.command.RegionCommandExamples.NORTH;
+import static net.firedevops.firemud.common.command.RegionCommandExamples.REGION;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.google.protobuf.Empty;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
+import net.firedevops.firemud.common.command.CommandTransitions.State;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Installed;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
+import net.firedevops.firemud.gamesession.region.RegionCommands.RecipientKind;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Target;
+import net.firedevops.firemud.gamesession.service.impl.TickScheduler;
+import net.firedevops.firemud.gamesession.v1.CommandHolder;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.CommandTurn;
+import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+
+class RegionSchedulerTest {
+  private final RegionCommands db = mock(RegionCommands.class);
+  private final RegionCommands.Recovery recovery = mock(RegionCommands.Recovery.class);
+  private final RegionSessions sessions = mock(RegionSessions.class);
+  private final RegionLeases leases = mock(RegionLeases.class);
+  private final RegionLeases.Lease lease = mock(RegionLeases.Lease.class);
+  private final RegionCalls calls = mock(RegionCalls.class);
+  private final AtomicLong time = new AtomicLong();
+
+  private RegionScheduler clock(int interval) {
+    var settings = new RegionSettings(interval, 5000, 300, 3, 1, 3, 3, 3, 50, 20, 2);
+    return new RegionScheduler(
+        new RegionRun.Services(db, recovery, leases, sessions, calls, settings, time::get));
+  }
+
+  RegionSchedulerTest() {
+    when(lease.correlation()).thenReturn("correlation");
+    when(lease.current()).thenReturn(true);
+    when(leases.acquire(any(), anyLong(), anyLong())).thenReturn(Optional.of(lease));
+    when(recovery.install(any(), any(), anyString()))
+        .thenReturn(new Installed(-1, Optional.empty()));
+    when(recovery.activate(any(), any())).thenReturn(true);
+    when(calls.settle(any(), any()))
+        .thenReturn(
+            SettleRegionResponse.newBuilder()
+                .setInstalledWithoutMoves(Empty.getDefaultInstance())
+                .build());
+  }
+
+  private static Target target(CommandRegion region, int cadence) {
+    return new Target(region, 1, Optional.empty(), cadence);
+  }
+
+  private static void pulseUntil(RegionScheduler scheduler, BooleanSupplier done)
+      throws InterruptedException {
+    long start = System.nanoTime();
+    while (!done.getAsBoolean() && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5)) {
+      scheduler.pulse();
+      Thread.sleep(2);
+    }
+    assertThat(done.getAsBoolean()).isTrue();
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {100, 250})
+  void dueClockSurvivesSkippedLockAndNeverSkipsAnImmediateTick(int cadence) throws Exception {
+    var ticks = new java.util.concurrent.CopyOnWriteArrayList<Long>();
+    when(db.pickOrAdvance(any(), any()))
+        .thenAnswer(i -> {
+          List<CommandTurn> due = i.getArgument(0);
+          var turn = due.getFirst();
+          ticks.add(turn.getTickId());
+          if (ticks.size() == 1) return java.util.Map.of();
+          return java.util.Map.of(turn, PlanMovesRequest.newBuilder().setTurn(turn).build());
+        });
+    when(lease.renew()).thenReturn(true);
+    try (var scheduler = clock(cadence)) {
+      scheduler.reconcile(List.of(target(REGION, cadence)));
+      pulseUntil(scheduler, () -> !ticks.isEmpty());
+      pulseUntil(
+          scheduler,
+          () -> {
+            if (ticks.size() >= 2) return true;
+            time.updateAndGet(t ->
+                Math.min(t + TimeUnit.MILLISECONDS.toNanos(4), TimeUnit.MILLISECONDS.toNanos(90)));
+            return false;
+          });
+      time.set(TimeUnit.MILLISECONDS.toNanos(cadence - 1));
+      scheduler.pulse();
+      assertThat(ticks).containsExactly(0L, 0L);
+      time.set(TimeUnit.MILLISECONDS.toNanos(cadence * 2L));
+      pulseUntil(scheduler, () -> ticks.size() >= 4);
+      assertThat(ticks).containsExactly(0L, 0L, 1L, 2L);
+    }
+  }
+
+  @Test
+  void skippedLockCannotDispatchTwiceDuringTheSamePulseOrWhileBusy() throws Exception {
+    var callsStarted = new AtomicInteger();
+    var entered = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    when(db.pickOrAdvance(any(), any()))
+        .thenAnswer(i -> {
+          callsStarted.incrementAndGet();
+          entered.countDown();
+          assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+          return java.util.Map.of();
+        });
+    try (var scheduler = clock(250)) {
+      scheduler.reconcile(List.of(target(REGION, 250)));
+      pulseUntil(scheduler, () -> entered.getCount() == 0);
+      try {
+        for (int i = 0; i < 50; i++) scheduler.pulse();
+        assertThat(callsStarted.get()).isOne();
+      } finally {
+        release.countDown();
+      }
+      // Only a later pulse can admit the skipped turn for its isolated retry.
+      when(lease.renew()).thenReturn(true);
+      pulseUntil(
+          scheduler,
+          () -> {
+            if (callsStarted.get() >= 2) return true;
+            time.addAndGet(TimeUnit.MILLISECONDS.toNanos(4));
+            return false;
+          });
+      assertThat(callsStarted.get()).isEqualTo(2);
+    }
+  }
+
+  @Test
+  void waitingOnlyDuringTheAffectedRegionsRetryPause() throws Exception {
+    var other = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();
+    var attempts = new AtomicInteger();
+    when(lease.renew()).thenReturn(true);
+    when(db.pickOrAdvance(any(), any()))
+        .thenAnswer(i -> {
+          if (attempts.incrementAndGet() == 1) throw new IllegalStateException("connection");
+          List<CommandTurn> turns = i.getArgument(0);
+          var turn = turns.getFirst();
+          return java.util.Map.of(turn, PlanMovesRequest.newBuilder().setTurn(turn).build());
+        });
+    try (var scheduler = clock(250)) {
+      scheduler.reconcile(List.of(target(REGION, 250)));
+      pulseUntil(scheduler, () -> scheduler.waiting(REGION));
+      assertThat(scheduler.waiting(other)).isFalse();
+      time.set(TimeUnit.MILLISECONDS.toNanos(249));
+      scheduler.pulse();
+      assertThat(attempts.get()).isOne();
+      time.set(TimeUnit.MILLISECONDS.toNanos(250));
+      pulseUntil(scheduler, () -> !scheduler.waiting(REGION));
+      assertThat(attempts.get()).isEqualTo(2);
+    }
+  }
+
+  @Test
+  void blockedWorldCannotUseAnotherWorldSlotOrBlockParallelRenewals() throws Exception {
+    var other = REGION.toBuilder().setGameInstanceId(UUID.randomUUID().toString()).build();
+    var same = REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build();
+    var occupied = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var renewals = new CountDownLatch(2);
+    var healthy = new AtomicInteger();
+    var blocked = new AtomicInteger();
+    when(lease.renew())
+        .thenAnswer(i -> {
+          renewals.countDown();
+          return renewals.await(5, TimeUnit.SECONDS);
+        });
+    when(db.pickOrAdvance(any(), any()))
+        .thenAnswer(i -> {
+          List<CommandTurn> due = i.getArgument(0);
+          var result = new HashMap<CommandTurn, PlanMovesRequest>();
+          for (var turn : due) {
+            var pick = PlanMovesRequest.newBuilder().setTurn(turn);
+            if (turn.getOwner().getRegion().equals(other)) healthy.incrementAndGet();
+            else pick.addMoves(NORTH);
+            result.put(turn, pick.build());
+          }
+          return result;
+        });
+    when(calls.plan(any(), any()))
+        .thenAnswer(i -> {
+          blocked.incrementAndGet();
+          occupied.countDown();
+          assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+          throw new IllegalStateException("unavailable");
+        });
+    try (var scheduler = clock(100)) {
+      scheduler.reconcile(List.of(target(REGION, 100), target(same, 100), target(other, 100)));
+      pulseUntil(scheduler, () -> occupied.getCount() == 0 && healthy.get() == 1);
+      time.set(TimeUnit.MILLISECONDS.toNanos(100));
+      pulseUntil(scheduler, () -> renewals.getCount() == 0 && healthy.get() >= 2);
+      assertThat(blocked.get()).isOne();
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
+  void noticeAndDrainedGenerationSurviveRestartUntilAcknowledged() {
+    var address =
+        new Address(
+            REGION,
+            "holder",
+            CommandHolder.newBuilder()
+                .setSessionId(NORTH.getPlayer().getSessionId())
+                .setBindingGeneration("4")
+                .setFrontEndGeneration(3)
+                .build());
+    var notice =
+        new Notice(
+            "notice",
+            RecipientKind.CONNECTION,
+            "holder",
+            List.of(
+                new Result(
+                    Optional.of(address),
+                    NORTH.getCommandId(),
+                    State.REFUSED,
+                    Optional.of(2L),
+                    "WALL",
+                    Optional.empty(),
+                    Optional.empty())));
+    when(recovery.pending(anyInt())).thenReturn(List.of(notice));
+    when(sessions.deliver(notice)).thenReturn(false, true);
+    when(recovery.drained()).thenReturn(List.of(address));
+    doThrow(new IllegalStateException()).doNothing().when(sessions).teardown(address);
+    try (var scheduler = clock(250)) {
+      scheduler.sessionEnded(address, EndReason.ENDED_BY_ACCOUNT);
+      var order = inOrder(sessions, recovery);
+      order.verify(sessions).stopOutput(address);
+      order.verify(recovery).end(address, EndReason.ENDED_BY_ACCOUNT);
+      scheduler.deliver();
+      scheduler.drain();
+      verify(recovery, never()).acknowledgeNotices(any());
+      verify(recovery, never()).acknowledgeTeardown(any());
+    }
+    try (var restarted = clock(250)) {
+      restarted.deliver();
+      restarted.drain();
+      verify(recovery).acknowledgeNotices(List.of("notice"));
+      verify(recovery).acknowledgeTeardown(address);
+    }
+  }
+
+  @Test
+  void independentTeardownsRunTogether() throws Exception {
+    var holder =
+        CommandHolder.newBuilder()
+            .setSessionId(NORTH.getPlayer().getSessionId())
+            .setBindingGeneration("1")
+            .setFrontEndGeneration(3)
+            .build();
+    var first = new Address(REGION, "front", holder);
+    var second = new Address(REGION, "front", holder.toBuilder().setFrontEndGeneration(4).build());
+    var both = new CountDownLatch(2);
+    when(recovery.drained()).thenReturn(List.of(first, second));
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              both.countDown();
+              if (!both.await(2, TimeUnit.SECONDS))
+                throw new IllegalStateException("Serialized teardown");
+              return null;
+            })
+        .when(sessions)
+        .teardown(any());
+    try (var scheduler = clock(250)) {
+      scheduler.drain();
+      verify(recovery).acknowledgeTeardown(first);
+      verify(recovery).acknowledgeTeardown(second);
+    }
+  }
+
+  @Test
+  void serviceNoticeHasNoSessionAndRemainsUntilPositiveReceipt() {
+    var result =
+        new Result(
+            Optional.empty(),
+            NORTH.getCommandId(),
+            State.NEVER,
+            Optional.empty(),
+            "",
+            Optional.empty(),
+            Optional.empty());
+    var notice = new Notice("notice", RecipientKind.SERVICE, "producer", List.of(result));
+    var second = new Notice("other", RecipientKind.SERVICE, "producer", List.of(result));
+    var pending = new Notice("pending", RecipientKind.SERVICE, "producer", List.of(result));
+    when(recovery.pending(anyInt())).thenReturn(List.of(notice, second, pending));
+    when(sessions.deliver(notice)).thenReturn(false, true);
+    when(sessions.deliver(second)).thenReturn(false, true);
+    try (var scheduler = clock(250)) {
+      scheduler.deliver();
+      verify(recovery, never()).acknowledgeNotices(any());
+      scheduler.deliver();
+      verify(recovery).acknowledgeNotices(List.of("notice", "other"));
+    }
+  }
+
+  @Test
+  void startupRefusesTwoEnginesAndAnInEpochCadenceChange() {
+    var beans = new DefaultListableBeanFactory();
+    beans.registerSingleton("numeric", mock(TickScheduler.class));
+    assertThatThrownBy(() ->
+            RegionalSchedulingConfiguration.rejectConcurrentEngines().postProcessBeanFactory(beans))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("both");
+    try (var scheduler = clock(250)) {
+      scheduler.reconcile(List.of(target(REGION, 100)));
+      scheduler.pulse();
+      verify(leases, never()).acquire(any(), anyLong(), anyLong());
+    }
+  }
+}

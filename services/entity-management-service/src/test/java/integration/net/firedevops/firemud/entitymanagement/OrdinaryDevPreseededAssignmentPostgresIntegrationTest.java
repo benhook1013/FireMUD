@@ -6,7 +6,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
@@ -15,6 +14,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import net.firedevops.firemud.common.account.AccountActorStagingEligibilityEvidence;
 import net.firedevops.firemud.common.account.RuntimeAccountIdentityEvidence;
@@ -22,7 +22,7 @@ import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.OrdinaryDevPreseededAssignmentWire;
-import net.firedevops.firemud.common.entity.PreseededActorAssignmentReceiptShape;
+import net.firedevops.firemud.common.command.RegionCommandExamples;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
 import net.firedevops.firemud.entitymanagement.service.OrdinaryDevPreseededActorAssignmentOwner;
@@ -34,7 +34,8 @@ import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentR
 import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentResult;
 import net.firedevops.firemud.entitymanagement.service.PreseededActorCorePayload;
 import net.firedevops.firemud.entitymanagement.service.impl.OrdinaryDevPreseededActorAssignmentIngress;
-import net.firedevops.firemud.entitymanagement.service.impl.OrdinaryLookEntityGrpcService;
+import net.firedevops.firemud.entitymanagement.service.impl.RegionLookEntities;
+import net.firedevops.firemud.entitymanagement.service.impl.RegionLookRpc;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorRequest;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorResponse;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
@@ -42,15 +43,16 @@ import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssig
 import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentReceipt;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePayload;
-import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentOutcome;
-import net.firedevops.firemud.entitymanagement.v1.ReadOrdinaryLookGroundRequest;
-import net.firedevops.firemud.entitymanagement.v1.ReadOrdinaryLookGroundResponse;
-import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorAssignmentReceiptRequest;
-import net.firedevops.firemud.shared.v1.RoomInstanceRef;
+import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesResponse;
+import net.firedevops.firemud.entitymanagement.v1.RegionLookServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.LookRead;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
+import org.jooq.impl.DSL;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -195,100 +197,107 @@ class OrdinaryDevPreseededAssignmentPostgresIntegrationTest {
     assertThat(reads.readRuntimeReference(selector)).isPresent();
   }
 
-  /** Entity's part of LOOK: the assigned character on proven-empty ground, or a refusal. */
   @Test
-  void looksOnlyForTheAssignedCharacterWhileItsInstanceHoldsNoItems() {
+  void looksOnlyForTheCurrentAssignedPlayerWithProvenEmptyGroundInOneStatement() {
     var character = assign(ingress).value.getCharacterUuid();
-    var look = lookRequest(character);
-
-    var seen = look("game-logic-service", look);
-    assertThat(seen.refusal).isNull();
-    assertThat(seen.value.getEmptyGroundVerified()).isTrue();
-    assertThat(seen.value.getRoom()).isEqualTo(look.getRoom());
-    assertThat(seen.value.getEntitySnapshotId()).isEqualTo(tenant + ":" + instance + ":R-7");
-    assertThat(PreseededActorAssignmentReceiptShape.matches(look.getActor(), seen.value.getActor()))
-        .isTrue();
-
-    assertThat(look("game-session-service", look).refusal).isEqualTo(Status.Code.PERMISSION_DENIED);
-    assertThat(look("game-logic-service", lookRequest(UUID.randomUUID().toString())).refusal)
-        .as("a character nobody assigned")
-        .isEqualTo(Status.Code.FAILED_PRECONDITION);
-    var anotherInstance = look.toBuilder();
-    anotherInstance.getRoomBuilder().setGameInstanceId(UUID.randomUUID().toString());
-    assertThat(look("game-logic-service", anotherInstance.build()).refusal)
-        .isEqualTo(Status.Code.INVALID_ARGUMENT);
-    var fixture = look.toBuilder();
-    fixture
-        .getActorBuilder()
-        .getExpectedTargetBuilder()
-        .setFixturePolicySeal(PreseededActorAssignmentFixturePolicySeal.getDefaultInstance());
-    assertThat(look("game-logic-service", fixture.build()).refusal)
-        .isEqualTo(Status.Code.INVALID_ARGUMENT);
-
-    // One item anywhere in the instance makes "nothing here" unprovable; its catalog row is moot.
-    new TransactionTemplate(transactions)
-        .executeWithoutResult(status -> {
-          jdbc.execute("SET LOCAL session_replication_role = replica");
-          jdbc.update(
-              "INSERT INTO room_ground_inventory"
-                  + " (tenant_id, game_instance_id, room_instance_id, item_id, quantity)"
-                  + " VALUES (1, ?, 'R-9', 1, 1)",
-              instance.toString());
-        });
-    assertThat(look("game-logic-service", look).refusal).isEqualTo(Status.Code.FAILED_PRECONDITION);
-  }
-
-  @Test
-  void aStalledCharacterReadReleasesLook() {
-    var look = lookRequest(assign(ingress).value.getCharacterUuid());
-    new TransactionTemplate(transactions)
-        .executeWithoutResult(status -> {
-          jdbc.execute(
-              "LOCK TABLE entity_preseeded_actor_assignment_operations IN ACCESS EXCLUSIVE MODE");
-          long started = System.nanoTime();
-          assertThat(look("game-logic-service", look).refusal).isEqualTo(Status.Code.UNAVAILABLE);
-          assertThat(Duration.ofNanos(System.nanoTime() - started))
-              .isLessThan(Duration.ofSeconds(10));
-        });
-    assertThat(look("game-logic-service", look).refusal).isNull();
-  }
-
-  private ReadOrdinaryLookGroundRequest lookRequest(String character) {
-    return ReadOrdinaryLookGroundRequest.newBuilder()
-        .setActor(
-            ReadPreseededActorAssignmentReceiptRequest.newBuilder()
-                .setSchemaVersion(1)
-                .setPlacementOperationUuid(UUID.randomUUID().toString())
-                .setAssignmentUuid(assignment.toString())
-                .setCanonicalAccountUuid(account.toString())
-                .setCharacterUuid(character)
-                .setIntentDigest(intent.mutationIntentDigest())
-                .setExpectedTarget(wire.getExpectedTarget()))
-        .setRoom(
-            RoomInstanceRef.newBuilder()
-                .setTenantId(tenant.toString())
-                .setGameInstanceId(instance.toString())
-                .setRoomInstanceId("R-7"))
-        .build();
-  }
-
-  private Recorded<ReadOrdinaryLookGroundResponse> look(
-      String caller, ReadOrdinaryLookGroundRequest request) {
+    var example = RegionCommandExamples.LOOK;
+    var region =
+        example.getFloor().getRegion().toBuilder()
+            .setTenantId(tenant.toString())
+            .setGameInstanceId(instance.toString());
+    var read =
+        LookRead.newBuilder()
+            .setFloor(example.getFloor().toBuilder().setRegion(region))
+            .setPlayer(
+                example.getPlayer().toBuilder()
+                    .setTenantId(tenant.toString())
+                    .setGameInstanceId(instance.toString())
+                    .setAccountId(account.toString())
+                    .setRealmId(realm.toString())
+                    .setCharacterId(character)
+                    .setPlayableStateNamespaceId(namespace.toString()))
+            .setWork(example.getEntity().toBuilder().setLastWorkTick(-1))
+            .build();
+    var request = ReadLookEntitiesRequest.newBuilder().setRead(read).build();
+    var count = new AtomicInteger();
     var service =
-        new OrdinaryLookEntityGrpcService(
+        new RegionLookEntities(
+            DSL.using(
+                dsl.configuration()
+                    .deriveAppending(
+                        ExecuteListener.onExecuteStart(ctx -> count.incrementAndGet()))));
+    var peer =
+        new GrpcPeerIdentity(
+            "spiffe://firemud/ns/playable-dev/sa/game-logic-service",
             "playable-dev",
-            PreseededActorAssignmentReceiptService.ordinaryDev(
-                characters.withStatementTimeout(1), transactions),
-            dsl,
-            transactions);
-    var recorded = new Recorded<ReadOrdinaryLookGroundResponse>();
+            "game-logic-service");
+    var rpc =
+        new RegionLookRpc(
+            method -> {
+              assertThat(method)
+                  .isEqualTo(RegionLookServiceGrpc.getReadLookEntitiesMethod().getFullMethodName());
+              return peer;
+            },
+            service);
+    var refused = new Recorded<ReadLookEntitiesResponse>();
+    rpc.readLookEntities(request, refused);
+    assertThat(refused.refusal).isEqualTo(Status.Code.PERMISSION_DENIED);
+    var session =
+        new GrpcPeerIdentity(
+            "spiffe://firemud/ns/playable-dev/sa/game-session-service",
+            "playable-dev",
+            "game-session-service");
     Context.current()
-        .withValue(
-            GrpcPeerIdentity.CONTEXT_KEY,
-            new GrpcPeerIdentity(
-                "spiffe://firemud/ns/playable-dev/sa/" + caller, "playable-dev", caller))
-        .run(() -> service.readOrdinaryLookGround(request, recorded));
-    return recorded;
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, session)
+        .run(
+            () -> new RegionLookRpc(method -> session, service).readLookEntities(request, refused));
+    assertThat(refused.refusal).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(count.get()).isZero();
+    var seen = new Recorded<ReadLookEntitiesResponse>();
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
+        .run(() -> rpc.readLookEntities(request, seen));
+    assertThat(seen.refusal).isNull();
+    var response = seen.value;
+    assertThat(count.get()).isOne();
+    assertThat(response.getEntitiesList()).isEmpty();
+    assertThat(response.getGroundList()).isEmpty();
+    assertThat(response.getProof().getComponentVersion()).startsWith("entity:");
+    assertThat(response.getProof().getFloor()).isEqualTo(read.getFloor());
+    assertThat(response.getProof().getAppliedWorkTick()).isEqualTo(-1);
+    assertThat(response.getProof().getServedThroughTick()).isEqualTo(9);
+
+    for (var wrong :
+        List.of(
+            read.toBuilder().setWork(example.getEntity()),
+            read.toBuilder()
+                .setPlayer(read.getPlayer().toBuilder().setRealmId(UUID.randomUUID().toString())),
+            read.toBuilder()
+                .setPlayer(read.getPlayer().toBuilder().setAccountId(UUID.randomUUID().toString())),
+            read.toBuilder()
+                .setPlayer(
+                    read.getPlayer().toBuilder().setCharacterId(UUID.randomUUID().toString())))) {
+      assertThatThrownBy(() -> service.read(request.toBuilder().setRead(wrong).build()))
+          .isInstanceOfSatisfying(
+              io.grpc.StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.FAILED_PRECONDITION));
+    }
+    // A holder anywhere in the instance rules out the empty-ground projection.
+    jdbc.update(
+        """
+        WITH item AS (INSERT INTO items (name, tenant_id) VALUES ('Test item', 1) RETURNING id)
+        INSERT INTO room_ground_inventory (tenant_id, game_instance_id, room_instance_id, item_id, quantity)
+        SELECT 1, ?, 'R-9', id, 1 FROM item
+        """,
+        instance.toString());
+    assertThatThrownBy(() -> service.read(request))
+        .isInstanceOfSatisfying(
+            io.grpc.StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode())
+                    .isEqualTo(Status.Code.FAILED_PRECONDITION));
   }
 
   @Test

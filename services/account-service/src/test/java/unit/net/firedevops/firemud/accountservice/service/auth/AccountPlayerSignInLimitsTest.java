@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Transport;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
@@ -36,14 +37,15 @@ class AccountPlayerSignInLimitsTest {
                             return "signed in";
                           })))
               .toList();
-      running.await();
-
-      assertThatThrownBy(() -> limits.bounded(() -> "must not run"))
-          .isInstanceOfSatisfying(
-              AuthenticationException.class,
-              refusal -> assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER"));
-
-      finish.countDown();
+      try {
+        assertThat(running.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThatThrownBy(() -> limits.bounded(() -> "must not run"))
+            .isInstanceOfSatisfying(
+                AuthenticationException.class,
+                refusal -> assertThat(refusal.getCode()).isEqualTo("AUTH_RETRY_LATER"));
+      } finally {
+        finish.countDown();
+      }
       for (var check : checks) assertThat(check.get()).isEqualTo("signed in");
     }
     assertThatThrownBy(() ->

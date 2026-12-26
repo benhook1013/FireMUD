@@ -51,7 +51,7 @@ STEPS = (
     "deliver", "commit", "publish",
     "game-session", "register", "launch", "issuer", "ingress", "browser", "join", "assignment", "walk",
 )
-# A started step of these cannot be repeated. Its own read-back decides, or the tool stops.
+# A started step of these cannot just be repeated. Its own recovery decides, or the tool stops.
 _ONCE = {"keys", "cluster", "migration", "databases"}
 # Exit codes of `update`, besides 0 for updated or already current and 1 for stopped before any change.
 NEEDS_NEW_WORLD, PUT_BACK, UPDATE_NEEDS_A_PERSON = 10, 20, 30
@@ -91,7 +91,9 @@ class FirstWalkInstall:
             if latest is not None:
                 artifact, wanted = observe(self.cluster, self.keys, self.base_config, installation_id=installation,
                                            artifact_id=self.journal.replace_operation("artifact"))
-        return self.registration.register(artifact, wanted)
+        registered = self.registration.register(artifact, wanted)
+        updates.settle_restored(self)
+        return registered
 
     def refresh_coordination(self):
         """After a Redis restart Account may rely on it again only through a newer binding."""
@@ -129,6 +131,11 @@ class FirstWalkInstall:
                 return {"databases": sorted(layout.DATABASES.values())}
             except RuntimeError:
                 pass
+        if name == "migration":
+            require(self.journal.state("databases") is None, "The databases exist, so the migration can't start over")
+            self.out("migration: it was cut off; starting it over on empty storage")
+            migration.start_over(self.cluster)
+            return self.step_migration()
         raise OutcomeUnknown(
             f"Step {name} was cut off and cannot be proven complete. Nothing was repeated. "
             "Start over with the discard command; see README, When a step was cut off")

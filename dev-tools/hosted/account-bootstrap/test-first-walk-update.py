@@ -15,6 +15,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "first-walk"))
 
+import first_walk_cluster as clusters
 import first_walk_install as installer
 import first_walk_layout as layout
 import first_walk_registration as registrations
@@ -129,6 +130,10 @@ class FakeCluster:
 
     def sql(self, _database, _statement):
         return json.dumps(self.where)
+
+    def admin_sql(self, database, statement):
+        assert self.running and database == "game_session_service" and "restore_pending = true" in statement
+        self.events.append("mark restored")
 
     def exec(self, *_args):
         return "19\n"
@@ -401,6 +406,30 @@ class UpdateTest(unittest.TestCase):
                 self.assertEqual((self.head(), self.tool.cluster.version, self.tool.cluster.data),
                                  (OLD, OLD, "old data"))
 
+    def test_game_session_keeps_old_commands_from_before_it_starts_on_data_put_back(self):
+        self.tool.fails = "play"
+        begin = self.tool.start_services
+        self.tool.start_services = lambda: (self.tool.events.append("start services"), begin())
+        with self.assertRaises(updates.PutBack):
+            updates.update(self.tool, release())
+        self.assertEqual(self.tool.events.count("mark restored"), 1)
+        self.assertEqual(self.tool.events[self.tool.events.index("mark restored") + 1], "start services")
+
+    def test_old_commands_are_cleaned_up_again_only_when_nothing_is_open(self):
+        for marked, answers, tries, said in (
+            ("f", [], 0, []), ("t", ["", "", "settled"], 3, []), ("t", ["", ""], 2, ["still open"]),
+        ):
+            with self.subTest(answers=answers):
+                clear = Mock(side_effect=answers)
+                tool = SimpleNamespace(
+                    cluster=SimpleNamespace(sql=Mock(return_value=marked), uncovered_sql=clear), out=(lines := []).append)
+                with patch.object(clusters.time, "sleep"), patch.object(
+                        clusters.time, "monotonic", side_effect=range(10)):
+                    updates.settle_restored(tool, seconds=len(answers))
+                self.assertEqual(clear.call_count, tries)
+                self.assertEqual(len(lines), len(said))
+                self.assertTrue(all(part in line for part, line in zip(said, lines, strict=True)))
+
 
 class CommandTest(unittest.TestCase):
     """The exit codes that an automatic updater acts on."""
@@ -442,8 +471,6 @@ class CommandTest(unittest.TestCase):
 class CopyTest(unittest.TestCase):
     def test_the_copy_is_complete_and_the_volume_directories_stay(self):
         import subprocess
-
-        import first_walk_cluster as clusters
 
         root = private_temporary(self)
         data = root / "data"

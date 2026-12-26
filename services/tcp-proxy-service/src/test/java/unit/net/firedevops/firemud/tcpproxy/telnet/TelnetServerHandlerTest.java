@@ -2583,7 +2583,11 @@ class TelnetServerHandlerTest {
     assertThat(channel.outboundMessages()).hasSize(1);
 
     setWritable(channel, false);
-    channel.advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis(), MILLISECONDS);
+    // The first wait would have ended here, but the client read again in between.
+    channel.advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() - 1, MILLISECONDS);
+    channel.runScheduledPendingTasks();
+    assertThat(channel.isOpen()).isTrue();
+    channel.advanceTimeBy(1, MILLISECONDS);
     channel.runScheduledPendingTasks();
     assertThat(channel.isOpen()).isFalse();
     assertThat(registry.counter("tcpproxy.telnet.discarded", "reason", "output_unread").count())

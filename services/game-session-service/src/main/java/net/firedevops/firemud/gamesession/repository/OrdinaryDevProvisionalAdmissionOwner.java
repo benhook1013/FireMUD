@@ -148,14 +148,19 @@ final class OrdinaryDevProvisionalAdmissionOwner {
         identity.tenantId(), identity.playableStateNamespaceId(), identity.characterId());
     requireCurrent(join, login, current, target, registration, deadline);
     var localOwner = new CanonicalGameplayIssuerBindingLocalOperationRepository(sql, issuer);
+    // Players enter and leave the same issuer partition together, so each step waits its turn.
     var operation =
-        localOwner.beginOrResumeOrdinaryNew(
-            new CanonicalGameplayIssuerBindingLocalOperation.Request(
-                attempt.requestId(), attempt.transitionId(), identity, null, null));
+        CanonicalGameplayIssuerPartitionBusyException.whileBusy(
+            deadline,
+            () ->
+                localOwner.beginOrResumeOrdinaryNew(
+                    new CanonicalGameplayIssuerBindingLocalOperation.Request(
+                        attempt.requestId(), attempt.transitionId(), identity, null, null)));
     var projection = new CanonicalGameplayIssuerBindingLocalProjectionRepository(sql, issuer);
     var localRedis =
         new CanonicalGameplayIssuerBindingLocalRedisOwner(redis, issuerScripts, projection, issuer);
-    localRedis.projectAndRead(operation);
+    CanonicalGameplayIssuerPartitionBusyException.whileBusy(
+        deadline, () -> localRedis.projectAndRead(operation));
     var prepared = operation.preparedTransition();
     if (!identity.equals(prepared.candidate())) throw unavailable();
     requireCurrent(join, login, current, target, registration, deadline);
@@ -190,10 +195,14 @@ final class OrdinaryDevProvisionalAdmissionOwner {
     requireCurrent(join, login, current, target, registration, deadline);
     new CanonicalGameplayAccountMemberRepairOwner(sql, redis, accountMemberScripts)
         .repair(decision.bindingDecisionId());
-    var progressed = localOwner.beginOrResumeOrdinaryNew(operation.request());
-    var actual = localRedis.projectAndRead(progressed);
-    new CanonicalGameplayIssuerBindingLocalAcknowledgementRepository(sql, issuer)
-        .acknowledge(actual);
+    var acknowledgements =
+        new CanonicalGameplayIssuerBindingLocalAcknowledgementRepository(sql, issuer);
+    CanonicalGameplayIssuerPartitionBusyException.whileBusy(
+        deadline,
+        () -> {
+          var progressed = localOwner.beginOrResumeOrdinaryNew(operation.request());
+          return acknowledgements.acknowledge(localRedis.projectAndRead(progressed));
+        });
     requireCurrent(join, login, current, target, registration, deadline);
     // Custody owns the region grant for all players here and renews it while the region serves.
     var installation =
@@ -209,6 +218,7 @@ final class OrdinaryDevProvisionalAdmissionOwner {
         decision,
         placement,
         installation,
+        region.observation().getObservedRuntimeRoomKey(),
         () -> capacityRequest(attempt, join, login, current, decision));
   }
 

@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -38,11 +39,9 @@ import net.firedevops.firemud.gamesession.config.PresentationProperties;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
-import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.presentation.TextPlayerOutputRenderer;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
-import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayCommandOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
@@ -447,6 +446,14 @@ class AuthenticatedDirectTextCommandReceiverTest {
         .isEqualTo("Run JOIN <world> before PLAY <world>");
     verify(connection).withLogin(any());
     verify(connection).endCommand();
+    for (var input :
+        List.of(
+            new TextCommand(TextCommandType.LOOK, List.of(), "LOOK"),
+            new TextCommand(TextCommandType.MOVE, List.of("north"), "MOVE north"))) {
+      var refusal = receiver.receive(socket, input).commandResult();
+      assertThat(refusal.errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
+      assertThat(refusal.errorMessage()).isEqualTo("Complete PLAY before " + input.type().name());
+    }
     verifyNoInteractions(ordinary);
   }
 
@@ -503,6 +510,13 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var ordinary = mock(OrdinaryGameplayAdmissionOwner.class);
     var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
     var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    doAnswer(
+            invocation -> {
+              connection.admittedOrdinary = invocation.getArgument(0);
+              return null;
+            })
+        .when(connection)
+        .serve(admitted);
     when(ordinary.begin(currentJoin)).thenReturn(attempt);
     when(ordinary.admit(eq(attempt), eq(currentJoin), eq(login), any()))
         .thenAnswer(invocation -> {
@@ -529,8 +543,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
             null,
             null,
             null,
-            beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class),
-            beans.getBeanProvider(OrdinaryGameplayCommandOwner.class));
+            beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class));
 
     var join =
         receiver.receive(
@@ -570,89 +583,6 @@ class AuthenticatedDirectTextCommandReceiverTest {
         .withCurrentCompletedJoin(
             eq(original), eq(login), eq(connection), eq(scopeId), eq(joinId), any());
     verifyNoMoreInteractions(ordinary, lobby, selections);
-  }
-
-  @Test
-  void ordinaryLookAndMoveNeedAFreshAdmissionBeforeTheirOwnerRuns() throws Exception {
-    var socket = mock(WebSocketSession.class);
-    var sessions = mock(AuthenticatedDirectTextSessions.class);
-    var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
-    when(sessions.require(socket)).thenReturn(connection);
-    when(connection.isOrdinaryTransport()).thenReturn(true);
-    when(connection.beginCommand()).thenReturn(true);
-    var ordinary = mock(OrdinaryGameplayAdmissionOwner.class);
-    var gameplay = mock(OrdinaryGameplayCommandOwner.class);
-    var admission = mock(OrdinaryGameplayAdmissionOwner.VerifiedAdmission.class);
-    var beans = new StaticListableBeanFactory(Map.of("ordinary", ordinary, "gameplay", gameplay));
-    var receiver =
-        new AuthenticatedDirectTextCommandReceiver(
-            sessions,
-            beans.getBeanProvider(InitialGameplayLoginOwner.class),
-            beans.getBeanProvider(DirectTextWorldSelectionService.class),
-            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class),
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class),
-            beans.getBeanProvider(OrdinaryGameplayCommandOwner.class));
-    var look = new TextCommand(TextCommandType.LOOK, List.of(), "LOOK");
-    var move = new TextCommand(TextCommandType.MOVE, List.of("north"), "MOVE north");
-
-    // JOIN, or a PLAY that never finished, is not admission.
-    assertThat(receiver.receive(socket, look).commandResult().errorCode())
-        .isEqualTo("ADMISSION_UNAVAILABLE");
-    assertThat(receiver.receive(socket, move).commandResult().errorCode())
-        .isEqualTo("ADMISSION_UNAVAILABLE");
-    verifyNoInteractions(gameplay);
-
-    connection.admittedOrdinary = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
-    var scope = mock(DirectTextAuthenticatedLobbyScope.class);
-    connection.joinedOrdinary =
-        new AuthenticatedDirectTextSessions.JoinedOrdinary(scope, UUID.randomUUID());
-    when(connection.requireOrdinaryAdmission(ordinary)).thenThrow(new IllegalStateException());
-    assertThat(receiver.receive(socket, look).commandResult().errorCode()).isEqualTo("UNAVAILABLE");
-    assertThat(receiver.receive(socket, move).commandResult().errorCode()).isEqualTo("UNAVAILABLE");
-    verifyNoInteractions(gameplay);
-
-    org.mockito.Mockito.doReturn(admission).when(connection).requireOrdinaryAdmission(ordinary);
-    when(gameplay.look(admission)).thenReturn(java.util.Optional.empty());
-    assertThat(receiver.receive(socket, look).commandResult().errorCode())
-        .isEqualTo("FEATURE_UNAVAILABLE");
-    var room = PlayerOutput.message("A quiet square");
-    when(gameplay.look(admission)).thenReturn(java.util.Optional.of(room));
-    var seen = receiver.receive(socket, look);
-    assertThat(seen.commandResult().accepted()).isTrue();
-    assertThat(seen.outputs()).containsExactly(room);
-
-    // An admission that ended while the room was read hides the answer.
-    org.mockito.Mockito.doReturn(admission)
-        .doThrow(new IllegalStateException())
-        .when(connection)
-        .requireOrdinaryAdmission(ordinary);
-    var hidden = receiver.receive(socket, look);
-    assertThat(hidden.commandResult().errorCode()).isEqualTo("UNAVAILABLE");
-    assertThat(hidden.outputs()).doesNotContain(room);
-
-    org.mockito.Mockito.doReturn(admission).when(connection).requireOrdinaryAdmission(ordinary);
-    when(gameplay.move(any(), any(), any(), any()))
-        .thenReturn(
-            OrdinaryGameplayCommandOwner.MoveOutcome.APPLIED,
-            OrdinaryGameplayCommandOwner.MoveOutcome.PENDING,
-            OrdinaryGameplayCommandOwner.MoveOutcome.NOT_APPLIED,
-            OrdinaryGameplayCommandOwner.MoveOutcome.EARLIER_MOVE_PENDING,
-            OrdinaryGameplayCommandOwner.MoveOutcome.REGION_UNAVAILABLE);
-    assertThat(receiver.receive(socket, move).commandResult().accepted()).isTrue();
-    assertThat(receiver.receive(socket, move).commandResult().accepted()).isTrue();
-    assertThat(receiver.receive(socket, move).commandResult().errorCode())
-        .isEqualTo("MOVE_NOT_APPLIED");
-    assertThat(receiver.receive(socket, move).commandResult().errorCode())
-        .isEqualTo("MOVE_PENDING");
-    assertThat(receiver.receive(socket, move).commandResult().errorCode())
-        .isEqualTo("REGION_UNAVAILABLE");
-    verify(connection, org.mockito.Mockito.times(12)).endCommand();
   }
 
   @ParameterizedTest

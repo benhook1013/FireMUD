@@ -39,7 +39,7 @@ When code, tests, and docs diverge, align implementation to this doc set and the
 
 Plaintext/raw Telnet remains available for local development, automated proof, and explicitly private-network compatibility. Public player-facing hobby/self-hosted, staging, and production endpoints require TLS as established by [ADR 0033](../../decisions/adr-0033-public-player-facing-telnet-requires-tls.md); TLS-incapable clients require a trusted local wrapper or cannot connect directly.
 
-Public Telnet TLS is configured as one of two mutually exclusive modes: a dedicated edge terminates TLS and forwards plaintext Telnet plus trusted PROXY metadata to the internal-only `TCP_PROXY_PROXY_PROTOCOL_PORT`, or TCP Proxy terminates TLS directly with `TCP_PROXY_TLS_ENABLED=true` on the public listener. Do not combine edge TLS termination with TCP Proxy TLS on one path, and keep raw/PROXY-protocol listeners private.
+Public Telnet TLS is configured as one of two mutually exclusive modes: a dedicated edge terminates the player's TLS and forwards Telnet plus PROXY metadata to the internal-only `TCP_PROXY_PROXY_PROTOCOL_PORT` over its own mutually authenticated TLS connection, or TCP Proxy terminates TLS directly with `TCP_PROXY_TLS_ENABLED=true` on the public listener. Expose only one of the two publicly, and keep raw/PROXY-protocol listeners private.
 
 ## Readiness and Liveness
 

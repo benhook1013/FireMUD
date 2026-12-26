@@ -173,10 +173,10 @@ class CanonicalMovementRootRepositoryPostgresIntegrationTest {
   }
 
   @Test
-  void firstWalkIncarnationRefusesAMoveOnlyInARegionThatNeverRan() {
+  void firstWalkIncarnationRefusesARegionWithAnUnfinishedMove() {
     migrateCurrentSchema();
     var plan = plan("first-walk-open-move", 101, 4, 102);
-    repository.reserve(plan).orElseThrow();
+    var root = repository.reserve(plan).orElseThrow();
     var source =
         new OrdinaryDevRegionIncarnationSource(
             deadline -> {
@@ -190,23 +190,16 @@ class CanonicalMovementRootRepositoryPostgresIntegrationTest {
             REGION_ID,
             CanonicalGameplayRegionRedisKeys.tenantRegionTag(
                 TENANT_ID, GAME_INSTANCE_ID, REGION_ID));
-    // The region ran before, so its next owner can end this open move.
-    assertThatThrownBy(() -> source.readCurrent(region)).hasRootCauseMessage("World was asked");
+    assertThatThrownBy(() -> source.readCurrent(region))
+        .hasRootCauseMessage("Region has unfinished work from an earlier process");
 
-    dsl.execute(
-        "DELETE FROM game_session_region_runtime_status"
-            + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
-        TENANT_ID,
-        GAME_INSTANCE_ID,
-        REGION_ID);
-    var neverRan =
-        new OrdinaryDevRegionIncarnationSource(
-            deadline -> {
-              throw new UnsupportedOperationException("World was asked");
-            },
-            dsl);
-    assertThatThrownBy(() -> neverRan.readCurrent(region))
-        .hasRootCauseMessage("Region has a MOVE from before its first run");
+    assertThat(
+            repository.complete(
+                plan,
+                new CanonicalMovementRootRepository.WorldReceipt(
+                    root.effectId(), root.requestDigest(), 102, 5)))
+        .isTrue();
+    assertThatThrownBy(() -> source.readCurrent(region)).hasRootCauseMessage("World was asked");
   }
 
   @Test
