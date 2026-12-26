@@ -43,7 +43,6 @@ message ItemFact {
   Holder holder = 5;
   string container_id = 6;
   string worn_where = 7;
-  int32 contents_count = 8;
 }
 
 message ReadItemFactsRequest {
