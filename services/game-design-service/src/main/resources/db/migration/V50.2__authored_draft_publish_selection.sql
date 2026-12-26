@@ -204,9 +204,8 @@ BEGIN
       AND f.commit_id = NEW.selected_commit_id;
     IF NOT FOUND
         OR current_fence.input_digest <> NEW.selected_commit_digest
-        OR NEW.selection_json::jsonb -> 'synchronizedFence' ->> 'resultVectorDigest'
-            IS DISTINCT FROM 'sha256:'
-                || encode(sha256(convert_to(current_fence.result_vector_json, 'UTF8')), 'hex') THEN
+        OR NEW.selection_json::jsonb -> 'synchronizedFence' ->> 'resultVectorJson'
+            IS DISTINCT FROM current_fence.result_vector_json THEN
         RAISE EXCEPTION 'Stored authored Draft selection differs from the exact immutable result fence'
             USING ERRCODE = 'check_violation';
     END IF;

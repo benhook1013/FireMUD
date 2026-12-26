@@ -601,7 +601,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"16,x", "3,\\\""})
+  @CsvSource({"10,x", "3,\\\""})
   void theLargestAcceptedWorldIsCommittedPublishedAndReadBackFromItsRelease(int rooms, String text)
       throws Exception {
     deliverSource();

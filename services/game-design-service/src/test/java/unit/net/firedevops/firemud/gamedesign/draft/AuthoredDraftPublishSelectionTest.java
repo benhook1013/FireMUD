@@ -3,7 +3,6 @@ package unit.net.firedevops.firemud.gamedesign.draft;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
@@ -72,10 +71,7 @@ class AuthoredDraftPublishSelectionTest {
         .contains("\"sourceGameRowId\":\"9007199254740995\"")
         .contains("\"expectedVersionStateEpoch\":\"" + LARGE_COUNTER + "\"");
     assertThat(restored.selectedCommit().canonicalJson()).isEqualTo(binding.canonicalJson());
-    assertThat(restored.fenceResultVectorDigest())
-        .isEqualTo(
-            DraftAuthorizationFenceBinding.digest(
-                fence.resultVectorJson().getBytes(StandardCharsets.UTF_8)));
+    assertThat(restored.fenceResultVectorJson()).isEqualTo(fence.resultVectorJson());
     assertThat(restored.fenceCreatedAt()).isEqualTo("2026-10-05T00:00:00Z");
     // Independent original V43 object layout. Extraction must preserve its exact bytes/digest.
     byte[] legacy =
@@ -131,8 +127,8 @@ class AuthoredDraftPublishSelectionTest {
                             fence.commitId().toString(),
                             "inputDigest",
                             fence.inputDigest(),
-                            "resultVectorDigest",
-                            restored.fenceResultVectorDigest(),
+                            "resultVectorJson",
+                            fence.resultVectorJson(),
                             "createdAt",
                             "2026-10-05T00:00:00Z"))));
     assertThat(selection.canonicalBytes()).containsExactly(legacy);

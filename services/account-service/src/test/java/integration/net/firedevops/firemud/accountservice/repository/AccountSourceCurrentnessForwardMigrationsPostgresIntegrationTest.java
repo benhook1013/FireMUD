@@ -647,7 +647,7 @@ class AccountSourceCurrentnessForwardMigrationsPostgresIntegrationTest {
             "requestId", jsonString(selectedCommit.requestId().toString()),
             "commitId", jsonString(selectedCommit.commitId().toString()),
             "inputDigest", jsonString(selectedCommit.digest()),
-            "resultVectorDigest", jsonString("sha256:" + "0".repeat(64)),
+            "resultVectorJson", jsonString("[]"),
             "createdAt", jsonString("test-only"));
     String selectedJson =
         jsonObject(

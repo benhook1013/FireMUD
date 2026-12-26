@@ -72,7 +72,7 @@ class DevReviewedDraftProposalTest {
 
   /** Owners store, seal and send the proposal whole, so every accepted world must fit. */
   @ParameterizedTest
-  @CsvSource({"16,x", "3,x", "12,\\\"", "12,\\n", "12,\u00e9"})
+  @CsvSource({"10,x", "3,x", "8,\\\"", "8,\\n", "8,\u00e9"})
   void theLargestAcceptedWorldFitsInOneProposal(int rooms, String text) {
     var initial = DevInitialDraftReceiptFixture.create();
     var request =
@@ -80,12 +80,6 @@ class DevReviewedDraftProposalTest {
 
     var proposal = DevReviewedDraftProposal.build(request, base(initial));
 
-    System.out.println(
-        "SIZE "
-            + text
-            + proposal.canonicalBytes().length
-            + " "
-            + request.content().canonicalJson().length());
     assertThat(proposal.canonicalBytes().length)
         .isLessThanOrEqualTo(DevReviewedDraftGrpcCodec.MAX_BINDING_BYTES);
     var response = DevReviewedDraftGrpcCodec.toResponse(request, proposal);

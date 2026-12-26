@@ -505,7 +505,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             temporary,
             new LossyChannels(),
             Duration.ofMinutes(5),
-            Optional.of(WorldContentFixture.largest(13, "words ")))) {
+            Optional.of(WorldContentFixture.largest(8, "words ")))) {
       var launched = launch.owner().launch(launch.claim, launch.request);
       launch.assertCommitted(launched);
       launch.restartGameSession();

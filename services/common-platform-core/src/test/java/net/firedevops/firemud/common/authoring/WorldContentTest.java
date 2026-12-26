@@ -89,7 +89,7 @@ class WorldContentTest {
             + "\"description\":\"A\",\"exits\":{}}},\"topics\":{"
             + topics
             + "}}",
-        "the world is too large to publish: its size is 46119, at most 37888");
+        "the world is too large to publish: its size is 46119, at most 24576");
     assertThatThrownBy(() -> WorldContent.parse(new byte[WorldContent.MAX_FILE_BYTES + 1]))
         .isInstanceOf(InvalidWorldContentException.class);
     assertThatThrownBy(() -> WorldContent.parse(new byte[] {(byte) 0xff}))
