@@ -214,13 +214,12 @@ class AuthControllerTest {
     when(accountService.issueConnectToken("boot123", new ConnectTokenRequest("scope-1", "req-7")))
         .thenReturn(
             new ConnectTokenResult(
-                1L,
-                1L,
-                42L,
+                UUID.fromString("4cae05e8-7a6b-4b14-9d44-665e3eec450b"),
+                UUID.fromString("5dbf16f9-8b7c-4c25-8e55-776f4ffd561c"),
+                UUID.fromString("6ec027fa-9c8d-4d36-9f66-88705a0e672d"),
                 "production",
                 "scope-1",
                 "conn123",
-                "jti-1",
                 "req-7",
                 "2026-03-30T00:00:00Z",
                 "2026-03-30T00:00:30Z",
@@ -236,13 +235,12 @@ class AuthControllerTest {
         .andExpect(jsonPath("$.status").value("SUCCESS"))
         .andExpect(jsonPath("$.data.connectToken").doesNotHaveJsonPath())
         .andExpect(content().string(not(containsString("conn123"))))
-        .andExpect(jsonPath("$.data.accountId").value(1))
-        .andExpect(jsonPath("$.data.tenantId").value(1))
-        .andExpect(jsonPath("$.data.gameInstanceId").value(42))
+        .andExpect(jsonPath("$.data.accountId").value("4cae05e8-7a6b-4b14-9d44-665e3eec450b"))
+        .andExpect(jsonPath("$.data.tenantId").value("5dbf16f9-8b7c-4c25-8e55-776f4ffd561c"))
+        .andExpect(jsonPath("$.data.gameInstanceId").value("6ec027fa-9c8d-4d36-9f66-88705a0e672d"))
         .andExpect(jsonPath("$.data.realmSlug").value("production"))
         .andExpect(jsonPath("$.data.connectScopeId").value("scope-1"))
         .andExpect(jsonPath("$.data.jti").doesNotHaveJsonPath())
-        .andExpect(content().string(not(containsString("jti-1"))))
         .andExpect(jsonPath("$.data.requestId").value("req-7"))
         .andExpect(jsonPath("$.data.issuedAt").value("2026-03-30T00:00:00Z"))
         .andExpect(jsonPath("$.data.expiresAt").value("2026-03-30T00:00:30Z"))
