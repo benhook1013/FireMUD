@@ -278,6 +278,11 @@ class BackupTest(unittest.TestCase):
             backups.backup(self.tool, Path("here"))
         self.assertEqual(self.events, [])
 
+    def test_a_restore_has_no_objects_to_put_back(self):
+        cluster = object.__new__(clusters.FirstWalkCluster)
+        cluster.change = lambda *_a, **_k: self.fail("kubectl refuses to apply nothing")
+        cluster.apply([], force=True)
+
     def test_the_file_holds_the_whole_copy(self):
         root = private_temporary(self)
         cluster = object.__new__(clusters.FirstWalkCluster)

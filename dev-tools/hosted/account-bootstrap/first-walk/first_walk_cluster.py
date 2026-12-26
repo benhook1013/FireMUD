@@ -263,6 +263,8 @@ class FirstWalkCluster:
 
         ``only_try`` asks Kubernetes whether it would accept the objects and changes nothing.
         """
+        if not objects:  # kubectl calls that an error.
+            return
         options = [*(["--force-conflicts"] if force or only_try else []), *(["--dry-run=server"] if only_try else [])]
         send = self.read if only_try else self.change
         send("apply", "--server-side", "--field-manager=firemud-first-walk-install", *options, "-f", "-", "-o", "name",
