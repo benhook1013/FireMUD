@@ -100,6 +100,14 @@ class RegionRunTest {
           installed = i.getArgument(1);
           return new Installed(lastTick, Optional.ofNullable(open));
         });
+    when(recovery.targets())
+        .thenAnswer(i ->
+            List.of(
+                new Target(
+                    installed.getRegion(),
+                    installed.getRegionEpoch(),
+                    Optional.of(installed),
+                    250)));
     when(recovery.activate(any(), any())).thenReturn(true);
     when(calls.settle(any(), any()))
         .thenAnswer(i -> {
@@ -337,6 +345,30 @@ class RegionRunTest {
     verify(lease).activated(installed);
     successor.retire();
     verify(lease).retire();
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {100, 250})
+  void finishAtTheOldCadenceWithoutAdmittingAnOldEpochAfterRecovery(int newInterval) {
+    var before = start(REGION);
+    stop = Stop.SEAL;
+    assertThatThrownBy(() -> tick(before)).isInstanceOf(Crash.class);
+    stop = null;
+    var nextSettings = new RegionSettings(newInterval, 5000, 60000, 4, 1, 2, 2, 3, 256, 64, 4);
+    var nextServices =
+        new RegionRun.Services(db, recovery, leases, sessions, calls, nextSettings, time::get);
+    var recovering =
+        new RegionRun(new Target(REGION, 1, Optional.of(installed), 250), nextServices, time.get());
+    recovering.run();
+    assertThat(open).isNull();
+    assertThat(outcome).isEqualTo("never");
+    doAnswer(i -> List.of(new Target(REGION, 2, Optional.of(installed), newInterval)))
+        .when(recovery)
+        .targets();
+    recovering.run();
+    assertThat(recovering.lost()).isTrue();
+    verify(recovery, never()).activate(eq(installed), any());
+    verify(lease, never()).activated(installed);
   }
 
   @Test

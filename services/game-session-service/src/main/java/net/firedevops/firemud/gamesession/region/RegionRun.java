@@ -63,6 +63,7 @@ final class RegionRun {
   private Optional<MoveBatchAnswers> answers = Optional.empty();
   private Deadline deadline;
   private boolean takeover;
+  private boolean recheckAssignment;
   boolean finished;
   private int failures;
   private String stallReason;
@@ -87,7 +88,9 @@ final class RegionRun {
                 target.prior().map(p -> Math.incrementExact(p.getOwnerCount())).orElse(1L))
             .build();
     if (!MoveBatchContract.validOwner(owner)
-        || target.intervalMs() != services.settings.intervalMs()
+        || target.intervalMs() < 1
+        || (target.intervalMs() != services.settings.intervalMs()
+            && target.prior().filter(p -> p.getRegionEpoch() == target.epoch()).isEmpty())
         || target
             .prior()
             .filter(p -> !CommandTransitions.installsSuccessor(p, owner, false))
@@ -235,6 +238,12 @@ final class RegionRun {
     lastTick = installed.lastTick();
     batch = installed.open().orElse(null);
     takeover = true;
+    // The store returns the original epoch and interval until an open batch is finished.
+    if (batch == null && target.intervalMs() != services.settings.intervalMs()) {
+      retire();
+      return;
+    }
+    recheckAssignment = batch != null;
     if (lastTick < -1
         || (batch != null
             && (!batch.turn().hasTickId()
@@ -286,6 +295,20 @@ final class RegionRun {
   }
 
   private void holders() {
+    if (recheckAssignment) {
+      // Closing the batch may reveal a newer epoch. Never admit work under the old owner.
+      if (target.intervalMs() != services.settings.intervalMs()
+          || services.recovery.targets().stream()
+              .noneMatch(t ->
+                  t.region().equals(target.region())
+                      && t.epoch() == target.epoch()
+                      && t.intervalMs() == target.intervalMs()
+                      && t.prior().filter(owner::equals).isPresent())) {
+        retire();
+        return;
+      }
+      recheckAssignment = false;
+    }
     var decisions = new HashMap<Address, Disposition>();
     var waiting = services.recovery.waiting(owner);
     firstProbe.keySet().retainAll(waiting);
