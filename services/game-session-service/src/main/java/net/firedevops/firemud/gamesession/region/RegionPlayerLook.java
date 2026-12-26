@@ -71,8 +71,8 @@ public final class RegionPlayerLook {
     if (!stillServed.getAsBoolean()) return Pending.STOPPED;
     var player = target.player();
     var holder = target.holder();
-    // One snapshot covers the preceding steps, current binding and both work spans. A later
-    // command on the same connection cannot extend a LOOK that was already typed.
+    // Saved steps survive transfer, but the sequence restarts on the new binding. Only
+    // steps from this binding can have been typed after this LOOK.
     var row =
         dsl.resultQuery(
                 """
@@ -87,10 +87,13 @@ public final class RegionPlayerLook {
                   SELECT bool_or(c.state = 'IN_BATCH') AS sealed,
                          min(c.first_tick) FILTER (WHERE c.state = 'WAITING') AS first_step
                   FROM gs_region_command c
-                  WHERE c.tenant_id = s.tenant_id AND c.game_instance_id = s.game_instance_id
-                    AND c.session_id = s.session_id AND c.binding_generation = s.binding_generation
-                    AND c.front_end_generation = s.front_end_generation
-                    AND c.is_step AND c.session_sequence <= ?
+                  WHERE c.tenant_id = a.tenant_id AND c.game_instance_id = a.game_instance_id
+                    AND c.region_id = a.region_id AND c.region_epoch = a.region_epoch
+                    AND c.namespace_id = a.namespace_id AND c.actor_id = a.actor_id
+                    AND c.source_kind = 'PLAYER' AND c.is_step AND c.depends_on_place
+                    AND (c.state = 'WAITING' OR c.batch_id = r.open_batch_id)
+                    AND (c.session_id <> s.session_id OR c.binding_generation <> s.binding_generation
+                      OR c.front_end_generation <> s.front_end_generation OR c.session_sequence <= ?)
                 ) prior
                 WHERE r.tenant_id = ? AND r.game_instance_id = ? AND r.region_id = ? AND r.region_epoch = ?
                   AND a.namespace_id = ? AND a.actor_id = ?

@@ -169,6 +169,39 @@ class RegionPlayerLookIntegrationTest {
   void northLookWaitsThroughSeal() {
     save(1, 10);
     assertThat(attempt(1)).isEqualTo(Pending.WAIT);
+    seal();
+    assertThat(attempt(1)).isEqualTo(Pending.WAIT);
+    verifyNoInteractions(client);
+    finishRefusedStep();
+    assertThat(attempt(1))
+        .isInstanceOfSatisfying(View.class, view -> assertThat(view.room()).isEqualTo(102));
+  }
+
+  @Test
+  void aTransferredBindingWaitsForInheritedStepsEvenBeforeTypingItsFirstCommand() {
+    save(1, 10);
+    db.execute("UPDATE gs_command_session SET binding_generation = 3");
+    db.execute(
+        "UPDATE gs_command_actor SET open_binding_generation = 3, last_settled_sequence = 0");
+    stopped(target(1));
+    var old = target(0);
+    var successor =
+        new Target(
+            old.player(),
+            old.holder().toBuilder().setBindingGeneration("3").build(),
+            old.server(),
+            old.regionId(),
+            old.epoch(),
+            0);
+    assertThat(attempt(successor)).isEqualTo(Pending.WAIT);
+    seal();
+    assertThat(attempt(successor)).isEqualTo(Pending.WAIT);
+    verifyNoInteractions(client);
+    finishRefusedStep();
+    assertThat(attempt(successor)).isInstanceOf(View.class);
+  }
+
+  private void seal() {
     db.execute(
         """
         INSERT INTO gs_command_batch (tenant_id, game_instance_id, region_id, region_epoch, tick_id,
@@ -181,12 +214,22 @@ class RegionPlayerLookIntegrationTest {
         UPDATE gs_region_command SET state = 'IN_BATCH', batch_id = (SELECT batch_id FROM gs_command_batch),
             ordinal = 0, plan_cost = 1, step_delay_ms = 1000, plan_refusal = 'closed'
         """);
-    assertThat(attempt(1)).isEqualTo(Pending.WAIT);
-    verifyNoInteractions(client);
+    db.execute(
+        "UPDATE gs_command_region SET open_batch_id = (SELECT batch_id FROM gs_command_batch)");
+  }
+
+  private void finishRefusedStep() {
     db.execute("DELETE FROM gs_region_command");
-    when(client.look(org.mockito.ArgumentMatchers.eq(LOOK), any())).thenReturn(answer(LOOK));
-    assertThat(attempt(1))
-        .isInstanceOfSatisfying(View.class, view -> assertThat(view.room()).isEqualTo(102));
+    db.execute("UPDATE gs_command_batch SET finished_at = now()");
+    db.execute(
+        "UPDATE gs_command_region SET open_batch_id = NULL, last_tick = 10, last_batch_tick = 10");
+    when(client.look(any(), any()))
+        .thenAnswer(call -> {
+          ResolveRegionLookRequest request = call.getArgument(0);
+          assertThat(request.getFloor().getCommittedTick()).isEqualTo(10);
+          assertThat(request.getWorld().getLastWorkTick()).isEqualTo(8);
+          return answer(request);
+        });
   }
 
   @Test
@@ -279,8 +322,11 @@ class RegionPlayerLookIntegrationTest {
   }
 
   private RegionPlayerLook.Outcome attempt(long sequence) {
-    return look.attempt(
-        target(sequence), 101, "", Deadline.after(2, TimeUnit.SECONDS), served::get);
+    return attempt(target(sequence));
+  }
+
+  private RegionPlayerLook.Outcome attempt(Target target) {
+    return look.attempt(target, 101, "", Deadline.after(2, TimeUnit.SECONDS), served::get);
   }
 
   private void save(long sequence, long tick) {
