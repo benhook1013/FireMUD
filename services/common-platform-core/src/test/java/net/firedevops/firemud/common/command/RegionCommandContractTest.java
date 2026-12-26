@@ -4,6 +4,7 @@ import static net.firedevops.firemud.common.command.RegionCommandExamples.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.google.protobuf.Empty;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -128,14 +129,14 @@ class RegionCommandContractTest {
     var original = Binding.of(FIRST);
     assertEquals(
         Admission.RETURN_EXISTING,
-        CommandIntake.admission(WINDOW, FIRST, true, Optional.of(original), TRANSFERRED));
+        CommandIntake.admission(WINDOW, FIRST, true, Optional.of(original), OPEN));
     for (var collision :
         List.of(
             new Binding("other", original.actor(), original.fingerprint()),
             new Binding(original.subject(), "other", original.fingerprint()),
-            new Binding(original.subject(), original.actor(), "other"))) {
+            new Binding(original.subject(), original.actor(), EAST.getContentFingerprint()))) {
       assertEquals(
-          Admission.REFUSE,
+          Admission.REFUSED_ID,
           CommandIntake.admission(WINDOW, FIRST, true, Optional.of(collision), OPEN));
     }
   }
@@ -182,13 +183,14 @@ class RegionCommandContractTest {
 
   @Test
   void ownerCountOutlivesTheEpochAndWorldMaySkipADeadOwner() {
-    assertTrue(CommandTransitions.installsSuccessor(SEVEN, EIGHT));
-    assertFalse(CommandTransitions.installsSuccessor(SEVEN, NINE));
+    assertTrue(CommandTransitions.installsSuccessor(SEVEN, EIGHT, false));
+    assertFalse(CommandTransitions.installsSuccessor(SEVEN, NINE, false));
     assertTrue(
-        CommandTransitions.installsSuccessor(SEVEN, EIGHT.toBuilder().setRegionEpoch(2).build()));
+        CommandTransitions.installsSuccessor(
+            SEVEN, EIGHT.toBuilder().setRegionEpoch(2).build(), false));
     assertFalse(
         CommandTransitions.installsSuccessor(
-            SEVEN, EIGHT.toBuilder().setRegionEpoch(2).setOwnerCount(1).build()));
+            SEVEN, EIGHT.toBuilder().setRegionEpoch(2).setOwnerCount(1).build(), false));
     assertEquals(
         Settle.STALE, BatchTransitions.settle(Optional.of(TAKEOVER), LATE_EIGHT, Optional.empty()));
     assertEquals(
@@ -312,21 +314,25 @@ class RegionCommandContractTest {
       assertEquals(
           c.expected(),
           CommandTransitions.waitingAfterHandoff(
-              HOLDER_A, Optional.of(HOLDER_A), c.holder(), false));
+              HOLDER_A, Optional.of(HOLDER_A), c.holder(), Duration.ZERO));
       assertEquals(c.command() == State.LOST_BEFORE_STAGING, c.expected() == Disposition.LOST);
     }
     assertEquals(
+        Disposition.KEEP,
+        CommandTransitions.waitingAfterHandoff(
+            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.SERVED, Duration.ofSeconds(51)));
+    assertEquals(
         Disposition.ASK_HOLDER,
         CommandTransitions.waitingAfterHandoff(
-            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.NOT_SERVED, false));
+            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.NOT_SERVED, Duration.ZERO));
     assertEquals(
         Disposition.WAIT,
         CommandTransitions.waitingAfterHandoff(
-            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.NO_REPLY, false));
+            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.NO_REPLY, Duration.ofMillis(49999)));
     assertEquals(
         Disposition.DROP,
         CommandTransitions.waitingAfterHandoff(
-            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.NO_REPLY, true));
+            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.NO_REPLY, Duration.ofSeconds(50)));
   }
 
   @Test
@@ -363,7 +369,8 @@ class RegionCommandContractTest {
     }
     assertTrue(CommandIntake.PreviousGroup.SETTLED.permitsNext());
     assertEquals(
-        Admission.REFUSE, CommandIntake.admission(WINDOW, SECOND, true, Optional.empty(), OPEN));
+        Admission.OUT_OF_ORDER,
+        CommandIntake.admission(WINDOW, SECOND, true, Optional.empty(), OPEN));
   }
 
   @Test
@@ -446,7 +453,7 @@ class RegionCommandContractTest {
     assertEquals(
         Disposition.KEEP,
         CommandTransitions.waitingAfterHandoff(
-            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.REPLACED, false));
+            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.REPLACED, Duration.ZERO));
     assertEquals(
         Admission.STALE_BINDING,
         CommandIntake.admission(WINDOW, SECOND, true, Optional.empty(), TRANSFERRED));
@@ -469,10 +476,10 @@ class RegionCommandContractTest {
   void deletedIdsAndBatchesStayRetired() {
     assertTrue(AFTER_CLEANUP.pastCutoff(FIRST.getCommandId()));
     assertEquals(
-        Admission.REFUSE,
+        Admission.REFUSED_ID,
         CommandIntake.admission(AFTER_CLEANUP, FIRST, true, Optional.empty(), OPEN));
     assertEquals(
-        Admission.REFUSE,
+        Admission.REFUSED_ID,
         CommandIntake.admission(AFTER_CLEANUP, FIRST, true, Optional.of(Binding.of(FIRST)), OPEN));
     assertFalse(WINDOW.accepts("not-timestamped"));
     assertFalse(
@@ -558,10 +565,12 @@ class RegionCommandContractTest {
     assertEquals(2, CommandTransitions.resumedPath(resumed, c.north().getBrokenPath()));
     assertFalse(c.south().droppedByFailure(c.north().getBrokenPath()));
     assertTrue(c.south().droppedByFailure(c.east().getBrokenPath()));
-    assertTrue(Admission.REFUSE.breaksPath(true));
+    assertEquals(2, CommandTransitions.recordBreak(2, 1));
+    assertEquals(3, CommandTransitions.recordBreak(2, 3));
+    assertTrue(Admission.REFUSED_ID.breaksPath(true));
     assertFalse(Admission.NOT_OWNER.breaksPath(true));
-    assertFalse(Admission.REFUSE.breaksPath(false));
-    assertFalse(new Queued(State.WAITING, 1, true).droppedByStepBack(2, Admission.REFUSE));
+    assertFalse(Admission.REFUSED_ID.breaksPath(false));
+    assertFalse(new Queued(State.WAITING, 1, true).droppedByStepBack(2, Admission.REFUSED_ID));
   }
 
   @Test
@@ -570,7 +579,7 @@ class RegionCommandContractTest {
       assertEquals(
           reply.expected(),
           CommandTransitions.waitingAfterHandoff(
-              reply.asked(), reply.current(), HolderEvidence.GONE, false));
+              reply.asked(), reply.current(), HolderEvidence.GONE, Duration.ZERO));
     }
   }
 
@@ -598,6 +607,118 @@ class RegionCommandContractTest {
           Apply.RETURN_STORED,
           BatchTransitions.apply(
               Optional.of(NINE), tick, install.getOpenBatch(), Optional.of(c.answers())));
+    }
+  }
+
+  @Test
+  void onlyTheCurrentBindingAndNextSequenceCanBreakAPathOrSettleInput() {
+    var full = new Locked(SEVEN, Optional.of("1"), 1, 0, true, 0, 0);
+    var repeated = new Locked(SEVEN, Optional.of("1"), 1, 1, true, 0, 0);
+    var otherOwner = new Locked(NINE, Optional.of("1"), 1, 0, true, 0, 0);
+    var collision = Optional.of(Binding.of(SECOND));
+    for (var window : List.of(WINDOW, AFTER_CLEANUP)) {
+      for (var known :
+          List.of(Optional.<Binding>empty(), Optional.of(Binding.of(FIRST)), collision)) {
+        for (var entry :
+            Map.of(
+                    otherOwner, Admission.NOT_OWNER,
+                    TRANSFERRED, Admission.STALE_BINDING,
+                    repeated, Admission.OUT_OF_ORDER)
+                .entrySet()) {
+          var result = CommandIntake.admission(window, FIRST, true, known, entry.getKey());
+          assertEquals(entry.getValue(), result);
+          assertFalse(result.settlesSequence());
+          assertFalse(result.breaksPath(true));
+        }
+      }
+    }
+    var changed = FIRST.toBuilder().setNormalizedRequest(SECOND.getNormalizedRequest()).build();
+    assertEquals(
+        Admission.REFUSED_ID,
+        CommandIntake.admission(WINDOW, changed, true, Optional.of(Binding.of(FIRST)), OPEN));
+    var gap = CommandIntake.admission(AFTER_CLEANUP, SECOND, true, collision, OPEN);
+    assertEquals(Admission.OUT_OF_ORDER, gap);
+    assertFalse(gap.settlesSequence());
+    assertFalse(gap.breaksPath(true));
+    assertEquals(
+        Admission.NO_PLACE, CommandIntake.admission(WINDOW, FIRST, true, Optional.empty(), full));
+    assertEquals(
+        Admission.RETURN_EXISTING,
+        CommandIntake.admission(WINDOW, FIRST, true, Optional.of(Binding.of(FIRST)), full));
+    for (var refusal :
+        List.of(Admission.NO_PLACE, Admission.REFUSED_ID, Admission.EARLIER_STEP_FAILED)) {
+      assertTrue(refusal.settlesSequence());
+      assertTrue(refusal.breaksPath(true));
+      assertFalse(refusal.breaksPath(false));
+    }
+  }
+
+  @Test
+  void finishInTheOriginalEpochBeforeInstallingAnEmptyEpoch() {
+    var next = NINE.toBuilder().setRegionEpoch(2).build();
+    var install = INSTALL.toBuilder().setInstalling(next).build();
+    var wrong = TAKEOVER.toBuilder().setInstalling(next).build();
+    assertFalse(CommandTransitions.installsSuccessor(EIGHT, next, true));
+    assertTrue(CommandTransitions.installsSuccessor(SEVEN, EIGHT, true));
+    assertTrue(CommandTransitions.installsSuccessor(EIGHT, next, false));
+    assertEquals(
+        Settle.CONFLICT, BatchTransitions.settle(Optional.of(INSTALL), wrong, Optional.empty()));
+    assertEquals(
+        Settle.CONFLICT, BatchTransitions.settle(Optional.empty(), wrong, Optional.empty()));
+    var stored = Optional.of(LATE_SEND.getFirst().lasting());
+    assertEquals(
+        Settle.KEEP_ANSWERS, BatchTransitions.settle(Optional.of(INSTALL), LATE_EIGHT, stored));
+    assertEquals(
+        Finish.COMMIT,
+        BatchTransitions.finish(
+            new Progress(EIGHT, 9, OPEN_SEVEN.openId()), EIGHT, SEALED, false, stored));
+    assertEquals(
+        Settle.INSTALL_EMPTY,
+        BatchTransitions.settle(Optional.of(LATE_EIGHT), install, Optional.empty()));
+    assertEquals(10000, BatchTransitions.installedLastTick(Optional.of(SEVEN), EIGHT, 10000));
+    var reset = BatchTransitions.installedLastTick(Optional.of(EIGHT), next, 10000);
+    assertEquals(-1, reset);
+    var zero = BATCH.toBuilder().setTurn(TURN.toBuilder().setOwner(next).setTickId(0)).build();
+    zero = zero.toBuilder().setDigest(MoveBatchContract.digest(zero)).build();
+    assertEquals(
+        Apply.CHECK_AND_APPLY,
+        BatchTransitions.apply(Optional.of(next), reset, zero, Optional.empty()));
+    var pace = new CommandTransitions.ActorPace(10000, Optional.of(9999L));
+    assertEquals(pace, pace.forEpoch(1, 1));
+    assertEquals(-1, pace.forEpoch(1, 2).lastServedTick());
+    assertEquals(
+        0, CommandTransitions.firstStepTick(0, pace.forEpoch(1, 2).lastStepTick(), 1000, 250));
+    assertEquals(State.LOST_BEFORE_STAGING, CommandTransitions.onEpochChange(State.WAITING));
+    assertEquals(State.APPLIED, CommandTransitions.onEpochChange(State.APPLIED));
+    assertThrows(
+        IllegalStateException.class, () -> CommandTransitions.onEpochChange(State.IN_BATCH));
+  }
+
+  @Test
+  void compactManifestBindsPlayerScopeOnceAndLeavesOutTraceIds() {
+    assertEquals(125 + 219, MoveBatchContract.manifest(BATCH).length);
+    var member = BATCH.getMembers(0);
+    var retried =
+        NORTH.toBuilder().setPlayer(NORTH.getPlayer().toBuilder().setRequestId("another")).build();
+    var batch = BATCH.toBuilder().setMembers(0, member.toBuilder().setMove(retried)).build();
+    assertArrayEquals(MoveBatchContract.manifest(BATCH), MoveBatchContract.manifest(batch));
+    assertEquals(
+        Settle.REPLAY,
+        BatchTransitions.settle(
+            Optional.of(TAKEOVER),
+            TAKEOVER.toBuilder().setOpenBatch(batch).build(),
+            Optional.of(LATE_SEND.getFirst().lasting())));
+    for (var invalid :
+        List.of(
+            NORTH.toBuilder().clearContentFingerprint(),
+            NORTH.toBuilder()
+                .setPlayer(NORTH.getPlayer().toBuilder().setTenantId(REGION.getRegionId())),
+            NORTH.toBuilder()
+                .setPlayer(
+                    NORTH.getPlayer().toBuilder().setGameInstanceId(REGION.getRegionId())))) {
+      assertFalse(
+          MoveBatchContract.valid(
+              BATCH.toBuilder().setMembers(0, member.toBuilder().setMove(invalid)).build()));
     }
   }
 }

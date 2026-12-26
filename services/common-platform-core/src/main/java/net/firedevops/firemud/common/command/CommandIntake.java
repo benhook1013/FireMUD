@@ -1,5 +1,9 @@
 package net.firedevops.firemud.common.command;
 
+import com.google.protobuf.ByteString;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
@@ -66,20 +70,30 @@ public final class CommandIntake {
 
   public enum Admission {
     RETURN_EXISTING,
-    REFUSE,
+    REFUSED_ID,
+    OUT_OF_ORDER,
+    NO_PLACE,
     STALE_BINDING,
     NOT_OWNER,
     EARLIER_STEP_FAILED,
     ACCEPT;
 
-    /** Only a definitive refusal by the responsible binding can break a path. */
+    public boolean settlesSequence() {
+      return switch (this) {
+        case ACCEPT, RETURN_EXISTING, REFUSED_ID, NO_PLACE, EARLIER_STEP_FAILED -> true;
+        case NOT_OWNER, STALE_BINDING, OUT_OF_ORDER -> false;
+      };
+    }
+
     public boolean breaksPath(boolean dependsOnPlace) {
-      return dependsOnPlace && (this == REFUSE || this == EARLIER_STEP_FAILED);
+      return dependsOnPlace
+          && (this == REFUSED_ID || this == NO_PLACE || this == EARLIER_STEP_FAILED);
     }
   }
 
   /** The lookup key is (tenant, instance, command ID), independent of current routing. */
-  public record Binding(String subject, String actor, String fingerprint) {
+  @SuppressFBWarnings(value = "EI_EXPOSE_REP", justification = "Protobuf ByteString is immutable.")
+  public record Binding(String subject, String actor, ByteString fingerprint) {
     public static Binding of(ForwardedCommand command) {
       return new Binding(
           command.getPlayer().getAccountId(),
@@ -88,7 +102,19 @@ public final class CommandIntake {
     }
   }
 
+  public static ByteString fingerprint(ByteString normalizedRequest) {
+    try {
+      return ByteString.copyFrom(
+          MessageDigest.getInstance("SHA-256").digest(normalizedRequest.toByteArray()));
+    } catch (NoSuchAlgorithmException impossible) {
+      throw new IllegalStateException(impossible);
+    }
+  }
+
   /** Current actor and session after locking. A closed binding has no open generation. */
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Generated protobuf messages are immutable values.")
   public record Locked(
       RegionOwner owner,
       Optional<String> openGeneration,
@@ -104,12 +130,6 @@ public final class CommandIntake {
       boolean dependsOnPlace,
       Optional<Binding> known,
       Locked row) {
-    if (!window.accepts(command.getCommandId())) {
-      return Admission.REFUSE;
-    }
-    if (known.isPresent()) {
-      return known.get().equals(Binding.of(command)) ? Admission.RETURN_EXISTING : Admission.REFUSE;
-    }
     if (!row.owner().equals(command.getExpectedOwner())) {
       return Admission.NOT_OWNER;
     }
@@ -121,11 +141,21 @@ public final class CommandIntake {
     if (command.getSessionSequence() <= 0
         || command.getSessionSequence() != row.lastSettledSequence() + 1
         || command.getPathNumber() <= 0) {
-      return Admission.REFUSE;
+      return Admission.OUT_OF_ORDER;
+    }
+    if (!window.accepts(command.getCommandId())
+        || command.getNormalizedRequest().isEmpty()
+        || !command.getContentFingerprint().equals(fingerprint(command.getNormalizedRequest()))) {
+      return Admission.REFUSED_ID;
+    }
+    if (known.isPresent()) {
+      return known.get().equals(Binding.of(command))
+          ? Admission.RETURN_EXISTING
+          : Admission.REFUSED_ID;
     }
     if (dependsOnPlace && command.getPathNumber() <= row.brokenPath()) {
       return Admission.EARLIER_STEP_FAILED;
     }
-    return row.free() > 0 ? Admission.ACCEPT : Admission.REFUSE;
+    return row.free() > 0 ? Admission.ACCEPT : Admission.NO_PLACE;
   }
 }

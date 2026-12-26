@@ -54,9 +54,10 @@ public final class MoveBatchContract {
         && uuid(player.getAccountId())
         && uuid(player.getCharacterId())
         && uuid(player.getSessionId())
+        && (player.getRealmId().isEmpty() || uuid(player.getRealmId()))
         && CommandIntake.isV7(move.getCommandId())
         && move.getCommandRevision() > 0
-        && !move.getContentFingerprint().isBlank()
+        && move.getContentFingerprint().size() == 32
         && move.getBindingGeneration().matches("[1-9][0-9]*")
         && move.getActorOrder() > 0
         && !move.getDirection().isBlank();
@@ -150,17 +151,15 @@ public final class MoveBatchContract {
       var out = new DataOutputStream(bytes);
       var owner = batch.getTurn().getOwner();
       var region = owner.getRegion();
-      strings(
-          out,
-          "firemud/move-batch/be-v1",
-          region.getTenantId(),
-          region.getGameInstanceId(),
-          region.getRegionId(),
-          owner.getExecutorFence());
+      string(out, "firemud/move-batch/be-v1");
+      uuid(out, region.getTenantId());
+      uuid(out, region.getGameInstanceId());
+      uuid(out, region.getRegionId());
+      string(out, owner.getExecutorFence());
       out.writeLong(owner.getRegionEpoch());
       out.writeLong(owner.getOwnerCount());
       out.writeLong(batch.getTurn().getTickId());
-      strings(out, batch.getBatchId());
+      uuid(out, batch.getBatchId());
       out.writeInt(batch.getMembersCount());
       for (var member : batch.getMembersList()) {
         writeMember(out, member);
@@ -176,22 +175,22 @@ public final class MoveBatchContract {
     var player = move.getPlayer();
     var route = member.getRoute();
     out.writeInt(member.getOrdinal());
-    strings(
-        out,
-        member.getEffectId(),
-        move.getCommandId(),
-        move.getContentFingerprint(),
-        move.getBindingGeneration(),
-        move.getDirection(),
-        player.getAccountId(),
-        player.getTenantId(),
-        player.getPlayableStateNamespaceId(),
-        player.getPlayableStateScope(),
-        player.getGameInstanceId(),
-        player.getCharacterId(),
-        player.getSessionId(),
-        player.getRealmId(),
-        player.getRequestId());
+    uuid(out, member.getEffectId());
+    uuid(out, move.getCommandId());
+    move.getContentFingerprint().writeTo(out);
+    string(out, move.getBindingGeneration());
+    string(out, move.getDirection());
+    uuid(out, player.getAccountId());
+    uuid(out, player.getPlayableStateNamespaceId());
+    out.writeByte("SHARED".equals(player.getPlayableStateScope()) ? 0 : 1);
+    uuid(out, player.getCharacterId());
+    uuid(out, player.getSessionId());
+    if (player.getRealmId().isEmpty()) {
+      out.writeLong(0);
+      out.writeLong(0);
+    } else {
+      uuid(out, player.getRealmId());
+    }
     out.writeLong(move.getCommandRevision());
     out.writeLong(move.getActorOrder());
     out.writeLong(route.getFromRoomInstanceId());
@@ -201,11 +200,15 @@ public final class MoveBatchContract {
     out.writeLong(route.getLifecycleEpoch());
   }
 
-  private static void strings(DataOutputStream out, String... values) throws IOException {
-    for (String value : values) {
-      byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
-      out.writeInt(utf8.length);
-      out.write(utf8);
-    }
+  private static void uuid(DataOutputStream out, String value) throws IOException {
+    var id = UUID.fromString(value);
+    out.writeLong(id.getMostSignificantBits());
+    out.writeLong(id.getLeastSignificantBits());
+  }
+
+  private static void string(DataOutputStream out, String value) throws IOException {
+    byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
+    out.writeInt(utf8.length);
+    out.write(utf8);
   }
 }

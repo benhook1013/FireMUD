@@ -9,6 +9,7 @@ CREATE TABLE world_move_region (
     region_epoch BIGINT NOT NULL CHECK (region_epoch > 0),
     executor_fence TEXT NOT NULL CHECK (executor_fence <> ''),
     owner_count BIGINT NOT NULL CHECK (owner_count > 0),
+    -- Installing a higher epoch resets this to -1 before tick zero.
     last_batch_tick BIGINT NOT NULL DEFAULT -1 CHECK (last_batch_tick >= -1),
     settled_batch_id UUID,
     settled_digest BYTEA CHECK (octet_length(settled_digest) = 32),
@@ -32,14 +33,14 @@ CREATE TABLE world_move_batch (
     member_count INTEGER NOT NULL CHECK (member_count > 0),
     FOREIGN KEY (tenant_id, game_instance_id, region_id) REFERENCES world_move_region,
     UNIQUE (tenant_id, game_instance_id, region_id, region_epoch, tick_id),
-    UNIQUE (tenant_id, game_instance_id, region_id, batch_id, digest)
+    UNIQUE (tenant_id, game_instance_id, region_id, region_epoch, batch_id, digest)
 );
 
 -- The current installation is a live reference even if a newer Apply
 -- has moved last_batch_tick. Delete answers only with their eligible header.
 ALTER TABLE world_move_region ADD FOREIGN KEY
-    (tenant_id, game_instance_id, region_id, settled_batch_id, settled_digest)
-    REFERENCES world_move_batch (tenant_id, game_instance_id, region_id, batch_id, digest);
+    (tenant_id, game_instance_id, region_id, region_epoch, settled_batch_id, settled_digest)
+    REFERENCES world_move_batch (tenant_id, game_instance_id, region_id, region_epoch, batch_id, digest);
 
 CREATE TABLE world_move_answer (
     tenant_id UUID NOT NULL,
