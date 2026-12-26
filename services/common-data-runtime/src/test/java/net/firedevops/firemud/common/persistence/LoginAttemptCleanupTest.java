@@ -19,18 +19,22 @@ class LoginAttemptCleanupTest {
     var request = UUID.randomUUID();
     var calls = new AtomicInteger();
     var registry = new SimpleMeterRegistry();
-    var cleanup = new LoginAttemptCleanup(registry, "test", (after, id) -> {
-      int call = calls.incrementAndGet();
-      if (call == 1 || call == 4) {
-        assertThat(after).isNull();
-        assertThat(id).isNull();
-        return new LoginAttemptCleanup.Page(0, 900, time, request);
-      }
-      assertThat(after).isEqualTo(time);
-      assertThat(id).isEqualTo(request);
-      if (call == 2) throw new IllegalStateException("retry");
-      return new LoginAttemptCleanup.Page(2, 0, null, null);
-    });
+    var cleanup =
+        new LoginAttemptCleanup(
+            registry,
+            "test",
+            (after, id) -> {
+              int call = calls.incrementAndGet();
+              if (call == 1 || call == 4) {
+                assertThat(after).isNull();
+                assertThat(id).isNull();
+                return new LoginAttemptCleanup.Page(0, 900, time, request);
+              }
+              assertThat(after).isEqualTo(time);
+              assertThat(id).isEqualTo(request);
+              if (call == 2) throw new IllegalStateException("retry");
+              return new LoginAttemptCleanup.Page(2, 0, null, null);
+            });
     cleanup.runPage();
     assertThatThrownBy(cleanup::runPage).isInstanceOf(IllegalStateException.class);
     assertThat(registry.get("test.login.cleanup.deleted").counter().count()).isZero();
@@ -48,18 +52,22 @@ class LoginAttemptCleanupTest {
     var release = new CountDownLatch(1);
     var finished = new CountDownLatch(1);
     var calls = new AtomicInteger();
-    var cleanup = new LoginAttemptCleanup(new SimpleMeterRegistry(), "test", (after, id) -> {
-      calls.incrementAndGet();
-      started.countDown();
-      try {
-        if (!release.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("timeout");
-        finished.countDown();
-        return new LoginAttemptCleanup.Page(0, 0, null, null);
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-        throw new IllegalStateException(interrupted);
-      }
-    });
+    var cleanup =
+        new LoginAttemptCleanup(
+            new SimpleMeterRegistry(),
+            "test",
+            (after, id) -> {
+              calls.incrementAndGet();
+              started.countDown();
+              try {
+                if (!release.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("timeout");
+                finished.countDown();
+                return new LoginAttemptCleanup.Page(0, 0, null, null);
+              } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(interrupted);
+              }
+            });
     try {
       cleanup.schedule();
       assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();

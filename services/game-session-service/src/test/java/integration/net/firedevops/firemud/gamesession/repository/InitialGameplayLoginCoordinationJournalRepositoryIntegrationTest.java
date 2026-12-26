@@ -586,7 +586,8 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
     try (var login = validatedResult(referenced, UUID.randomUUID())) {
       transactions.executeWithoutResult(status -> journal.recordVerifiedResult(referenced, login));
     }
-    dsl.execute("""
+    dsl.execute(
+        """
         INSERT INTO game_session_direct_text_authenticated_lobby_scope
           (scope_record_id, original_request_id, original_caller_context_id, original_attempt_fence,
            account_id, proxy_connection_id, transport_session_id, verified_token_jti,
@@ -595,14 +596,19 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
            ?, gen_random_uuid(), '1', verified_token_jti, verified_token_sha256,
            verified_token_generation, verified_issuance_fence, 'x'
         FROM game_session_initial_gameplay_login_journal WHERE request_id = ?
-        """, ACCOUNT, referenced.requestId());
+        """,
+        ACCOUNT,
+        referenced.requestId());
     var reply = receipt(recent, UUID.randomUUID(), Disposition.RETIRED);
     transactions.executeWithoutResult(status -> {
       for (var original : List.of(old, referenced, recent, late)) {
         journal.abandon(original);
         journal.freezeRetirementRequest(original);
-        journal.recordDisposalReceipt(original, original.equals(recent)
-            ? reply : receipt(original, UUID.randomUUID(), Disposition.RETIRED));
+        journal.recordDisposalReceipt(
+            original,
+            original.equals(recent)
+                ? reply
+                : receipt(original, UUID.randomUUID(), Disposition.RETIRED));
       }
     });
     rejectedSql("UPDATE " + TABLE + " SET finished_at = now() - interval '10 days'");
@@ -635,11 +641,17 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
 
   @Test
   void twoIndependentSweepsSkipOneAnothersLocksAndBoundEachPage() throws Exception {
-    dsl.execute("INSERT INTO " + TABLE + " (request_id,caller_context_id,expected_attempt_fence)"
-        + " SELECT gen_random_uuid(),gen_random_uuid(),1 FROM generate_series(1,501)");
-    dsl.execute("UPDATE " + TABLE + " SET abandoned=true, abandoned_at=now(),"
-        + " retirement_request_bytes='x', disposal_operation_id=gen_random_uuid(),"
-        + " disposal_disposition='RETIRED',disposal_proof_kind='PHYSICAL_TOKEN_DENIAL'");
+    dsl.execute(
+        "INSERT INTO "
+            + TABLE
+            + " (request_id,caller_context_id,expected_attempt_fence)"
+            + " SELECT gen_random_uuid(),gen_random_uuid(),1 FROM generate_series(1,501)");
+    dsl.execute(
+        "UPDATE "
+            + TABLE
+            + " SET abandoned=true, abandoned_at=now(),"
+            + " retirement_request_bytes='x', disposal_operation_id=gen_random_uuid(),"
+            + " disposal_disposition='RETIRED',disposal_proof_kind='PHYSICAL_TOKEN_DENIAL'");
     ageCompletedLogins(UUID.randomUUID());
     var configuration = new GameSessionLoginCleanupConfiguration();
     var registry = new SimpleMeterRegistry();
@@ -648,9 +660,11 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
     try (var executor = Executors.newSingleThreadExecutor()) {
       transactions.executeWithoutResult(status -> {
         first.runPage();
-        assertThat(registry.get("game.session.login.cleanup.deleted").counter().count()).isEqualTo(250);
+        assertThat(registry.get("game.session.login.cleanup.deleted").counter().count())
+            .isEqualTo(250);
         var concurrent = executor.submit(second::runPage);
-        org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> concurrent.get(5, TimeUnit.SECONDS));
+        org.junit.jupiter.api.Assertions.assertDoesNotThrow(
+            () -> concurrent.get(5, TimeUnit.SECONDS));
         assertThat(dsl.fetchCount(DSL.table(TABLE))).isOne();
       });
     }
@@ -663,8 +677,12 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
   private void ageCompletedLogins(UUID recent) {
     transactions.executeWithoutResult(status -> {
       dsl.execute("ALTER TABLE " + TABLE + " DISABLE TRIGGER gs_login_retention");
-      dsl.execute("UPDATE " + TABLE + " SET finished_at = now() - CASE WHEN request_id = ?"
-          + " THEN interval '6 days' ELSE interval '8 days' END WHERE finished_at IS NOT NULL", recent);
+      dsl.execute(
+          "UPDATE "
+              + TABLE
+              + " SET finished_at = now() - CASE WHEN request_id = ?"
+              + " THEN interval '6 days' ELSE interval '8 days' END WHERE finished_at IS NOT NULL",
+          recent);
       dsl.execute("ALTER TABLE " + TABLE + " ENABLE TRIGGER gs_login_retention");
     });
   }

@@ -9,7 +9,6 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -17,6 +16,7 @@ import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.output.CommandOutput;
 import io.lettuce.core.protocol.CommandArgs;
 import io.lettuce.core.protocol.ProtocolKeyword;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -181,7 +181,9 @@ class AccountGameplayDelegationResponseRecoveryPersistenceIntegrationTest {
 
     RecoveredCredential first =
         recoveryOwner.recoverInitialLoginResponse(intent.requestId(), accountId, caller);
-    new AccountLoginCleanupConfiguration().finishedLoginCleanup(dsl, new SimpleMeterRegistry()).runPage();
+    new AccountLoginCleanupConfiguration()
+        .finishedLoginCleanup(dsl, new SimpleMeterRegistry())
+        .runPage();
     RecoveredCredential exactRetry =
         recoveryOwner.recoverInitialLoginResponse(intent.requestId(), accountId, caller);
 

@@ -15,15 +15,20 @@ import org.springframework.context.annotation.Profile;
 public class GameSessionLoginCleanupConfiguration {
   @Bean
   public LoginAttemptCleanup finishedLoginCleanup(DSLContext dsl, MeterRegistry registry) {
-    return new LoginAttemptCleanup(registry, "game.session", (afterTime, afterRequest) -> {
-      var page = dsl.fetchSingle(
-          "SELECT * FROM gs_sweep_finished_logins(?::timestamptz, ?::uuid)",
-          afterTime, afterRequest);
-      return new LoginAttemptCleanup.Page(
-          page.get("deleted_count", Long.class),
-          page.get("oldest_seconds", Long.class),
-          page.get("next_time", OffsetDateTime.class),
-          page.get("next_request", UUID.class));
-    });
+    return new LoginAttemptCleanup(
+        registry,
+        "game.session",
+        (afterTime, afterRequest) -> {
+          var page =
+              dsl.fetchSingle(
+                  "SELECT * FROM gs_sweep_finished_logins(?::timestamptz, ?::uuid)",
+                  afterTime,
+                  afterRequest);
+          return new LoginAttemptCleanup.Page(
+              page.get("deleted_count", Long.class),
+              page.get("oldest_seconds", Long.class),
+              page.get("next_time", OffsetDateTime.class),
+              page.get("next_request", UUID.class));
+        });
   }
 }

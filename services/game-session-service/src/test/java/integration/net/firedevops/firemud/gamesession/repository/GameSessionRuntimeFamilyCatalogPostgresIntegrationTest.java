@@ -103,19 +103,35 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       UUID request = UUID.randomUUID();
       UUID caller = UUID.randomUUID();
       String journal = "game_session_initial_gameplay_login_journal";
-      f.dsl.execute("INSERT INTO " + journal + " (request_id, caller_context_id, expected_attempt_fence)"
-          + " VALUES (?, ?, 1), (gen_random_uuid(), gen_random_uuid(), 1)", request, caller);
-      f.dsl.execute("UPDATE " + journal + " SET abandoned=true, abandoned_at=now()-interval '60 days',"
-          + " retirement_request_bytes='x', disposal_operation_id=gen_random_uuid(),"
-          + " disposal_disposition='RETIRED',disposal_proof_kind='PHYSICAL_TOKEN_DENIAL'"
-          + " WHERE request_id=?", request);
+      f.dsl.execute(
+          "INSERT INTO "
+              + journal
+              + " (request_id, caller_context_id, expected_attempt_fence)"
+              + " VALUES (?, ?, 1), (gen_random_uuid(), gen_random_uuid(), 1)",
+          request,
+          caller);
+      f.dsl.execute(
+          "UPDATE "
+              + journal
+              + " SET abandoned=true, abandoned_at=now()-interval '60 days',"
+              + " retirement_request_bytes='x', disposal_operation_id=gen_random_uuid(),"
+              + " disposal_disposition='RETIRED',disposal_proof_kind='PHYSICAL_TOKEN_DENIAL'"
+              + " WHERE request_id=?",
+          request);
       migration(f.source, f.schema, f.history, "1093").migrate();
       assertThat(f.count("game_session_login_attempt_fence")).isZero();
-      assertThat(f.dsl.fetchSingle("SELECT count(*) FROM " + journal
-          + " WHERE finished_at IS NULL").get(0, Long.class)).isOne();
-      assertThat(f.dsl.fetchSingle("SELECT deleted_count FROM gs_sweep_finished_logins(NULL,NULL)")
-          .get(0, Long.class)).isZero();
-      assertThatThrownBy(() -> f.dsl.execute("DELETE FROM " + journal + " WHERE request_id=?",request))
+      assertThat(
+              f.dsl
+                  .fetchSingle("SELECT count(*) FROM " + journal + " WHERE finished_at IS NULL")
+                  .get(0, Long.class))
+          .isOne();
+      assertThat(
+              f.dsl
+                  .fetchSingle("SELECT deleted_count FROM gs_sweep_finished_logins(NULL,NULL)")
+                  .get(0, Long.class))
+          .isZero();
+      assertThatThrownBy(
+              () -> f.dsl.execute("DELETE FROM " + journal + " WHERE request_id=?", request))
           .isInstanceOf(org.jooq.exception.DataAccessException.class);
       assertThat(f.count(journal)).isEqualTo(2);
     }
