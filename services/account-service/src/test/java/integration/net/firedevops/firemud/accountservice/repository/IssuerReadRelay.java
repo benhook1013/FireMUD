@@ -8,6 +8,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -20,16 +21,21 @@ import java.util.concurrent.atomic.AtomicReference;
  * Loopback PostgreSQL relay. Drop replies to a chosen command without closing the client socket.
  */
 final class IssuerReadRelay implements AutoCloseable {
+  private static final int CANCEL_REQUEST = (1234 << 16) | 5678;
   private final ServerSocket listener;
   private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
   private final AtomicReference<IOException> failure = new AtomicReference<>();
   private final CountDownLatch stalled;
   private final CountDownLatch disconnected;
   private final String command;
+  private final boolean stallCancel;
+  private final AtomicBoolean cancelDisconnected = new AtomicBoolean();
   private volatile boolean enabled = true;
 
-  IssuerReadRelay(URI database, String command, int readers) throws IOException {
+  IssuerReadRelay(URI database, String command, int readers, boolean stallCancel)
+      throws IOException {
     this.command = command;
+    this.stallCancel = stallCancel;
     stalled = new CountDownLatch(readers);
     disconnected = new CountDownLatch(readers);
     listener = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
@@ -64,6 +70,10 @@ final class IssuerReadRelay implements AutoCloseable {
     return disconnected.getCount() == 0;
   }
 
+  boolean silentCancelDisconnected() {
+    return cancelDisconnected.get();
+  }
+
   void resume() {
     if (failure.get() != null) throw new AssertionError("PostgreSQL relay failed", failure.get());
     enabled = false;
@@ -76,7 +86,6 @@ final class IssuerReadRelay implements AutoCloseable {
       server.connect(upstream, 3_000);
       server.setTcpNoDelay(true);
       client.setTcpNoDelay(true);
-      workers.execute(() -> returnReplies(server, client, silent));
       var input = new DataInputStream(client.getInputStream());
       var output = new DataOutputStream(server.getOutputStream());
       // Startup has no type byte. Parse and Query carry the SQL text.
@@ -91,6 +100,20 @@ final class IssuerReadRelay implements AutoCloseable {
         if (size < Integer.BYTES || size > 1_048_576) throw new IOException("Invalid frame");
         byte[] payload = new byte[size - Integer.BYTES];
         input.readFully(payload);
+        if (startup) {
+          // CancelRequest has a variable-length key. Identify it by its startup code only.
+          if (enabled
+              && stallCancel
+              && payload.length >= Integer.BYTES
+              && ByteBuffer.wrap(payload).getInt() == CANCEL_REQUEST) {
+            // Accept the whole cancel packet but never send a reply or EOF. The driver must
+            // give up and close its side without the relay or PostgreSQL helping it.
+            if (input.read() != -1) throw new IOException("Unexpected data after CancelRequest");
+            cancelDisconnected.set(true);
+            return;
+          }
+          workers.execute(() -> returnReplies(server, client, silent));
+        }
         if (silent.get() && type == 'X') continue;
         if (enabled
             && (type == 'P' || type == 'Q')
@@ -122,6 +145,8 @@ final class IssuerReadRelay implements AutoCloseable {
           stalled.countDown();
         }
       }
+      // A normal CancelRequest has no response bytes. Forward the server's EOF itself.
+      if (!silent.get() && !client.isClosed()) client.shutdownOutput();
     } catch (IOException e) {
       // PostgreSQL may end the transaction before the driver's own read deadline.
       if (!silent.get() && !client.isClosed() && !listener.isClosed()) {
