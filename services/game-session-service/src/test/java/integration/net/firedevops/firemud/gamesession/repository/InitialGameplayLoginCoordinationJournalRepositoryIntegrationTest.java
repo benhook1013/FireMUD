@@ -180,7 +180,8 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
             "disposal_proof_kind",
             "created_at",
             "abandoned_at",
-            "finished_at");
+            "finished_at",
+            "next_try_at");
   }
 
   @Test

@@ -32,6 +32,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -3174,11 +3175,10 @@ class AccountGameplayDelegationRedisIntegrationTest {
               dsl.fetchOne(
                   "SELECT * FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
                   requestId));
-      var storedEnvelope =
-          Objects.requireNonNull(
-              dsl.fetchOne(
-                  "SELECT * FROM account_gameplay_delegation_response_envelopes WHERE request_id = ?",
-                  requestId));
+      String readEnvelope =
+          "SELECT * FROM account_gameplay_delegation_response_envelopes WHERE request_id = ?";
+      var storedEnvelope = dsl.fetchSingle(readEnvelope, requestId);
+      assertThat(storedEnvelope.get("finished_at")).isNull();
       assertThat(
               containsSequence(
                   storedEnvelope.get("envelope_bytes", byte[].class), discarded.compactJwtBytes()))
@@ -3239,11 +3239,7 @@ class AccountGameplayDelegationRedisIntegrationTest {
                   "SELECT * FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
                   requestId))
           .isEqualTo(storedOperation);
-      assertThat(
-              dsl.fetchOne(
-                  "SELECT * FROM account_gameplay_delegation_response_envelopes WHERE request_id = ?",
-                  requestId))
-          .isEqualTo(storedEnvelope);
+      assertThat(dsl.fetchSingle(readEnvelope, requestId)).isEqualTo(storedEnvelope);
       assertThat(
               dsl.fetchOne(
                   "SELECT * FROM account_email_login_challenge WHERE account_id = ?",
@@ -3327,22 +3323,31 @@ class AccountGameplayDelegationRedisIntegrationTest {
           .as(
               "purpose-specific denied tombstone cannot be read as an authorizing registry projection")
           .isInstanceOf(GameSessionAccountDelegationRegistryRecord.InvalidRecordException.class);
+      assertThat(dsl.fetchSingle(readEnvelope, requestId)).isEqualTo(storedEnvelope);
       var terminal = disposalOwner.retire(disposalRequest, CALLER_WORKLOAD);
       assertThat(terminal.disposition())
           .isEqualTo(
               net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult
                   .Disposition.RETIRED);
+      var retiredEnvelope = dsl.fetchSingle(readEnvelope, requestId);
+      var finishedAt = retiredEnvelope.get("finished_at", OffsetDateTime.class);
+      assertThat(finishedAt).isNotNull();
+      assertThat(finishedAt.toInstant())
+          .isAfterOrEqualTo(Instant.ofEpochMilli(committed.responseRecoveryExpiryEpochMillis()));
+      for (var field : storedEnvelope.fields()) {
+        if (!field.getName().equals("finished_at")) {
+          assertThat(Objects.deepEquals(storedEnvelope.get(field), retiredEnvelope.get(field)))
+              .as("Retirement must preserve %s", field.getName())
+              .isTrue();
+        }
+      }
       assertThat(disposalOwner.retire(disposalRequest, CALLER_WORKLOAD)).isEqualTo(terminal);
       assertThat(
               dsl.fetchOne(
                   "SELECT * FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
                   requestId))
           .isEqualTo(storedOperation);
-      assertThat(
-              dsl.fetchOne(
-                  "SELECT * FROM account_gameplay_delegation_response_envelopes WHERE request_id = ?",
-                  requestId))
-          .isEqualTo(storedEnvelope);
+      assertThat(dsl.fetchSingle(readEnvelope, requestId)).isEqualTo(retiredEnvelope);
       // A captured pre-disposal physical registration cannot resurrect, even after SQL completion.
       assertThatThrownBy(() ->
               redis.registerPending(
