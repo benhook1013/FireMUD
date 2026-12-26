@@ -813,6 +813,24 @@ class RegionCommandContractTest {
   }
 
   @Test
+  void onlyConfirmedServiceNoticesCanBeDeleted() {
+    var service = CommandTransitions.NoticeRecipient.SERVICE;
+    var connection = CommandTransitions.NoticeRecipient.CONNECTION;
+    var entry =
+        CommandNoticeEntry.newBuilder()
+            .setCommandId(OTHER.getCommandId())
+            .setState(State.APPLIED.name())
+            .build();
+    assertTrue(service.accepts(entry));
+    assertFalse(service.accepts(entry.toBuilder().setHolder(HOLDER_A).build()));
+    assertFalse(connection.accepts(entry));
+    assertFalse(service.canDelete(false, true));
+    assertTrue(service.canDelete(true, false));
+    assertFalse(connection.canDelete(false, false));
+    assertTrue(connection.canDelete(false, true));
+  }
+
+  @Test
   void aNoticeSurvivesTransferWithoutRedirectingOrRepeatingAnAnswer()
       throws com.google.protobuf.InvalidProtocolBufferException {
     var failed =

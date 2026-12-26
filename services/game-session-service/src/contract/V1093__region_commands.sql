@@ -122,17 +122,17 @@ CREATE TABLE gs_region_command (
     region_id UUID NOT NULL,
     region_epoch BIGINT NOT NULL CHECK (region_epoch > 0),
     namespace_id UUID NOT NULL,
-    subject_id UUID NOT NULL,
+    subject_id UUID,
     actor_id UUID NOT NULL,
     realm_id UUID,
-    session_id UUID NOT NULL,
-    front_end_generation BIGINT NOT NULL CHECK (front_end_generation > 0),
-    session_sequence BIGINT NOT NULL CHECK (session_sequence > 0),
+    session_id UUID,
+    front_end_generation BIGINT CHECK (front_end_generation > 0),
+    session_sequence BIGINT CHECK (session_sequence > 0),
     command_revision BIGINT NOT NULL CHECK (command_revision > 0),
     actor_order BIGINT NOT NULL CHECK (actor_order > 0),
     due_tick_id BIGINT NOT NULL CHECK (due_tick_id >= 0),
     first_tick BIGINT NOT NULL CHECK (first_tick >= due_tick_id),
-    path_number BIGINT NOT NULL CHECK (path_number > 0),
+    path_number BIGINT CHECK (path_number > 0),
     accepted_at TIMESTAMPTZ NOT NULL,
     batch_id UUID,
     step_delay_ms BIGINT CHECK (step_delay_ms >= 0),
@@ -144,9 +144,9 @@ CREATE TABLE gs_region_command (
     plan_ordinal INTEGER CHECK (plan_ordinal = 0),
     depends_on_place BOOLEAN NOT NULL,
     is_step BOOLEAN NOT NULL CHECK (NOT is_step OR depends_on_place),
-    connection_server TEXT NOT NULL CHECK (connection_server <> ''),
+    connection_server TEXT CHECK (connection_server <> ''),
     playable_state_scope TEXT NOT NULL CHECK (playable_state_scope IN ('SHARED', 'ISOLATED')),
-    binding_generation NUMERIC NOT NULL CHECK (binding_generation > 0 AND binding_generation = trunc(binding_generation) AND binding_generation < 'Infinity'),
+    binding_generation NUMERIC CHECK (binding_generation > 0 AND binding_generation = trunc(binding_generation) AND binding_generation < 'Infinity'),
     content_fingerprint BYTEA NOT NULL CHECK (octet_length(content_fingerprint) = 32),
     normalized_request BYTEA NOT NULL CHECK (octet_length(normalized_request) > 0),
     source_kind TEXT NOT NULL CHECK (source_kind <> ''),
@@ -157,6 +157,11 @@ CREATE TABLE gs_region_command (
     FOREIGN KEY (tenant_id, game_instance_id, region_id) REFERENCES gs_command_region,
     FOREIGN KEY (tenant_id, game_instance_id, region_id, region_epoch, batch_id)
         REFERENCES gs_command_batch (tenant_id, game_instance_id, region_id, region_epoch, batch_id),
+    CHECK (CASE WHEN source_kind = 'PLAYER' THEN
+        ROW(subject_id, session_id, front_end_generation, session_sequence,
+            binding_generation, connection_server, path_number) IS NOT NULL
+        ELSE ROW(subject_id, session_id, front_end_generation, session_sequence,
+            binding_generation, connection_server, path_number) IS NULL END),
     CHECK (content_fingerprint = sha256(normalized_request)),
     CHECK ((state = 'IN_BATCH') = (batch_id IS NOT NULL)),
     CHECK ((batch_id IS NOT NULL) = (ordinal IS NOT NULL)),
@@ -178,7 +183,7 @@ CREATE INDEX gs_waiting_independent ON gs_region_command
 CREATE INDEX gs_waiting_due ON gs_region_command
     (tenant_id, game_instance_id, region_id, region_epoch, first_tick) WHERE state = 'WAITING';
 CREATE INDEX gs_unfinished_binding ON gs_region_command
-    (tenant_id, game_instance_id, session_id, binding_generation);
+    (tenant_id, game_instance_id, session_id, binding_generation) WHERE session_id IS NOT NULL;
 
 -- Move every terminal command here once, atomically with removal from
 -- gs_region_command. No foreign keys in either direction. Create 15-minute
@@ -191,7 +196,7 @@ CREATE TABLE gs_command_history (
     game_instance_id UUID NOT NULL,
     command_id UUID NOT NULL CHECK (uuid_extract_version(command_id) IS NOT DISTINCT FROM 7),
     PRIMARY KEY (tenant_id, game_instance_id, command_id),
-    subject_id UUID NOT NULL,
+    subject_id UUID,
     actor_id UUID NOT NULL,
     region_id UUID NOT NULL,
     region_epoch BIGINT NOT NULL CHECK (region_epoch > 0),
@@ -208,12 +213,13 @@ CREATE TABLE gs_command_history (
     CHECK ((batch_id IS NOT NULL) = (ordinal IS NOT NULL)),
     CHECK ((batch_id IS NOT NULL) = (tick_id IS NOT NULL)),
     CHECK (state = 'REFUSED' OR (batch_id IS NOT NULL) = (effect_id IS NOT NULL)),
-    CHECK ((state = 'APPLIED') = (result_version IS NOT NULL)),
+    -- Finish requires a version for an applied step before discarding is_step.
+    CHECK (result_version IS NULL OR state = 'APPLIED'),
     CHECK ((state IN ('REFUSED', 'NOT_APPLIED', 'LOST_BEFORE_STAGING')) = (reason IS NOT NULL))
 ) PARTITION BY RANGE (command_id);
 CREATE INDEX gs_history_members ON gs_command_history (batch_id, ordinal) WHERE batch_id IS NOT NULL;
 
--- One self-contained TickNoticePayload per original connection server in
+-- One self-contained TickNoticePayload per recipient in
 -- the transaction that ends commands. A pending notice never pins history.
 CREATE TABLE gs_tick_notice (
     notice_id UUID PRIMARY KEY CHECK (uuid_extract_version(notice_id) IS NOT DISTINCT FROM 7),
@@ -222,7 +228,8 @@ CREATE TABLE gs_tick_notice (
     region_id UUID NOT NULL,
     region_epoch BIGINT NOT NULL CHECK (region_epoch > 0),
     tick_id BIGINT CHECK (tick_id >= 0),
-    connection_server TEXT NOT NULL CHECK (connection_server <> ''),
+    recipient_kind TEXT NOT NULL CHECK (recipient_kind IN ('CONNECTION', 'SERVICE')),
+    recipient TEXT NOT NULL CHECK (recipient <> ''),
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     payload BYTEA NOT NULL CHECK (octet_length(payload) > 0)
 );
