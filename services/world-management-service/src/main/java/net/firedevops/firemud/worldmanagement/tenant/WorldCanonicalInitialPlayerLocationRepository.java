@@ -179,8 +179,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
           + "l.entity_assignment_digest,l.entity_created_origin,l.canonical_version_id,l.active_lifecycle_epoch,"
           + "l.initial_room_template_id,l.initial_runtime_room_instance_id,"
           + "l.runtime_room_instance_id,l.initial_location_operation_id,"
-          + "l.initial_location_request_digest,l.initial_lifecycle_evidence_bytes,"
-          + "l.initial_lifecycle_evidence_digest,"
+          + "l.initial_location_request_digest,l.initial_lifecycle_evidence_digest,"
           + "w.id AS current_world_instance_id,w.tenant_id AS private_tenant_key,"
           + "w.game_instance_id AS private_game_instance_key,w.status AS current_lifecycle_status,"
           + "w.lifecycle_epoch AS current_lifecycle_epoch,w.row_version AS current_lifecycle_row_version,"
@@ -688,9 +687,6 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
         || !required(row, "initial_location_operation_id", UUID.class).equals(parsed.operationId())
         || !required(row, "initial_location_request_digest", String.class)
             .equals(placement.requestDigest())
-        || !Arrays.equals(
-            required(row, "initial_lifecycle_evidence_bytes", byte[].class),
-            retainedRequest.originalLifecycleEvidenceBytes())
         || !required(row, "initial_lifecycle_evidence_digest", String.class)
             .equals(prefixedDigest(retainedRequest.originalLifecycleEvidenceBytes()))
         || required(row, "current_lifecycle_row_version", Long.class)
@@ -1090,8 +1086,8 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
             + "initial_admission_request_digest, catalog_revision, initial_admission_owner_proof_id, "
             + "initial_admission_owner_proof_digest, pointer_audit_id, pointer_version, "
             + "initial_location_operation_id, initial_location_request_digest, "
-            + "initial_lifecycle_evidence_bytes, initial_lifecycle_evidence_digest, entity_created_origin) "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb)",
+            + "initial_lifecycle_evidence_digest, entity_created_origin) "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb)",
         parsed.canonicalTenantId(),
         parsed.realmId(),
         parsed.worldSlug(),
@@ -1119,7 +1115,6 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
         parsed.pointerVersion(),
         parsed.operationId(),
         parsed.request().requestDigest(),
-        parsed.request().originalLifecycleEvidenceBytes(),
         prefixedDigest(parsed.request().originalLifecycleEvidenceBytes()),
         parsed.entityCreatedOrigin() == null
             ? null
@@ -1203,9 +1198,6 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
             .equals(parsed.operationId())
         || !required(location, "initial_location_request_digest", String.class)
             .equals(parsed.request().requestDigest())
-        || !Arrays.equals(
-            required(location, "initial_lifecycle_evidence_bytes", byte[].class),
-            parsed.request().originalLifecycleEvidenceBytes())
         || !required(location, "initial_lifecycle_evidence_digest", String.class)
             .equals(prefixedDigest(parsed.request().originalLifecycleEvidenceBytes()))) {
       throw invalidReadback(
