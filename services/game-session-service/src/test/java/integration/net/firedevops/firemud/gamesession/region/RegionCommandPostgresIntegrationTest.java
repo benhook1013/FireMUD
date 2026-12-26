@@ -605,8 +605,8 @@ class RegionCommandPostgresIntegrationTest {
   void contradictoryAnswerCannotBeRearmedEvenWhenTheBatchHasAged() {
     save(player(OWNER, 3));
     var batch = seal(pick(OWNER, 0), false);
-    store.stall(OWNER, "unproven apply");
     db.execute("update gs_command_batch set sealed_at=now()-interval '25 hours'");
+    store.stall(OWNER, "unproven apply");
     assertThat(retryState()).isEqualTo("CONFLICT");
     assertThatThrownBy(() -> authorizeOnce(batch.id()))
         .isInstanceOf(org.jooq.exception.DataAccessException.class);
