@@ -107,13 +107,26 @@ final class TickCommandDriver implements CommandDriver {
               ? stack.gameSessionBean(ManualTicks.class).engine
               : stack.gameSessionBean(TickService.class);
       work = stack.gameSessionBean(CommandWork.CountingDatabase.class);
-      stack
-          .gameSessionBean(LettuceConnectionFactory.class)
-          .getRequiredNativeClient()
-          .addListener(work);
-    } catch (RuntimeException failure) {
+      countRedisCommands("coordinationRedisConnectionFactory");
+      countRedisCommands("cacheRedisConnectionFactory");
+    } catch (RuntimeException | Error failure) {
       stack.close();
       throw failure;
+    }
+  }
+
+  // The fixture shares an endpoint, but each role has its own Lettuce client.
+  // Probe both listeners before the scenario takes its initial counter snapshot.
+  private void countRedisCommands(String name) {
+    var factory = stack.gameSession().bean(name, LettuceConnectionFactory.class);
+    factory.getRequiredNativeClient().addListener(work);
+    // Lettuce chooses its command listener writer when it opens a connection.
+    factory.resetConnection();
+    try (var connection = factory.getConnection()) {
+      long before = work.snapshot().get("redis");
+      assertEquals("PONG", connection.ping(), name);
+      assertTrue(
+          work.snapshot().get("redis") > before, () -> "No Redis commands counted for " + name);
     }
   }
 
@@ -124,7 +137,8 @@ final class TickCommandDriver implements CommandDriver {
 
   @Override
   public void enter(int players, int worlds) throws Exception {
-    var redis = stack.gameSessionBean(StringRedisTemplate.class);
+    var redis =
+        stack.gameSession().bean("coordinationStringRedisTemplate", StringRedisTemplate.class);
     GameplayAsyncAssertions.assertEventually(
         "Redis replica online",
         Duration.ofSeconds(30),
