@@ -106,6 +106,9 @@ public interface RegionCommands {
     /** Recheck all holders under lock. On transfer or any change return false and stay settling. */
     boolean activate(RegionOwner owner, Map<Address, Disposition> decisions);
 
+    /** Exact ACTIVE owner, including this server and the live lease correlation. */
+    boolean active(RegionOwner owner, String tokenCorrelation, String ownerServer);
+
     void stall(RegionOwner owner, String reason);
 
     /** The only source of addressed replies, including after restart. */
