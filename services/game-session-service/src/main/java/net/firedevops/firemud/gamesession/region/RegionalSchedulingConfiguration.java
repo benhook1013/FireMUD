@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.region;
 
 import java.io.IOException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
+import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.repository.RegionalLeaseOwner;
@@ -36,9 +37,11 @@ public class RegionalSchedulingConfiguration {
   @Bean
   RegionGrpcCalls regionCalls(FirstWalkWorkload workload) throws IOException {
     var endpoints = new ServiceEndpointsProperties();
-    endpoints.setGameLogicService(FirstWalkWorkload.endpoint("game-logic-service", 17651));
+    endpoints.setGameLogicService(
+        FirstWalkWorkload.endpoint(
+            "game-logic-service", FirstWalkPorts.GAME_LOGIC_REGION_PLANNING));
     endpoints.setWorldManagementService(
-        FirstWalkWorkload.endpoint("world-management-service", 17614));
+        FirstWalkWorkload.endpoint("world-management-service", FirstWalkPorts.WORLD_REGION_MOVES));
     return new RegionGrpcCalls(
         endpoints, workload.tls(), workload.channels(), FirstWalkWorkload.NAMESPACE);
   }

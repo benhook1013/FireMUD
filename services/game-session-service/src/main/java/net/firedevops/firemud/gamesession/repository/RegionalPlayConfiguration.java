@@ -1,0 +1,120 @@
+package net.firedevops.firemud.gamesession.repository;
+
+import com.zaxxer.hikari.HikariDataSource;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import javax.sql.DataSource;
+import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
+import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
+import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
+import net.firedevops.firemud.common.runtime.RuntimeIdentity;
+import net.firedevops.firemud.gamesession.client.RegionLookClient;
+import net.firedevops.firemud.gamesession.region.PostgresRegionCommands;
+import net.firedevops.firemud.gamesession.region.RegionConnections;
+import net.firedevops.firemud.gamesession.region.RegionPlayerLook;
+import net.firedevops.firemud.gamesession.region.RegionRoster;
+import net.firedevops.firemud.gamesession.region.RegionScheduler;
+import net.firedevops.firemud.gamesession.region.RegionSettings;
+import org.jooq.DSLContext;
+import org.jooq.SQLDialect;
+import org.jooq.impl.DSL;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.jdbc.DataSourceBuilder;
+import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
+import org.springframework.context.annotation.Bean;
+
+/** Imported by ordinary first-walk PLAY. No independent switch or public command listener. */
+class RegionalPlayConfiguration {
+  // Keep recovery capacity independent of command load without replacing Boot's primary pool.
+  static final class RecoverySql implements AutoCloseable {
+    private final HikariDataSource pool;
+    private final DSLContext db;
+
+    RecoverySql(DataSource source, int workers) throws SQLException {
+      var main = source.unwrap(HikariDataSource.class);
+      pool = DataSourceBuilder.derivedFrom(main).type(HikariDataSource.class).build();
+      pool.setDataSourceProperties(main.getDataSourceProperties());
+      pool.setSchema(main.getSchema());
+      pool.setConnectionInitSql(main.getConnectionInitSql());
+      pool.setPoolName("region-recovery");
+      pool.setMinimumIdle(0);
+      pool.setMaximumPoolSize(workers + 2);
+      pool.setConnectionTimeout(1000);
+      db = DSL.using(pool, SQLDialect.POSTGRES);
+    }
+
+    @Override
+    public void close() {
+      pool.close();
+    }
+  }
+
+  @Bean(destroyMethod = "close")
+  @DependsOnDatabaseInitialization
+  RecoverySql regionRecoverySql(DataSource source, RegionSettings settings) throws SQLException {
+    return new RecoverySql(source, settings.recoveryWorkers());
+  }
+
+  @Bean
+  RegionRoster regionRoster(RecoverySql sql, RuntimeIdentity runtime, RegionSettings settings) {
+    return new RegionRoster(sql.db, runtime.serviceInstanceId(), settings.intervalMs());
+  }
+
+  @Bean
+  PostgresRegionCommands regionCommands(
+      DSLContext db, RuntimeIdentity runtime, RegionRoster roster) {
+    return new PostgresRegionCommands(
+        db, runtime.serviceInstanceId(), roster::targets, Duration.ofSeconds(5));
+  }
+
+  @Bean
+  PostgresRegionCommands regionRecovery(
+      RecoverySql sql, RuntimeIdentity runtime, RegionRoster roster) {
+    return regionCommands(sql.db, runtime, roster);
+  }
+
+  @Bean
+  RegionConnections regionConnections(RegionRoster roster, AdmittedGameplayTeardown teardown) {
+    return roster.connections(teardown);
+  }
+
+  @Bean(initMethod = "init", destroyMethod = "close")
+  RegionLookClient regionLookClient(FirstWalkWorkload workload) {
+    var endpoints = new ServiceEndpointsProperties();
+    endpoints.setGameLogicService(
+        FirstWalkWorkload.endpoint(
+            "game-logic-service", FirstWalkPorts.GAME_LOGIC_REGION_PLANNING));
+    return new RegionLookClient(endpoints, workload.tls(), workload.channels());
+  }
+
+  @Bean(destroyMethod = "shutdownNow")
+  ScheduledExecutorService playerCommandWorkers(RegionSettings settings) {
+    return Executors.newScheduledThreadPool(
+        settings.workers(), Thread.ofVirtual().name("player-command-", 0).factory());
+  }
+
+  @Bean(initMethod = "recover")
+  RegionalPlay regionalPlay(
+      RegionRoster roster,
+      @Qualifier("regionCommands") PostgresRegionCommands commands,
+      RegionConnections connections,
+      @Qualifier("playerCommandWorkers") ScheduledExecutorService workers,
+      RegionScheduler scheduler,
+      AdmittedSessions admissions,
+      DSLContext db,
+      RegionLookClient client,
+      @Value("${firemud.movement.step-delay-ms:1000}") long delay) {
+    return new RegionalPlay(
+        roster,
+        commands,
+        connections,
+        workers,
+        scheduler,
+        admissions,
+        new RegionPlayerLook(db, client),
+        delay);
+  }
+}

@@ -27,6 +27,7 @@ import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient;
 import net.firedevops.firemud.gamesession.config.CanonicalGameplayAdmissionDecisionReadConfiguration;
 import net.firedevops.firemud.gamesession.region.RegionRoster;
+import net.firedevops.firemud.gamesession.region.RegionalSchedulingConfiguration;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerCurrentness.Current;
 import net.firedevops.firemud.gamesession.security.CanonicalGameplayOriginalNewCapacityExecutionReadWorkloadGuard;
@@ -56,6 +57,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
 
 /**
  * Composes LOGIN, JOIN and PLAY for the launched {@code playable-dev} world from the same
@@ -70,6 +72,7 @@ import org.springframework.context.annotation.Configuration;
       OrdinaryFirstWalkPlaySwitches.ADMISSION
     },
     havingValue = "true")
+@Import({RegionalSchedulingConfiguration.class, RegionalPlayConfiguration.class})
 class OrdinaryFirstWalkPlayConfiguration {
   private static final String NS = FirstWalkWorkload.NAMESPACE;
   private static final Duration REGION_LEASE = Duration.ofSeconds(60);

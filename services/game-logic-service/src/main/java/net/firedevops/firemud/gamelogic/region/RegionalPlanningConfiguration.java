@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
@@ -21,8 +22,8 @@ import org.springframework.context.annotation.Bean;
  * One private registration for both operations. Never publish the handler on the ordinary server.
  */
 public class RegionalPlanningConfiguration {
-  private static final int PLANNING_PORT = 17651;
-  private static final int WORLD_PORT = 17614;
+  private static final int PLANNING_PORT = FirstWalkPorts.GAME_LOGIC_REGION_PLANNING;
+  private static final int WORLD_PORT = FirstWalkPorts.WORLD_REGION_MOVES;
 
   @Bean(destroyMethod = "shutdownNow")
   ManagedChannel planningWorldChannel(FirstWalkWorkload workload) throws IOException {
