@@ -2006,13 +2006,21 @@ class SignerTest(unittest.TestCase):
 class CoordinationTest(unittest.TestCase):
     def setUp(self):
         self.cluster = ObservedCluster(shared_keys())
-        self.written, self.locks, self.held, self.account = {}, [], False, True
+        self.written, self.locks, self.held, self.account, self.stale = {}, [], False, True, 0
         self.cluster.find = lambda _kind, _name: self.written.get("row")
         self.cluster.apply = lambda rows: self.written.update(row=rows[0], locked=self.held)
         self.cluster.running = lambda _name: self.account
         original = self.cluster.exec
-        self.cluster.exec = lambda name, *command, **kwargs: (
-            self.written["row"]["data"]["binding.json"] if command[0] == "cat" else original(name, *command, **kwargs))
+
+        def execute(name, *command, **kwargs):
+            if command[0] != "cat":
+                return original(name, *command, **kwargs)
+            if self.stale:
+                self.stale -= 1
+                return "the binding before"
+            return self.written["row"]["data"]["binding.json"]
+
+        self.cluster.exec = execute
 
         @contextmanager
         def locked(database, lock):
@@ -2036,6 +2044,14 @@ class CoordinationTest(unittest.TestCase):
         binding = json.loads(self.written["row"]["data"]["binding.json"])
         self.assertEqual(set(binding), {"schema", "bindingId", "fence", "primaryRunId"})
         self.assertEqual(self.locks, [])
+
+    def test_a_run_that_was_cut_off_still_waits_until_account_sees_the_binding(self):
+        first = self.refresh()
+        self.stale = 2
+        waited = []
+        self.assertEqual(coordination.refresh(
+            self.cluster, shared_keys(), lambda check, *_: waited.append([check(), check()])), first)
+        self.assertEqual((waited, len(self.locks)), ([[False, True]], 1))
 
     def test_a_new_redis_process_raises_the_fence_under_accounts_lock(self):
         first = self.refresh()
