@@ -116,7 +116,7 @@ Hash these exact bytes with the existing lowercase `sha256:` encoding. Carry the
 
 ## Fight Rules
 
-The `gamelogic.combat` package holds the rules of a fight between one player and one creature as pure functions. It has no production caller yet. `FightResolver` takes the state, a tick, an optional player action and a roll, and returns the new state and an ordered list of outcomes. It reads no clock, makes no random numbers, saves nothing and writes no player-facing text. Every number is supplied by the caller as game data.
+The `gamelogic.combat` package holds the rules of a fight between one player and one creature as pure functions. It has no production caller yet. `FightResolver` takes the state, a tick, an optional player action and a roll, and returns the new state and an ordered list of outcomes. It reads no clock, makes no random numbers, saves nothing and writes no player-facing text. Every number is supplied by the caller as game data. Games give times as real durations and the engine adds its tick length, so a different tick length doesn't change how a fight plays. A time that isn't a whole number of ticks is refused.
 
 Within one tick:
 
