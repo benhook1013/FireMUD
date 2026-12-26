@@ -28,6 +28,8 @@ import net.firedevops.firemud.springcloudgateway.connecttoken.GatewayCoordinatio
 import net.firedevops.firemud.springcloudgateway.filter.BrowserSignInFilter;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.cloud.gateway.filter.factory.RequestRateLimiterGatewayFilterFactory;
+import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
@@ -103,8 +105,11 @@ class OrdinaryFirstWalkBrowserConfiguration {
 
   @Bean
   BrowserSignInFilter browserSignInFilter(
-      @Qualifier("browserSignInChannel") ManagedChannel channel) {
-    return new BrowserSignInFilter(channel);
+      @Qualifier("browserSignInChannel") ManagedChannel channel,
+      RequestRateLimiterGatewayFilterFactory rateLimits,
+      @Qualifier("gatewayClientIpKeyResolver") KeyResolver clientIp) {
+    var config = new RequestRateLimiterGatewayFilterFactory.Config().setKeyResolver(clientIp);
+    return new BrowserSignInFilter(channel, rateLimits.apply(config));
   }
 
   @Bean(initMethod = "start", destroyMethod = "close")

@@ -476,7 +476,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
                   .build())) {
         refused(gateway, bad, io.grpc.Status.Code.INVALID_ARGUMENT);
       }
-      var filter = new BrowserSignInFilter(gateway);
+      var filter = new BrowserSignInFilter(gateway, (exchange, chain) -> chain.filter(exchange));
       allowTimeInWindow();
       // Each attempt forges different headers. The socket peer still spends its own five.
       for (int i = 1; i <= 5; i++) {

@@ -40,6 +40,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.UUID;
@@ -73,12 +74,15 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
+import org.springframework.cloud.gateway.filter.ratelimit.RateLimiter;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.netty.DisposableServer;
 import reactor.netty.http.server.HttpServer;
 
@@ -183,6 +187,7 @@ class BrowserGameplaySocketIntegrationTest {
           .contains("AUTH_ABUSE_CONTROL_UNAVAILABLE")
           .doesNotContain("temporary-test-secret");
       assertThat(reply.headers().firstValue("Cache-Control")).contains("no-store");
+      assertThat(reply.headers().firstValue("X-Test-Rate-Limit-Key")).contains("127.0.0.1");
       assertThat(SIGN_INS).containsExactly(IDENTITY + "spring-cloud-gateway 127.0.0.1");
     }
   }
@@ -439,6 +444,7 @@ class BrowserGameplaySocketIntegrationTest {
         "--firemud.auth.jwt-secret=test-secret-for-first-walk-gateway-only",
         "--firemud.first-walk.enabled=true",
         "--firemud.first-walk.browser.enabled=true",
+        "--firemud.gateway.header-trust.forwarded-client-ip.trusted-proxy-cidrs[0]=10.0.0.0/8",
         "--firemud.services.account-service=localhost:" + account.getPort(),
         "--firemud.grpc.workload-namespace=playable-dev",
         "--spring.grpc.server.port=0",
@@ -510,6 +516,20 @@ class BrowserGameplaySocketIntegrationTest {
     @Bean(destroyMethod = "close")
     GatewayCoordinationConnections gatewayCoordinationConnections() {
       return new GatewayCoordinationConnections(uri(PASSWORD), SslOptions.create());
+    }
+
+    // The credential limit runs against Redis in Account's integration test. Observe the
+    // separate edge limiter's route and key here without a second Redis installation.
+    @Bean
+    @Primary
+    RateLimiter<?> browserEdgeLimit() {
+      var limit = mock(RateLimiter.class);
+      when(limit.isAllowed(eq("account-auth-player-bootstrap"), anyString()))
+          .thenAnswer(call ->
+              Mono.just(
+                  new RateLimiter.Response(
+                      true, Map.of("X-Test-Rate-Limit-Key", call.<String>getArgument(1)))));
+      return limit;
     }
 
     @Bean

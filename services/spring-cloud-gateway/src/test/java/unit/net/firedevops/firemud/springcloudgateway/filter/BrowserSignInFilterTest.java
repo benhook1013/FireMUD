@@ -9,11 +9,15 @@ import java.time.Duration;
 import net.firedevops.firemud.account.v1.BrowserBootstrap;
 import net.firedevops.firemud.account.v1.IssuePlayerBootstrapResponse;
 import org.junit.jupiter.api.Test;
+import org.springframework.cloud.gateway.filter.AdaptCachedBodyGlobalFilter;
 import org.springframework.cloud.gateway.route.Route;
 import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
+import reactor.core.publisher.Flux;
+import reactor.test.StepVerifier;
 
 class BrowserSignInFilterTest {
   private static final String BODY =
@@ -21,7 +25,48 @@ class BrowserSignInFilterTest {
       {"accountIdentifier":"player","secret":"test-secret"}
       """;
   private final Channel channel = mock(Channel.class);
-  private final BrowserSignInFilter filter = new BrowserSignInFilter(channel);
+  private final BrowserSignInFilter filter =
+      new BrowserSignInFilter(channel, (exchange, chain) -> chain.filter(exchange));
+
+  @Test
+  void limitsTimeBeforeAnyRetryFilterCanCacheTheBody() {
+    assertThat(filter.getOrder()).isLessThan(new AdaptCachedBodyGlobalFilter().getOrder());
+    var exchange =
+        MockServerWebExchange.from(
+            MockServerHttpRequest.post("/api/account/auth/player-bootstrap")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Flux.never()));
+    selectRoute(exchange, "account-auth-player-bootstrap");
+    VerifiedHttpClientOrigin.retain(exchange, "192.0.2.2");
+    StepVerifier.withVirtualTime(() ->
+            filter.filter(
+                exchange,
+                ignored -> {
+                  throw new AssertionError("Unexpected HTTP forwarding");
+                }))
+        .thenAwait(Duration.ofSeconds(6))
+        .expectComplete()
+        .verify(Duration.ofSeconds(3));
+    assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.REQUEST_TIMEOUT);
+    verifyNoInteractions(channel);
+  }
+
+  @Test
+  void doesNotForwardTheOtherCredentialRoute() {
+    var exchange =
+        MockServerWebExchange.from(
+            MockServerHttpRequest.post("/api/account/auth/login").body(BODY));
+    selectRoute(exchange, "account-auth-login");
+    filter
+        .filter(
+            exchange,
+            ignored -> {
+              throw new AssertionError("Unexpected HTTP forwarding");
+            })
+        .block(Duration.ofSeconds(2));
+    assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    verifyNoInteractions(channel);
+  }
 
   @Test
   void refusesMissingProofAndBadBodiesBeforeCallingAccount() {
@@ -64,13 +109,7 @@ class BrowserSignInFilterTest {
                 .contentType(MediaType.APPLICATION_JSON)
                 .header("X-Client-IP", "192.0.2.9")
                 .body(body));
-    var route =
-        Route.async()
-            .id("account-auth-player-bootstrap")
-            .uri("http://account-service:8080")
-            .predicate(ignored -> true)
-            .build();
-    exchange.getAttributes().put(ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR, route);
+    selectRoute(exchange, "account-auth-player-bootstrap");
     if (verified) VerifiedHttpClientOrigin.retain(exchange, "192.0.2.2");
     filter
         .filter(
@@ -84,5 +123,11 @@ class BrowserSignInFilterTest {
     assertThat(response.getStatusCode().value()).isEqualTo(status);
     assertThat(response.getBodyAsString().block(Duration.ofSeconds(2)))
         .doesNotContain("test-secret");
+  }
+
+  private static void selectRoute(MockServerWebExchange exchange, String id) {
+    var route =
+        Route.async().id(id).uri("http://account-service:8080").predicate(ignored -> true).build();
+    exchange.getAttributes().put(ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR, route);
   }
 }

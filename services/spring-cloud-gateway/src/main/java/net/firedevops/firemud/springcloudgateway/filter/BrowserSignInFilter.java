@@ -2,7 +2,9 @@ package net.firedevops.firemud.springcloudgateway.filter;
 
 import io.grpc.Channel;
 import io.grpc.Deadline;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
@@ -15,16 +17,18 @@ import net.firedevops.firemud.common.ErrorDetail;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import org.springframework.cloud.gateway.filter.GatewayFilter;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
-import org.springframework.cloud.gateway.filter.RouteToRequestUrlFilter;
 import org.springframework.cloud.gateway.route.Route;
 import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
 import org.springframework.core.Ordered;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferLimitException;
 import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.InvalidMediaTypeException;
 import org.springframework.http.MediaType;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
@@ -47,8 +51,10 @@ public final class BrowserSignInFilter implements GlobalFilter, Ordered {
           .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
           .build();
   private final AccountBrowserSignInServiceBlockingStub account;
+  private final GatewayFilter rateLimit;
 
-  public BrowserSignInFilter(Channel channel) {
+  public BrowserSignInFilter(Channel channel, GatewayFilter rateLimit) {
+    this.rateLimit = Objects.requireNonNull(rateLimit);
     account =
         AccountBrowserSignInServiceGrpc.newBlockingStub(channel)
             .withMaxOutboundMessageSize(MAX_BYTES)
@@ -59,17 +65,26 @@ public final class BrowserSignInFilter implements GlobalFilter, Ordered {
 
   @Override
   public int getOrder() {
-    return RouteToRequestUrlFilter.ROUTE_TO_URL_FILTER_ORDER - 1;
+    // Even a GET-only Retry rule makes AdaptCachedBodyGlobalFilter buffer the entire POST.
+    // Run the route's rate limit ourselves, then read the bounded body exactly once.
+    return Ordered.HIGHEST_PRECEDENCE + 1;
   }
 
   @Override
   public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
     Route route = exchange.getRequiredAttribute(ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR);
+    if ("account-auth-login".equals(route.getId())) {
+      return error(HttpStatus.FORBIDDEN, "PERMISSION_DENIED", "Forbidden").write(exchange);
+    }
     if (!"account-auth-player-bootstrap".equals(route.getId())) return chain.filter(exchange);
     var origin = VerifiedHttpClientOrigin.from(exchange);
     if (origin == null) return unavailable().write(exchange);
+    return rateLimit.filter(exchange, allowed -> bootstrap(allowed, origin));
+  }
+
+  private Mono<Void> bootstrap(ServerWebExchange exchange, VerifiedHttpClientOrigin origin) {
     var headers = exchange.getRequest().getHeaders();
-    if (!MediaType.APPLICATION_JSON.isCompatibleWith(headers.getContentType())) {
+    if (!isJson(headers)) {
       return error(
               HttpStatus.UNSUPPORTED_MEDIA_TYPE,
               "UNSUPPORTED_MEDIA_TYPE",
@@ -87,6 +102,15 @@ public final class BrowserSignInFilter implements GlobalFilter, Ordered {
             TimeoutException.class,
             error(HttpStatus.REQUEST_TIMEOUT, "REQUEST_TIMEOUT", "Request body timed out"))
         .flatMap(reply -> reply.write(exchange));
+  }
+
+  private static boolean isJson(HttpHeaders headers) {
+    try {
+      return headers.getOrEmpty(HttpHeaders.CONTENT_TYPE).size() == 1
+          && MediaType.APPLICATION_JSON.includes(headers.getContentType());
+    } catch (InvalidMediaTypeException malformed) {
+      return false;
+    }
   }
 
   private Mono<Reply> signIn(VerifiedHttpClientOrigin origin, byte[] body) {
@@ -107,8 +131,8 @@ public final class BrowserSignInFilter implements GlobalFilter, Ordered {
           || secret.isBlank()
           || secret.length() < 6
           || secret.length() > 100
-          || !java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(name)
-          || !java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(secret)) {
+          || !StandardCharsets.UTF_8.newEncoder().canEncode(name)
+          || !StandardCharsets.UTF_8.newEncoder().canEncode(secret)) {
         return Mono.just(invalid());
       }
       request =
