@@ -36,11 +36,15 @@ final class RegionAudience {
   private static final String CONNECTED =
       """
       select a.display_name,a.room_instance_id,a.region_id,s.*
-      from gs_command_actor a join gs_command_session s
-        using(tenant_id,game_instance_id,namespace_id,actor_id)
+      from gs_command_actor a cross join lateral (
+        select * from gs_command_session
+        where tenant_id=a.tenant_id and game_instance_id=a.game_instance_id
+          and namespace_id=a.namespace_id and actor_id=a.actor_id and end_reason is null
+        limit 1
+      ) s
       where a.tenant_id=?::uuid and a.game_instance_id=?::uuid
         and a.display_name is not null and a.room_instance_id is not null
-        and a.open_binding_generation=s.binding_generation and s.end_reason is null
+        and a.open_binding_generation=s.binding_generation
       """;
 
   static ConnectedActor actor(Record row) {

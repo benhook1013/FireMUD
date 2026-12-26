@@ -15,6 +15,9 @@ ALTER TABLE gs_command_actor
 ALTER TABLE gs_command_region ADD COLUMN entity_ready BOOLEAN NOT NULL DEFAULT FALSE;
 
 ALTER TABLE gs_command_session ADD COLUMN away BOOLEAN NOT NULL DEFAULT FALSE;
+-- Put the actor key first so a room probe cannot scan every session in the world.
+CREATE INDEX gs_command_session_open ON gs_command_session
+    (namespace_id,actor_id,tenant_id,game_instance_id) WHERE end_reason IS NULL;
 CREATE INDEX gs_command_room ON gs_command_actor
     (tenant_id,game_instance_id,region_id,region_epoch,room_instance_id,actor_id)
     WHERE display_name IS NOT NULL;
