@@ -209,7 +209,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
   }
 
   @Test
-  void lostDispatchClaimReplyLeavesMissingAccountOpenUncertainWithoutAnotherCreate()
+  void lostDispatchClaimReplyLeavesAccountOpenUncertainUntilALaterCallCreatesIt()
       throws Exception {
     String sensitiveMessage = "secret-dispatch-claim-reply-token-and-source-93746";
     Logger logger =
@@ -236,7 +236,6 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
       assertThat(snapshot.state())
           .isEqualTo(
               CanonicalGameplayAccountInitialBarrierInitializerRepository.State.DISPATCH_POSSIBLE);
-      String retained = fixture.initialTargetPostimage();
       String key =
           CanonicalGameplayAccountInitialBarrierKey.forTarget(
               fixture.tenantTags.assignmentForInitialBarrierTarget(fixture.original.requestId()),
@@ -246,9 +245,8 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
       var retry = fixture.initialOwner(physical.ownerClient, fixture.initialRepository);
       assertThat(
               retry.initializeOnce(fixture.original, login, fixture.tenantId, fixture.namespaceId))
-          .isInstanceOf(CanonicalGameplayAccountInitialOpenProof.Refused.class);
-      assertThat(fixture.initialTargetPostimage()).isEqualTo(retained);
-      assertThat(physical.connection.sync().exists(key)).isZero();
+          .isInstanceOf(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class);
+      assertThat(physical.connection.sync().exists(key)).isEqualTo(1L);
       org.mockito.Mockito.verify(repository).recordDispatchPossible(any(), any());
       assertThat(appender.list)
           .extracting(ILoggingEvent::getFormattedMessage)
@@ -276,6 +274,89 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
     } finally {
       logger.detachAppender(appender);
       appender.stop();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"NOTHING", "LATE_WRITE", "CLOSED", "FOREIGN", "CONTROL_MOVED"})
+  void cutOffAccountOpenIsFinishedOnlyFromTheSameValueAndControl(String found) throws Exception {
+    try (Fixture.InitialFixture fixture = Fixture.InitialFixture.open();
+        InitialRedisFixture physical = InitialRedisFixture.open();
+        var login = fixture.originalLogin()) {
+      UUID requestId = fixture.original.requestId();
+      // The first process ends between its claim and its Redis write.
+      var repository = spy(fixture.initialRepository);
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                invocation.callRealMethod();
+                throw new IllegalStateException("controlled end after the claim");
+              })
+          .when(repository)
+          .recordDispatchPossible(any(), any());
+      assertThat(
+              fixture
+                  .initialOwner(physical.ownerClient, repository)
+                  .initializeOnce(fixture.original, login, fixture.tenantId, fixture.namespaceId))
+          .isInstanceOf(CanonicalGameplayAccountInitialOpenProof.Refused.class);
+      var assignment = fixture.tenantTags.assignmentForInitialBarrierTarget(requestId);
+      var snapshot = fixture.initialRepository.readCurrent(requestId);
+      String key =
+          CanonicalGameplayAccountInitialBarrierKey.forTarget(
+              assignment, snapshot.initializerId(), requestId);
+      Map<String, String> open =
+          CanonicalGameplayAccountInitialBarrierValue.open(
+                  fixture.accountId,
+                  fixture.tenantId,
+                  fixture.namespaceId,
+                  assignment.tenantGameplayTag(),
+                  snapshot.initializerId(),
+                  snapshot.sourceControlEpoch(),
+                  snapshot.beforeIncarnationDigest())
+              .fields();
+      var redis = physical.connection.sync();
+      var retained = new java.util.HashMap<>(open);
+      switch (found) {
+        case "LATE_WRITE" -> redis.hset(key, open);
+        case "CLOSED" -> {
+          retained.put("state", "CLOSED");
+          redis.hset(key, retained);
+        }
+        case "FOREIGN" -> {
+          retained.put("ownerOperationId", UUID.randomUUID().toString());
+          redis.hset(key, retained);
+        }
+        case "CONTROL_MOVED" ->
+            fixture.dsl.execute(
+                "UPDATE game_session_canonical_account_coverage_control"
+                    + " SET last_operation_fence = last_operation_fence + 1 WHERE account_id = ?",
+                fixture.accountId);
+        default -> assertThat(redis.exists(key)).isZero();
+      }
+
+      var proof =
+          fixture
+              .initialOwner(physical.ownerClient, fixture.initialRepository)
+              .initializeOnce(fixture.original, login, fixture.tenantId, fixture.namespaceId);
+
+      if (List.of("NOTHING", "LATE_WRITE").contains(found)) {
+        assertThat(proof).isInstanceOf(CanonicalGameplayAccountInitialOpenProof.CurrentOpen.class);
+        assertThat(redis.hgetall(key)).isEqualTo(open);
+      } else {
+        assertThat(proof).isInstanceOf(CanonicalGameplayAccountInitialOpenProof.Refused.class);
+        assertThat(
+                fixture
+                    .dsl
+                    .fetchSingle(
+                        "SELECT target_state FROM"
+                            + " game_session_canonical_initial_account_barrier_target"
+                            + " WHERE original_request_id = ?",
+                        requestId)
+                    .get(0, String.class))
+            .isEqualTo("DISPATCH_POSSIBLE");
+        if ("CONTROL_MOVED".equals(found)) assertThat(redis.exists(key)).isZero();
+        else assertThat(redis.hgetall(key)).isEqualTo(retained);
+      }
+      redis.del(key);
     }
   }
 

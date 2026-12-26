@@ -223,7 +223,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
 
   @Test
   @SuppressWarnings({"unchecked", "rawtypes"})
-  void missingPhysicalValueAfterPossibleDispatchRefusesWithoutFreshScriptAttempt()
+  void missingPhysicalValueAfterRecordedOpenRefusesWithoutFreshScriptAttempt()
       throws Exception {
     UUID requestId = UUID.randomUUID();
     UUID callerContextId = UUID.randomUUID();
@@ -246,18 +246,17 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
             BigInteger.valueOf(8),
             BigInteger.valueOf(4),
             DIGEST,
-            CanonicalGameplayAccountInitialBarrierInitializerRepository.State.DISPATCH_POSSIBLE,
+            CanonicalGameplayAccountInitialBarrierInitializerRepository.State.OPEN_INSTALLED,
             DIGEST,
             DIGEST,
             DIGEST,
             1_000L,
             1_100L,
             31_000L,
-            null,
+            DIGEST,
             DIGEST);
 
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
-    when(repository.beginOrRead(any(), any(), any(), any())).thenReturn(snapshot);
     when(repository.readTargetWithPending(accountId, tenantId, namespaceId))
         .thenReturn(Optional.of(snapshot));
     when(repository.readCurrent(requestId)).thenReturn(snapshot);
@@ -312,8 +311,9 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     assertThat(proof)
         .isEqualTo(
             new CanonicalGameplayAccountInitialOpenProof.Refused(
-                CanonicalGameplayAccountInitialOpenProof.Reason.REMOTE_OUTCOME_UNCERTAIN));
-    verify(repository).beginOrRead(eq(original), any(), eq(tenantId), eq(namespaceId));
+                CanonicalGameplayAccountInitialOpenProof.Reason
+                    .PHYSICAL_VALUE_MISSING_OR_CONFLICTING));
+    verify(repository, org.mockito.Mockito.never()).recordDispatchPossible(any(), any());
     verify(commands).type(any(byte[].class));
     verifyNoInteractions(catalog);
   }

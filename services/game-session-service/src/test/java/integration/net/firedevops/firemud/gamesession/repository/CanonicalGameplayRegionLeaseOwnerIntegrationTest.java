@@ -1143,7 +1143,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
               CanonicalGameplayRegionRedisKeys.meta(ACCOUNT_ID, CHARACTER_ID, CANONICAL_REGION_ID));
       byte[][] keys = {leaseKey, metaKey};
       byte[][] arguments = {
-        ascii("gs_region_timeline_init/v4"),
+        ascii("gs_region_timeline_init/v5"),
         ascii("INITIALIZE"),
         ascii("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
         ascii("1"),
@@ -1151,6 +1151,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         ascii("a".repeat(64)),
         ascii("30000"),
         ascii("-1"),
+        ascii(""),
+        ascii(""),
         ascii("1"),
         ascii("1"),
         ascii("1")
@@ -1160,7 +1162,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
       assertThat(redis.admin().type(metaKey)).isEqualTo("none");
 
-      arguments[10] = ascii("9007199254740993");
+      arguments[12] = ascii("9007199254740993");
       Long unrepresentable = redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
       assertThat(unrepresentable).isEqualTo(-1L);
       assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
@@ -1168,8 +1170,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
       long submittedDeadline = redisTimeMillis(redis.admin()) + 10_000L;
       long frozenExpiry = submittedDeadline - 2_000L;
-      arguments[8] = ascii(Long.toString(frozenExpiry));
-      arguments[10] = ascii(Long.toString(submittedDeadline));
+      arguments[10] = ascii(Long.toString(frozenExpiry));
+      arguments[12] = ascii(Long.toString(submittedDeadline));
       Long initialized = redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
       assertThat(initialized).isEqualTo(1L);
       assertThat(redis.admin().pttl(leaseKey)).isPositive();
@@ -1179,10 +1181,10 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       byte[] retainedMeta = redis.admin().dump(metaKey);
       assertThat(redis.admin().pexpire(leaseKey, 0)).isTrue();
       arguments[2] = ascii("dddddddd-dddd-4ddd-8ddd-dddddddddddd");
-      arguments[9] = ascii("0");
+      arguments[11] = ascii("0");
       String retryCutoff = Long.toString(redisTimeMillis(redis.admin()) + 10_000L);
-      arguments[8] = ascii(retryCutoff);
       arguments[10] = ascii(retryCutoff);
+      arguments[12] = ascii(retryCutoff);
       Long retainedWithoutLease =
           redis.admin().eval(script, ScriptOutputType.INTEGER, keys, arguments);
       assertThat(retainedWithoutLease).isZero();
@@ -2346,6 +2348,370 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThat(initializationClaim(schema.dsl(), preparation.operationId()))
           .isEqualTo(refusedClaim.get());
     } finally {
+      dropSchema(schema.schema());
+    }
+  }
+
+  enum StartCutOff {
+    ROW,
+    CLAIM,
+    REDIS_WRITE,
+    RECORDED
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest(name = "cut off after {0}, other player {1}")
+  @org.junit.jupiter.params.provider.CsvSource({
+    "ROW,false", "ROW,true", "CLAIM,false", "CLAIM,true",
+    "REDIS_WRITE,false", "REDIS_WRITE,true", "RECORDED,false", "RECORDED,true"
+  })
+  void laterPlayTakesThePlaceOfAnUnfinishedFirstStart(StartCutOff cutOff, boolean otherPlayer)
+      throws Exception {
+    try (FirstStarts starts = FirstStarts.open()) {
+      var first = starts.begin(starts.world, cutOff);
+      var next = otherPlayer ? starts.otherPlayer() : starts.world;
+      if (cutOff.compareTo(StartCutOff.REDIS_WRITE) >= 0) {
+        // The first process may still be writing while its lease lives.
+        starts.assertRefusedUnchanged(next);
+        starts.endLease();
+      }
+
+      var second = starts.play(next);
+
+      assertThat(starts.phase(first)).isEqualTo("SUPERSEDED");
+      starts.assertInstalled(second);
+      // Its write arriving now, or once the new lease has ended, changes nothing.
+      assertThat(starts.lateWrite(first)).isZero();
+      starts.endLease();
+      byte[] baseline = starts.redis.admin().dump(starts.metaKey);
+      assertThat(starts.lateWrite(first)).isZero();
+      assertThat(starts.redis.admin().type(starts.leaseKey)).isEqualTo("none");
+      assertThat(starts.redis.admin().dump(starts.metaKey)).containsExactly(baseline);
+    }
+  }
+
+  @Test
+  void delayedWriteOfAnEarlierStartIsStillReplaceableAfterASecondUnfinishedOne() throws Exception {
+    try (FirstStarts starts = FirstStarts.open()) {
+      var first = starts.begin(starts.world, StartCutOff.CLAIM);
+      var second = starts.begin(starts.world, StartCutOff.ROW);
+      assertThat(starts.phase(first)).isEqualTo("SUPERSEDED");
+
+      // The first write lands just before the second start's own.
+      assertThat(starts.lateWrite(first)).isEqualTo(1L);
+      var status = starts.status;
+      assertThatThrownBy(() ->
+              starts.redisOwner.prepareTimelineInitialization(
+                  second.preparation(),
+                  status.findStartLineage(starts.source),
+                  Duration.ofSeconds(30),
+                  runtimeIdentity("second-start")))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(starts.phase(second)).isEqualTo("PREPARED");
+      starts.endLease();
+
+      var third = starts.play(starts.world);
+
+      assertThat(starts.phase(second)).isEqualTo("SUPERSEDED");
+      starts.assertInstalled(third);
+      assertThat(starts.lateWrite(second)).isZero();
+    }
+  }
+
+  @Test
+  void secondStartAlsoReplacesADelayedWriteThatLandedAfterItsOwnRow() throws Exception {
+    try (FirstStarts starts = FirstStarts.open()) {
+      var first = starts.begin(starts.world, StartCutOff.CLAIM);
+      var second = starts.begin(starts.world, StartCutOff.ROW);
+      assertThat(starts.lateWrite(first)).isEqualTo(1L);
+      starts.endLease();
+
+      starts.owner(second.transitionId(), starts.world)
+          .installForTransition(second.transitionId(), starts.world.request());
+
+      starts.assertInstalled(second.transitionId());
+    }
+  }
+
+  @Test
+  void recordedBaselineThatIsMissingStaysRefusedThroughLaterStarts() throws Exception {
+    try (FirstStarts starts = FirstStarts.open()) {
+      starts.begin(starts.world, StartCutOff.RECORDED);
+      starts.endLease();
+      byte[] baseline = starts.redis.admin().dump(starts.metaKey);
+      starts.redis.admin().del(starts.metaKey);
+      starts.assertRefusedUnchanged(starts.world);
+
+      starts.redis.admin().restore(starts.metaKey, 0, baseline);
+      var second = starts.begin(starts.world, StartCutOff.ROW);
+      starts.redis.admin().del(starts.metaKey);
+      starts.assertRefusedUnchanged(starts.world);
+      assertThatThrownBy(() ->
+              starts
+                  .owner(second.transitionId(), starts.world)
+                  .installForTransition(second.transitionId(), starts.world.request()))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(starts.phase(second)).isEqualTo("PREPARED");
+      assertThat(starts.redis.admin().type(starts.metaKey)).isEqualTo("none");
+    }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest(name = "changed {0}")
+  @org.junit.jupiter.params.provider.CsvSource({
+    "first_timeline_operation_id,99999999-9999-4999-8999-999999999999",
+    "first_timeline_source_digest,9999999999999999999999999999999999999999999999999999999999999999",
+    "region_epoch,2",
+    "current_tick_id,0",
+    "current_tick_state,STAGED",
+    "current_tick_terminal_at_ms,1"
+  })
+  void onlyTheUntouchedBaselineOfAnUnfinishedStartIsReplaced(String field, String value)
+      throws Exception {
+    try (FirstStarts starts = FirstStarts.open()) {
+      starts.begin(starts.world, StartCutOff.REDIS_WRITE);
+      starts.endLease();
+      starts.redis.admin().hset(starts.metaKey, ascii(field), ascii(value));
+      starts.assertRefusedUnchanged(starts.world);
+    }
+  }
+
+  @Test
+  void ownedRegionWithAnEmptyRedisIsNeverStartedAgain() throws Exception {
+    try (FirstStarts starts = FirstStarts.open()) {
+      starts.play(starts.world);
+      starts.redis.admin().del(starts.leaseKey, starts.metaKey);
+      starts.assertRefusedUnchanged(starts.world);
+      assertThatThrownBy(() ->
+              starts
+                  .schema
+                  .dsl()
+                  .execute(
+                      "UPDATE game_session_region_timeline_preparation SET phase = 'SUPERSEDED',"
+                          + " executor_fence = NULL"))
+          .hasMessageContaining("A region with an owner keeps its start");
+    }
+  }
+
+  @Test
+  void onlyTheExactClaimRecordsItsBaselineAndAReplacedOneNever() throws Exception {
+    try (FirstStarts starts = FirstStarts.open()) {
+      var first = starts.begin(starts.world, StartCutOff.REDIS_WRITE);
+      assertThatThrownBy(() -> starts.record(first, UUID.randomUUID()))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(starts.phase(first)).isEqualTo("INITIALIZING");
+      starts.endLease();
+      starts.begin(starts.world, StartCutOff.ROW);
+
+      assertThatThrownBy(() -> starts.record(first, first.claimGeneration()))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(starts.phase(first)).isEqualTo("SUPERSEDED");
+      assertThat(starts.status.beginInitialTimeline(first.preparation(), NOW)).isEmpty();
+      assertThatThrownBy(() ->
+              starts
+                  .owner(first.transitionId(), starts.world)
+                  .installForTransition(first.transitionId(), starts.world.request()))
+          .isInstanceOf(IllegalStateException.class);
+    }
+  }
+
+  private record UnfinishedStart(
+      UUID transitionId,
+      CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparation preparation,
+      UUID claimGeneration,
+      String leaseTokenCorrelation) {}
+
+  /** First starts of one region, each by its own PLAY attempt and with a new owner process. */
+  private static final class FirstStarts implements AutoCloseable {
+    private final TestSchema schema;
+    private final RedisFixture redis;
+    private final WorldFixture world;
+    private final CanonicalGameplayRegionRuntimeStatusRepository status;
+    private final CanonicalGameplayRegionLeaseRedisOwner redisOwner;
+    private final ControlledStableIncarnationSource incarnations =
+        new ControlledStableIncarnationSource();
+    private final CanonicalGameplayRegionRuntimeStatusRepository.Source source;
+    private final byte[] leaseKey;
+    private final byte[] metaKey;
+
+    private FirstStarts(TestSchema schema, RedisFixture redis, WorldFixture world) {
+      this.schema = schema;
+      this.redis = redis;
+      this.world = world;
+      this.status = new CanonicalGameplayRegionRuntimeStatusRepository(schema.dsl());
+      this.redisOwner = redis.owner();
+      this.source = source(world.originalEvidence());
+      this.leaseKey =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.lease(
+                  source.tenantId(), source.gameInstanceId(), source.regionId()));
+      this.metaKey =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.meta(
+                  source.tenantId(), source.gameInstanceId(), source.regionId()));
+    }
+
+    static FirstStarts open() throws Exception {
+      PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+      return new FirstStarts(newTestSchema(), RedisFixture.open(), WorldFixture.open());
+    }
+
+    WorldFixture otherPlayer() {
+      return new WorldFixture(
+          world.originalEvidence(),
+          world.request().toBuilder()
+              .setCanonicalAccountUuid(UUID.randomUUID().toString())
+              .setCharacterUuid(UUID.randomUUID().toString())
+              .build());
+    }
+
+    private static CanonicalGameplayBindingProvisionalCasEvidence binding(
+        WorldFixture player, UUID transitionId) {
+      return provisionalEvidence(
+          player.request(),
+          UUID.fromString(player.request().getExpectedTarget().getCanonicalTenantUuid()),
+          BigInteger.ONE,
+          transitionId);
+    }
+
+    /** Runs a start up to one durable step and then forgets it, as a dead process would. */
+    UnfinishedStart begin(WorldFixture player, StartCutOff cutOff) {
+      UUID transitionId = UUID.randomUUID();
+      var incarnation =
+          incarnations.readCurrent(
+              CanonicalGameplayRegionIncarnationSource.RegionScope.from(source));
+      var lineage = status.findStartLineage(source);
+      var preparation =
+          status.prepareInitialTimeline(
+              binding(player, transitionId),
+              player.request(),
+              player.resolver().resolve(player.request()),
+              source,
+              incarnation,
+              lineage.starts().isEmpty()
+                  ? redisOwner.requireTimelineAbsent(source, incarnation)
+                  : redisOwner.requireReplaceableStart(source, incarnation, lineage),
+              NOW);
+      if (cutOff == StartCutOff.ROW) {
+        return new UnfinishedStart(transitionId, preparation, null, null);
+      }
+      if (cutOff == StartCutOff.CLAIM) {
+        var permit = status.beginInitialTimeline(preparation, NOW).orElseThrow();
+        return new UnfinishedStart(transitionId, preparation, permit.generation(), null);
+      }
+      UnfinishedStart started;
+      try (var session =
+          redisOwner.prepareTimelineInitialization(
+              preparation,
+              status.findStartLineage(source),
+              Duration.ofSeconds(30),
+              runtimeIdentity("unfinished-start"))) {
+        var permit = status.beginInitialTimeline(preparation, NOW).orElseThrow();
+        var grant = session.initialize(permit);
+        started =
+            new UnfinishedStart(
+                transitionId, preparation, permit.generation(), grant.tokenCorrelation());
+      }
+      if (cutOff == StartCutOff.RECORDED) record(started, started.claimGeneration());
+      return started;
+    }
+
+    void record(UnfinishedStart start, UUID claimGeneration) {
+      var preparation = start.preparation();
+      status.markRedisInitialized(
+          preparation,
+          claimGeneration,
+          start.leaseTokenCorrelation(),
+          CanonicalGameplayRegionBindingBridgeProofs.initialMetaDigest(
+              preparation.tenantRegionTag(), preparation.operationId(), preparation.sourceDigest()),
+          NOW);
+    }
+
+    CanonicalGameplayRegionLeaseOwner owner(UUID transitionId, WorldFixture player) {
+      var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
+      var binding = binding(player, transitionId);
+      when(inventory.readProvisionalCasEvidence(transitionId)).thenReturn(binding);
+      return ownerWithLiveClock(
+          inventory, status, redisOwner, player, "play-" + transitionId, incarnations);
+    }
+
+    UUID play(WorldFixture player) {
+      UUID transitionId = UUID.randomUUID();
+      owner(transitionId, player).installForTransition(transitionId, player.request());
+      return transitionId;
+    }
+
+    /** The write that a timed-out first call may still deliver, inside its own cut-off. */
+    long lateWrite(UnfinishedStart start) throws Exception {
+      try (InputStream input =
+          getClass()
+              .getClassLoader()
+              .getResourceAsStream("redis/lua/game-session-region-timeline-initialize.lua")) {
+        long now = redisTimeMillis(redis.admin());
+        return redis
+            .admin()
+            .<Long>eval(
+                input.readAllBytes(),
+                ScriptOutputType.INTEGER,
+                new byte[][] {leaseKey, metaKey},
+                ascii("gs_region_timeline_init/v5"),
+                ascii("INITIALIZE"),
+                ascii(UUID.randomUUID().toString()),
+                ascii("1"),
+                ascii(start.preparation().operationId().toString()),
+                ascii(start.preparation().sourceDigest()),
+                ascii("30000"),
+                ascii("-1"),
+                ascii(""),
+                ascii(""),
+                ascii(Long.toString(now + 20_000L)),
+                ascii("1"),
+                ascii(Long.toString(now + 30_000L)));
+      }
+    }
+
+    void endLease() {
+      assertThat(redis.admin().del(leaseKey)).isEqualTo(1L);
+    }
+
+    String phase(UnfinishedStart start) {
+      return schema
+          .dsl()
+          .fetchSingle(
+              "SELECT phase FROM game_session_region_timeline_preparation"
+                  + " WHERE initialization_operation_id = ?",
+              start.preparation().operationId())
+          .get(0, String.class);
+    }
+
+    void assertInstalled(UUID transitionId) {
+      var row =
+          schema
+              .dsl()
+              .fetchSingle(
+                  "SELECT * FROM game_session_region_timeline_preparation"
+                      + " WHERE phase <> 'SUPERSEDED'");
+      assertThat(row.get("transition_id", UUID.class)).isEqualTo(transitionId);
+      assertThat(row.get("phase", String.class)).isEqualTo("INSTALLED");
+      assertThat(status.find(source)).isPresent();
+      assertThat(redis.admin().type(leaseKey)).isEqualTo("string");
+      assertThat(redis.admin().hget(metaKey, ascii("first_timeline_operation_id")))
+          .containsExactly(
+              ascii(row.get("initialization_operation_id", UUID.class).toString()));
+    }
+
+    void assertRefusedUnchanged(WorldFixture player) {
+      String rows = "SELECT * FROM game_session_region_timeline_preparation ORDER BY transition_id";
+      String before = schema.dsl().fetch(rows).formatJSON();
+      byte[] baseline = redis.admin().dump(metaKey);
+      byte[] lease = redis.admin().dump(leaseKey);
+      assertThatThrownBy(() -> play(player)).isInstanceOf(IllegalStateException.class);
+      assertThat(schema.dsl().fetch(rows).formatJSON()).isEqualTo(before);
+      assertThat(redis.admin().dump(metaKey)).isEqualTo(baseline);
+      assertThat(redis.admin().dump(leaseKey)).isEqualTo(lease);
+    }
+
+    @Override
+    public void close() {
+      redis.close();
       dropSchema(schema.schema());
     }
   }
@@ -3806,6 +4172,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
 
   private static CanonicalGameplayBindingProvisionalCasEvidence provisionalEvidence(
       CanonicalInitialPlayerLocationRequest request, UUID tenantId, BigInteger regionEpoch) {
+    return provisionalEvidence(request, tenantId, regionEpoch, TRANSITION_ID);
+  }
+
+  private static CanonicalGameplayBindingProvisionalCasEvidence provisionalEvidence(
+      CanonicalInitialPlayerLocationRequest request,
+      UUID tenantId,
+      BigInteger regionEpoch,
+      UUID transitionId) {
     var evidence = mock(CanonicalGameplayBindingProvisionalCasEvidence.class);
     var transition = mock(CanonicalGameplayBindingTransitionSnapshot.class);
     var candidate = mock(CanonicalGameplayBindingInventoryEntry.class);
@@ -3814,19 +4188,19 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
     UUID gameInstanceId = UUID.fromString(target.getGameInstanceId());
     UUID sessionId =
         UUID.nameUUIDFromBytes(
-            ("region-owner-session-" + TRANSITION_ID).getBytes(StandardCharsets.UTF_8));
+            ("region-owner-session-" + transitionId).getBytes(StandardCharsets.UTF_8));
     CanonicalGameplayBindingRef bindingRef =
         CanonicalGameplayBindingRef.of(tenantId, gameInstanceId, sessionId.toString());
     when(evidence.transition()).thenReturn(transition);
     when(evidence.candidate()).thenReturn(candidate);
     when(transition.status())
         .thenReturn(CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL);
-    when(transition.transitionId()).thenReturn(TRANSITION_ID);
+    when(transition.transitionId()).thenReturn(transitionId);
     when(candidate.lifecycle())
         .thenReturn(CanonicalGameplayBindingInventoryEntry.Lifecycle.PROVISIONAL);
     when(candidate.bindingRef()).thenReturn(bindingRef);
     when(candidate.bindingGeneration()).thenReturn(BigInteger.ONE);
-    when(candidate.transitionId()).thenReturn(TRANSITION_ID);
+    when(candidate.transitionId()).thenReturn(transitionId);
     when(candidate.identity()).thenReturn(identity);
     when(identity.accountId()).thenReturn(UUID.fromString(request.getCanonicalAccountUuid()));
     when(identity.characterId()).thenReturn(UUID.fromString(request.getCharacterUuid()));

@@ -358,8 +358,9 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
   }
 
   /**
-   * Commits the one-time remote-attempt state and its qualified pre-dispatch source before Redis is
-   * called. No subsequent path can receive another create permission.
+   * Commits the possible-dispatch state and its qualified pre-dispatch source before Redis is
+   * called. Until OPEN is recorded as installed, the same value may be claimed again after the
+   * account's control, target and protected incarnation are checked under lock.
    */
   InitializerSnapshot recordDispatchPossible(
       UUID originalRequestId,
@@ -379,6 +380,15 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
       requireSameCurrentSource(current, source);
       requireOriginalJournalStillCurrent(transaction, current);
       requireInitialObservationMatches(current, beforeIncarnation);
+      if (current.state() == State.DISPATCH_POSSIBLE
+          && beforeIncarnation.incarnationDigest().equals(current.beforeIncarnationDigest())
+          && beforeIncarnation
+              .acceptedAttestationDigest()
+              .equals(current.beforeAcceptedAttestationDigest())) {
+        // Nobody is admitted before OPEN_INSTALLED. The same create-only value may be sent again:
+        // an earlier or later write of it, or a CLOSE, makes the other one do nothing.
+        return current;
+      }
       if (current.state() != State.NEVER_DISPATCHED) {
         throw conflict("INITIAL remote attempt was already possible and cannot be reissued");
       }

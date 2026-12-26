@@ -98,8 +98,9 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
 
   /**
    * Starts one original-attempt target or performs read-only same-original verification. The SQL
-   * DISPATCH_POSSIBLE state commits before the only Redis write call; every later path is
-   * read-only.
+   * DISPATCH_POSSIBLE state commits before the first Redis write call. Until OPEN is recorded as
+   * installed, a later call sends the same create-only value again. After that every path is
+   * read-only, so a value that is then missing stays refused.
    */
   CanonicalGameplayAccountInitialOpenProof initializeOnce(
       InitialGameplayLoginAttemptCoordinates original,
@@ -121,14 +122,28 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
 
   private CanonicalGameplayAccountInitialOpenProof createOnceOrVerify(
       CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot snapshot) {
-    if (snapshot.state()
-        != CanonicalGameplayAccountInitialBarrierInitializerRepository.State.NEVER_DISPATCHED) {
+    boolean firstDispatch =
+        snapshot.state()
+            == CanonicalGameplayAccountInitialBarrierInitializerRepository.State.NEVER_DISPATCHED;
+    if (!firstDispatch
+        && snapshot.state()
+            != CanonicalGameplayAccountInitialBarrierInitializerRepository.State
+                .DISPATCH_POSSIBLE) {
       return verifyCurrentOpen(snapshot.originalRequestId());
+    }
+    if (!firstDispatch) {
+      // The first write may have arrived. Send it again only when it can't be read back.
+      var found = verifyCurrentOpen(snapshot.originalRequestId());
+      if (!(found instanceof CanonicalGameplayAccountInitialOpenProof.Refused refusal)
+          || refusal.reason()
+              != CanonicalGameplayAccountInitialOpenProof.Reason.REMOTE_OUTCOME_UNCERTAIN) {
+        return found;
+      }
     }
 
     try {
       CanonicalGameplayTenantGameplayTagRepository.Assignment assignment =
-          requireInitialAssignment(snapshot.originalRequestId(), snapshot, null, true);
+          requireInitialAssignment(snapshot.originalRequestId(), snapshot, null, firstDispatch);
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before =
           incarnationReceiver.observeForInitialAccountBarrier(snapshot.originalRequestId());
       requireObservation(snapshot, before);
@@ -142,8 +157,8 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
         String sha = await(commands.scriptLoad(script));
         if (!digest("SHA-1", script).equals(sha)) throw unavailable();
         repository.recordDispatchPossible(snapshot.originalRequestId(), before);
-        // The claim commits before EVAL on this same preflighted connection. A lost SQL
-        // commit reply is still uncertain and must never authorize another create attempt.
+        // The claim commits before EVAL on this same preflighted connection. After a lost SQL
+        // commit reply this attempt sends nothing; a later one must claim again first.
         tryCreateOnce(prepared, commands, sha);
       }
     } catch (RuntimeException possibleDispatchOrSourceFailure) {
@@ -152,8 +167,8 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
           snapshot.originalRequestId(),
           snapshot.initializerId(),
           possibleDispatchOrSourceFailure.getClass().getName());
-      // Never create a replacement initializer or repeat a possibly dispatched write. A positive
-      // exact readback can still finish the original receipt; absence remains explicit uncertainty.
+      // A positive exact readback can still finish the original receipt. Absence stays uncertain
+      // here; the next LOGIN may send the same create-only value again.
     }
     return verifyCurrentOpen(snapshot.originalRequestId());
   }
@@ -216,8 +231,8 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       return refused(
           CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
-    // Retention excludes replacement between read and beginOrRead. NEVER_DISPATCHED can claim
-    // once; DISPATCH_POSSIBLE is verified by physical readback only.
+    // Retention excludes replacement between read and beginOrRead. Either pending state must win
+    // a locked claim before it may write.
     return ownTarget
         ? initializeOnce(original, login, tenantId, playableStateNamespaceId)
         : createOnceOrVerify(selected);
