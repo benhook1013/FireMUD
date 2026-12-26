@@ -2652,14 +2652,16 @@ const step = workflow.jobs["validation-gate"].steps.find(s => s.name === "Publis
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const publish = new AsyncFunction("github", "context", "core", "process", step.with.script);
 const head = "a".repeat(40);
+const baseSHA = "b".repeat(40), mergeSHA = "d".repeat(40);
 const url = "https://github.com/example/FireMUD/actions/runs/";
 async function run({runId = 200, attempt = "1", live = {}, statuses = [], pages = [statuses], pullError = false, statusError = false,
-    reads = [], quick = "false", base = "claude/parent", jobStatus = "success", enforceOutcome = "success", cancelledPrerequisite = "false", failedPrerequisite = "false"} = {}) {
+    reads = [], quick = "false", base = "claude/parent", liveSequence = [], jobStatus = "success", enforceOutcome = "success", cancelledPrerequisite = "false", failedPrerequisite = "false"} = {}) {
   const written = [];
+  let pullReads = 0;
   const github = {rest: {
     pulls: {async get() {
       if (pullError) throw new Error("refused");
-      return {data: {state: "open", head: {sha: head, repo: {full_name: "example/FireMUD"}}, base: {ref: base}, ...live}};
+      return {data: {state: "open", head: {sha: head, repo: {full_name: "example/FireMUD"}}, base: {ref: base, sha: baseSHA}, merge_commit_sha: mergeSHA, ...live, ...liveSequence[pullReads++]}};
     }},
     repos: {
       async listCommitStatusesForRef({page, per_page}) {
@@ -2673,7 +2675,7 @@ async function run({runId = 200, attempt = "1", live = {}, statuses = [], pages 
   }};
   const context = {repo: {owner: "example", repo: "FireMUD"}, serverUrl: "https://github.com", runId, sha: "d".repeat(40),
     payload: {repository: {full_name: "example/FireMUD"},
-      pull_request: {number: 42, head: {sha: head}, base: {ref: base}}}};
+      pull_request: {number: 42, head: {sha: head}, base: {ref: base, sha: baseSHA}}}};
   const env = {QUICK_CHECKS: quick, ENFORCE_OUTCOME: enforceOutcome, GITHUB_RUN_ATTEMPT: attempt, JOB_STATUS: jobStatus,
     CANCELLED_PREREQUISITE: cancelledPrerequisite, FAILED_PREREQUISITE: failedPrerequisite};
   await publish(github, context, {notice() {}}, {env});
@@ -2693,6 +2695,44 @@ const other = count => Array.from({length: count}, (_, i) => ({context: `check $
   // An old run or attempt finishing after a newer one leaves the newer result.
   assert.equal((await run({statuses: [status(250, 1)]})).length, 0);
   assert.equal((await run({attempt: "1", statuses: [status(200, 2)]})).length, 0);
+  // A later quick-only status is incomplete proof, not a later full verdict.
+  // Full proof can supersede it only for the exact current comparison, with
+  // complete retained history and no hidden later full or ambiguous result.
+  const quickOnly = (runId = 250, runAttempt = 1, changes = {}) => ({
+    ...status(runId, runAttempt), state: "pending", creator: {login: "github-actions[bot]"},
+    description: `Quick checks only on merge ${mergeSHA} (#42 into claude/parent)`, ...changes,
+  });
+  written = await run({statuses: [quickOnly()]});
+  assert.equal(written.length, 1, "a delayed exact full proof replaces newer quick-only pending");
+  assert.equal(written[0].state, "success");
+  assert.equal((await run({runId: 200, attempt: "1", statuses: [quickOnly(200, 2)]})).length, 1);
+  assert.equal((await run({statuses: [quickOnly(), quickOnly(240), status(150)]})).length, 1);
+  assert.equal((await run({pages: [[quickOnly(), ...other(99)], [quickOnly(240)]]})).length, 1);
+  for (const changes of [
+    {state: "success"}, {state: "failure"}, {state: "error"}, {description: "Pending full checks"},
+    {description: `Quick checks only on merge ${"e".repeat(40)} (#42 into claude/parent)`},
+    {description: `Quick checks only on merge ${mergeSHA} (#43 into claude/parent)`},
+    {description: `Quick checks only on merge ${mergeSHA} (#42 into another-parent)`},
+    {creator: {login: "contributor"}}, {creator: undefined},
+    {target_url: `${url}250`}, {target_url: "https://example.invalid/actions/runs/250/attempts/1"},
+  ]) {
+    assert.equal((await run({statuses: [quickOnly(250, 1, changes)]})).length, 0, JSON.stringify(changes));
+  }
+  for (const config of [
+    {quick: "true"}, {quick: ""}, {enforceOutcome: "failure"}, {jobStatus: "cancelled"},
+    {live: {base: {ref: "claude/parent", sha: "e".repeat(40)}}},
+    {live: {merge_commit_sha: "e".repeat(40)}}, {live: {merge_commit_sha: null}},
+    {liveSequence: [{}, {base: {ref: "claude/parent", sha: "e".repeat(40)}}]},
+  ]) assert.equal((await run({statuses: [quickOnly()], ...config})).length, 0, JSON.stringify(config));
+  for (const hidden of [
+    {...status(230, 1), state: "failure"},
+    {...status(230, 1), state: "success"},
+    {...status(230, 1), state: "pending", description: "unknown pending"},
+    {context: "Full CI", target_url: "unknown"},
+  ]) assert.equal((await run({statuses: [quickOnly(), hidden]})).length, 0, "later outcome hidden by quick must remain authoritative");
+  assert.equal((await run({pages: [[quickOnly(), ...other(99)], [status(230, 1)]]})).length, 0);
+  assert.equal((await run({pages: [[quickOnly(), ...other(99)], {}]})).length, 0);
+  assert.equal((await run({pages: [[quickOnly(), ...other(99)], ...Array.from({length: 9}, () => other(100))]})).length, 0);
   // A stale base branch, a moved head or a closed PR writes nothing.
   assert.equal((await run({live: {base: {ref: "develop"}}})).length, 0);
   assert.equal((await run({live: {head: {sha: "b".repeat(40), repo: {full_name: "example/FireMUD"}}}})).length, 0);

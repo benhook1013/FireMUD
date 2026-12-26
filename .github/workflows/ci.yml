@@ -1894,8 +1894,9 @@ jobs:
             // so an older run can finish last. Gates for one head take turns (see
             // the job's concurrency), so this check and the write cannot interleave
             // with another run's. Write only for the PR's live head and base branch,
-            // and never over a result from a later run or a later attempt of this
-            // run; a run that cannot tell writes nothing.
+            // and normally never over a result from a later run or a later attempt of
+            // this run. A qualified full success can replace only newer quick-only
+            // pending reports on the exact live test merge.
             const decision = await (async () => {
               let live;
               try {
@@ -1909,29 +1910,81 @@ jobs:
                 return "the PR's live head or base branch is no longer this run's";
               }
               if (!Number.isSafeInteger(attempt) || attempt < 1) return "run metadata is unknown";
-              // The newest Full CI status decides; the API lists newest first. Read page
-              // by page up to a fixed limit: only a short last page proves there is none.
+              // The newest Full CI status normally decides. In the one proof-dominance
+              // exception, also inspect the retained history for newer full or unknown
+              // results hidden behind quick-only reports. Never infer absence from a cap.
               const perPage = 100;
               const maxPages = 10;
-              let current;
-              for (let page = 1; !current; page++) {
-                if (page > maxPages) return `no Full CI status in the first ${maxPages * perPage} statuses`;
-                let statuses;
-                try {
-                  ({ data: statuses } = await github.rest.repos.listCommitStatusesForRef({
-                    ...context.repo, ref: pr.head.sha, per_page: perPage, page }));
-                } catch (error) {
-                  return `status lookup failed: ${error.message}`;
+              const readPage = async page => {
+                const { data: statuses } = await github.rest.repos.listCommitStatusesForRef({
+                  ...context.repo, ref: pr.head.sha, per_page: perPage, page });
+                if (!Array.isArray(statuses) || statuses.length > perPage) {
+                  throw new Error("the status list is malformed");
                 }
-                if (!Array.isArray(statuses) || statuses.length > perPage) return "the status list is malformed";
-                current = statuses.find(status => status?.context === "Full CI");
-                if (!current && statuses.length < perPage) return null;
+                return statuses;
+              };
+              const runMetadata = status => {
+                const match = /\/actions\/runs\/([1-9][0-9]*)(?:\/attempts\/([1-9][0-9]*))?$/.exec(status.target_url ?? "");
+                if (!match) return null;
+                const run = Number(match[1]), runAttempt = Number(match[2] ?? 1);
+                return Number.isSafeInteger(run) && Number.isSafeInteger(runAttempt)
+                  ? { run, runAttempt }
+                  : null;
+              };
+              const later = metadata => metadata.run > context.runId ||
+                (metadata.run === context.runId && metadata.runAttempt > attempt);
+              const quickDescription = `Quick checks only on ${merge}${comparison})`;
+              const exactQuick = (status, metadata) =>
+                status.state === "pending" &&
+                status.creator?.login === "github-actions[bot]" &&
+                quickDescription.length <= 140 && status.description === quickDescription &&
+                status.target_url === `${runUrl}${metadata.run}/attempts/${metadata.runAttempt}`;
+              const exactLive = pull => /^[0-9a-f]{40}$/.test(pr.base?.sha ?? "") &&
+                /^[0-9a-f]{40}$/.test(pr.head?.sha ?? "") &&
+                /^[0-9a-f]{40}$/.test(context.sha ?? "") &&
+                pull?.state === "open" && pull?.head?.sha === pr.head.sha &&
+                pull?.head?.repo?.full_name === context.payload.repository?.full_name &&
+                pull?.base?.ref === pr.base.ref && pull?.base?.sha === pr.base.sha &&
+                pull?.merge_commit_sha === context.sha;
+              const fullSuccess = state === "success" && process.env.QUICK_CHECKS === "false" &&
+                process.env.JOB_STATUS === "success" && process.env.FAILED_PREREQUISITE !== "true";
+              let current, currentMetadata, page, statuses;
+              try {
+                for (page = 1; page <= maxPages; page++) {
+                  statuses = await readPage(page);
+                  current = statuses.find(status => status?.context === "Full CI");
+                  if (current) break;
+                  if (statuses.length < perPage) return null;
+                }
+              } catch (error) {
+                return `status lookup failed: ${error.message}`;
               }
-              const match = /\/actions\/runs\/([1-9][0-9]*)(?:\/attempts\/([1-9][0-9]*))?$/.exec(current.target_url ?? "");
-              if (!match) return "the current Full CI status has unknown run metadata";
-              const [currentRun, currentAttempt] = [Number(match[1]), Number(match[2] ?? 1)];
-              if (currentRun > context.runId || (currentRun === context.runId && currentAttempt > attempt)) {
-                return `a later run (${currentRun} attempt ${currentAttempt}) already reported`;
+              if (!current) return `no Full CI status in the first ${maxPages * perPage} statuses`;
+              currentMetadata = runMetadata(current);
+              if (!currentMetadata) return "the current Full CI status has unknown run metadata";
+              if (later(currentMetadata)) {
+                const laterResult = `a later run (${currentMetadata.run} attempt ${currentMetadata.runAttempt}) already reported`;
+                if (!fullSuccess || !exactLive(live) || !exactQuick(current, currentMetadata)) return laterResult;
+                // The newest quick result can hide another later full result. Require
+                // complete bounded history: every later report must itself be a
+                // qualified quick-only pending report for this same comparison.
+                try {
+                  for (;;) {
+                    for (const status of statuses) {
+                      if (status?.context !== "Full CI") continue;
+                      const metadata = runMetadata(status);
+                      if (!metadata || (later(metadata) && !exactQuick(status, metadata))) return laterResult;
+                    }
+                    if (statuses.length < perPage) break;
+                    if (++page > maxPages) return "incomplete history behind the newer quick-only status";
+                    statuses = await readPage(page);
+                  }
+                  const { data: latest } = await github.rest.pulls.get({ ...context.repo, pull_number: pr.number });
+                  if (!exactLive(latest)) return "the PR's exact test merge changed before publication";
+                } catch (error) {
+                  return `quick-only replacement check failed: ${error.message}`;
+                }
+                return null;
               }
               // A cancelled run keeps a finished result for the same test merge.
               if (cancelled && ["success", "failure"].includes(current.state) &&
