@@ -31,10 +31,13 @@ import net.firedevops.firemud.accountservice.dto.PasswordResetRequest;
 import net.firedevops.firemud.accountservice.dto.PlayerBootstrapRequest;
 import net.firedevops.firemud.accountservice.dto.PlayerBootstrapResult;
 import net.firedevops.firemud.accountservice.service.AccountService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
 import net.firedevops.firemud.common.config.CommonSecurityServletAutoConfiguration;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
@@ -46,7 +49,11 @@ import org.yaml.snakeyaml.Yaml;
 import tools.jackson.databind.ObjectMapper;
 
 @WebMvcTest(AuthController.class)
-@Import({CommonSecurityAutoConfiguration.class, CommonSecurityServletAutoConfiguration.class})
+@Import({
+  CommonSecurityAutoConfiguration.class,
+  CommonSecurityServletAutoConfiguration.class,
+  AccountPlayerSignInLimits.class
+})
 class AuthControllerTest {
 
   @Autowired private MockMvc mockMvc;
@@ -206,6 +213,34 @@ class AuthControllerTest {
         .andExpect(jsonPath("$.status").value("SUCCESS"))
         .andExpect(jsonPath("$.data.accountId").value("4cae05e8-7a6b-4b14-9d44-665e3eec450b"))
         .andExpect(jsonPath("$.data.bootstrapToken").value("boot123"));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "AUTH_INVALID_CREDENTIALS, 401",
+    "AUTH_RETRY_LATER, 429",
+    "AUTH_ABUSE_CONTROL_UNAVAILABLE, 503"
+  })
+  void refusedSignInsKeepTheirCodeAndStatus(String code, int status) throws Exception {
+    var denial = new AuthenticationException(code, "Denied");
+    when(accountService.issuePlayerBootstrap("demo", "password")).thenThrow(denial);
+    when(accountService.authenticate("demo", "password")).thenThrow(denial);
+
+    for (var signIn :
+        Map.of(
+                "/auth/player-bootstrap",
+                new PlayerBootstrapRequest("demo", "password"),
+                "/auth/login",
+                new LoginRequest("demo", "password"))
+            .entrySet()) {
+      mockMvc
+          .perform(
+              post(signIn.getKey())
+                  .contentType(MediaType.APPLICATION_JSON)
+                  .content(objectMapper.writeValueAsString(signIn.getValue())))
+          .andExpect(status().is(status))
+          .andExpect(jsonPath("$.error.code").value(code));
+    }
   }
 
   @Test
