@@ -225,7 +225,9 @@ $test$;
 CREATE SCHEMA contract_world;
 SET LOCAL search_path = contract_world;
 CREATE TABLE existing_data AS SELECT 42 AS value;
-\ir ../../services/world-management-service/src/contract/V1081__region_move_answers.sql
+-- The remaining migration installs protections and catalog entries on the full World schema.
+\set world_ddl `awk '/^REVOKE ALL ON world_move_region/ {exit} {print}' services/world-management-service/src/main/resources/db/migration/V1081__region_move_answers.sql`
+SELECT :'world_ddl' \gexec
 
 DO $test$
 DECLARE
