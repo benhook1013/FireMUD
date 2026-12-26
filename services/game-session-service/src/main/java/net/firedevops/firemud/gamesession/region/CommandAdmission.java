@@ -209,10 +209,6 @@ final class CommandAdmission {
                     region.get("tick_interval_ms", Integer.class))
                 : due;
         var request = c.getNormalizedRequest();
-        if (!request.isValidUtf8()
-            || !request.toStringUtf8().startsWith("v1:")
-            || request.toStringUtf8().substring(3).isBlank())
-          throw new IllegalArgumentException("Unsupported command encoding");
         inserts.add(
             new Insert(
                 new Key(c),
@@ -336,6 +332,19 @@ final class CommandAdmission {
       var key = new Actor(a);
       if (sessions.containsKey(key)) slots.put(key, new Slot(sessions.get(key), a));
     }
+    // Different actors can claim the same scoped ID. A working-table unique key alone
+    // cannot arbitrate a command accepted and replaced into history in a single flush.
+    // Use a deterministic lock order and take a fresh snapshot for the two-table lookup.
+    tx.fetch(
+        KEYS
+            + """
+            select pg_advisory_xact_lock(scope_key,id_key) from (
+              select distinct hashtext(tenant_id::text||game_instance_id::text) as scope_key,
+                hashtext(command_id::text) as id_key from keys where command_id is not null
+              order by 1,2
+            ) ids
+            """,
+        keys);
     var window = window(tx, allowance);
     var known = known(tx, keys);
     for (var r :

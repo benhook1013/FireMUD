@@ -82,6 +82,16 @@ class RegionIntakeTest {
   }
 
   @Test
+  void invalidEncodingCannotRollBackAnotherHoldersFlush() {
+    var malformed =
+        FIRST.toBuilder()
+            .setNormalizedRequest(com.google.protobuf.ByteString.copyFromUtf8("v1: "))
+            .build();
+    assertThatThrownBy(() -> Input.move(malformed, 1000))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
   void manifestRoundTripsIncludingSparseOrdinalsAndRejectsCorruption() {
     for (var batch : List.of(BATCH, SUBSET)) {
       var bytes = MoveBatchContract.manifest(batch);

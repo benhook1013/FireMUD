@@ -41,6 +41,13 @@ public final class RegionIntake {
     public Input {
       var p = command.getPlayer();
       var owner = command.getExpectedOwner();
+      var request = command.getNormalizedRequest();
+      if (!request.isEmpty()
+          && (!request.isValidUtf8()
+              || !request.toStringUtf8().startsWith("v1:")
+              || request.toStringUtf8().substring(3).isBlank())) {
+        throw new IllegalArgumentException("Unsupported command encoding");
+      }
       if (!MoveBatchContract.validOwner(owner)
           || !p.getTenantId().equals(owner.getRegion().getTenantId())
           || !p.getGameInstanceId().equals(owner.getRegion().getGameInstanceId())

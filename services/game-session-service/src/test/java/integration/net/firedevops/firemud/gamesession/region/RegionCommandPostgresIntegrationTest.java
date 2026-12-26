@@ -292,6 +292,88 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   @Test
+  void concurrentActorsCannotClaimOneIdAcrossWorkingAndHistory() throws Exception {
+    var first = player(OWNER, 1);
+    var other = player(OWNER, 1).toBuilder().setCommandId(first.getCommandId()).build();
+    var replacement = next(first, 2).toBuilder().setPathNumber(2).build();
+    var group =
+        List.of(
+            new Input(first, Kind.STEP, "walk", 0, 1, 0, 1000),
+            new Input(replacement, Kind.STEP, "walk", 0, 1, 0, 1000));
+    try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+      var start = new CountDownLatch(1);
+      var replacing =
+          threads.submit(() -> {
+            start.await();
+            return store.save(group);
+          });
+      var competing =
+          threads.submit(() -> {
+            start.await();
+            return save(other);
+          });
+      start.countDown();
+      var replies = replacing.get();
+      assertThat(replies.getLast().orElseThrow().decision()).isEqualTo(Admission.ACCEPT);
+      assertThat(List.of(replies.getFirst().orElseThrow().decision(), competing.get().decision()))
+          .containsExactlyInAnyOrder(Admission.ACCEPT, Admission.REFUSED_ID);
+    }
+    assertThat(
+            scalar(
+                "select (select count(*) from gs_region_command)+(select count(*) from"
+                    + " gs_command_history)"))
+        .isEqualTo(2);
+    assertThat(List.of(store.status(step(first)), store.status(step(other))))
+        .filteredOn(s -> s.stored().isPresent())
+        .hasSize(1);
+  }
+
+  @Test
+  void replacementAndRefusedStepBackShareTheHoldersAnswer() {
+    var first = player(OWNER, 1);
+    var replacement = next(first, 2);
+    var back = next(first, 3).toBuilder().setPathNumber(2).setCommandId(id(1234567)).build();
+    var replies =
+        store.save(
+            List.of(
+                new Input(first, Kind.STEP, "walk", 0, 1, 0, 1000),
+                new Input(replacement, Kind.STEP, "walk", 0, 1, 0, 1000),
+                new Input(back, Kind.STEP_BACK, null, 0, 1, 0, 0)));
+    assertThat(replies.getLast().orElseThrow().decision()).isEqualTo(Admission.REFUSED_ID);
+    var notice = store.pending(10).iterator().next();
+    assertThat(notice.results()).hasSize(1);
+    assertThat(notice.results().getFirst().commandId()).isEqualTo(first.getCommandId());
+    assertThat(notice.results().getFirst().brokenPath()).contains(2L);
+    assertThat(pick(OWNER, 0).getMoves(0).getCommandId()).isEqualTo(replacement.getCommandId());
+  }
+
+  @Test
+  void typedHeadWaitsAcrossHigherPriorityWorkAndMixedPlansRecoverInOrder() {
+    var first = player(OWNER, 2);
+    var later = next(first, 2);
+    var other = player(OWNER, 1);
+    store.save(
+        List.of(
+            new Input(first, Kind.STEP, null, 10, 1, 1, 1000),
+            new Input(later, Kind.PLACE, null, -1, 1, 0, 0),
+            new Input(other, Kind.STEP, null, 0, 1, 1, 1000)));
+    assertThat(pick(OWNER, 0).getMovesCount()).isZero();
+    var pick = pick(OWNER, 1);
+    assertThat(pick.getMovesCount()).isEqualTo(2);
+    assertThat(pick.getMovesList()).noneMatch(m -> m.getCommandId().equals(later.getCommandId()));
+    var planned =
+        plan(pick, false).toBuilder()
+            .setPlans(0, WALL.toBuilder().setMove(pick.getMoves(0)))
+            .build();
+    var sealed = store.seal(pick, planned).orElseThrow();
+    assertThat(sealed.world().orElseThrow().getMembers(0).getOrdinal()).isOne();
+    var results = connect().finish(OWNER, sealed, answers(sealed));
+    assertThat(results.getFirst().state()).isEqualTo(State.REFUSED);
+    assertThat(results.getLast().state()).isEqualTo(State.APPLIED);
+    assertThat(connect().finish(OWNER, sealed, Optional.empty())).isEqualTo(results);
+  }
+
+  @Test
   void batchCancellationTransferAndOriginalAddressSurviveAmbiguousFinish() {
     var c = player(OWNER, 3);
     var grouped = new Input(c, Kind.STEP, "walk", 0, 1, 0, 1000);
