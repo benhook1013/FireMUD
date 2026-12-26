@@ -475,6 +475,38 @@ class RegionPlayerCommandsTest {
   }
 
   @Test
+  void aLaterRefusalInTheSameNoticeLeavesTheFirstAnswerItsOwnStatus() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    for (var way : List.of("north", "east")) player.receive(step(way), replies::add);
+    var first = applied(take(), 102);
+    var refused =
+        new Result(
+            Optional.of(FIRST_SOCKET),
+            take().command().getCommandId(),
+            State.REFUSED,
+            Optional.empty(),
+            "NO_EXIT",
+            Optional.empty(),
+            Optional.empty());
+
+    var tick =
+        new Notice(
+            "tick",
+            RecipientKind.CONNECTION,
+            "front",
+            List.of(first, refused),
+            List.of(),
+            new Source("one", 1, 10));
+    assertThat(connections.deliver(tick)).isTrue();
+
+    var answer = replies.remove();
+    assertThat(answer.commandResult().accepted()).isTrue();
+    assertThat(answer.outputs()).hasSize(2);
+    assertThat(answer.outputs().getFirst().payload().toString()).contains("You move north.");
+    assertThat(answer.outputs().getLast().payload().toString()).doesNotContain("You move");
+  }
+
+  @Test
   void aTickWritesOnceAndOnlyDropsBystanderLinesWhenCongested() throws Exception {
     var player = open(FIRST_SOCKET, this::save);
     var busy = new AtomicBoolean();

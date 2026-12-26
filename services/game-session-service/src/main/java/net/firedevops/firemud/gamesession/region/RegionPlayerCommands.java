@@ -526,9 +526,12 @@ public final class RegionPlayerCommands {
               room = destination;
             }
           }
-          if (answered.isEmpty()) reply = step.reply();
           var response = response(step, result);
-          if (!response.commandResult().accepted()) status = response.commandResult();
+          // The status is shown with the first line only. A later refusal has its own line.
+          if (answered.isEmpty()) {
+            reply = step.reply();
+            status = response.commandResult();
+          }
           output.addAll(response.outputs());
           answered.add(id);
         }
