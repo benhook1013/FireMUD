@@ -639,6 +639,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
               WHERE schemaname = current_schema() AND relname IN (
                   'room', 'room_exit', 'world_design_aggregate_epoch',
                   'world_authored_topology_identity', 'world_region_draft_execution_manifest',
+                  'world_draft_part_place', 'world_draft_part_transition', 'world_draft_part_activation',
                   'world_canonical_frozen_topology', 'room_instance', 'room_instance_exit',
                   'world_canonical_instance_topology_identity',
                   'world_canonical_instance_preparation_execution_manifest')
@@ -659,6 +660,9 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       int rooms = manifest.rooms();
       report("launched", rooms);
       assertThat(writes)
+          .containsEntry("world_draft_part_place", (long) rooms + manifest.exits())
+          .containsEntry("world_draft_part_transition", 3L * (rooms + manifest.exits()))
+          .containsEntry("world_draft_part_activation", 1L)
           .containsEntry("room", (long) rooms)
           .containsEntry("room_exit", (long) manifest.exits())
           .containsEntry("world_canonical_frozen_topology", 1L)

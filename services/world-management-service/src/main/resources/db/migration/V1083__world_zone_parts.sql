@@ -45,10 +45,83 @@ VALUES ('world_draft_part', 'world_draft_part', 'SOURCE', 'NOT_PAYLOAD', 'SOURCE
     ('world_draft_part_pin', 'world_draft_part_pin', 'SOURCE', 'NOT_PAYLOAD', 'SOURCE_ONLY');
 
 -- [jooq ignore start]
+-- Private projections can be committed independently. They are not Draft tables.
+-- Only the pin trigger writes them. The guarded writer consumes them at activation.
+CREATE TABLE world_draft_part_place (
+    commit_id UUID NOT NULL,
+    digest VARCHAR(71) NOT NULL,
+    family VARCHAR(16) NOT NULL CHECK (family IN ('ROOM','ROOM_EXIT')),
+    template_id UUID NOT NULL,
+    region_key VARCHAR(64) NOT NULL,
+    private_row_key BIGINT NOT NULL,
+    mapping_id BIGINT NOT NULL,
+    epoch_id BIGINT NOT NULL,
+    room_name VARCHAR(100),
+    description TEXT,
+    source_key BIGINT,
+    destination UUID,
+    destination_region VARCHAR(64),
+    direction VARCHAR(32),
+    PRIMARY KEY (template_id,commit_id),
+    FOREIGN KEY (commit_id,digest) REFERENCES world_draft_part_pin(commit_id,digest)
+);
+CREATE INDEX world_prepared_part ON world_draft_part_place(digest,commit_id,family);
+
+-- The small activation receipt must commit with the original application, never alone.
+-- It gives every transition the same locked owner and exact binding without copying
+-- either into each room, exit, mapping and epoch.
+CREATE TABLE world_draft_part_activation (
+    transaction_id BIGINT PRIMARY KEY,
+    commit_id UUID NOT NULL UNIQUE REFERENCES world_draft_upload(commit_id),
+    tenant_id BIGINT NOT NULL,
+    version_id BIGINT NOT NULL,
+    binding_digest VARCHAR(71) NOT NULL
+);
+REVOKE ALL ON world_draft_part_activation FROM PUBLIC;
+CREATE TRIGGER immutable_world_activation BEFORE UPDATE OR DELETE OR TRUNCATE ON world_draft_part_activation
+    FOR EACH STATEMENT EXECUTE FUNCTION world_reject_authored_source_history_mutation();
+CREATE FUNCTION world_require_part_application() RETURNS TRIGGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, "${serviceSchema}" AS $$
+BEGIN
+    IF NEW.transaction_id<>txid_current() OR NOT EXISTS (
+        SELECT 1 FROM world_topology_draft_commit c JOIN world_draft_graph_application a
+            USING(request_id,commit_id)
+        WHERE c.commit_id=NEW.commit_id AND c.local_tenant_key=NEW.tenant_id
+            AND c.local_version_key=NEW.version_id AND c.binding_digest=NEW.binding_digest
+            AND c.application_transaction_id=NEW.transaction_id AND a.application_transaction_id=NEW.transaction_id
+    ) THEN
+        RAISE EXCEPTION 'World parts require the exact applied owner result' USING ERRCODE='23514';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+REVOKE ALL ON FUNCTION world_require_part_application() FROM PUBLIC;
+CREATE CONSTRAINT TRIGGER require_world_part_application AFTER INSERT ON world_draft_part_activation
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION world_require_part_application();
+
+-- Single-use exact NEW images for one bounded batch inside the locked writer.
+CREATE TABLE world_draft_part_transition (
+    transaction_id BIGINT NOT NULL,
+    table_name VARCHAR(50) NOT NULL CHECK (table_name IN
+        ('room','room_exit','world_design_aggregate_epoch','world_authored_topology_identity')),
+    row_id BIGINT NOT NULL,
+    expected_new JSONB NOT NULL,
+    PRIMARY KEY (transaction_id,table_name,row_id)
+);
+REVOKE ALL ON world_draft_part_place,world_draft_part_transition FROM PUBLIC;
+
+INSERT INTO world_runtime_family_classification
+    (family_id, relation_name, family_role, state_class, fresh_disposition)
+VALUES ('world_draft_part_place', 'world_draft_part_place', 'SOURCE', 'NOT_PAYLOAD', 'SOURCE_ONLY'),
+    ('world_draft_part_activation', 'world_draft_part_activation', 'CONTROL', 'NOT_PAYLOAD', 'CONTROL_ONLY'),
+    ('world_draft_part_transition', 'world_draft_part_transition', 'CONTROL', 'NOT_PAYLOAD', 'CONTROL_ONLY');
+
 -- PostgreSQL computes the digest over the exact bytes, including on a direct database insert.
 ALTER TABLE world_draft_part ADD CONSTRAINT ck_world_draft_part_digest
     CHECK (digest = 'sha256:' || encode(sha256(content),'hex'));
 
+CREATE TRIGGER immutable_world_part_place BEFORE UPDATE OR TRUNCATE ON world_draft_part_place
+    FOR EACH STATEMENT EXECUTE FUNCTION world_reject_authored_source_history_mutation();
 CREATE TRIGGER immutable_world_part BEFORE UPDATE OR DELETE OR TRUNCATE ON world_draft_part
     FOR EACH STATEMENT EXECUTE FUNCTION world_reject_authored_source_history_mutation();
 CREATE TRIGGER immutable_world_upload BEFORE UPDATE OR DELETE OR TRUNCATE ON world_draft_upload
@@ -67,27 +140,167 @@ RETURNS UUID LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
         kind || E'\n' || tenant::TEXT || E'\n' || place, 'UTF8')) FROM 1 FOR 16) AS value) h;
 $$;
 
+-- An exact retry hits the existing pin and never fires this trigger. Resolve the
+-- destination later because its part may not have arrived yet.
+CREATE FUNCTION world_stage_zone_places() RETURNS TRIGGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, "${serviceSchema}" AS $$
+DECLARE
+    tenant UUID;
+    part JSONB;
+    node RECORD;
+    source_id BIGINT;
+BEGIN
+    SELECT u.tenant_id,convert_from(p.content,'UTF8')::JSONB INTO STRICT tenant,part
+    FROM world_draft_upload u JOIN world_draft_part_slot s USING(commit_id)
+    JOIN world_draft_part p USING(digest)
+    WHERE u.commit_id=NEW.commit_id AND s.digest=NEW.digest
+        AND s.region_key=NEW.region_key AND s.zone_key=NEW.zone_key
+        AND s.part_number=NEW.part_number AND s.part_bytes=octet_length(p.content);
+    IF part->>'region' IS DISTINCT FROM NEW.region_key OR part->>'zone' IS DISTINCT FROM NEW.zone_key
+        OR (part->>'number')::INTEGER IS DISTINCT FROM NEW.part_number THEN
+        RAISE EXCEPTION 'World part identity differs' USING ERRCODE='23514';
+    END IF;
+    FOR node IN SELECT key,value FROM jsonb_each(part->'rooms') ORDER BY key COLLATE "C" LOOP
+        source_id := nextval('room_id_seq');
+        INSERT INTO world_draft_part_place(commit_id,digest,family,template_id,region_key,private_row_key,
+            mapping_id,epoch_id,room_name,description)
+        VALUES (NEW.commit_id,NEW.digest,'ROOM',world_place_id(tenant,'room',node.key),NEW.region_key,source_id,
+            nextval('world_authored_topology_identity_id_seq'),nextval('world_design_aggregate_epoch_id_seq'),
+            node.value->>'name',node.value->>'description');
+        INSERT INTO world_draft_part_place(commit_id,digest,family,template_id,region_key,private_row_key,
+            mapping_id,epoch_id,source_key,destination,destination_region,direction)
+        SELECT NEW.commit_id,NEW.digest,'ROOM_EXIT',world_place_id(tenant,'exit',node.key || '/' || e.key),
+            NEW.region_key,nextval('room_exit_id_seq'),nextval('world_authored_topology_identity_id_seq'),
+            nextval('world_design_aggregate_epoch_id_seq'),source_id,world_place_id(tenant,'room',e.value->>'room'),
+            e.value->>'region',upper(e.key)
+        FROM jsonb_each(node.value->'exits') e ORDER BY e.key COLLATE "C";
+    END LOOP;
+    RETURN NEW;
+END;
+$$;
+REVOKE ALL ON FUNCTION world_stage_zone_places() FROM PUBLIC;
+CREATE TRIGGER prepare_zone_part AFTER INSERT ON world_draft_part_pin
+    FOR EACH ROW EXECUTE FUNCTION world_stage_zone_places();
+
+-- V1005 checks the full retained owner, source, OPEN fence, empty Version and region
+-- epoch declarations under the same lock before constructing the file transitions.
+-- No other caller can create one. Match and consume each image in its creating transaction.
+DO $migration$
+DECLARE
+    original TEXT := pg_get_functiondef('"${serviceSchema}".world_consume_region_execution_manifest(text,text,jsonb,jsonb)'::REGPROCEDURE);
+    marker TEXT := '    DELETE FROM "${serviceSchema}".world_region_draft_execution_manifest m
+    USING "${serviceSchema}".world_authored_version_identity v,
+        "${serviceSchema}".world_design_publication_fence_owner o';
+BEGIN
+    IF (length(original)-length(replace(original,marker,'')))/length(marker)<>1 THEN
+        RAISE EXCEPTION 'Expected original World owner manifest';
+    END IF;
+    EXECUTE replace(original,marker,$guard$    IF actual_operation='INSERT' AND actual_old IS NULL AND actual_table IN
+        ('room','room_exit','world_design_aggregate_epoch','world_authored_topology_identity') THEN
+        DELETE FROM "${serviceSchema}".world_draft_part_transition t
+        USING "${serviceSchema}".world_draft_part_activation a
+        WHERE t.transaction_id=txid_current() AND t.table_name=actual_table
+            AND t.row_id=(actual_new->>'id')::BIGINT AND t.expected_new=actual_new
+            AND a.transaction_id=t.transaction_id
+            AND a.tenant_id=(actual_new->>'tenant_id')::BIGINT AND a.version_id=(actual_new->>'version_id')::BIGINT
+            AND (actual_table<>'world_authored_topology_identity' OR
+                (actual_new->>'commit_id'=a.commit_id::TEXT AND actual_new->>'family' IN ('ROOM','ROOM_EXIT')
+                 AND actual_new->>'preparation_authority_kind' IS NULL))
+            AND (actual_table<>'world_design_aggregate_epoch' OR
+                (actual_new->>'aggregate_type' IN ('ROOM','ROOM_EXIT') AND actual_new->>'draft_revision_epoch'='1'));
+        IF FOUND THEN RETURN TRUE; END IF;
+    END IF;
+$guard$ || marker);
+END;
+$migration$;
+
+-- Create the bounded transaction-local manifest from the pin's private work. A destination
+-- must exist in this same upload and in the region named by the exit. The private IDs are
+-- reserved at upload, but only this transaction can advance the corresponding epochs.
+CREATE FUNCTION world_install_zone_batch(
+    parent world_authored_topology_identity, part_digest TEXT, zone_key BIGINT, edges BOOLEAN)
+RETURNS VOID LANGUAGE plpgsql SET search_path = pg_catalog, "${serviceSchema}" AS $$
+DECLARE
+    kind TEXT := CASE WHEN edges THEN 'ROOM_EXIT' ELSE 'ROOM' END;
+    planned BIGINT;
+    written BIGINT;
+BEGIN
+    WITH selected AS MATERIALIZED (
+        SELECT * FROM world_draft_part_place
+        WHERE digest=part_digest AND commit_id=parent.commit_id AND family=kind
+    ), images AS (
+        SELECT p.*, to_jsonb(ROW(p.private_row_key,zone_key,p.room_name,p.description,
+            parent.tenant_id,0,'','',parent.version_id)::room) AS content
+        FROM selected p WHERE NOT edges
+        UNION ALL
+        SELECT p.*, to_jsonb(ROW(p.private_row_key,parent.tenant_id,p.source_key,
+            target.private_row_key,1,0,p.direction,parent.version_id)::room_exit)
+        FROM selected p CROSS JOIN LATERAL (
+            SELECT private_row_key,family,region_key FROM world_draft_part_place
+            WHERE template_id=p.destination AND commit_id=parent.commit_id OFFSET 0
+        ) target
+        WHERE edges AND target.family='ROOM' AND target.region_key=p.destination_region
+    ), transitions AS (
+        INSERT INTO world_draft_part_transition
+        SELECT txid_current(),t.name,t.key,t.image FROM images p
+        CROSS JOIN LATERAL (VALUES
+            (lower(kind),p.private_row_key,p.content),
+            ('world_authored_topology_identity',p.mapping_id,to_jsonb(ROW(
+                p.mapping_id,parent.target_namespace,parent.canonical_tenant_id,parent.canonical_version_id,
+                kind,p.template_id,p.private_row_key,parent.tenant_id,parent.version_id,
+                parent.version_identity_operation_id,parent.request_id,parent.commit_id,parent.revision_id,
+                parent.revision_order,NULL,NULL,NULL,NULL)::world_authored_topology_identity)),
+            ('world_design_aggregate_epoch',p.epoch_id,to_jsonb(ROW(p.epoch_id,parent.tenant_id,
+                parent.version_id,kind,p.private_row_key,1,CURRENT_TIMESTAMP::TIMESTAMP)::world_design_aggregate_epoch))
+        ) t(name,key,image)
+        RETURNING 1
+    ) SELECT (SELECT count(*) FROM selected),count(*) INTO planned,written FROM transitions;
+    IF written<>3*planned THEN
+        RAISE EXCEPTION 'Unresolved World part destination' USING ERRCODE='23514';
+    END IF;
+    IF planned=0 THEN RETURN; END IF;
+    INSERT INTO world_authored_topology_identity
+    SELECT r.* FROM world_draft_part_transition t
+    CROSS JOIN LATERAL jsonb_populate_record(NULL::world_authored_topology_identity,t.expected_new) r
+    WHERE transaction_id=txid_current() AND table_name='world_authored_topology_identity';
+    IF edges THEN
+        INSERT INTO room_exit
+        SELECT r.* FROM world_draft_part_transition t
+        CROSS JOIN LATERAL jsonb_populate_record(NULL::room_exit,t.expected_new) r
+        WHERE transaction_id=txid_current() AND table_name='room_exit';
+    ELSE
+        INSERT INTO room
+        SELECT r.* FROM world_draft_part_transition t
+        CROSS JOIN LATERAL jsonb_populate_record(NULL::room,t.expected_new) r
+        WHERE transaction_id=txid_current() AND table_name='room';
+    END IF;
+    INSERT INTO world_design_aggregate_epoch
+    SELECT r.* FROM world_draft_part_transition t
+    CROSS JOIN LATERAL jsonb_populate_record(NULL::world_design_aggregate_epoch,t.expected_new) r
+    WHERE transaction_id=txid_current() AND table_name='world_design_aggregate_epoch';
+    IF EXISTS (SELECT 1 FROM world_draft_part_transition WHERE transaction_id=txid_current()) THEN
+        RAISE EXCEPTION 'Unconsumed World part transition' USING ERRCODE='23514';
+    END IF;
+END;
+$$;
+REVOKE ALL ON FUNCTION world_install_zone_batch(world_authored_topology_identity,TEXT,BIGINT,BOOLEAN) FROM PUBLIC;
+
 -- Called only inside the original guarded fresh writer. Preserve the one-use OLD/NEW manifest,
 -- mapping and zero-to-one CAS for every place. The enclosing region fence advances once.
-CREATE FUNCTION world_insert_part_place(
+CREATE FUNCTION world_insert_part_zone(
     p_owner JSONB, header JSONB, parent_mapping world_authored_topology_identity,
-    place_family TEXT, place_id UUID, payload JSONB)
+    place_id UUID, payload JSONB)
 RETURNS BIGINT LANGUAGE plpgsql SET search_path = pg_catalog, "${serviceSchema}" AS $$
 DECLARE
     m "${serviceSchema}".world_authored_topology_identity%ROWTYPE := parent_mapping;
     e "${serviceSchema}".world_design_aggregate_epoch%ROWTYPE;
     z "${serviceSchema}".zone%ROWTYPE;
-    r "${serviceSchema}".room%ROWTYPE;
-    x "${serviceSchema}".room_exit%ROWTYPE;
     content JSONB;
 BEGIN
     m.id := nextval('"${serviceSchema}".world_authored_topology_identity_id_seq');
     m.template_id := place_id;
-    m.family := place_family;
-    m.private_row_key := CASE place_family
-        WHEN 'ZONE' THEN nextval('"${serviceSchema}".zone_id_seq')
-        WHEN 'ROOM' THEN nextval('"${serviceSchema}".room_id_seq')
-        WHEN 'ROOM_EXIT' THEN nextval('"${serviceSchema}".room_exit_id_seq') END;
+    m.family := 'ZONE';
+    m.private_row_key := nextval('zone_id_seq');
     INSERT INTO world_region_draft_execution_manifest VALUES (
         txid_current(),m.commit_id,'world_authored_topology_identity',m.id,'INSERT',
         m.version_identity_operation_id,m.tenant_id,m.version_id,p_owner,header,NULL,to_jsonb(m));
@@ -95,23 +308,16 @@ BEGIN
 
     content := payload || jsonb_build_object('id',m.private_row_key,'tenant_id',m.tenant_id,
         'version_id',m.version_id,'version',0);
-    CASE place_family
-        WHEN 'ZONE' THEN z := jsonb_populate_record(z,content); content := to_jsonb(z);
-        WHEN 'ROOM' THEN r := jsonb_populate_record(r,content); content := to_jsonb(r);
-        WHEN 'ROOM_EXIT' THEN x := jsonb_populate_record(x,content); content := to_jsonb(x);
-    END CASE;
+    z := jsonb_populate_record(z,content);
+    content := to_jsonb(z);
     INSERT INTO world_region_draft_execution_manifest VALUES (
-        txid_current(),m.commit_id,lower(place_family),m.private_row_key,'INSERT',
+        txid_current(),m.commit_id,'zone',m.private_row_key,'INSERT',
         m.version_identity_operation_id,m.tenant_id,m.version_id,p_owner,header,NULL,content);
-    CASE place_family
-        WHEN 'ZONE' THEN INSERT INTO zone SELECT (z).*;
-        WHEN 'ROOM' THEN INSERT INTO room SELECT (r).*;
-        WHEN 'ROOM_EXIT' THEN INSERT INTO room_exit SELECT (x).*;
-    END CASE;
+    INSERT INTO zone SELECT (z).*;
     e.id := nextval('"${serviceSchema}".world_design_aggregate_epoch_id_seq');
     e.tenant_id := m.tenant_id;
     e.version_id := m.version_id;
-    e.aggregate_type := place_family;
+    e.aggregate_type := 'ZONE';
     e.aggregate_id := m.private_row_key;
     e.draft_revision_epoch := 1;
     e.updated_at := CURRENT_TIMESTAMP;
@@ -122,7 +328,7 @@ BEGIN
     RETURN m.private_row_key;
 END;
 $$;
-REVOKE ALL ON FUNCTION world_insert_part_place(JSONB,JSONB,world_authored_topology_identity,TEXT,UUID,JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION world_insert_part_zone(JSONB,JSONB,world_authored_topology_identity,UUID,JSONB) FROM PUBLIC;
 
 -- Allocation and edge resolution both follow region, zone, part order. No room ID map or
 -- aggregate of part bytes is needed. All target resolution is through indexed local identities.
@@ -138,23 +344,25 @@ DECLARE
     header JSONB;
     region_map "${serviceSchema}".world_authored_topology_identity%ROWTYPE;
     zone_key BIGINT;
-    source_key BIGINT;
     source_template UUID;
-    target_template UUID;
-    target_region UUID;
-    target_key BIGINT;
-    room_row RECORD;
-    way RECORD;
     seq INTEGER;
     start_key BIGINT;
 BEGIN
+    IF EXISTS (SELECT 1 FROM world_draft_part_transition WHERE transaction_id=txid_current()) THEN
+        RAISE EXCEPTION 'Unclaimed World part transition' USING ERRCODE='23514';
+    END IF;
     IF (SELECT count(*) FROM world_draft_part_pin WHERE commit_id=commit_key)
         IS DISTINCT FROM jsonb_array_length(world->'parts') THEN
         RAISE EXCEPTION 'Incomplete world part set' USING ERRCODE='23514';
     END IF;
     SELECT jsonb_build_object('canonicalTenantId',tenant,'canonicalVersionId',p_binding->>'canonicalVersionId',
         'requestId',p_binding->>'requestId','commitId',commit_key,'bindingDigest',binding_digest) INTO STRICT header
-        FROM world_draft_upload WHERE commit_id=commit_key;
+        FROM world_draft_upload WHERE commit_id=commit_key AND tenant_id=tenant
+            AND version_id=(p_binding->>'canonicalVersionId')::UUID
+            AND game_design_version_row_id=(p_binding->'target'->>'gameDesignVersionRowId')::BIGINT;
+    INSERT INTO world_draft_part_activation
+    SELECT txid_current(),commit_key,local_tenant_key,local_version_key,header->>'bindingDigest'
+    FROM world_authored_version_identity WHERE operation_id=(p_owner->>'versionIdentityOperationId')::UUID;
     FOR pass IN 1..2 LOOP
         seq := 0;
         FOR ref IN SELECT value FROM jsonb_array_elements(world->'parts') LOOP
@@ -179,7 +387,7 @@ BEGIN
             seq := seq+1;
             IF pass=1 THEN
                 IF ref->>'number'='0' THEN
-                    zone_key := world_insert_part_place(p_owner,header,region_map,'ZONE',
+                    zone_key := world_insert_part_zone(p_owner,header,region_map,
                         world_place_id(tenant,'zone',ref->>'zone'),jsonb_build_object(
                             'region_id',region_map.private_row_key,'name',part->>'name'));
                 ELSE
@@ -190,44 +398,7 @@ BEGIN
                         AND z.region_id=region_map.private_row_key AND z.name=part->>'name';
                 END IF;
             END IF;
-            FOR room_row IN SELECT key,value FROM jsonb_each(part->'rooms') ORDER BY key COLLATE "C" LOOP
-                IF pass=1 THEN
-                    PERFORM world_insert_part_place(p_owner,header,region_map,'ROOM',
-                        world_place_id(tenant,'room',room_row.key),jsonb_build_object(
-                        'zone_id',zone_key,'name',room_row.value->>'name','description',room_row.value->>'description',
-                        'name_localized_variants_json','','description_localized_variants_json',''));
-                ELSE
-                    source_template := world_place_id(tenant,'room',room_row.key);
-                    -- Keep family outside the exact key probe. Without statistics a family-first
-                    -- plan can visit every ROOM before filtering by the template UUID.
-                    SELECT m.private_row_key INTO STRICT source_key
-                    FROM (SELECT private_row_key,family FROM world_authored_topology_identity
-                        WHERE template_id=source_template AND commit_id=commit_key OFFSET 0) m
-                    WHERE m.family='ROOM';
-                    FOR way IN SELECT key,value FROM jsonb_each(room_row.value->'exits') ORDER BY key COLLATE "C" LOOP
-                        -- Compute both identifiers once per edge, independently of join order.
-                        target_template := world_place_id(tenant,'room',way.value->>'room');
-                        target_region := world_place_id(tenant,'region',way.value->>'region');
-                        WITH destination AS MATERIALIZED (
-                            SELECT private_row_key,family FROM world_authored_topology_identity
-                            WHERE template_id=target_template AND commit_id=commit_key
-                        )
-                        SELECT dest.private_row_key INTO STRICT target_key
-                        FROM destination dest
-                        CROSS JOIN LATERAL (SELECT zone_id FROM room WHERE id=dest.private_row_key OFFSET 0) r
-                        CROSS JOIN LATERAL (SELECT region_id FROM zone WHERE id=r.zone_id OFFSET 0) z
-                        CROSS JOIN LATERAL (
-                            SELECT template_id,commit_id FROM world_authored_topology_identity
-                            WHERE private_row_key=z.region_id AND family='REGION' OFFSET 0
-                        ) parent
-                        WHERE dest.family='ROOM' AND parent.commit_id=commit_key AND parent.template_id=target_region;
-                        PERFORM world_insert_part_place(p_owner,header,region_map,'ROOM_EXIT',
-                            world_place_id(tenant,'exit',room_row.key || '/' || way.key),
-                            jsonb_build_object('from_room_id',source_key,'to_room_id',target_key,
-                                'direction',upper(way.key),'cost',1));
-                    END LOOP;
-                END IF;
-            END LOOP;
+            PERFORM world_install_zone_batch(region_map,ref->>'digest',zone_key,pass=2);
         END LOOP;
     END LOOP;
     source_template := world_place_id(tenant,'room',world->>'start');
@@ -244,6 +415,11 @@ BEGIN
             ) e)
             SELECT count(*) FROM reached) IS DISTINCT FROM (world->>'rooms')::BIGINT THEN
         RAISE EXCEPTION 'World exits do not close from start' USING ERRCODE='23514';
+    END IF;
+    -- A rollback keeps the private projections for the same application to resume.
+    DELETE FROM world_draft_part_place WHERE commit_id=commit_key;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'World part preparation is absent' USING ERRCODE='23514';
     END IF;
 END;
 $$;

@@ -5107,8 +5107,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part_slot")))
           .isEqualTo(content.manifest().parts().size());
       assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part_pin"))).isOne();
+      var prepared =
+          world.dsl().fetch("SELECT template_id,private_row_key FROM world_draft_part_place ORDER BY template_id");
+      assertThat(prepared).isNotEmpty();
       assertThatThrownBy(() -> service.apply(application))
           .hasStackTraceContaining("Incomplete world part set");
+      assertThat(world.dsl().fetch("SELECT template_id,private_row_key FROM world_draft_part_place ORDER BY template_id"))
+          .isEqualTo(prepared);
+      assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("world_design_aggregate_epoch"))).isZero();
       assertThat(service.readCommitted(application)).isEmpty();
       assertThat(topology.readCommitted(plan)).isEmpty();
       assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("room"))).isZero();
@@ -5119,7 +5125,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       further.ifPresent(value ->
           WorldManifest.split(
               value, (part, bytes) -> service.stage(Upload.forPart(plan.binding(), part.digest()), part.digest(), bytes)));
-      applied = service.apply(application);
+      try (var activation =
+          further.map(value -> new WorldContentFixture.Sample("activate", value)).orElse(null)) {
+        applied = service.apply(application);
+      }
     }
     assertThat(applications.readCommitted(application).orElseThrow().canonicalBytes())
         .containsExactly(applied.canonicalBytes());
