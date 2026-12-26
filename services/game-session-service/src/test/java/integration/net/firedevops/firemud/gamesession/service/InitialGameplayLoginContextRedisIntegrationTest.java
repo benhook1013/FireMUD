@@ -10,6 +10,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.protobuf.ByteString;
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
@@ -74,6 +76,7 @@ import net.firedevops.firemud.account.v1.GameplayLoginSourceContext;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.account.v1.InitialGameplayLoginTokenWitness;
 import net.firedevops.firemud.account.v1.IssueDirectTextConnectScopeResponse;
+import net.firedevops.firemud.account.v1.RetireInitialGameplayLoginRequest;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
@@ -750,6 +753,85 @@ class InitialGameplayLoginContextRedisIntegrationTest {
       outcome.close();
       privateResult.close();
     }
+  }
+
+  @Test
+  void fullBatchContinuesAndShortBatchLeavesNewArrivalsUntilTheNextSweep() {
+    var account = mock(CanonicalGameplayLoginAccountClient.class);
+    var cleanup = cleanup(sweepContexts(new TracedProvider(writer)), account);
+    seedDueAbandonments(65);
+    var calls = new AtomicInteger();
+    when(account.retireInitialGameplayLogin(any()))
+        .thenAnswer(invocation -> {
+          var original = coordinates(invocation.getArgument(0, RetireInitialGameplayLoginRequest.class));
+          // A new arrival during the second, short batch must not extend this run.
+          if (calls.incrementAndGet() == 65) seedDueAbandonments(1);
+          return new InitialGameplayLoginDisposalResult(
+              original.requestId(), original.callerContextId(), UUID.randomUUID(),
+              Disposition.PENDING, ProofKind.NONE);
+        });
+
+    // Drive the monotonic clock independently of physical AOF and PostgreSQL latency.
+    var ticker = mock(Deadline.Ticker.class);
+    assertThat(cleanup.drain(Deadline.after(5, TimeUnit.SECONDS, ticker))).isEqualTo(65);
+    assertThat(calls.get()).isEqualTo(65);
+    assertThat(journal.claimDueAbandonments(64)).hasSize(1);
+  }
+
+  @Test
+  void sweepDeadlineDuringRedisAcknowledgementStopsAccountAndTheRestOfThePage() {
+    var provider = new TracedProvider(writer);
+    var account = mock(CanonicalGameplayLoginAccountClient.class);
+    var cleanup = cleanup(sweepContexts(provider), account);
+    seedDueAbandonments(3);
+    var ticker = mock(Deadline.Ticker.class);
+    var deadline = Deadline.after(5, TimeUnit.SECONDS, ticker);
+    provider.afterAck = () -> when(ticker.nanoTime()).thenReturn(TimeUnit.SECONDS.toNanos(5));
+
+    assertThat(cleanup.drain(deadline)).isOne();
+    assertThat(deadline.isExpired()).isTrue();
+    assertThat(provider.traces).hasSize(2);
+    verify(account, never()).retireInitialGameplayLogin(any());
+    assertThat(journal.claimDueAbandonments(64)).isEmpty();
+  }
+
+  @Test
+  void unavailableAccountStopsAtTheFirstUnansweredCall() {
+    var account = mock(CanonicalGameplayLoginAccountClient.class);
+    var cleanup = cleanup(sweepContexts(new TracedProvider(writer)), account);
+    seedDueAbandonments(65);
+    when(account.retireInitialGameplayLogin(any()))
+        .thenAnswer(invocation -> {
+          assertThat(Context.current().getDeadline().timeRemaining(TimeUnit.NANOSECONDS))
+              .isPositive().isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(5));
+          throw io.grpc.Status.UNAVAILABLE.asRuntimeException();
+        });
+
+    var caller = Context.current();
+    assertThat(cleanup.resumeUnfinished()).isOne();
+    assertThat(Context.current()).isSameAs(caller);
+    verify(account).retireInitialGameplayLogin(any());
+    assertThat(journal.claimDueAbandonments(64)).hasSize(1);
+  }
+
+  private static InitialGameplayLoginContextRedisClient sweepContexts(TracedProvider provider) {
+    return client(provider, new ControlledAuthority(), new AcknowledgementPolicy(Profile.REPLICATED, 1, 1, 3_000));
+  }
+
+  private void seedDueAbandonments(int count) {
+    var dsl = DSL.using(journalDataSource, SQLDialect.POSTGRES);
+    String table = "game_session_initial_gameplay_login_journal";
+    var rows = dsl.fetch("INSERT INTO " + table
+        + " (request_id, caller_context_id, expected_attempt_fence)"
+        + " SELECT gen_random_uuid(), gen_random_uuid(), 1 FROM generate_series(1, ?)"
+        + " RETURNING request_id, caller_context_id", count);
+    for (var row : rows) {
+      seed(new InitialGameplayLoginAttemptCoordinates(
+          row.get(0, UUID.class), row.get(1, UUID.class), 1));
+    }
+    dsl.execute("UPDATE " + table + " SET abandoned=true, abandoned_at=now() WHERE NOT abandoned");
+    assertThat(dsl.execute("UPDATE " + table + " SET next_try_at=now() WHERE retirement_request_bytes IS NULL"))
+        .isEqualTo(count);
   }
 
   @Test

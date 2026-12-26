@@ -36,7 +36,7 @@ public final class InitialGameplayLoginOwner {
     this.account = Objects.requireNonNull(account, "Canonical Account client required");
   }
 
-  /** Retry one batch of due originals. Returns how many attempts in this batch still need work. */
+  /** Retry due originals within the sweep budget. Return the number of attempts still pending. */
   public int resumeUnfinishedCleanup() {
     return cleanup.resumeUnfinished();
   }
