@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-No complete producer/consumer, monotonic issuer/membership versions, authority-generation workflow, bounded active-session index, or hard-cutoff proof exists. Current code principally rechecks membership and a limited entitlement response at `PLAY`; no authority event reaches Game Session. The default-off first-walk composition finds a changed authority through its [background recheck](../microservices/game-session-service/runtime-and-data.md#served-admissions-and-their-recheck) and then ends the connected session.
+No complete producer/consumer, monotonic issuer/membership versions, authority-generation workflow, bounded active-session index, or hard-cutoff proof exists. Current code principally rechecks membership and a limited entitlement response at `PLAY`; outside the first walk, no authority event reaches Game Session. The default-off first-walk composition finds a changed authority through its [recheck](../microservices/game-session-service/runtime-and-data.md#served-admissions-and-their-recheck), which a notice from Account starts at once, and then ends the connected session.
 
 ## Decision Record
 
@@ -22,7 +22,7 @@ No complete producer/consumer, monotonic issuer/membership versions, authority-g
 
 ## Revision of 26 December 2026
 
-The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions). The batched check and the time limit run in the default-off first walk; the notice is not built yet. Where this section differs from the text below, it applies.
+The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions). The batched check, the time limit and the notice run in the default-off first walk. Where this section differs from the text below, it applies.
 
 **Unchanged:** which changes end a session, the billing matrix, Account's transaction and its numbered outbox streams, the checks and leases for new admission, reconnect and resume, and the limit of 60 seconds from Account's commit to the closed connection.
 

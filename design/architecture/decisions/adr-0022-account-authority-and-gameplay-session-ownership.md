@@ -22,7 +22,7 @@ The authority split and admission path are substantially present, but complete i
 
 ## Revision of 26 December 2026
 
-The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.
+The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions). The notice runs in the default-off first walk. Where it differs from the text below, this section applies.
 
 - A notice from Account that something changed is a trigger, not a delivery of authority evidence. It names the changed stream and sequence and makes Game Session ask Account at once. It need not carry or resolve the authority tuple, fence or checkpoint set.
 - Account's answer decides. Game Session therefore needs no local issuer-generation projection for connected sessions, and no stored sequence or duplicate evidence for them.

@@ -186,6 +186,11 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
   record JoinedFixture(
       DirectTextAuthenticatedLobbyScope scope, CanonicalInitialPlayerLocationRequest placement) {}
 
+  record PendingBrowserJoin(
+      String selector,
+      DirectTextWorldSelectionService.SelectionSnapshot menu,
+      DirectTextAuthenticatedLobbyScope scope) {}
+
   record JoinedOrdinary(DirectTextAuthenticatedLobbyScope scope, UUID joinRequestId) {}
 
   public final class Connection implements DirectTextAuthenticatedLobbyCustody {
@@ -210,6 +215,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     DirectTextAuthenticatedLobbyScope selectedScope;
     JoinedFixture joinedFixture;
     volatile InstalledFixtureFinalAdmission.Admitted admittedFixture;
+    PendingBrowserJoin pendingBrowserJoin;
     JoinedOrdinary joinedOrdinary;
     OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
     OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
@@ -261,8 +267,9 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       if (!lifetime.writeLock().tryLock()) throw unavailable();
       try {
         requireLive();
-        // Reauthentication cannot discard an admitted binding without its termination owner.
-        if (admittedFixture != null) throw new GameplayReloginUnavailableException();
+        // Reauthentication cannot discard a pending browser JOIN or an admitted fixture binding.
+        if (pendingBrowserJoin != null || admittedFixture != null)
+          throw new GameplayReloginUnavailableException();
         requireNoUnresolvedFixtureAttempt();
         if (ordinaryAttempt != null || admittedOrdinary != null) {
           if (!command.isHeldByCurrentThread()
@@ -325,6 +332,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         outcome = null;
         menu = null;
         selectedScope = null;
+        pendingBrowserJoin = null;
         joinedFixture = null;
         admittedFixture = null;
         fixtureAttempt.set(null);
@@ -587,6 +595,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           outcome = null;
           menu = null;
           selectedScope = null;
+          pendingBrowserJoin = null;
           joinedFixture = null;
           admittedFixture = null;
           // Closing revokes this connection's authority at once. The durable owner then ends the

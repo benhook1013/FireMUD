@@ -1211,6 +1211,48 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
   }
 
+  // Advance only the retry schedule. The lease, serving clocks and owner evidence do not change.
+  private void dueAgain(Session session, UUID transition, String duty) {
+    assertThat(
+            session
+                .gs
+                .dsl()
+                .execute(
+                    "UPDATE game_session_admitted_teardown_retry SET next_try_at=statement_timestamp()"
+                        + " WHERE transition_id=? AND duty=? AND next_try_at>statement_timestamp()",
+                    transition,
+                    duty))
+        .isOne();
+  }
+
+  private void assertNoRetry(Session session, UUID transition) {
+    assertThat(
+            session
+                .gs
+                .dsl()
+                .fetchOne(
+                    "SELECT 1 FROM game_session_admitted_teardown_retry WHERE transition_id=?",
+                    transition))
+        .isNull();
+  }
+
+  @Test
+  void lostLogoutCallerWithFiveThousandOutstandingFinals() throws Exception {
+    for (boolean bounded : List.of(false, true)) {
+      try (Session session = new Session(CLOCK, 2, 4, true)) {
+        var admission = session.complete();
+        long elapsed = session.gs.timeRecoveredLogout(bounded);
+        assertThat(session.teardownState(admission.transitionId())).isEqualTo("TERMINAL");
+        assertThat(session.gs.servingIndexImage()).isEmpty();
+        assertThat(session.gs.prepareReturningAdmission("after-recovery").generation())
+            .isGreaterThan(session.gs.generation());
+        System.out.printf(
+            "Recovered logout intent, 5000 outstanding FINALs (controlled lookup only), %s %.2f ms%n",
+            bounded ? "bounded" : "baseline", elapsed / 1e6);
+      }
+    }
+  }
+
   @Test
   void endedAdmissionLetsTheSameCharacterPlayAgainAndRetiresItsCapacityOnce() throws Exception {
     try (Session session = new Session(CLOCK, 2, 4, true)) {
@@ -1253,6 +1295,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       // Players still in the region can be handed over while this ended admission is retained.
       assertThat(session.gs.isRegionTopologyReadable(first.transitionId())).isTrue();
       assertThat(session.gs.servingIndexImage()).isEmpty();
+      assertThat(resumed.resumeUnfinished()).isZero();
+      assertThat(receipts).hasSize(1);
+      dueAgain(session, first.transitionId(), "RECEIPT");
       assertThat(resumed.resumeUnfinished()).isOne();
       assertThat(receipts).hasSize(2);
       assertThat(receipts.get(1)).isEqualTo(receipts.get(0));
@@ -1287,8 +1332,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                       receipt,
                       net.firedevops.firemud.gamesession.OperationDeadline.start(
                           CLOCK, CLOCK.millis() + 10_000L));
+      dueAgain(session, first.transitionId(), "RECEIPT");
       assertThat(session.gs.teardown(account, CLOCK, true).resumeUnfinished()).isZero();
       assertThat(session.teardownState(first.transitionId())).isEqualTo("RETIRED");
+      assertNoRetry(session, first.transitionId());
       assertThat(session.capacityUnits()).containsExactly(1L, 0L);
       // A lost acknowledgement redelivers the same receipt; a different one for it conflicts.
       account.deliver(receipts.getFirst());
@@ -1327,6 +1374,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var later = Clock.offset(CLOCK, Duration.ofHours(1));
       assertThat(session.gs.teardown(account, later, true).resumeUnfinished()).isZero();
       assertThat(session.teardownState(returned.transitionId())).isEqualTo("RETIRED");
+      assertNoRetry(session, returned.transitionId());
       assertThat(session.gs.servingIndexImage()).isEmpty();
       assertThat(session.capacityUnits()).containsExactly(0L, 0L);
       assertThat(session.gs.prepareReturningAdmission("third").generation())
@@ -1356,6 +1404,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var restarted = session.gs.teardown(session.accountRetirement(), CLOCK, true);
       assertThat(restarted.resumeUnfinished()).isZero();
       assertThat(session.transitionStatus()).isEqualTo("COMMITTED");
+      assertNoRetry(session, session.gs.decisionId());
       assertThat(session.gs.physicalSession()).containsExactly(applied);
       // The recovered admission still occupies its character until its continuity is over.
       assertThatThrownBy(() -> session.gs.prepareReturningAdmission("still-admitted"))
@@ -1428,8 +1477,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
       var later = Clock.offset(CLOCK, Duration.ofHours(1));
       var afterExpiry = session.gs.teardown(session.accountRetirement(), later, true);
+      dueAgain(session, original, "FINAL");
       assertThat(afterExpiry.resumeUnfinished()).isZero();
       assertThat(session.executionStatus()).isEqualTo("CLOSED");
+      assertNoRetry(session, original);
       assertThat(session.transitionStatus()).isEqualTo("PROVISIONAL");
       assertThat(session.gs.physicalSession()).containsExactly(candidate);
       assertThat(afterExpiry.end(original))
