@@ -27,10 +27,7 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 - Only the accounts that the install tool made can sign in.
 - Kubernetes hides browser visitors' addresses on this server, so the limit on sign-ins (60 a minute) counts all browsers together. Someone hammering it can keep others from signing in on the page, but not on Telnet, where limits count per address.
 
-**Before anyone but the owner gets an account**, two things in the game need fixing:
-
-- The page's sign-in (`player-bootstrap`) has no limit on wrong passwords of its own and answers faster for an unknown name. The install tool's accounts have long random passwords, so this doesn't let anyone in today. It would matter for passwords that people choose.
-- TCP Proxy sees every Telnet player as this server, and Account counts wrong passwords in fixed 15-minute windows. Twenty from anyone stop all Telnet sign-ins until the window ends, and five on one name stop that name; the install tool's names are in this repository. A stranger can't get in this way, but can keep Telnet sign-ins closed for as long as they keep trying. The page still works then, and people already playing aren't affected.
+**Before it opens to the internet**, every finding of the security reviews has to be settled, including limits on wrong passwords in Account itself for both Telnet and the page ([ADR 0034](../../../design/architecture/decisions/adr-0034-layered-abuse-controls-without-attacker-triggered-account-locks.md)). The limits in `haproxy.cfg` count connections and don't replace them.
 
 ## Backups
 
@@ -44,7 +41,7 @@ Then stop `firemud-playtest` and use the install tool's `restore`.
 
 ## Install
 
-As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only after the security review.
+As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every finding of the security reviews is settled.
 
 1. Move the GitHub runner to its own user. Check with `ps -u firemud` that nothing of `firemud` is left except containers that happen to share its number.
 2. Install `haproxy age zstd rclone git python3-grpcio python3-cryptography python3-yaml python3-websocket`, then `kubectl` and the pinned `kind` in `/usr/local/bin`. Set `fs.inotify.max_user_instances=1024` in `/etc/sysctl.d/90-firemud-playtest.conf` and load it. Stop HAProxy for now.
