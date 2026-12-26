@@ -172,7 +172,8 @@ public class AccountGameplayDelegationIssuanceRepository {
     if (preliminary == null) {
       // A compacted refusal retains no issuance row. Refuse even a valid late credential
       // before checking its secret. The SQL writer guard serializes the actual insert.
-      if (dsl.fetchOne("SELECT request_id FROM account_login_expiry_fence WHERE request_id = ?", requestId)
+      if (dsl.fetchOne(
+              "SELECT request_id FROM account_login_expiry_fence WHERE request_id = ?", requestId)
           != null) throw new IdempotencyConflictException();
       return java.util.Optional.empty();
     }

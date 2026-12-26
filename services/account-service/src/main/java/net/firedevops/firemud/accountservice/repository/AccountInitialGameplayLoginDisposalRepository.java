@@ -30,14 +30,16 @@ public final class AccountInitialGameplayLoginDisposalRepository {
   private static final JsonMapper JSON = JsonMapper.builder().build();
   // Both clocks may skew. Leave a further 50 seconds for precision and clock uncertainty.
   private static final long GUARD_SECONDS =
-      guardSeconds(GameSessionAccountDelegationProfile.MAX_TOKEN_LIFETIME_SECONDS,
+      guardSeconds(
+          GameSessionAccountDelegationProfile.MAX_TOKEN_LIFETIME_SECONDS,
           GameSessionAccountDelegationProfile.ALLOWED_CLOCK_SKEW_SECONDS);
   private final DSLContext dsl;
 
   private static long guardSeconds(long lifetime, long skew) {
     long seconds = Math.addExact(lifetime, Math.addExact(Math.multiplyExact(skew, 2L), 50L));
     if (lifetime <= 0 || skew < 0 || seconds != 360L) {
-      throw new IllegalStateException("LOGIN guard must match the Account and Game Session database windows");
+      throw new IllegalStateException(
+          "LOGIN guard must match the Account and Game Session database windows");
     }
     return seconds;
   }
@@ -99,7 +101,8 @@ public final class AccountInitialGameplayLoginDisposalRepository {
     if (original == null) {
       // After compaction only this exact, witness-free disposal can be replayed.
       Record fence =
-          dsl.fetchOne("SELECT * FROM account_login_expiry_fence WHERE request_id = ?", request.requestId());
+          dsl.fetchOne(
+              "SELECT * FROM account_login_expiry_fence WHERE request_id = ?", request.requestId());
       if (fence != null) {
         if (request.tokenWitness() != null
             || !verifiedWorkload.equals(fence.get("caller_workload", String.class))
@@ -112,7 +115,10 @@ public final class AccountInitialGameplayLoginDisposalRepository {
             request.callerContextId(),
             fence.get("disposal_operation_id", UUID.class),
             fence.get("disposal_digest", String.class),
-            null, null, null, false);
+            null,
+            null,
+            null,
+            false);
       }
     }
     if (request.tokenWitness() != null) {
@@ -276,8 +282,9 @@ public final class AccountInitialGameplayLoginDisposalRepository {
     if (account != null)
       new AccountGameplayTokenIdentityFenceRepository(dsl).lockAccountForUpdate(account);
     lock(intent.requestId());
-    disposal = dsl.fetchOne(
-        "SELECT * FROM " + TABLE + " WHERE request_id = ? FOR UPDATE", intent.requestId());
+    disposal =
+        dsl.fetchOne(
+            "SELECT * FROM " + TABLE + " WHERE request_id = ? FOR UPDATE", intent.requestId());
     // A cleanup page may have compacted this exact intent while we acquired the lock.
     if (disposal == null) return expiredReceipt(intent, true);
     Intent current = decode(disposal);
@@ -334,13 +341,16 @@ public final class AccountInitialGameplayLoginDisposalRepository {
         SELECT request_id, caller_context_id, caller_workload, disposal_operation_id, disposal_digest
           FROM account_initial_gameplay_login_disposals WHERE request_id = ?
         ON CONFLICT (request_id) DO NOTHING
-        """, intent.requestId());
+        """,
+        intent.requestId());
     dsl.execute(
         """
         UPDATE account_login_expiry_fence SET finished_at = clock_timestamp()
          WHERE request_id = ? AND finished_at IS NULL
            AND observed_at <= statement_timestamp() - ? * interval '1 second'
-        """, intent.requestId(), GUARD_SECONDS);
+        """,
+        intent.requestId(),
+        GUARD_SECONDS);
     return expiredReceipt(intent, false);
   }
 
@@ -352,11 +362,18 @@ public final class AccountInitialGameplayLoginDisposalRepository {
              WHERE request_id = ? AND caller_context_id = ? AND disposal_operation_id = ?
                AND disposal_digest = ? AND compacted = ?
             """,
-            intent.requestId(), intent.contextId, intent.operationId(), intent.digest(), compacted);
+            intent.requestId(),
+            intent.contextId,
+            intent.operationId(),
+            intent.digest(),
+            compacted);
     if (proof == null) throw unavailable();
     if (Boolean.TRUE.equals(proof.get("expired", Boolean.class))) {
       return new InitialGameplayLoginDisposalResult(
-          intent.requestId(), intent.contextId, intent.operationId(), Disposition.EXPIRED,
+          intent.requestId(),
+          intent.contextId,
+          intent.operationId(),
+          Disposition.EXPIRED,
           InitialGameplayLoginDisposalResult.ProofKind.GUARD_WINDOW_ELAPSED);
     }
     if (compacted) throw unavailable();
