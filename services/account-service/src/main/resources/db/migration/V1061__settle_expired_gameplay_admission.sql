@@ -1,6 +1,7 @@
 -- One immutable row says that an expired original NEW admission attempt never was, and never will
 -- be, admitted. Game Session names it over its own workload identity after it has durably excluded
 -- FINAL, so no login credential is involved. Every later Account step of that attempt checks it.
+-- An abort whose reply was lost keeps the cleanup identity it already had, beside this settlement's.
 CREATE TABLE account_gameplay_admission_expiry_settlements (
     request_id UUID PRIMARY KEY REFERENCES account_gameplay_admission_lease_operations(request_id),
     settlement_id UUID NOT NULL UNIQUE,
@@ -28,8 +29,7 @@ BEGIN
         OR original.account_uuid <> NEW.account_uuid OR original.lease_id <> NEW.lease_id
         OR original.lease_fence <> NEW.lease_fence OR original.evidence_sha256 <> NEW.lease_sha256
         OR original.binding_decision_id IS DISTINCT FROM NEW.transition_id
-        OR original.status = 'PENDING'
-        OR (original.status = 'ABORTED' AND original.orphan_cleanup_id <> NEW.settlement_id) THEN
+        OR original.status = 'PENDING' THEN
         RAISE EXCEPTION 'Expired admission settlement requires its exact original lease'
             USING ERRCODE = '23514', CONSTRAINT = 'account_admission_expiry_settlement_source';
     END IF;
