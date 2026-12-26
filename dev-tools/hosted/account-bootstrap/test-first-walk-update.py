@@ -10,7 +10,7 @@ from base64 import b64encode
 from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "first-walk"))
@@ -372,6 +372,20 @@ class UpdateTest(unittest.TestCase):
                 # The old version's own tool registers it again.
                 self.assertIsNone(self.tool.journal.registration)
                 self.assertEqual(self.tool.journal.state("update"), "DONE")
+
+    def test_a_failed_cleanup_does_not_hide_that_the_old_version_is_back(self):
+        self.tool.fails = "play"
+        forget = self.tool.cluster.forget_copy
+
+        def full_once():
+            self.tool.cluster.forget_copy = Mock(side_effect=RuntimeError("no answer"))
+            forget()
+
+        self.tool.cluster.forget_copy = full_once
+        with self.assertRaisesRegex(updates.PutBack, "old version runs again"):
+            updates.update(self.tool, release())
+        self.assertEqual((self.tool.journal.state("update"), self.tool.cluster.data), ("DONE", "old data"))
+        self.assertIn("still in the node", self.tool.said[-1])
 
     def test_a_cut_off_update_is_undone_by_the_next_command(self):
         for cut_off in ("copy_data", "copy_back"):
