@@ -66,6 +66,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.postgresql.PGConnection;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -1195,7 +1197,7 @@ class RegionCommandPostgresIntegrationTest {
       var intake = hold(workers, tx -> admit(tx, step(next(c, 2))));
       // Intake is closed at once, but the change itself still waits for the save under way.
       assertLockTimeout(() -> store.install(TAKEOVER, NEXT, NEXT_TOKEN));
-      assertThat(regionState()).isEqualTo("SETTLING");
+      assertThat(regionState()).isEqualTo("CLOSING");
       assertThat(save(player(OWNER, 1, false)).decision()).isEqualTo(Admission.NOT_OWNER);
       assertThat(intake.commit().getFirst().orElseThrow().decision()).isEqualTo(Admission.ACCEPT);
     }
@@ -1212,6 +1214,54 @@ class RegionCommandPostgresIntegrationTest {
         .isEqualTo(State.APPLIED);
     assertThat(store.activate(NEXT, Map.of(address(c), Disposition.KEEP))).isTrue();
     assertThat(scalar("select count(*) from gs_region_command where state='WAITING'")).isOne();
+  }
+
+  @Test
+  void repeatingAnInstallationNeverClosesAWorkingRegion() {
+    var c = player(OWNER, 2);
+    store.install(TAKEOVER, NEXT, NEXT_TOKEN);
+    assertThat(store.activate(NEXT, Map.of())).isTrue();
+    // The first reply was lost, or a late repeat arrives after the region opened.
+    assertThat(store.install(TAKEOVER, NEXT, NEXT_TOKEN).lastTick()).isEqualTo(-1);
+    assertThat(regionState()).isEqualTo("ACTIVE");
+    assertThatThrownBy(() -> store.install(TAKEOVER, NEXT, "c".repeat(64)))
+        .isInstanceOf(IllegalStateException.class);
+    var elsewhere =
+        new PostgresRegionCommands(db, "another-server", List::of, Duration.ofSeconds(5));
+    assertThatThrownBy(() -> elsewhere.install(TAKEOVER, NEXT, NEXT_TOKEN))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(regionState()).isEqualTo("ACTIVE");
+    assertThat(save(c.toBuilder().setExpectedOwner(NEXT).build()).decision())
+        .isEqualTo(Admission.ACCEPT);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void theOldOwnerCannotReopenARegionThatASuccessorHasClosed(boolean opened) throws Exception {
+    var c = player(OWNER, 2);
+    save(c);
+    var keep = Map.of(address(c), Disposition.KEEP);
+    if (!opened) db.execute("update gs_command_region set state='SETTLING'");
+    try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+      var busy = hold(workers, tx -> tx.fetch("select from gs_command_region for key share"));
+      assertLockTimeout(() -> store.install(TAKEOVER, NEXT, NEXT_TOKEN));
+      busy.commit();
+    }
+    // The old owner checked its lease before losing it, and only now asks PostgreSQL.
+    assertThatThrownBy(() -> store.activate(OWNER, keep)).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> store.install(target(OWNER), OWNER, TOKEN))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(regionState()).isEqualTo("CLOSING");
+    assertThat(save(next(c, 2)).decision()).isEqualTo(Admission.NOT_OWNER);
+    // If that successor died, a restarted server still finds the region and any later one opens it.
+    var found = new RegionRoster(db, "commands", 250).targets().iterator().next();
+    assertThat(found.prior()).contains(OWNER);
+    assertThat(connect().targets()).singleElement().matches(Target::closing);
+    var third = NEXT.toBuilder().setExecutorFence("third").build();
+    store.install(found, third, NEXT_TOKEN);
+    assertThat(connect().targets()).singleElement().matches(t -> !t.closing());
+    assertThat(store.activate(third, keep)).isTrue();
+    assertThat(pick(third, 0).getMovesCount()).isOne();
   }
 
   @Test
