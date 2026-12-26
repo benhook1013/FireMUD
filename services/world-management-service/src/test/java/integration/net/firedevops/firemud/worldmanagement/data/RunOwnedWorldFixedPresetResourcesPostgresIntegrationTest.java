@@ -398,7 +398,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                     "SELECT catalog_epoch FROM world_runtime_family_catalog_epoch"
                         + " ORDER BY catalog_epoch")
                 .getValues(0, Long.class))
-        .containsExactlyElementsOf(LongStream.rangeClosed(1, 26).boxed().toList());
+        .containsExactlyElementsOf(LongStream.rangeClosed(1, 27).boxed().toList());
     // Other tests commit immutable movement receipts into the shared application schema.
     // Prove the empty migration result against independently migrated storage instead.
     String freshSchema = "world_movement_fresh_" + UUID.randomUUID().toString().replace("-", "");
@@ -2249,10 +2249,10 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(activation.get("result_row_version", Long.class));
   }
 
-  @Test
-  void fixturePlacementRejectsAnotherOperationAndRetainsOriginalLocation() throws Exception {
-    controlledInstallation = registerControlledInstallation(true);
-    var fixture = prepareActiveFixtureHold();
+  private record PlacedFixture(WorldCanonicalInitialAdmissionHold.HoldIdentity hold,
+      GameSessionCanonicalInitialAdmissionOwnerProof terminal, FixturePlacement placement) {}
+
+  private PlacedFixture settleAndPlace(PreparedFixtureHold fixture) throws Exception {
     var request = fixture.holdRequest();
     var hold = fixture.holds().acquire(request, fixture.lifecycleRequest());
     var terminal =
@@ -2268,7 +2268,30 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     var holdOwner =
         new WorldCanonicalInitialAdmissionHoldOwner(fixture.holds(), ignored -> terminal);
     assertThat(holdOwner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
-    var placement = applyFixturePlacement(fixture, hold, terminal);
+    return new PlacedFixture(hold, terminal, applyFixturePlacement(fixture, hold, terminal));
+  }
+
+  @Test
+  void regionalMoveBatchesUseTheMigratedWorldAndBothLocationOrigins() throws Exception {
+    controlledInstallation = registerControlledInstallation(true);
+    var fixture = prepareActiveFixtureHold();
+    var request = fixture.holdRequest();
+    var placement = settleAndPlace(fixture).placement();
+    String schema = "world_batches_" + UUID.randomUUID().toString().replace("-", "");
+    net.firedevops.firemud.worldmanagement.tenant.RegionMovePostgresProof.run(
+        dataSource(schema), schema, request.canonicalGameInstanceId(),
+        fixture.association().worldInstanceId(), placement.request().operationId());
+  }
+
+  @Test
+  void fixturePlacementRejectsAnotherOperationAndRetainsOriginalLocation() throws Exception {
+    controlledInstallation = registerControlledInstallation(true);
+    var fixture = prepareActiveFixtureHold();
+    var request = fixture.holdRequest();
+    var placed = settleAndPlace(fixture);
+    var hold = placed.hold();
+    var terminal = placed.terminal();
+    var placement = placed.placement();
     var placements = placement.repository();
     var json = placement.requestJson();
     var lifecycle = placement.lifecycle();
@@ -3647,6 +3670,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     versions.add("1078");
     versions.add("1079");
     versions.add("1080");
+    versions.add("1081");
     return List.copyOf(versions);
   }
 
