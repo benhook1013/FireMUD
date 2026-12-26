@@ -33,6 +33,9 @@ spec:
             - -c
             - max_connections=160
             - -c
+            # Command rows live for a moment. At the default of 60 seconds their tables grew to several times the size.
+            - autovacuum_naptime=15s
+            - -c
             - ssl=on
             - -c
             - ssl_cert_file=/tls/tls.crt
