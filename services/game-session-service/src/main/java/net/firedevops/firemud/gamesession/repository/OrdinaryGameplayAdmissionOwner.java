@@ -131,7 +131,7 @@ public final class OrdinaryGameplayAdmissionOwner {
       if (attempt.prepared == null) {
         // Set before calling the owner: a thrown or lost preparation reply
         // is not evidence that no upstream effect was attempted.
-        attempt.preparationDispatchStarted = true;
+        attempt.startPreparationDispatch();
         var prepared = preparation.prepare(attempt, join, login, current);
         requirePrepared(attempt, prepared);
         attempt.prepared = prepared;
@@ -459,6 +459,7 @@ public final class OrdinaryGameplayAdmissionOwner {
     private PreparedOriginal prepared;
     private TenantCapacityAdmission.Request capacity;
     private boolean preparationDispatchStarted;
+    private boolean firstPreparationDispatch;
     private volatile boolean cancelled;
     // These avoid reissuing an already observed step, never authorize final admission. The
     // coordinator independently rechecks the actual Account/issuer/region owners.
@@ -466,6 +467,19 @@ public final class OrdinaryGameplayAdmissionOwner {
     private boolean leaseObserved;
     private long latestPossibleContinuityExpiry;
     private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result;
+
+    private synchronized void startPreparationDispatch() {
+      firstPreparationDispatch = !preparationDispatchStarted;
+      preparationDispatchStarted = true;
+    }
+
+    /**
+     * The preparation owner reports that this call failed before it asked any owner for anything
+     * but a read. An earlier call may still have had effects, so only the first one is taken back.
+     */
+    synchronized void preparationHadNoEffects() {
+      if (firstPreparationDispatch) preparationDispatchStarted = false;
+    }
 
     // Only an exact actually committed original lease supplies this temporal upper bound.
     // It proves expiration, not durable cleanup, lack of admission or an Account rollback.

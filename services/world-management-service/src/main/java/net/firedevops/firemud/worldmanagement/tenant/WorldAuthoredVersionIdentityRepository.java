@@ -25,7 +25,7 @@ public class WorldAuthoredVersionIdentityRepository {
   private static final Table<?> VERSION_IDENTITY =
       DSL.table(DSL.name("world_authored_version_identity"));
   private static final RecentlyDecoded<String, AuthoredWorldVersionStateEvidence> RECENT_EVIDENCE =
-      new RecentlyDecoded<>();
+      new RecentlyDecoded<>((json, evidence) -> json.length());
   private static final JsonMapper CLOSED_JSON =
       JsonMapper.builder()
           .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)

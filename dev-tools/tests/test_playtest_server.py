@@ -76,12 +76,13 @@ class Tick(unittest.TestCase):
         self.remote, self.upload_works, self.broken = {}, True, None
         self.secret, self.edge = self.make_certificate(), "".join(self.make_certificate(days=90))
         self.signed, self.built_from = True, None
+        self.in_the_journal, self.goes_in = self.commits[0], None
         # As in firemud-playtest-tick.service.
         self.addCleanup(os.umask, os.umask(0o077))
         real = playtest.run
         patches = (mock.patch.object(playtest, "run", lambda command, **options: self.program(real, command, options)),
                    mock.patch.object(playtest.os, "chown"),
-                   mock.patch.object(playtest.Server, "tool", lambda _, checkout, *arguments: self.tool(checkout, arguments)))
+                   mock.patch.object(playtest.Server, "tool", lambda _, checkout, *arguments, **options: self.tool(checkout, arguments)))
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -156,10 +157,16 @@ class Tick(unittest.TestCase):
         return subprocess.CompletedProcess(command, 0, text, "")
 
     def tool(self, checkout, arguments):
+        """`goes_in` says whether an update leaves the new version installed, which its exit code alone doesn't tell."""
+        if arguments[0] == "status":
+            return subprocess.CompletedProcess(arguments, 0, f"images: DONE\nversion: {self.in_the_journal}\n")
         self.calls.append(f"tool {arguments[0]} {Path(checkout).parent.resolve().name[:7]}")
         if arguments[0] == "backup":
             (Path(arguments[2]) / "world.sql").write_text("world", encoding="utf-8")
-        return self.codes.get(arguments[0], 0)
+        code = self.codes.get(arguments[0], 0)
+        if arguments[0] == "update" and (code == 0 if self.goes_in is None else self.goes_in):
+            self.in_the_journal = Path(checkout).parent.resolve().name
+        return subprocess.CompletedProcess(arguments, code)
 
     def installed(self):
         return self.server.state["commit"], self.server.current.resolve().name
@@ -281,6 +288,40 @@ class Tick(unittest.TestCase):
         self.clock += 3601
         self.server.tick()
         self.assertIn(f"tool update {self.commits[1][:7]}", self.calls)
+
+    def test_the_install_tools_own_record_decides_which_version_opens(self):
+        self.publish(self.commits[1])
+        self.codes["update"], self.goes_in = 1, True
+        self.server.tick()
+        self.assertEqual((self.commits[1],) * 2, self.installed())
+        self.assertIn(self.start, self.calls)
+
+        self.publish(self.commits[2])
+        for code, goes_in in ((0, False), (20, True), (10, True)):
+            with self.subTest(code=code):
+                self.codes["update"], self.goes_in, self.in_the_journal = code, goes_in, self.commits[1]
+                if code == 0:
+                    self.in_the_journal = "unknown"
+                self.calls.clear()
+                with self.assertRaises(playtest.Stopped):
+                    self.server.tick()
+                self.assertNotIn(self.start, self.calls)
+                self.assertEqual("needs-a-person", self.status()["state"])
+                self.server.save(blocked=None, changing=None)
+
+    def test_retry_follows_an_update_that_was_cut_off_after_it_went_in(self):
+        self.publish(self.commits[1])
+        self.server.prepare(*self.server.fetch_release())
+        self.server.save(changing="update", blocked="needs-a-person")
+        self.in_the_journal = self.commits[2]
+        with self.assertRaises(playtest.Stopped):
+            self.server.retry()
+        self.assertEqual("needs-a-person", self.status()["state"])
+        self.in_the_journal = self.commits[1]
+        self.server.retry()
+        self.assertEqual((self.commits[1],) * 2, self.installed())
+        self.server.tick()
+        self.assertEqual("ok", self.status()["state"])
 
     def test_an_unknown_end_or_a_cut_off_change_keeps_the_game_closed_for_a_person(self):
         self.publish(self.commits[1])
@@ -410,6 +451,16 @@ class Tick(unittest.TestCase):
         self.assertEqual(playtest._KEEP_LOCAL, len(self.server.sealed()))
         self.assertEqual({"something-else"}, {path.name for path in self.server.backups.iterdir() if path.is_dir()})
         self.assertIn(f"firemud-playtest-{self.server.state['backup']}.tar.age", self.remote)
+
+    def test_a_cut_off_backup_leaves_nothing_unencrypted_while_it_waits_for_a_person(self):
+        left = self.server.backups / "20270115T080000Z"
+        left.mkdir()
+        (left / "world.sql").write_text("world", encoding="utf-8")
+        (self.server.backups / "firemud-playtest-20270114T080000Z.tar.age").write_text("sealed", encoding="utf-8")
+        self.server.save(changing="backup")
+        with self.assertRaises(playtest.Stopped):
+            self.new_server().tick()
+        self.assertEqual(["firemud-playtest-20270114T080000Z.tar.age"], [path.name for path in self.server.backups.iterdir()])
 
     def test_a_failed_backup_opens_the_game_and_waits_an_hour(self):
         self.clock += 25 * 3600

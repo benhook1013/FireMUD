@@ -52,7 +52,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  */
 public class GameSessionCanonicalRealmCatalogRepository {
   private static final RecentlyDecoded<RecentlyDecoded.Bytes, String> RECENT_REQUEST_DIGESTS =
-      new RecentlyDecoded<>();
+      RecentlyDecoded.ofBytes();
   private static final int SCHEMA_VERSION = 1;
   private static final long INITIAL_CATALOG_REVISION = 1L;
   private static final UUID NIL_UUID = new UUID(0L, 0L);
