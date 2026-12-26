@@ -24,9 +24,10 @@ import tools.jackson.databind.node.ObjectNode;
 final class RegionMoveLocations {
   private static final String PICKS =
       """
-      FROM jsonb_to_recordset(?::jsonb) AS p(
+      CROSS JOIN LATERAL jsonb_to_recordset(w.picks) AS p(
         ordinal int, actor uuid, account uuid, namespace uuid, scope text, realm uuid, direction text)
-      JOIN character_location l ON l.canonical_tenant_id=? AND l.canonical_game_instance_id=?
+      JOIN character_location l ON l.canonical_tenant_id=w.canonical_tenant_id
+        AND l.canonical_game_instance_id=w.canonical_game_instance_id
         AND l.playable_state_namespace_id=p.namespace AND l.playable_state_scope=p.scope
         AND l.character_id=p.actor AND l.canonical_account_id=p.account
         AND (p.realm IS NULL OR l.realm_id=p.realm)
@@ -36,18 +37,21 @@ final class RegionMoveLocations {
   // launch identity. Read live rooms and exits by the active world's own tenant and game keys.
   private static final String ROUTES =
       """
-      WITH actors AS MATERIALIZED (
+      WITH active_world AS MATERIALIZED (
+        SELECT ?::jsonb AS picks, id, tenant_id, game_instance_id, lifecycle_epoch,
+               canonical_tenant_id, canonical_game_instance_id
+        FROM world_instance
+        WHERE canonical_tenant_id=? AND canonical_game_instance_id=? AND status='ACTIVE'
+      ), actors AS MATERIALIZED (
         SELECT p.ordinal, p.direction, l.runtime_room_instance_id, l.row_version,
                l.active_lifecycle_epoch, w.id AS world_id,
                w.tenant_id, w.game_instance_id
+        FROM active_world w
       """
           + PICKS
           + """
-          JOIN world_instance w ON w.id=l.world_instance_id AND w.status='ACTIVE'
-            AND w.lifecycle_epoch=l.active_lifecycle_epoch
-            AND w.canonical_game_instance_id=l.canonical_game_instance_id
-            AND w.canonical_tenant_id=l.canonical_tenant_id
-          WHERE l.row_version < 9223372036854775807
+          WHERE w.id=l.world_instance_id AND w.lifecycle_epoch=l.active_lifecycle_epoch
+            AND l.row_version < 9223372036854775807
           ), sources AS MATERIALIZED (
             SELECT a.*, src.id AS source_id, r.id AS region_id
             FROM actors a
@@ -146,7 +150,12 @@ final class RegionMoveLocations {
           tenant,
           instance);
       dsl.fetch(
-          "SELECT l.character_id " + PICKS + " ORDER BY l.character_id FOR UPDATE OF l",
+          """
+          SELECT l.character_id
+          FROM (SELECT ?::jsonb AS picks, ?::uuid AS canonical_tenant_id, ?::uuid AS canonical_game_instance_id) w
+          """
+              + PICKS
+              + " ORDER BY l.character_id FOR UPDATE OF l",
           picks,
           tenant,
           instance);
