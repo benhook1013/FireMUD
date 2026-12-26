@@ -17,35 +17,59 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 
-/** One private registration for both operations. Never publish the handler on the ordinary server. */
+/**
+ * One private registration for both operations. Never publish the handler on the ordinary server.
+ */
 public class RegionalPlanningConfiguration {
   private static final int PLANNING_PORT = 17651;
   private static final int WORLD_PORT = 17614;
 
-  @Bean(destroyMethod="shutdownNow")
+  @Bean(destroyMethod = "shutdownNow")
   ManagedChannel planningWorldChannel(FirstWalkWorkload workload) throws IOException {
-    return workload.channels().buildNonRetryingChannel(
-        FirstWalkWorkload.endpoint("world-management-service",WORLD_PORT),WORLD_PORT,workload.tls(),false);
+    return workload
+        .channels()
+        .buildNonRetryingChannel(
+            FirstWalkWorkload.endpoint("world-management-service", WORLD_PORT),
+            WORLD_PORT,
+            workload.tls(),
+            false);
   }
 
-  @Bean(destroyMethod="shutdownNow")
-  Server planningListener(FirstWalkWorkload workload,
-      @Qualifier("planningWorldChannel") ManagedChannel world, RegionPlanningRpc.RegionLook look,
+  @Bean(destroyMethod = "shutdownNow")
+  Server planningListener(
+      FirstWalkWorkload workload,
+      @Qualifier("planningWorldChannel") ManagedChannel world,
+      RegionPlanningRpc.RegionLook look,
       @Value("${firemud.regions.call-budget-ms:80}") long timeout,
-      @Value("${firemud.movement.step-delay-ms:1000}") long delay) throws IOException {
+      @Value("${firemud.movement.step-delay-ms:1000}") long delay)
+      throws IOException {
     if (delay < 0) throw new IllegalArgumentException("Negative step delay");
-    var planner = new MovePlanner(world,FirstWalkWorkload.NAMESPACE,timeout,region -> delay);
-    var access = new PrivateMethodAccess(Map.of(
-        PrivateMethodAccess.workload(FirstWalkWorkload.NAMESPACE,"game-session-service"),
-        Set.of(RegionPlanningServiceGrpc.getPlanMovesMethod().getFullMethodName(),
-            RegionPlanningServiceGrpc.getResolveRegionLookMethod().getFullMethodName())));
-    var rpc = new RegionPlanningRpc(FirstWalkWorkload.NAMESPACE,access::requireCaller,planner,look);
+    var planner = new MovePlanner(world, FirstWalkWorkload.NAMESPACE, timeout, region -> delay);
+    var access =
+        new PrivateMethodAccess(
+            Map.of(
+                PrivateMethodAccess.workload(FirstWalkWorkload.NAMESPACE, "game-session-service"),
+                Set.of(
+                    RegionPlanningServiceGrpc.getPlanMovesMethod().getFullMethodName(),
+                    RegionPlanningServiceGrpc.getResolveRegionLookMethod().getFullMethodName())));
+    var rpc =
+        new RegionPlanningRpc(FirstWalkWorkload.NAMESPACE, access::requireCaller, planner, look);
     var policy = GrpcRequestBytePolicy.ordinary();
-    var factory = new BoundedGrpcServerFactory(workload.address(PLANNING_PORT),List.of(),
-        workload.keys(),workload.trust(),TlsServerCredentials.ClientAuth.REQUIRE,
-        policy,policy.transportMaximumBytes());
-    factory.addService(ServerInterceptors.interceptForward(access.bind(rpc.bindService()),
-        workload.tracing(),workload.logging(),workload.metrics()));
+    var factory =
+        new BoundedGrpcServerFactory(
+            workload.address(PLANNING_PORT),
+            List.of(),
+            workload.keys(),
+            workload.trust(),
+            TlsServerCredentials.ClientAuth.REQUIRE,
+            policy,
+            policy.transportMaximumBytes());
+    factory.addService(
+        ServerInterceptors.interceptForward(
+            access.bind(rpc.bindService()),
+            workload.tracing(),
+            workload.logging(),
+            workload.metrics()));
     var server = factory.createServer();
     try {
       return server.start();

@@ -19,9 +19,17 @@ public record RegionSettings(
     @DefaultValue("128") int effects,
     @DefaultValue("8") int effectsPerTarget) {
   public RegionSettings {
-    if (intervalMs < 1 || callBudgetMs < 1 || leaseMs < 3 || perWorld < 1 || workers <= perWorld
-        || recoveryWorkers < 2 || renewalWorkers < 2 || attempts < 1
-        || actions < 1 || effects < 1 || effectsPerTarget < 1) {
+    if (intervalMs < 1
+        || callBudgetMs < 1
+        || leaseMs < 3
+        || perWorld < 1
+        || workers <= perWorld
+        || recoveryWorkers < 2
+        || renewalWorkers < 2
+        || attempts < 1
+        || actions < 1
+        || effects < 1
+        || effectsPerTarget < 1) {
       throw new IllegalArgumentException("Invalid regional timing, isolation or capacity");
     }
   }

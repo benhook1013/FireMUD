@@ -18,28 +18,37 @@ public class RegionalSchedulingConfiguration {
   @Bean
   static BeanFactoryPostProcessor rejectConcurrentEngines() {
     return factory -> {
-      if (factory.getBeanNamesForType(TickScheduler.class,false,false).length != 0) {
-        throw new IllegalStateException("Cannot start both the numeric and regional tick schedulers");
+      if (factory.getBeanNamesForType(TickScheduler.class, false, false).length != 0) {
+        throw new IllegalStateException(
+            "Cannot start both the numeric and regional tick schedulers");
       }
     };
   }
 
   @Bean
-  RegionalLeaseOwner regionalLeaseOwner(@CoordinationRedis StringRedisTemplate redis) throws IOException {
+  RegionalLeaseOwner regionalLeaseOwner(@CoordinationRedis StringRedisTemplate redis)
+      throws IOException {
     return new RegionalLeaseOwner(redis);
   }
 
   @Bean
   RegionGrpcCalls regionCalls(FirstWalkWorkload workload) throws IOException {
     var endpoints = new ServiceEndpointsProperties();
-    endpoints.setGameLogicService(FirstWalkWorkload.endpoint("game-logic-service",17651));
-    endpoints.setWorldManagementService(FirstWalkWorkload.endpoint("world-management-service",17614));
-    return new RegionGrpcCalls(endpoints,workload.tls(),workload.channels(),FirstWalkWorkload.NAMESPACE);
+    endpoints.setGameLogicService(FirstWalkWorkload.endpoint("game-logic-service", 17651));
+    endpoints.setWorldManagementService(
+        FirstWalkWorkload.endpoint("world-management-service", 17614));
+    return new RegionGrpcCalls(
+        endpoints, workload.tls(), workload.channels(), FirstWalkWorkload.NAMESPACE);
   }
 
-  @Bean(initMethod="start", destroyMethod="close")
-  RegionScheduler regionScheduler(@Qualifier("regionCommands") RegionCommands commands, @Qualifier("regionRecovery") RegionCommands.Recovery recovery,
-      RegionLeases leases, RegionSessions sessions, RegionCalls calls, RegionSettings settings) {
-    return new RegionScheduler(commands,recovery,leases,sessions,calls,settings);
+  @Bean(initMethod = "start", destroyMethod = "close")
+  RegionScheduler regionScheduler(
+      @Qualifier("regionCommands") RegionCommands commands,
+      @Qualifier("regionRecovery") RegionCommands.Recovery recovery,
+      RegionLeases leases,
+      RegionSessions sessions,
+      RegionCalls calls,
+      RegionSettings settings) {
+    return new RegionScheduler(commands, recovery, leases, sessions, calls, settings);
   }
 }

@@ -31,7 +31,9 @@ public interface RegionCommands {
   /** Repeating this exact finish is read-only. Read outcomes from history. */
   List<Outcome> finish(RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers);
 
-  /** Separate count and cost reserves. No effect work may borrow the action budget or vice versa. */
+  /**
+   * Separate count and cost reserves. No effect work may borrow the action budget or vice versa.
+   */
   record Budget(
       int actionCount, int actionCost, int effectCount, int effectCost, int effectsPerTarget) {
     public Budget {
@@ -91,7 +93,9 @@ public interface RegionCommands {
     /** Assigned, non-paused, non-stalled regions, including interrupted installations. */
     Collection<Target> targets();
 
-    /** CAS the exact prior owner, interval and epoch. Return the still-open batch under that lock. */
+    /**
+     * CAS the exact prior owner, interval and epoch. Return the still-open batch under that lock.
+     */
     Installed install(Target target, RegionOwner installing, String tokenCorrelation);
 
     List<Outcome> finish(RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers);

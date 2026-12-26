@@ -15,7 +15,8 @@ import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookResponse;
 
 /** Bind once on the private mTLS listener with its exact-method requireCaller function. */
-public final class RegionPlanningRpc extends RegionPlanningServiceGrpc.RegionPlanningServiceImplBase {
+public final class RegionPlanningRpc
+    extends RegionPlanningServiceGrpc.RegionPlanningServiceImplBase {
   @FunctionalInterface
   public interface RegionLook {
     ResolveRegionLookResponse resolve(ResolveRegionLookRequest request);
@@ -26,9 +27,13 @@ public final class RegionPlanningRpc extends RegionPlanningServiceGrpc.RegionPla
   private final MovePlanner planner;
   private final RegionLook look;
 
-  public RegionPlanningRpc(String namespace, Function<String, GrpcPeerIdentity> requireCaller,
-      MovePlanner planner, RegionLook look) {
-    if (!GrpcPeerIdentity.isValidNamespace(namespace)) throw new IllegalArgumentException("Invalid namespace");
+  public RegionPlanningRpc(
+      String namespace,
+      Function<String, GrpcPeerIdentity> requireCaller,
+      MovePlanner planner,
+      RegionLook look) {
+    if (!GrpcPeerIdentity.isValidNamespace(namespace))
+      throw new IllegalArgumentException("Invalid namespace");
     this.namespace = namespace;
     this.requireCaller = Objects.requireNonNull(requireCaller);
     this.planner = Objects.requireNonNull(planner);
@@ -37,12 +42,19 @@ public final class RegionPlanningRpc extends RegionPlanningServiceGrpc.RegionPla
 
   @Override
   public void planMoves(PlanMovesRequest request, StreamObserver<PlanMovesResponse> observer) {
-    serve(RegionPlanningServiceGrpc.getPlanMovesMethod().getFullMethodName(), () -> planner.plan(request), observer);
+    serve(
+        RegionPlanningServiceGrpc.getPlanMovesMethod().getFullMethodName(),
+        () -> planner.plan(request),
+        observer);
   }
 
   @Override
-  public void resolveRegionLook(ResolveRegionLookRequest request, StreamObserver<ResolveRegionLookResponse> observer) {
-    serve(RegionPlanningServiceGrpc.getResolveRegionLookMethod().getFullMethodName(), () -> look.resolve(request), observer);
+  public void resolveRegionLook(
+      ResolveRegionLookRequest request, StreamObserver<ResolveRegionLookResponse> observer) {
+    serve(
+        RegionPlanningServiceGrpc.getResolveRegionLookMethod().getFullMethodName(),
+        () -> look.resolve(request),
+        observer);
   }
 
   private <T> void serve(String method, Supplier<T> execute, StreamObserver<T> observer) {
@@ -51,7 +63,8 @@ public final class RegionPlanningRpc extends RegionPlanningServiceGrpc.RegionPla
       var peer = requireCaller.apply(method);
       var refusal = GrpcWorkloadOnlyGuard.refusal(peer, "game-session-service", namespace);
       if (refusal.isPresent()) throw refusal.get().asRuntimeException();
-      if (!peer.equals(GrpcPeerIdentity.current())) throw Status.PERMISSION_DENIED.asRuntimeException();
+      if (!peer.equals(GrpcPeerIdentity.current()))
+        throw Status.PERMISSION_DENIED.asRuntimeException();
       result = execute.get();
     } catch (StatusRuntimeException failure) {
       observer.onError(failure.getStatus().getCode().toStatus().asRuntimeException());

@@ -594,25 +594,30 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         throw unavailable();
       }
       long required = Math.ceilDiv(handoffDeadline.remainingNanos(), 1_000_000L);
-      long ttl = execute(
-          CanonicalGameplayRegionLeaseRedisScriptContribution.READ_ID,
-          CanonicalGameplayRegionLeaseRedisScriptContribution.READ_PATH,
-          READ_ARGUMENTS, grant, 0L, false, READ_TTL_SCHEMA);
+      long ttl =
+          execute(
+              CanonicalGameplayRegionLeaseRedisScriptContribution.READ_ID,
+              CanonicalGameplayRegionLeaseRedisScriptContribution.READ_PATH,
+              READ_ARGUMENTS,
+              grant,
+              0L,
+              false,
+              READ_TTL_SCHEMA);
       if (ttl <= required + 1 || handoffDeadline.isExpiredIncludingWallCutoff(handoffClock)) {
         throw unavailable();
       }
       return;
     }
     try {
-    long outcome =
-        execute(
-            CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID,
-            CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_PATH,
-            LEASE_ARGUMENTS,
-            Objects.requireNonNull(grant, "grant"),
-            ttlMillis(leaseTtl),
-            true);
-    if (outcome != 1L) throw unavailable();
+      long outcome =
+          execute(
+              CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_ID,
+              CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_PATH,
+              LEASE_ARGUMENTS,
+              Objects.requireNonNull(grant, "grant"),
+              ttlMillis(leaseTtl),
+              true);
+      if (outcome != 1L) throw unavailable();
     } finally {
       grant.endRenewal();
     }
@@ -2064,7 +2069,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       if (recipient == owner) return;
       if (relinquished || renewing != 0) throw unavailable();
       relinquished = true;
-      owner.accept(source.tenantId(), source.gameInstanceId(), source.regionId(), regionEpoch, token);
+      owner.accept(
+          source.tenantId(), source.gameInstanceId(), source.regionId(), regionEpoch, token);
       recipient = owner;
     }
 

@@ -27,15 +27,21 @@ final class RegionGrpcCalls implements RegionCalls, AutoCloseable {
   private final RegionMovesServiceGrpc.RegionMovesServiceBlockingStub world;
   private final RegionMovesServiceGrpc.RegionMovesServiceBlockingStub recovery;
 
-  RegionGrpcCalls(ServiceEndpointsProperties endpoints, CommonGrpcClientProperties tls,
-      GrpcChannelFactory factory, String namespace) throws SSLException {
+  RegionGrpcCalls(
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tls,
+      GrpcChannelFactory factory,
+      String namespace)
+      throws SSLException {
     if (tls.isPlaintext()) throw new IllegalArgumentException("Regional RPCs require mTLS");
     String prefix = "spiffe://firemud/ns/" + namespace + "/sa/";
     try {
       var peer = prefix + "game-logic-service";
-      logic = RegionPlanningServiceGrpc.newBlockingStub(open(factory, tls, endpoints.getGameLogicService()))
-          .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
-          .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer));
+      logic =
+          RegionPlanningServiceGrpc.newBlockingStub(
+                  open(factory, tls, endpoints.getGameLogicService()))
+              .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
+              .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer));
       world = moves(open(factory, tls, endpoints.getWorldManagementService()), prefix);
       recovery = moves(open(factory, tls, endpoints.getWorldManagementService()), prefix);
     } catch (SSLException | RuntimeException failure) {
@@ -44,13 +50,16 @@ final class RegionGrpcCalls implements RegionCalls, AutoCloseable {
     }
   }
 
-  private ManagedChannel open(GrpcChannelFactory factory, CommonGrpcClientProperties tls, String target) throws SSLException {
+  private ManagedChannel open(
+      GrpcChannelFactory factory, CommonGrpcClientProperties tls, String target)
+      throws SSLException {
     var channel = factory.buildNonRetryingChannel(target, 6565, tls, false);
     channels.add(channel);
     return channel;
   }
 
-  private static RegionMovesServiceGrpc.RegionMovesServiceBlockingStub moves(ManagedChannel channel, String prefix) {
+  private static RegionMovesServiceGrpc.RegionMovesServiceBlockingStub moves(
+      ManagedChannel channel, String prefix) {
     var peer = prefix + "world-management-service";
     return RegionMovesServiceGrpc.newBlockingStub(channel)
         .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))

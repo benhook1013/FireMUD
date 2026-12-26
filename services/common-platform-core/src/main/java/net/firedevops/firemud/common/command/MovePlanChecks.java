@@ -12,8 +12,10 @@ public final class MovePlanChecks {
     var turn = request.getTurn();
     if (!request.getUnknownFields().asMap().isEmpty()
         || !turn.getUnknownFields().asMap().isEmpty()
-        || !turn.hasTickId() || turn.getTickId() < 0
-        || !MoveBatchContract.validOwner(turn.getOwner()) || request.getMovesCount() == 0) {
+        || !turn.hasTickId()
+        || turn.getTickId() < 0
+        || !MoveBatchContract.validOwner(turn.getOwner())
+        || request.getMovesCount() == 0) {
       return false;
     }
     var commands = new HashSet<String>();
@@ -28,7 +30,6 @@ public final class MovePlanChecks {
     return true;
   }
 
-
   public static boolean matches(PlanMovesRequest picked, PlanMovesResponse plans) {
     if (!plans.getUnknownFields().asMap().isEmpty()
         || !picked.getTurn().equals(plans.getTurn())
@@ -39,8 +40,11 @@ public final class MovePlanChecks {
       var plan = plans.getPlans(i);
       if (!plan.getUnknownFields().asMap().isEmpty()
           || !picked.getMoves(i).equals(plan.getMove())
-          || !plan.hasStepDelayMs() || plan.getStepDelayMs() < 0 || plan.getCost() != 1
-          || !(MoveBatchContract.validRoute(plan.getRoute()) || !plan.getRefusalReason().isBlank())) {
+          || !plan.hasStepDelayMs()
+          || plan.getStepDelayMs() < 0
+          || plan.getCost() != 1
+          || !(MoveBatchContract.validRoute(plan.getRoute())
+              || !plan.getRefusalReason().isBlank())) {
         return false;
       }
     }

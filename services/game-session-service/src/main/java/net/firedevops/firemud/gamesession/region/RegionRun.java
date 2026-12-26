@@ -32,14 +32,31 @@ import org.slf4j.LoggerFactory;
 /** One serial execution per owned region. All durable state comes back from install on takeover. */
 final class RegionRun {
   private static final Logger LOG = LoggerFactory.getLogger(RegionRun.class);
-  enum Phase { INSTALL, SETTLE, HOLDERS, DUE, PLAN, APPLY, FINISH, STALL }
-  record Services(RegionCommands commands, RegionCommands.Recovery recovery, RegionLeases leases,
-      RegionSessions sessions, RegionCalls calls, RegionSettings settings, LongSupplier time) {}
+
+  enum Phase {
+    INSTALL,
+    SETTLE,
+    HOLDERS,
+    DUE,
+    PLAN,
+    APPLY,
+    FINISH,
+    STALL
+  }
+
+  record Services(
+      RegionCommands commands,
+      RegionCommands.Recovery recovery,
+      RegionLeases leases,
+      RegionSessions sessions,
+      RegionCalls calls,
+      RegionSettings settings,
+      LongSupplier time) {}
 
   final Target target;
   private final Services services;
   private final RegionOwner owner;
-  private final Map<Address,Long> firstProbe = new HashMap<>();
+  private final Map<Address, Long> firstProbe = new HashMap<>();
   private long lastTick;
   private PlanMovesRequest pick;
   private Sealed batch;
@@ -61,12 +78,20 @@ final class RegionRun {
     this.target = target;
     this.services = services;
     due = retryAt = now;
-    owner = RegionOwner.newBuilder().setRegion(target.region()).setRegionEpoch(target.epoch())
-        .setExecutorFence(UUID.randomUUID().toString())
-        .setOwnerCount(target.prior().map(p -> Math.incrementExact(p.getOwnerCount())).orElse(1L)).build();
+    owner =
+        RegionOwner.newBuilder()
+            .setRegion(target.region())
+            .setRegionEpoch(target.epoch())
+            .setExecutorFence(UUID.randomUUID().toString())
+            .setOwnerCount(
+                target.prior().map(p -> Math.incrementExact(p.getOwnerCount())).orElse(1L))
+            .build();
     if (!MoveBatchContract.validOwner(owner)
         || target.intervalMs() != services.settings.intervalMs()
-        || target.prior().filter(p -> !CommandTransitions.installsSuccessor(p, owner, false)).isPresent()) {
+        || target
+            .prior()
+            .filter(p -> !CommandTransitions.installsSuccessor(p, owner, false))
+            .isPresent()) {
       throw new IllegalArgumentException("Invalid owner or cadence change inside an epoch");
     }
   }
@@ -116,7 +141,10 @@ final class RegionRun {
   }
 
   CommandTurn turn() {
-    return CommandTurn.newBuilder().setOwner(owner).setTickId(Math.incrementExact(lastTick)).build();
+    return CommandTurn.newBuilder()
+        .setOwner(owner)
+        .setTickId(Math.incrementExact(lastTick))
+        .build();
   }
 
   /** A single store call for the entire healthy due group, independent of its size. */
@@ -124,10 +152,11 @@ final class RegionRun {
     var live = due.stream().filter(RegionRun::current).toList();
     if (live.isEmpty()) return;
     var services = live.getFirst().services;
-    Map<CommandTurn,PlanMovesRequest> picks;
+    Map<CommandTurn, PlanMovesRequest> picks;
     try {
-      picks = services.commands.pickOrAdvance(live.stream().map(RegionRun::turn).toList(),
-          services.settings.budget());
+      picks =
+          services.commands.pickOrAdvance(
+              live.stream().map(RegionRun::turn).toList(), services.settings.budget());
     } catch (RuntimeException failure) {
       for (var region : live) {
         region.isolated = true;
@@ -146,7 +175,8 @@ final class RegionRun {
         region.stall("mismatched pick");
       } else if (picked.getMovesCount() == 0) {
         region.advance();
-      } else if (!MovePlanChecks.valid(picked) || picked.getMovesCount() > services.settings.actions()) {
+      } else if (!MovePlanChecks.valid(picked)
+          || picked.getMovesCount() > services.settings.actions()) {
         region.stall("invalid pick");
       } else {
         region.pick = picked;
@@ -181,7 +211,8 @@ final class RegionRun {
   private void install() {
     if (lease == null) {
       long start = now();
-      var grant = services.leases.acquire(target.region(), target.epoch(), services.settings.leaseMs());
+      var grant =
+          services.leases.acquire(target.region(), target.epoch(), services.settings.leaseMs());
       if (grant.isEmpty()) {
         retire();
         return;
@@ -198,11 +229,13 @@ final class RegionRun {
     lastTick = installed.lastTick();
     batch = installed.open().orElse(null);
     takeover = true;
-    if (lastTick < -1 || (batch != null && (!batch.turn().hasTickId()
-        || batch.turn().getTickId() != Math.incrementExact(lastTick)
-        || !owner.getRegion().equals(batch.turn().getOwner().getRegion())
-        || owner.getRegionEpoch() != batch.turn().getOwner().getRegionEpoch()
-        || batch.turn().getOwner().getOwnerCount() >= owner.getOwnerCount()))) {
+    if (lastTick < -1
+        || (batch != null
+            && (!batch.turn().hasTickId()
+                || batch.turn().getTickId() != Math.incrementExact(lastTick)
+                || !owner.getRegion().equals(batch.turn().getOwner().getRegion())
+                || owner.getRegionEpoch() != batch.turn().getOwner().getRegionEpoch()
+                || batch.turn().getOwner().getOwnerCount() >= owner.getOwnerCount()))) {
       stall("invalid open batch");
       return;
     }
@@ -218,7 +251,8 @@ final class RegionRun {
       request.setOpenBatch(batch.world().orElseThrow());
     }
     var message = request.build();
-    if (BatchTransitions.settle(Optional.empty(), message, Optional.empty()) == BatchTransitions.Settle.CONFLICT) {
+    if (BatchTransitions.settle(Optional.empty(), message, Optional.empty())
+        == BatchTransitions.Settle.CONFLICT) {
       stall("invalid settlement");
       return;
     }
@@ -228,7 +262,8 @@ final class RegionRun {
       retire();
       return;
     }
-    if (message.hasOpenBatch() && result.hasSettled()
+    if (message.hasOpenBatch()
+        && result.hasSettled()
         && MoveBatchContract.answersMatch(message.getOpenBatch(), result.getSettled())) {
       answers = Optional.of(result.getSettled());
     } else if (!message.hasNothingForWorld() || !result.hasInstalledWithoutMoves()) {
@@ -257,8 +292,12 @@ final class RegionRun {
       } catch (RuntimeException unavailable) {
         evidence = HolderEvidence.NO_REPLY;
       }
-      var disposition = CommandTransitions.waitingAfterHandoff(address.holder(),
-          Optional.of(address.holder()), evidence, Duration.ofNanos(now() - start));
+      var disposition =
+          CommandTransitions.waitingAfterHandoff(
+              address.holder(),
+              Optional.of(address.holder()),
+              evidence,
+              Duration.ofNanos(now() - start));
       if (disposition == Disposition.WAIT || disposition == Disposition.ASK_HOLDER) ready = false;
       decisions.put(address, disposition);
     }
@@ -305,9 +344,10 @@ final class RegionRun {
       return;
     }
     batch = sealed.get();
-    var retained = new HashMap<String,PickedMove>();
+    var retained = new HashMap<String, PickedMove>();
     for (var plan : batch.plans()) retained.put(plan.getMove().getCommandId(), plan.getMove());
-    if (BatchTransitions.seal(pick, planned, turn(), false, retained, sealed) != BatchTransitions.Seal.SEAL) {
+    if (BatchTransitions.seal(pick, planned, turn(), false, retained, sealed)
+        != BatchTransitions.Seal.SEAL) {
       stall("invalid seal");
       return;
     }
@@ -343,7 +383,8 @@ final class RegionRun {
   private void finish() {
     if (lost || (failures > 0 && !current())) return;
     var progress = new BatchTransitions.Progress(owner, lastTick, Optional.of(batch.id()));
-    if (BatchTransitions.finish(progress, owner, batch, false, answers) != BatchTransitions.Finish.COMMIT) {
+    if (BatchTransitions.finish(progress, owner, batch, false, answers)
+        != BatchTransitions.Finish.COMMIT) {
       stall("invalid finish");
       return;
     }
@@ -366,7 +407,9 @@ final class RegionRun {
   }
 
   private void failed(String reason) {
-    if (phase == Phase.STALL || (phase == Phase.INSTALL && (lease == null || failures + 1 >= services.settings.attempts()))) {
+    if (phase == Phase.STALL
+        || (phase == Phase.INSTALL
+            && (lease == null || failures + 1 >= services.settings.attempts()))) {
       retire();
       LOG.error("Region could not install or record stall");
       return;

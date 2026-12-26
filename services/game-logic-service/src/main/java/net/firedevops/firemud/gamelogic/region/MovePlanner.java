@@ -22,19 +22,26 @@ public final class MovePlanner {
   private final Function<ReadMoveRoutesRequest, ReadMoveRoutesResponse> routes;
   private final ToLongFunction<CommandRegion> stepDelayMs;
 
-  public MovePlanner(io.grpc.Channel world, String namespace, long timeoutMs,
+  public MovePlanner(
+      io.grpc.Channel world,
+      String namespace,
+      long timeoutMs,
       ToLongFunction<CommandRegion> stepDelayMs) {
     if (timeoutMs <= 0) throw new IllegalArgumentException("Route deadline required");
     var peer = "spiffe://firemud/ns/" + namespace + "/sa/world-management-service";
-    var client = RegionMovesServiceGrpc.newBlockingStub(world)
-        .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
-        .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer));
+    var client =
+        RegionMovesServiceGrpc.newBlockingStub(world)
+            .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
+            .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer));
     // gRPC also propagates the incoming deadline if it expires first.
-    this(request -> client.withDeadlineAfter(timeoutMs, TimeUnit.MILLISECONDS).readMoveRoutes(request),
+    this(
+        request ->
+            client.withDeadlineAfter(timeoutMs, TimeUnit.MILLISECONDS).readMoveRoutes(request),
         stepDelayMs);
   }
 
-  MovePlanner(Function<ReadMoveRoutesRequest, ReadMoveRoutesResponse> routes,
+  MovePlanner(
+      Function<ReadMoveRoutesRequest, ReadMoveRoutesResponse> routes,
       ToLongFunction<CommandRegion> stepDelayMs) {
     this.routes = Objects.requireNonNull(routes);
     this.stepDelayMs = Objects.requireNonNull(stepDelayMs);
@@ -44,13 +51,19 @@ public final class MovePlanner {
     if (!MovePlanChecks.valid(picked)) throw Status.INVALID_ARGUMENT.asRuntimeException();
     var turn = picked.getTurn();
     long delay = stepDelayMs.applyAsLong(turn.getOwner().getRegion());
-    if (delay < 0 || TransactionSynchronizationManager.isActualTransactionActive()
+    if (delay < 0
+        || TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw Status.FAILED_PRECONDITION.asRuntimeException();
     }
-    var facts = routes.apply(ReadMoveRoutesRequest.newBuilder()
-        .setTurn(turn).addAllMoves(picked.getMovesList()).build());
-    if (!turn.equals(facts.getTurn()) || facts.getAnswersCount() != picked.getMovesCount()
+    var facts =
+        routes.apply(
+            ReadMoveRoutesRequest.newBuilder()
+                .setTurn(turn)
+                .addAllMoves(picked.getMovesList())
+                .build());
+    if (!turn.equals(facts.getTurn())
+        || facts.getAnswersCount() != picked.getMovesCount()
         || !facts.getUnknownFields().asMap().isEmpty()) {
       throw Status.DATA_LOSS.asRuntimeException();
     }
