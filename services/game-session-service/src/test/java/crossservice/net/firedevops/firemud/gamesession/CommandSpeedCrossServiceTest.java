@@ -16,6 +16,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.GenericContainer;
@@ -49,8 +50,19 @@ class CommandSpeedCrossServiceTest {
   /** Run both arrival patterns on one named machine, with fresh databases for each row. */
   @ParameterizedTest
   @EnabledIfEnvironmentVariable(named = "FIREMUD_COMMAND_SPEED", matches = "regional")
-  @MethodSource("regionalLoads")
-  void regional(int players, int worlds, SteadyLoad.Arrival arrival, @TempDir Path scratch)
+  @EnumSource(SteadyLoad.Arrival.class)
+  void regionalOneWorld(SteadyLoad.Arrival arrival, @TempDir Path scratch) throws Exception {
+    regional(50, 1, arrival, scratch);
+  }
+
+  @ParameterizedTest
+  @EnabledIfEnvironmentVariable(named = "FIREMUD_COMMAND_SPEED", matches = "regional")
+  @EnumSource(SteadyLoad.Arrival.class)
+  void regionalTenWorlds(SteadyLoad.Arrival arrival, @TempDir Path scratch) throws Exception {
+    regional(1000, 10, arrival, scratch);
+  }
+
+  private void regional(int players, int worlds, SteadyLoad.Arrival arrival, Path scratch)
       throws Exception {
     int seconds = Integer.parseInt(System.getenv().getOrDefault("FIREMUD_SPEED_SECONDS", "300"));
     if (seconds < 4 || seconds % 4 != 0)
@@ -68,17 +80,8 @@ class CommandSpeedCrossServiceTest {
           arrival,
           result.report());
       assertEquals(players * seconds, result.sent());
-      driver.verify(result.sent() - result.looks());
+      driver.verify(result.sent(), result.sent() - result.looks());
     }
-  }
-
-  static Stream<org.junit.jupiter.params.provider.Arguments> regionalLoads() {
-    return Stream.of(1, 10)
-        .flatMap(worlds ->
-            Stream.of(SteadyLoad.Arrival.values())
-                .map(arrival ->
-                    org.junit.jupiter.params.provider.Arguments.of(
-                        worlds == 1 ? 50 : 1000, worlds, arrival)));
   }
 
   @Test

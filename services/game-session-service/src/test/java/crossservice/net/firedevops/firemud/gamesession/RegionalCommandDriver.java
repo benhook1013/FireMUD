@@ -404,7 +404,7 @@ final class RegionalCommandDriver implements CommandDriver {
             .get(0, Integer.class));
   }
 
-  void verify(int moves) throws Exception {
+  void verify(int sent, int moves) throws Exception {
     long start = System.nanoTime();
     while (answers.sum() < submitted.sum()
         && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10)) Thread.sleep(10);
@@ -417,6 +417,8 @@ final class RegionalCommandDriver implements CommandDriver {
         refused.sum(),
         receipts,
         SteadyLoad.p99(List.copyOf(work)));
+    // The three warmup commands are outside the timed arrivals.
+    assertEquals(sent + 3L, submitted.sum());
     assertEquals(submitted.sum(), answers.sum());
     assertEquals(0, refused.sum());
     assertEquals(moves + 2L, applied.sum());
