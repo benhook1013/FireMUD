@@ -389,7 +389,7 @@ class Server:
         due = max(self.state.get("takenTime", 0) + _BACKUP_SECONDS, self.state.get("backupTried", 0) + _RETRY_SECONDS)
         if self.now() >= due and not self.playing():
             self.take_backup()
-        self.send_backups()
+            self.send_backups()
 
     def sealed(self):
         return sorted(item.name for item in self.backups.iterdir() if _SEALED.fullmatch(item.name))
@@ -455,10 +455,13 @@ class Server:
         self.attempt(self.discard_unencrypted, failures)
         # Also while everything else waits for a person: a reload of HAProxy can't harm the game.
         self.attempt(self.renew_certificate, failures)
+        # The same goes for finished backups, and a full disk or a stopped game must not keep them here.
+        self.attempt(self.send_backups, failures)
         if self.state.get("changing"):
             self.save(blocked=self.state.get("blocked") or "needs-a-person")
         if self.state.get("blocked"):
-            raise Stopped(f"Stopped for a person ({self.state['blocked']}); see README.md, then run `retry`")
+            failures.append(f"Stopped for a person ({self.state['blocked']}); see README.md, then run `retry`")
+            raise Stopped("; ".join(failures))
         require(self.state.get("commit"), "The game isn't installed yet")
         for step in (self.start_services, self.back_up, self.update, self.check_internal_certificate):
             self.attempt(step, failures)

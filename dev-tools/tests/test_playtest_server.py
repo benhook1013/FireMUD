@@ -482,6 +482,31 @@ class Tick(unittest.TestCase):
             self.new_server().tick()
         self.assertEqual(["firemud-playtest-20270114T080000Z.tar.age"], [path.name for path in self.server.backups.iterdir()])
 
+    def test_finished_backups_are_sent_whatever_else_is_wrong(self):
+        self.clock += 25 * 3600
+        for number, state in enumerate(({}, {"starting": "game"}, {"blocked": "needs-a-person"})):
+            with self.subTest(state=state):
+                name = f"firemud-playtest-2026010{number + 1}T000000Z.tar.age"
+                (self.server.backups / name).write_text("sealed", encoding="utf-8")
+                self.server.save(**state)
+                self.broken = self.start
+                with mock.patch.object(playtest.shutil, "disk_usage", return_value=mock.Mock(free=0)), \
+                        self.assertRaisesRegex(playtest.Stopped, "disk space|systemctl failed|for a person"):
+                    self.server.tick()
+                self.assertIn(name, self.remote)
+        self.assertNotIn(self.stop, self.calls)
+
+        # Both reasons are told when both go wrong.
+        self.server.save(blocked=None, starting=None)
+        (self.server.backups / "firemud-playtest-20260104T000000Z.tar.age").touch()
+        self.upload_works = False
+        with mock.patch.object(playtest.shutil, "disk_usage", return_value=mock.Mock(free=0)), \
+                self.assertRaisesRegex(playtest.Stopped, "rclone failed.*disk space"):
+            self.server.tick()
+        self.server.save(blocked="needs-a-person")
+        with self.assertRaisesRegex(playtest.Stopped, "rclone failed.*for a person"):
+            self.server.tick()
+
     def test_a_failed_backup_opens_the_game_and_waits_an_hour(self):
         self.clock += 25 * 3600
         self.codes["backup"] = 1

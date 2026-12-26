@@ -34,7 +34,7 @@ If browsers are refused for more than a minute while Telnet works, run `systemct
 
 ## Backups
 
-One a day, encrypted for a key that this server doesn't have. The newest 14 stay in their own OneDrive folder and the newest 7 on the server, also while OneDrive can't be reached. A backup contains the game's private keys and passwords. It can be put back only into the same cluster. The installed version stays, and may be newer than the one in the `release.json` beside the backup if it only added migrations.
+One a day, encrypted for a key that this server doesn't have. The newest 14 stay in their own OneDrive folder and the newest 7 on the server, also while OneDrive can't be reached. Whatever is still waiting is uploaded at the next run that can reach it, also while updates wait for a person or no new backup can be made. A backup contains the game's private keys and passwords. It can be put back only into the same cluster. The installed version stays, and may be newer than the one in the `release.json` beside the backup if it only added migrations.
 
 **These backups undo damage to the world. They don't replace a lost server:** the world is tied to its exact cluster, so without the cluster or `/var/lib/firemud-playtest/world` no backup can bring it back. Only a copy of the whole disk would cover that, and this server has none.
 
