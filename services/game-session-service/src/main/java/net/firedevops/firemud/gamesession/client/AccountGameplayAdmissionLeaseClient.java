@@ -6,6 +6,7 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.io.IOException;
 import java.math.BigInteger;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -16,6 +17,7 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.AcquireRequest;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.CommittedCapacityRequest;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.LineageCheck;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OperationEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalFinalAdmissionConfirmation;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalFinalAdmissionConfirmationRequest;
@@ -43,6 +45,7 @@ public final class AccountGameplayAdmissionLeaseClient
   private static final long CALL_DEADLINE_SECONDS = 5L;
   // Every live gameplay use waits on this read, so it is shorter than the admission calls.
   private static final long LINEAGE_DEADLINE_SECONDS = 2L;
+  private static final long LINEAGE_CHECK_DEADLINE_SECONDS = 5L;
 
   private final String workloadNamespace;
 
@@ -380,6 +383,26 @@ public final class AccountGameplayAdmissionLeaseClient
       throw statusFailure("Account original-new lineage is not active", failure);
     } catch (IllegalArgumentException malformed) {
       throw invalidEvidence("Account returned invalid original-new lineage evidence", malformed);
+    }
+  }
+
+  /**
+   * Asks Account about many admitted lineages at once. A lineage missing from the answer is
+   * unknown; a call that fails leaves every one of them unknown.
+   */
+  public LineageCheck checkOriginalNewLineages(List<OriginalNewLineage> lineages) {
+    requireNoAmbientSql("Lineage check requires no ambient SQL");
+    var wireRequest = AccountGameplayAdmissionLeaseGrpcCodec.toLineageCheckRequest(lineages);
+    try {
+      return AccountGameplayAdmissionLeaseGrpcCodec.parseLineageCheckResponse(
+          lineages,
+          requireInitializedStub("Account lease service is not initialized")
+              .withDeadlineAfter(LINEAGE_CHECK_DEADLINE_SECONDS, TimeUnit.SECONDS)
+              .checkOriginalNewGameplayLineages(wireRequest));
+    } catch (StatusRuntimeException failure) {
+      throw statusFailure("Account lineage check is unavailable", failure);
+    } catch (IllegalArgumentException malformed) {
+      throw invalidEvidence("Account returned an invalid lineage check", malformed);
     }
   }
 

@@ -81,6 +81,26 @@ final class CanonicalGameplayRegionLeaseOwner {
   private final Duration leaseTtl;
   private final Clock clock;
   private final boolean deadlineBoundInstallation;
+  private final RegionalLeaseOwner scheduler;
+
+  /** The playable-dev scheduler owns every successor lease, including on process restart. */
+  CanonicalGameplayRegionLeaseOwner scheduledBy(RegionalLeaseOwner scheduler) {
+    return new CanonicalGameplayRegionLeaseOwner(
+        bindingInventory,
+        statusRepository,
+        redisOwner,
+        incarnationSource,
+        placementSource,
+        runtimeIdentity,
+        leaseTtl,
+        clock,
+        deadlineBoundInstallation,
+        Objects.requireNonNull(scheduler));
+  }
+
+  RegionalLeaseOwner scheduler() {
+    return scheduler;
+  }
 
   CanonicalGameplayRegionLeaseOwner(
       CanonicalGameplayBindingInventoryRepository bindingInventory,
@@ -135,6 +155,31 @@ final class CanonicalGameplayRegionLeaseOwner {
       Duration leaseTtl,
       Clock clock,
       boolean deadlineBoundInstallation) {
+    this(
+        bindingInventory,
+        statusRepository,
+        redisOwner,
+        incarnationSource,
+        placementSource,
+        runtimeIdentity,
+        leaseTtl,
+        clock,
+        deadlineBoundInstallation,
+        null);
+  }
+
+  private CanonicalGameplayRegionLeaseOwner(
+      CanonicalGameplayBindingInventoryRepository bindingInventory,
+      CanonicalGameplayRegionRuntimeStatusRepository statusRepository,
+      CanonicalGameplayRegionLeaseRedisOwner redisOwner,
+      CanonicalGameplayRegionIncarnationSource incarnationSource,
+      PlacementSource placementSource,
+      RuntimeIdentity runtimeIdentity,
+      Duration leaseTtl,
+      Clock clock,
+      boolean deadlineBoundInstallation,
+      RegionalLeaseOwner scheduler) {
+    this.scheduler = scheduler;
     this.deadlineBoundInstallation = deadlineBoundInstallation;
     this.bindingInventory = Objects.requireNonNull(bindingInventory, "bindingInventory");
     this.statusRepository = Objects.requireNonNull(statusRepository, "statusRepository");
@@ -563,8 +608,12 @@ final class CanonicalGameplayRegionLeaseOwner {
                     repository -> repository.find(source))
                 .orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
         requireCurrentSuccessorOwnerStatus(source, prior, currentPredecessor);
-        // A fresh-token acquire establishes scoped lease absence and refuses all live grants.
-        grant = handoffRedisOwner.acquire(source, expectedRegionEpoch, leaseTtl, runtimeIdentity);
+        // For scheduled regions the scheduler already won the fresh-token acquisition.
+        // Never acquire behind its back, including while it is settling an open batch.
+        grant =
+            scheduler == null
+                ? handoffRedisOwner.acquire(source, expectedRegionEpoch, leaseTtl, runtimeIdentity)
+                : awaitScheduledGrant(source, expectedRegionEpoch, handoffDeadline);
         pending =
             new PendingTransfer(
                 this,
@@ -666,6 +715,9 @@ final class CanonicalGameplayRegionLeaseOwner {
           transferFreshness = handoffDeadline.withLimit(verified.freshness());
           reusedStatus = verified.status();
           handoffRedisOwner.renew(grant, leaseTtl, clock, transferFreshness);
+        } else if (pending != null && scheduler != null) {
+          if (!scheduler.isActive(grant)) throw unavailable();
+          handoffRedisOwner.renewForTransfer(grant, leaseTtl);
         } else {
           handoffRedisOwner.renew(grant, leaseTtl);
         }
@@ -737,6 +789,7 @@ final class CanonicalGameplayRegionLeaseOwner {
                             handoffPreparation,
                             provisionalSource));
       }
+      if (pending != null && scheduler != null && !scheduler.isActive(grant)) throw unavailable();
       // A terminal (committed or aborted) source is topology only and carries no provisional
       // evidence into the installation.
       return verifyInstallation(
@@ -773,6 +826,26 @@ final class CanonicalGameplayRegionLeaseOwner {
       if (pending == null) throw failure;
       throw new TransferCompletionUnconfirmed(pending, failure);
     }
+  }
+
+  private CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant awaitScheduledGrant(
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source,
+      long epoch,
+      OperationDeadline limit) {
+    long start = System.nanoTime();
+    while (!limit.isExpiredIncludingWallCutoff(clock) && !Context.current().isCancelled()) {
+      var grant = scheduler.forTransfer(source, epoch, runtimeIdentity);
+      if (grant.isPresent()) return grant.orElseThrow();
+      if (System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(200)
+          || limit.remainingNanos() <= TimeUnit.MILLISECONDS.toNanos(10)) break;
+      try {
+        Thread.sleep(10);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw unavailable();
+      }
+    }
+    throw unavailable();
   }
 
   private PendingTransfer refreshPendingPredecessor(
@@ -855,6 +928,7 @@ final class CanonicalGameplayRegionLeaseOwner {
 
   private Installation resumePendingTransfer(
       PendingTransfer pending, long absoluteDeadlineMillis, boolean frozenOnly) {
+    if (scheduler != null && !scheduler.isActive(pending.grant())) throw unavailable();
     var deadline = OperationDeadline.start(clock, absoluteDeadlineMillis);
     if (Context.current().isCancelled() || deadline.isExpired()) throw unavailable();
     CanonicalGameplayRegionLeaseRedisOwner handoffRedisOwner =
@@ -1024,7 +1098,12 @@ final class CanonicalGameplayRegionLeaseOwner {
       var installDeadline = renewedInstallationDeadline(deadline);
       verificationDeadline = installDeadline;
       var installRedisOwner = redisOwner.forHandoffDeadline(clock, installDeadline);
-      installRedisOwner.renew(grant, leaseTtl);
+      if (scheduler == null) {
+        installRedisOwner.renew(grant, leaseTtl);
+      } else {
+        if (!scheduler.isActive(grant)) throw unavailable();
+        installRedisOwner.renewForTransfer(grant, leaseTtl);
+      }
       requireSameSource(
           pending.source(),
           resolveCurrentInstallationSource(
@@ -1505,11 +1584,6 @@ final class CanonicalGameplayRegionLeaseOwner {
     return redisOwner.isCurrent(pending.grant());
   }
 
-  /** Leaves two further attempts before a grant can lapse after one failed renewal. */
-  Duration regionGrantRenewalInterval() {
-    return leaseTtl.dividedBy(3);
-  }
-
   /**
    * Revalidates the same SQL source, World assignment and acquired lease before any later bridge.
    */
@@ -1551,17 +1625,19 @@ final class CanonicalGameplayRegionLeaseOwner {
   }
 
   /**
-   * The movement view of this owner's own live grant, available only after the given transition in
-   * this region, usually the installation's own, has committed. It is the same grant and fence:
-   * nothing is acquired, renewed or transferred, and the ledger proves World, SQL and Redis
-   * currentness again on every use.
+   * The movement view of this owner's own live grant, available only after the installation's
+   * original transition has committed. It is the same grant and fence: nothing is acquired, renewed
+   * or transferred, and the ledger proves World, SQL and Redis currentness again on every use.
    */
-  private Installation servingInstallation(Installation installation, UUID committed) {
+  private Installation servingInstallation(Installation installation) {
     requireNoAmbientTransaction();
     var source = installation.source;
     if (source.runOwnedFixture()) throw unavailable();
     if (installation.evidence == null) return installation;
-    if (bindingInventory.readRegionTransferOriginal(committed, null).committedSource() == null) {
+    if (bindingInventory
+            .readRegionTransferOriginal(installation.transitionId, null)
+            .committedSource()
+        == null) {
       throw unavailable();
     }
     var current =
@@ -1728,6 +1804,12 @@ final class CanonicalGameplayRegionLeaseOwner {
         status.ownerInstanceId());
   }
 
+  private boolean boundedBridge() {
+    // A grant shared with the scheduler can change hands during PLAY. Every bridge proof
+    // needs an operation deadline even when the Redis client opens a connection per check.
+    return scheduler != null || redisOwner.requiresHeldTransport();
+  }
+
   BridgeContext currentBridgeContext(Installation installation) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(installation, "installation");
@@ -1763,7 +1845,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       requireLiveTransferFreshness(transferFreshness);
     }
     OperationDeadline bridgeDeadline =
-        transferFreshness == null && redisOwner.requiresHeldTransport()
+        transferFreshness == null && boundedBridge()
             ? OperationDeadline.start(clock, Long.MAX_VALUE)
                 .withElapsedLimit(
                     Duration.ofMillis(
@@ -1895,7 +1977,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     Objects.requireNonNull(reference, "runtimeReference");
     if (!installation.owner.equals(this) || installation.evidence == null) throw unavailable();
 
-    if (deadline == null) {
+    if (deadline == null && scheduler == null) {
       var proof =
           readOriginalNewFinalBindingProof(
               installation, finalAdmissionSource, reference, null, redisOwner);
@@ -1906,7 +1988,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     }
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
         clock,
-        deadline,
+        deadline == null ? OperationDeadline.start(clock, Long.MAX_VALUE) : deadline,
         budget -> {
           var proof =
               redisOwner.onOneConnection(
@@ -2275,7 +2357,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     if (deadline != null) {
       return redisOwner.forHandoffDeadline(clock, deadline);
     }
-    if (redisOwner.requiresHeldTransport()) throw unavailable();
+    if (boundedBridge()) throw unavailable();
     return redisOwner;
   }
 
@@ -2298,8 +2380,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayRuntimeActorReference reference,
       String preparedWorldSourceDigest) {
     BridgeContext context = currentBridgeContext(installation);
-    var freshness =
-        redisOwner.requiresHeldTransport() ? context.grantDeadline() : context.transferFreshness();
+    var freshness = boundedBridge() ? context.grantDeadline() : context.transferFreshness();
     requireLiveTransferFreshness(freshness);
     var currentWorld =
         resolveExactBridgeSource(
@@ -2957,15 +3038,7 @@ final class CanonicalGameplayRegionLeaseOwner {
 
     /** See {@link CanonicalGameplayRegionLeaseOwner#servingInstallation}. */
     Installation serving() {
-      return serving(transitionId);
-    }
-
-    /**
-     * The same view on the evidence of another committed admission in this region. Ending that
-     * admission's move must not wait for the player who was installed last to commit.
-     */
-    Installation serving(UUID committedTransitionId) {
-      return owner.servingInstallation(this, committedTransitionId);
+      return owner.servingInstallation(this);
     }
 
     /**

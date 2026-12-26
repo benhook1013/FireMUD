@@ -20,6 +20,20 @@ The fail-closed outage classification and bounded active-gameplay contract remai
 - Human review disposition: Revised
 - Review source: `JWT-03`
 
+## Revision of 26 December 2026
+
+The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions). The batched check and the time limit run in the default-off first walk; the notice is not built yet. Where this section differs from the text below, it applies.
+
+**Unchanged:** the error results, every fail-closed operation, no per-command authority lookup, the separate check of coordination health, and the limit of 60 seconds.
+
+**Changed, for sessions that are already connected:**
+
+- Account's answer to the check in [ADR 0030](./adr-0030-risk-based-active-session-revocation.md) is the renewal. Account emits no renewed or revoked lease events for a binding, and Game Session stores no lease checkpoint for it.
+- Game Session counts the time limit itself, on its own steady clock, from the moment it sent the question. That moment is before Account read anything, so a slow answer only shortens the time, and Account and Game Session need no shared clock for it. This replaces "Clock Basis And Deadline Comparison" for connected sessions.
+- Only a new confirmation from Account extends the limit. Commands, retries, socket activity and heartbeats do not.
+- If Account cannot be reached, a session may continue until that limit and then ends. The limit leaves enough of the 60 seconds to close the connection.
+- A gap or failure in the notice stream does not end a session by itself. It starts a check, and the limit still applies.
+
 ## Context
 
 Protected Browser, player-bootstrap, and private control-plane JWTs depend on Account-owned issued-token and auth-generation state in Coordination Redis. The same Redis role also carries gameplay session, queue, lease, and tick coordination. “Redis unavailable” can therefore mean either that token authority alone cannot be reached while gameplay coordination still works, or that the full coordination plane is unavailable.

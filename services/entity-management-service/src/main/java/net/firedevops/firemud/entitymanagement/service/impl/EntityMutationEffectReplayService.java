@@ -9,7 +9,6 @@ import java.util.Optional;
 import java.util.function.Supplier;
 import net.firedevops.firemud.entitymanagement.entity.EntityMutationEffect;
 import net.firedevops.firemud.entitymanagement.repository.EntityMutationEffectRepository;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -24,7 +23,6 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class EntityMutationEffectReplayService {
   private static final String METRIC_NAME = "entitymanagement.mutation.effect.execution";
-  private static final String STATUS_IN_PROGRESS = "IN_PROGRESS";
   private static final String STATUS_APPLIED = "APPLIED";
 
   private final EntityMutationEffectRepository repository;
@@ -41,6 +39,7 @@ public class EntityMutationEffectReplayService {
       Long tenantId,
       String effectId,
       String operationName,
+      String requestDigest,
       Supplier<T> mutation,
       ResponseParser<T> parser) {
     if (!StringUtils.hasText(effectId)) {
@@ -49,65 +48,39 @@ public class EntityMutationEffectReplayService {
     }
     String normalizedEffectId = effectId.trim();
     String normalizedOperationName = operationName.trim();
-    Optional<EntityMutationEffect> existing =
-        repository.findByTenantIdAndEffectId(tenantId, normalizedEffectId);
-    if (existing.isPresent()) {
-      return replay(existing.orElseThrow(), normalizedOperationName, parser);
-    }
-    if (!createInProgressMarker(tenantId, normalizedEffectId, normalizedOperationName)) {
-      EntityMutationEffect raced =
+    Optional<EntityMutationEffect> claim =
+        repository.tryClaim(tenantId, normalizedEffectId, normalizedOperationName, requestDigest);
+    if (claim.isEmpty()) {
+      // At PostgreSQL READ COMMITTED the insert waits for a competing claim to commit or
+      // roll back. A separate statement takes a fresh snapshot of the committed response.
+      EntityMutationEffect existing =
           repository
               .findByTenantIdAndEffectId(tenantId, normalizedEffectId)
               .orElseThrow(() ->
                   new ResponseStatusException(
                       HttpStatus.CONFLICT, "Mutation effect is already being applied"));
-      return replay(raced, normalizedOperationName, parser);
+      return replay(existing, normalizedOperationName, requestDigest, parser);
     }
-    return executeFirstApplication(tenantId, normalizedEffectId, normalizedOperationName, mutation);
-  }
-
-  private boolean createInProgressMarker(Long tenantId, String effectId, String operationName) {
-    EntityMutationEffect effect = new EntityMutationEffect();
-    effect.setTenantId(tenantId);
-    effect.setEffectId(effectId);
-    effect.setOperationName(operationName);
-    effect.setStatus(STATUS_IN_PROGRESS);
-    try {
-      repository.saveAndFlush(effect);
-      return true;
-    } catch (DataIntegrityViolationException ex) {
-      return false;
-    }
-  }
-
-  private <T extends MessageLite> T executeFirstApplication(
-      Long tenantId, String effectId, String operationName, Supplier<T> mutation) {
-    EntityMutationEffect effect =
-        repository
-            .findByTenantIdAndEffectId(tenantId, effectId)
-            .orElseThrow(() ->
-                new ResponseStatusException(
-                    HttpStatus.CONFLICT, "Mutation effect marker was not created"));
+    EntityMutationEffect effect = claim.orElseThrow();
     T response = mutation.get();
     effect.setStatus(STATUS_APPLIED);
     effect.setResponseType(response.getClass().getName());
     effect.setResponsePayload(response.toByteArray());
     effect.setCompletedAt(Instant.now());
-    repository.save(effect);
-    record(operationName, STATUS_APPLIED);
+    repository.complete(effect);
+    record(normalizedOperationName, STATUS_APPLIED);
     return response;
   }
 
   private <T extends MessageLite> T replay(
-      EntityMutationEffect existing, String operationName, ResponseParser<T> parser) {
-    return replayAlreadySerialized(existing, operationName, parser);
-  }
-
-  private <T extends MessageLite> T replayAlreadySerialized(
-      EntityMutationEffect existing, String operationName, ResponseParser<T> parser) {
-    if (!operationName.equals(existing.getOperationName())) {
+      EntityMutationEffect existing,
+      String operationName,
+      String requestDigest,
+      ResponseParser<T> parser) {
+    if (!operationName.equals(existing.getOperationName())
+        || !requestDigest.equals(existing.getRequestDigest())) {
       record(operationName, "REJECTED");
-      throw new IllegalArgumentException("Effect id was already used for another operation");
+      throw new IllegalArgumentException("Effect id was already used for a different mutation");
     }
     if (!STATUS_APPLIED.equals(existing.getStatus()) || existing.getResponsePayload() == null) {
       record(operationName, "IN_PROGRESS");

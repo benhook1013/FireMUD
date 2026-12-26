@@ -5,3 +5,9 @@ spring:
   flyway:
     postgresql:
       transactional-lock: false
+firemud:
+  redis:
+    coord:
+      host: redis-coord.invalid
+    cache:
+      host: redis-cache.invalid

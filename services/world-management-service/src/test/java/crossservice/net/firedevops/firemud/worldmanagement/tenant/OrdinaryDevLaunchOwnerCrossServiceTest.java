@@ -519,6 +519,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           assertThat(cluster.assign(order, first.accountId())).isEqualTo(ASSIGNED);
           assertThat(player.type("PLAY " + world)).startsWith("OK");
           assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
+          assertThat(player.type("MOVE NORTH")).startsWith("ERROR").contains("MOVE_NOT_APPLIED");
+          assertThat(player.type("LOOK")).contains(FIRST_ROOM);
           assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
           assertThat(player.type("LOOK")).contains(SECOND_ROOM);
           assertThat(cluster.numericTickInstances()).isZero();
@@ -569,6 +571,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             assertThat(player.type("LOGIN")).startsWith("OK");
             assertThat(player.type("PLAY " + world)).startsWith("OK");
             assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
+            assertThat(player.type("MOVE NORTH")).startsWith("ERROR").contains("MOVE_NOT_APPLIED");
+            assertThat(player.type("LOOK")).contains(FIRST_ROOM);
             assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
             assertThat(player.type("LOOK")).contains(SECOND_ROOM);
             assertThat(player.type("LOGOUT")).startsWith("OK");

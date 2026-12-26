@@ -7,6 +7,7 @@ import java.time.Duration;
 import lombok.RequiredArgsConstructor;
 import net.firedevops.firemud.automationscripting.config.ScriptTenantBudgetProperties;
 import net.firedevops.firemud.automationscripting.service.redis.AutomationRedisKeys;
+import net.firedevops.firemud.common.redis.CacheRedis;
 import net.firedevops.firemud.common.redis.RedisAtomicOperations;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Service;
@@ -24,7 +25,7 @@ public class ScriptTenantBudgetServiceImpl implements ScriptTenantBudgetService 
   private static final String TIER_NORMAL = "normal";
   private static final Duration WINDOW = Duration.ofMinutes(1);
 
-  private final RedisTemplate<String, Object> redisTemplate;
+  @CacheRedis private final RedisTemplate<String, Object> redisTemplate;
   private final MeterRegistry meterRegistry;
   private final ScriptTenantBudgetProperties properties;
 

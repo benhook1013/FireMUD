@@ -40,6 +40,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
@@ -66,6 +67,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountGameplayDele
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeCryptography;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeKeyring;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.LineageCheck;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
@@ -957,6 +959,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       // Issued but not yet confirmed: there is no admitted lineage to report ACTIVE.
       assertLineageRefused(
           session.client, lineage(session.genesis()), Status.Code.FAILED_PRECONDITION);
+      assertChecked(session, lineage(session.genesis()), false);
 
       assertConfirmed(session.complete(), session.genesis());
       OriginalNewLineage lineage = session.gs.lastLineage();
@@ -966,6 +969,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       String durable = session.durableImage();
       session.client.requireActiveOriginalNewLineage(lineage);
       session.client.requireActiveOriginalNewLineage(lineage);
+      assertChecked(session, lineage, true);
       assertThat(session.durableImage()).isEqualTo(durable);
 
       UUID id = lineage.lineageId();
@@ -988,6 +992,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               new OriginalNewLineage(
                   id, lease, leaseFence, leaseSha, token, generation, fence + 1))) {
         assertLineageRefused(session.client, wrong, Status.Code.FAILED_PRECONDITION);
+        assertChecked(session, wrong, false);
       }
       try (var wrongPeer = session.leaseClient("account-client")) {
         assertLineageRefused(wrongPeer, lineage, Status.Code.PERMISSION_DENIED);
@@ -996,6 +1001,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
       session.revokeLineage();
       assertLineageRefused(session.client, lineage, Status.Code.FAILED_PRECONDITION);
+      assertChecked(session, lineage, false);
       // Game Session's own state cannot show the revocation: its session bytes are unchanged.
       assertThat(MessageDigest.isEqual(session.gs.physicalSession(), retained)).isTrue();
     }
@@ -1011,6 +1017,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       byte[] retained = session.gs.physicalSession();
       AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.advanceAccountAuthority(
           session.account);
+      // The exact read may not be able to tell; the generation that moved can.
+      assertChecked(session, lineage, false);
       assertThatThrownBy(() -> session.client.requireActiveOriginalNewLineage(lineage))
           .isInstanceOf(IllegalStateException.class)
           .satisfies(failure ->
@@ -1044,8 +1052,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
       session.restartAccount(Clock.fixed(tokenExpiry.minusSeconds(1), ZoneOffset.UTC));
       session.client.requireActiveOriginalNewLineage(lineage);
+      assertChecked(session, lineage, true);
       session.restartAccount(Clock.fixed(tokenExpiry, ZoneOffset.UTC));
       assertLineageRefused(session.client, lineage, Status.Code.FAILED_PRECONDITION);
+      assertChecked(session, lineage, false);
     }
   }
 
@@ -1059,6 +1069,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         holder.setAutoCommit(false);
         var locked = DSL.using(holder, SQLDialect.POSTGRES);
         locked.fetch("SELECT account_uuid FROM accounts FOR UPDATE");
+        // The batched check takes no lock, so a busy account never holds up the others.
+        assertChecked(session, lineage, true);
         int blocker = locked.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
         assertThatThrownBy(() -> session.client.requireActiveOriginalNewLineage(lineage))
             .isInstanceOf(IllegalStateException.class);
@@ -1078,6 +1090,41 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       }
       session.client.requireActiveOriginalNewLineage(lineage);
     }
+  }
+
+  @Test
+  void lineageCheckLeavesOutWhatNeitherReadCanDecide() throws Exception {
+    try (Session session = session()) {
+      assertConfirmed(session.complete(), session.genesis());
+      OriginalNewLineage lineage = session.gs.lastLineage();
+      // A position with no event behind it: neither ACTIVE nor ENDED is proven.
+      moveMembershipPosition(session, 1L);
+      assertThat(session.client.checkOriginalNewLineages(List.of(lineage)))
+          .isEqualTo(new LineageCheck(Set.of(), Set.of()));
+      moveMembershipPosition(session, -1L);
+      assertChecked(session, lineage, true);
+    }
+  }
+
+  /** Account's own guards refuse this, so they are off for this one write. */
+  private static void moveMembershipPosition(Session session, long by) throws SQLException {
+    try (var connection = session.account.dataSource.getConnection()) {
+      var sql = DSL.using(connection, SQLDialect.POSTGRES);
+      sql.execute("SET session_replication_role = replica");
+      assertThat(
+              sql.execute(
+                  "UPDATE account_authority_outbox_streams SET last_sequence = last_sequence + ?"
+                      + " WHERE outbox_stream_key LIKE '%:membership/%'",
+                  by))
+          .isPositive();
+      sql.execute("SET session_replication_role = DEFAULT");
+    }
+  }
+
+  private static void assertChecked(Session session, OriginalNewLineage lineage, boolean active) {
+    var check = session.client.checkOriginalNewLineages(List.of(lineage));
+    assertThat(check.active().contains(lineage)).isEqualTo(active);
+    assertThat(check.ended().contains(lineage)).isEqualTo(!active);
   }
 
   private static OriginalNewLineage lineage(Genesis genesis) {
@@ -1161,6 +1208,25 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               session.dsl.fetchCount(
                   org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
           .isOne();
+    }
+  }
+
+  @Test
+  void returningPlayUsesTheGrantTheSchedulerAlreadyAcquiredAfterRestart() throws Exception {
+    try (Session session = new Session(CLOCK, 2, 4, true)) {
+      var first = session.complete();
+      session.restartCapacityServerWithRetirement();
+      session.gs.teardown(session.accountRetirement(), CLOCK, true).end(first.transitionId());
+      assertThat(session.gs.servingIndexImage()).isEmpty();
+
+      session.gs.withSchedulerFirstAfterRestart(() -> {
+        var next = session.gs.prepareReturningAdmission("after-restart");
+        assertThat(next.candidate().characterId()).isEqualTo(session.gs.candidate().characterId());
+        assertThat(next.candidate().sessionId()).isNotEqualTo(session.gs.candidate().sessionId());
+        var returned = completeSecond(session, next, session.prepareSecondCapacityRequest(next));
+        assertPhysicalSession(next.physicalSession(), returned);
+        return null;
+      });
     }
   }
 

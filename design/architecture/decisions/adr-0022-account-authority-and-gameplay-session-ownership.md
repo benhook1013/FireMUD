@@ -20,6 +20,16 @@ The authority split and admission path are substantially present, but complete i
 - Human review disposition: Accepted
 - Review source: `AUTH-03`
 
+## Revision of 26 December 2026
+
+The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.
+
+- A notice from Account that something changed is a trigger, not a delivery of authority evidence. It names the changed stream and sequence and makes Game Session ask Account at once. It need not carry or resolve the authority tuple, fence or checkpoint set.
+- Account's answer decides. Game Session therefore needs no local issuer-generation projection for connected sessions, and no stored sequence or duplicate evidence for them.
+- Account remains the only authority for account, tenant and membership state, and Game Session for gameplay bindings.
+
+[ADR 0030](./adr-0030-risk-based-active-session-revocation.md) holds the resulting rule.
+
 ## Context
 
 FireMUD needs one unambiguous authority for durable account security state while allowing Game Session to own the short-lived gameplay state it alone can interpret. Gateway must protect the edge without becoming a second account, membership, or gameplay-policy authority.

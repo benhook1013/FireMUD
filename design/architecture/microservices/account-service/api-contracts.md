@@ -373,7 +373,7 @@ For an already COMMITTED Game Session replay, `ConfirmOriginalNewGameplayAdmissi
 
 ### Current lineage of a confirmed original admission
 
-`ReadActiveOriginalNewGameplayLineage` tells Game Session whether one confirmed original lineage is ACTIVE now. Game Session asks before every ordinary live use of an admission, because its own retained session and binding state cannot show an Account revocation. Success reflects Account state at the time of the read. It confirms, renews, repairs and admits nothing, and it must not be cached.
+`ReadActiveOriginalNewGameplayLineage` tells Game Session whether one confirmed original lineage is ACTIVE now. Game Session asks when a player enters the game and when it rechecks admitted players in the background, because its own retained session and binding state cannot show an Account revocation. It does not ask on routine commands: [post-admission checks](../../system-architecture-authentication.md#in-band-play-admission-boundary) use the admitted binding, and pushed revocations and the bounded recheck decide whether it stays usable. Success reflects Account state at the time of the read. It confirms, renews, repairs and admits nothing.
 
 The caller is the exact same-namespace Game Session workload certificate, which must also be the workload that obtained the lineage. The request carries no LOGIN JWT, because the initial LOGIN may expire before the admitted session does. It carries only the lineage UUID, original lease UUID, fence and evidence digest, token digest, token generation and issuance fence. These select and are compared with Account's own confirmed issuance row; they are not authority.
 
@@ -385,7 +385,18 @@ Account answers ACTIVE only when all of the following hold:
 - the durable token-identity fence is ACTIVE
 - Coordination Redis holds the exact ACTIVE registry record
 
-A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds and refuses the live use on any failure; each of Account's SQL statements for the read stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
+A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds, and any failure refuses the entry or fails the recheck; each of Account's SQL statements for the read stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
+
+### Background recheck of admitted lineages
+
+`CheckOriginalNewGameplayLineages` answers up to 500 of those lineages in one call, for the same caller. Game Session uses it for the [periodic recheck](../../system-architecture-session-behavior.md) of the players it serves, so routine commands never wait for Account. Each lineage is answered ACTIVE, ENDED, or not at all; one that is left out is unknown and must not be treated as either.
+
+Every admission keeps the authority generations and the event positions it was granted on. Generations only rise, and every authority change appends an event in the same transaction. One lock-free SQL statement therefore decides almost every lineage:
+
+- ACTIVE when its token fence is ACTIVE, no account-wide security change is waiting, and its issuance fence, all four generations (issuer, account, tenant, membership) and all four event positions are where they were
+- ENDED when a generation or the issuance fence has moved on, its token was revoked, an account security change is waiting, its time is over, or it is not the exact confirmed lineage
+
+A lineage that is neither, because an event was appended without a new generation, gets the exact single read above while the caller still waits. The recheck reads Account's own records and not the Coordination Redis registry: a revocation is recorded in SQL first, and a lost registry record proves nothing about authority.
 
 ### Operator Authorization References
 
@@ -452,7 +463,7 @@ Implemented Account-valued REST selectors and response fields use canonical Acco
 | `POST` | `/auth/request-email-verification` | Send an account-scoped verification email selected by normalized email with a neutral known/unknown response; the public route accepts no numeric account selector |
 | `POST` | `/auth/verify-email` | **Current public route.** Verify an account-scoped email token without a bearer JWT. Configured mail links target the non-mutating `/verify-email#token=…` browser landing; explicit user submission invokes this POST. Deployed delivery and browser completion remain unproved. See [Runtime and Data](./runtime-and-data.md#email-and-notification-design). |
 | `POST` | `/auth/recover-username` | Send an account-scoped username reminder by normalized email with a neutral known/unknown response |
-| `POST` | `/accounts` | Create a global Account identity and platform-scoped audit outbox row; tenant membership and profile creation are separate operations. Legacy tenant input is not registration authority. |
+| `POST` | `/accounts` | Create a global Account identity and platform-scoped audit outbox row; tenant membership and profile creation are separate operations. Legacy tenant input is not registration authority. Answers 403 where [public registration](./configuration.md#public-registration) is closed. |
 | `GET` | `/accounts/{accountId}/login-auth-modes` | Read primary login modes for the selected global Account; the current account selector is a canonical lowercase non-nil Account UUID. |
 | `PUT` | `/accounts/{accountId}/login-auth-modes` | **Current route returns `501 NOT_IMPLEMENTED`.** The selector is a canonical lowercase non-nil Account UUID and request validation remains active; no factor mutation is performed. |
 | `GET` | `/accounts/{accountId}/export` | **Current legacy route.** Uses a canonical lowercase non-nil Account UUID selector and returns an Account/profile-local export; it does not satisfy ADR 0050. |
@@ -643,10 +654,12 @@ The isolated `POST /billing/hosting/webhook` adapter requires actual HTTPS, one 
 The `/auth/login` REST endpoint and the gRPC `Authenticate` method currently expose structured `shared.v1.ErrorDetail` responses for the authentication failure cases below. Those codes remain Account-local expected credential-decision semantics where the service produces its declared result; the [gRPC owner contract](../../system-architecture-grpc.md#outcome-and-transport-classification) governs failures that prevent producing that result. The current gRPC blanket response shape is implementation drift pending exact classification and proof, and this document does not decide per-RPC status mappings:
 
 - `AUTH_INVALID_CREDENTIALS` - wrong username or unsupported/invalid login secret
-- `AUTH_RETRY_LATER` - a graduated credential-abuse throttle rejected the attempt; bounded retry metadata is supplied without confirming account existence
+- `AUTH_RETRY_LATER` - a graduated credential-abuse throttle rejected the attempt, or too many password checks are already running; bounded retry metadata is supplied without confirming account existence
 - `AUTH_ACCOUNT_LOCKED` - an active durable Account security lock denies authentication; its public outcome is disclosed only after sufficient identity proof or through the recovery path. The lock may be entered from verified or high-confidence compromise evidence, explicit Account security policy, or audited operator action; arbitrary failed attempts must not use this as an account-existence oracle
 - `AUTH_ABUSE_CONTROL_UNAVAILABLE` - shared credential-abuse enforcement is unavailable, so new player-facing authentication fails closed and may be retried
 - `AUTH_UNAVAILABLE` - the required authentication authority is unreachable or times out before authentication can complete; reachable stale, regressed, malformed, or mismatched authority evidence is a denial/revocation, not an availability result
+
+On `/auth/login` and `/auth/player-bootstrap`, `AUTH_RETRY_LATER` is HTTP 429 and `AUTH_ABUSE_CONTROL_UNAVAILABLE` is HTTP 503. They carry no retry time yet.
 
 The Game Session Service translates Account application errors into the text-protocol namespace: `AUTH_INVALID_CREDENTIALS`, `AUTH_RETRY_LATER`, `AUTH_ACCOUNT_LOCKED`, `AUTH_ABUSE_CONTROL_UNAVAILABLE`, and `AUTH_UNAVAILABLE` become `ERROR INVALID_CREDENTIALS`, `ERROR RETRY_LATER`, `ERROR ACCOUNT_LOCKED`, `ERROR ABUSE_CONTROL_UNAVAILABLE`, and `ERROR AUTH_UNAVAILABLE` respectively. Telnet and WebSocket clients therefore receive stable protocol codes without collapsing distinct retry throttling, abuse-control outage, account-state, and general availability failures.
 

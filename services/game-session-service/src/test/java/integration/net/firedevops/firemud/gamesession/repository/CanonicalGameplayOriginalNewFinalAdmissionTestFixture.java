@@ -245,6 +245,18 @@ final class CanonicalGameplayOriginalNewFinalAdmissionTestFixture implements Aut
         hash(handle));
   }
 
+  AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage lineage() throws Exception {
+    var proof = selector();
+    return new AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage(
+        credential.lineageId(),
+        proof.originalLeaseId(),
+        proof.originalLeaseFence(),
+        proof.originalLeaseEvidenceSha256(),
+        proof.tokenSha256(),
+        proof.tokenGeneration(),
+        proof.issuanceFence());
+  }
+
   Selector wrongTokenSelector() throws Exception {
     var original = selector();
     String wrongHash =

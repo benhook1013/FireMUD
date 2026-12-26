@@ -64,9 +64,11 @@ local measuredBefore = redis.call('MEMORY', 'USAGE', KEYS[1])
 local size = redis.pcall('STRLEN', KEYS[1])
 if type(size) ~= 'number' or size > 173 then return unavailable() end
 local old = redis.call('GET', KEYS[1])
--- A skewed caller cannot create an early future window or revive an old missing window.
--- Existing failure accounting may consume its original retained window without extending it.
-if (not old or op ~= 'FAIL') and windowNumber ~= math.floor(serverNow / windowMillis) then return unavailable() end
+-- A read belongs to the current window. A failure may be the first counter of the window its attempt
+-- was admitted in, even just after that window ended, but never of a future one. The pressure
+-- counter, which every admission writes, proves that the window was in use.
+local currentWindow = math.floor(serverNow / windowMillis)
+if windowNumber > currentWindow or (op == 'READ' and windowNumber ~= currentWindow) then return unavailable() end
 local count1 = 0
 local count2 = 0
 if old then
@@ -82,8 +84,9 @@ local actualKeys = redis.call('DBSIZE')
 if actualKeys > keyLimit then return unavailable() end
 if not old and (actualKeys >= keyLimit or used > memoryLimit - bucketLimit) then return unavailable() end
 if count2 ~= 0 then return unavailable() end
-if op == 'FAIL' then count1 = math.min(counterLimit, count1 + 1) end
-if old and op == 'READ' then return {'OBSERVED', count1, count2} end
+-- Only failures take room, so refused or successful attempts never fill this store.
+if op == 'READ' then return {'OBSERVED', count1, count2} end
+count1 = math.min(counterLimit, count1 + 1)
 local value = 'v1|' .. witness .. '|' .. string.format('%016.0f', count1)
     .. '|' .. string.format('%016.0f', count2)
 -- PXAT preserves the original absolute expiration, including repeated failures.

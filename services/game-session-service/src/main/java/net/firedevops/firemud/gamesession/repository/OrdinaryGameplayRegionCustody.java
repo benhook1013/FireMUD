@@ -1,39 +1,21 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import java.time.Clock;
-import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.FrozenTransferUnconfirmed;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
-/**
- * Process-scoped holder of this Game Session's private region grants. The first player's
- * installation creates the region owner; every later or returning player installs under that same
- * grant. Custody never creates a grant itself: a lost one is replaced only through the explicit
- * frozen transfer when a coordinator is supplied, and is refused otherwise.
- *
- * <p>It holds each region from its first installation until {@link #release} or {@link #close},
- * including while no player is present, because an idle lapse would need an owner transfer before
- * the next player could enter. Explicit composition only; no default registration exists.
- */
+/** Serializes PLAY for one region. Only the scheduler keeps admitted regions alive. */
 final class OrdinaryGameplayRegionCustody implements AutoCloseable {
-  private static final Logger LOG = LoggerFactory.getLogger(OrdinaryGameplayRegionCustody.class);
-
   record Region(UUID tenantId, UUID gameInstanceId, UUID regionId) {
     Region {
       Objects.requireNonNull(tenantId, "tenantId");
@@ -46,10 +28,10 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
     }
   }
 
-  /** Installation work is serialized by {@code lock}; readers and renewal use the volatiles. */
+  /** Installation work is serialized by {@code lock}; readers use the volatiles. */
   private static final class Slot {
     private final ReentrantLock lock = new ReentrantLock(true);
-    private final AtomicBoolean renewing = new AtomicBoolean();
+    private CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant handedOff;
     private volatile Installation installation;
     // The grant proved lost, compared by identity so a replacement grant is never marked.
     private volatile CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant lostGrant;
@@ -68,10 +50,6 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
   private final CanonicalGameplayRegionOwnerTransferCoordinator transfers;
   private final Clock clock;
   private final ConcurrentMap<Region, Slot> slots = new ConcurrentHashMap<>();
-  private final ScheduledExecutorService renewals;
-  // The process admits few background operations and refuses the rest at once, so regions take
-  // turns instead of losing the same race at every renewal.
-  private final Semaphore renewalTurn = new Semaphore(1, true);
   private volatile boolean closed;
 
   /**
@@ -82,22 +60,9 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
       CanonicalGameplayRegionLeaseOwner owner,
       CanonicalGameplayRegionOwnerTransferCoordinator transfers,
       Clock clock) {
-    this(owner, transfers, clock, owner.regionGrantRenewalInterval());
-  }
-
-  OrdinaryGameplayRegionCustody(
-      CanonicalGameplayRegionLeaseOwner owner,
-      CanonicalGameplayRegionOwnerTransferCoordinator transfers,
-      Clock clock,
-      Duration interval) {
     this.owner = Objects.requireNonNull(owner, "Region lease owner is required");
     this.transfers = transfers;
     this.clock = Objects.requireNonNull(clock, "Clock is required");
-    renewals =
-        Executors.newSingleThreadScheduledExecutor(
-            Thread.ofPlatform().daemon().name("ordinary-region-custody").factory());
-    renewals.scheduleWithFixedDelay(
-        this::renewHeldRegions, interval.toMillis(), interval.toMillis(), TimeUnit.MILLISECONDS);
   }
 
   /**
@@ -120,6 +85,18 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
       if (closed || slot.released) throw unavailable("closed");
       if (slot.interrupted != null) resumeInterrupted(slot, absoluteDeadlineMillis);
       var held = slot.installation;
+      if (held != null && owner.scheduler() != null) {
+        // A first PLAY can still be between provisional installation and FINAL.
+        // Once handed off, never reuse a stale installation, even on this server.
+        boolean active = owner.scheduler().isActive(held.grant);
+        if (active) {
+          slot.handedOff = held.grant;
+          slot.lostGrant = null;
+        } else if (slot.handedOff == held.grant) {
+          slot.lostGrant = held.grant;
+          return establish(slot, transitionId, worldRequest, absoluteDeadlineMillis);
+        }
+      }
       if (held == null) return establish(slot, transitionId, worldRequest, absoluteDeadlineMillis);
       try {
         var installed =
@@ -141,46 +118,37 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
     }
   }
 
-  /**
-   * Holds the region without a player, so that work an earlier process left in it can be ended. A
-   * region that this process does not hold is taken over through the explicit transfer, from the
-   * committed admission that started the work. That refuses while the earlier grant still lives.
-   */
-  Installation recover(
-      Region region,
-      UUID committedTransitionId,
-      CanonicalInitialPlayerLocationRequest worldRequest,
-      long absoluteDeadlineMillis) {
-    Objects.requireNonNull(committedTransitionId, "committedTransitionId");
-    Objects.requireNonNull(worldRequest, "worldRequest");
-    if (closed || transfers == null) throw unavailable("closed");
-    var slot = slots.computeIfAbsent(region, ignored -> new Slot());
-    lockWithin(slot, absoluteDeadlineMillis);
-    try {
-      if (closed || slot.released) throw unavailable("closed");
-      if (slot.interrupted != null) resumeInterrupted(slot, absoluteDeadlineMillis);
-      var held = slot.installation;
-      if (held != null) {
-        if (owner.isRegionGrantLive(held)) return held;
-        slot.lostGrant = held.grant;
-      }
-      return own(slot, committedTransitionId, worldRequest, absoluteDeadlineMillis);
-    } finally {
-      slot.lock.unlock();
-    }
-  }
-
-  /**
-   * The current installation for region-scoped work such as movement, or empty when this process
-   * does not hold the region. Its consumer still proves the live grant for every operation.
-   */
+  /** The latest PLAY installation. It cannot establish authority to run a regional tick. */
   Optional<Installation> serving(Region region) {
     if (closed) return Optional.empty();
     var slot = slots.get(Objects.requireNonNull(region, "region"));
     return slot == null ? Optional.empty() : slot.serving();
   }
 
-  /** Stops holding a region. Its grant then lapses by itself; no live lease is deleted. */
+  /** Called only after FINAL. Two concurrent admissions can reference the same grant. */
+  void admitted(Installation installed) {
+    var source = installed.source;
+    handoff(new Region(source.tenantId(), source.gameInstanceId(), source.regionId()), installed);
+  }
+
+  void handoff(Region region, Installation installed) {
+    var slot = slots.get(region);
+    if (closed || slot == null) throw unavailable("closed");
+    lockWithin(slot, clock.millis() + 1000);
+    try {
+      var serving = slot.serving().orElseThrow(() -> unavailable("lost"));
+      if (closed || slot.released || serving.grant != installed.grant)
+        throw unavailable("replaced");
+      var scheduler = Objects.requireNonNull(owner.scheduler());
+      if (slot.handedOff == serving.grant) return;
+      if (!scheduler.isActive(serving.grant)) serving.grant.handoffTo(scheduler);
+      slot.handedOff = serving.grant;
+    } finally {
+      slot.lock.unlock();
+    }
+  }
+
+  /** Drops only PLAY's reference. Scheduler lease lifetime is independent. */
   void release(Region region) {
     var slot = slots.get(Objects.requireNonNull(region, "region"));
     if (slot == null) return;
@@ -198,7 +166,6 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
   @Override
   public void close() {
     closed = true;
-    renewals.shutdownNow();
     slots.clear();
   }
 
@@ -207,7 +174,17 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
       UUID transitionId,
       CanonicalInitialPlayerLocationRequest worldRequest,
       long absoluteDeadlineMillis) {
-    var established = own(slot, transitionId, worldRequest, absoluteDeadlineMillis);
+    final Installation established;
+    try {
+      established =
+          owner.installForTransition(
+              null, transitionId, worldRequest, transfers, absoluteDeadlineMillis);
+    } catch (TransferCompletionUnconfirmed interrupted) {
+      // The interrupted transfer privately holds the only grant that may finish it.
+      slot.interrupted = interrupted;
+      throw interrupted;
+    }
+    slot.installation = established;
     if (established.evidence != null) return established;
     // A transfer pinned to a frozen original supplies region ownership without player evidence.
     // Bind this player under the resulting grant, which refuses unless it is still provisional.
@@ -216,23 +193,6 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
             established, transitionId, worldRequest, null, absoluteDeadlineMillis);
     slot.installation = installed;
     return installed;
-  }
-
-  private Installation own(
-      Slot slot,
-      UUID transitionId,
-      CanonicalInitialPlayerLocationRequest worldRequest,
-      long absoluteDeadlineMillis) {
-    try {
-      slot.installation =
-          owner.installForTransition(
-              null, transitionId, worldRequest, transfers, absoluteDeadlineMillis);
-      return slot.installation;
-    } catch (TransferCompletionUnconfirmed interrupted) {
-      // The interrupted transfer privately holds the only grant that may finish it.
-      slot.interrupted = interrupted;
-      throw interrupted;
-    }
   }
 
   private void resumeInterrupted(Slot slot, long absoluteDeadlineMillis) {
@@ -275,41 +235,6 @@ final class OrdinaryGameplayRegionCustody implements AutoCloseable {
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       throw new IllegalStateException("Ordinary region custody is interrupted", interrupted);
-    }
-  }
-
-  /** Each region waits for its turn outside the scheduler. One owner read is itself bounded. */
-  private void renewHeldRegions() {
-    slots.forEach((region, slot) -> {
-      if (slot.serving().isEmpty() || !slot.renewing.compareAndSet(false, true)) return;
-      Thread.ofVirtual()
-          .name("ordinary-region-renewal")
-          .start(() -> {
-            try {
-              renewalTurn.acquireUninterruptibly();
-              try {
-                renew(slot);
-              } finally {
-                renewalTurn.release();
-              }
-            } finally {
-              slot.renewing.set(false);
-            }
-          });
-    });
-  }
-
-  private void renew(Slot slot) {
-    var held = slot.serving().orElse(null);
-    if (held == null || closed) return;
-    try {
-      owner.renewRegionGrant(held);
-    } catch (RuntimeException failed) {
-      if (provedLost(slot, held, failed)) {
-        LOG.warn("Ordinary region grant was lost; the region needs an explicit owner transfer");
-      } else {
-        LOG.warn("Ordinary region grant renewal failed and will be retried", failed);
-      }
     }
   }
 

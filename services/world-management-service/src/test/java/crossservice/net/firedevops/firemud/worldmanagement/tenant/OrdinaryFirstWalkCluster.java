@@ -656,8 +656,16 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
                 + ",filesystem:"
                 + repositoryRoot()
                     .resolve("services/common-saga/src/main/resources/db/migration/saga"),
-            "--firemud.redis.host=localhost",
-            "--firemud.redis.port=" + cachePort));
+            "--firemud.redis.cache.host=localhost",
+            "--firemud.redis.cache.port=" + cachePort,
+            "--firemud.redis.coord.host=" + coordination.getHost(),
+            "--firemud.redis.coord.port=" + coordination.getMappedPort(6379)));
+    var coordinationUser =
+        Map.of(ACCOUNT, "account_coord_app", GAME_SESSION, COORDINATION_USER).get(service);
+    if (coordinationUser != null) {
+      arguments.add("--firemud.redis.coord.username=" + coordinationUser);
+      arguments.add("--firemud.redis.coord.password=" + passwords.get(coordinationUser));
+    }
     return arguments;
   }
 

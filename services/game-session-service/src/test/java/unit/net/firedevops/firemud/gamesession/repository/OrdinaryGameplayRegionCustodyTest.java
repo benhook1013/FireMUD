@@ -7,15 +7,13 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.atLeast;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.time.Clock;
-import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -46,11 +44,10 @@ class OrdinaryGameplayRegionCustodyTest {
   private OrdinaryGameplayRegionCustody custody;
 
   private OrdinaryGameplayRegionCustody custody(
-      CanonicalGameplayRegionOwnerTransferCoordinator transferOwner, Duration interval) {
+      CanonicalGameplayRegionOwnerTransferCoordinator transferOwner) {
     when(identity.tenantId()).thenReturn(UUID.randomUUID());
     when(identity.gameInstanceId()).thenReturn(UUID.randomUUID());
     when(identity.regionId()).thenReturn(UUID.randomUUID());
-    when(owner.regionGrantRenewalInterval()).thenReturn(interval);
     custody = new OrdinaryGameplayRegionCustody(owner, transferOwner, CLOCK);
     return custody;
   }
@@ -62,7 +59,7 @@ class OrdinaryGameplayRegionCustodyTest {
 
   @Test
   void laterAndReturningPlayersInstallUnderTheOneCurrentRegionGrant() throws Exception {
-    var held = custody(null, Duration.ofHours(1));
+    var held = custody(null);
     var grant = grant();
     var firstInstalled = installation(first, grant, true);
     var secondInstalled = installation(second, grant, true);
@@ -86,8 +83,48 @@ class OrdinaryGameplayRegionCustodyTest {
   }
 
   @Test
+  void latePlayReleaseOnlyDropsItsOwnReferenceAfterSchedulerHandoff() throws Exception {
+    var held = custody(null);
+    var grant = grant();
+    var recipient = mock(RegionalLeaseOwner.class);
+    var installed = installation(first, grant, true);
+    when(owner.installForTransition(null, first, request, null, deadline)).thenReturn(installed);
+    held.install(identity, first, request, deadline).grant.handoffTo(recipient);
+    org.mockito.Mockito.clearInvocations(grant, recipient);
+    held.release(Region.of(identity));
+    assertThat(held.serving(Region.of(identity))).isEmpty();
+    verifyNoInteractions(grant, recipient);
+  }
+
+  @Test
+  void afterTakeoverOnlyTheNewSchedulerGrantMayServePlay() throws Exception {
+    var scheduler = mock(RegionalLeaseOwner.class);
+    when(owner.scheduler()).thenReturn(scheduler);
+    var held = custody(transfers);
+    var previous = installation(first, grant(), true);
+    var replacement = installation(second, grant(), true);
+    when(owner.installForTransition(null, first, request, transfers, deadline))
+        .thenReturn(previous);
+    when(owner.installForTransition(null, second, request, transfers, deadline))
+        .thenReturn(replacement);
+    when(scheduler.isActive(replacement.grant)).thenReturn(true);
+    var region = Region.of(identity);
+    held.handoff(region, held.install(identity, first, request, deadline));
+    held.handoff(region, previous);
+    verify(previous.grant).handoffTo(scheduler);
+    held.handoff(region, held.install(identity, second, request, deadline));
+    verify(owner, never()).installForTransition(previous, second, request, null, deadline);
+    verify(replacement.grant, never()).handoffTo(scheduler);
+    assertThat(held.serving(region)).containsSame(replacement);
+    assertThatThrownBy(() -> held.handoff(region, previous))
+        .isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
   void concurrentFirstPlayersCreateOnlyOneRegionOwner() throws Exception {
-    var held = custody(null, Duration.ofHours(1));
+    var held = custody(null);
+    var scheduler = mock(RegionalLeaseOwner.class);
+    when(owner.scheduler()).thenReturn(scheduler);
     var grant = grant();
     var firstInstalled = installation(first, grant, true);
     var secondInstalled = installation(second, grant, true);
@@ -108,68 +145,18 @@ class OrdinaryGameplayRegionCustodyTest {
       release.countDown();
       assertThat(one.get(5, TimeUnit.SECONDS)).isSameAs(firstInstalled);
       assertThat(two.get(5, TimeUnit.SECONDS)).isSameAs(secondInstalled);
+      var oneHandoff = players.submit(() -> held.handoff(Region.of(identity), firstInstalled));
+      var twoHandoff = players.submit(() -> held.handoff(Region.of(identity), secondInstalled));
+      oneHandoff.get(5, TimeUnit.SECONDS);
+      twoHandoff.get(5, TimeUnit.SECONDS);
+      verify(grant).handoffTo(scheduler);
     }
     verify(owner, never()).installForTransition(null, second, request, null, deadline);
   }
 
   @Test
-  void idleRegionIsRenewedUntilItsGrantIsProvedLost() throws Exception {
-    var held = custody(null, Duration.ofMillis(20));
-    var installed = installation(first, grant(), true);
-    when(owner.installForTransition(null, first, request, null, deadline)).thenReturn(installed);
-    held.install(identity, first, request, deadline);
-    verify(owner, timeout(5_000).atLeast(2)).renewRegionGrant(installed);
-
-    // An unreachable owner is not loss: the region stays held and renewal continues.
-    when(owner.isRegionGrantLive(installed)).thenThrow(new IllegalStateException("Redis"));
-    doThrow(new IllegalStateException("Renewal")).when(owner).renewRegionGrant(installed);
-    verify(owner, timeout(5_000).atLeast(2)).isRegionGrantLive(installed);
-    assertThat(held.serving(Region.of(identity))).containsSame(installed);
-
-    org.mockito.Mockito.doReturn(false).when(owner).isRegionGrantLive(installed);
-    org.awaitility.Awaitility.await()
-        .atMost(Duration.ofSeconds(5))
-        .until(() -> held.serving(Region.of(identity)).isEmpty());
-  }
-
-  @Test
-  void heldRegionsTakeTurnsToRenew() throws Exception {
-    var held = custody(null, Duration.ofMillis(20));
-    var renewed = java.util.concurrent.ConcurrentHashMap.<Installation>newKeySet();
-    var running = new java.util.concurrent.atomic.AtomicInteger();
-    var mostTogether = new java.util.concurrent.atomic.AtomicInteger();
-    var installations = new java.util.ArrayList<Installation>();
-    for (int region = 0; region < 4; region++) {
-      var other = mock(CanonicalGameplayBindingIdentity.class);
-      when(other.tenantId()).thenReturn(UUID.randomUUID());
-      when(other.gameInstanceId()).thenReturn(UUID.randomUUID());
-      when(other.regionId()).thenReturn(UUID.randomUUID());
-      var transition = UUID.randomUUID();
-      var installed = installation(transition, grant(), true);
-      installations.add(installed);
-      org.mockito.Mockito.doAnswer(
-              ignored -> {
-                mostTogether.accumulateAndGet(running.incrementAndGet(), Math::max);
-                Thread.sleep(30);
-                running.decrementAndGet();
-                renewed.add(installed);
-                return null;
-              })
-          .when(owner)
-          .renewRegionGrant(installed);
-      when(owner.installForTransition(null, transition, request, null, deadline))
-          .thenReturn(installed);
-      held.install(other, transition, request, deadline);
-    }
-    org.awaitility.Awaitility.await()
-        .atMost(Duration.ofSeconds(5))
-        .until(() -> renewed.containsAll(installations));
-    assertThat(mostTogether).hasValue(1);
-  }
-
-  @Test
   void lapsedGrantIsRefusedWithoutATransferOwnerAndNeverRecreated() throws Exception {
-    var held = custody(null, Duration.ofHours(1));
+    var held = custody(null);
     var installed = installation(first, grant(), true);
     var lapsed = new IllegalStateException("Lease unavailable");
     when(owner.installForTransition(null, first, request, null, deadline)).thenReturn(installed);
@@ -187,7 +174,7 @@ class OrdinaryGameplayRegionCustodyTest {
 
   @Test
   void refusalUnderALiveGrantKeepsTheRegionAndNeverStartsATransfer() throws Exception {
-    var held = custody(transfers, Duration.ofHours(1));
+    var held = custody(transfers);
     var installed = installation(first, grant(), true);
     var refused = new IllegalStateException("Different World placement");
     when(owner.installForTransition(null, first, request, transfers, deadline))
@@ -202,7 +189,7 @@ class OrdinaryGameplayRegionCustodyTest {
 
   @Test
   void lapsedGrantIsReplacedByTheExplicitTransferAndThePlayerIsBoundUnderIt() throws Exception {
-    var held = custody(transfers, Duration.ofHours(1));
+    var held = custody(transfers);
     var installed = installation(first, grant(), true);
     var replacement = grant();
     var transferred = installation(second, replacement, false);
@@ -222,7 +209,7 @@ class OrdinaryGameplayRegionCustodyTest {
 
   @Test
   void interruptedTransferResumesWithItsOwnGrantBeforeTheNextInstallation() throws Exception {
-    var held = custody(transfers, Duration.ofHours(1));
+    var held = custody(transfers);
     var interrupted = mock(FrozenTransferUnconfirmed.class);
     var grant = grant();
     var transferred = installation(first, grant, false);

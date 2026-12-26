@@ -114,6 +114,20 @@ Hash these exact bytes with the existing lowercase `sha256:` encoding. Carry the
 - Correctness-critical flows such as combat, visibility, movement, and chat delivery decisions are always driven from authoritative service APIs and Class A caches, not from TTL-only caches such as `view:room-look:*`. This matches the central Redis cache restriction that Game Session is the sole writer for `view:room-look:*`, and Game Logic consumes LOOK results only via gRPC.
 - Any future Redis usage in this service should adhere to the [Redis Design Checklist](../../system-architecture-redis-design-checklist.md), including prefix registration, role selection, and slotting rules.
 
+## Fight Rules
+
+The `gamelogic.combat` package holds the rules of a fight between one player and one creature as pure functions. It has no production caller yet. `FightResolver` takes the state, a tick, an optional player action and a roll, and returns the new state and an ordered list of outcomes. It reads no clock, makes no random numbers, saves nothing and writes no player-facing text. Every number is supplied by the caller as game data. Games give times as real durations and the engine adds its tick length, so a different tick length doesn't change how a fight plays. A time that isn't a whole number of ticks is refused.
+
+Within one tick:
+
+1. A creature whose hold has run out is released.
+2. The player's action happens. One action can wait while they recover, and is checked again when it runs. Stepping back never waits.
+3. If that ended the fight, nothing lands.
+4. A creature that isn't held and has nothing announced announces its next strike.
+5. Otherwise a strike that is due lands, and if the player is still standing the next is announced.
+
+So an action on the same tick as a strike comes first. That is one player and one creature sharing a tick, which [ADR 0070](../../decisions/adr-0070-bounded-within-tick-visibility-by-semantic-phase.md) allows between separate actors only when the dependency and its failure behaviour are catalogued. Whoever wires this into tick execution must do that, save each fighter's end-of-tick health as the one net change [ADR 0186](../../decisions/adr-0186-volatile-combat-bookkeeping-and-per-tick-hp.md) requires, and let a strike that has already been committed stand. A player who disconnects, or whose fight is interrupted by a restart, is treated as stepping back.
+
 ## Data and Command Flow
 
 This service is largely stateless. It relies on:
