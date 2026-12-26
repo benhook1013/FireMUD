@@ -1970,6 +1970,16 @@ class SmokeTest(unittest.TestCase):
             self.main({}, install)
         self.assertEqual(self.main({"GITHUB_ACTIONS": "true"}, install)[0], 0)
 
+    def test_its_walk_uses_the_install_tools_own_signer(self):
+        tool, attestor = object.__new__(smoke.SmokeInstall), SimpleNamespace(play=object())
+        tool.cluster, tool.keys = object(), object()
+        with (patch.object(smoke.SmokeInstall, "ensure_registered") as registered,
+              patch.object(smoke.SmokeInstall, "answering", lambda _tool: nullcontext(attestor)),
+              patch.object(smoke, "smoke_proof", return_value=["walked"]) as walked):
+            self.assertEqual(tool.step_walk(), {"sessions": ["walked"]})
+        registered.assert_called_once_with()
+        walked.assert_called_once_with(tool.cluster, tool.keys, playing=attestor.play)
+
     def test_a_failure_shows_classes_but_no_message(self):
         log = ("2026-12-26T13:49:48.048Z  WARN 1 --- [game-session-service] [main] n.f.f.g.Driver : secret-1\n"
                "java.lang.IllegalStateException: secret-2\n\tat x.Y\nCaused by: io.grpc.StatusRuntimeException: secret-3\n")
