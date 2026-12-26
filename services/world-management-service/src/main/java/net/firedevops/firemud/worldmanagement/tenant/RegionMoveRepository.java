@@ -34,7 +34,9 @@ final class RegionMoveRepository {
   private final TransactionTemplate write;
   private final RegionMoveLocations locations;
 
-  RegionMoveRepository(DSLContext dsl, PlatformTransactionManager transactions,
+  RegionMoveRepository(
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
       WorldFirstWalkConsumerGuard registration) {
     this.dsl = dsl;
     this.registration = registration;
@@ -47,73 +49,99 @@ final class RegionMoveRepository {
   }
 
   private <T> T run(TransactionTemplate transaction, Supplier<T> work) {
-    return Objects.requireNonNull(transaction.execute(status -> {
-      dsl.execute("SET LOCAL lock_timeout = '50ms'");
-      return work.get();
-    }));
+    return Objects.requireNonNull(
+        transaction.execute(status -> {
+          dsl.execute("SET LOCAL lock_timeout = '50ms'");
+          return work.get();
+        }));
   }
 
   ReadMoveRoutesResponse routes(ReadMoveRoutesRequest request) {
     RegionMoveLocations.validate(request);
-    return run(read, () -> {
-      registration.boundIdentityInOwnerSnapshot(UUID.fromString(request.getTurn().getOwner().getRegion().getGameInstanceId()));
-      return locations.routes(request);
-    });
+    return run(
+        read,
+        () -> {
+          registration.boundIdentityInOwnerSnapshot(
+              UUID.fromString(request.getTurn().getOwner().getRegion().getGameInstanceId()));
+          return locations.routes(request);
+        });
   }
 
   ApplyMoveBatchResponse apply(MoveBatch batch) {
     if (!MoveBatchContract.valid(batch)) {
       return ApplyMoveBatchResponse.newBuilder().setDigestConflict(EMPTY).build();
     }
-    return run(write, () -> {
-      var region = batch.getTurn().getOwner().getRegion();
-      var row = lock(region);
-      var stored = row.flatMap(r -> r.answers(batch.getBatchId()));
-      var result = ApplyMoveBatchResponse.newBuilder();
-      return switch (BatchTransitions.apply(row.map(Region::owner), row.map(Region::tick).orElse(-1L), batch, stored)) {
-        case RETURN_STORED -> result.setStored(stored.orElseThrow()).build();
-        case NOT_OWNER -> result.setNotOwner(EMPTY).build();
-        case STALE_TICK -> result.setStaleTick(EMPTY).build();
-        case CONFLICT -> result.setDigestConflict(EMPTY).build();
-        case CHECK_AND_APPLY -> {
-          registration.requireCurrentForWrite(UUID.fromString(region.getGameInstanceId()));
-          var answers = locations.move(batch);
-          requireMatch(batch, answers);
-          requireOne(dsl.execute("UPDATE world_move_region SET last_batch_tick=?, latest_batch_id=?, latest_answers=?" + KEY,
-              batch.getTurn().getTickId(), UUID.fromString(batch.getBatchId()), answers.toByteArray(),
-              UUID.fromString(region.getTenantId()), UUID.fromString(region.getGameInstanceId()), UUID.fromString(region.getRegionId())));
-          yield result.setStored(answers).build();
-        }
-      };
-    });
+    return run(
+        write,
+        () -> {
+          var region = batch.getTurn().getOwner().getRegion();
+          var row = lock(region);
+          var stored = row.flatMap(r -> r.answers(batch.getBatchId()));
+          var result = ApplyMoveBatchResponse.newBuilder();
+          return switch (BatchTransitions.apply(
+              row.map(Region::owner), row.map(Region::tick).orElse(-1L), batch, stored)) {
+            case RETURN_STORED -> result.setStored(stored.orElseThrow()).build();
+            case NOT_OWNER -> result.setNotOwner(EMPTY).build();
+            case STALE_TICK -> result.setStaleTick(EMPTY).build();
+            case CONFLICT -> result.setDigestConflict(EMPTY).build();
+            case CHECK_AND_APPLY -> {
+              registration.requireCurrentForWrite(UUID.fromString(region.getGameInstanceId()));
+              var answers = locations.move(batch);
+              requireMatch(batch, answers);
+              requireOne(
+                  dsl.execute(
+                      "UPDATE world_move_region SET last_batch_tick=?, latest_batch_id=?,"
+                          + " latest_answers=?"
+                          + KEY,
+                      batch.getTurn().getTickId(),
+                      UUID.fromString(batch.getBatchId()),
+                      answers.toByteArray(),
+                      UUID.fromString(region.getTenantId()),
+                      UUID.fromString(region.getGameInstanceId()),
+                      UUID.fromString(region.getRegionId())));
+              yield result.setStored(answers).build();
+            }
+          };
+        });
   }
 
   SettleRegionResponse settle(SettleRegionRequest request) {
     var next = request.getInstalling();
-    if (!MoveBatchContract.validOwner(next) || next.getExecutorFence().indexOf(0) >= 0
+    if (!MoveBatchContract.validOwner(next)
+        || next.getExecutorFence().indexOf(0) >= 0
         || !request.getUnknownFields().asMap().isEmpty()) {
       return conflict();
     }
-    return run(write, () -> {
-      var region = next.getRegion();
-      var prior = lock(region);
-      // A missing row cannot be locked. Claim its unique key first. A concurrent installer
-      // wins the insert or waits for us, then re-reads our committed decision under lock.
-      if (prior.isEmpty()) {
-        if (BatchTransitions.settle(Optional.empty(), request, Optional.empty()) == BatchTransitions.Settle.CONFLICT) {
-          return conflict();
-        }
-        if (dsl.execute("""
-                INSERT INTO world_move_region
-                  (tenant_id, game_instance_id, region_id, region_epoch, executor_fence, owner_count)
-                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
-                """, UUID.fromString(region.getTenantId()), UUID.fromString(region.getGameInstanceId()),
-                UUID.fromString(region.getRegionId()), next.getRegionEpoch(), next.getExecutorFence(), next.getOwnerCount()) == 0) {
-          prior = Optional.of(lock(region).orElseThrow());
-        }
-      }
-      return install(prior, request);
-    });
+    return run(
+        write,
+        () -> {
+          var region = next.getRegion();
+          var prior = lock(region);
+          // A missing row cannot be locked. Claim its unique key first. A concurrent installer
+          // wins the insert or waits for us, then re-reads our committed decision under lock.
+          if (prior.isEmpty()) {
+            if (BatchTransitions.settle(Optional.empty(), request, Optional.empty())
+                == BatchTransitions.Settle.CONFLICT) {
+              return conflict();
+            }
+            if (dsl.execute(
+                    """
+                    INSERT INTO world_move_region
+                      (tenant_id, game_instance_id, region_id, region_epoch, executor_fence, owner_count)
+                    VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+                    """,
+                    UUID.fromString(region.getTenantId()),
+                    UUID.fromString(region.getGameInstanceId()),
+                    UUID.fromString(region.getRegionId()),
+                    next.getRegionEpoch(),
+                    next.getExecutorFence(),
+                    next.getOwnerCount())
+                == 0) {
+              prior = Optional.of(lock(region).orElseThrow());
+            }
+          }
+          return install(prior, request);
+        });
   }
 
   private SettleRegionResponse install(Optional<Region> prior, SettleRegionRequest request) {
@@ -121,12 +149,20 @@ final class RegionMoveRepository {
     var batch = request.getOpenBatch();
     var stored = prior.flatMap(r -> r.answers(batch.getBatchId()));
     var action = BatchTransitions.settle(prior.map(Region::installation), request, stored);
-    long tick = BatchTransitions.installedLastTick(prior.map(Region::owner), next, prior.map(Region::tick).orElse(-1L));
+    long tick =
+        BatchTransitions.installedLastTick(
+            prior.map(Region::owner), next, prior.map(Region::tick).orElse(-1L));
     Optional<MoveBatchAnswers> settled;
     switch (action) {
-      case CONFLICT -> { return conflict(); }
-      case STALE -> { return SettleRegionResponse.newBuilder().setStaleOwner(EMPTY).build(); }
-      case REPLAY -> { return result(stored); }
+      case CONFLICT -> {
+        return conflict();
+      }
+      case STALE -> {
+        return SettleRegionResponse.newBuilder().setStaleOwner(EMPTY).build();
+      }
+      case REPLAY -> {
+        return result(stored);
+      }
       case INSTALL_EMPTY -> settled = Optional.empty();
       case KEEP_ANSWERS, RECORD_NEVER -> {
         long openTick = batch.getTurn().getTickId();
@@ -143,13 +179,25 @@ final class RegionMoveRepository {
     registration.requireCurrentForWrite(UUID.fromString(region.getGameInstanceId()));
     var id = settled.map(a -> UUID.fromString(a.getBatchId())).orElse(null);
     var bytes = settled.map(MoveBatchAnswers::toByteArray).orElse(null);
-    requireOne(dsl.execute("""
+    requireOne(
+        dsl.execute(
+            """
             UPDATE world_move_region SET region_epoch=?, executor_fence=?, owner_count=?,
                 last_batch_tick=?, settled_batch_id=?, settled_answers=?,
                 latest_batch_id=coalesce(?,latest_batch_id), latest_answers=coalesce(?,latest_answers)
-            """ + KEY, next.getRegionEpoch(), next.getExecutorFence(), next.getOwnerCount(),
-            tick, id, bytes, id, bytes, UUID.fromString(region.getTenantId()),
-            UUID.fromString(region.getGameInstanceId()), UUID.fromString(region.getRegionId())));
+            """
+                + KEY,
+            next.getRegionEpoch(),
+            next.getExecutorFence(),
+            next.getOwnerCount(),
+            tick,
+            id,
+            bytes,
+            id,
+            bytes,
+            UUID.fromString(region.getTenantId()),
+            UUID.fromString(region.getGameInstanceId()),
+            UUID.fromString(region.getRegionId())));
     return result(settled);
   }
 
@@ -169,23 +217,32 @@ final class RegionMoveRepository {
 
   private static SettleRegionResponse result(Optional<MoveBatchAnswers> answers) {
     var response = SettleRegionResponse.newBuilder();
-    return answers.isPresent() ? response.setSettled(answers.get()).build()
+    return answers.isPresent()
+        ? response.setSettled(answers.get()).build()
         : response.setInstalledWithoutMoves(EMPTY).build();
   }
 
   private static MoveBatchAnswers never(MoveBatch batch) {
-    var answers = MoveBatchAnswers.newBuilder().setBatchId(batch.getBatchId()).setDigest(batch.getDigest());
+    var answers =
+        MoveBatchAnswers.newBuilder().setBatchId(batch.getBatchId()).setDigest(batch.getDigest());
     for (var member : batch.getMembersList()) {
-      answers.addAnswers(MoveAnswer.newBuilder().setOrdinal(member.getOrdinal()).setEffectId(member.getEffectId())
-          .setCommandId(member.getMove().getCommandId()).setNever(EMPTY));
+      answers.addAnswers(
+          MoveAnswer.newBuilder()
+              .setOrdinal(member.getOrdinal())
+              .setEffectId(member.getEffectId())
+              .setCommandId(member.getMove().getCommandId())
+              .setNever(EMPTY));
     }
     return answers.build();
   }
 
   private Optional<Region> lock(CommandRegion region) {
-    return dsl.fetchOptional("SELECT * FROM world_move_region" + KEY + " FOR UPDATE",
-        UUID.fromString(region.getTenantId()), UUID.fromString(region.getGameInstanceId()),
-        UUID.fromString(region.getRegionId())).map(row -> new Region(region, row));
+    return dsl.fetchOptional(
+            "SELECT * FROM world_move_region" + KEY + " FOR UPDATE",
+            UUID.fromString(region.getTenantId()),
+            UUID.fromString(region.getGameInstanceId()),
+            UUID.fromString(region.getRegionId()))
+        .map(row -> new Region(region, row));
   }
 
   private static final class Region {
@@ -194,16 +251,24 @@ final class RegionMoveRepository {
     private final BatchTransitions.WorldAnswers slots;
 
     Region(CommandRegion region, Record row) {
-      owner = RegionOwner.newBuilder().setRegion(region)
-          .setRegionEpoch(row.get("region_epoch", Long.class))
-          .setExecutorFence(row.get("executor_fence", String.class))
-          .setOwnerCount(row.get("owner_count", Long.class)).build();
+      owner =
+          RegionOwner.newBuilder()
+              .setRegion(region)
+              .setRegionEpoch(row.get("region_epoch", Long.class))
+              .setExecutorFence(row.get("executor_fence", String.class))
+              .setOwnerCount(row.get("owner_count", Long.class))
+              .build();
       tick = row.get("last_batch_tick", Long.class);
       slots = new BatchTransitions.WorldAnswers(decode(row, "latest"), decode(row, "settled"));
     }
 
-    RegionOwner owner() { return owner; }
-    long tick() { return tick; }
+    RegionOwner owner() {
+      return owner;
+    }
+
+    long tick() {
+      return tick;
+    }
 
     Optional<MoveBatchAnswers> answers(String id) {
       return slots.find(id);
@@ -211,8 +276,13 @@ final class RegionMoveRepository {
 
     SettleRegionRequest installation() {
       var request = SettleRegionRequest.newBuilder().setInstalling(owner);
-      slots.settled().ifPresentOrElse(a -> request.setOpenBatch(MoveBatch.newBuilder()
-          .setBatchId(a.getBatchId()).setDigest(a.getDigest())), () -> request.setNothingForWorld(EMPTY));
+      slots
+          .settled()
+          .ifPresentOrElse(
+              a ->
+                  request.setOpenBatch(
+                      MoveBatch.newBuilder().setBatchId(a.getBatchId()).setDigest(a.getDigest())),
+              () -> request.setNothingForWorld(EMPTY));
       return request.build();
     }
 
