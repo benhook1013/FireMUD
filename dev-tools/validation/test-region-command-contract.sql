@@ -5,7 +5,7 @@ SET LOCAL lock_timeout = '500ms';
 CREATE SCHEMA contract_session;
 SET LOCAL search_path = contract_session;
 CREATE TABLE existing_data AS SELECT 42 AS value;
-\ir ../../services/game-session-service/src/contract/V1093__region_commands.sql
+\ir ../../services/game-session-service/src/contract/V1094__region_commands.sql
 
 -- Adjacent 15-minute pieces using the high 48 bits of UUIDv7.
 CREATE TABLE history_first PARTITION OF gs_command_history
