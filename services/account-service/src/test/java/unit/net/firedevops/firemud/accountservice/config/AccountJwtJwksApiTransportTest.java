@@ -393,8 +393,7 @@ class AccountJwtJwksApiTransportTest {
                 () -> operation.sendObservation(ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null, caller))
             .isInstanceOf(AccountJwtJwksApiBinding.ApiTransportException.class);
         assertThat(bodyStarted.await(1, TimeUnit.SECONDS)).isTrue();
-        assertThat(Duration.ofNanos(System.nanoTime() - startedAt))
-            .isLessThan(NORMAL_TIMEOUT);
+        assertThat(Duration.ofNanos(System.nanoTime() - startedAt)).isLessThan(NORMAL_TIMEOUT);
       } finally {
         releaseBody.countDown();
       }
