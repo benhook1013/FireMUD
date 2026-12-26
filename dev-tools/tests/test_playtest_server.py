@@ -34,9 +34,9 @@ def needs(*programs):
     return unittest.skipUnless(os.environ.get("CI") or all(map(shutil.which, programs)), f"needs {programs}")
 
 
-def self_signed(name, certificate, key, days=1):
+def self_signed(name, certificate, key, days=1, more=""):
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-                    "-days", str(days), "-subj", f"/CN={name}", "-addext", f"subjectAltName=DNS:{name}",
+                    "-days", str(days), "-subj", f"/CN={name}", "-addext", f"subjectAltName=DNS:{name}{more}",
                     "-keyout", str(key), "-out", str(certificate)], check=True, capture_output=True)
 
 
@@ -573,10 +573,13 @@ class HAProxy(unittest.TestCase):
         self_signed("play.test", certificate, certificate)
         edge, listener = Path(self.folder.name) / "edge.pem", Path(self.folder.name) / "listener.pem"
         self_signed("telnet-edge", edge, edge)
-        self_signed("tcp-proxy-service.playable-dev.svc.cluster.local", listener, listener)
+        proxy = "tcp-proxy-service.playable-dev.svc.cluster.local"
+        self_signed(proxy, listener, listener, more=f",DNS:*.telnet-edge.{proxy}")
         self.proxy_tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=edge)
         self.proxy_tls.verify_mode = ssl.CERT_REQUIRED
         self.proxy_tls.load_cert_chain(listener)
+        self.names = []  # What HAProxy asked for in TLS.
+        self.proxy_tls.sni_callback = lambda _socket, name, _context: self.names.append(name)
         self.tls = ssl.create_default_context(cafile=certificate)
         self.page_tls = ssl.create_default_context(cafile=certificate)
         self.page_tls.check_hostname = False
@@ -732,16 +735,19 @@ class Entrance(HAProxy):
         clients, arrived = [], []
         self.telnet_backend.settimeout(5)
         try:
-            for number in range(5):
-                clients.append(self.connect())
+            for number in range(6):
+                source = "127.0.0.2" if number == 0 else "127.0.0.1"
+                clients.append(self.connect(source))
                 clients[-1].sendall(str(number).encode())
                 arrived.append(self.telnet_backend.accept()[0])
                 arrived[-1].settimeout(5)
                 header = arrived[-1].recv(28, socket.MSG_WAITALL)
                 self.assertEqual(b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c", header[:16])  # Version 2, TCP over IPv4.
-                self.assertEqual(socket.inet_aton("127.0.0.1"), header[16:20])
+                self.assertEqual(socket.inet_aton(source), header[16:20])
                 self.assertEqual(clients[-1].getsockname()[1], int.from_bytes(header[24:26], "big"))
                 arrived[-1] = self.proxy_tls.wrap_socket(arrived[-1], server_side=True)
+                self.assertEqual(f"{header[16:20].hex()}.telnet-edge.tcp-proxy-service.playable-dev.svc.cluster.local",
+                                 self.names[-1])
                 self.assertIn(((("commonName", "telnet-edge"),),), (arrived[-1].getpeercert()["subject"],))
                 self.assertEqual(str(number).encode(), arrived[-1].recv(1))
             for _ in range(3):
