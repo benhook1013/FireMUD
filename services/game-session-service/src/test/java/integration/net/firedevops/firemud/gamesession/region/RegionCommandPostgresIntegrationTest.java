@@ -57,6 +57,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -1227,6 +1229,47 @@ class RegionCommandPostgresIntegrationTest {
     assertThat(stale.results())
         .hasSize(100)
         .allMatch(e -> e.line().orElseThrow().getText().equals("hello"));
+  }
+
+  /** Nobody of that name, or too many listeners: the words go nowhere and the region goes on. */
+  @ParameterizedTest
+  @EnumSource(
+      value = PlayerAction.Kind.class,
+      names = {"SAY", "WHISPER", "TELL"})
+  void refusedSpeechAnswersOnlyItsSpeaker(PlayerAction.Kind kind) {
+    var ash = player(OWNER, 4);
+    place(ash, "Ash", 101, 5);
+    place(player(OWNER, 4), "Bryn", 101, 5);
+    store.save(
+        List.of(
+            action(
+                ash,
+                PlayerAction.newBuilder()
+                    .setKind(kind)
+                    .setTarget(kind == PlayerAction.Kind.SAY ? "" : "nobody")
+                    .setText("hello")
+                    .build())));
+    var pick = pick(OWNER, 0);
+    var plan =
+        PlanMovesResponse.newBuilder()
+            .setTurn(pick.getTurn())
+            .addPlans(
+                MovePlan.newBuilder()
+                    .setMove(pick.getMoves(0))
+                    .setCost(1)
+                    .setRefusalReason("NO_LOCAL_PERSON")
+                    .setPresentation(
+                        RegionalLine.newBuilder().setKind(kind.name()).setActor("Ash")))
+            .build();
+    store.finish(OWNER, store.seal(pick, plan).orElseThrow(), Optional.empty());
+    assertThat(
+            scalar(
+                "select count(*) from gs_command_history where state='REFUSED'"
+                    + " and reason='NO_LOCAL_PERSON'"))
+        .isOne();
+    var notice = store.pending(1).iterator().next();
+    assertThat(notice.results().getFirst().address()).contains(address(ash));
+    assertThat(notice.observers()).isEmpty();
   }
 
   @Test

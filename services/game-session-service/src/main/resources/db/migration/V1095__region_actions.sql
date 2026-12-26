@@ -47,7 +47,7 @@ ALTER TABLE gs_region_command DROP CONSTRAINT gs_region_command_check8;
 ALTER TABLE gs_region_command ADD CHECK ((batch_id IS NOT NULL AND is_step) = (step_delay_ms IS NOT NULL)),
     ADD CHECK ((batch_id IS NOT NULL AND NOT is_step) = (action_plan IS NOT NULL)),
     ADD CHECK (NOT speech OR (action_plan IS NOT NULL AND NOT is_item AND effect_id IS NULL)),
-    ADD CHECK (batch_id IS NULL OR is_step OR is_item OR speech),
+    ADD CHECK (effect_id IS NULL OR is_step OR is_item),
     ADD CHECK ((batch_id IS NOT NULL) = (plan_refusal IS NOT NULL OR effect_id IS NOT NULL OR speech));
 
 ALTER TABLE gs_command_history

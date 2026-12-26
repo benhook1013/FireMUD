@@ -665,6 +665,11 @@ final class RegionRun {
       sealed = services.commands.seal(pick, planned);
     } catch (RuntimeException ambiguous) {
       // No new pick or new effect IDs until the next owner has inspected the durable seal.
+      LOG.warn(
+          "Region {} gives up its lease because sealing tick {} failed: {}",
+          target.region().getRegionId(),
+          turn().getTickId(),
+          ambiguous.getClass().getSimpleName());
       retire();
       return;
     }
