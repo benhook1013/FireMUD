@@ -140,7 +140,7 @@ class Server:
 
     # The install tool, always from the checkout of the installed commit, never as root.
 
-    def tool(self, checkout, *arguments):
+    def tool(self, checkout, *arguments, **options):
         environment = {
             "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(self.root / "home"), "LANG": "C.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
@@ -150,7 +150,13 @@ class Server:
         }
         command = [self.python, Path(checkout) / TOOL, arguments[0], "--folder", self.folder, *arguments[1:]]
         return run(command, check=False, cwd=checkout, env=environment, umask=0o077,
-                   user=self.uid, group=self.gid, extra_groups=[self.docker_gid]).returncode
+                   user=self.uid, group=self.gid, extra_groups=[self.docker_gid], **options)
+
+    def installed_version(self, checkout):
+        """The commit that the install tool itself wrote down, or None when it can't say."""
+        found = re.findall(r"^version: ([0-9a-f]{40})$",
+                           self.tool(checkout, "status", stdout=subprocess.PIPE).stdout, re.MULTILINE)
+        return found[0] if len(found) == 1 else None
 
     def playing(self):
         """Whether to wait for the people connected now.
@@ -261,12 +267,17 @@ class Server:
         # A restart of the box in the middle leaves this mark, and the next tick then stops for a person.
         self.save(waiting=commit, changing="update")
         run(["systemctl", "stop", GAME_UNIT])
-        code = self.tool(target / "checkout", "update", "--release", target / "release.json")
-        if code == UPDATED:
+        code = self.tool(target / "checkout", "update", "--release", target / "release.json").returncode
+        # The tool can also fail after the new version went in, so its own record decides which one runs.
+        installed = self.installed_version(target / "checkout")
+        if installed == commit and code in (UPDATED, FIXABLE):
             self.use(commit)
             self.save(commit=commit, updatedAt=self.stamp(), waiting=None, changing=None, fixable=None,
                       fixableUntil=None, failed=None, starting="game-and-page")
             print(f"Now on {commit}")
+        elif installed != self.state["commit"]:
+            self.save(blocked="needs-a-person")
+            raise Stopped(f"The update ended with {code} and the installed version isn't certain; the game stays closed")
         elif code == FIXABLE:
             self.save(changing=None, starting="game", fixable=commit, fixableUntil=self.now() + _RETRY_SECONDS)
             print("The update changed nothing and is tried again in an hour", file=sys.stderr)
@@ -381,7 +392,7 @@ class Server:
         os.chown(folder, self.uid, self.gid)
         self.save(changing="backup", backupTried=self.now())
         run(["systemctl", "stop", GAME_UNIT])
-        code = self.tool(self.current / "checkout", "backup", "--to", folder)
+        code = self.tool(self.current / "checkout", "backup", "--to", folder).returncode
         self.save(changing=None, starting="game")
         try:
             self.start_services()
@@ -454,6 +465,14 @@ class Server:
         self.save(commit=commit, updatedAt=self.stamp())
 
     def retry(self):
+        """After a cut-off update the tool may already have the new version, while `current` is still the old one."""
+        commit = self.state.get("commit")
+        installed = commit and self.installed_version(self.current / "checkout")
+        if installed != commit:
+            require(installed and (self.releases / installed / "release.json").exists(),
+                    "The installed version isn't certain; look at the install tool's `status` first")
+            self.use(installed)
+            self.save(commit=installed, updatedAt=self.stamp(), waiting=None, starting="game-and-page")
         self.save(blocked=None, changing=None, newWorld=None, failed=None, backupTried=None, fixable=None, fixableUntil=None)
 
     def open(self):
