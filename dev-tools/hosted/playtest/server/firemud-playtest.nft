@@ -7,6 +7,9 @@ table inet firemud_playtest {
         type filter hook input priority filter; policy accept;
         # Until the opening, only this server itself reaches the entrance. Delete this line to open it.
         iifname != "lo" tcp dport { 8443, 32016 } drop
+        # Nothing in Docker, the game's node included, has business with this server's own k3s.
+        iifname "docker0" tcp dport 6443 drop
+        iifname "br-*" tcp dport 6443 drop
     }
     chain output {
         type filter hook output priority filter; policy accept;

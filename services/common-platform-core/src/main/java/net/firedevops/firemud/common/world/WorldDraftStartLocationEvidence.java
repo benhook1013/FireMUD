@@ -56,7 +56,7 @@ public record WorldDraftStartLocationEvidence(
   private static final Set<String> ROOM_TEMPLATE_REF_FIELDS =
       Set.of("tenantId", "versionId", "roomTemplateId");
   private static final RecentlyDecoded<RecentlyDecoded.Bytes, WorldDraftStartLocationEvidence>
-      RECENT = new RecentlyDecoded<>();
+      RECENT = RecentlyDecoded.ofBytes();
   private static final ObjectMapper JSON =
       JsonMapper.builder()
           .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)

@@ -56,6 +56,18 @@ final class AccountFirstWalkPlayerSignInLimitsTest {
   }
 
   @Test
+  void theAddressAndTheNameAreCountedSeparately() {
+    for (int i = 0; i < 5; i++) wrong(ELSEWHERE, OWNER);
+    for (int i = 0; i < 4; i++) wrong(HOME, "mistyped" + i + "@example.test");
+    assertThat(right(HOME, OWNER)).isEqualTo("signed in");
+
+    wrong(HOME, "another@example.test");
+
+    assertThat(right(HOME, OWNER)).isEqualTo("AUTH_RETRY_LATER");
+    assertThat(right(HOME, "another@example.test")).isEqualTo("signed in");
+  }
+
+  @Test
   void tryingManyNamesStopsThatAddressOnly() {
     for (int i = 0; i < 20; i++) wrong("2001:db8:1:2::" + (i + 1), "name" + i + "@example.test");
 
