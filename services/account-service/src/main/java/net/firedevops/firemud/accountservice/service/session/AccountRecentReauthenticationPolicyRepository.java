@@ -26,8 +26,12 @@ public final class AccountRecentReauthenticationPolicyRepository {
   /**
    * Records the first policy of a new installation; an existing current policy is never changed.
    */
-  void installInitialForGameCreation() {
+  public void installInitialForGameCreation() {
     requireTransaction();
+    // Two new pods can start together: the second waits here and then finds the first one's policy.
+    dsl.fetch(
+        "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+        "account_recent_reauthentication_policy_current");
     if (dsl.fetchOne("SELECT 1 FROM account_recent_reauthentication_policy_current LIMIT 1")
         != null) {
       return;
