@@ -5,6 +5,7 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegatio
 import net.firedevops.firemud.accountservice.repository.AccountInitialGameplayLoginDisposalRepository;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
+import net.firedevops.firemud.accountservice.service.session.AccountConnectTokenLoginVerifier;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAuthenticateReceiver;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCanonicalLoginOwner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationIssuanceCommitService;
@@ -39,6 +40,7 @@ public class CanonicalGameplayRuntimeConfiguration {
       AccountGameplayDelegationTokenRegistry registry,
       AccountServiceImpl primary,
       ObjectProvider<AccountInstalledFixtureScope> installedFixture,
+      ObjectProvider<AccountConnectTokenLoginVerifier> connectLogins,
       DSLContext dsl,
       @Qualifier("transactionManager") PlatformTransactionManager transactions,
       @Value("${firemud.account.gameplay-login.request-digest-keyring-path:}") String digestKeyring,
@@ -58,6 +60,7 @@ public class CanonicalGameplayRuntimeConfiguration {
         new AccountGameplayPrimaryCredentialVerifier(primary),
         namespace,
         disposal,
-        installedFixture.getIfAvailable());
+        installedFixture.getIfAvailable(),
+        connectLogins.getIfAvailable());
   }
 }
