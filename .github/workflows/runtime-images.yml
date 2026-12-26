@@ -2186,6 +2186,10 @@ jobs:
           VELERO_VERSION: ${{ steps.workflow-tool-versions.outputs.velero-version }}
         run: bash ./dev-tools/backups/smoke-backup-verifier-image.sh "$BACKUP_VERIFIER_IMAGE" "$VELERO_VERSION"
 
+      - name: Prove the Logging and Admin image starts
+        if: ${{ matrix.transport == 'telnet' && needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        run: bash ./dev-tools/smoke/verify-logging-admin-image.sh "$SMOKE_IMAGE_TAG"
+
       - name: Set up canonical kubectl for installed PR Smoke
         if: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
         uses: ./.github/actions/setup-kubectl
