@@ -118,13 +118,13 @@ public final class FightResolver {
     }
 
     void recoverHealth() {
-      if (restedAt.isEmpty()) {
-        return;
+      if (restedAt.isPresent()) {
+        long since = restedAt.get();
+        long regained = Math.max(0, tick - since) / rules.restTicksPerHealth();
+        health = (int) Math.min(rules.playerMaxHealth(), health + regained);
+        restedAt = Optional.of(since + regained * rules.restTicksPerHealth());
       }
-      long since = restedAt.get();
-      long regained = Math.max(0, tick - since) / rules.restTicksPerHealth();
-      health = (int) Math.min(rules.playerMaxHealth(), health + regained);
-      restedAt = Optional.of(since + regained * rules.restTicksPerHealth());
+      // Resting regains health; the configured health threshold itself decides eligibility.
       if (down && health >= rules.fightAgainHealth()) {
         down = false;
         outcomes.add(new FightOutcome.CanFightAgain());

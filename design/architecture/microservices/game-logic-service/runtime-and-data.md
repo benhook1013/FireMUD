@@ -116,7 +116,7 @@ Hash these exact bytes with the existing lowercase `sha256:` encoding. Carry the
 
 ## Fight Rules
 
-The `gamelogic.combat` package holds the rules of a fight between one player and one creature as pure functions. It has no production caller yet. `FightResolver` takes the state, a tick, an optional player action and a roll, and returns the new state and an ordered list of outcomes. It reads no clock, makes no random numbers, saves nothing and writes no player-facing text. Every number is supplied by the caller as game data. Games give times as real durations and the engine adds its tick length, so a different tick length doesn't change how a fight plays. A time that isn't a whole number of ticks is refused.
+The `gamelogic.combat` package holds the rules of a fight between one player and one creature as pure functions. It has no production caller yet. `FightResolver` takes the state, a tick, an optional player action and a roll, and returns the new state and an ordered list of outcomes. It reads no clock, makes no random numbers, saves nothing and writes no player-facing text. Every number is supplied by the caller as game data. Games give times as real durations and the engine converts them to whole ticks using its tick length. A time that isn't a whole number of ticks is refused. Tick-phase ordering still affects when actions become eligible: a sting dulls for the configured duration after the tick it lands, so absent a cure the earliest next hit or charm plant is one tick plus that duration after the sting (for example, three seconds with one-second ticks, or 2.5 seconds with half-second ticks, for a two-second dull).
 
 Within one tick:
 
