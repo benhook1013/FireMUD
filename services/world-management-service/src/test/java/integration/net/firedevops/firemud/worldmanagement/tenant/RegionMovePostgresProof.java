@@ -92,10 +92,10 @@ public final class RegionMovePostgresProof {
   private static void checkRouteJoinBudget() {
     for (boolean locked : List.of(false, true)) {
       var query = RegionMoveLocations.routeQuery(locked).toUpperCase(java.util.Locale.ROOT);
-      assertThat(query.split("\\bAS\\s+MATERIALIZED\\s*\\(").length - 1).isEqualTo(2);
+      assertThat(query.split("\\bAS\\s+MATERIALIZED\\s*\\(").length - 1).isEqualTo(3);
       // Each CTE body and the outer SELECT has its own join search.
       String[] selects = query.split("\\bSELECT\\b");
-      assertThat(selects).hasSize(4); // WITH prefix followed by the three selects.
+      assertThat(selects).hasSize(5); // WITH prefix, world, actors, sources and exits.
       for (int i = 1; i < selects.length; i++) {
         String group = selects[i];
         assertThat(group.split("\\bJOIN\\b").length - 1).as(group).isLessThanOrEqualTo(2);
