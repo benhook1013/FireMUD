@@ -316,6 +316,7 @@ class FirstWalkInstall:
 
     def step_game_session(self):
         self.cluster.start(layout.GAME_SESSION)
+        migration.create_command_operator(self.cluster)
         return {"started": [layout.GAME_SESSION]}
 
     def step_register(self):
