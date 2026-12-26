@@ -358,9 +358,6 @@ public final class BatchTransitions {
         stored.filter(a -> ItemBatchContract.answersMatch(batch, a)).isPresent());
   }
 
-  @SuppressFBWarnings(
-      value = "EI_EXPOSE_REP",
-      justification = "Generated protobuf messages are immutable.")
   private record Installation(RegionOwner owner, boolean open, String id, String digest) {}
 
   private static Settle settle(

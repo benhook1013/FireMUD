@@ -1,8 +1,10 @@
+-- [jooq ignore start]
+-- V1094 and its PostgreSQL-only tables are outside the code generator.
 -- Only PLAY and a successful step finish install World evidence. An actor
 -- without a placement cannot submit an item action or appear in a room.
 ALTER TABLE gs_command_actor
     ADD COLUMN place_stale BOOLEAN NOT NULL DEFAULT FALSE,
-    ADD COLUMN display_name TEXT CHECK (display_name <> ''),
+    ADD COLUMN display_name TEXT CHECK (length(display_name) > 0),
     ADD COLUMN room_instance_id BIGINT CHECK (room_instance_id > 0),
     ADD COLUMN location_version BIGINT CHECK (location_version >= 0),
     ADD COLUMN lifecycle_epoch BIGINT CHECK (lifecycle_epoch > 0),
@@ -27,30 +29,29 @@ ALTER TABLE gs_command_batch
     ADD CHECK (entity_count <= member_count - world_count),
     ADD CHECK ((entity_count > 0) = (entity_digest IS NOT NULL)),
     ADD CHECK (entity_count = 0 OR entity_manifest IS NOT NULL OR finished_at IS NOT NULL),
-    ADD CHECK (entity_manifest IS NULL OR (entity_count > 0 AND entity_digest = sha256(entity_manifest))),
-    DROP CONSTRAINT gs_command_batch_check2,
-    ADD CHECK (retry_state IS NULL OR retry_state = 'CONFLICT' OR world_count > 0 OR entity_count > 0);
+    ADD CHECK (entity_manifest IS NULL OR (entity_count > 0 AND entity_digest = sha256(entity_manifest)));
+ALTER TABLE gs_command_batch DROP CONSTRAINT gs_command_batch_check2;
+ALTER TABLE gs_command_batch ADD CHECK (retry_state IS NULL OR retry_state = 'CONFLICT' OR world_count > 0 OR entity_count > 0);
 
 -- Sealed non-steps retain their typed plan only while the command is live.
 ALTER TABLE gs_region_command
     ADD COLUMN is_item BOOLEAN NOT NULL DEFAULT FALSE CHECK (NOT is_item OR NOT is_step),
     ADD COLUMN action_plan BYTEA CHECK (octet_length(action_plan) > 0),
-    ADD COLUMN speech BOOLEAN NOT NULL DEFAULT FALSE,
-    DROP CONSTRAINT gs_region_command_check7,
-    DROP CONSTRAINT gs_region_command_check8,
-    ADD CHECK ((batch_id IS NOT NULL AND is_step) = (step_delay_ms IS NOT NULL)),
+    ADD COLUMN speech BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE gs_region_command DROP CONSTRAINT gs_region_command_check7;
+ALTER TABLE gs_region_command DROP CONSTRAINT gs_region_command_check8;
+ALTER TABLE gs_region_command ADD CHECK ((batch_id IS NOT NULL AND is_step) = (step_delay_ms IS NOT NULL)),
     ADD CHECK ((batch_id IS NOT NULL AND NOT is_step) = (action_plan IS NOT NULL)),
     ADD CHECK (NOT speech OR (action_plan IS NOT NULL AND NOT is_item AND effect_id IS NULL)),
     ADD CHECK (batch_id IS NULL OR is_step OR is_item OR speech),
     ADD CHECK ((batch_id IS NOT NULL) = (plan_refusal IS NOT NULL OR effect_id IS NOT NULL OR speech));
 
 ALTER TABLE gs_command_history
-    ADD COLUMN speech BOOLEAN NOT NULL DEFAULT FALSE,
-    DROP CONSTRAINT gs_command_history_check3,
-    ADD CHECK (NOT speech OR (state IN ('APPLIED','REFUSED') AND effect_id IS NULL AND result_version IS NULL)),
+    ADD COLUMN speech BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE gs_command_history DROP CONSTRAINT gs_command_history_check3;
+ALTER TABLE gs_command_history ADD CHECK (NOT speech OR (state IN ('APPLIED','REFUSED') AND effect_id IS NULL AND result_version IS NULL)),
     ADD CHECK (state = 'REFUSED' OR (batch_id IS NOT NULL) = (effect_id IS NOT NULL OR speech));
 
--- [jooq ignore start]
 DO $migration$
 DECLARE definition text; original text := 'expected.world_manifest := NULL;';
 BEGIN
