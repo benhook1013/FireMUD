@@ -37,8 +37,8 @@ BEGIN
     IF (SELECT keep_for <> interval '2 hours' OR result_keep_for <> interval '2 hours'
         FROM gs_command_cutoff) THEN RAISE EXCEPTION 'unexpected retention'; END IF;
     INSERT INTO gs_command_region (tenant_id,game_instance_id,region_id,region_epoch,
-        executor_fence,owner_count,tick_interval_ms,state)
-    VALUES (tenant,instance,region,1,'opaque',7,250,'ACTIVE');
+        executor_fence,owner_server,lease_token_correlation,owner_count,tick_interval_ms,state)
+    VALUES (tenant,instance,region,1,'opaque','worker',repeat('a',64),7,250,'ACTIVE');
     INSERT INTO gs_command_session (tenant_id,game_instance_id,namespace_id,actor_id,session_id,
         subject_id,binding_generation,connection_server,front_end_generation,capacity)
     VALUES (tenant,instance,namespace,actor,connection,subject,1,'holder',1,1);
@@ -53,11 +53,11 @@ BEGIN
     EXCEPTION WHEN check_violation THEN NULL;
     END;
     INSERT INTO gs_region_command (tenant_id,game_instance_id,command_id,region_id,region_epoch,
-        namespace_id,playable_state_scope,subject_id,actor_id,session_id,binding_generation,
+        namespace_id,playable_state_scope,subject_id,actor_id,session_id,binding_generation,connection_server,realm_id,
         front_end_generation,session_sequence,content_fingerprint,normalized_request,command_revision,
         actor_order,priority,due_tick_id,source_kind,lane,cost,first_tick,depends_on_place,is_step,path_number,
         accepted_at,state)
-    VALUES (tenant,instance,'019d22d0-7001-7000-8000-000000000001',region,1,namespace,'SHARED',subject,actor,connection,1,
+    VALUES (tenant,instance,'019d22d0-7001-7000-8000-000000000001',region,1,namespace,'SHARED',subject,actor,connection,1,'holder',namespace,
         1,1,sha256('v1:NORTH'),'v1:NORTH',1,1,10,0,'command','ACTION',1,14,true,true,1,now(),'WAITING');
     BEGIN
         UPDATE gs_region_command SET content_fingerprint='short';
@@ -71,11 +71,11 @@ BEGIN
     END;
     -- A higher-priority, already due HIT must not pass a paced NORTH.
     INSERT INTO gs_region_command (tenant_id,game_instance_id,command_id,region_id,region_epoch,
-        namespace_id,playable_state_scope,subject_id,actor_id,session_id,binding_generation,
+        namespace_id,playable_state_scope,subject_id,actor_id,session_id,binding_generation,connection_server,realm_id,
         front_end_generation,session_sequence,content_fingerprint,normalized_request,command_revision,
         actor_order,priority,due_tick_id,source_kind,lane,cost,first_tick,depends_on_place,is_step,path_number,
         accepted_at,state)
-    VALUES (tenant,instance,'019d22de-2ba0-7000-8000-000000000000',region,1,namespace,'SHARED',subject,actor,connection,1,
+    VALUES (tenant,instance,'019d22de-2ba0-7000-8000-000000000000',region,1,namespace,'SHARED',subject,actor,connection,1,'holder',namespace,
         1,2,sha256('v1:HIT'),'v1:HIT',1,2,0,0,'command','ACTION',1,0,true,false,1,now(),'WAITING');
     IF (SELECT first_tick FROM gs_region_command WHERE state='WAITING' AND depends_on_place
         AND actor_id=actor AND namespace_id=namespace ORDER BY actor_order LIMIT 1) IS DISTINCT FROM 14 THEN
@@ -129,7 +129,13 @@ BEGIN
         batch_id,ordinal,now(),content_fingerprint,'REFUSED',plan_refusal FROM finished;
     UPDATE gs_command_batch SET finished_at=now();
     UPDATE gs_command_region SET last_finished_batch_id=open_batch_id,open_batch_id=NULL,last_tick=0,last_batch_tick=0;
-    INSERT INTO gs_tick_notice VALUES (tenant,instance,region,1,0);
+    -- Stand-in for a serialized TickNoticePayload. A new binding cannot redirect it.
+    INSERT INTO gs_tick_notice (notice_id,tenant_id,game_instance_id,region_id,region_epoch,
+        tick_id,connection_server,payload)
+    VALUES (uuidv7(),tenant,instance,region,1,0,'holder','first'),
+           (uuidv7(),tenant,instance,region,1,0,'other','second'),
+           (uuidv7(),tenant,instance,region,1,NULL,'holder','replaced');
+    UPDATE gs_command_session SET connection_server='successor',binding_generation=2;
     IF EXISTS (SELECT FROM gs_region_command) OR (SELECT count(*) FROM history_next)<>1
        OR NOT EXISTS (SELECT FROM history_first h CROSS JOIN gs_command_cutoff c
                       WHERE h.finished_at > now() - c.result_keep_for) THEN
@@ -157,9 +163,24 @@ BEGIN
     END;
     IF (SELECT reason FROM gs_command_history h JOIN gs_command_region r
         ON h.batch_id=r.last_finished_batch_id WHERE h.ordinal=0) IS DISTINCT FROM 'WALL'
-       OR (SELECT count(*) FROM gs_tick_notice)<>1 THEN
+       OR (SELECT count(*) FROM gs_tick_notice)<>3
+       OR NOT EXISTS (SELECT FROM gs_tick_notice WHERE connection_server='holder' AND payload='first') THEN
         RAISE EXCEPTION 'replacing header lost result or undelivered notice';
     END IF;
+    BEGIN
+        UPDATE gs_tick_notice SET payload='' WHERE connection_server='holder';
+        RAISE EXCEPTION 'empty notice';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    UPDATE gs_command_session SET end_reason='LOGOUT';
+    DELETE FROM gs_command_session WHERE session_id=connection AND binding_generation=1
+        AND end_reason IS NOT NULL AND places_used=0;
+    IF NOT EXISTS (SELECT FROM gs_command_session WHERE end_reason IS NOT NULL AND places_used=0) THEN
+        RAISE EXCEPTION 'stale acknowledgement lost teardown';
+    END IF;
+    DELETE FROM gs_command_session WHERE session_id=connection AND binding_generation=2
+        AND end_reason IS NOT NULL AND places_used=0;
+    IF EXISTS (SELECT FROM gs_command_session) THEN RAISE EXCEPTION 'teardown still owed'; END IF;
     DELETE FROM gs_tick_notice;
     IF (SELECT value FROM existing_data) IS DISTINCT FROM 42 THEN
         RAISE EXCEPTION 'changed existing data';

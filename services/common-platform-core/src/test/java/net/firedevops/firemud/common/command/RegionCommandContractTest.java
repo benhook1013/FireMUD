@@ -23,7 +23,9 @@ import net.firedevops.firemud.common.command.CommandTransitions.LookDecision;
 import net.firedevops.firemud.common.command.CommandTransitions.Queued;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.common.command.CommandTransitions.Step;
+import net.firedevops.firemud.gamesession.v1.CommandNoticeEntry;
 import net.firedevops.firemud.gamesession.v1.LookProof;
+import net.firedevops.firemud.gamesession.v1.TickNoticePayload;
 import org.junit.jupiter.api.Test;
 
 class RegionCommandContractTest {
@@ -808,5 +810,33 @@ class RegionCommandContractTest {
     var next = slots.afterInstallation(Optional.empty());
     assertTrue(next.find(five.getBatchId()).isEmpty());
     assertEquals(Optional.of(seven), next.find(seven.getBatchId()));
+  }
+
+  @Test
+  void aNoticeSurvivesTransferWithoutRedirectingOrRepeatingAnAnswer()
+      throws com.google.protobuf.InvalidProtocolBufferException {
+    var failed =
+        CommandNoticeEntry.newBuilder()
+            .setCommandId(NORTH.getCommandId())
+            .setHolder(HOLDER_A)
+            .setState(State.REFUSED.name())
+            .setReason("WALL")
+            .setBrokenPath(1)
+            .build();
+    var applied =
+        CommandNoticeEntry.newBuilder()
+            .setCommandId(OTHER.getCommandId())
+            .setHolder(HOLDER_B)
+            .setState(State.APPLIED.name())
+            .setResultVersion(7)
+            .build();
+    var saved =
+        TickNoticePayload.newBuilder().addEntries(failed).addEntries(applied).build().toByteArray();
+    var notice = TickNoticePayload.parseFrom(saved);
+    assertEquals(List.of(failed, applied), notice.getEntriesList());
+    assertFalse(CommandTransitions.shouldAnswer(notice.getEntries(0), HOLDER_B, false));
+    assertFalse(CommandTransitions.shouldAnswer(notice.getEntries(1), HOLDER_B, true));
+    assertTrue(CommandTransitions.shouldAnswer(notice.getEntries(1), HOLDER_B, false));
+    assertEquals(2, CommandTransitions.recordBreak(2, notice.getEntries(0).getBrokenPath()));
   }
 }

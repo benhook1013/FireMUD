@@ -18,6 +18,8 @@ CREATE TABLE gs_command_region (
     PRIMARY KEY (tenant_id, game_instance_id, region_id),
     region_epoch BIGINT NOT NULL CHECK (region_epoch > 0),
     executor_fence TEXT NOT NULL CHECK (executor_fence <> ''),
+    owner_server TEXT NOT NULL CHECK (owner_server <> ''),
+    lease_token_correlation VARCHAR(64) NOT NULL CHECK (lease_token_correlation COLLATE "C" ~ '^[0-9a-f]{64}$'),
     owner_count BIGINT NOT NULL CHECK (owner_count > 0),
     tick_interval_ms INTEGER NOT NULL CHECK (tick_interval_ms > 0),
     last_tick BIGINT NOT NULL DEFAULT -1 CHECK (last_tick >= -1),
@@ -31,8 +33,8 @@ CREATE TABLE gs_command_region (
     state TEXT NOT NULL CHECK (state IN ('SETTLING', 'ACTIVE', 'PAUSED', 'STALLED'))
 );
 
--- One current session slot per actor. Replace the binding in place under the
--- session lock, preserving saved work. Commands retain their original address.
+-- Open before intake. Transfer replaces a live binding in place. An ended
+-- binding stays until drained and acknowledged by session ID and generation.
 CREATE TABLE gs_command_session (
     tenant_id UUID NOT NULL,
     game_instance_id UUID NOT NULL,
@@ -50,6 +52,9 @@ CREATE TABLE gs_command_session (
     places_used INTEGER NOT NULL DEFAULT 0 CHECK (places_used BETWEEN 0 AND capacity),
     UNIQUE (tenant_id, game_instance_id, session_id)
 );
+
+CREATE INDEX gs_teardown_owed ON gs_command_session (session_id, binding_generation)
+    WHERE end_reason IS NOT NULL AND places_used = 0;
 
 -- Survives an empty queue and connection replacement. When region_epoch
 -- changes, reset last_served_tick to -1 and last_step_tick to NULL.
@@ -119,6 +124,7 @@ CREATE TABLE gs_region_command (
     namespace_id UUID NOT NULL,
     subject_id UUID NOT NULL,
     actor_id UUID NOT NULL,
+    realm_id UUID,
     session_id UUID NOT NULL,
     front_end_generation BIGINT NOT NULL CHECK (front_end_generation > 0),
     session_sequence BIGINT NOT NULL CHECK (session_sequence > 0),
@@ -138,6 +144,7 @@ CREATE TABLE gs_region_command (
     plan_ordinal INTEGER CHECK (plan_ordinal = 0),
     depends_on_place BOOLEAN NOT NULL,
     is_step BOOLEAN NOT NULL CHECK (NOT is_step OR depends_on_place),
+    connection_server TEXT NOT NULL CHECK (connection_server <> ''),
     playable_state_scope TEXT NOT NULL CHECK (playable_state_scope IN ('SHARED', 'ISOLATED')),
     binding_generation NUMERIC NOT NULL CHECK (binding_generation > 0 AND binding_generation = trunc(binding_generation) AND binding_generation < 'Infinity'),
     content_fingerprint BYTEA NOT NULL CHECK (octet_length(content_fingerprint) = 32),
@@ -206,12 +213,16 @@ CREATE TABLE gs_command_history (
 ) PARTITION BY RANGE (command_id);
 CREATE INDEX gs_history_members ON gs_command_history (batch_id, ordinal) WHERE batch_id IS NOT NULL;
 
--- Delivery can lag the next seal. Delete the notice only after delivery.
+-- One self-contained TickNoticePayload per original connection server in
+-- the transaction that ends commands. A pending notice never pins history.
 CREATE TABLE gs_tick_notice (
+    notice_id UUID PRIMARY KEY CHECK (uuid_extract_version(notice_id) IS NOT DISTINCT FROM 7),
     tenant_id UUID NOT NULL,
     game_instance_id UUID NOT NULL,
     region_id UUID NOT NULL,
     region_epoch BIGINT NOT NULL CHECK (region_epoch > 0),
-    tick_id BIGINT NOT NULL CHECK (tick_id >= 0),
-    PRIMARY KEY (tenant_id, game_instance_id, region_id, region_epoch, tick_id)
+    tick_id BIGINT CHECK (tick_id >= 0),
+    connection_server TEXT NOT NULL CHECK (connection_server <> ''),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    payload BYTEA NOT NULL CHECK (octet_length(payload) > 0)
 );
