@@ -1201,12 +1201,12 @@ public class VersionPublishCommandServiceImpl {
   private String generationConfigRevision(
       VersionDto version, ExportedAssetManifest exportedManifest) {
     String manifestHash = exportedManifest == null ? "manifest" : exportedManifest.manifestHash();
-    String worldDigest =
+    String controlPlaneDigest =
         controlPlaneDigestService.getDigestForVersion(version).contentDigest() == null
             ? "world"
             : controlPlaneDigestService.getDigestForVersion(version).contentDigest();
     String releaseIdentity =
-        version.tenantId() + "\n" + version.id() + "\n" + manifestHash + "\n" + worldDigest;
+        version.tenantId() + "\n" + version.id() + "\n" + manifestHash + "\n" + controlPlaneDigest;
     return "genrev:" + sha256Hex(releaseIdentity);
   }
 
