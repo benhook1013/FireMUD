@@ -68,7 +68,33 @@ public final class GameSessionStartSessionOperatorAuthorizationCoordinator {
         transientOperatorAuthorizationReference, "transient Account reference is required");
     requireNoAmbientTransaction();
     requireAuthenticatedLoggingPeer(tuple);
+    return authorizeOnce(tuple, transientOperatorAuthorizationReference);
+  }
 
+  /**
+   * The same reservation and single redemption for an ordinary {@code playable-dev} launch, which
+   * Account issued to this workload itself. No remote peer may be the caller.
+   */
+  public AuthorizationResult authorizeFirstWalkLaunch(
+      StartSessionPostAuthorizationExecutionTuple tuple,
+      String transientOperatorAuthorizationReference) {
+    Objects.requireNonNull(tuple, "complete post-authorization tuple is required");
+    Objects.requireNonNull(
+        transientOperatorAuthorizationReference, "transient Account reference is required");
+    requireNoAmbientTransaction();
+    if (GrpcPeerIdentity.current() != null
+        || !workloadNamespace.equals(
+            tuple.preAuthorizationTuple().action().scope().targetNamespace())
+        || !StartSessionPostAuthorizationExecutionTuple.FIRST_WALK_LAUNCH_WORKLOAD.equals(
+            tuple.authenticatedWorkloadIdentity())) {
+      throw new SecurityException("Local playable-dev launch caller and tuple are required");
+    }
+    return authorizeOnce(tuple, transientOperatorAuthorizationReference);
+  }
+
+  private AuthorizationResult authorizeOnce(
+      StartSessionPostAuthorizationExecutionTuple tuple,
+      String transientOperatorAuthorizationReference) {
     ReservationResult reservation =
         ownerTransaction.execute(status -> attemptRepository.reserve(tuple));
     if (reservation == null) {

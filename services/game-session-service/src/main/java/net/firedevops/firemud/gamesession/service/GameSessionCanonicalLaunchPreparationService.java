@@ -36,6 +36,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  * instance, calls no World API, and does not authorize creator or launch actions.
  */
 public class GameSessionCanonicalLaunchPreparationService {
+  static final String EMPTY_RUNTIME_FLAGS = "{}";
+
   private final AuthoredWorldLaunchDescriptorClient descriptorClient;
   private final GameSessionCanonicalRealmCatalogRepository catalogRepository;
   private final GameSessionAuthoredWorldSourceRepository sourceRepository;
@@ -274,10 +276,12 @@ public class GameSessionCanonicalLaunchPreparationService {
       throw new InvalidLaunchPreparationEvidenceException(
           "Launch preparation does not match the authorized StartSession actor, tenant, or template");
     }
+    // Game Design's StartSession descriptor always records explicit empty runtime flags.
     if (request.requestedScriptPatchVersionPresent()
         || request.sourceVersionIdPresent()
         || request.targetVersionIdPresent()
-        || request.requestedRuntimeFlagsJsonPresent()) {
+        || (request.requestedRuntimeFlagsJsonPresent()
+            && !EMPTY_RUNTIME_FLAGS.equals(request.requestedRuntimeFlagsJson()))) {
       throw new LaunchPreparationConflictException(
           "StartSession action does not authorize launch descriptor overrides");
     }
