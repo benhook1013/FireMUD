@@ -5,6 +5,7 @@ const MESSAGES: Record<string, string> = {
   AUTH_ACCOUNT_LOCKED: 'This account is locked.',
   AUTH_INVALID_CREDENTIALS: 'That email or password is not right.',
   AUTH_RETRY_LATER: 'Too many tries. Wait a while, then try again.',
+  AUTH_UNAVAILABLE: 'The server is unavailable. Try again.',
   ADMISSION_POINTER_UNAVAILABLE: 'That world is not open right now.',
   CONNECT_REPLAY_PROTECTION_UNAVAILABLE:
     'Browser play is closed right now. Try again later.',
@@ -30,6 +31,7 @@ export function startPlayPage(): void {
   const email = byId<HTMLInputElement>('email');
   const password = byId<HTMLInputElement>('password');
   const realms = byId('realms');
+  const retryWorlds = byId<HTMLButtonElement>('retry-worlds');
   const join = byId('join');
   const game = byId('game');
   const reconnect = byId<HTMLButtonElement>('reconnect');
@@ -53,7 +55,7 @@ export function startPlayPage(): void {
   );
 
   function show(...visible: HTMLElement[]): void {
-    for (const part of [signIn, realms, join, game, reconnect]) {
+    for (const part of [signIn, realms, retryWorlds, join, game, reconnect]) {
       part.hidden = !visible.includes(part);
     }
     signOut.hidden = session === null && logout === null;
@@ -105,12 +107,7 @@ export function startPlayPage(): void {
       await logout();
       logout = null;
       leave('Logged out.');
-    } catch (failure) {
-      if (failure instanceof PlayError && failure.code === 'LOGOUT_REFUSED') {
-        logout = null;
-        leave('Could not confirm logout. Sign in again.');
-        return;
-      }
+    } catch {
       status.textContent = 'Could not confirm logout. Try again.';
       signOut.textContent = 'Retry logout';
     } finally {
@@ -224,6 +221,21 @@ export function startPlayPage(): void {
     show(realms);
   }
 
+  async function loadWorlds(): Promise<void> {
+    const signedIn = session;
+    if (!signedIn || running || realm) return;
+    show();
+    await step(
+      'Loading worlds…',
+      async () => {
+        const choices = await signedIn.realms();
+        if (session === signedIn) choose(choices);
+      },
+      () => show(retryWorlds)
+    );
+    if (session === signedIn && realm) await connect();
+  }
+
   signIn.addEventListener('submit', (event) => {
     event.preventDefault();
     if (running || session || logout) return;
@@ -232,21 +244,15 @@ export function startPlayPage(): void {
     void step(
       'Signing in…',
       async () => {
-        const signedIn = await PlaySession.signIn(email.value.trim(), secret);
-        session = signedIn;
-        show();
-        const choices = await signedIn.realms();
-        if (session === signedIn) choose(choices);
+        session = await PlaySession.signIn(email.value.trim(), secret);
       },
       () => {
-        if (session) show();
-        else {
-          show(signIn);
-          password.focus();
-        }
+        show(signIn);
+        password.focus();
       }
-    ).then(() => connect());
+    ).then(loadWorlds);
   });
+  retryWorlds.addEventListener('click', () => void loadWorlds());
   byId('join-yes').addEventListener('click', () => void connect(true));
   byId('join-no').addEventListener('click', () => {
     if (running) return;

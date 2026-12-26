@@ -38,16 +38,21 @@ interface RealmRow {
 /** Holds the sign-in in memory only, until `end`. */
 export class PlaySession {
   readonly #token: string;
-  readonly #expiresAt: number;
+  readonly #earliestExpiry: number;
+  readonly #cookieDeadline: number;
   readonly #ended = new AbortController();
   #connectRequestId?: string;
 
-  private constructor(token: string, expiresAt: number) {
-    this.#expiresAt = expiresAt;
+  private constructor(token: string, sentAt: number, lifetime: number) {
     this.#token = token;
+    // Account issued the sign-in between send and receipt. Stop using it at the
+    // earliest possible expiry, but allow for the latest when waiting out cookies.
+    this.#earliestExpiry = sentAt + lifetime;
+    this.#cookieDeadline = Date.now() + lifetime + COOKIE_WINDOW_MS;
   }
 
   static async signIn(email: string, password: string): Promise<PlaySession> {
+    const sentAt = Date.now();
     const answer = await call<{
       bootstrapToken: string;
       expiresAt: string;
@@ -56,21 +61,16 @@ export class PlaySession {
       method: 'POST',
       body: { accountIdentifier: email, secret: password },
     });
-    const expiresAt = Date.parse(answer.expiresAt);
-    const issuedAt = Date.parse(answer.issuedAt);
+    const lifetime = Date.parse(answer.expiresAt) - Date.parse(answer.issuedAt);
     if (
       typeof answer.bootstrapToken !== 'string' ||
       !answer.bootstrapToken ||
-      !Number.isFinite(expiresAt)
+      !Number.isFinite(lifetime) ||
+      lifetime <= 0
     ) {
       throw new PlayError('UNREACHABLE');
     }
-    // Start a server-reported lifetime at receipt so a fast browser clock cannot shorten it.
-    const deadline =
-      Number.isFinite(issuedAt) && issuedAt < expiresAt
-        ? Date.now() + (expiresAt - issuedAt)
-        : expiresAt;
-    return new PlaySession(answer.bootstrapToken, deadline);
+    return new PlaySession(answer.bootstrapToken, sentAt, lifetime);
   }
 
   /** Stops every open call and refuses new ones, so a late answer cannot replace the cookie. */
@@ -84,20 +84,24 @@ export class PlaySession {
     const requestId = crypto.randomUUID();
     const proof = this.#connectRequestId ?? requestId;
     let bearer: string | undefined = this.#token;
-    const expiresAt = this.#expiresAt;
-    let pending = false;
+    const expiresAt = this.#earliestExpiry;
+    const cookieDeadline = this.#cookieDeadline;
+    let attempted = false;
     let waitUntil = 0;
     let cleared = false;
     return async () => {
       // Account fences LOGIN immediately. A late cookie may take 30 s plus skew to expire.
       const deadline = AbortSignal.timeout(45_000);
       for (let attempt = 0; attempt < 21; attempt++) {
-        // A pending operation can still be confirmed by its exact retry after expiry.
-        if (bearer && !pending && Date.now() >= expiresAt) {
+        // Expiry is a shortcut only before the first send. Even a lost reply
+        // can leave a recorded logout that requires the exact retry (ADR 0031).
+        if (bearer && !attempted && Date.now() >= expiresAt) {
           bearer = undefined;
-          waitUntil = expiresAt + COOKIE_WINDOW_MS;
+          waitUntil = cookieDeadline;
         }
+        let refusal: PlayError | undefined;
         if (bearer) {
+          attempted = true;
           try {
             const reply = await call<{ ended: boolean }>('/logout', {
               method: 'POST',
@@ -107,18 +111,16 @@ export class PlaySession {
             });
             if (typeof reply.ended !== 'boolean')
               throw new PlayError('UNREACHABLE');
-            pending = !reply.ended;
             if (reply.ended) bearer = undefined;
           } catch (error) {
             if (
               !(error instanceof PlayError) ||
-              error.code !== 'LOGOUT_REFUSED' ||
-              Date.now() < expiresAt
+              error.code !== 'LOGOUT_REFUSED'
             )
               throw error;
-            // The bootstrap expired in flight. Only a last connect cookie can still be live.
-            bearer = undefined;
-            waitUntil = expiresAt + COOKIE_WINDOW_MS;
+            // A 401 can precede Account's logout fence. Clear the cookie but
+            // keep the request for retry, even after the last token expires.
+            refusal = error;
           }
         }
         if (!cleared) {
@@ -136,6 +138,7 @@ export class PlaySession {
           if (response.status !== 204) throw new PlayError('UNREACHABLE');
           cleared = true;
         }
+        if (refusal) throw refusal;
         if (!bearer) {
           const remaining = waitUntil - Date.now();
           if (remaining > 0)

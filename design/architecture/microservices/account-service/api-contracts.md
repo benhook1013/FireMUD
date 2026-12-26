@@ -551,7 +551,7 @@ Success returns the usual `data` fields `accountId`, `bootstrapToken`, `issuedAt
 
 ### Logout Retry and Idempotency
 
-The canonical token refresh, replacement, generation, revocation, fencing, logout, and retry contract is defined in [JWT and Token Contracts](../../system-architecture-jwt-and-token-contracts.md). At this Account boundary, `/auth/logout` and `/auth/logout-all` accept the declared request identity, apply the Account-owned durable registry/authority mutation, and publish the local audit/outbox consequence. Raw JWT values are not exposed in API responses or local evidence. The full registry-backed retry contract remains a target. The browser first walk records its own per-token proof as described below.
+The canonical token refresh, replacement, generation, revocation, fencing, logout, and retry contract is defined in [JWT and Token Contracts](../../system-architecture-jwt-and-token-contracts.md). **Target behavior:** At this Account boundary, `/auth/logout` and `/auth/logout-all` accept the declared request identity, apply the Account-owned durable registry/authority mutation, and publish the local audit/outbox consequence. Raw JWT values are not exposed in API responses or local evidence. The full registry-backed retry contract remains a target; `/auth/logout-all` is not currently routable. **Current behavior:** only the default-off browser first walk implements `/auth/logout` for one player-bootstrap sign-in, recording its own per-token proof as described below; it does not implement control UI or account-wide logout.
 
 ### Browser Logout
 

@@ -52,8 +52,9 @@ final class AccountFirstWalkCredentialAbuse implements AutoCloseable {
 
   /**
    * For players known by their own address. Twenty wrong passwords from one address, or five of
-   * them for a name that has five, start a wait there. Other addresses can still use that name, so
-   * nobody can keep its owner out.
+   * them for a name that has five, start a wait there. Failures for a name from other addresses
+   * cannot deny a fresh address by themselves, but can combine with failures already at that
+   * address to start a wait.
    */
   static final AccountCredentialAbusePolicy PLAYERS =
       players(
