@@ -17,7 +17,6 @@ import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.entitymanagement.v1.SealedItem;
-import net.firedevops.firemud.gamesession.v1.PickedMove;
 import net.firedevops.firemud.gamesession.v1.PlayerAction.Kind;
 import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.JsonNodeFactory;
@@ -26,7 +25,7 @@ import tools.jackson.databind.node.JsonNodeFactory;
 final class ItemChanges {
   private final Map<ItemHolder, Map<String, ItemFact>> holders;
   private final Map<String, ItemKind> kinds;
-  private final Predicate<PickedMove> readable;
+  private final Predicate<SealedItem> readable;
   private final int carryLimit;
   private final int groundLimit;
   private final Map<String, ItemHolder> touched = new LinkedHashMap<>();
@@ -35,7 +34,7 @@ final class ItemChanges {
   ItemChanges(
       Map<ItemHolder, Map<String, ItemFact>> holders,
       Map<String, ItemKind> kinds,
-      Predicate<PickedMove> readable,
+      Predicate<SealedItem> readable,
       int carryLimit,
       int groundLimit) {
     this.holders = holders;
@@ -82,7 +81,7 @@ final class ItemChanges {
 
   private String change(SealedItem member) {
     var move = member.getMove();
-    if (!readable.test(move)) return "ITEMS_UNREADABLE";
+    if (!readable.test(member)) return "ITEMS_UNREADABLE";
     var action = move.getAction().getKind();
     var plan = member.getMutation();
     var actor = carried(move);

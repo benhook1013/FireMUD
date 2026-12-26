@@ -97,7 +97,7 @@ public final class WorldItemSetup {
     }
     int expected = count;
     write.executeWithoutResult(status -> {
-      dsl.execute("SET LOCAL lock_timeout = '50ms'");
+      dsl.execute("SET LOCAL lock_timeout = '2s'");
       String input = setup.toString();
       if (dsl.execute(
               """
@@ -121,15 +121,20 @@ public final class WorldItemSetup {
             .isEmpty()) throw new IllegalArgumentException("Different setup for this instance");
         return;
       }
+      // Another launch must see these definitions before it compares its own.
+      dsl.fetch(
+          "SELECT pg_advisory_xact_lock(hashtextextended(?,0))", "entity-item-kinds/" + tenant);
       if (dsl.fetchOptional(
               """
-              SELECT 1 FROM jsonb_to_recordset(?::jsonb) AS n(id uuid,stacks boolean)
-              JOIN entity_item_kind k ON k.tenant_id=? AND k.kind_id=n.id AND k.stacks<>n.stacks LIMIT 1
+              SELECT 1 FROM jsonb_to_recordset(?::jsonb) AS n(id uuid,stacks boolean,holds int)
+              JOIN entity_item_kind k ON k.tenant_id=? AND k.kind_id=n.id
+                AND (k.stacks<>n.stacks OR (k.holds>0)<>(n.holds>0)) LIMIT 1
               """,
               definitions.toString(),
               tenant)
           .isPresent())
-        throw new IllegalArgumentException("An item kind can't start or stop stacking");
+        throw new IllegalArgumentException(
+            "An item kind can't start or stop stacking or holding things");
       dsl.execute(
           """
           INSERT INTO entity_item_kind (tenant_id,kind_id,game_version_id,name,plural,words,stacks,can_carry,holds,worn_where)

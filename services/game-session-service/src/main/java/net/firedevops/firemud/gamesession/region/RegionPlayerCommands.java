@@ -5,6 +5,7 @@ import io.grpc.Deadline;
 import java.math.BigDecimal;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -27,6 +28,7 @@ import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Source;
 import net.firedevops.firemud.gamesession.region.RegionIntake.Input;
 import net.firedevops.firemud.gamesession.region.RegionIntake.Reply;
 import net.firedevops.firemud.gamesession.text.RegionalText;
@@ -101,7 +103,8 @@ public final class RegionPlayerCommands {
   private long room;
   private long roomVersion;
   private boolean saving;
-  private long lastAudienceTick = -1;
+  // A TELL can come from any region of the world, and each counts its own ticks.
+  private final Map<String, Source> lastHeard = new HashMap<>();
   private boolean missed;
   private Answer observer;
   private BooleanSupplier backedUp = () -> false;
@@ -494,10 +497,10 @@ public final class RegionPlayerCommands {
 
   /** Serializes the acknowledgment with duplicate deliveries, without blocking typed input. */
   boolean result(Result result) {
-    return results(List.of(result), -1, List.of());
+    return results(List.of(result), null, List.of());
   }
 
-  boolean results(List<Result> own, long tick, List<RegionalLine> others) {
+  boolean results(List<Result> own, Source source, List<RegionalLine> others) {
     synchronized (delivery) {
       var output = new ArrayList<PlayerOutput>();
       var answered = new ArrayList<String>();
@@ -531,7 +534,7 @@ public final class RegionPlayerCommands {
         }
         if (!own.isEmpty() && answered.isEmpty()) changed(0);
       }
-      boolean newLines = tick > lastAudienceTick && !others.isEmpty();
+      boolean newLines = !others.isEmpty() && source.after(lastHeard.get(source.region()));
       if (newLines && observer == null && answered.isEmpty()) return false;
       boolean slow = backedUp.getAsBoolean();
       if (!slow && missed) output.add(PlayerOutput.notice(RegionalText.render(kind("MISSED"))));
@@ -545,7 +548,7 @@ public final class RegionPlayerCommands {
         if (!slow) missed = false;
       }
       if (newLines) {
-        lastAudienceTick = tick;
+        lastHeard.put(source.region(), source);
         if (slow) missed = true;
       }
       if (!answered.isEmpty()) {

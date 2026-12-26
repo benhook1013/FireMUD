@@ -6,7 +6,7 @@ import static net.firedevops.firemud.entitymanagement.items.ItemHolder.inside;
 
 import io.grpc.Status;
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -14,7 +14,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.UUID;
 import net.firedevops.firemud.common.command.ItemBatchContract;
 import net.firedevops.firemud.common.command.MoveBatchContract;
@@ -96,21 +95,21 @@ final class ItemStore {
             owner.getOwnerCount(),
             turn.getTickId())
         .isEmpty()) throw Status.FAILED_PRECONDITION.asRuntimeException();
-    var known = version(moves, false);
-    var version = known.id();
+    var world = world(moves, false);
+    var version = world.version();
     var roots =
-        load(region.getTenantId(), roots(moves.stream().filter(known::has).toList()), version);
+        load(region.getTenantId(), roots(moves.stream().filter(world::has).toList()), version);
     var names = new ItemNames();
     var response = ReadItemFactsResponse.newBuilder().setTurn(turn);
     var readers = new LinkedHashMap<ItemHolder, List<ItemFacts.Builder>>();
     for (var move : moves) {
       var facts = response.addFactsBuilder().setCommandId(move.getCommandId());
-      if (!known.has(move)) {
+      if (!world.has(move) || !roots.has(carried(move), ground(move))) {
         facts.setUnreadable(true);
         continue;
       }
-      facts.addAllItems(roots.get(carried(move)).values());
-      facts.addAllItems(roots.get(ground(move)).values());
+      facts.addAllItems(roots.items().get(carried(move)).values());
+      facts.addAllItems(roots.items().get(ground(move)).values());
       if (move.getAction().getKind() != Kind.TAKE) continue;
 
       // Preserve every candidate for Game Logic, including ambiguous names and non-containers.
@@ -124,7 +123,11 @@ final class ItemStore {
     }
     var contents = load(region.getTenantId(), readers.keySet(), version);
     readers.forEach((key, requests) -> {
-      var children = contents.get(key).values();
+      if (!contents.has(key)) {
+        for (var facts : requests) facts.clearItems().setUnreadable(true);
+        return;
+      }
+      var children = contents.items().get(key).values();
       for (var facts : requests) facts.addAllItems(children);
     });
     return response.build();
@@ -154,36 +157,42 @@ final class ItemStore {
         names.toString());
   }
 
-  /** The world's game version and the actors whose records agree with it. */
-  private record Version(String id, Set<String> actors) {
+  /** The version its launch gave this world, and the actors whose records agree with it. */
+  private record World(String version, Set<String> actors) {
     boolean has(PickedMove move) {
       return actors.contains(move.getPlayer().getCharacterId());
     }
   }
 
   /** One actor's missing or contradictory record never decides for the others. */
-  private Version version(List<PickedMove> moves, boolean write) {
+  private World world(List<PickedMove> moves, boolean write) {
     var players = JsonNodeFactory.instance.arrayNode();
     for (var move : moves) ItemReads.player(players.addObject(), move.getPlayer());
     var rows =
         dsl.fetch(
             "SELECT q.actor,a.canonical_version_uuid "
-                + (write ? ItemReads.LOCK_PLAYERS : ItemReads.PLAYERS),
+                + (write ? ItemReads.LOCK_PLAYERS : ItemReads.PLAYERS)
+                + """
+                CROSS JOIN LATERAL (
+                  SELECT 1 FROM entity_item_setup s
+                  WHERE s.tenant_id=q.tenant AND s.game_instance_id=q.world
+                    AND s.game_version_id=a.canonical_version_uuid LIMIT 1
+                ) s
+                """,
             players.toString());
-    var actors = new TreeMap<String, Set<String>>();
-    for (var row : rows) {
-      actors
-          .computeIfAbsent(row.get(1, String.class), key -> new HashSet<>())
-          .add(row.get(0, String.class));
-    }
-    return actors.entrySet().stream()
-        .max(Comparator.comparingInt(entry -> entry.getValue().size()))
-        .map(entry -> new Version(entry.getKey(), entry.getValue()))
-        .orElseGet(() -> new Version("", Set.of()));
+    var actors = new HashSet<String>();
+    for (var row : rows) actors.add(row.get(0, String.class));
+    return new World(rows.isEmpty() ? "" : rows.getFirst().get(1, String.class), actors);
   }
 
-  private Map<ItemHolder, Map<String, ItemFact>> load(
-      String tenant, Set<ItemHolder> holders, String version) {
+  /** A holder beyond any limit is left out whole. Only those who need it are refused. */
+  private record Loaded(Map<ItemHolder, Map<String, ItemFact>> items, Set<ItemHolder> overfull) {
+    boolean has(ItemHolder... holders) {
+      return Arrays.stream(holders).noneMatch(overfull::contains);
+    }
+  }
+
+  private Loaded load(String tenant, Set<ItemHolder> holders, String version) {
     var keys = List.copyOf(holders);
     var request = JsonNodeFactory.instance.arrayNode();
     var result = new HashMap<ItemHolder, Map<String, ItemFact>>();
@@ -202,12 +211,15 @@ final class ItemStore {
         var key = keys.get(row.get("n", Integer.class));
         var item = ItemReads.fact(row, key.type());
         var current = result.get(key);
-        // The configured limits keep every holder under this bound.
-        if (current.size() >= 200 || current.put(item.getItemId(), item) != null)
-          throw Status.FAILED_PRECONDITION.asRuntimeException();
+        current.put(item.getItemId(), item);
       }
     }
-    return result;
+    var overfull = new HashSet<ItemHolder>();
+    result.forEach((key, items) -> {
+      if (items.size() > 200) overfull.add(key);
+    });
+    result.keySet().removeAll(overfull);
+    return new Loaded(result, overfull);
   }
 
   ItemBatchAnswers apply(ItemBatch batch) {
@@ -222,14 +234,25 @@ final class ItemStore {
       if (member.getMove().getAction().getKind() == Kind.CREATE) awards.add(plan.getKindId());
     }
     lock(tenant, keys);
-    var known = version(moves, true);
-    var version = known.id();
-    Map<ItemHolder, Map<String, ItemFact>> items =
-        known.actors().isEmpty() ? new HashMap<>() : load(tenant, keys, version);
-    if (known.actors().isEmpty()) awards.clear();
+    var world = world(moves, true);
+    var version = world.version();
+    if (world.actors().isEmpty()) {
+      keys.clear();
+      awards.clear();
+    }
+    var held = load(tenant, keys, version);
     var changes =
         new ItemChanges(
-            items, kinds(dsl, tenant, version, awards), known::has, carryLimit, groundLimit);
+            held.items(),
+            kinds(dsl, tenant, version, awards),
+            member ->
+                world.has(member.getMove())
+                    && held.has(
+                        carried(member.getMove()),
+                        ground(member.getMove()),
+                        inside(member.getMutation().getContainerId())),
+            carryLimit,
+            groundLimit);
     var result = changes.apply(batch);
     changes.persist(this, batch);
     return result;

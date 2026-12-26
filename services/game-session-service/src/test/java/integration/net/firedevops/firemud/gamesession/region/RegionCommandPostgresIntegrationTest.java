@@ -1228,4 +1228,53 @@ class RegionCommandPostgresIntegrationTest {
         .hasSize(100)
         .allMatch(e -> e.line().orElseThrow().getText().equals("hello"));
   }
+
+  @Test
+  void aTellIsAddressedToTheListenersOwnRegion() {
+    var other = OWNER.toBuilder().setRegion(REGION.toBuilder().setRegionId(uuid())).build();
+    activate(other);
+    var ash = player(OWNER, 4);
+    place(ash, "Ash", 101, 5);
+    var bryn = player(other, 4);
+    var p = bryn.getPlayer();
+    store.open(
+        other,
+        address(bryn),
+        p.getPlayableStateNamespaceId(),
+        p.getCharacterId(),
+        p.getAccountId(),
+        4,
+        new Placement("Bryn", 900, 5, 1));
+    store.save(
+        List.of(
+            action(
+                ash,
+                PlayerAction.newBuilder()
+                    .setKind(PlayerAction.Kind.TELL)
+                    .setTarget("bryn")
+                    .setText("hello")
+                    .build())));
+    var pick = pick(OWNER, 0);
+    assertThat(pick.getActorsCount()).isEqualTo(2);
+    var plan =
+        PlanMovesResponse.newBuilder()
+            .setTurn(pick.getTurn())
+            .addPlans(
+                MovePlan.newBuilder()
+                    .setMove(pick.getMoves(0))
+                    .setCost(1)
+                    .setSpeech(SpeechPlan.newBuilder().addListeners(p.getCharacterId()))
+                    .setPresentation(
+                        RegionalLine.newBuilder()
+                            .setKind("TELL")
+                            .setActor("Ash")
+                            .setTarget("Bryn")))
+            .build();
+    store.finish(OWNER, store.seal(pick, plan).orElseThrow(), Optional.empty());
+    var notice = store.pending(1).iterator().next();
+    assertThat(notice.results().getFirst().address()).contains(address(ash));
+    assertThat(notice.observers())
+        .singleElement()
+        .satisfies(line -> assertThat(line.recipients()).containsExactly(address(bryn)));
+  }
 }

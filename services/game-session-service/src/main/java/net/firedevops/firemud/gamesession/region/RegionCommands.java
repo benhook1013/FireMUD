@@ -69,13 +69,22 @@ public interface RegionCommands {
     }
   }
 
+  /** Ticks can only be compared within one region and epoch. */
+  record Source(String region, long epoch, long tick) {
+    boolean after(Source earlier) {
+      return earlier == null
+          || epoch > earlier.epoch
+          || (epoch == earlier.epoch && tick > earlier.tick);
+    }
+  }
+
   record Notice(
       String id,
       RecipientKind recipientKind,
       String recipient,
       List<Result> results,
       List<Observation> observers,
-      Long tick) {
+      Source source) {
     public Notice(String id, RecipientKind recipientKind, String recipient, List<Result> results) {
       this(id, recipientKind, recipient, results, List.of(), null);
     }

@@ -120,7 +120,6 @@ public final class RegionConnections implements RegionSessions {
   private static final class Outputs {
     final ArrayList<Result> own = new ArrayList<>();
     final ArrayList<RegionalLine> others = new ArrayList<>();
-    long tick = -1;
   }
 
   @Override
@@ -137,7 +136,6 @@ public final class RegionConnections implements RegionSessions {
     for (var line : notice.observers()) {
       for (var address : line.recipients()) {
         var group = groups.computeIfAbsent(address, ignored -> new Outputs());
-        group.tick = line.tick();
         group.others.add(line.line());
       }
     }
@@ -150,9 +148,10 @@ public final class RegionConnections implements RegionSessions {
         if (!current(address)) {
           if (!superseded(address)) confirmed = false;
         } else if (player != null && player.served()) {
-          if (notice.tick() == null) {
+          if (notice.source() == null) {
             for (var result : outputs.own) if (!player.result(result)) confirmed = false;
-          } else if (!player.results(outputs.own, outputs.tick, outputs.others)) confirmed = false;
+          } else if (!player.results(outputs.own, notice.source(), outputs.others))
+            confirmed = false;
         } else {
           var status = localEvidence(address);
           if (status != HolderEvidence.GONE && status != HolderEvidence.REPLACED) confirmed = false;

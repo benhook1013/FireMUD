@@ -63,8 +63,14 @@ message CommandHolder {
 message TickNoticePayload {
   repeated CommandNoticeEntry entries = 1;
   // A line occurs once per server, even when everyone in the room speaks.
-  repeated CommandHolder connections = 2;
+  repeated LineRecipient connections = 2;
   repeated ObserverEntry observers = 3;
+}
+
+message LineRecipient {
+  CommandHolder holder = 1;
+  // Only for a listener in another region than the one that made the line.
+  string region_id = 2;
 }
 
 message ObserverEntry {

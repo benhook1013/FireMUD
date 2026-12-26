@@ -20,6 +20,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.command.ItemBatchContract;
 import net.firedevops.firemud.common.command.RegionCommandExamples;
@@ -903,5 +904,114 @@ class RegionItemsPostgresIntegrationTest {
     assertThatThrownBy(
             () -> setup.install(tenant, UUID.randomUUID(), next, List.of(heap), List.of()))
         .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void theWorldDecidesTheVersionWhicheverActorComesFirst() {
+    var wrong =
+        ItemPlayers.assign(characters, tenant, instance, new UUID(9, 9), realm, namespace, 3);
+    var early =
+        ItemPlayers.assign(characters, tenant, instance, new UUID(-1, -1), realm, namespace, 4);
+    for (var bad : List.of(wrong, early)) {
+      var good = create(ash, coins, 1);
+      var other = create(bad, coins, 1);
+      assertThat(apply(good, other).getFirst().hasApplied()).isTrue();
+      assertThat(apply(create(bad, coins, 1), create(ash, coins, 1)).getLast().hasApplied())
+          .isTrue();
+      var facts =
+          items.facts(
+              ReadItemFactsRequest.newBuilder()
+                  .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick))
+                  .addMoves(move(bad, GET, find(ground(), lamp), 1).getMove())
+                  .addMoves(move(ash, GET, find(ground(), lamp), 1).getMove())
+                  .build());
+      assertThat(facts.getFacts(0).getUnreadable()).isTrue();
+      assertThat(facts.getFacts(1).getUnreadable()).isFalse();
+    }
+  }
+
+  @Test
+  void tooManyThingsOnOnePlayerRefuseOnlyThem() {
+    assertThat(
+            dsl.execute(
+                """
+                INSERT INTO entity_item(tenant_id,item_id,kind_id,kind_version_id,stacks,quantity,version,namespace_id,character_id)
+                SELECT ?,uuidv7(),?,?,false,1,1,?,? FROM generate_series(1,201)
+                """,
+                tenant,
+                UUID.fromString(lamp.getKindId()),
+                version,
+                namespace,
+                UUID.fromString(bryn.getCharacterId())))
+        .isEqualTo(201);
+    var facts =
+        items.facts(
+            ReadItemFactsRequest.newBuilder()
+                .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick))
+                .addMoves(move(bryn, GET, find(ground(), lamp), 1).getMove())
+                .addMoves(move(ash, GET, find(ground(), lamp), 1).getMove())
+                .build());
+    assertThat(facts.getFacts(0).getUnreadable()).isTrue();
+    assertThat(facts.getFacts(0).getItemsList()).isEmpty();
+    assertThat(facts.getFacts(1).getItemsCount()).isPositive();
+    var answers = apply(create(bryn, coins, 1), create(ash, coins, 1));
+    assertThat(answers.getFirst().getRefusedReason()).isEqualTo("ITEMS_UNREADABLE");
+    assertThat(answers.getLast().hasApplied()).isTrue();
+  }
+
+  @Test
+  void launchesAtTheSameMomentCannotDisagreeAboutStacking() throws Exception {
+    var kind = kind("a red bead", "red beads", "bead").build();
+    var first = UUID.randomUUID();
+    var second = UUID.randomUUID();
+    try (var pool = Executors.newSingleThreadExecutor()) {
+      var waiting =
+          new TransactionTemplate(transactions)
+              .execute(status -> {
+                setup.install(
+                    tenant,
+                    UUID.randomUUID(),
+                    first,
+                    List.of(kind.toBuilder().setGameVersionId(first.toString()).build()),
+                    List.of());
+                var other =
+                    pool.submit(() ->
+                        setup.install(
+                            tenant,
+                            UUID.randomUUID(),
+                            second,
+                            List.of(
+                                kind.toBuilder()
+                                    .setGameVersionId(second.toString())
+                                    .setStacks(true)
+                                    .build()),
+                            List.of()));
+                assertThatThrownBy(() -> other.get(300, TimeUnit.MILLISECONDS))
+                    .isInstanceOf(TimeoutException.class);
+                return other;
+              });
+      assertThatThrownBy(() -> waiting.get(5, TimeUnit.SECONDS))
+          .hasCauseInstanceOf(IllegalArgumentException.class);
+    }
+    assertThat(
+            dsl.fetchSingle(
+                    "SELECT count(DISTINCT stacks) FROM entity_item_kind WHERE kind_id=?",
+                    UUID.fromString(kind.getKindId()))
+                .get(0, Integer.class))
+        .isOne();
+  }
+
+  @Test
+  void aKindCannotStartOrStopHoldingThings() {
+    var next = UUID.randomUUID();
+    for (var changed :
+        List.of(bag.toBuilder().setHolds(0).build(), lamp.toBuilder().setHolds(3).build())) {
+      var kind = changed.toBuilder().setGameVersionId(next.toString()).build();
+      assertThatThrownBy(
+              () -> setup.install(tenant, UUID.randomUUID(), next, List.of(kind), List.of()))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+    var roomier = bag.toBuilder().setGameVersionId(next.toString()).setHolds(9).build();
+    setup.install(tenant, UUID.randomUUID(), next, List.of(roomier), List.of());
   }
 }

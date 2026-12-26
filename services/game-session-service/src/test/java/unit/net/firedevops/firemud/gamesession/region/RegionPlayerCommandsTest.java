@@ -34,6 +34,7 @@ import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Observation;
 import net.firedevops.firemud.gamesession.region.RegionCommands.RecipientKind;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Source;
 import net.firedevops.firemud.gamesession.region.RegionIntake.Input;
 import net.firedevops.firemud.gamesession.region.RegionIntake.Reply;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
@@ -492,7 +493,12 @@ class RegionPlayerCommandsTest {
     player.receive(step("north"), replies::add);
     var tick =
         new Notice(
-            "tick", RecipientKind.CONNECTION, "front", List.of(applied(take(), 102)), crowd, 10L);
+            "tick",
+            RecipientKind.CONNECTION,
+            "front",
+            List.of(applied(take(), 102)),
+            crowd,
+            new Source("one", 1, 10));
     assertThat(connections.deliver(tick)).isTrue();
     assertThat(connections.deliver(tick)).isTrue();
     assertThat(replies).hasSize(1);
@@ -508,7 +514,7 @@ class RegionPlayerCommandsTest {
             "front",
             List.of(applied(take(), 101)),
             List.of(new Observation(11, 1, line, List.of(FIRST_SOCKET))),
-            11L);
+            new Source("one", 1, 11));
     assertThat(connections.deliver(slow)).isTrue();
     assertThat(replies.remove().outputs()).hasSize(1);
     player.outputAvailable();
@@ -526,7 +532,7 @@ class RegionPlayerCommandsTest {
             "front",
             List.of(),
             List.of(new Observation(12, 1, line, List.of(FIRST_SOCKET))),
-            12L);
+            new Source("one", 1, 12));
     assertThat(connections.deliver(fresh)).isTrue();
     assertThat(connections.deliver(slow)).isTrue();
     assertThat(replies).hasSize(1);
@@ -585,5 +591,29 @@ class RegionPlayerCommandsTest {
   private static String text(TextCommandInterpretationResult result) {
     assertThat(result).isNotNull();
     return result.outputs().getFirst().payload().toString();
+  }
+
+  @Test
+  void linesFromAnotherRegionOrEpochAreNotTakenForOldOnes() {
+    open(FIRST_SOCKET, this::save).observe(replies::add, () -> false);
+    var line = RegionalLine.newBuilder().setActor("Bryn").setKind("TELL").setText("hi");
+    line.setObserver(true);
+    var said = line.build();
+    // A TELL from a quiet region, then the first region again after its ticks started over.
+    var heard = List.of(new Source("one", 1, 40), new Source("two", 1, 3), new Source("one", 2, 0));
+    for (int i = 0; i < 2; i++) {
+      for (var source : heard) {
+        var notice =
+            new Notice(
+                "tell",
+                RecipientKind.CONNECTION,
+                "front",
+                List.of(),
+                List.of(new Observation(source.tick(), 0, said, List.of(FIRST_SOCKET))),
+                source);
+        assertThat(connections.deliver(notice)).isTrue();
+      }
+    }
+    assertThat(replies).hasSize(3);
   }
 }

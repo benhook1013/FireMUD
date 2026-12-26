@@ -18,6 +18,7 @@ import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Observation;
 import net.firedevops.firemud.gamesession.region.RegionCommands.RecipientKind;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Result;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Source;
 import net.firedevops.firemud.gamesession.v1.CommandNoticeEntry;
 import net.firedevops.firemud.gamesession.v1.ObserverEntry;
 import net.firedevops.firemud.gamesession.v1.RegionalLine;
@@ -265,7 +266,9 @@ final class CommandCompletion {
               recipients.computeIfAbsent(
                   address,
                   ignored -> {
-                    payload.addConnections(address.holder());
+                    var recipient = payload.addConnectionsBuilder().setHolder(address.holder());
+                    if (!address.region().getRegionId().equals(dest.region_id()))
+                      recipient.setRegionId(address.region().getRegionId());
                     return payload.getConnectionsCount() - 1;
                   });
           var group =
@@ -320,7 +323,12 @@ final class CommandCompletion {
       if (payload.getObserversCount() > 0 && Boolean.TRUE.equals(row.get("fresh", Boolean.class))) {
         var connections =
             payload.getConnectionsList().stream()
-                .map(holder -> new Address(region(row), text(row, "recipient"), holder))
+                .map(to -> {
+                  var home = region(row);
+                  if (!to.getRegionId().isEmpty())
+                    home = home.toBuilder().setRegionId(to.getRegionId()).build();
+                  return new Address(home, text(row, "recipient"), to.getHolder());
+                })
                 .toList();
         for (var line : payload.getObserversList()) {
           require(line.hasLine() && line.getTickId() == number(row, "tick_id"));
@@ -339,7 +347,10 @@ final class CommandCompletion {
           text(row, "recipient"),
           results,
           others,
-          row.get("tick_id", Long.class));
+          row.get("tick_id") == null
+              ? null
+              : new Source(
+                  text(row, "region_id"), number(row, "region_epoch"), number(row, "tick_id")));
     } catch (InvalidProtocolBufferException invalid) {
       throw new IllegalStateException("Invalid command delivery payload", invalid);
     }
