@@ -32,7 +32,8 @@ CREATE TABLE gs_command_region (
     -- This stays when seal replaces the finished header. Repeated finish writes nothing.
     last_finished_batch_id UUID,
     CHECK (open_batch_id IS DISTINCT FROM last_finished_batch_id OR open_batch_id IS NULL),
-    state TEXT NOT NULL CHECK (state IN ('SETTLING', 'ACTIVE', 'PAUSED', 'STALLED'))
+    -- CLOSING: a successor has shut out the prior owner, which is still the one recorded.
+    state TEXT NOT NULL CHECK (state IN ('SETTLING', 'ACTIVE', 'CLOSING', 'PAUSED', 'STALLED'))
 );
 
 -- Open before intake. Transfer replaces a live binding in place. An ended
