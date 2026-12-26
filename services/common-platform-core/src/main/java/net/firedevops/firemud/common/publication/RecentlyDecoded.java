@@ -5,6 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
+import java.util.function.ToLongBiFunction;
 
 /**
  * Remembers the last few exact inputs of one decoder with their results.
@@ -16,11 +17,24 @@ import java.util.function.Supplier;
 public final class RecentlyDecoded<K, V> {
   private static final int MAX_ENTRIES = 16;
 
-  /** All inputs one decoder holds together. A small published world is already two megabytes. */
+  /**
+   * All entries one decoder holds together, by the size it gives each of them. A small published
+   * world is already two megabytes.
+   */
   static final int MAX_REMEMBERED_BYTES = 16 * 1024 * 1024;
 
   private final Map<K, V> values = new LinkedHashMap<>(MAX_ENTRIES, 0.75f, true);
+  private final ToLongBiFunction<? super K, ? super V> size;
   private long rememberedBytes;
+
+  /** The size covers whatever an entry keeps in memory that its caller could make large. */
+  public RecentlyDecoded(ToLongBiFunction<? super K, ? super V> size) {
+    this.size = Objects.requireNonNull(size, "size");
+  }
+
+  public static <V> RecentlyDecoded<Bytes, V> ofBytes() {
+    return new RecentlyDecoded<>((input, decoded) -> input.value.length);
+  }
 
   /** Decodes bytes, compared in full; an input beyond the whole budget is decoded every time. */
   public static <V> V bytes(RecentlyDecoded<Bytes, V> recent, byte[] input, Supplier<V> decoder) {
@@ -28,6 +42,7 @@ public final class RecentlyDecoded<K, V> {
     return recent.get(new Bytes(input.clone()), decoder);
   }
 
+  /** An entry beyond the whole budget is returned but never kept. */
   public V get(K input, Supplier<V> decoder) {
     Objects.requireNonNull(input, "input");
     synchronized (values) {
@@ -35,19 +50,18 @@ public final class RecentlyDecoded<K, V> {
       if (known != null) return known;
     }
     V decoded = Objects.requireNonNull(decoder.get(), "decoded");
+    long decodedSize = size.applyAsLong(input, decoded);
+    if (decodedSize > MAX_REMEMBERED_BYTES) return decoded;
     synchronized (values) {
-      if (values.put(input, decoded) == null) rememberedBytes += size(input);
-      var eldest = values.keySet().iterator();
+      if (values.put(input, decoded) == null) rememberedBytes += decodedSize;
+      var eldest = values.entrySet().iterator();
       while (values.size() > MAX_ENTRIES || rememberedBytes > MAX_REMEMBERED_BYTES) {
-        rememberedBytes -= size(eldest.next());
+        var dropped = eldest.next();
+        rememberedBytes -= size.applyAsLong(dropped.getKey(), dropped.getValue());
         eldest.remove();
       }
     }
     return decoded;
-  }
-
-  private static long size(Object input) {
-    return input instanceof Bytes bytes ? bytes.value.length : 0;
   }
 
   /** Exact bytes. The hash is computed once because inputs run to megabytes. */

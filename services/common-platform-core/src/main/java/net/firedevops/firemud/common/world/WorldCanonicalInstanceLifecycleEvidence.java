@@ -96,9 +96,9 @@ public record WorldCanonicalInstanceLifecycleEvidence(
 
   private static final RecentlyDecoded<
           RecentlyDecoded.Bytes, WorldCanonicalInstanceLifecycleEvidence>
-      RECENT = new RecentlyDecoded<>();
+      RECENT = RecentlyDecoded.ofBytes();
   private static final RecentlyDecoded<WorldCanonicalInstanceLifecycleEvidence, byte[]>
-      RECENT_CANONICAL = new RecentlyDecoded<>();
+      RECENT_CANONICAL = new RecentlyDecoded<>((evidence, canonical) -> canonical.length);
 
   public WorldCanonicalInstanceLifecycleEvidence {
     Objects.requireNonNull(request, "request");
