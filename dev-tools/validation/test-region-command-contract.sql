@@ -58,7 +58,7 @@ BEGIN
         actor_order,priority,due_tick_id,source_kind,lane,cost,first_tick,depends_on_place,is_step,path_number,
         accepted_at,state)
     VALUES (tenant,instance,'019d22d0-7001-7000-8000-000000000001',region,1,namespace,'SHARED',subject,actor,connection,1,'holder',namespace,
-        1,1,sha256('v1:NORTH'),'v1:NORTH',1,1,10,0,'command','ACTION',1,14,true,true,1,now(),'WAITING');
+        1,1,sha256('v1:NORTH'),'v1:NORTH',1,1,10,0,'PLAYER','ACTION',1,14,true,true,1,now(),'WAITING');
     BEGIN
         UPDATE gs_region_command SET content_fingerprint='short';
         RAISE EXCEPTION 'short fingerprint';
@@ -76,7 +76,7 @@ BEGIN
         actor_order,priority,due_tick_id,source_kind,lane,cost,first_tick,depends_on_place,is_step,path_number,
         accepted_at,state)
     VALUES (tenant,instance,'019d22de-2ba0-7000-8000-000000000000',region,1,namespace,'SHARED',subject,actor,connection,1,'holder',namespace,
-        1,2,sha256('v1:HIT'),'v1:HIT',1,2,0,0,'command','ACTION',1,0,true,false,1,now(),'WAITING');
+        1,2,sha256('v1:HIT'),'v1:HIT',1,2,0,0,'PLAYER','ACTION',1,0,true,false,1,now(),'WAITING');
     IF (SELECT first_tick FROM gs_region_command WHERE state='WAITING' AND depends_on_place
         AND actor_id=actor AND namespace_id=namespace ORDER BY actor_order LIMIT 1) IS DISTINCT FROM 14 THEN
         RAISE EXCEPTION 'priority bypassed typed order';
@@ -131,10 +131,10 @@ BEGIN
     UPDATE gs_command_region SET last_finished_batch_id=open_batch_id,open_batch_id=NULL,last_tick=0,last_batch_tick=0;
     -- Stand-in for a serialized TickNoticePayload. A new binding cannot redirect it.
     INSERT INTO gs_tick_notice (notice_id,tenant_id,game_instance_id,region_id,region_epoch,
-        tick_id,connection_server,payload)
-    VALUES (uuidv7(),tenant,instance,region,1,0,'holder','first'),
-           (uuidv7(),tenant,instance,region,1,0,'other','second'),
-           (uuidv7(),tenant,instance,region,1,NULL,'holder','replaced');
+        tick_id,recipient_kind,recipient,payload)
+    VALUES (uuidv7(),tenant,instance,region,1,0,'CONNECTION','holder','first'),
+           (uuidv7(),tenant,instance,region,1,0,'CONNECTION','other','second'),
+           (uuidv7(),tenant,instance,region,1,NULL,'SERVICE','service','replaced');
     UPDATE gs_command_session SET connection_server='successor',binding_generation=2;
     IF EXISTS (SELECT FROM gs_region_command) OR (SELECT count(*) FROM history_next)<>1
        OR NOT EXISTS (SELECT FROM history_first h CROSS JOIN gs_command_cutoff c
@@ -164,11 +164,11 @@ BEGIN
     IF (SELECT reason FROM gs_command_history h JOIN gs_command_region r
         ON h.batch_id=r.last_finished_batch_id WHERE h.ordinal=0) IS DISTINCT FROM 'WALL'
        OR (SELECT count(*) FROM gs_tick_notice)<>3
-       OR NOT EXISTS (SELECT FROM gs_tick_notice WHERE connection_server='holder' AND payload='first') THEN
+       OR NOT EXISTS (SELECT FROM gs_tick_notice WHERE recipient_kind='CONNECTION' AND recipient='holder' AND payload='first') THEN
         RAISE EXCEPTION 'replacing header lost result or undelivered notice';
     END IF;
     BEGIN
-        UPDATE gs_tick_notice SET payload='' WHERE connection_server='holder';
+        UPDATE gs_tick_notice SET payload='' WHERE recipient='holder';
         RAISE EXCEPTION 'empty notice';
     EXCEPTION WHEN check_violation THEN NULL;
     END;
@@ -181,7 +181,38 @@ BEGIN
     DELETE FROM gs_command_session WHERE session_id=connection AND binding_generation=2
         AND end_reason IS NOT NULL AND places_used=0;
     IF EXISTS (SELECT FROM gs_command_session) THEN RAISE EXCEPTION 'teardown still owed'; END IF;
-    DELETE FROM gs_tick_notice;
+    DELETE FROM gs_tick_notice WHERE recipient_kind='CONNECTION';
+    IF NOT EXISTS (SELECT FROM gs_tick_notice WHERE recipient_kind='SERVICE' AND tick_id IS NULL) THEN
+        RAISE EXCEPTION 'connection teardown removed service answer';
+    END IF;
+
+    -- A service row may have neither session nor path. No new intake is exercised.
+    INSERT INTO gs_region_command (tenant_id,game_instance_id,command_id,region_id,region_epoch,
+        namespace_id,playable_state_scope,actor_id,content_fingerprint,normalized_request,command_revision,
+        actor_order,priority,due_tick_id,source_kind,lane,cost,first_tick,depends_on_place,is_step,
+        accepted_at,state)
+    VALUES (tenant,instance,'019d22de-2ba0-7000-8000-000000000001',region,1,
+        namespace,'SHARED',actor,sha256('service'),'service',1,
+        3,0,2,'SERVICE','EFFECT',1,2,false,false,now(),'WAITING');
+    BEGIN
+        UPDATE gs_region_command SET subject_id=subject;
+        RAISE EXCEPTION 'service command with player fields';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        UPDATE gs_region_command SET source_kind='PLAYER';
+        RAISE EXCEPTION 'player command without original address';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    WITH finished AS (DELETE FROM gs_region_command RETURNING *)
+    INSERT INTO gs_command_history (tenant_id,game_instance_id,command_id,subject_id,actor_id,
+        region_id,region_epoch,tick_id,batch_id,ordinal,effect_id,finished_at,content_fingerprint,state)
+    SELECT tenant_id,game_instance_id,command_id,subject_id,actor_id,region_id,region_epoch,2,
+        gen_random_uuid(),0,uuidv7(),now(),content_fingerprint,'APPLIED' FROM finished;
+    IF NOT EXISTS (SELECT FROM gs_command_history WHERE state='APPLIED'
+        AND result_version IS NULL AND subject_id IS NULL) THEN
+        RAISE EXCEPTION 'missing non-step outcome';
+    END IF;
     IF (SELECT value FROM existing_data) IS DISTINCT FROM 42 THEN
         RAISE EXCEPTION 'changed existing data';
     END IF;

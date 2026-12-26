@@ -86,6 +86,19 @@ public final class CommandTransitions {
     return state == State.WAITING && savedGeneration == lostGeneration && !transferred;
   }
 
+  public enum NoticeRecipient {
+    CONNECTION,
+    SERVICE;
+
+    public boolean accepts(CommandNoticeEntry entry) {
+      return entry.hasHolder() == (this == CONNECTION);
+    }
+
+    public boolean canDelete(boolean confirmed, boolean allRemainingHoldersGoneOrSuperseded) {
+      return confirmed || (this == CONNECTION && allRemainingHoldersGoneOrSuperseded);
+    }
+  }
+
   /** The receiver has verified the notice scope and server. Path breaks use recordBreak. */
   public static boolean shouldAnswer(
       CommandNoticeEntry entry, CommandHolder current, boolean alreadyAnswered) {

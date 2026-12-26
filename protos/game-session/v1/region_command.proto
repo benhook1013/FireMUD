@@ -59,15 +59,16 @@ message CommandHolder {
 }
 
 // Stored in gs_tick_notice. Each transaction groups terminal results by
-// region and original connection server. Delivery needs no history lookup.
+// region and recipient. Delivery needs no history lookup.
 message TickNoticePayload {
   repeated CommandNoticeEntry entries = 1;
 }
 
 message CommandNoticeEntry {
   string command_id = 1;
+  // Required for CONNECTION and absent for SERVICE.
   CommandHolder holder = 2;
-  // Terminal CommandTransitions.State name. Only APPLIED has a result version.
+  // Terminal CommandTransitions.State name. Applied steps require a version.
   string state = 3;
   string reason = 4;
   optional int64 result_version = 5;

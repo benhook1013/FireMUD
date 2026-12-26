@@ -67,7 +67,7 @@ BEGIN
         actor_order,priority,due_tick_id,source_kind,lane,cost,first_tick,depends_on_place,is_step,
         path_number,accepted_at,state)
     SELECT tenant,instance,command,region,1,namespace,'SHARED',subject,actor,session,1,'holder','92b04eab-9c2a-4043-8b9b-07851e651fc4',
-           1,actor_order,sha256('v1:NORTH'),'v1:NORTH',1,actor_order,0,k,'command','ACTION',1,k,
+           1,actor_order,sha256('v1:NORTH'),'v1:NORTH',1,actor_order,0,k,'PLAYER','ACTION',1,k,
            true,true,1,now(),'WAITING'
     FROM moves JOIN headers USING (batch);
     COMMIT;
@@ -99,8 +99,8 @@ BEGIN
     UPDATE gs_command_session s SET places_used=0 FROM moves WHERE s.actor_id=moves.actor;
     UPDATE gs_command_actor a SET last_served_tick=k,last_step_tick=k FROM moves WHERE a.actor_id=moves.actor;
     INSERT INTO gs_tick_notice (notice_id,tenant_id,game_instance_id,region_id,region_epoch,
-        tick_id,connection_server,payload)
-    SELECT uuidv7(),tenant,instance,region,1,k,'holder',decode(notice_hex,'hex') FROM headers;
+        tick_id,recipient_kind,recipient,payload)
+    SELECT uuidv7(),tenant,instance,region,1,k,'CONNECTION','holder',decode(notice_hex,'hex') FROM headers;
     COMMIT;
     DELETE FROM gs_tick_notice WHERE tick_id=k;
     -- Discard temporary generator input. No manual vacuum or table rewrites on measured tables.
