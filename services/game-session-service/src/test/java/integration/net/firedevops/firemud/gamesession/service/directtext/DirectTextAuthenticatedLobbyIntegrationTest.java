@@ -68,6 +68,7 @@ import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthentic
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyJoin.State;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
+import net.firedevops.firemud.gamesession.websocket.BrowserPlayFixture;
 import net.firedevops.firemud.shared.v1.ErrorDetail;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -435,6 +436,55 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
     assertThat(dsl.fetchCount(DSL.table(SCOPE))).isEqualTo(2);
     assertThat(dsl.fetchCount(DSL.table(JOIN))).isEqualTo(2);
     assertThat(parentJson()).isEqualTo(parentBeforeMigration);
+  }
+
+  @Test
+  void repeatedBrowserPlayHoldsAnUnansweredJoinAndRefusesAChangedSelector() {
+    var browser = new BrowserPlayFixture(original, verified, custody, selection, owner);
+    when(account.joinPublicProductionMembership(any(), any(), any(), any()))
+        .thenThrow(new IllegalStateException("Controlled lost JOIN answer"));
+    assertThat(browser.play("1").errorCode()).isEqualTo("UNAVAILABLE");
+    var frozen = joinJson();
+
+    // Both ordinals would select the same target, but they are different inputs.
+    assertThat(browser.play("01").errorCode()).isEqualTo("INVALID_ARGUMENT");
+    assertThat(browser.play("1").errorCode()).isEqualTo("UNAVAILABLE");
+    clock.now = NOW.plusSeconds(60);
+    assertThat(browser.play("1").accepted()).isFalse();
+    assertThat(joinJson()).isEqualTo(frozen);
+    assertThat(dsl.fetchCount(DSL.table(SCOPE))).isOne();
+    verify(account).issueDirectTextConnectScope(any(), any());
+    verify(account).joinPublicProductionMembership(any(), any(), any(), any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void repeatedBrowserPlayRecoversOnlyTheStillCurrentCompletedJoin(boolean stillCurrent) {
+    var instrumented = spy(repository);
+    var loseReadback = new AtomicBoolean(true);
+    doAnswer(
+            call -> {
+              var joined = (DirectTextAuthenticatedLobbyJoin) call.callRealMethod();
+              if (joined.state() == State.COMPLETED && loseReadback.getAndSet(false))
+                throw new IllegalStateException("Controlled loss after committed JOIN");
+              return joined;
+            })
+        .when(instrumented)
+        .readCommittedJoin(any());
+    when(account.joinPublicProductionMembership(any(), any(), any(), any())).thenReturn(positive());
+    var browser =
+        new BrowserPlayFixture(
+            original, verified, custody, selection, owner(instrumented, manager));
+    assertThat(browser.play("1").errorCode()).isEqualTo("UNAVAILABLE");
+    assertThat(loseReadback).isFalse();
+    var frozen = joinJson();
+    if (!stillCurrent) realms();
+
+    assertThat(browser.play("1").accepted()).isEqualTo(stillCurrent);
+    assertThat(joinJson()).isEqualTo(frozen);
+    assertThat(dsl.fetchCount(DSL.table(SCOPE))).isEqualTo(stillCurrent ? 1 : 2);
+    verify(account, times(stillCurrent ? 1 : 2)).issueDirectTextConnectScope(any(), any());
+    verify(account).joinPublicProductionMembership(any(), any(), any(), any());
   }
 
   @Test

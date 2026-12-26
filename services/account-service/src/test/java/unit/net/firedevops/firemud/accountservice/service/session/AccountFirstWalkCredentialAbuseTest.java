@@ -25,7 +25,7 @@ class AccountFirstWalkCredentialAbuseTest {
     // Accepts the connection but never answers, for much longer than a sign-in may wait.
     // The callers close last, because one of them accepts until the server socket closes.
     try (var callers = Executors.newFixedThreadPool(5);
-        var silent = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        var silent = new ServerSocket(0, 50, InetAddress.ofLiteral("127.0.0.1"));
         var limits =
             new AccountFirstWalkCredentialAbuse(
                 new LettuceAccountCoordinationPinnedConnectionProvider(

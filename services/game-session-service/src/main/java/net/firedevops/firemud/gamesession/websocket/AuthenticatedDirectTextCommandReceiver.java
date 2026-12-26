@@ -254,7 +254,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
                 return failure(
                     "INVALID_ARGUMENT", "Use REALMS <world> before JOIN of a different world");
               if (serialize) connection.requireNoOrdinaryAttempt();
-              joinSelected(connection, ordinary, original, result);
+              joinSelected(connection, ordinary, original, result, request.worldSelector());
               if (ordinary == null && fixturePlacements != null) {
                 var placement = fixturePlacements.getIfAvailable();
                 if (placement != null) {
@@ -328,7 +328,11 @@ public final class AuthenticatedDirectTextCommandReceiver {
     } catch (AuthenticatedDirectTextSessions.GameplayLogoutUnavailableException unavailable) {
       return failure("LOGOUT_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
     } catch (AuthenticatedDirectTextSessions.LoginRequiredException missingLogin) {
-      return failure("LOGIN_REQUIRED", "Use LOGIN <email> <password> before REALMS or JOIN");
+      return failure(
+          "LOGIN_REQUIRED",
+          connection.connectContext().isPresent()
+              ? "Use LOGIN before REALMS or JOIN"
+              : "Use LOGIN <email> <password> before REALMS or JOIN");
     } catch (DirectTextAuthenticatedLobbyOwner.TargetNotPermittedException otherRealm) {
       return scopeMismatch();
     } catch (ExpiredWorldSelectionException expiredSelection) {
@@ -492,7 +496,15 @@ public final class AuthenticatedDirectTextCommandReceiver {
       AuthenticatedDirectTextSessions.Connection connection,
       OrdinaryGameplayAdmissionOwner ordinary,
       InitialGameplayLoginAttemptCoordinates original,
-      CanonicalGameplayLoginResult result) {
+      CanonicalGameplayLoginResult result,
+      String worldSelector) {
+    if (ordinary != null && connection.connectContext().isPresent()) {
+      // Both an explicit browser JOIN and the JOIN inside PLAY may lose their readback.
+      // Keep the selection before the lobby freezes or dispatches the request.
+      connection.pendingBrowserJoin =
+          new AuthenticatedDirectTextSessions.PendingBrowserJoin(
+              worldSelector, connection.menu, connection.selectedScope);
+    }
     connection.joinedFixture = null;
     connection.admittedFixture = null;
     connection.joinedOrdinary = null;
@@ -508,6 +520,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
     if (!observation.scopeRecordId().equals(connection.selectedScope.recordId())) {
       throw new IllegalStateException("Current ordinary JOIN scope differs");
     }
+    connection.pendingBrowserJoin = null;
     connection.joinedOrdinary =
         new AuthenticatedDirectTextSessions.JoinedOrdinary(
             connection.selectedScope, observation.requestId());
@@ -545,11 +558,26 @@ public final class AuthenticatedDirectTextCommandReceiver {
       String worldSelector,
       OrdinaryGameplayAdmissionOwner owner) {
     return connection.withLogin((original, result) -> {
-      connection.menu = required(selections).browse().orElseThrow();
-      var selected =
-          required(lobbies).realms(original, result, connection, connection.menu, worldSelector);
-      connection.selectedScope = selected;
-      joinSelected(connection, owner, original, result);
+      var pending = connection.pendingBrowserJoin;
+      if (pending == null) {
+        var menu = required(selections).browse().orElseThrow();
+        var selected = required(lobbies).realms(original, result, connection, menu, worldSelector);
+        connection.menu = menu;
+        connection.selectedScope = selected;
+      } else {
+        if (!pending.selector().equals(worldSelector)) {
+          return Optional.of(failure("INVALID_ARGUMENT", "Use the original joined world for PLAY"));
+        }
+        if (connection.menu != pending.menu()
+            || connection.selectedScope != pending.scope()
+            || required(selections)
+                .resolve(pending.menu(), worldSelector)
+                .filter(pending.scope().publicTarget()::equals)
+                .isEmpty()) {
+          return Optional.of(scopeMismatch());
+        }
+      }
+      joinSelected(connection, owner, original, result, worldSelector);
       return Optional.empty();
     });
   }
