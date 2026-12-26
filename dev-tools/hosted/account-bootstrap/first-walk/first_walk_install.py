@@ -61,6 +61,7 @@ STEPS = (
 _ONCE = {"keys", "cluster", "migration", "databases"}
 # Exit codes of `update`, besides 0 for updated or already current and 1 for stopped before any change.
 NEEDS_NEW_WORLD, PUT_BACK, UPDATE_NEEDS_A_PERSON = 10, 20, 30
+NEEDS_RESTORE = 40  # Of any command: starting it again can't help.
 _LOCAL = {"keys", "terms", "characters", "cluster"}  # These run before there is a cluster to bind to.
 
 
@@ -88,6 +89,11 @@ class FirstWalkInstall:
 
     def ensure_registered(self):
         """Keep the active registration only if a fresh observation gives exactly the same artifact."""
+        try:
+            self.require_whole_coordination()
+        except coordination.CoordinationLost:
+            self.registration.revoke_before_change()
+            raise
         self.refresh_coordination()
         installation = self.journal.operation("installation")
         latest = self.operators.read_registration()
@@ -101,6 +107,10 @@ class FirstWalkInstall:
         registered = self.registration.register(artifact, wanted)
         updates.settle_restored(self)
         return registered
+
+    def require_whole_coordination(self):
+        if self.journal.state("issuer") == "DONE":  # Before that step there is nothing to compare.
+            coordination.require_whole(self.bind(), self.keys)
 
     def refresh_coordination(self):
         """After a Redis restart Account may rely on it again only through a newer binding."""
@@ -800,6 +810,9 @@ def main(argv=None):
     except updates.PutBack as undone:
         print(f"Stopped: {undone}", file=sys.stderr)
         return PUT_BACK
+    except coordination.CoordinationLost as lost:
+        print(f"Stopped: {lost}", file=sys.stderr)
+        return NEEDS_RESTORE
     except (OutcomeUnknown, RuntimeError, ValueError, subprocess.SubprocessError, OSError) as failure:
         # Never the command or its output: only what this tool itself wrote.
         text = str(failure) if isinstance(failure, (RuntimeError, ValueError)) else type(failure).__name__

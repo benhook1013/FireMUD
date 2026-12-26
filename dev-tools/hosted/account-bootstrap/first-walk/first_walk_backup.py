@@ -25,8 +25,13 @@ _IDENTITY = "cluster.tar.gz"
 _DIGESTS = {_DATA: "sha256", _INSTALLATION: "installationSha256", _IDENTITY: "clusterSha256"}
 
 
-def backup(tool, target):
-    """The services stop only while the data is copied inside the node. The file is written after that."""
+def backup(tool, target, *, before_restore=False):
+    """The services stop only while the data is copied inside the node. The file is written after that.
+
+    A world that has lost data is saved only before a restore. As an ordinary backup it would take a good one's place.
+    """
+    if not before_restore:
+        tool.require_whole_coordination()
     require(target.is_absolute() and target.resolve() == target, "Give the backup folder as an absolute path, not a link")
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(not target.stat().st_mode & 0o077 and not any(target.iterdir()), "The backup folder must be empty and private")
@@ -61,8 +66,9 @@ def backup(tool, target):
         **facts, **{key: _digest(target / name) for name, key in _DIGESTS.items()}}, indent=2) + "\n")
     for folder in (target, target.parent):
         _keep_names(folder)
-    tool.open_browser()
-    tool.ensure_registered()
+    if not before_restore:
+        tool.open_browser()
+        tool.ensure_registered()
     tool.out(f"backup: finished in {target}")
 
 
@@ -89,7 +95,7 @@ def restore(tool, source, *, keep=None):
     require(tool.cluster.data_can_be_copied(facts["bytes"]), "The node has too little free disk space for the backup")
     if keep is not None:
         tool.out("restore: saving the present world first")
-        backup(tool, keep)
+        backup(tool, keep, before_restore=True)
     tool.out(f"restore: putting back the world of {facts['at']}")
     tool.out("restore: old passwords, accounts blocked since then and sign-ins ended since then come back with it")
     tool.cluster.load_copy(source / _DATA)

@@ -184,6 +184,8 @@ If `backup` is cut off, delete its target folder. It can hold keys although it i
 
 Restore only a backup that you know is yours. The digests in `backup.json` show damage, but not whether somebody replaced the files. `restore` refuses data with anything but plain files and folders of the four stores.
 
+**Lost Redis data.** Coordination Redis and PostgreSQL only work together from the same moment. If Redis's folder is emptied or damaged, or one of the two is put back by hand, every PLAY is refused for good. So the tool compares a value that every PLAY and every leaving changes in both, before it registers the installation, before an update and before a backup. If they don't fit, it closes the world, stops with exit code 40 and makes no backup, so the older ones stay the newest. Starting it again doesn't help: `restore` the last good backup. With `--to DIR` the damaged world is saved first, and can't be played if it is restored later. A service manager must not restart `play --service` after exit code 40 (`RestartPreventExitStatus=40` in systemd).
+
 A backup returns only to the installation it came from. World's launch is tied to this exact cluster and namespace, and `restore` can't move it to another one yet. Each backup already holds what such a move would need and what can't be made again: `installation.tar.gz` and `cluster.tar.gz`. `restore` checks that all files of the backup are whole, and changes nothing if one is not.
 
 ## Steps
