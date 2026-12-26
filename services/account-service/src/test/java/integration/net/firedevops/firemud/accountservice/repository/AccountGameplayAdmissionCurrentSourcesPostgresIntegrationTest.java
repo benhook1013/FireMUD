@@ -14,6 +14,10 @@ import static org.mockito.Mockito.when;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalRequest;
+import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationRedisClient.InitialLoginDisposalReceipt;
+import org.jooq.exception.DataAccessException;
 import io.grpc.Context;
 import io.grpc.ManagedChannel;
 import io.grpc.MethodDescriptor;
@@ -234,6 +238,105 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
       root.execute("DROP SCHEMA IF EXISTS \"" + schema + "\" CASCADE");
     }
     runOwnedSchemas.clear();
+  }
+
+  @Test
+  void loginCleanupRequiresConfirmedDisposalAndLeavesTheOriginalGuardForRetry() throws Exception {
+    var fixture = newFixture();
+    var dsl = fixture.dsl;
+    var registry = new SimpleMeterRegistry();
+    var configuration = new AccountLoginCleanupConfiguration();
+    var job = configuration.finishedLoginCleanup(dsl, registry);
+    var identity = fixture.committedCandidate.identity();
+    var request = new InitialGameplayLoginDisposalRequest(
+        identity.requestId(), identity.callerContextId(), null);
+    var disposal = new AccountInitialGameplayLoginDisposalRepository(dsl);
+    var intent = fixture.transaction.execute(status -> disposal.begin(request, CALLER_WORKLOAD));
+    String delete = "DELETE FROM account_gameplay_delegation_response_envelopes";
+    job.runPage();
+    assertThatThrownBy(() -> dsl.execute(delete)).isInstanceOf(DataAccessException.class);
+    var receipt = disposalReceipt(intent);
+    var result = fixture.transaction.execute(status -> disposal.finish(intent, receipt));
+    assertThatThrownBy(() -> dsl.execute(delete)).isInstanceOf(DataAccessException.class);
+    assertThatThrownBy(() -> dsl.execute("UPDATE account_gameplay_delegation_response_envelopes"
+        + " SET finished_at = now() - interval '10 days'")).isInstanceOf(DataAccessException.class);
+    job.runPage();
+    assertThat(registry.get("account.login.cleanup.deleted").counter().count()).isZero();
+    ageLoginResponse(fixture);
+    dsl.execute("UPDATE account_login_retention_policy SET held = TRUE");
+    job.runPage();
+    assertThatThrownBy(() -> dsl.execute(delete)).isInstanceOf(DataAccessException.class);
+    dsl.execute("UPDATE account_login_retention_policy SET held = FALSE");
+    try (var holder = fixture.dataSource.getConnection()) {
+      holder.setAutoCommit(false);
+      var first = configuration.finishedLoginCleanup(DSL.using(holder, SQLDialect.POSTGRES),
+          new SimpleMeterRegistry());
+      first.runPage();
+      org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(Duration.ofSeconds(5), job::runPage);
+      assertThat(registry.get("account.login.cleanup.deleted").counter().count()).isZero();
+      holder.rollback();
+    }
+    job.runPage();
+    assertThat(registry.get("account.login.cleanup.deleted").counter().count()).isOne();
+    assertThat(registry.get("account.login.cleanup.oldest.seconds").gauge().value()).isZero();
+    assertThat(dsl.fetchCount(DSL.table("account_gameplay_delegation_response_envelopes"))).isZero();
+    for (String table : List.of("account_gameplay_delegation_issuance_operations",
+        "account_gameplay_delegation_auth_evidence_bundles", "account_gameplay_token_identity_fences",
+        "account_initial_gameplay_login_disposals")) {
+      assertThat(dsl.fetchCount(DSL.table(table))).as(table).isOne();
+    }
+    var replay = fixture.transaction.execute(status -> disposal.begin(request, CALLER_WORKLOAD));
+    var repeated = fixture.transaction.execute(status -> disposal.finish(replay, receipt));
+    assertThat(repeated).isEqualTo(result);
+  }
+
+  @Test
+  void loginCleanupRetainsEvenAnExpiredReplyReferencedByAPlayLease() throws Exception {
+    var fixture = newFixture();
+    var lease = fixture.beginPendingAdmissionLease(fixture.readCurrent(fixture.committedCandidate));
+    var identity = fixture.committedCandidate.identity();
+    var request = new InitialGameplayLoginDisposalRequest(
+        identity.requestId(), identity.callerContextId(), null);
+    var disposal = new AccountInitialGameplayLoginDisposalRepository(fixture.dsl);
+    var intent = fixture.transaction.execute(status -> disposal.begin(request, CALLER_WORKLOAD));
+    var receipt = disposalReceipt(intent);
+    fixture.transaction.executeWithoutResult(status -> disposal.finish(intent, receipt));
+    ageLoginResponse(fixture);
+    var registry = new SimpleMeterRegistry();
+    new AccountLoginCleanupConfiguration().finishedLoginCleanup(fixture.dsl, registry).runPage();
+    assertThat(registry.get("account.login.cleanup.oldest.seconds").gauge().value())
+        .isGreaterThanOrEqualTo(Duration.ofDays(8).toSeconds());
+    assertThatThrownBy(() ->
+        fixture.dsl.execute("DELETE FROM account_gameplay_delegation_response_envelopes"))
+        .isInstanceOf(DataAccessException.class);
+    assertThat(fixture.readLeaseOperation(lease).evidence()).isEqualTo(lease);
+  }
+
+  // Only the Redis acknowledgement is stipulated. The SQL owner writes its actual terminal proof.
+  private static InitialLoginDisposalReceipt disposalReceipt(
+      AccountInitialGameplayLoginDisposalRepository.Intent intent) throws Exception {
+    var receipt = mock(InitialLoginDisposalReceipt.class);
+    when(receipt.tokenHash()).thenReturn(intent.tokenHash());
+    when(receipt.tombstoneSha256()).thenReturn(HexFormat.of().formatHex(
+        MessageDigest.getInstance("SHA-256").digest(intent.tombstoneBytes())));
+    when(receipt.localAofCount()).thenReturn(1L);
+    when(receipt.replicaAofCount()).thenReturn(1L);
+    return receipt;
+  }
+
+  private static void ageLoginResponse(Fixture fixture) {
+    var dsl = fixture.dsl;
+    // Shift both clocks in the private test schema, then restore the guard before any DELETE.
+    fixture.transaction.executeWithoutResult(status -> {
+      dsl.execute("ALTER TABLE account_gameplay_delegation_response_envelopes"
+          + " DISABLE TRIGGER account_login_retention");
+      assertThat(dsl.execute("UPDATE account_gameplay_delegation_response_envelopes"
+          + " SET finished_at = now() - interval '8 days',"
+          + " response_recovery_expiry_epoch_ms = response_recovery_expiry_epoch_ms - 777600000"
+          + " WHERE finished_at IS NOT NULL")).isOne();
+      dsl.execute("ALTER TABLE account_gameplay_delegation_response_envelopes"
+          + " ENABLE TRIGGER account_login_retention");
+    });
   }
 
   @Test
