@@ -8,7 +8,7 @@ The manifests are in [`k8s/overlays/playable-dev`](../../../../k8s/overlays/play
 
 ## Run it
 
-Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Game Session runs as that UID and must own its private folder. You need Docker, `kubectl`, `kind-0.33.0` and Python 3.11 or newer with `grpcio`, `cryptography`, `PyYAML` and `websocket-client`. The Python used for the installed PLAY proof (`FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON`) works if it has all four; write its path wherever `python3` stands below.
+Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root: Game Session runs as the owner of your install folder, because it must own its private part of it. You need Docker, `kubectl`, `kind-0.33.0` and Python 3.11 or newer with `grpcio`, `cryptography`, `PyYAML` and `websocket-client`. The Python used for the installed PLAY proof (`FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON`) works if it has all four; write its path wherever `python3` stands below.
 
 1. **Give WSL its memory.** In `%UserProfile%\.wslconfig` on Windows, then `wsl --shutdown` once:
 
@@ -180,6 +180,8 @@ Run the tests with `python3 dev-tools/hosted/account-bootstrap/test-first-walk-i
 On a cloud machine, an installation went through every step without help in about 20 minutes, with the images already built. The whole walk passed on Telnet and from a browser connection, with all services restarted in the middle. After a restart of the machine `reregister` brought it back in about three minutes. When Game Session was killed in the middle of a MOVE, the move was finished once and the player could go on after about 90 seconds. The same held for two players, both when both were moving and when one was moving while the other was in PLAY. `play` was used by hand over Telnet and on the `/play` page in Chromium.
 
 `update` was tried on such an installation with prebuilt images. A version with a new migration in Account, Game Session and World was installed in about five minutes, and both players stood where they had stopped. A version that had changed an applied migration was refused with exit 10 while the game kept running. A version whose migration failed was undone with exit 20 after about ten minutes, most of it waiting for the new services, and both players could go on in the old version.
+
+CI repeats an installation and a walk on both connections with `first_walk_smoke.py`; see [PR Smoke](../../../../design/developer-workflows/validation-and-runtime-proof.md#pr-smoke).
 
 **Not proven:** any other machine, and an installation with less memory or a slower processor. The first PLAY after a restart is the slowest: 16 to 20 seconds on the cloud machine, with its last step at 3.4 to 4.4 of 8 seconds, and let in after 6 of 6 restarts. With two of the four processors kept busy it took 24 seconds and was about 13 seconds into Account's 15-second lease, so a much slower machine would be refused. Logging in again and repeating PLAY then works, because the services have warmed up.
 

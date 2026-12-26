@@ -228,7 +228,8 @@ class FirstWalkInstall:
 
     def _overlay(self, images=None):
         images = images or self.journal.receipt("images")
-        return manifests.pinned_overlay(self.cluster.render_overlay(), images["workloads"])
+        return manifests.pinned_overlay(
+            self.cluster.render_overlay(), images["workloads"], self.folder.stat().st_uid)
 
     def _inputs(self):
         serving_ca = self.cluster.get("configmap", "kube-root-ca.crt")["data"]["ca.crt"]
