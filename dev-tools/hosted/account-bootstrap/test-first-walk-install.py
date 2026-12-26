@@ -1532,6 +1532,10 @@ class InstallOrderTest(unittest.TestCase):
         self.bind = refusing
         with self.assertRaisesRegex(RuntimeError, "never will create one"):
             self.run_tool()
+        with patch.object(installer, "delete_own_cluster") as deleted:
+            with self.assertRaisesRegex(RuntimeError, "has a tenant"):
+                installer.FirstWalkInstall(self.folder, SimpleNamespace(kind="kind")).discard()
+            deleted.assert_not_called()
         self.run_tool()
         self.assertEqual((len(requests), self.events.count("tenant"), self.events.count("draft")), (2, 2, 1))
 
