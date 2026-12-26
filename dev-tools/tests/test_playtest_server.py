@@ -281,6 +281,16 @@ class Tick(unittest.TestCase):
             self.server.tick()
         self.assertEqual([self.stop, f"tool backup {self.commits[0][:7]}", self.start], self.calls)
 
+        # A person has installed a newer version with a new world.
+        self.server.prepare(*self.server.fetch_release())
+        self.in_the_journal = self.commits[2]
+        self.server.adopt(self.commits[2])
+        self.server.retry()
+        self.codes["update"] = 0
+        self.server.tick()
+        self.assertEqual((self.commits[2],) * 2, self.installed())
+        self.assertEqual("ok", self.status()["state"])
+
     def test_skips_a_version_that_failed_but_tries_the_next(self):
         self.publish(self.commits[1])
         self.codes["update"] = 20

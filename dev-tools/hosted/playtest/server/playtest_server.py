@@ -298,7 +298,7 @@ class Server:
         elif code == NEEDS_NEW_WORLD:
             # The old version stays open, with its backups. Later versions hold the same change.
             self.save(changing=None, starting="game", newWorld=True)
-            print("This version needs a new world, so updates wait for a person", file=sys.stderr)
+            print(f"{commit} can't keep this world, so the old version stays open and updates wait for a person", file=sys.stderr)
         elif code == ROLLED_BACK:
             # Only this version is skipped: a later one may hold the fix.
             self.save(changing=None, starting="game", waiting=None, failed=commit)

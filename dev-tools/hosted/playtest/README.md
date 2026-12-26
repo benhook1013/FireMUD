@@ -54,6 +54,15 @@ systemctl disable --now firemud-playtest
 
 Then run the install tool's `restore` as `firemud`, from `/var/lib/firemud-playtest/current/checkout`. If it was cut off, run it again. Once it has finished, run `systemctl enable firemud-playtest`, `playtest_server.py retry`, which starts the game, and `systemctl enable --now firemud-playtest-tick.timer`.
 
+## Start a new world
+
+This deletes the world, its accounts and its characters for good, and its backups can't be put back into the new one. Do it only when the owner has agreed.
+
+1. Close the game with the three commands under [Backups](#backups).
+2. Delete the cluster as `firemud`, with the command from the [install tool's guide](../account-bootstrap/first-walk/README.md#when-a-step-was-cut-off), and move `/var/lib/firemud-playtest/world` aside. Create it again as in step 3 below.
+3. Install the new version with step 6 below. Then run `playtest_server.py adopt <commit>`, `systemctl enable firemud-playtest`, `playtest_server.py retry`, which opens the game and lets updates continue, and `systemctl enable --now firemud-playtest-tick.timer`.
+4. Once players can get in and a new backup has arrived, delete the folder that you moved aside. It holds the old world's keys.
+
 ## Install
 
 As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every finding of the security reviews is settled.
@@ -84,7 +93,7 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
    ```
 
    `dockerGid` is the number from `getent group docker`. Make the backup key with `age-keygen` on another computer, protect it with a passphrase (`age --passphrase`) and keep it in two places, never on this server or in OneDrive.
-6. Run `playtest_server.py prepare` with the variables from `firemud-playtest-tick.service`. It prints the release's folder. **Before you create a world that is to be kept**, check that this version holds [PR 3662](https://github.com/benhook1013/FireMUD/pull/3662) (limits at the entrance) and [PR 3666](https://github.com/benhook1013/FireMUD/pull/3666), which raises the number of times a world can be entered in its life from 4,096 to 10,000. That number is fixed when the world is created, and no update can raise it. As `firemud`, install the game from its `checkout` with that `release.json`, the creator terms and the folder `/var/lib/firemud-playtest/world`. Then run its `public --origin https://dev.preview.firedevops.net:8443`, which also switches on the PROXY listener.
+6. Run `playtest_server.py prepare` with the variables from `firemud-playtest-tick.service`. It prints the release's folder. **Before you create a world that is to be kept**, check that this version holds [PR 3662](https://github.com/benhook1013/FireMUD/pull/3662) (limits at the entrance) and [PR 3666](https://github.com/benhook1013/FireMUD/pull/3666), which raises the number of times a world can be entered in its life from 4,096 to 10,000. That number is fixed when the world is created, and no update can raise it. It also has to hold the change that lets a world grow beyond about 20 rooms, which has no pull request yet. **A world made before that change is only a trial:** `update` will refuse that version, the trial world stays open on its old one, and the status says `needs-new-world`. Then [start a new world](#start-a-new-world), once. As `firemud`, install the game from its `checkout` with that `release.json`, the creator terms and the folder `/var/lib/firemud-playtest/world`. Then run its `public --origin https://dev.preview.firedevops.net:8443`, which also switches on the PROXY listener.
 7. Run `playtest_server.py adopt <commit>`, then `systemctl enable --now firemud-playtest firemud-playtest-web`.
 8. Try the entrance while it is closed: `kubectl apply -f certificate.yaml`, wait for the certificate, then `systemctl enable --now firemud-playtest-tick.timer`. When its first run has written `/var/lib/firemud-playtest/entrance.pem`, run `systemctl enable --now haproxy`. Forward ports 8443 and 32016 through SSH, point `dev.preview.firedevops.net` at `127.0.0.1` in your own `hosts` file, and play in the browser and over Telnet. Then check:
    - `sshd -T` shows `passwordauthentication no`.
