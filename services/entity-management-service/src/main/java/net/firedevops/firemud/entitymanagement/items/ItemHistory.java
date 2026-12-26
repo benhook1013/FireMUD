@@ -1,5 +1,6 @@
 package net.firedevops.firemud.entitymanagement.items;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import org.jooq.DSLContext;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -11,6 +12,9 @@ public final class ItemHistory {
   private final TransactionTemplate transaction;
   private final int days;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The injected DSLContext is a shared service dependency")
   public ItemHistory(DSLContext dsl, PlatformTransactionManager transactions, int days) {
     if (days < 1) throw new IllegalArgumentException("Invalid item audit retention");
     this.dsl = dsl;

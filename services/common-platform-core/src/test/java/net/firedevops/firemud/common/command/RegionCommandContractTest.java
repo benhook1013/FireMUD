@@ -23,6 +23,8 @@ import net.firedevops.firemud.common.command.CommandTransitions.LookDecision;
 import net.firedevops.firemud.common.command.CommandTransitions.Queued;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.common.command.CommandTransitions.Step;
+import net.firedevops.firemud.entitymanagement.v1.ItemFact;
+import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
@@ -32,6 +34,57 @@ import net.firedevops.firemud.gamesession.v1.TickNoticePayload;
 import org.junit.jupiter.api.Test;
 
 class RegionCommandContractTest {
+  @Test
+  void itemNamesSearchBothRootsAndChooseTheOldestAccessibleMatchInEitherOrder() {
+    var brass =
+        ItemKind.newBuilder()
+            .setKindId("2555eb2a-240b-4a14-92e3-ce58c0303516")
+            .setName("a brass lamp")
+            .setPlural("brass lamps")
+            .addWords("lantern")
+            .build();
+    var tin =
+        brass.toBuilder()
+            .setKindId("2555eb2a-240b-4a14-92e3-ce58c0303517")
+            .setName("a tin lamp")
+            .setPlural("tin lamps")
+            .clearWords()
+            .build();
+    var ground =
+        ItemFact.newBuilder()
+            .setItemId("019d22d0-7001-789a-8152-bb3a0aa51645")
+            .setKind(brass)
+            .setHolder(ItemFact.Holder.GROUND)
+            .setQuantity(1)
+            .build();
+    var carried =
+        ground.toBuilder()
+            .setItemId("019d22d0-7002-789a-8152-bb3a0aa51645")
+            .setHolder(ItemFact.Holder.CARRIED)
+            .build();
+    var other =
+        carried.toBuilder().setItemId("019d22d0-7003-789a-8152-bb3a0aa51645").setKind(tin).build();
+    var child =
+        ground.toBuilder()
+            .setItemId("019d22d0-7000-789a-8152-bb3a0aa51645")
+            .setHolder(ItemFact.Holder.CONTAINER)
+            .setContainerId("019d22d0-7004-789a-8152-bb3a0aa51645")
+            .build();
+    var facts = List.of(child, carried, other, ground);
+    var names = new RegionalWords.ItemNames();
+    java.util.function.Predicate<ItemFact> root = f -> f.getHolder() != ItemFact.Holder.CONTAINER;
+    for (var order : List.of(facts, facts.reversed())) {
+      assertEquals(Map.of(brass.getKindId(), ground), names.matches(order, "my LANTERN", root));
+      assertEquals(
+          Map.of(brass.getKindId(), carried),
+          names.matches(order, "a BRASS lamp", f -> f.getHolder() == ItemFact.Holder.CARRIED));
+      assertEquals(
+          Map.of(brass.getKindId(), ground, tin.getKindId(), other),
+          names.matches(order, "the lamps", root));
+      assertTrue(names.matches(order, "an", root).isEmpty());
+    }
+  }
+
   @Test
   void everyEdgeIsExplicitAndTerminalOutcomesAreFinal() {
     var edges =

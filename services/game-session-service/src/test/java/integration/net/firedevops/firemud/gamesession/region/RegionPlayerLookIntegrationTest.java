@@ -303,6 +303,38 @@ class RegionPlayerLookIntegrationTest {
     assertThatThrownBy(() -> attempt(0)).isInstanceOf(StatusRuntimeException.class);
   }
 
+  @Test
+  void oneStatementAlsoNamesTheConnectedPeopleInTheRoom() {
+    // Twenty-three people here, one next door and one here who has gone.
+    db.execute(
+        """
+        WITH people AS (SELECT n, gen_random_uuid() AS id FROM generate_series(1, 25) n), sessions AS (
+          INSERT INTO gs_command_session (tenant_id, game_instance_id, namespace_id, actor_id, session_id,
+              subject_id, binding_generation, connection_server, front_end_generation, capacity, away, end_reason)
+          SELECT r.tenant_id, r.game_instance_id, s.namespace_id, p.id, gen_random_uuid(), gen_random_uuid(),
+              1, 'front', 3, 5, p.n = 1, CASE WHEN p.n = 25 THEN 'LOGOUT' END
+          FROM gs_command_region r CROSS JOIN gs_command_session s CROSS JOIN people p)
+        INSERT INTO gs_command_actor (tenant_id, game_instance_id, region_id, region_epoch, namespace_id,
+            actor_id, open_binding_generation, display_name, room_instance_id, location_version, lifecycle_epoch)
+        SELECT r.tenant_id, r.game_instance_id, r.region_id, r.region_epoch, a.namespace_id, p.id, 1,
+            'Person' || p.n, CASE WHEN p.n = 24 THEN 102 ELSE 101 END, 1, 1
+        FROM gs_command_region r CROSS JOIN gs_command_actor a CROSS JOIN people p
+        """);
+    when(client.look(any(), any()))
+        .thenAnswer(call -> {
+          ResolveRegionLookRequest request = call.getArgument(0);
+          assertThat(request.getActorsList())
+              .hasSize(20)
+              .allMatch(actor -> actor.getRoomInstanceId() == 101)
+              .allMatch(actor -> actor.getAway() == actor.getName().equals("Person1"))
+              .noneMatch(actor -> List.of("Person24", "Person25").contains(actor.getName()));
+          assertThat(request.getOthers()).isEqualTo(3);
+          return answer(request);
+        });
+    assertThat(attempt(0)).isInstanceOf(View.class);
+    assertThat(queries.get()).isOne();
+  }
+
   private static Target target(long sequence) {
     var holder =
         CommandHolder.newBuilder()

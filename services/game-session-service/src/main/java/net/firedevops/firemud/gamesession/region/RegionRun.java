@@ -75,10 +75,7 @@ final class RegionRun {
   private Optional<MoveBatchAnswers> answers = Optional.empty();
   private Optional<ItemBatchAnswers> items = Optional.empty();
   private boolean settledWorld;
-  private volatile boolean entityInstalled;
-  private volatile boolean entityPublished;
-  private volatile boolean installingEntity;
-  private volatile long nextEntityAttempt;
+  private final EntityReadiness entity;
   private Deadline deadline;
   private boolean takeover;
   private boolean recheckAssignment;
@@ -99,7 +96,8 @@ final class RegionRun {
     control =
         new LeaseControl(
             new RegionBackoff(target.region(), services.settings.alertAfterAttempts()));
-    nextEntityAttempt = due = retryAt = now;
+    entity = new EntityReadiness(now);
+    due = retryAt = now;
     owner =
         RegionOwner.newBuilder()
             .setRegion(target.region())
@@ -178,6 +176,51 @@ final class RegionRun {
       if (lost) return;
       lost = true;
       if (lease != null) lease.retire();
+    }
+  }
+
+  /**
+   * Written by both the tick and the independent installation. Kept apart so the tick's own state
+   * stays with its single worker.
+   */
+  private static final class EntityReadiness {
+    private boolean installed;
+    private boolean published;
+    private boolean running;
+    private long nextAttempt;
+
+    EntityReadiness(long now) {
+      nextAttempt = now;
+    }
+
+    synchronized boolean due(long now) {
+      return !running && !published && now - nextAttempt >= 0;
+    }
+
+    synchronized void started() {
+      running = true;
+    }
+
+    synchronized boolean installed() {
+      return installed;
+    }
+
+    synchronized void settled() {
+      installed = true;
+    }
+
+    synchronized void ready() {
+      published = true;
+    }
+
+    synchronized void unavailable(long retryAt) {
+      published = false;
+      nextAttempt = retryAt;
+    }
+
+    synchronized void ended(long retryAt) {
+      running = false;
+      nextAttempt = retryAt;
     }
   }
 
@@ -362,17 +405,17 @@ final class RegionRun {
   }
 
   boolean needsEntity(long time) {
-    return !installingEntity && !entityPublished && time - nextEntityAttempt >= 0;
+    return entity.due(time);
   }
 
   // This job never occupies the tick or lease renewal workers. A stale owner
   // cannot publish readiness, even if the RPC finished immediately before takeover.
   void installEntity(Executor executor) {
-    installingEntity = true;
+    entity.started();
     executor.execute(() -> {
       try {
         if (!current()) return;
-        if (!entityInstalled) {
+        if (!entity.installed()) {
           var request =
               SettleItemRegionRequest.newBuilder()
                   .setInstalling(owner)
@@ -381,16 +424,15 @@ final class RegionRun {
           var reply = services.calls.settleItems(request, recoveryDeadline());
           if (reply.hasStaleOwner()) retire();
           if (!reply.hasInstalledWithoutItems()) return;
-          entityInstalled = true;
+          entity.settled();
         }
         if (!permitted()) return;
         services.recovery.entityReady(owner);
-        entityPublished = true;
+        entity.ready();
       } catch (RuntimeException unavailable) {
         // Retry independently. Selection keeps blocked items behind their own time gate.
       } finally {
-        nextEntityAttempt = now() + TimeUnit.SECONDS.toNanos(1);
-        installingEntity = false;
+        entity.ended(now() + TimeUnit.SECONDS.toNanos(1));
       }
     });
   }
@@ -474,9 +516,9 @@ final class RegionRun {
 
   // Join both calls before changing phase, retaining a verified reply even if
   // its peer times out. Each retry consumes one shared reservation.
-  private void dispatch(boolean settling, boolean recovering, boolean world, boolean entity) {
+  private void dispatch(boolean settling, boolean recovering, boolean world, boolean things) {
     var limit = recovering ? recoveryDeadline() : deadline;
-    if (!entity) {
+    if (!things) {
       if (world) sendWorld(settling, recovering, limit);
       return;
     }
@@ -491,7 +533,7 @@ final class RegionRun {
     }
     try {
       items = Optional.of(pending.get());
-      if (settling) entityInstalled = true;
+      if (settling) entity.settled();
     } catch (InterruptedException interrupted) {
       pending.cancel(true);
       Thread.currentThread().interrupt();
@@ -586,8 +628,7 @@ final class RegionRun {
     }
     if (planned.getPlansList().stream()
         .anyMatch(plan -> "ITEM_UNAVAILABLE".equals(plan.getRefusalReason()))) {
-      nextEntityAttempt = now() + TimeUnit.SECONDS.toNanos(1);
-      entityPublished = false;
+      entity.unavailable(now() + TimeUnit.SECONDS.toNanos(1));
     }
     if (sealed.isEmpty()) {
       phase = Phase.DUE;

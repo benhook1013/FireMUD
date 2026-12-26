@@ -18,6 +18,7 @@ import net.firedevops.firemud.gamesession.v1.RegionalLine;
 
 /** Public text boundary for both transports. Never show exception details or an unknown code. */
 public final class RegionalText {
+  public static final String UNAVAILABLE = "You can't do that right now.";
   private static final String UNKNOWN = "That may not have happened. Check before you try again.";
 
   private RegionalText() {}
@@ -131,7 +132,8 @@ public final class RegionalText {
       case "TOO_LONG" -> "That's too long to say.";
       case "TOO_MANY_LISTENERS" -> "There are too many people here to be heard.";
       case "LOST_BEFORE_STAGING" -> "You didn't do that, because an earlier step failed.";
-      case "ITEM_UNAVAILABLE" -> "You can't do that right now.";
+      // Neither was ever sent to the service that keeps the items.
+      case "ITEM_UNAVAILABLE", "PLACE_UNCONFIRMED" -> UNAVAILABLE;
       default -> UNKNOWN;
     };
   }

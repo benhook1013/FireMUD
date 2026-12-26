@@ -1,5 +1,6 @@
 package net.firedevops.firemud.entitymanagement.items;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -20,6 +21,9 @@ public final class WorldItemSetup {
   private final TransactionTemplate write;
   private final int groundLimit;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The injected DSLContext is a shared service dependency")
   public WorldItemSetup(DSLContext dsl, PlatformTransactionManager transactions, int groundLimit) {
     if (groundLimit < 1 || groundLimit > 200)
       throw new IllegalArgumentException("Invalid ground capacity");

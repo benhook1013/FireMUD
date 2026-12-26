@@ -410,8 +410,7 @@ class RegionPlayerCommandsTest {
     assertThat(replies.poll(3, TimeUnit.SECONDS)).isNotNull();
     assertThat(replies.poll(3, TimeUnit.SECONDS)).isNotNull();
     assertThat(observed).isNotEmpty().containsOnly(2L);
-    for (var kind :
-        List.of(TextCommandType.HELP, TextCommandType.STATUS, TextCommandType.INVENTORY)) {
+    for (var kind : List.of(TextCommandType.HELP, TextCommandType.STATUS)) {
       assertThat(commands.receive(new TextCommand(kind, List.of(), kind.name()), replies::add))
           .isFalse();
     }
@@ -455,7 +454,14 @@ class RegionPlayerCommandsTest {
             11L);
     assertThat(connections.deliver(slow)).isTrue();
     assertThat(replies.remove().outputs()).hasSize(1);
+    player.outputAvailable();
+    assertThat(replies).isEmpty();
     busy.set(false);
+    player.outputAvailable();
+    player.outputAvailable();
+    assertThat(replies).hasSize(1);
+    assertThat(replies.remove().outputs().getFirst().payload().toString())
+        .contains("You missed some of what happened.");
     var fresh =
         new Notice(
             "fresh",
@@ -467,6 +473,49 @@ class RegionPlayerCommandsTest {
     assertThat(connections.deliver(fresh)).isTrue();
     assertThat(connections.deliver(slow)).isTrue();
     assertThat(replies).hasSize(1);
-    assertThat(replies.remove().outputs()).hasSize(2);
+    assertThat(replies.remove().outputs()).hasSize(1);
+  }
+
+  @Test
+  void speechAndItemsNeverAnswerInTheWordsOfAStep() throws Exception {
+    var player =
+        open(
+            FIRST_SOCKET,
+            inputs ->
+                inputs.stream()
+                    .map(i ->
+                        Optional.of(new Reply(Admission.NO_PLACE, Optional.empty(), "NO_PLACE", 0)))
+                    .toList());
+    var say = new TextCommand(TextCommandType.SAY, List.of("hello"), "say hello");
+    waiting.set(true);
+    player.receive(say, replies::add);
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("You can't do that right now.");
+    player.receive(step("north"), replies::add);
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("Movement is paused.");
+    waiting.set(false);
+    player.receive(say, replies::add);
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS)))
+        .contains("Too many commands waiting. Try again shortly.");
+  }
+
+  @Test
+  void aFailedAwayMarkIsAnsweredAndNeverHoldsUpTheNextCommand() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var afk = new TextCommand(TextCommandType.AFK, List.of(), "afk");
+    when(look.away(any(), any(), org.mockito.ArgumentMatchers.anyBoolean()))
+        .thenThrow(new IllegalStateException("database"))
+        .thenReturn(true)
+        .thenReturn(false);
+    assertThat(player.receive(afk, replies::add)).isTrue();
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("You can't do that right now.");
+    assertThat(player.receive(afk, replies::add)).isTrue();
+    assertThat(text(replies.poll(3, TimeUnit.SECONDS))).contains("You are marked as away.");
+    assertThat(player.receive(step("north"), replies::add)).isTrue();
+    assertThat(take().command().getSessionSequence()).isEqualTo(1);
+  }
+
+  private static String text(TextCommandInterpretationResult result) {
+    assertThat(result).isNotNull();
+    return result.outputs().getFirst().payload().toString();
   }
 }

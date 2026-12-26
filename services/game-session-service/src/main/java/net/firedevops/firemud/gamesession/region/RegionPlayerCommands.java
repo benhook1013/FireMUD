@@ -105,6 +105,9 @@ public final class RegionPlayerCommands {
   private BooleanSupplier backedUp = () -> false;
   private volatile boolean away;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The live socket's writer and its queue check")
   public void observe(Answer socket, BooleanSupplier congested) {
     synchronized (delivery) {
       observer = socket;
@@ -112,9 +115,26 @@ public final class RegionPlayerCommands {
     }
   }
 
-  public boolean markAway(boolean value) {
+  /** Called as the socket drains, even when nobody else speaks again. */
+  public void outputAvailable() {
+    synchronized (delivery) {
+      if (missed
+          && served()
+          && observer != null
+          && !backedUp.getAsBoolean()
+          && observer.write(success(PlayerOutput.notice(RegionalText.render(kind("MISSED")))))) {
+        missed = false;
+      }
+    }
+  }
+
+  private boolean markAway(boolean value) {
     if (away == value) return true;
-    if (!served() || !look.away(binding.player(), address(), value)) return false;
+    try {
+      if (!look.away(binding.player(), address(), value)) return false;
+    } catch (RuntimeException unavailable) {
+      return false;
+    }
     away = value;
     return true;
   }
@@ -186,12 +206,14 @@ public final class RegionPlayerCommands {
         return immediate(reply, failure("INVALID_ARGUMENT", "Usage: AFK [ON|OFF]"));
       boolean value =
           command.args().isEmpty() || !"OFF".equalsIgnoreCase(command.args().getFirst());
-      if (!markAway(value)) return false;
+      if (!markAway(value))
+        return immediate(reply, failure("AWAY_UNAVAILABLE", RegionalText.UNAVAILABLE));
       return immediate(
           reply,
           success(PlayerOutput.message(RegionalText.render(kind(value ? "AFK_ON" : "AFK_OFF")))));
     }
-    if (!markAway(false)) return false;
+    // A mark that can't be cleared yet never holds up the command. The next one tries again.
+    markAway(false);
     synchronized (inputLock) {
       if (stopped) return false;
       switch (command.type()) {
@@ -211,9 +233,21 @@ public final class RegionPlayerCommands {
             }
           }
           if (waiting.getAsBoolean())
-            return immediate(reply, failure("BUSY", "Movement is paused. Try again shortly."));
+            return immediate(
+                reply,
+                failure(
+                    "BUSY",
+                    action == null
+                        ? "Movement is paused. Try again shortly."
+                        : RegionalText.UNAVAILABLE));
           if (unanswered.size() >= MAX_OUTSTANDING || unsaved.size() >= MAX_OUTSTANDING) {
-            return immediate(reply, failure("BUSY", "Too many steps waiting. Try again shortly."));
+            return immediate(
+                reply,
+                failure(
+                    "BUSY",
+                    "Too many "
+                        + (action == null ? "steps" : "commands")
+                        + " waiting. Try again shortly."));
           }
           // Snapshot both values at typing time. A retry can update only the destination.
           var step =
@@ -417,7 +451,11 @@ public final class RegionPlayerCommands {
           if (reply.stored().isEmpty()
               && reply.decision() != Admission.ACCEPT
               && unanswered.remove(step.command().getCommandId()) != null) {
-            immediate(step.reply(), refusal(reply.reason()));
+            immediate(
+                step.reply(),
+                step.direction().isEmpty()
+                    ? actionRefusal(reply.reason())
+                    : refusal(reply.reason()));
           }
         }
         changed();
@@ -509,14 +547,7 @@ public final class RegionPlayerCommands {
             .line()
             .orElseGet(() -> {
               var action = RegionIntake.decode(step.command().getNormalizedRequest());
-              String reason =
-                  "EARLIER_STEP_FAILED".equals(result.reason())
-                      ? "LOST_BEFORE_STAGING"
-                      : result.reason();
-              return RegionalLine.newBuilder()
-                  .setKind(action.getKind().name())
-                  .setReason(reason)
-                  .build();
+              return refused(result.reason()).toBuilder().setKind(action.getKind().name()).build();
             });
     var text = RegionalText.render(line);
     return result.state() == State.APPLIED
@@ -589,10 +620,19 @@ public final class RegionPlayerCommands {
           if (result instanceof RegionPlayerLook.View view) {
             if (hint == room) room = view.room();
             response = success(view.output());
-          } else response = failure("STEP_UNDER_WAY", "Your step is still under way.");
+          } else
+            response =
+                failure(
+                    "STEP_UNDER_WAY",
+                    inventory
+                        ? "Your last command is still under way."
+                        : "Your step is still under way.");
         }
       } catch (RuntimeException failure) {
-        response = failure("LOOK_UNAVAILABLE", "You can't look around right now.");
+        response =
+            inventory
+                ? failure("INVENTORY_UNAVAILABLE", RegionalText.UNAVAILABLE)
+                : failure("LOOK_UNAVAILABLE", "You can't look around right now.");
       }
       synchronized (inputLock) {
         reads.remove(this);
@@ -610,6 +650,22 @@ public final class RegionPlayerCommands {
           failure("EXPIRED_UNKNOWN", "Your earlier step could not be confirmed.");
       default -> failure("MOVE_NOT_APPLIED", "You can't move that way right now");
     };
+  }
+
+  /** Speech and items share the queue with steps, but not their words. */
+  private static TextCommandInterpretationResult actionRefusal(String reason) {
+    return switch (reason) {
+      case "NO_PLACE" -> failure("NO_PLACE", "Too many commands waiting. Try again shortly.");
+      case "EARLIER_STEP_FAILED", "EXPIRED_UNKNOWN" ->
+          failure(refused(reason).getReason(), RegionalText.render(refused(reason)));
+      default -> failure("ACTION_NOT_APPLIED", RegionalText.UNAVAILABLE);
+    };
+  }
+
+  private static RegionalLine refused(String reason) {
+    return kind("REFUSED").toBuilder()
+        .setReason("EARLIER_STEP_FAILED".equals(reason) ? "LOST_BEFORE_STAGING" : reason)
+        .build();
   }
 
   public String pace() {

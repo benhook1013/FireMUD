@@ -248,6 +248,14 @@ final class RegionalCommandDriver implements CommandDriver {
     assertTrue(send(0, Command.LOOK));
     assertTrue(send(0, Command.NORTH));
     assertTrue(send(0, Command.SOUTH));
+    if (mixed) {
+      // The first item turn opens Entity's paths just as the first step opens World's.
+      int speaker = 3 * worlds;
+      int holder = 4 * worlds;
+      assertTrue(send(speaker, Command.NORTH));
+      assertTrue(send(holder, Command.NORTH));
+      assertTrue(send(holder, Command.SOUTH));
+    }
     Thread.sleep(1100);
     work.clear();
     stepLatency.clear();
@@ -420,14 +428,16 @@ final class RegionalCommandDriver implements CommandDriver {
         refused.sum(),
         receipts,
         SteadyLoad.p99(List.copyOf(work)));
-    // The three warmup commands are outside the timed arrivals.
-    assertEquals(sent + 3L, submitted.sum());
+    // The warmup commands are outside the timed arrivals: LOOK and two steps, then one line and two
+    // item changes in a mixed run.
+    int extra = mixed ? 3 : 0;
+    assertEquals(sent + 3L + extra, submitted.sum());
     assertEquals(submitted.sum(), answers.sum());
     assertEquals(0, refused.sum());
-    assertEquals(moves + 2L, applied.sum() + speech.sum() + things.sum());
+    assertEquals(moves + 2L + extra, applied.sum() + speech.sum() + things.sum());
     if (mixed) {
-      assertEquals(moves / 5, speech.sum());
-      assertEquals(moves / 5, things.sum());
+      assertEquals(moves / 5 + 1, speech.sum());
+      assertEquals(moves / 5 + 2, things.sum());
       assertEquals(things.sum(), db.fetchCount(DSL.table("entity_item_change")));
       assertEquals(
           players.size() / 5,

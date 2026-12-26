@@ -2,6 +2,7 @@ package net.firedevops.firemud.entitymanagement.items;
 
 import com.google.protobuf.Empty;
 import com.google.protobuf.InvalidProtocolBufferException;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -34,6 +35,9 @@ public final class RegionItemRepository {
   private final TransactionTemplate write;
   private final ItemStore store;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The injected DSLContext is a shared service dependency")
   public RegionItemRepository(
       DSLContext dsl, PlatformTransactionManager transactions, int carryLimit, int groundLimit) {
     this.dsl = dsl;

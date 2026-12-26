@@ -402,7 +402,7 @@ class CanonicalInitialPlayerLocationClientTest {
     var selected = new CountDownLatch(1);
     var resume = new CountDownLatch(1);
     var stub = mockStub();
-    when(stub.withDeadlineAfter(20L, TimeUnit.SECONDS))
+    when(stub.withDeadline(any(Deadline.class)))
         .thenAnswer(invocation -> {
           selected.countDown();
           assertThat(resume.await(5L, TimeUnit.SECONDS)).isTrue();

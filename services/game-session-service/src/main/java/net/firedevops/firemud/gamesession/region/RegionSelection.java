@@ -130,10 +130,14 @@ final class RegionSelection {
     // A fresh READ COMMITTED snapshot after all locks sees intake that won the boundary.
     var dropped = new ArrayList<CommandCompletion.End>();
     for (var r : tx.fetch(ELIGIBLE, json(locked.values().stream().map(Due::new).toList()))) {
-      if (r.get("is_item", Boolean.class)) {
-        boolean stale =
-            Boolean.TRUE.equals(r.get("place_stale", Boolean.class))
-                || r.get("room_instance_id") == null;
+      boolean item = r.get("is_item", Boolean.class);
+      // An actor without a place can still walk. One such actor never stops the others.
+      boolean stale =
+          item && Boolean.TRUE.equals(r.get("place_stale", Boolean.class))
+              || "PLAYER".equals(text(r, "source_kind"))
+                  && !r.get("is_step", Boolean.class)
+                  && r.get("room_instance_id") == null;
+      if (item || stale) {
         if (stale || !r.get("entity_ready", Boolean.class)) {
           if (stale || r.get("timed_out", Boolean.class))
             dropped.add(
@@ -159,7 +163,6 @@ final class RegionSelection {
             .anyMatch(row ->
                 !"PLAYER".equals(text(row, "source_kind"))
                     || !"ACTION".equals(text(row, "lane"))
-                    || (!row.get("is_step", Boolean.class) && row.get("room_instance_id") == null)
                     || row.get("last_served_tick") == null
                     || number(row, "cost") > budget.actionCost())) {
           org.slf4j.LoggerFactory.getLogger(RegionSelection.class)

@@ -156,11 +156,12 @@ public final class RegionPlayerLook {
     var holder = target.holder();
     // Saved steps survive transfer, but the sequence restarts on the new binding. Only
     // steps from this binding can have been typed after this LOOK.
-    var row =
+    // The same statement names the other people here, so they belong to the tick we describe.
+    var rows =
         dsl.resultQuery(
                 """
                 SELECT r.state, r.last_tick, r.world_work_tick, r.entity_work_tick, a.last_settled_sequence,
-                       prior.sealed, prior.first_step,a.room_instance_id
+                       prior.sealed, prior.first_step, a.room_instance_id AS own_room, here.*
                 FROM gs_command_region r
                 JOIN gs_command_actor a USING (tenant_id, game_instance_id, region_id, region_epoch)
                 JOIN gs_command_session s ON s.tenant_id = a.tenant_id AND s.game_instance_id = a.game_instance_id
@@ -178,12 +179,28 @@ public final class RegionPlayerLook {
                     AND (c.session_id <> s.session_id OR c.binding_generation <> s.binding_generation
                       OR c.front_end_generation <> s.front_end_generation OR c.session_sequence <= ?)
                 ) prior
+                LEFT JOIN LATERAL (
+                  SELECT o.actor_id, o.display_name, o.room_instance_id, os.away, count(*) OVER () AS total
+                  FROM gs_command_actor o CROSS JOIN LATERAL (
+                    SELECT * FROM gs_command_session
+                    WHERE tenant_id = o.tenant_id AND game_instance_id = o.game_instance_id
+                      AND namespace_id = o.namespace_id AND actor_id = o.actor_id AND end_reason IS NULL
+                    LIMIT 1
+                  ) os
+                  WHERE ? AND o.tenant_id = a.tenant_id AND o.game_instance_id = a.game_instance_id
+                    AND o.region_id = a.region_id AND o.region_epoch = a.region_epoch
+                    AND o.room_instance_id = coalesce(a.room_instance_id, ?) AND o.actor_id <> a.actor_id
+                    AND o.display_name IS NOT NULL AND o.open_binding_generation = os.binding_generation
+                  ORDER BY o.actor_id LIMIT 20
+                ) here ON true
                 WHERE r.tenant_id = ? AND r.game_instance_id = ? AND r.region_id = ? AND r.region_epoch = ?
                   AND a.namespace_id = ? AND a.actor_id = ?
                   AND s.subject_id = ? AND s.session_id = ? AND s.binding_generation = ?
                   AND s.connection_server = ? AND s.front_end_generation = ? AND s.end_reason IS NULL
                 """,
                 target.lastStepSequence(),
+                !inventory,
+                room,
                 UUID.fromString(player.getTenantId()),
                 UUID.fromString(player.getGameInstanceId()),
                 target.regionId(),
@@ -196,8 +213,9 @@ public final class RegionPlayerLook {
                 target.server(),
                 holder.getFrontEndGeneration())
             .queryTimeout(1)
-            .fetchOne();
-    if (row == null || !stillServed.getAsBoolean()) return Pending.STOPPED;
+            .fetch();
+    if (rows.isEmpty() || !stillServed.getAsBoolean()) return Pending.STOPPED;
+    var row = rows.getFirst();
     if (!"ACTIVE".equals(row.get("state", String.class)))
       throw Status.UNAVAILABLE.asRuntimeException();
     long tick = row.get("last_tick", Long.class);
@@ -216,7 +234,7 @@ public final class RegionPlayerLook {
     if (decision == LookDecision.STEP_UNDER_WAY) return Pending.STEP_UNDER_WAY;
     if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
 
-    if (row.get("room_instance_id") != null) room = row.get("room_instance_id", Long.class);
+    if (row.get("own_room") != null) room = row.get("own_room", Long.class);
     var floor =
         LookFloor.newBuilder()
             .setRegion(
@@ -239,34 +257,12 @@ public final class RegionPlayerLook {
         throw Status.UNAVAILABLE.asRuntimeException();
       return new View(room, PlayerOutput.message(RegionalText.inventory(inventoryResult)));
     }
-    var occupants =
-        dsl.fetch(
-            """
-            select a.actor_id,a.display_name,a.room_instance_id,s.away,count(*) over() as total
-            from gs_command_actor a cross join lateral (
-              select * from gs_command_session
-              where tenant_id=a.tenant_id and game_instance_id=a.game_instance_id
-                and namespace_id=a.namespace_id and actor_id=a.actor_id and end_reason is null
-              limit 1
-            ) s
-            where a.tenant_id=?::uuid and a.game_instance_id=?::uuid and a.region_id=?::uuid and a.region_epoch=?
-              and a.room_instance_id=? and a.actor_id<>?::uuid and a.display_name is not null
-              and a.open_binding_generation=s.binding_generation
-            order by a.actor_id limit 20
-            """,
-            player.getTenantId(),
-            player.getGameInstanceId(),
-            target.regionId(),
-            target.epoch(),
-            room,
-            player.getCharacterId());
+    var others =
+        rows.stream().filter(r -> r.get("actor_id") != null).map(RegionAudience::actor).toList();
     var request =
         ResolveRegionLookRequest.newBuilder()
-            .addAllActors(occupants.map(RegionAudience::actor))
-            .setOthers(
-                occupants.isEmpty()
-                    ? 0
-                    : occupants.getFirst().get("total", Integer.class) - occupants.size())
+            .addAllActors(others)
+            .setOthers(others.isEmpty() ? 0 : row.get("total", Integer.class) - others.size())
             .setPlayer(player)
             .setFloor(floor)
             .setWorld(span(row.get("world_work_tick", Long.class), tick))

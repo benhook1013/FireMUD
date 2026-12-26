@@ -27,6 +27,7 @@ import net.firedevops.firemud.entitymanagement.EntityManagementServiceApplicatio
 import net.firedevops.firemud.entitymanagement.items.WorldItemSetup.Placement;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
 import net.firedevops.firemud.entitymanagement.service.impl.RegionLookEntities;
+import net.firedevops.firemud.entitymanagement.testing.WalkItems;
 import net.firedevops.firemud.entitymanagement.v1.ItemAnswer;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatch;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
@@ -349,6 +350,24 @@ class RegionItemsPostgresIntegrationTest {
   }
 
   @Test
+  void theLaunchedWalkPlacesItsThingsOnce() {
+    var other = UUID.randomUUID();
+    var published = UUID.randomUUID();
+    for (int call = 0; call < 2; call++)
+      WalkItems.install(dsl, transactions, tenant, other, published, 5);
+    assertThat(
+            dsl.fetchSingle(
+                    """
+                    select string_agg(i.quantity || ' ' || k.name, ', ' order by k.name) from entity_item i
+                    join entity_item_kind k using (tenant_id,kind_id)
+                    where i.game_instance_id=? and i.room_instance_id=5
+                    """,
+                    other)
+                .get(0, String.class))
+        .isEqualTo("1 a brass lamp, 1 a canvas bag, 10 a copper coin, 1 a wool cloak");
+  }
+
+  @Test
   void sealOrderChoosesOneLampAndChargesOnlyTheCoinsLeft() {
     var brass = find(ground(), lamp);
     var money = find(ground(), coins);
@@ -435,6 +454,7 @@ class RegionItemsPostgresIntegrationTest {
     return count;
   }
 
+  /** Counts can include this connection's earlier unflushed work. Compare two readings. */
   private long rowsRead() {
     return dsl.fetchSingle(
             """
@@ -485,8 +505,9 @@ class RegionItemsPostgresIntegrationTest {
     read.setReadOnly(true);
     read.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     read.executeWithoutResult(status -> {
+      long before = rowsRead();
       var response = items.facts(request.build());
-      long rows = rowsRead();
+      long rows = rowsRead() - before;
       int bytes = response.getSerializedSize();
       System.out.println(
           "Entity items for 2 TAKE commands in 100 full bags, "
@@ -749,11 +770,12 @@ class RegionItemsPostgresIntegrationTest {
     var rows =
         new TransactionTemplate(transactions)
             .execute(status -> {
+              long before = rowsRead();
               var result = items.apply(award);
               assertThat(result.getStored().getAnswersList())
                   .hasSize(people.size())
                   .allMatch(ItemAnswer::hasApplied);
-              return rowsRead();
+              return rowsRead() - before;
             });
     long elapsed = Duration.ofNanos(System.nanoTime() - then).toMillis();
     System.out.println(
