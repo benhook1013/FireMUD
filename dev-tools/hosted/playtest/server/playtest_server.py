@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Keep one FireMUD playtest server on current develop.
 
-`tick` runs as root from a timer: it installs a newer release, takes the daily backup and hands over a
-renewed certificate, but only while nobody is playing. `open` is the game's own service, run as its user.
+`tick` runs as root from a timer. While nobody is playing it installs a newer release and takes the daily
+backup. It also gives HAProxy a renewed certificate. `open` is the game's own service, run as its user.
 `retry` lets `tick` try again after a person has looked at a stop. See README.md.
 """
 
@@ -28,7 +28,9 @@ SCHEMA = "firemud-playable-release/v1"
 TOOL = "dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py"
 NODE = "firemud-playable-dev-control-plane"
 GAME_UNIT, WEB_UNIT = "firemud-playtest.service", "firemud-playtest-web.service"
-TELNET_PORT, GATEWAY_PORT = 2323, 8080
+ENTRANCE_UNIT = "haproxy.service"
+# HAProxy uses the second one. The first is for a person on the server itself.
+TELNET_PORT, TELNET_PROXY_PORT, GATEWAY_PORT = 2323, 2325, 8080
 IMAGES = frozenset((
     "account-service", "automation-scripting-service", "entity-management-service", "game-design-service",
     "game-logic-service", "game-session-service", "spring-cloud-gateway", "tcp-proxy-service",
@@ -99,7 +101,6 @@ class Server:
         self.root = Path(config["root"])
         self.uid, self.gid, self.docker_gid = config["uid"], config["gid"], config["dockerGid"]
         self.python = config["python"]
-        self.origin = config["origin"]
         self.certificate = config["certificateSecret"]  # namespace/name in k3s
         self.recipient = config["backupRecipient"]
         self.remote = config["backupRemote"]
@@ -108,7 +109,7 @@ class Server:
         self.source = self.root / "source.git"
         self.current = self.root / "current"
         self.backups = self.root / "backups"
-        self.telnet = self.root / "telnet"
+        self.telnet_certificate = self.root / "telnet.pem"
         self.public = self.root / "public"
         self.state_file = self.root / "state.json"
         self.now = now
@@ -164,8 +165,8 @@ class Server:
 
     @staticmethod
     def connections():
-        connections = output(["ss", "-Htn", "state", "established",
-                              f"( sport = :{TELNET_PORT} or sport = :{GATEWAY_PORT} )"])
+        ports = " or ".join(f"sport = :{port}" for port in (TELNET_PORT, TELNET_PROXY_PORT, GATEWAY_PORT))
+        connections = output(["ss", "-Htn", "state", "established", f"( {ports} )"])
         return len(connections.splitlines())
 
     # Releases
@@ -293,28 +294,19 @@ class Server:
     # Certificate
 
     def renew_certificate(self):
-        """TCP Proxy ends Telnet's TLS itself, so it needs the files. The install tool remembers them."""
+        """HAProxy ends Telnet's TLS. A reload keeps the open connections, so this never closes the game."""
         namespace, name = self.certificate.split("/")
         secret = json.loads(output(["k3s", "kubectl", "--namespace", namespace, "get", "secret", name,
                                     "--output", "json"]))["data"]
-        digest = hashlib.sha256((secret["tls.crt"] + secret["tls.key"]).encode()).hexdigest()
-        if digest == self.state.get("certificate") or self.playing():
+        pem = "".join(base64.b64decode(secret[item], validate=True).decode("ascii").strip() + "\n"
+                      for item in ("tls.crt", "tls.key"))
+        digest = hashlib.sha256(pem.encode()).hexdigest()
+        if digest == self.state.get("certificate"):
             return
-        self.telnet.mkdir(mode=0o700, exist_ok=True)
-        os.chown(self.telnet, self.uid, self.gid)
-        for item in ("tls.crt", "tls.key"):
-            decoded = base64.b64decode(secret[item], validate=True).decode("ascii")
-            write_atomic(self.telnet / item, decoded)
-            os.chown(self.telnet / item, self.uid, self.gid)
-        self.save(changing="certificate")
-        run(["systemctl", "stop", GAME_UNIT])
-        code = self.tool(self.current / "checkout", "public", "--origin", self.origin,
-                         "--telnet-certificate", self.telnet / "tls.crt", "--telnet-key", self.telnet / "tls.key")
-        if code != 0:
-            self.save(blocked="needs-a-person")
-            raise Stopped(f"Handing over the certificate ended with {code}")
-        self.save(changing=None, certificate=digest)
-        run(["systemctl", "start", GAME_UNIT])
+        write_atomic(self.telnet_certificate, pem)
+        # Does nothing while HAProxy is stopped: opening the entrance is a person's decision.
+        run(["systemctl", "try-reload-or-restart", ENTRANCE_UNIT])
+        self.save(certificate=digest)
 
     # Backups
 
@@ -415,7 +407,8 @@ class Server:
             write_atomic(seen, started)
         os.chdir(checkout)
         os.execv(self.python, [*command, "play", *folder, "--service",
-                               "--telnet-port", str(TELNET_PORT), "--gateway-port", str(GATEWAY_PORT)])
+                               "--telnet-port", str(TELNET_PORT), "--telnet-proxy-port", str(TELNET_PROXY_PORT),
+                               "--gateway-port", str(GATEWAY_PORT)])
 
 
 def main(argv=None):

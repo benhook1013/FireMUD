@@ -6,6 +6,7 @@ import importlib.util
 import json
 import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -82,15 +83,14 @@ class Tick(unittest.TestCase):
     def new_server(self):
         return playtest.Server({
             "root": self.root, "uid": 1000, "gid": 1000, "dockerGid": 999, "python": "python3",
-            "origin": "https://play.test", "certificateSecret": "space/name", "backupRecipient": "age1x",
+            "certificateSecret": "space/name", "backupRecipient": "age1x",
             "backupRemote": "one:folder"}, now=lambda: self.clock)
 
     def publish(self, commit):
         self.published = {"release.json": release_text(commit), "web-client": WEB + "\n"}
 
     def certificate_digest(self):
-        encoded = base64.b64encode(self.secret.encode()).decode()
-        return hashlib.sha256((encoded * 2).encode()).hexdigest()
+        return hashlib.sha256(f"{self.secret}\n{self.secret}\n".encode()).hexdigest()
 
     def program(self, real, command, options):
         name, text = str(command[0]), ""
@@ -229,12 +229,12 @@ class Tick(unittest.TestCase):
                 self.server.tick()
         self.assertNotIn(self.stop, self.calls)
 
-    def test_hands_over_a_renewed_certificate_once(self):
-        self.secret = "second"
+    def test_hands_over_a_renewed_certificate_once_even_while_somebody_plays(self):
+        self.secret, self.players = "second", 1
         self.server.tick()
-        self.assertEqual([self.stop, f"tool public {self.commits[0][:7]}", self.start], self.calls)
-        self.assertEqual("second", (self.root / "telnet/tls.key").read_text(encoding="utf-8"))
-        self.assertEqual(0o600, (self.root / "telnet/tls.key").stat().st_mode & 0o777)
+        self.assertEqual(["systemctl try-reload-or-restart haproxy.service"], self.calls)
+        self.assertEqual("second\nsecond\n", (self.root / "telnet.pem").read_text(encoding="utf-8"))
+        self.assertEqual(0o600, (self.root / "telnet.pem").stat().st_mode & 0o777)
         self.calls.clear()
         self.server.tick()
         self.assertEqual([], self.calls)
@@ -320,10 +320,16 @@ class Entrance(unittest.TestCase):
         self.telnet_backend = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(self.telnet_backend.close)
         self.web, self.telnet = free_port(), free_port()
+        certificate = Path(self.folder.name) / "telnet.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                        "-days", "1", "-subj", "/CN=play.test", "-addext", "subjectAltName=DNS:play.test",
+                        "-keyout", str(certificate), "-out", str(certificate)], check=True, capture_output=True)
+        self.tls = ssl.create_default_context(cafile=certificate)
         text = (SERVER / "haproxy.cfg").read_text(encoding="utf-8")
         for old, new in (("10.42.0.1:18080 transparent", f"127.0.0.1:{self.web}"), (":32016", f"127.0.0.1:{self.telnet}"),
                          ("127.0.0.1:8080", f"127.0.0.1:{ports['game']}"), ("127.0.0.1:18081", f"127.0.0.1:{ports['page']}"),
-                         ("127.0.0.1:2323", f"127.0.0.1:{self.telnet_backend.getsockname()[1]}"),
+                         ("/var/lib/firemud-playtest/telnet.pem", str(certificate)),
+                         ("127.0.0.1:2325", f"127.0.0.1:{self.telnet_backend.getsockname()[1]}"),
                          ("    user haproxy\n    group haproxy\n    chroot /var/lib/haproxy\n    log /dev/log local0\n", "")):
             self.assertEqual(1, text.count(old), old)
             text = text.replace(old, new)
@@ -400,21 +406,29 @@ class Entrance(unittest.TestCase):
         self.assertEqual(429, answers[-1])
         self.assertEqual(200, self.ask("GET", "/play")[0])
 
-    def test_telnet_passes_bytes_through_and_limits_one_address(self):
+    def connect(self):
+        return self.tls.wrap_socket(socket.create_connection(("127.0.0.1", self.telnet), timeout=5),
+                                    server_hostname="play.test")
+
+    def test_telnet_ends_tls_passes_the_address_on_and_limits_one_address(self):
         clients, arrived = [], []
         self.telnet_backend.settimeout(5)
         try:
             for number in range(5):
-                clients.append(socket.create_connection(("127.0.0.1", self.telnet), timeout=5))
+                clients.append(self.connect())
                 clients[-1].sendall(str(number).encode())
                 arrived.append(self.telnet_backend.accept()[0])
                 arrived[-1].settimeout(5)
+                header = arrived[-1].recv(28, socket.MSG_WAITALL)
+                self.assertEqual(b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c", header[:16])  # Version 2, TCP over IPv4.
+                self.assertEqual(socket.inet_aton("127.0.0.1"), header[16:20])
+                self.assertEqual(clients[-1].getsockname()[1], int.from_bytes(header[24:26], "big"))
                 self.assertEqual(str(number).encode(), arrived[-1].recv(1))
             for _ in range(3):
                 # The refusal can arrive before or after connect() returns.
                 with (
                     self.assertRaises((ConnectionError, EOFError)),
-                    socket.create_connection(("127.0.0.1", self.telnet), timeout=5) as refused,
+                    self.connect() as refused,
                 ):
                     if not refused.recv(1):
                         raise EOFError

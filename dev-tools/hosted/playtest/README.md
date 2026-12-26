@@ -2,13 +2,13 @@
 
 One server that always runs current `develop`, for playing. It keeps its world, accounts and characters through updates ([ADR 0188](../../../design/architecture/decisions/adr-0188-one-kept-playtest-world-before-v1.md)). The game itself is installed and updated by the [first-walk install tool](../account-bootstrap/first-walk/README.md); this folder holds what surrounds it.
 
-**Not installed anywhere yet.** The tests use real Git, HAProxy, `age` and `tar`, but fake Docker, systemd, OneDrive and install tool. The install tool's `update`, `public`, `backup` and `play --service` commands come in their own pull requests, and this can't run before they are in.
+**Not installed anywhere yet.** The tests use real Git, HAProxy, `age` and `tar`, but fake Docker, systemd, OneDrive and install tool. The install tool's `update`, `public`, `backup` and `play --service` commands and TCP Proxy's PROXY listener come in their own pull requests, and this can't run before they are in.
 
 ## How it works
 
 1. GitHub: after a `develop` commit's images pass Smoke, [`publish-release.sh`](publish-release.sh) publishes `firemud-playable-release:develop`, which names the exact image digests for that commit.
-2. Server: every ten minutes a timer runs [`playtest_server.py tick`](server/playtest_server.py). It takes the daily backup, hands over a renewed certificate and installs a newer release. Each closes the game for some minutes, so each waits until nobody is connected, for at most a day: a connection needs no sign-in, so a stranger could otherwise hold one open for ever.
-3. Entrance: [HAProxy](server/haproxy.cfg) is the only way in. It lets through Telnet over TLS on port 32016 and, for browsers, the `/play` page and the few paths that page uses. Registration, password reset, every other API path and everything private are refused.
+2. Server: every ten minutes a timer runs [`playtest_server.py tick`](server/playtest_server.py). It takes the daily backup and installs a newer release. Both close the game for some minutes, so both wait until nobody is connected, for at most a day: a connection needs no sign-in, so a stranger could otherwise hold one open for ever. It also gives HAProxy a renewed certificate, which disturbs nobody.
+3. Entrance: [HAProxy](server/haproxy.cfg) is the only way in. It ends the TLS for Telnet on port 32016 and passes the player's address on to TCP Proxy's [PROXY listener](../../../design/architecture/microservices/tcp-proxy-service/configuration.md) ([ADR 0033](../../../design/architecture/decisions/adr-0033-public-player-facing-telnet-requires-tls.md), edge mode). For browsers it lets in only the `/play` page and the few paths that page uses. Registration, password reset, every other API path and everything private are refused.
 
 | What happens during an update | Result |
 | --- | --- |
@@ -44,7 +44,7 @@ Then stop `firemud-playtest` and use the install tool's `restore`.
 As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every finding of the security reviews is settled.
 
 1. Move the GitHub runner to its own user. Check with `ps -u firemud` that nothing of `firemud` is left except containers that happen to share its number.
-2. Install `haproxy age zstd rclone git python3-grpcio python3-cryptography python3-yaml python3-websocket`, then `kubectl` and the pinned `kind` in `/usr/local/bin`. Set `fs.inotify.max_user_instances=1024` in `/etc/sysctl.d/90-firemud-playtest.conf` and load it. Stop HAProxy for now.
+2. Install `haproxy age zstd rclone git python3-grpcio python3-cryptography python3-yaml python3-websocket`, then `kubectl` and the pinned `kind` in `/usr/local/bin`. Set `fs.inotify.max_user_instances=1024` in `/etc/sysctl.d/90-firemud-playtest.conf` and load it. Run `systemctl disable --now haproxy` for now.
 3. Create the folders and the source:
 
    ```bash
@@ -60,12 +60,12 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
 
    ```json
    {"root": "/var/lib/firemud-playtest", "uid": 1000, "gid": 1000, "dockerGid": 0, "python": "/usr/bin/python3",
-    "origin": "https://dev.preview.firedevops.net", "certificateSecret": "firemud-playtest/playtest-tls",
+    "certificateSecret": "firemud-playtest/playtest-tls",
     "backupRecipient": "age1...", "backupRemote": "onedrive:FireMUD playtest backups"}
    ```
 
    `dockerGid` is the number from `getent group docker`. Make the backup key with `age-keygen` on another computer and keep it in two places.
-6. Run `playtest_server.py prepare` with the two variables from `firemud-playtest-tick.service`. It prints the release's folder. As `firemud`, install the game from its `checkout` with that `release.json`, the creator terms and the folder `/var/lib/firemud-playtest/world`.
+6. Run `playtest_server.py prepare` with the two variables from `firemud-playtest-tick.service`. It prints the release's folder. As `firemud`, install the game from its `checkout` with that `release.json`, the creator terms and the folder `/var/lib/firemud-playtest/world`. Then run its `public --origin https://dev.preview.firedevops.net`, which also switches on the PROXY listener.
 7. Run `playtest_server.py adopt <commit>`, then `systemctl enable --now firemud-playtest firemud-playtest-web`. Sign in and walk through an SSH tunnel.
 8. Check that `sshd -T` shows `passwordauthentication no`, and from another machine that only ports 22, 80, 443 and 32016 answer.
-9. **Opens it to the internet:** `kubectl apply -f front.yaml`, wait for the certificate, start HAProxy, then `systemctl enable --now firemud-playtest-tick.timer`. The first run hands the certificate to the game.
+9. **Opens it to the internet:** `kubectl apply -f front.yaml`, wait for the certificate, then `systemctl enable --now firemud-playtest-tick.timer`. When its first run has written `/var/lib/firemud-playtest/telnet.pem`, run `systemctl enable --now haproxy`.

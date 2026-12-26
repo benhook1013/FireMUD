@@ -29,7 +29,7 @@ ports:
 endpoints:
   - addresses: [10.42.0.1]
 ---
-# TCP Proxy uses the same certificate for Telnet; playtest_server.py hands it over after each renewal.
+# HAProxy uses the same certificate for Telnet; playtest_server.py hands it over after each renewal.
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
