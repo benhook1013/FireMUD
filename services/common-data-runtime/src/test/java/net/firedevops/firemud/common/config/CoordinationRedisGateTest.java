@@ -16,8 +16,7 @@ class CoordinationRedisGateTest {
   @Test
   void aRestartCannotAppearToSeparateTheRoles() {
     var gate = gateWithBothRoles();
-    assertThatThrownBy(
-            () -> gate.confirm(samples("old", "new", "new")))
+    assertThatThrownBy(() -> gate.confirm(samples("old", "new", "new")))
         .isExactlyInstanceOf(IllegalStateException.class)
         .hasMessageContaining("changed during role confirmation");
 
@@ -40,8 +39,12 @@ class CoordinationRedisGateTest {
   @Test
   void recheckMustStillProveNoEviction() {
     var gate = gateWithBothRoles();
-    var reads = new ArrayDeque<>(
-        List.of(info("coord", "noeviction"), info("cache", "allkeys-lru"), info("coord", "allkeys-lru")));
+    var reads =
+        new ArrayDeque<>(
+            List.of(
+                info("coord", "noeviction"),
+                info("cache", "allkeys-lru"),
+                info("coord", "allkeys-lru")));
     assertThatThrownBy(() -> gate.confirm(role -> reads.removeFirst()))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("may evict keys");
@@ -52,16 +55,20 @@ class CoordinationRedisGateTest {
   void noCacheOrExplicitEphemeralSharingRequiresOnlyCoordinationPolicy() {
     properties.getCoord().setHost("coord.invalid");
     var gate = new CoordinationRedisGate(properties, null);
-    assertThatCode(() -> gate.confirm(role -> {
-      assertThat(role).isSameAs(properties.getCoord());
-      return info("coord", "noeviction");
-    })).doesNotThrowAnyException();
+    assertThatCode(() ->
+            gate.confirm(role -> {
+              assertThat(role).isSameAs(properties.getCoord());
+              return info("coord", "noeviction");
+            }))
+        .doesNotThrowAnyException();
     properties.getCache().setHost("cache.invalid");
     properties.setEphemeralTestSharedEndpoint(true);
-    assertThatCode(() -> gate.confirm(role -> {
-      assertThat(role).isSameAs(properties.getCoord());
-      return info("coord", "noeviction");
-    })).doesNotThrowAnyException();
+    assertThatCode(() ->
+            gate.confirm(role -> {
+              assertThat(role).isSameAs(properties.getCoord());
+              return info("coord", "noeviction");
+            }))
+        .doesNotThrowAnyException();
   }
 
   private CoordinationRedisGate gateWithBothRoles() {
@@ -72,10 +79,13 @@ class CoordinationRedisGateTest {
 
   private Function<RedisProperties.Role, Properties> samples(
       String first, String cache, String last) {
-    var roles = new ArrayDeque<>(
-        List.of(properties.getCoord(), properties.getCache(), properties.getCoord()));
-    var reads = new ArrayDeque<>(
-        List.of(info(first, "noeviction"), info(cache, "allkeys-lru"), info(last, "noeviction")));
+    var roles =
+        new ArrayDeque<>(
+            List.of(properties.getCoord(), properties.getCache(), properties.getCoord()));
+    var reads =
+        new ArrayDeque<>(
+            List.of(
+                info(first, "noeviction"), info(cache, "allkeys-lru"), info(last, "noeviction")));
     return role -> {
       assertThat(role).isSameAs(roles.removeFirst());
       return reads.removeFirst();

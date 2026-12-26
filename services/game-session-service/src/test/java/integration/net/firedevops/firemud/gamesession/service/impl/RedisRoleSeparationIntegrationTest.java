@@ -20,6 +20,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import net.firedevops.firemud.common.config.RedisRoleAutoConfiguration;
@@ -104,29 +105,7 @@ class RedisRoleSeparationIntegrationTest {
     try (var listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         var forwarding = Executors.newVirtualThreadPerTaskExecutor()) {
       try {
-        forwarding.submit(() -> {
-          while (!listener.isClosed()) {
-            Socket incoming = listener.accept();
-            try {
-              forwarding.submit(() -> {
-                try (incoming; var upstream = new Socket()) {
-                  upstream.connect(
-                      new InetSocketAddress(
-                          COORDINATION.getHost(), COORDINATION.getMappedPort(REDIS_PORT)),
-                      5000);
-                  forwarding.submit(() -> forwardRedis(upstream, incoming));
-                  forwardRedis(incoming, upstream);
-                } catch (IOException ignored) {
-                  // A closed Redis connection or teardown ends both relay directions.
-                }
-              });
-            } catch (RuntimeException rejected) {
-              incoming.close();
-              throw rejected;
-            }
-          }
-          return null;
-        });
+        forwarding.execute(() -> acceptRedis(listener, forwarding));
         String host = listener.getInetAddress().getHostAddress();
         int port = listener.getLocalPort();
         assertThat(
@@ -149,8 +128,33 @@ class RedisRoleSeparationIntegrationTest {
     }
   }
 
+  private static void acceptRedis(ServerSocket listener, ExecutorService forwarding) {
+    try {
+      while (!listener.isClosed()) {
+        var incoming = listener.accept();
+        forwarding.execute(() -> relayRedis(incoming, forwarding));
+      }
+    } catch (IOException ignored) {
+      // Closing the listener ends the accept loop.
+    }
+  }
+
+  private static void relayRedis(Socket incoming, ExecutorService forwarding) {
+    try (incoming;
+        var upstream = new Socket()) {
+      upstream.connect(
+          new InetSocketAddress(COORDINATION.getHost(), COORDINATION.getMappedPort(REDIS_PORT)),
+          5000);
+      forwarding.execute(() -> forwardRedis(upstream, incoming));
+      forwardRedis(incoming, upstream);
+    } catch (IOException ignored) {
+      // A closed Redis connection or teardown ends both relay directions.
+    }
+  }
+
   private static void forwardRedis(Socket source, Socket target) {
-    try (source; target) {
+    try (source;
+        target) {
       source.getInputStream().transferTo(target.getOutputStream());
     } catch (IOException ignored) {
       // Closing either endpoint interrupts the peer's copying thread.
