@@ -11,6 +11,7 @@ import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
+import net.firedevops.firemud.gamesession.region.CommandHistory;
 import net.firedevops.firemud.gamesession.region.PostgresRegionCommands;
 import net.firedevops.firemud.gamesession.region.RegionConnections;
 import net.firedevops.firemud.gamesession.region.RegionPlayerLook;
@@ -25,13 +26,17 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.jdbc.DataSourceBuilder;
 import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.springframework.context.annotation.Bean;
+import org.springframework.scheduling.annotation.Scheduled;
 
 /** Imported by ordinary first-walk PLAY. No independent switch or public command listener. */
 class RegionalPlayConfiguration {
+  private static final Duration FUTURE_ALLOWANCE = Duration.ofSeconds(5);
+
   // Keep recovery capacity independent of command load without replacing Boot's primary pool.
   static final class RecoverySql implements AutoCloseable {
     private final HikariDataSource pool;
     private final DSLContext db;
+    private final CommandHistory history;
 
     RecoverySql(DataSource source, int workers) throws SQLException {
       var main = source.unwrap(HikariDataSource.class);
@@ -44,6 +49,14 @@ class RegionalPlayConfiguration {
       pool.setMaximumPoolSize(workers + 2);
       pool.setConnectionTimeout(1000);
       db = DSL.using(pool, SQLDialect.POSTGRES);
+      history = new CommandHistory(db, FUTURE_ALLOWANCE);
+    }
+
+    // A finish must always have a destination, including during startup recovery. Dropping
+    // older pieces is independent and requires the restore owner's explicit clearance.
+    @Scheduled(fixedDelay = 60000, initialDelay = 60000)
+    public void prepareHistory() {
+      history.prepare();
     }
 
     @Override
@@ -52,7 +65,7 @@ class RegionalPlayConfiguration {
     }
   }
 
-  @Bean(destroyMethod = "close")
+  @Bean(initMethod = "prepareHistory", destroyMethod = "close")
   @DependsOnDatabaseInitialization
   RecoverySql regionRecoverySql(DataSource source, RegionSettings settings) throws SQLException {
     return new RecoverySql(source, settings.recoveryWorkers());
@@ -67,7 +80,7 @@ class RegionalPlayConfiguration {
   PostgresRegionCommands regionCommands(
       DSLContext db, RuntimeIdentity runtime, RegionRoster roster) {
     return new PostgresRegionCommands(
-        db, runtime.serviceInstanceId(), roster::targets, Duration.ofSeconds(5));
+        db, runtime.serviceInstanceId(), roster::targets, FUTURE_ALLOWANCE);
   }
 
   @Bean
