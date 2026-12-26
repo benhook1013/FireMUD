@@ -236,7 +236,7 @@ public final class RegionalSpeedServices implements AutoCloseable {
           new RegionPlanningRpc(
               NS,
               access::requireCaller,
-              new MovePlanner(routes, NS, 80, region -> 1000),
+              new MovePlanner(routes, NS, region -> 1000),
               reads::resolve);
       endpoints.setGameLogicService(
           start(LOGIC, access.bind(logic.bindService()), GrpcRequestBytePolicy.ordinary()));

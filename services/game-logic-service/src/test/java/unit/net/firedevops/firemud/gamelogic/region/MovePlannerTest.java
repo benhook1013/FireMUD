@@ -155,13 +155,12 @@ class MovePlannerTest {
   }
 
   @Test
-  void worldReadInheritsBothTheShortFirstPlanAndTheLongRetry() {
-    var first = Deadline.after(80, TimeUnit.MILLISECONDS);
-    var retry = Deadline.after(2, TimeUnit.SECONDS);
-    assertThat(MovePlanner.readDeadline(first, 80)).isEqualTo(first);
-    assertThat(MovePlanner.readDeadline(retry, 80)).isEqualTo(retry);
-    assertThat(MovePlanner.readDeadline(null, 80).timeRemaining(TimeUnit.MILLISECONDS))
-        .isLessThanOrEqualTo(80);
+  void worldReadInheritsTheCallersDeadlineUpToTwoSeconds() {
+    var short80 = Deadline.after(80, TimeUnit.MILLISECONDS);
+    assertThat(MovePlanner.readDeadline(short80)).isEqualTo(short80);
+    for (var caller : new Deadline[] {null, Deadline.after(1, TimeUnit.MINUTES)})
+      assertThat(MovePlanner.readDeadline(caller).timeRemaining(TimeUnit.MILLISECONDS))
+          .isBetween(1000L, 2000L);
   }
 
   @Test

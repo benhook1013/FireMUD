@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.region;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.protobuf.ByteString;
+import java.util.Collection;
 import java.util.UUID;
 import java.util.function.Function;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
@@ -28,10 +29,28 @@ final class CommandSql {
       var tx = configuration.dsl();
       tx.execute("set transaction isolation level read committed");
       tx.fetch(
-          "select set_config('lock_timeout','40ms',true),"
+          "select set_config('lock_timeout','500ms',true),"
               + " set_config('statement_timeout','2s',true)");
       return work.apply(tx);
     });
+  }
+
+  /**
+   * True only when PostgreSQL itself reported the error, which rolls the transaction back. A lost
+   * connection, a shutdown or a lost commit reply can hide a committed transaction.
+   */
+  static boolean rolledBack(Throwable failure) {
+    String state = sqlState(failure);
+    return state != null
+        && !state.startsWith("08")
+        && !state.startsWith("57P")
+        && !state.equals("40003");
+  }
+
+  static String sqlState(Throwable failure) {
+    for (var cause = failure; cause != null; cause = cause.getCause())
+      if (cause instanceof java.sql.SQLException sql) return sql.getSQLState();
+    return null;
   }
 
   static String json(Object value) {
@@ -114,18 +133,78 @@ final class CommandSql {
 
   static final String REGION = " (tenant_id,game_instance_id,region_id)=(?::uuid,?::uuid,?::uuid) ";
 
-  static Record lock(DSLContext tx, CommandRegion scope) {
+  /**
+   * Installing and settling an owner shut out every intake and every tick. Take this only there,
+   * because each waits for intake that is under way.
+   */
+  static Record lockForOwnerChange(DSLContext tx, CommandRegion scope) {
+    return lock(tx, scope, "for update");
+  }
+
+  static Record lockForOwnerChange(DSLContext tx, RegionOwner expected) {
+    return installed(lockForOwnerChange(tx, expected.getRegion()), expected);
+  }
+
+  /**
+   * One tick or session change at a time. Intake runs alongside, so anything that reads or changes
+   * the commands of an actor must also hold {@link #lockActors} before it reads them.
+   */
+  static Record lockForWork(DSLContext tx, CommandRegion scope) {
+    return lock(tx, scope, "for no key update");
+  }
+
+  static Record lockForWork(DSLContext tx, RegionOwner expected) {
+    return installed(lockForWork(tx, expected.getRegion()), expected);
+  }
+
+  private static Record lock(DSLContext tx, CommandRegion scope, String strength) {
     return tx.fetchSingle(
-        "select * from gs_command_region where " + REGION + " for update",
+        "select * from gs_command_region where " + REGION + strength,
         scope.getTenantId(),
         scope.getGameInstanceId(),
         scope.getRegionId());
   }
 
-  static Record lock(DSLContext tx, RegionOwner expected) {
-    var row = lock(tx, expected.getRegion());
+  private static Record installed(Record row, RegionOwner expected) {
     require(owner(row).equals(expected));
     return row;
+  }
+
+  record ActorKey(String namespace_id, String actor_id) {
+    ActorKey(PickedMove move) {
+      this(move.getPlayer().getPlayableStateNamespaceId(), move.getPlayer().getCharacterId());
+    }
+  }
+
+  /**
+   * The order intake uses: sessions, then actors, each by ID. Read the commands in a later
+   * statement, whose snapshot sees everything intake saved while this waited.
+   */
+  static void lockSessionsAndActors(
+      DSLContext tx, CommandRegion scope, Collection<ActorKey> actors) {
+    lockRows(tx, "gs_command_session", scope, actors);
+    lockActors(tx, scope, actors);
+  }
+
+  /** Enough only for work that never changes a session row. */
+  static void lockActors(DSLContext tx, CommandRegion scope, Collection<ActorKey> actors) {
+    lockRows(tx, "gs_command_actor", scope, actors);
+  }
+
+  private static void lockRows(
+      DSLContext tx, String table, CommandRegion scope, Collection<ActorKey> actors) {
+    tx.fetch(
+        "select 1 from "
+            + table
+            + """
+             t join (select distinct * from jsonb_to_recordset(?::jsonb) as k(namespace_id uuid,actor_id uuid)) k
+              using(namespace_id,actor_id)
+            where (t.tenant_id,t.game_instance_id)=(?::uuid,?::uuid)
+            order by namespace_id,actor_id for update of t
+            """,
+        json(actors),
+        scope.getTenantId(),
+        scope.getGameInstanceId());
   }
 
   static void require(boolean valid) {

@@ -113,6 +113,7 @@ public final class PostgresRegionCommands
             && target.epoch() == installing.getRegionEpoch()
             && target.intervalMs() > 0
             && correlation.matches("[a-f0-9]{64}"));
+    if (target.prior().isPresent()) closeToIntake(target, installing);
     return transaction(
         db,
         tx -> {
@@ -133,20 +134,14 @@ public final class PostgresRegionCommands
                 correlation,
                 target.intervalMs());
           }
-          var row = lock(tx, scope);
-          var current = owner(row);
-          require(!List.of("STALLED", "PAUSED").contains(text(row, "state")));
-          boolean newEpoch = current.getRegionEpoch() != target.epoch();
-          require(newEpoch || number(row, "tick_interval_ms") == target.intervalMs());
-          if (current.equals(installing)) {
+          var row = lockForOwnerChange(tx, scope);
+          boolean newEpoch = number(row, "region_epoch") != target.epoch();
+          requireInstallable(row, target, installing);
+          if (owner(row).equals(installing)) {
             require(
                 server.equals(text(row, "owner_server"))
                     && correlation.equals(text(row, "lease_token_correlation")));
           } else {
-            require(
-                target.prior().filter(current::equals).isPresent()
-                    && CommandTransitions.installsSuccessor(
-                        current, installing, row.get("open_batch_id") != null));
             if (newEpoch) resetEpoch(tx, scope, target.epoch());
             require(
                 tx.execute(
@@ -169,6 +164,40 @@ public final class PostgresRegionCommands
           return new Installed(
               newEpoch ? -1 : number(row, "last_tick"), RegionBatch.recover(tx, row));
         });
+  }
+
+  /**
+   * PostgreSQL lets new intake join a key share lock while an owner change waits behind it, so
+   * under steady typing the wait would never end. Intake locks only active regions. Commit SETTLING
+   * first and just the intake already under way is left. If we stop here, the prior owner is still
+   * recorded, and the next installation starts again from it.
+   */
+  private void closeToIntake(Target target, RegionOwner installing) {
+    var scope = target.region();
+    transaction(
+        db,
+        tx -> {
+          var row = lockForWork(tx, scope);
+          requireInstallable(row, target, installing);
+          return tx.execute(
+              "update gs_command_region set state='SETTLING' where state='ACTIVE' and " + REGION,
+              scope.getTenantId(),
+              scope.getGameInstanceId(),
+              scope.getRegionId());
+        });
+  }
+
+  private static void requireInstallable(Record row, Target target, RegionOwner installing) {
+    var current = owner(row);
+    require(!List.of("STALLED", "PAUSED").contains(text(row, "state")));
+    require(
+        current.getRegionEpoch() != target.epoch()
+            || number(row, "tick_interval_ms") == target.intervalMs());
+    require(
+        current.equals(installing)
+            || (target.prior().filter(current::equals).isPresent()
+                && CommandTransitions.installsSuccessor(
+                    current, installing, row.get("open_batch_id") != null)));
   }
 
   private static void resetEpoch(DSLContext tx, CommandRegion r, long epoch) {
@@ -216,7 +245,7 @@ public final class PostgresRegionCommands
     return transaction(
         db,
         tx -> {
-          lock(tx, owner);
+          lockForOwnerChange(tx, owner);
           var r = owner.getRegion();
           return tx.fetch(WAITING, r.getTenantId(), r.getGameInstanceId(), r.getRegionId())
               .map(CommandSql::address);
@@ -228,7 +257,7 @@ public final class PostgresRegionCommands
     return transaction(
         db,
         tx -> {
-          var row = lock(tx, owner);
+          var row = lockForOwnerChange(tx, owner);
           require(row.get("open_batch_id") == null);
           if ("ACTIVE".equals(text(row, "state"))) return true;
           require("SETTLING".equals(text(row, "state")));
@@ -309,7 +338,7 @@ public final class PostgresRegionCommands
     return transaction(
         db,
         tx -> {
-          var region = lock(tx, owner);
+          var region = lockForWork(tx, owner);
           require(
               List.of("ACTIVE", "SETTLING").contains(text(region, "state"))
                   && batchId.equals(text(region, "open_batch_id")));
@@ -386,7 +415,7 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          var region = lock(tx, owner);
+          var region = lockForWork(tx, owner);
           var open = text(region, "open_batch_id");
           if (open != null) {
             require(
@@ -467,7 +496,7 @@ public final class PostgresRegionCommands
     return transaction(
         db,
         tx -> {
-          var regionState = text(lock(tx, owner), "state");
+          var regionState = text(lockForWork(tx, owner), "state");
           require("ACTIVE".equals(regionState) || "SETTLING".equals(regionState));
           var r = owner.getRegion();
           var h = address.holder();
@@ -593,8 +622,9 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          require("ACTIVE".equals(text(lock(tx, owner), "state")));
+          require("ACTIVE".equals(text(lockForWork(tx, owner), "state")));
           var r = owner.getRegion();
+          lockSessionsAndActors(tx, r, List.of(new ActorKey(namespace, actor)));
           var row =
               tx.fetchSingle(
                   """
@@ -637,7 +667,7 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          lock(tx, owner);
+          lockForWork(tx, owner);
           var row = binding(tx, address);
           if (row == null || row.get("end_reason") != null) {
             throw new IllegalStateException("Regional command precondition changed");
@@ -663,7 +693,7 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          lock(tx, address.region());
+          lockForWork(tx, address.region());
           var s = binding(tx, address);
           if (s == null || s.get("end_reason") != null) return false;
           close(tx, s);
@@ -710,7 +740,7 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          lock(tx, address.region());
+          lockForWork(tx, address.region());
           var s = binding(tx, address);
           if (s == null) return false;
           require(s.get("end_reason") != null && number(s, "places_used") == 0);

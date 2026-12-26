@@ -25,11 +25,7 @@ public final class MovePlanner {
   private final ToLongFunction<CommandRegion> stepDelayMs;
 
   public MovePlanner(
-      io.grpc.Channel world,
-      String namespace,
-      long timeoutMs,
-      ToLongFunction<CommandRegion> stepDelayMs) {
-    if (timeoutMs <= 0) throw new IllegalArgumentException("Route deadline required");
+      io.grpc.Channel world, String namespace, ToLongFunction<CommandRegion> stepDelayMs) {
     RegionMovesServiceGrpc.getReadMoveRoutesMethod();
     if (world instanceof io.grpc.ManagedChannel channel) channel.getState(true);
     var peer = "spiffe://firemud/ns/" + namespace + "/sa/world-management-service";
@@ -40,16 +36,15 @@ public final class MovePlanner {
     this(
         request ->
             client
-                .withDeadline(readDeadline(Context.current().getDeadline(), timeoutMs))
+                .withDeadline(readDeadline(Context.current().getDeadline()))
                 .readMoveRoutes(request),
         stepDelayMs);
   }
 
-  // Game Session owns the end-to-end deadline, including the longer repeated PLAN.
-  static Deadline readDeadline(Deadline caller, long fallbackMs) {
-    return caller == null
-        ? Deadline.after(fallbackMs, TimeUnit.MILLISECONDS)
-        : caller.minimum(Deadline.after(2, TimeUnit.SECONDS));
+  // Game Session owns the end-to-end deadline. This is the same limit when a caller sends none.
+  static Deadline readDeadline(Deadline caller) {
+    var limit = Deadline.after(2, TimeUnit.SECONDS);
+    return caller == null ? limit : caller.minimum(limit);
   }
 
   MovePlanner(
