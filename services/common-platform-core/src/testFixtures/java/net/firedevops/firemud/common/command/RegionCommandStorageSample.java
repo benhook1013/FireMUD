@@ -96,7 +96,8 @@ public final class RegionCommandStorageSample {
                           .setBindingGeneration(move.getBindingGeneration())
                           .setFrontEndGeneration(1))
                   .setState(CommandTransitions.State.APPLIED.name())
-                  .setResultVersion(order));
+                  .setResultVersion(order)
+                  .setRoomInstanceId(route.getToRoomInstanceId()));
           batch.addMembers(
               SealedMove.newBuilder()
                   .setOrdinal(batch.getMembersCount())
