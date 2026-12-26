@@ -288,7 +288,9 @@ public final class GrpcRequestBytePolicy {
   /** World serves reads and sealed movement on a single private listener. */
   public static GrpcRequestBytePolicy worldRegionMoves() {
     return new GrpcRequestBytePolicy(
-        net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc.getServiceDescriptor().getMethods().stream()
+        net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc.getServiceDescriptor()
+            .getMethods()
+            .stream()
             .map(method -> new MethodBound(method, ORDINARY_MAXIMUM_BYTES))
             .toList());
   }

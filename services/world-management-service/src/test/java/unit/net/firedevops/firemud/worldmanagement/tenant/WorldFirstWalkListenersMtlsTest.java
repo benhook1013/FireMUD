@@ -27,29 +27,29 @@ import net.firedevops.firemud.common.account.startsession.AccountStartSessionWor
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
+import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.Pki;
 import net.firedevops.firemud.worldmanagement.tenant.WorldFirstWalkInstallationRegistry.Registration;
-import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
-import net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc;
-import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesRequest;
-import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesResponse;
-import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomRequest;
-import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomResponse;
+import net.firedevops.firemud.worldmanagement.v1.AcquireCanonicalInitialAdmissionHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchRequest;
 import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchResponse;
-import net.firedevops.firemud.worldmanagement.v1.SettleRegionRequest;
-import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
-import net.firedevops.firemud.worldmanagement.v1.AcquireCanonicalInitialAdmissionHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.FirstWalkInstallationState;
 import net.firedevops.firemud.worldmanagement.v1.ReadCurrentFirstWalkIssuerCohortRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadFirstWalkInstallationRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadLookRoomResponse;
+import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldStartSessionExecutionTerminalRequest;
+import net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.RegisterFirstWalkInstallationRequest;
 import net.firedevops.firemud.worldmanagement.v1.RevokeFirstWalkInstallationRequest;
+import net.firedevops.firemud.worldmanagement.v1.SettleRegionRequest;
+import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkInstallationOperatorServiceGrpc;
@@ -69,52 +69,79 @@ class WorldFirstWalkListenersMtlsTest {
 
   @Test
   void regionalMovesAllowOnlyTheExactWorkloadAndMethod() throws Exception {
-    var pki=pki();
-    var repository=mock(RegionMoveRepository.class);
-    var look=mock(RegionMovesGrpcService.LookRoomHandler.class);
-    var service=RegionMovesGrpcService.bind("playable-dev",repository,Optional.of(look));
-    var server=OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(true,"playable-dev",address(),
-        OrdinaryDevAuthoringPrivateServerFactory.Purpose.WORLD_REGION_MOVES,keys(pki),pki.trustManagerFactory(),
-        new LoggingInterceptor(mock(net.firedevops.firemud.common.runtime.RuntimeIdentity.class)),
-        new MetricsInterceptor(new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
-        new TracingInterceptor(io.opentelemetry.api.OpenTelemetry.noop().getTracer("region-moves")),
-        java.util.List.of(service)).start();
+    var pki = pki();
+    var repository = mock(RegionMoveRepository.class);
+    var look = mock(RegionMovesGrpcService.LookRoomHandler.class);
+    var service = RegionMovesGrpcService.bind("playable-dev", repository, Optional.of(look));
+    var server =
+        OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
+                true,
+                "playable-dev",
+                address(),
+                OrdinaryDevAuthoringPrivateServerFactory.Purpose.WORLD_REGION_MOVES,
+                keys(pki),
+                pki.trustManagerFactory(),
+                new LoggingInterceptor(
+                    mock(net.firedevops.firemud.common.runtime.RuntimeIdentity.class)),
+                new MetricsInterceptor(
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
+                new TracingInterceptor(
+                    io.opentelemetry.api.OpenTelemetry.noop().getTracer("region-moves")),
+                java.util.List.of(service))
+            .start();
     try {
-      var read=ReadMoveRoutesRequest.getDefaultInstance();
-      var room=ReadLookRoomRequest.getDefaultInstance();
-      var send=ApplyMoveBatchRequest.getDefaultInstance();
-      var settle=SettleRegionRequest.getDefaultInstance();
+      var read = ReadMoveRoutesRequest.getDefaultInstance();
+      var room = ReadLookRoomRequest.getDefaultInstance();
+      var send = ApplyMoveBatchRequest.getDefaultInstance();
+      var settle = SettleRegionRequest.getDefaultInstance();
       var token = new Metadata();
       token.put(Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER), "Bearer x");
-      for(String denied:java.util.List.of("game-logic","other-namespace","account")) {
-        assertThat(refusal(pki,denied,server,c -> moves(c).applyMoveBatch(send))).isEqualTo(Status.Code.PERMISSION_DENIED);
-        assertThat(refusal(pki,denied,server,c -> moves(c).settleRegion(settle))).isEqualTo(Status.Code.PERMISSION_DENIED);
+      for (String denied : java.util.List.of("game-logic", "other-namespace", "account")) {
+        assertThat(refusal(pki, denied, server, c -> moves(c).applyMoveBatch(send)))
+            .isEqualTo(Status.Code.PERMISSION_DENIED);
+        assertThat(refusal(pki, denied, server, c -> moves(c).settleRegion(settle)))
+            .isEqualTo(Status.Code.PERMISSION_DENIED);
       }
-      assertThat(refusal(pki,"game-session",server,c -> moves(c).readMoveRoutes(read))).isEqualTo(Status.Code.PERMISSION_DENIED);
-      assertThat(refusal(pki,"game-session",server,c -> moves(c).readLookRoom(room))).isEqualTo(Status.Code.PERMISSION_DENIED);
-      assertThat(refusal(pki,"game-session",server,c -> moves(c).withInterceptors(MetadataUtils.newAttachHeadersInterceptor(token)).applyMoveBatch(send))).isEqualTo(Status.Code.PERMISSION_DENIED);
-      verifyNoInteractions(repository,look);
+      assertThat(refusal(pki, "game-session", server, c -> moves(c).readMoveRoutes(read)))
+          .isEqualTo(Status.Code.PERMISSION_DENIED);
+      assertThat(refusal(pki, "game-session", server, c -> moves(c).readLookRoom(room)))
+          .isEqualTo(Status.Code.PERMISSION_DENIED);
+      assertThat(
+              refusal(
+                  pki,
+                  "game-session",
+                  server,
+                  c ->
+                      moves(c)
+                          .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(token))
+                          .applyMoveBatch(send)))
+          .isEqualTo(Status.Code.PERMISSION_DENIED);
+      verifyNoInteractions(repository, look);
       when(repository.routes(read)).thenReturn(ReadMoveRoutesResponse.getDefaultInstance());
-      when(repository.apply(send.getBatch())).thenReturn(ApplyMoveBatchResponse.getDefaultInstance());
+      when(repository.apply(send.getBatch()))
+          .thenReturn(ApplyMoveBatchResponse.getDefaultInstance());
       when(repository.settle(settle)).thenReturn(SettleRegionResponse.getDefaultInstance());
       when(look.read(room)).thenReturn(ReadLookRoomResponse.getDefaultInstance());
-      call(pki,"game-logic",server,c -> moves(c).readMoveRoutes(read));
-      call(pki,"game-logic",server,c -> moves(c).readLookRoom(room));
-      call(pki,"game-session",server,c -> moves(c).applyMoveBatch(send));
-      call(pki,"game-session",server,c -> moves(c).settleRegion(settle));
+      call(pki, "game-logic", server, c -> moves(c).readMoveRoutes(read));
+      call(pki, "game-logic", server, c -> moves(c).readLookRoom(room));
+      call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send));
+      call(pki, "game-session", server, c -> moves(c).settleRegion(settle));
       org.mockito.Mockito.verify(look).read(room);
       org.mockito.Mockito.verify(repository).routes(read);
       org.mockito.Mockito.verify(repository).apply(send.getBatch());
       org.mockito.Mockito.verify(repository).settle(settle);
       when(repository.apply(any())).thenThrow(storageLost());
-      assertThatThrownBy(() -> call(pki,"game-session",server,c -> moves(c).applyMoveBatch(send)))
-          .isInstanceOf(io.grpc.StatusRuntimeException.class).hasMessage("UNAVAILABLE");
+      assertThatThrownBy(
+              () -> call(pki, "game-session", server, c -> moves(c).applyMoveBatch(send)))
+          .isInstanceOf(io.grpc.StatusRuntimeException.class)
+          .hasMessage("UNAVAILABLE");
     } finally {
       stop(server);
     }
   }
 
-  private static RegionMovesServiceGrpc.RegionMovesServiceBlockingStub moves(ManagedChannel channel) {
+  private static RegionMovesServiceGrpc.RegionMovesServiceBlockingStub moves(
+      ManagedChannel channel) {
     return RegionMovesServiceGrpc.newBlockingStub(channel).withDeadlineAfter(10, TimeUnit.SECONDS);
   }
 

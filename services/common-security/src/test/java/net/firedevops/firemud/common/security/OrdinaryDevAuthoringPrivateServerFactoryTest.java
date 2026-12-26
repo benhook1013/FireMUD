@@ -251,10 +251,14 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                   .getReadCurrentFirstWalkIssuerCohortMethod());
       case WORLD_REGION_MOVES ->
           List.of(
-              net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc.getReadMoveRoutesMethod(),
-              net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc.getApplyMoveBatchMethod(),
-              net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc.getSettleRegionMethod(),
-              net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc.getReadLookRoomMethod());
+              net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc
+                  .getReadMoveRoutesMethod(),
+              net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc
+                  .getApplyMoveBatchMethod(),
+              net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc
+                  .getSettleRegionMethod(),
+              net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc
+                  .getReadLookRoomMethod());
       case WORLD_FIRST_WALK_PLAYER ->
           List.of(
               CanonicalInitialPlayerLocationServiceGrpc.getPlaceInitialPlayerMethod(),
