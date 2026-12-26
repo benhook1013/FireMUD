@@ -22,6 +22,8 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 
 `https://dev.preview.firedevops.net:8443/server-status/status.json` shows the running commit, the last backup and `state`: `ok`, `starting`, `update-failed`, `needs-new-world` or `needs-a-person`. After dealing with the cause, run `playtest_server.py retry` as root. It also starts the game, which takes a few minutes.
 
+If browsers are refused for more than a minute while Telnet works, run `systemctl restart firemud-playtest`. That registers the game again, which lets browsers back in. It closes the game for a few minutes.
+
 ## Who can do what
 
 - The game's service runs as `firemud` with Docker access, which is as powerful as root on this server. It only starts the node and forwards ports; the game itself runs in containers without extra rights. Nothing else may run as that user. **The GitHub runner used to: move it to its own user first**, without `sudo`, Docker or k3s admin access, or a build could still read the game's keys.
