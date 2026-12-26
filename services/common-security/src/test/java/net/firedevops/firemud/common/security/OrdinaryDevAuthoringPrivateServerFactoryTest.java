@@ -2,8 +2,10 @@ package net.firedevops.firemud.common.security;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -171,22 +173,21 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                     };
                 assertThat(actual.transportMaximumBytes()).isEqualTo(maximum);
                 assertThat(arguments.get(6)).isEqualTo(maximum);
-                // Only the creator-credential listeners widen the transport's metadata bound.
+                // Every listener permits the clients' pings. Only the creator-credential ones also
+                // widen the transport's metadata bound.
                 @SuppressWarnings("unchecked")
                 var customizers =
                     (List<ServerBuilderCustomizer<NettyServerBuilder>>) arguments.get(1);
-                assertThat(customizers)
-                    .hasSize(
-                        switch (purpose) {
-                          case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION -> 1;
-                          default -> 0;
-                        });
-                for (var customizer : customizers) {
-                  var builder = mock(NettyServerBuilder.class);
-                  customizer.customize(builder);
-                  verify(builder)
-                      .maxInboundMetadataSize(DevReviewedDraftPhaseCredentials.MAX_METADATA_BYTES);
-                }
+                var builder = mock(NettyServerBuilder.class, RETURNS_SELF);
+                customizers.forEach(customizer -> customizer.customize(builder));
+                verify(builder).permitKeepAliveWithoutCalls(true);
+                boolean credentials =
+                    switch (purpose) {
+                      case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION -> true;
+                      default -> false;
+                    };
+                verify(builder, times(credentials ? 1 : 0))
+                    .maxInboundMetadataSize(DevReviewedDraftPhaseCredentials.MAX_METADATA_BYTES);
                 when(factory.createServer()).thenReturn(server);
               })) {
         assertThat(create(purpose, definitions(exact))).isSameAs(server);

@@ -66,6 +66,7 @@ dependencies {
         project(mapOf("path" to ":game-logic-service", "configuration" to "gameLogicClassesProof"))
     )
     testImplementation(testFixtures(project(":common-platform-core")))
+    testImplementation(testFixtures(project(":common-test-support")))
     add("crossServiceTestCompileOnly", libs.spotbugs.annotations)
     add("crossServiceTestImplementation", "io.grpc:grpc-util:${libs.versions.grpc.get()}")
     testImplementation(libs.bouncycastle.pkix)

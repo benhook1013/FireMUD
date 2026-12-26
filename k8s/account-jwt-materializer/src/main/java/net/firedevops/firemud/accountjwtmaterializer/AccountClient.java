@@ -5,14 +5,17 @@ import io.grpc.ProxyDetector;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.io.ByteArrayInputStream;
+import java.net.Socket;
 import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.TrustManagerFactory;
-import javax.net.ssl.X509TrustManager;
+import javax.net.ssl.X509ExtendedTrustManager;
 import net.firedevops.firemud.account.v1.AccountJwtSignerMaterializationServiceGrpc;
 import net.firedevops.firemud.account.v1.EnrollBootstrapRequest;
 import net.firedevops.firemud.account.v1.EnrollBootstrapResponse;
@@ -193,55 +196,85 @@ final class AccountClient implements AutoCloseable, Materializer.AccountOperatio
     }
   }
 
-  private static X509TrustManager serverTrustManager(ProtectedBinding.Binding binding)
+  private static X509ExtendedTrustManager serverTrustManager(ProtectedBinding.Binding binding)
       throws Exception {
     byte[] caBytes = ProtectedBinding.readCredential(binding.accountCaPath());
     try {
-      var certificates =
-          CertificateFactory.getInstance("X.509")
-              .generateCertificates(new ByteArrayInputStream(caBytes));
-      KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
-      trustStore.load(null);
-      int index = 0;
-      for (var certificate : certificates) {
-        trustStore.setCertificateEntry("account-ca-" + index++, certificate);
-      }
-      TrustManagerFactory factory =
-          TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-      factory.init(trustStore);
-      X509TrustManager delegate =
-          java.util.Arrays.stream(factory.getTrustManagers())
-              .filter(X509TrustManager.class::isInstance)
-              .map(X509TrustManager.class::cast)
-              .findFirst()
-              .orElseThrow(AccountClient::denied);
-      return new X509TrustManager() {
-        @Override
-        public X509Certificate[] getAcceptedIssuers() {
-          return delegate.getAcceptedIssuers();
-        }
-
-        @Override
-        public void checkClientTrusted(X509Certificate[] chain, String authType)
-            throws java.security.cert.CertificateException {
-          delegate.checkClientTrusted(chain, authType);
-        }
-
-        @Override
-        public void checkServerTrusted(X509Certificate[] chain, String authType)
-            throws java.security.cert.CertificateException {
-          delegate.checkServerTrusted(chain, authType);
-          verifyServerIdentity(chain, binding);
-        }
-      };
+      return serverTrustManager(binding, caBytes);
     } finally {
       java.util.Arrays.fill(caBytes, (byte) 0);
     }
   }
 
+  static X509ExtendedTrustManager serverTrustManager(
+      ProtectedBinding.Binding binding, byte[] caBytes) throws Exception {
+    var certificates =
+        CertificateFactory.getInstance("X.509")
+            .generateCertificates(new ByteArrayInputStream(caBytes));
+    KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
+    trustStore.load(null);
+    int index = 0;
+    for (var certificate : certificates) {
+      trustStore.setCertificateEntry("account-ca-" + index++, certificate);
+    }
+    TrustManagerFactory factory =
+        TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    factory.init(trustStore);
+    X509ExtendedTrustManager delegate =
+        java.util.Arrays.stream(factory.getTrustManagers())
+            .filter(X509ExtendedTrustManager.class::isInstance)
+            .map(X509ExtendedTrustManager.class::cast)
+            .findFirst()
+            .orElseThrow(AccountClient::denied);
+    // gRPC checks the server's name through the extended methods and refuses a plain trust manager.
+    return new X509ExtendedTrustManager() {
+      @Override
+      public X509Certificate[] getAcceptedIssuers() {
+        return delegate.getAcceptedIssuers();
+      }
+
+      @Override
+      public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine)
+          throws CertificateException {
+        delegate.checkServerTrusted(chain, authType, engine);
+        verifyServerIdentity(chain, binding);
+      }
+
+      @Override
+      public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket)
+          throws CertificateException {
+        delegate.checkServerTrusted(chain, authType, socket);
+        verifyServerIdentity(chain, binding);
+      }
+
+      @Override
+      public void checkServerTrusted(X509Certificate[] chain, String authType)
+          throws CertificateException {
+        throw new CertificateException("Account peer name was not checked");
+      }
+
+      @Override
+      public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine)
+          throws CertificateException {
+        throw new CertificateException("Account client verifies servers only");
+      }
+
+      @Override
+      public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket)
+          throws CertificateException {
+        throw new CertificateException("Account client verifies servers only");
+      }
+
+      @Override
+      public void checkClientTrusted(X509Certificate[] chain, String authType)
+          throws CertificateException {
+        throw new CertificateException("Account client verifies servers only");
+      }
+    };
+  }
+
   private static void verifyServerIdentity(
-      X509Certificate[] chain, ProtectedBinding.Binding binding)
-      throws java.security.cert.CertificateException {
+      X509Certificate[] chain, ProtectedBinding.Binding binding) throws CertificateException {
     try {
       if (chain == null || chain.length == 0) {
         throw denied();
@@ -267,7 +300,7 @@ final class AccountClient implements AutoCloseable, Materializer.AccountOperatio
         throw denied();
       }
     } catch (java.security.GeneralSecurityException | RuntimeException ex) {
-      throw new java.security.cert.CertificateException("Account peer identity is not pinned");
+      throw new CertificateException("Account peer identity is not pinned");
     }
   }
 

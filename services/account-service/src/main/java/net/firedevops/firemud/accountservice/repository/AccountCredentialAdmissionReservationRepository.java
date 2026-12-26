@@ -23,6 +23,23 @@ public final class AccountCredentialAdmissionReservationRepository {
     this.dsl = Objects.requireNonNull(dsl);
   }
 
+  /**
+   * Pins the one generation of a new installation. False means another scope, key or window is
+   * already pinned: its open reservations could not be read with this one.
+   */
+  public boolean pinGeneration(Generation generation) {
+    requireTransaction();
+    dsl.execute(
+        "INSERT INTO "
+            + GENERATION_TABLE
+            + " (singleton, policy_scope, digest_key_id, window_millis)"
+            + " VALUES (TRUE, ?, ?, ?) ON CONFLICT DO NOTHING",
+        generation.scope(),
+        generation.keyId(),
+        generation.windowMillis());
+    return generationMatches(generation);
+  }
+
   /** The owner must call this inside its own short claim transaction. */
   public boolean tryClaim(
       Generation generation, String candidate, UUID token, long leaseMillis, Facts facts) {
