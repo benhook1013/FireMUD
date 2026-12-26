@@ -2,7 +2,7 @@
 
 One server that always runs current `develop`, for playing. It keeps its world, accounts and characters through updates ([ADR 0188](../../../design/architecture/decisions/adr-0188-one-kept-playtest-world-before-v1.md)). The game itself is installed and updated by the [first-walk install tool](../account-bootstrap/first-walk/README.md); this folder holds what surrounds it.
 
-**Not installed anywhere yet.** The tests use real Git, HAProxy, `age` and `tar`, but fake Docker, systemd, OneDrive and install tool. The install tool's `update`, `public`, `backup` and `play --service` commands and TCP Proxy's PROXY listener come in their own pull requests, and this can't run before they are in.
+**Not installed anywhere yet.** The tests use real Git, HAProxy, `age` and `tar`, but fake Docker, systemd, OneDrive and install tool. In a trial on a cloud machine this HAProxy configuration let players in to a real installation, over Telnet and in the browser. The updater itself hasn't run with the real install tool yet. The install tool's `update`, `public`, `backup` and `play --service` commands and TCP Proxy's PROXY listener come in their own pull requests, and this can't run before they are in.
 
 ## How it works
 
@@ -20,7 +20,7 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 | The new version doesn't work | The install tool puts the old one back. The next `develop` version is tried. |
 | Anything else, or the server restarted in the middle | The game stays closed until a person has looked. |
 
-`https://dev.preview.firedevops.net:8443/server-status/status.json` shows the running commit, the last backup and `state`: `ok`, `starting`, `update-failed`, `needs-new-world` or `needs-a-person`. After dealing with the cause, run `playtest_server.py retry` as root. It also starts the game.
+`https://dev.preview.firedevops.net:8443/server-status/status.json` shows the running commit, the last backup and `state`: `ok`, `starting`, `update-failed`, `needs-new-world` or `needs-a-person`. After dealing with the cause, run `playtest_server.py retry` as root. It also starts the game, which takes a few minutes.
 
 ## Who can do what
 
@@ -57,7 +57,7 @@ Then run the install tool's `restore` as `firemud`, from `/var/lib/firemud-playt
 As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every finding of the security reviews is settled.
 
 1. Move the GitHub runner to its own new user. Check with `ps -u firemud` that nothing of `firemud` is left except containers that happen to share its number. Check with `id` and `sudo -l -U` that the new user has no `sudo` or `docker`, and that it can't read `/etc/rancher/k3s/k3s.yaml` or use `k3s kubectl`.
-2. Install `haproxy nftables age zstd rclone git python3-grpcio python3-cryptography python3-yaml python3-websocket`, then GitHub's own current `gh` package (the signature check was tried with 2.89), and `kubectl` and the pinned `kind` in `/usr/local/bin`. Set `fs.inotify.max_user_instances=1024` in `/etc/sysctl.d/90-firemud-playtest.conf` and load it. Run `systemctl disable --now haproxy` for now.
+2. Install `haproxy nftables age zstd rclone git python3-venv`, then GitHub's own current `gh` package (the signature check was tried with 2.89), and `kubectl` and the pinned `kind` in `/usr/local/bin`. Set `fs.inotify.max_user_instances=1024` in `/etc/sysctl.d/90-firemud-playtest.conf` and load it. Run `systemctl disable --now haproxy` for now.
 3. Create the folders and the source:
 
    ```bash
@@ -66,6 +66,8 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
    install -d -m 755 $root $root/releases $root/public /opt/firemud-playtest /etc/firemud-playtest
    install -d -m 711 $root/backups
    install -d -m 700 -o firemud -g firemud $root/world $root/home
+   python3 -m venv /opt/firemud-playtest/python   # Ubuntu's own cryptography is too old for the install tool.
+   /opt/firemud-playtest/python/bin/pip install grpcio cryptography==51.0.1 PyYAML websocket-client
    git clone --bare https://github.com/benhook1013/FireMUD.git $root/source.git
    find $root/source.git ! -user root -o -perm /022   # Has to print nothing.
    ```
@@ -74,7 +76,7 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
 5. Put a read-only registry login in `/etc/firemud-playtest/docker/config.json`, `GH_TOKEN=` with a GitHub token that has no permissions in `/etc/firemud-playtest/github.env`, the OneDrive login in `/etc/firemud-playtest/rclone.conf` (all mode 600), and this in `/etc/firemud-playtest/server.json`:
 
    ```json
-   {"root": "/var/lib/firemud-playtest", "uid": 1000, "gid": 1000, "dockerGid": 0, "python": "/usr/bin/python3",
+   {"root": "/var/lib/firemud-playtest", "uid": 1000, "gid": 1000, "dockerGid": 0, "python": "/opt/firemud-playtest/python/bin/python",
     "certificateSecret": "firemud-playtest/playtest-tls",
     "backupRecipient": "age1...", "backupRemote": "onedrive:FireMUD playtest backups"}
    ```

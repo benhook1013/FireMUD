@@ -609,7 +609,7 @@ class Entrance(HAProxy):
     def test_only_the_players_paths_get_through(self):
         account = "/api/account/auth"
         for method, path, owner in (
-                ("GET", "/play", "page"), ("GET", "/frontend-assets/a-1_b.js", "page"),
+                ("GET", "/play", "page"), ("GET", "/firemud.svg", "page"), ("GET", "/frontend-assets/a-1_b.js", "page"),
                 ("GET", "/server-status/status.json", "page"),
                 ("POST", f"{account}/player-bootstrap", "game"), ("POST", f"{account}/bootstrap/join", "game"),
                 ("POST", f"{account}/connect-token", "game"), ("GET", f"{account}/bootstrap/worlds", "game"),
