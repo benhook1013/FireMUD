@@ -437,29 +437,28 @@ class ConnectTokenReplayRedisIntegrationTest {
     var token = verified(token(before.replayAdmissionFence(), 0));
     var acknowledgements = new AtomicInteger();
     var newer = new AtomicReference<Readiness>();
-    try (var metrics = new SimpleMeterRegistry()) {
-      var operator =
-          observingReopen(
-              metrics,
-              (name, call) -> {
-                Object answer = call.call();
-                if (name.equals("dispatch") && acknowledgements.incrementAndGet() == 2) {
-                  // After Redis acknowledges REOPEN but before the operator sees that reply,
-                  // another Gateway loses a write reply and starts a real new quarantine.
-                  assertThatThrownBy(() -> losing("eval", 1).revoke(token))
-                      .isInstanceOf(ReplayUnavailableException.class);
-                  newer.set(owner.observe());
-                }
-                return answer;
-              });
-      assertThatThrownBy(() -> operator.reopen(before.replayAdmissionFence(), UUID.randomUUID()))
-          .isInstanceOf(ReopenRefusedException.class);
-      assertThat(acknowledgements.get()).isEqualTo(2);
-      assertThat(newer.get().state()).isEqualTo(State.QUARANTINED);
-      assertThat(newer.get().replayAdmissionFence()).isGreaterThan(before.replayAdmissionFence());
-      assertThat(owner.observe()).isEqualTo(newer.get());
-      assertNoExit(metrics);
-    }
+    var metrics = new SimpleMeterRegistry();
+    var operator =
+        observingReopen(
+            metrics,
+            (name, call) -> {
+              Object answer = call.call();
+              if (name.equals("dispatch") && acknowledgements.incrementAndGet() == 2) {
+                // After Redis acknowledges REOPEN but before the operator sees that reply,
+                // another Gateway loses a write reply and starts a real new quarantine.
+                assertThatThrownBy(() -> losing("eval", 1).revoke(token))
+                    .isInstanceOf(ReplayUnavailableException.class);
+                newer.set(owner.observe());
+              }
+              return answer;
+            });
+    assertThatThrownBy(() -> operator.reopen(before.replayAdmissionFence(), UUID.randomUUID()))
+        .isInstanceOf(ReopenRefusedException.class);
+    assertThat(acknowledgements.get()).isEqualTo(2);
+    assertThat(newer.get().state()).isEqualTo(State.QUARANTINED);
+    assertThat(newer.get().replayAdmissionFence()).isGreaterThan(before.replayAdmissionFence());
+    assertThat(owner.observe()).isEqualTo(newer.get());
+    assertNoExit(metrics);
   }
 
   @Test
@@ -469,29 +468,28 @@ class ConnectTokenReplayRedisIntegrationTest {
     var before = owner.observe();
     var infos = new AtomicInteger();
     var writes = new AtomicInteger();
-    try (var metrics = new SimpleMeterRegistry()) {
-      var operator =
-          observingReopen(
-              metrics,
-              (name, call) -> {
-                Object answer = call.call();
-                if (name.equals("eval")) writes.incrementAndGet();
-                if (!name.equals("info")) return answer;
-                // Keep the real server identity and durability evidence. Vary only the memory
-                // readings.
-                String used = infos.incrementAndGet() == 1 ? "89" : "95";
-                return ((String) answer)
-                    .replaceFirst("(?m)^maxmemory:[0-9]+", "maxmemory:100")
-                    .replaceFirst("(?m)^used_memory:[0-9]+", "used_memory:" + used);
-              });
-      assertThatThrownBy(() -> operator.reopen(before.replayAdmissionFence(), UUID.randomUUID()))
-          .isInstanceOf(ReplayUnavailableException.class)
-          .hasMessageContaining("redis_capacity");
-      assertThat(infos.get()).isEqualTo(2);
-      assertThat(writes.get()).isEqualTo(2); // Only the probe write and cleanup.
-      assertThat(owner.observe()).isEqualTo(before);
-      assertNoExit(metrics);
-    }
+    var metrics = new SimpleMeterRegistry();
+    var operator =
+        observingReopen(
+            metrics,
+            (name, call) -> {
+              Object answer = call.call();
+              if (name.equals("eval")) writes.incrementAndGet();
+              if (!name.equals("info")) return answer;
+              // Keep the real server identity and durability evidence. Vary only the memory
+              // readings.
+              String used = infos.incrementAndGet() == 1 ? "89" : "95";
+              return ((String) answer)
+                  .replaceFirst("(?m)^maxmemory:[0-9]+", "maxmemory:100")
+                  .replaceFirst("(?m)^used_memory:[0-9]+", "used_memory:" + used);
+            });
+    assertThatThrownBy(() -> operator.reopen(before.replayAdmissionFence(), UUID.randomUUID()))
+        .isInstanceOf(ReplayUnavailableException.class)
+        .hasMessageContaining("redis_capacity");
+    assertThat(infos.get()).isEqualTo(2);
+    assertThat(writes.get()).isEqualTo(2); // Only the probe write and cleanup.
+    assertThat(owner.observe()).isEqualTo(before);
+    assertNoExit(metrics);
   }
 
   private static void assertNoExit(SimpleMeterRegistry metrics) {
@@ -533,22 +531,21 @@ class ConnectTokenReplayRedisIntegrationTest {
             "aof_last_write_status:err",
             "maxmemory_policy:allkeys-lru")) {
       var reads = new AtomicInteger();
-      try (var metrics = new SimpleMeterRegistry()) {
-        var operator =
-            observingReopen(
-                metrics,
-                (name, call) -> {
-                  Object answer = call.call();
-                  if (!name.equals("info") || reads.incrementAndGet() == 1) return answer;
-                  return answer + "\r\n" + change + "\r\n";
-                });
-        assertThatThrownBy(() -> operator.reopen(before.replayAdmissionFence(), UUID.randomUUID()))
-            .as(change)
-            .isInstanceOf(ReplayUnavailableException.class);
-        assertThat(reads.get()).isEqualTo(2);
-        assertThat(owner.observe()).isEqualTo(before);
-        assertNoExit(metrics);
-      }
+      var metrics = new SimpleMeterRegistry();
+      var operator =
+          observingReopen(
+              metrics,
+              (name, call) -> {
+                Object answer = call.call();
+                if (!name.equals("info") || reads.incrementAndGet() == 1) return answer;
+                return answer + "\r\n" + change + "\r\n";
+              });
+      assertThatThrownBy(() -> operator.reopen(before.replayAdmissionFence(), UUID.randomUUID()))
+          .as(change)
+          .isInstanceOf(ReplayUnavailableException.class);
+      assertThat(reads.get()).isEqualTo(2);
+      assertThat(owner.observe()).isEqualTo(before);
+      assertNoExit(metrics);
     }
   }
 
