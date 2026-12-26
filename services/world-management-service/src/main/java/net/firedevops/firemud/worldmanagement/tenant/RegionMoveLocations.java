@@ -32,13 +32,13 @@ final class RegionMoveLocations {
         AND (p.realm IS NULL OR l.realm_id=p.realm)
       """;
   // Bound PostgreSQL's join search even on the first use of a connection. Each materialized
-  // result contains only this batch's matching rows, never the whole installation. The source
-  // can be found by (tenant, game, room), then every mapping by (family, runtime_row_id).
+  // result contains only this batch's matching rows. Placement already binds the immutable
+  // launch identity. Read live rooms and exits by the active world's own tenant and game keys.
   private static final String ROUTES =
       """
       WITH actors AS MATERIALIZED (
         SELECT p.ordinal, p.direction, l.runtime_room_instance_id, l.row_version,
-               l.active_lifecycle_epoch, w.id AS world_id, w.canonical_game_instance_id,
+               l.active_lifecycle_epoch, w.id AS world_id,
                w.tenant_id, w.game_instance_id
       """
           + PICKS
@@ -47,25 +47,14 @@ final class RegionMoveLocations {
             AND w.lifecycle_epoch=l.active_lifecycle_epoch
             AND w.canonical_game_instance_id=l.canonical_game_instance_id
             AND w.canonical_tenant_id=l.canonical_tenant_id
-          JOIN world_canonical_instance_association a ON a.world_instance_id=w.id
-            AND a.canonical_tenant_id=l.canonical_tenant_id
-            AND a.canonical_game_instance_id=l.canonical_game_instance_id
-            AND a.playable_state_namespace_id=l.playable_state_namespace_id
-            AND a.playable_state_scope=l.playable_state_scope AND a.canonical_version_id=l.canonical_version_id
           WHERE l.row_version < 9223372036854775807
           ), sources AS MATERIALIZED (
             SELECT a.*, src.id AS source_id, r.id AS region_id
             FROM actors a
             JOIN room_instance src ON src.room_instance_row_id=a.runtime_room_instance_id
               AND src.tenant_id=a.tenant_id AND src.game_instance_id=a.game_instance_id
-            JOIN world_canonical_instance_topology_identity src_map ON src_map.world_instance_id=a.world_id
-              AND src_map.family='ROOM' AND src_map.canonical_game_instance_id=a.canonical_game_instance_id
-              AND src_map.runtime_row_id=src.id AND src_map.runtime_room_instance_id=a.runtime_room_instance_id
             JOIN region_instance r ON r.id=src.region_instance_id AND r.world_instance_id=a.world_id
               AND r.tenant_id=a.tenant_id AND r.game_instance_id=a.game_instance_id AND r.operational_region_id=?
-            JOIN world_canonical_instance_topology_identity region_map ON region_map.world_instance_id=a.world_id
-              AND region_map.family='REGION' AND region_map.canonical_game_instance_id=a.canonical_game_instance_id
-              AND region_map.runtime_row_id=r.id AND region_map.runtime_identity=r.canonical_region_instance_id
             %s
           )
           SELECT s.ordinal, s.runtime_room_instance_id, s.row_version, s.active_lifecycle_epoch,
@@ -74,15 +63,9 @@ final class RegionMoveLocations {
           JOIN room_instance_exit e ON e.from_room_instance_record_id=s.source_id
             AND e.tenant_id=s.tenant_id AND e.game_instance_id=s.game_instance_id
             AND upper(e.direction COLLATE "C")=s.direction
-          JOIN world_canonical_instance_topology_identity edge ON edge.world_instance_id=s.world_id
-            AND edge.family='ROOM_EXIT' AND edge.canonical_game_instance_id=s.canonical_game_instance_id
-            AND edge.runtime_row_id=e.id
           JOIN room_instance dst ON dst.id=e.to_room_instance_record_id AND dst.region_instance_id=s.region_id
             AND dst.tenant_id=s.tenant_id AND dst.game_instance_id=s.game_instance_id
             AND dst.room_instance_row_id<>s.runtime_room_instance_id
-          JOIN world_canonical_instance_topology_identity dst_map ON dst_map.world_instance_id=s.world_id
-            AND dst_map.family='ROOM' AND dst_map.canonical_game_instance_id=s.canonical_game_instance_id
-            AND dst_map.runtime_row_id=dst.id AND dst_map.runtime_room_instance_id=dst.room_instance_row_id
           %s
           """;
   private static final String STEPS =
