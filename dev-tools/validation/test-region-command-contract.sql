@@ -1,4 +1,4 @@
--- From the repository root against an isolated PostgreSQL database with awk on the client.
+-- From the repository root against an isolated PostgreSQL cluster as its admin, with awk on the client.
 -- psql -X -v ON_ERROR_STOP=1 -f dev-tools/validation/test-region-command-contract.sql
 -- All objects and examples are rolled back. Keep the owners' schemas separate.
 BEGIN;
@@ -6,9 +6,9 @@ SET LOCAL lock_timeout = '500ms';
 CREATE SCHEMA contract_session;
 SET LOCAL search_path = contract_session;
 CREATE TABLE existing_data AS SELECT 42 AS value;
--- Load only the tables and indexes. The fixture sets its own cutoff.
+-- Load the tables, indexes and retry guards. The fixture sets its own cutoff.
 \set session_ddl `awk '/^INSERT INTO gs_command_cutoff/ {exit} {print}' services/game-session-service/src/main/resources/db/migration/V1094__region_commands.sql`
-SELECT :'session_ddl' \gexec
+SELECT replace(:'session_ddl', '${serviceSchema}', current_schema()) \gexec
 
 -- Adjacent 15-minute pieces using the high 48 bits of UUIDv7.
 CREATE TABLE history_first PARTITION OF gs_command_history
@@ -232,6 +232,107 @@ BEGIN
     END IF;
 END;
 $test$;
+
+-- Two unprivileged roles. Only this disposable proof creates roles. The migration does not.
+CREATE ROLE contract_game_session NOLOGIN;
+CREATE ROLE firemud_command_operator NOLOGIN;
+GRANT USAGE ON SCHEMA contract_session TO contract_game_session, firemud_command_operator;
+GRANT SELECT, INSERT, UPDATE ON gs_command_batch, gs_command_region TO contract_game_session;
+GRANT SELECT, UPDATE (retry_state) ON gs_command_batch TO firemud_command_operator;
+GRANT SELECT, UPDATE (state) ON gs_command_region TO firemud_command_operator;
+
+CREATE FUNCTION reject_retry(statement text, expected text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    BEGIN
+        EXECUTE statement;
+    EXCEPTION WHEN OTHERS THEN
+        IF SQLSTATE = expected THEN RETURN; END IF;
+        RAISE;
+    END;
+    RAISE EXCEPTION 'Unexpectedly permitted %', statement;
+END;
+$$;
+
+SET LOCAL ROLE contract_game_session;
+DO $test$
+BEGIN
+    IF pg_has_role(current_user, 'firemud_command_operator', 'SET') THEN
+        RAISE EXCEPTION 'Game Session can assume the manual operator role';
+    END IF;
+END;
+$test$;
+SELECT reject_retry($q$INSERT INTO gs_command_batch
+    (tenant_id,game_instance_id,region_id,region_epoch,tick_id,batch_id,executor_fence,
+     owner_count,member_count,world_count,world_manifest,world_digest,sealed_at,retry_state)
+    SELECT tenant_id,game_instance_id,region_id,region_epoch,2,gen_random_uuid(),executor_fence,
+           owner_count,1,1,'sealed',sha256('sealed'),now(),'MANUAL' FROM gs_command_region$q$, '23514');
+
+UPDATE gs_command_batch SET batch_id=uuidv7(),tick_id=2,world_manifest='sealed',
+    world_digest=sha256('sealed'),sealed_at=now(),finished_at=NULL,attempts=1,last_attempt_at=now();
+UPDATE gs_command_region SET open_batch_id=(SELECT batch_id FROM gs_command_batch);
+SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state='EXHAUSTED'$q$, '23514');
+UPDATE gs_command_batch SET attempts=17284;
+UPDATE gs_command_batch SET retry_state='EXHAUSTED';
+SET LOCAL ROLE firemud_command_operator;
+SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state='MANUAL'$q$, '23514');
+SET LOCAL ROLE contract_game_session;
+UPDATE gs_command_region SET state='STALLED';
+SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state='MANUAL'$q$, '42501');
+SELECT reject_retry($q$UPDATE gs_command_region SET state='SETTLING'$q$, '42501');
+
+SET LOCAL ROLE firemud_command_operator;
+SELECT reject_retry($q$UPDATE gs_command_region SET state='SETTLING'$q$, '42501');
+SELECT reject_retry($q$UPDATE gs_command_batch SET attempts=0$q$, '42501');
+SELECT 1 FROM gs_command_region WHERE state='STALLED' FOR UPDATE;
+UPDATE gs_command_batch SET retry_state='MANUAL' WHERE retry_state='EXHAUSTED';
+SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state='MANUAL'$q$, '23514');
+UPDATE gs_command_region SET state='SETTLING';
+SET LOCAL ROLE contract_game_session;
+SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state='SENT'$q$, '23514');
+SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state='SENT', attempts=attempts+1,
+    world_manifest='changed', world_digest=sha256('changed')$q$, '23514');
+UPDATE gs_command_batch SET retry_state='SENT',attempts=attempts+1 WHERE retry_state='MANUAL';
+SELECT reject_retry($q$UPDATE gs_command_batch SET attempts=attempts+1$q$, '23514');
+DO $test$
+BEGIN
+    IF NOT EXISTS (SELECT FROM gs_command_batch WHERE attempts=17285 AND retry_state='SENT'
+                   AND sealed_at=now() AND last_attempt_at=now() AND world_manifest='sealed') THEN
+        RAISE EXCEPTION 'Manual send must consume exactly one permit and preserve the batch';
+    END IF;
+END;
+$test$;
+
+-- No answer. A restart cannot repeat the send. Only another operator grant can.
+UPDATE gs_command_batch SET retry_state='EXHAUSTED';
+UPDATE gs_command_region SET state='STALLED';
+SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state='SENT',attempts=attempts+1$q$, '23514');
+SET LOCAL ROLE firemud_command_operator;
+UPDATE gs_command_batch SET retry_state='MANUAL';
+UPDATE gs_command_region SET state='SETTLING';
+SET LOCAL ROLE contract_game_session;
+UPDATE gs_command_batch SET retry_state='SENT',attempts=attempts+1;
+UPDATE gs_command_batch SET world_manifest=NULL,finished_at=now();
+UPDATE gs_command_region SET open_batch_id=NULL,state='ACTIVE';
+
+-- The next seal starts fresh. This time age alone exhausts the budget.
+UPDATE gs_command_batch SET batch_id=uuidv7(),tick_id=3,world_manifest='next',
+    world_digest=sha256('next'),sealed_at=now()-interval '24 hours',attempts=3,
+    last_attempt_at=now(),retry_state=NULL,finished_at=NULL;
+UPDATE gs_command_region SET open_batch_id=(SELECT batch_id FROM gs_command_batch),state='STALLED';
+UPDATE gs_command_batch SET retry_state='EXHAUSTED';
+SET LOCAL ROLE firemud_command_operator;
+UPDATE gs_command_batch SET retry_state='MANUAL';
+UPDATE gs_command_region SET state='SETTLING';
+SET LOCAL ROLE contract_game_session;
+UPDATE gs_command_batch SET retry_state='SENT',attempts=attempts+1;
+UPDATE gs_command_batch SET retry_state='CONFLICT';
+UPDATE gs_command_region SET state='STALLED';
+SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state='EXHAUSTED'$q$, '23514');
+SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state=NULL$q$, '23514');
+SET LOCAL ROLE firemud_command_operator;
+SELECT reject_retry($q$UPDATE gs_command_batch SET retry_state='MANUAL'$q$, '23514');
+SELECT reject_retry($q$UPDATE gs_command_region SET state='SETTLING'$q$, '42501');
+RESET ROLE;
 
 CREATE SCHEMA contract_world;
 SET LOCAL search_path = contract_world;
