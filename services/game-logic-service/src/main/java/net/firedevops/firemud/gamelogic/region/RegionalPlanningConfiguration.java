@@ -41,11 +41,10 @@ public class RegionalPlanningConfiguration {
       FirstWalkWorkload workload,
       @Qualifier("planningWorldChannel") ManagedChannel world,
       RegionPlanningRpc.RegionLook look,
-      @Value("${firemud.regions.call-budget-ms:80}") long timeout,
       @Value("${firemud.movement.step-delay-ms:1000}") long delay)
       throws IOException {
     if (delay < 0) throw new IllegalArgumentException("Negative step delay");
-    var planner = new MovePlanner(world, FirstWalkWorkload.NAMESPACE, timeout, region -> delay);
+    var planner = new MovePlanner(world, FirstWalkWorkload.NAMESPACE, region -> delay);
     var access =
         new PrivateMethodAccess(
             Map.of(

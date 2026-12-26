@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.region;
 import com.google.protobuf.Empty;
 import io.grpc.Deadline;
 import io.grpc.Status;
+import io.micrometer.core.instrument.Metrics;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -66,7 +67,7 @@ final class RegionRun {
   private PlanMovesRequest pick;
   private Sealed batch;
   private Optional<MoveBatchAnswers> answers = Optional.empty();
-  private Deadline deadline;
+  private long picked;
   private boolean takeover;
   private boolean recheckAssignment;
   boolean finished;
@@ -111,12 +112,12 @@ final class RegionRun {
     return services.time.getAsLong();
   }
 
-  private static Deadline recoveryDeadline() {
+  /**
+   * The limit for one call, on every try. An answer slower than the target is still used, because
+   * throwing it away only repeats the work while the region falls further behind.
+   */
+  private static Deadline callLimit() {
     return Deadline.after(2, TimeUnit.SECONDS);
-  }
-
-  private Deadline deadline() {
-    return Deadline.after(services.settings.callBudgetMs(), TimeUnit.MILLISECONDS);
   }
 
   /**
@@ -139,10 +140,10 @@ final class RegionRun {
       redis.recovered(now);
     }
 
-    synchronized void unconfirmed(long now, Status.Code code) {
+    synchronized void unconfirmed(long now, RuntimeException failure) {
       if (lost) return;
       if (lease.expired()) retire();
-      else renewAt = redis.failed(now, "LEASE", code);
+      else renewAt = redis.failed(now, "LEASE", failure);
     }
 
     synchronized boolean publish(RegionLeases.Lease acquired, long nextRenewal) {
@@ -184,8 +185,9 @@ final class RegionRun {
         .isPresent();
   }
 
+  /** New steps are refused in a real outage or while ticks run late, never for one slow call. */
   boolean waiting() {
-    return control.redis.waiting() || retry.waiting();
+    return control.redis.refusing() || retry.refusing();
   }
 
   /** Local lifetime evidence suffices for a fenced pick or idle transaction. */
@@ -222,7 +224,7 @@ final class RegionRun {
   }
 
   private void unconfirmed(RuntimeException failure) {
-    control.unconfirmed(now(), Status.fromThrowable(failure).getCode());
+    control.unconfirmed(now(), failure);
   }
 
   private boolean current() {
@@ -278,7 +280,7 @@ final class RegionRun {
       } else {
         region.retry.recovered(region.now());
         region.pick = picked;
-        region.deadline = region.deadline();
+        region.picked = region.now();
         region.phase = Phase.PLAN;
       }
     }
@@ -363,7 +365,7 @@ final class RegionRun {
     }
     if (!current()) return;
     if (message.hasOpenBatch() && !reserveRetry()) return;
-    var result = services.calls.settle(message, recoveryDeadline());
+    var result = services.calls.settle(message, callLimit());
     sendAttempt = 0;
     if (result.hasStaleOwner()) {
       retire();
@@ -441,33 +443,24 @@ final class RegionRun {
   private void plan() {
     if (!current()) return;
     // Reuse the immutable pick. The seal still rechecks revisions and cancellations.
-    boolean repeated = retry.waiting();
-    if (repeated) deadline = recoveryDeadline();
-    if (deadline.isExpired()) {
-      failed(Status.DEADLINE_EXCEEDED.asRuntimeException());
-      return;
-    }
-    var planned = services.calls.plan(pick, deadline);
+    var planned = services.calls.plan(pick, callLimit());
     if (!MovePlanChecks.matches(pick, planned)) {
       stall("plan mismatch");
       return;
     }
     if (!permitted()) return;
-    if (deadline.isExpired()) {
-      failed(Status.DEADLINE_EXCEEDED.asRuntimeException());
-      return;
-    }
-    // A slow read must not extend the first World write beyond its usual budget.
-    if (repeated) deadline = deadline.minimum(deadline());
-    retry.recovered(now());
     Optional<Sealed> sealed;
     try {
       sealed = services.commands.seal(pick, planned);
-    } catch (RuntimeException ambiguous) {
+    } catch (RuntimeException failure) {
+      // PostgreSQL reported the error, so nothing was sealed and the same pick is still good.
+      if (CommandSql.rolledBack(failure)) throw failure;
       // No new pick or new effect IDs until the next owner has inspected the durable seal.
+      LOG.warn("Region {} lost the reply to a seal", target.region().getRegionId(), failure);
       retire();
       return;
     }
+    retry.recovered(now());
     if (sealed.isEmpty()) {
       phase = Phase.DUE;
       retryAt = now() + TimeUnit.MILLISECONDS.toNanos(3);
@@ -486,7 +479,7 @@ final class RegionRun {
       finish(false);
     } else {
       phase = Phase.APPLY;
-      if (!deadline.isExpired()) apply(false);
+      apply(false);
     }
   }
 
@@ -514,8 +507,7 @@ final class RegionRun {
     var request = ApplyMoveBatchRequest.newBuilder().setBatch(world).build();
     if (!current()) return;
     if (recovering && !reserveRetry()) return;
-    var result =
-        services.calls.apply(request, recovering ? recoveryDeadline() : deadline, recovering);
+    var result = services.calls.apply(request, callLimit(), recovering);
     sendAttempt = 0;
     if (result.hasNotOwner()) {
       retire();
@@ -541,6 +533,9 @@ final class RegionRun {
     }
     if (recovering) services.recovery.finish(owner, batch, answers);
     else services.commands.finish(owner, batch, answers);
+    if (pick != null
+        && now() - picked > TimeUnit.MILLISECONDS.toNanos(services.settings.targetMs()))
+      Metrics.counter("firemud.regions.slow").increment();
     // Hint the reader. The committed notice is the only address authority.
     finished = true;
     advance();
@@ -549,7 +544,14 @@ final class RegionRun {
   private void advance() {
     lastTick = Math.incrementExact(lastTick);
     long completed = now();
-    if (completed - due > TimeUnit.SECONDS.toNanos(1)) due = completed;
+    long late = completed - due;
+    // Refuse steps early, before any database work. A growing queue would make each tick slower.
+    if (late > TimeUnit.SECONDS.toNanos(1)) {
+      retry.behind(true);
+      due = completed;
+    } else if (late < TimeUnit.MILLISECONDS.toNanos(target.intervalMs())) {
+      retry.behind(false);
+    }
     due += TimeUnit.MILLISECONDS.toNanos(target.intervalMs());
     phase = takeover ? Phase.HOLDERS : Phase.DUE;
     batch = null;
@@ -572,7 +574,7 @@ final class RegionRun {
       stall(phase.name() + " " + code.name());
       return;
     }
-    retryAt = retry.failed(now(), phase.name(), code, sendAttempt);
+    retryAt = retry.failed(now(), phase.name(), failure, sendAttempt);
     sendAttempt = 0;
   }
 

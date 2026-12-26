@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.command.BatchTransitions.Sealed;
 import net.firedevops.firemud.common.command.CommandTransitions.Disposition;
@@ -74,7 +75,7 @@ final class RegionRunTest {
           leases,
           sessions,
           calls,
-          new RegionSettings(250, 5000, 60000, 4, 1, 2, 2, 3, 256, 64, 4),
+          new RegionSettings(250, 80, 60000, 4, 1, 2, 2, 3, 256, 64, 4),
           time::get);
 
   private enum Stop {
@@ -122,7 +123,7 @@ final class RegionRunTest {
         .thenReturn(new RegionCommands.Retry(2, 0, false));
     when(calls.settle(any(), any()))
         .thenAnswer(i -> {
-          checkRecoveryDeadline(i.getArgument(1));
+          checkCallLimit(i.getArgument(1));
           checkOutage(Phase.SETTLE);
           SettleRegionRequest request = i.getArgument(0);
           var reply = SettleRegionResponse.newBuilder();
@@ -179,7 +180,7 @@ final class RegionRunTest {
             applications++;
             stored = answers(batch, false);
           }
-          if ((boolean) i.getArgument(2)) checkRecoveryDeadline(i.getArgument(1));
+          checkCallLimit(i.getArgument(1));
           crash(Stop.APPLY);
           checkOutage(Phase.APPLY);
           if (loseReply) throw new IllegalStateException("reply lost");
@@ -191,7 +192,7 @@ final class RegionRunTest {
         .thenAnswer(i -> finish(i.getArgument(0), i.getArgument(2)));
   }
 
-  private static void checkRecoveryDeadline(Deadline limit) {
+  private static void checkCallLimit(Deadline limit) {
     assertThat(limit.timeRemaining(TimeUnit.MILLISECONDS)).isBetween(1000L, 2000L);
   }
 
@@ -384,7 +385,7 @@ final class RegionRunTest {
     stop = Stop.SEAL;
     assertThatThrownBy(() -> tick(before)).isInstanceOf(Crash.class);
     stop = null;
-    var nextSettings = new RegionSettings(newInterval, 5000, 60000, 4, 1, 2, 2, 3, 256, 64, 4);
+    var nextSettings = new RegionSettings(newInterval, 80, 60000, 4, 1, 2, 2, 3, 256, 64, 4);
     var nextServices =
         new RegionRun.Services(db, recovery, leases, sessions, calls, nextSettings, time::get);
     var recovering =
@@ -559,37 +560,214 @@ final class RegionRunTest {
     verify(db, never()).seal(any(), any());
   }
 
-  @Test
-  void hundredMillisecondPlanCanFinishOnRetryWithSamePick() {
-    var settings = new RegionSettings(250, 80, 60000, 4, 1, 2, 2, 3, 256, 64, 4);
-    var run =
-        new RegionRun(
-            new Target(REGION, 1, Optional.empty(), 250),
-            new RegionRun.Services(db, recovery, leases, sessions, calls, settings, time::get),
-            0);
-    run.run();
-    run.run();
+  private SimpleMeterRegistry meters() {
+    var registry = new SimpleMeterRegistry();
+    Metrics.addRegistry(registry);
+    return registry;
+  }
+
+  private static double counted(SimpleMeterRegistry registry, String name, String... tags) {
+    var counter = registry.find(name).tags(tags).counter();
+    return counter == null ? 0 : counter.count();
+  }
+
+  private void slowWorld(long millis) {
     doAnswer(
             call -> {
-              Deadline limit = call.getArgument(1);
-              if (limit.timeRemaining(TimeUnit.MILLISECONDS) < 100)
-                throw Status.DEADLINE_EXCEEDED.asRuntimeException();
-              checkRecoveryDeadline(limit);
+              time.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
               return plan(call.getArgument(0), false);
             })
         .when(calls)
         .plan(any(), any());
+  }
+
+  @Test
+  void aSlowAnswerIsUsedAndCountedWithoutARetryOrARefusal() {
+    var registry = meters();
+    try {
+      var run = start(REGION);
+      tick(run);
+      assertThat(counted(registry, "firemud.regions.slow")).isZero();
+      stored = null;
+      slowWorld(500);
+      time.set(run.due);
+      tick(run);
+      assertThat(run.turn().getTickId()).isEqualTo(2);
+      assertThat(applications).isEqualTo(2);
+      assertThat(run.waiting()).isFalse();
+      assertThat(counted(registry, "firemud.regions.slow")).isOne();
+      var limits = ArgumentCaptor.forClass(Deadline.class);
+      verify(calls, times(2)).plan(any(), limits.capture());
+      verify(calls, times(2)).apply(any(), limits.capture(), eq(false));
+      limits.getAllValues().forEach(RegionRunTest::checkCallLimit);
+      verify(recovery, never()).reserveRetry(any(), anyString());
+    } finally {
+      Metrics.removeRegistry(registry);
+      registry.close();
+    }
+  }
+
+  @Test
+  void aRegionOverASecondLateRefusesStepsUntilOneTickIsOnTime() {
+    var run = start(REGION);
+    slowWorld(500);
+    // Each tick falls 250 ms further behind, and every saved step is still applied once.
+    for (int tick = 0; tick < 12; tick++) {
+      stored = null;
+      time.set(Math.max(time.get(), run.due));
+      long due = run.due;
+      tick(run);
+      long late = TimeUnit.NANOSECONDS.toMillis(time.get() - due);
+      if (late > 1000) break;
+      assertThat(run.waiting()).as("%d ms late", late).isFalse();
+    }
+    assertThat(run.waiting()).isTrue();
+    long applied = run.turn().getTickId();
+    assertThat(applications).isEqualTo((int) applied);
+    // Late but within a second is not yet on time.
+    stored = null;
+    time.set(run.due);
+    tick(run);
+    assertThat(run.waiting()).isTrue();
+    count = 0;
+    time.set(run.due);
+    tick(run);
+    assertThat(run.waiting()).isFalse();
+    assertThat(run.turn().getTickId()).isEqualTo(applied + 2);
+  }
+
+  @Test
+  void typingAtTwiceTheCapacityKeepsTheQueueBoundedAndEndsWithoutRefusals() {
+    var run = start(REGION);
+    var queue = new AtomicLong();
+    var largest = new AtomicLong();
+    var arrivals = new AtomicLong(2);
+    var refused = new AtomicInteger();
+    // A tick costs a millisecond for each waiting step, so 250 a tick is the capacity.
+    doAnswer(
+            call -> {
+              List<CommandTurn> due = call.getArgument(0);
+              long cost = queue.get();
+              for (long ms = 0; ms < cost; ms++) type(run, queue, arrivals.get(), refused);
+              largest.accumulateAndGet(queue.get(), Math::max);
+              queue.addAndGet(-Math.min(cost, 250));
+              return java.util.Map.of(
+                  due.getFirst(), PlanMovesRequest.newBuilder().setTurn(due.getFirst()).build());
+            })
+        .when(db)
+        .pickOrAdvance(any(), any());
+    long overloaded = TimeUnit.MINUTES.toNanos(5);
+    long quiet = overloaded + TimeUnit.MINUTES.toNanos(1);
+    int refusedUnderLoad = 0;
+    while (time.get() < quiet) {
+      if (arrivals.get() == 2 && time.get() >= overloaded) {
+        arrivals.set(0);
+        refusedUnderLoad = refused.get();
+      }
+      if (time.get() < run.due) type(run, queue, arrivals.get(), refused);
+      else tick(run);
+    }
+    assertThat(refusedUnderLoad).isPositive();
+    assertThat(largest.get()).isLessThan(5_000);
+    assertThat(run.turn().getTickId()).isGreaterThan(240 + 60);
+    assertThat(queue.get()).isZero();
+    assertThat(run.waiting()).isFalse();
+  }
+
+  /** One millisecond of typing. A refused step costs nothing and is not queued. */
+  private void type(RegionRun run, AtomicLong queue, long arrivals, AtomicInteger refused) {
+    time.addAndGet(TimeUnit.MILLISECONDS.toNanos(1));
+    if (run.waiting()) refused.addAndGet((int) arrivals);
+    else queue.addAndGet(arrivals);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"55P03", "40P01", "23514"})
+  void aSealThatPostgresRolledBackRepeatsTheSamePickUnderTheSameOwner(String sqlState) {
+    var failed = new AtomicInteger();
+    doAnswer(
+            call -> {
+              if (failed.incrementAndGet() == 1) throw sql(sqlState);
+              return Optional.of(open = seal(call.getArgument(1)));
+            })
+        .when(db)
+        .seal(any(), any());
+    var run = start(REGION);
     tick(run);
     assertThat(run.phase).isEqualTo(Phase.PLAN);
-    verify(db, never()).seal(any(), any());
+    assertThat(run.waiting()).isFalse();
     time.set(run.retryAt);
     run.run();
-    var planned = ArgumentCaptor.forClass(PlanMovesRequest.class);
-    verify(calls, times(2)).plan(planned.capture(), any());
-    assertThat(planned.getAllValues()).containsOnly(planned.getValue());
-    verify(db).pickOrAdvance(any(), any());
     assertThat(outcome).isEqualTo("applied");
-    assertThat(run.turn().getTickId()).isOne();
+    assertThat(run.lost()).isFalse();
+    verify(recovery).install(any(), any(), anyString());
+    verify(db).pickOrAdvance(any(), any());
+    var picked = ArgumentCaptor.forClass(PlanMovesRequest.class);
+    verify(db, times(2)).seal(picked.capture(), any());
+    assertThat(picked.getAllValues()).containsOnly(picked.getValue());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"08006", "08007", "57P01", "40003"})
+  void aSealWithALostReplyIsLeftToTheNextOwner(String sqlState) {
+    doThrow(sql(sqlState)).when(db).seal(any(), any());
+    var run = start(REGION);
+    tick(run);
+    assertThat(run.lost()).isTrue();
+    verify(db).seal(any(), any());
+    verify(calls, never()).apply(any(), any(), anyBoolean());
+  }
+
+  private static RuntimeException sql(String state) {
+    return new org.jooq.exception.DataAccessException(
+        "forced", new java.sql.SQLException("forced", state));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, 200})
+  void uncommittedFinishRetriesWithoutAnotherApplyHoweverOftenItFails(int failures) {
+    var registry = meters();
+    try {
+      doThrow(sql("55P03")).when(db).finish(any(), any(), any());
+      var left = new AtomicLong(failures - 1L);
+      doAnswer(
+              i -> {
+                if (left.getAndDecrement() > 0) throw sql("XX000");
+                return finish(i.getArgument(0), i.getArgument(2));
+              })
+          .when(recovery)
+          .finish(any(), any(), any());
+      var run = start(REGION);
+      tick(run);
+      assertThat(run.phase).isEqualTo(Phase.FINISH);
+      assertThat(run.retryAt).isEqualTo(TimeUnit.MILLISECONDS.toNanos(250));
+      for (int i = 1; i < failures; i++) {
+        time.set(run.retryAt);
+        run.run();
+        assertThat(run.phase).isEqualTo(Phase.FINISH);
+        assertThat(outcome).isNull();
+        assertThat(run.retryAt - time.get()).isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(5));
+        // The alarm rises once for each minute of failures, a retry late at most.
+        double reports =
+            counted(registry, "firemud.regions.retry", "phase", "FINISH", "event", "stuck");
+        assertThat(reports)
+            .isBetween(
+                Math.floor(TimeUnit.NANOSECONDS.toSeconds(time.get()) / 65.0),
+                Math.floor(TimeUnit.NANOSECONDS.toSeconds(time.get()) / 60.0));
+      }
+      time.set(run.retryAt);
+      run.run();
+      assertThat(run.phase).isEqualTo(Phase.DUE);
+      assertThat(run.turn().getTickId()).isOne();
+      assertThat(outcome).isEqualTo("applied");
+      verify(calls).apply(any(), any(), anyBoolean());
+      verify(db).seal(any(), any());
+      verify(recovery, times(failures)).finish(any(), any(), any());
+      verify(recovery, never()).stall(any(), anyString());
+    } finally {
+      Metrics.removeRegistry(registry);
+      registry.close();
+    }
   }
 
   @ParameterizedTest
@@ -667,7 +845,8 @@ final class RegionRunTest {
   private int retryUntilResponsive(RegionRun run) {
     int failures = 0;
     while (time.get() < resumeAt.get()) {
-      assertThat(run.waiting()).isTrue();
+      // One or two failures are not an outage yet.
+      assertThat(run.waiting()).isEqualTo(failures >= 2);
       assertThat(run.lost()).isFalse();
       assertThat(run.phase).isEqualTo(unavailable);
       assertThat(outcome).isNull();
@@ -678,7 +857,6 @@ final class RegionRunTest {
       else run.run();
       failures++;
     }
-    assertThat(run.waiting()).isFalse();
     return failures;
   }
 
@@ -693,6 +871,11 @@ final class RegionRunTest {
     verify(db).seal(any(), any());
     verify(recovery, never()).stall(any(), anyString());
     verify(lease, never()).retire();
+    // The recovered tick itself was late. The next one on time takes new steps again.
+    count = 0;
+    time.set(run.due);
+    tick(run);
+    assertThat(run.waiting()).isFalse();
   }
 
   @Test
@@ -720,8 +903,9 @@ final class RegionRunTest {
           return true;
         });
     run.run();
+    int failures = 0;
     for (long delay : List.of(250L, 500L, 1000L, 2000L, 4000L, 5000L, 5000L, 5000L, 5000L, 5000L)) {
-      assertThat(run.waiting()).isTrue();
+      assertThat(run.waiting()).isEqualTo(++failures >= 3);
       assertThat(run.lost()).isFalse();
       run.run();
       verify(calls, never()).plan(any(), any());

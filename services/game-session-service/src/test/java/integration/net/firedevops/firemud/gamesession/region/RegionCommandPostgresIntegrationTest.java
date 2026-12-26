@@ -4,11 +4,15 @@ import static net.firedevops.firemud.common.command.RegionCommandExamples.*;
 import static org.assertj.core.api.Assertions.*;
 
 import com.zaxxer.hikari.HikariDataSource;
+import io.grpc.Status;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -43,6 +47,7 @@ import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.gamesession.v1.ForwardedCommand;
 import net.firedevops.firemud.gamesession.v1.PickedMove;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.gamesession.v1.TickNoticePayload;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.v1.MoveAnswer;
 import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
@@ -50,12 +55,18 @@ import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.jooq.DSLContext;
 import org.jooq.ExecuteListener;
 import org.jooq.SQLDialect;
+import org.jooq.TransactionContext;
 import org.jooq.TransactionListener;
+import org.jooq.TransactionProvider;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
+import org.jooq.impl.DataSourceConnectionProvider;
+import org.jooq.impl.DefaultConfiguration;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.postgresql.PGConnection;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -100,6 +111,9 @@ class RegionCommandPostgresIntegrationTest {
     db = DSL.using(POOL, SQLDialect.POSTGRES);
     db.configuration().set(ExecuteListener.onExecuteStart(c -> SQL.incrementAndGet()));
     db.configuration().set(TransactionListener.onBeginStart(c -> TRANSACTIONS.incrementAndGet()));
+    // Report a deadlock well before a lock timeout could hide it.
+    db.execute("alter system set deadlock_timeout='50ms'");
+    db.fetch("select pg_reload_conf()");
     history = new CommandHistory(db, Duration.ofSeconds(5));
     history.prepare();
   }
@@ -174,13 +188,17 @@ class RegionCommandPostgresIntegrationTest {
   }
 
   private ForwardedCommand player(RegionOwner owner, int capacity) {
+    return player(owner, capacity, true);
+  }
+
+  private ForwardedCommand player(RegionOwner owner, int capacity, boolean open) {
     var player =
         FIRST.getPlayer().toBuilder()
             .setAccountId(uuid())
             .setCharacterId(uuid())
             .setSessionId(uuid());
     var c = next(FIRST, 1).toBuilder().setExpectedOwner(owner).setPlayer(player).build();
-    open(c, capacity);
+    if (open) open(c, capacity);
     return c;
   }
 
@@ -602,7 +620,7 @@ class RegionCommandPostgresIntegrationTest {
     var original = preservedBatch();
     assertThat(store.reserveRetry(OWNER, batch.id()).stalled()).isTrue();
     assertThatThrownBy(() -> db.execute("update gs_command_batch set retry_state='MANUAL'"))
-        .isInstanceOf(org.jooq.exception.DataAccessException.class);
+        .isInstanceOf(DataAccessException.class);
     authorizeOnce(batch.id());
     var first = connect();
     var lost = installNext(first, batch);
@@ -638,8 +656,7 @@ class RegionCommandPostgresIntegrationTest {
     db.execute("update gs_command_batch set sealed_at=now()-interval '25 hours'");
     store.stall(OWNER, "unproven apply");
     assertThat(retryState()).isEqualTo("CONFLICT");
-    assertThatThrownBy(() -> authorizeOnce(batch.id()))
-        .isInstanceOf(org.jooq.exception.DataAccessException.class);
+    assertThatThrownBy(() -> authorizeOnce(batch.id())).isInstanceOf(DataAccessException.class);
     assertThat(retryState()).isEqualTo("CONFLICT");
     assertThat(store.targets()).isEmpty();
   }
@@ -953,13 +970,11 @@ class RegionCommandPostgresIntegrationTest {
     db.fetch("select gs_prepare_command_piece(900000)");
     assertThat(db.fetchSingle(sealed).get(0, Boolean.class)).isTrue();
     db.execute("alter table gs_history_900000 add constraint extra check (ordinal<500)");
-    assertThatThrownBy(() -> db.fetchSingle(sealed))
-        .isInstanceOf(org.jooq.exception.DataAccessException.class);
+    assertThatThrownBy(() -> db.fetchSingle(sealed)).isInstanceOf(DataAccessException.class);
     db.execute("alter table gs_history_900000 drop constraint extra");
     db.execute("alter table gs_command_history detach partition gs_history_900000");
     try {
-      assertThatThrownBy(() -> db.fetchSingle(sealed))
-          .isInstanceOf(org.jooq.exception.DataAccessException.class);
+      assertThatThrownBy(() -> db.fetchSingle(sealed)).isInstanceOf(DataAccessException.class);
     } finally {
       db.execute("drop table gs_history_900000");
     }
@@ -1087,8 +1102,7 @@ class RegionCommandPostgresIntegrationTest {
   private static void assertLockTimeout(ThrowingCallable work) {
     assertThatThrownBy(work)
         .isInstanceOfSatisfying(
-            org.jooq.exception.DataAccessException.class,
-            busy -> assertThat(busy.sqlState()).isEqualTo("55P03"));
+            DataAccessException.class, busy -> assertThat(busy.sqlState()).isEqualTo("55P03"));
   }
 
   @Test
@@ -1122,22 +1136,31 @@ class RegionCommandPostgresIntegrationTest {
         .isEqualTo(Map.of(second.getCommandId(), 1L, first.getCommandId(), 2L));
   }
 
+  private static final RegionOwner NEXT =
+      OWNER.toBuilder().setExecutorFence("next").setOwnerCount(2).build();
+  private static final Target TAKEOVER =
+      new Target(REGION, OWNER.getRegionEpoch(), Optional.of(OWNER), 250);
+  private static final String NEXT_TOKEN = "b".repeat(64);
+
+  private static String regionState() {
+    return db.fetchSingle("select state from gs_command_region").get(0, String.class);
+  }
+
   @Test
   void anOwnerChangeWaitsForIntakeAndTicksAndShutsOutBoth() throws Exception {
     var c = player(OWNER, 2);
-    var next = OWNER.toBuilder().setExecutorFence("next").setOwnerCount(2).build();
-    var target = new Target(REGION, OWNER.getRegionEpoch(), Optional.of(OWNER), 250);
-    var token = "b".repeat(64);
     try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
       var intake = hold(workers, tx -> admit(tx, step(c)));
-      assertLockTimeout(() -> store.install(target, next, token));
+      assertLockTimeout(
+          () -> CommandSql.transaction(db, tx -> CommandSql.lockForOwnerChange(tx, OWNER)));
       // A tick commits a new version of the region row. The intake must still guard that one.
       assertThat(pick(OWNER, 0).getMovesList()).isEmpty();
-      assertLockTimeout(() -> store.install(target, next, token));
+      assertLockTimeout(
+          () -> CommandSql.transaction(db, tx -> CommandSql.lockForOwnerChange(tx, OWNER)));
       intake.commit();
 
       var tick = hold(workers, tx -> CommandSql.lockForWork(tx, OWNER));
-      assertLockTimeout(() -> store.install(target, next, token));
+      assertLockTimeout(() -> store.install(TAKEOVER, NEXT, NEXT_TOKEN));
       assertThat(save(next(c, 2)).decision()).isEqualTo(Admission.ACCEPT);
       tick.commit();
 
@@ -1149,35 +1172,108 @@ class RegionCommandPostgresIntegrationTest {
       assertLockTimeout(() -> store.seal(picked, plan(picked, false)));
       change.commit();
 
-      assertThat(store.install(target, next, token).lastTick()).isZero();
+      assertThat(store.install(TAKEOVER, NEXT, NEXT_TOKEN).lastTick()).isZero();
       assertThatThrownBy(() -> store.seal(picked, plan(picked, false)))
           .isInstanceOf(IllegalStateException.class);
     }
     assertThat(store.pickOrAdvance(List.of(turn(OWNER, 1)), BUDGET)).isEmpty();
     assertThat(save(next(c, 3)).decision()).isEqualTo(Admission.NOT_OWNER);
     // Both commands saved under the old owner reach the new one.
-    assertThat(store.activate(next, Map.of(address(c), Disposition.KEEP))).isTrue();
-    assertThat(pick(next, 1).getMovesList())
+    assertThat(store.activate(NEXT, Map.of(address(c), Disposition.KEEP))).isTrue();
+    assertThat(pick(NEXT, 1).getMovesList())
         .extracting(PickedMove::getCommandId)
         .containsExactly(c.getCommandId());
     assertThat(scalar("select count(*) from gs_region_command where state='WAITING'")).isEqualTo(2);
   }
 
   @Test
-  void settlingAnOwnerWaitsForIntakeUnderWay() throws Exception {
+  void anInstallationThatStopsAfterClosingIntakeCanBeStartedAgain() throws Exception {
     var c = player(OWNER, 2);
-    var next = OWNER.toBuilder().setExecutorFence("next").setOwnerCount(2).build();
-    store.install(
-        new Target(REGION, OWNER.getRegionEpoch(), Optional.of(OWNER), 250), next, "b".repeat(64));
+    save(c);
+    var batch = seal(pick(OWNER, 0), false);
     try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-      var intake = hold(workers, tx -> admit(tx, step(c)));
-      assertLockTimeout(() -> store.waiting(next));
-      assertLockTimeout(() -> store.activate(next, Map.of()));
-      assertThat(intake.commit().getFirst().orElseThrow().decision())
-          .isEqualTo(Admission.NOT_OWNER);
+      var intake = hold(workers, tx -> admit(tx, step(next(c, 2))));
+      // Intake is closed at once, but the change itself still waits for the save under way.
+      assertLockTimeout(() -> store.install(TAKEOVER, NEXT, NEXT_TOKEN));
+      assertThat(regionState()).isEqualTo("SETTLING");
+      assertThat(save(player(OWNER, 1, false)).decision()).isEqualTo(Admission.NOT_OWNER);
+      assertThat(intake.commit().getFirst().orElseThrow().decision()).isEqualTo(Admission.ACCEPT);
     }
-    assertThat(store.waiting(next)).isEmpty();
-    assertThat(store.activate(next, Map.of())).isTrue();
+    // Nobody counts as installed. The old owner is still the one to succeed.
+    assertThat(store.active(OWNER, TOKEN, "commands")).isFalse();
+    assertThat(store.active(NEXT, NEXT_TOKEN, "commands")).isFalse();
+    var found = connect().targets().iterator().next();
+    assertThat(found.prior()).contains(OWNER);
+    var installed = store.install(found, NEXT, NEXT_TOKEN);
+    assertThat(installed.open()).contains(batch);
+    // Repeating the installation after a lost reply returns the same result.
+    assertThat(store.install(found, NEXT, NEXT_TOKEN)).isEqualTo(installed);
+    assertThat(store.finish(NEXT, batch, answers(batch)).getFirst().state())
+        .isEqualTo(State.APPLIED);
+    assertThat(store.activate(NEXT, Map.of(address(c), Disposition.KEEP))).isTrue();
+    assertThat(scalar("select count(*) from gs_region_command where state='WAITING'")).isOne();
+  }
+
+  @Test
+  void aRefusedInstallationLeavesIntakeOpen() {
+    var c = player(OWNER, 2);
+    var stale = new Target(REGION, OWNER.getRegionEpoch(), Optional.of(NEXT), 250);
+    var third = NEXT.toBuilder().setExecutorFence("third").setOwnerCount(3).build();
+    assertThatThrownBy(() -> store.install(stale, third, NEXT_TOKEN))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(regionState()).isEqualTo("ACTIVE");
+    assertThat(save(c).decision()).isEqualTo(Admission.ACCEPT);
+  }
+
+  @Test
+  void anOwnerChangeFinishesWithinASecondWhileTypingNeverPauses() throws Exception {
+    var players = IntStream.range(0, 8).mapToObj(i -> player(OWNER, 1)).toList();
+    var typing = new java.util.concurrent.atomic.AtomicBoolean(true);
+    var accepted = new AtomicInteger();
+    var refused = new AtomicInteger();
+    try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+      var writers =
+          players.stream()
+              .map(c ->
+                  workers.submit(() -> {
+                    while (typing.get()) {
+                      CommandSql.transaction(
+                          db,
+                          tx -> {
+                            var decision =
+                                // No reply means the owner is changing right now, so the holder
+                                // sends it again.
+                                admit(tx, step(c))
+                                    .getFirst()
+                                    .map(RegionIntake.Reply::decision)
+                                    .orElse(Admission.NOT_OWNER);
+                            (decision == Admission.NOT_OWNER ? refused : accepted)
+                                .incrementAndGet();
+                            // Saves this slow overlap, so without closing intake one always holds
+                            // on.
+                            if (decision != Admission.NOT_OWNER) tx.fetch("select pg_sleep(0.05)");
+                            return decision;
+                          });
+                    }
+                    return null;
+                  }))
+              .toList();
+      try {
+        while (accepted.get() < 40) Thread.sleep(5);
+        long start = System.nanoTime();
+        store.install(TAKEOVER, NEXT, NEXT_TOKEN);
+        assertThat(store.waiting(NEXT)).hasSize(8);
+        var keep = new HashMap<Address, Disposition>();
+        for (var c : players) keep.put(address(c), Disposition.KEEP);
+        assertThat(store.activate(NEXT, keep)).isTrue();
+        assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(1));
+      } finally {
+        typing.set(false);
+      }
+      for (var writer : writers) writer.get(10, TimeUnit.SECONDS);
+    }
+    assertThat(refused.get()).isPositive();
+    assertThat(pick(NEXT, 0).getMovesCount()).isEqualTo(8);
   }
 
   @Test
@@ -1214,19 +1310,14 @@ class RegionCommandPostgresIntegrationTest {
       var player = c.getPlayer();
       var broken =
           workers.submit(() -> {
-            for (int attempt = 0; ; attempt++) {
-              try {
-                store.breakPath(
-                    OWNER, player.getPlayableStateNamespaceId(), player.getCharacterId(), 2);
-                return attempt;
-              } catch (org.jooq.exception.DataAccessException busy) {
-                if (!"55P03".equals(busy.sqlState()) || attempt == 100) throw busy;
-              }
-            }
+            store.breakPath(
+                OWNER, player.getPlayableStateNamespaceId(), player.getCharacterId(), 2);
+            return true;
           });
       Thread.sleep(100);
+      assertThat(broken.isDone()).isFalse();
       later.commit();
-      assertThat(broken.get(10, TimeUnit.SECONDS)).isPositive();
+      assertThat(broken.get(10, TimeUnit.SECONDS)).isTrue();
     }
     assertThat(scalar("select count(*) from gs_command_history where reason='PATH_BROKEN'"))
         .isOne();
@@ -1244,7 +1335,7 @@ class RegionCommandPostgresIntegrationTest {
           hold(workers, tx -> tx.fetch("select 1 from gs_command_session for update").size());
       var broken =
           workers.submit(() -> {
-            for (int attempt = 0; attempt < 10; attempt++)
+            for (int attempt = 0; attempt < 2; attempt++)
               assertLockTimeout(() ->
                   store.breakPath(
                       OWNER, player.getPlayableStateNamespaceId(), player.getCharacterId(), 1));
@@ -1321,7 +1412,7 @@ class RegionCommandPostgresIntegrationTest {
                 List<Optional<RegionIntake.Reply>> replies;
                 try {
                   replies = store.save(group);
-                } catch (org.jooq.exception.DataAccessException problem) {
+                } catch (DataAccessException problem) {
                   assertThat(problem.sqlState()).isEqualTo("55P03");
                   continue;
                 }
@@ -1342,7 +1433,7 @@ class RegionCommandPostgresIntegrationTest {
             while (System.nanoTime() < quiet) {
               try {
                 store.save(last);
-              } catch (org.jooq.exception.DataAccessException problem) {
+              } catch (DataAccessException problem) {
                 assertThat(problem.sqlState()).isEqualTo("55P03");
               }
             }
@@ -1370,7 +1461,7 @@ class RegionCommandPostgresIntegrationTest {
             Optional<Sealed> batch;
             try {
               batch = store.seal(picked, plan(picked, false));
-            } catch (org.jooq.exception.DataAccessException problem) {
+            } catch (DataAccessException problem) {
               assertThat(problem.sqlState()).isEqualTo("55P03");
               continue;
             }
@@ -1379,7 +1470,7 @@ class RegionCommandPostgresIntegrationTest {
               try {
                 store.finish(owners.get(i), batch.get(), answers(batch.get()));
                 break;
-              } catch (org.jooq.exception.DataAccessException problem) {
+              } catch (DataAccessException problem) {
                 if (!"55P03".equals(problem.sqlState()) || attempt == 100) throw problem;
               }
             }
@@ -1408,5 +1499,229 @@ class RegionCommandPostgresIntegrationTest {
                 "select count(*) from (select actor_id,tick_id from gs_command_history group by 1,2"
                     + " having count(*)>1) twice"))
         .isZero();
+  }
+
+  private enum Fault {
+    ERROR_BEFORE,
+    ERROR_AFTER,
+    CONNECTION_LOST
+  }
+
+  private record Mixed(Sealed batch, Optional<MoveBatchAnswers> world, String waiting) {
+    List<RegionCommands.Outcome> finish(RegionCommands store, RegionOwner owner) {
+      return store.finish(owner, batch, world);
+    }
+  }
+
+  /** An applied step, one that World refuses, one refused by its plan and one later command. */
+  private Mixed mixedBatch() {
+    var ash = player(OWNER, 4);
+    var bryn = player(OWNER, 4);
+    var cole = player(OWNER, 4);
+    var later = next(ash, 2);
+    store.save(List.of(step(ash), step(bryn), step(cole), step(later)));
+    var pick = pick(OWNER, 0);
+    assertThat(pick.getMovesCount()).isEqualTo(3);
+    var plans = PlanMovesResponse.newBuilder().setTurn(pick.getTurn());
+    for (var move : pick.getMovesList())
+      plans.addPlans(
+          (move.getCommandId().equals(cole.getCommandId()) ? WALL : ROUTE)
+              .toBuilder().setMove(move));
+    var sealed = store.seal(pick, plans.build()).orElseThrow();
+    var world = answers(sealed).orElseThrow().toBuilder();
+    for (var answer : world.getAnswersBuilderList())
+      if (answer.getCommandId().equals(bryn.getCommandId())) answer.setRefusedReason("ROOM_FULL");
+    return new Mixed(sealed, Optional.of(world.build()), later.getCommandId());
+  }
+
+  private static List<String> rows() {
+    var rows = new ArrayList<String>();
+    for (var table :
+        List.of(
+            "gs_region_command",
+            "gs_command_batch",
+            "gs_command_region",
+            "gs_command_actor",
+            "gs_command_session",
+            "gs_command_history",
+            "gs_tick_notice"))
+      rows.addAll(
+          db.fetch("select ? || to_jsonb(t)::text as line from " + table + " t order by 1", table)
+              .map(r -> r.get(0, String.class)));
+    return rows;
+  }
+
+  private void assertEndedOnce(Mixed mixed) throws Exception {
+    var commands = mixed.batch().plans().stream().map(p -> p.getMove().getCommandId()).toList();
+    assertThat(
+            db.fetch("select command_id::text from gs_command_history")
+                .map(r -> r.get(0, String.class)))
+        .containsExactlyInAnyOrderElementsOf(commands);
+    assertThat(
+            db.fetch("select command_id::text from gs_region_command")
+                .map(r -> r.get(0, String.class)))
+        .containsExactly(mixed.waiting());
+    assertThat(scalar("select sum(places_used)::int from gs_command_session")).isOne();
+    assertThat(scalar("select count(*) from gs_command_region where open_batch_id is null"))
+        .isOne();
+    var told = new ArrayList<String>();
+    for (var row : db.fetch("select payload from gs_tick_notice"))
+      for (var entry : TickNoticePayload.parseFrom(row.get(0, byte[].class)).getEntriesList())
+        if (entry.hasCommandId()) told.add(entry.getCommandId());
+    assertThat(told).containsExactlyInAnyOrderElementsOf(commands);
+  }
+
+  private static SQLException broken(String message) {
+    return new SQLException(message, "XX000");
+  }
+
+  @Test
+  void anErrorAtAnyFinishingStatementLeavesTheWholeBatchForOneLaterFinish() throws Exception {
+    for (var fault : Fault.values()) {
+      for (boolean takeover : List.of(false, true)) {
+        int at = 1;
+        while (true) {
+          reset();
+          var mixed = mixedBatch();
+          var before = rows();
+          var seen = new AtomicInteger();
+          int target = at;
+          var faulty = DSL.using(POOL, SQLDialect.POSTGRES);
+          faulty
+              .configuration()
+              .set(
+                  ExecuteListener.onExecuteStart(
+                          c -> {
+                            if (seen.incrementAndGet() != target) return;
+                            if (fault == Fault.ERROR_BEFORE)
+                              throw new DataAccessException("forced", broken("forced"));
+                            if (fault == Fault.CONNECTION_LOST) {
+                              try {
+                                endBackend(c.connection());
+                              } catch (SQLException failure) {
+                                throw new IllegalStateException(failure);
+                              }
+                            }
+                          })
+                      .onExecuteEnd(c -> {
+                        if (seen.get() == target && fault == Fault.ERROR_AFTER)
+                          throw new DataAccessException("forced", broken("forced"));
+                      }));
+          var failing =
+              new PostgresRegionCommands(
+                  faulty, "commands", () -> List.of(target(OWNER)), Duration.ofSeconds(5));
+          if (seen.get() != 0) throw new AssertionError("The store used SQL when built");
+          Throwable failure = catchThrowable(() -> mixed.finish(failing, OWNER));
+          if (seen.get() < target) {
+            assertThat(failure).isNull();
+            assertEndedOnce(mixed);
+            break;
+          }
+          String step = fault + " at statement " + target;
+          assertThat(failure).as(step).isInstanceOf(RuntimeException.class);
+          assertThat(Status.fromThrowable(failure).getCode())
+              .as(step)
+              .isEqualTo(Status.Code.UNKNOWN);
+          assertThat(rows()).as(step).isEqualTo(before);
+          finishOnceMore(mixed, takeover);
+          at++;
+        }
+        assertThat(at).isGreaterThan(8);
+      }
+    }
+  }
+
+  private void finishOnceMore(Mixed mixed, boolean takeover) throws Exception {
+    var recovery = connect();
+    var owner = OWNER;
+    if (takeover) {
+      boolean ended =
+          scalar("select count(*) from gs_command_region where open_batch_id is null") == 1;
+      owner = NEXT;
+      assertThat(recovery.install(TAKEOVER, NEXT, NEXT_TOKEN).open())
+          .isEqualTo(ended ? Optional.empty() : Optional.of(mixed.batch()));
+    }
+    var outcomes = mixed.finish(recovery, owner);
+    assertThat(outcomes).hasSize(3);
+    assertThat(outcomes).filteredOn(o -> o.state() == State.APPLIED).hasSize(1);
+    assertThat(outcomes).filteredOn(o -> o.reason().equals("ROOM_FULL")).hasSize(1);
+    assertEndedOnce(mixed);
+    var ended = rows();
+    assertThat(mixed.finish(connect(), owner)).isEqualTo(outcomes);
+    assertThat(rows()).isEqualTo(ended);
+  }
+
+  private static void endBackend(Connection connection) throws SQLException {
+    int pid = connection.unwrap(PGConnection.class).getBackendPID();
+    db.execute("select pg_terminate_backend(?)", pid);
+    long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (db.fetchSingle("select count(*) from pg_stat_activity where pid=?", pid)
+            .get(0, Integer.class)
+        > 0) {
+      assertThat(System.nanoTime()).isLessThan(limit);
+      Thread.onSpinWait();
+    }
+  }
+
+  private record BrokenCommit(TransactionProvider real, boolean committed)
+      implements TransactionProvider {
+    @Override
+    public void begin(TransactionContext context) {
+      real.begin(context);
+    }
+
+    @Override
+    public void commit(TransactionContext context) {
+      if (!committed) context.dsl().connection(RegionCommandPostgresIntegrationTest::endBackend);
+      real.commit(context);
+      throw new DataAccessException("reply lost", new SQLException("reply lost", "08006"));
+    }
+
+    @Override
+    public void rollback(TransactionContext context) {
+      if (!committed) real.rollback(context);
+    }
+  }
+
+  @Test
+  void aFailedOrUnansweredFinishingCommitStillEndsEachCommandOnce() throws Exception {
+    for (boolean committed : List.of(false, true)) {
+      for (boolean takeover : List.of(false, true)) {
+        reset();
+        var mixed = mixedBatch();
+        var before = rows();
+        var configuration =
+            new DefaultConfiguration()
+                .set(SQLDialect.POSTGRES)
+                .set(new DataSourceConnectionProvider(POOL));
+        configuration.set(new BrokenCommit(configuration.transactionProvider(), committed));
+        var failing =
+            new PostgresRegionCommands(
+                DSL.using(configuration),
+                "commands",
+                () -> List.of(target(OWNER)),
+                Duration.ofSeconds(5));
+        assertThatThrownBy(() -> mixed.finish(failing, OWNER)).isInstanceOf(RuntimeException.class);
+        if (committed) assertEndedOnce(mixed);
+        else assertThat(rows()).isEqualTo(before);
+        finishOnceMore(mixed, takeover);
+      }
+    }
+  }
+
+  @Test
+  void aSaveUnderWayDoesNotHoldUpAFinish() throws Exception {
+    var mixed = mixedBatch();
+    var other = player(OWNER, 4);
+    try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+      var saving = hold(workers, tx -> admit(tx, step(other)));
+      assertThat(mixed.finish(store, OWNER)).hasSize(3);
+      assertEndedOnce(mixed);
+      assertThat(saving.commit().getFirst().orElseThrow().decision()).isEqualTo(Admission.ACCEPT);
+    }
+    assertThat(scalar("select count(*) from gs_region_command")).isEqualTo(2);
+    assertThat(pick(OWNER, 1).getMovesList())
+        .extracting(PickedMove::getCommandId)
+        .containsExactly(other.getCommandId());
   }
 }

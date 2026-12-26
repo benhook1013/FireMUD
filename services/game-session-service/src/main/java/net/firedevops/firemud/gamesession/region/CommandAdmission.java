@@ -289,9 +289,23 @@ final class CommandAdmission {
                 + """
                 select r.* from gs_command_region r join
                  (select distinct tenant_id,game_instance_id,region_id from keys) k using(tenant_id,game_instance_id,region_id)
+                where r.state='ACTIVE'
                 order by tenant_id,game_instance_id,region_id for key share of r skip locked
                 """,
             keys)) regions.put(region(r), r);
+    // A region that is not active is only read, so the owner installing or settling it never waits
+    // for typing. One that is active but skipped has an owner change under way and is retried.
+    if (!inputs.stream()
+        .allMatch(i -> regions.containsKey(i.command().getExpectedOwner().getRegion())))
+      for (var r :
+          tx.fetch(
+              KEYS
+                  + """
+                  select r.* from gs_command_region r join
+                   (select distinct tenant_id,game_instance_id,region_id from keys) k using(tenant_id,game_instance_id,region_id)
+                  where r.state<>'ACTIVE'
+                  """,
+              keys)) regions.putIfAbsent(region(r), r);
     var active =
         inputs.stream()
             .map(Input::command)

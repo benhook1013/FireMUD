@@ -29,10 +29,28 @@ final class CommandSql {
       var tx = configuration.dsl();
       tx.execute("set transaction isolation level read committed");
       tx.fetch(
-          "select set_config('lock_timeout','40ms',true),"
+          "select set_config('lock_timeout','500ms',true),"
               + " set_config('statement_timeout','2s',true)");
       return work.apply(tx);
     });
+  }
+
+  /**
+   * True only when PostgreSQL itself reported the error, which rolls the transaction back. A lost
+   * connection, a shutdown or a lost commit reply can hide a committed transaction.
+   */
+  static boolean rolledBack(Throwable failure) {
+    String state = sqlState(failure);
+    return state != null
+        && !state.startsWith("08")
+        && !state.startsWith("57P")
+        && !state.equals("40003");
+  }
+
+  static String sqlState(Throwable failure) {
+    for (var cause = failure; cause != null; cause = cause.getCause())
+      if (cause instanceof java.sql.SQLException sql) return sql.getSQLState();
+    return null;
   }
 
   static String json(Object value) {
