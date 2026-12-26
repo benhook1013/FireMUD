@@ -268,7 +268,9 @@ class InstallKeys:
                 + " ~session:auth:creation-admission:{session:auth:token:*}:* +info +time"
                 f" (~{_CONNECT_TOKENS}readiness +hgetall)"
                 # Account's older sign-in records, until the issued-token registry replaces them.
-                " (~session:auth:account:* ~session:auth:tenant:* +get +set)",
+                " (~session:auth:account:* ~session:auth:tenant:* +get +set)"
+                # Logging out on the page removes that sign-in.
+                " (~session:auth:account:* +del)",
                 game_session + " +info" + game_session_selectors(
                     initial_account_barrier=True, original_new_provisional=True, original_new_final=True,
                     admission_ended=True, movement=True),
