@@ -1,12 +1,57 @@
 package net.firedevops.firemud.common.command;
 
+import com.google.protobuf.InvalidProtocolBufferException;
+import com.google.protobuf.MessageLite;
 import java.util.HashSet;
+import java.util.List;
+import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
+import net.firedevops.firemud.gamesession.v1.PickedMove;
+import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchRequest;
+import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchResponse;
+import net.firedevops.firemud.worldmanagement.v1.MoveAnswer;
+import net.firedevops.firemud.worldmanagement.v1.MoveBatch;
+import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
+import net.firedevops.firemud.worldmanagement.v1.MoveRoute;
+import net.firedevops.firemud.worldmanagement.v1.MoveRouteAnswer;
+import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadMoveRoutesResponse;
+import net.firedevops.firemud.worldmanagement.v1.SealedMove;
 
 /** Validate both sides of planning before a route read or a seal transaction. */
 public final class MovePlanChecks {
   private MovePlanChecks() {}
+
+  /** Link nested builders and parsers before the first plan. Nothing leaves this process. */
+  public static void prepareCodecs(Runnable... localSerializers) {
+    try {
+      List<MessageLite> messages =
+          List.of(
+              PlanMovesRequest.getDefaultInstance(),
+              PlanMovesResponse.getDefaultInstance(),
+              PickedMove.getDefaultInstance(),
+              MovePlan.getDefaultInstance(),
+              ReadMoveRoutesRequest.getDefaultInstance(),
+              ReadMoveRoutesResponse.getDefaultInstance(),
+              MoveRouteAnswer.getDefaultInstance(),
+              MoveRoute.getDefaultInstance(),
+              ApplyMoveBatchRequest.getDefaultInstance(),
+              ApplyMoveBatchResponse.getDefaultInstance(),
+              MoveBatch.getDefaultInstance(),
+              SealedMove.getDefaultInstance(),
+              MoveBatchAnswers.getDefaultInstance(),
+              MoveAnswer.getDefaultInstance());
+      for (var empty : messages) {
+        empty.getParserForType().parseFrom(empty.toByteArray());
+      }
+      for (var prepare : localSerializers) prepare.run();
+    } catch (InvalidProtocolBufferException | RuntimeException unavailable) {
+      // Preparation is optional. The first real call still validates and uses the ordinary codecs.
+      System.getLogger(MovePlanChecks.class.getName())
+          .log(System.Logger.Level.WARNING, "Could not prepare regional move codecs");
+    }
+  }
 
   public static boolean valid(PlanMovesRequest request) {
     var turn = request.getTurn();

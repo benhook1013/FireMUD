@@ -57,6 +57,7 @@ public final class MovePlanner {
       ToLongFunction<CommandRegion> stepDelayMs) {
     this.routes = Objects.requireNonNull(routes);
     this.stepDelayMs = Objects.requireNonNull(stepDelayMs);
+    MovePlanChecks.prepareCodecs();
   }
 
   public PlanMovesResponse plan(PlanMovesRequest picked) {
