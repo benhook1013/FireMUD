@@ -212,6 +212,7 @@ class FakeTool:
             "artifact": json.dumps({"issuerCohort": {**SCRIPTS, "other": 1}})})
         self.redis, self.fails, self.no_key, self.observer = "redis@1", None, False, "one"
         self.journal.finish("images", self.images(OLD))
+        self.journal.finish("characters", {"player": "Ash", "second-player": "Bryn"})
 
     def out(self, line):
         self.said.append(line)
@@ -346,6 +347,7 @@ class UpdateTest(unittest.TestCase):
             ("Coordination Redis", lambda: setattr(self.tool, "redis", "redis@2")),
             ("PostgreSQL 20", lambda: setattr(self.tool, "postgres", "20")), ("Redis scripts", scripts),
             ("other settings", lambda: setattr(self.tool, "observer", "two")),
+            ("before characters had names.*new installation", lambda: self.tool.journal.attempt("characters")),
             ("needs a key", lambda: setattr(self.tool, "no_key", True)),
         ):
             with self.subTest(words):

@@ -56,6 +56,11 @@ def update(tool, release):
     if release["commit"] == before["head"]:
         tool.out(f"update: {before['head']} is already installed")
         return False
+    if tool.journal.state("characters") != "DONE":
+        # Its services kept answers to repeated commands in another Redis, where the new ones wouldn't look for them.
+        raise NeedsNewWorld("This installation was made before characters had names and before the services kept their"
+                            " coordination records apart from their caches. It can't be updated: make a new"
+                            " installation. Nothing was changed")
     tool.out(f"update: checking {release['commit']}")
     images = tool.import_images()
     try:
