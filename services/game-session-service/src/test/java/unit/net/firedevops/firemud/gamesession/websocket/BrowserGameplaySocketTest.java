@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -121,6 +122,42 @@ class BrowserGameplaySocketTest {
   }
 
   @Test
+  void missingLoginGuidanceMatchesTheAuthenticatedTransport() throws Exception {
+    var browser = accepted(request(GATEWAY, context(ACCOUNT, 30_000L)));
+    var tcpRequest = request(GATEWAY, null);
+    tcpRequest.setRequestURI(AuthenticatedDirectTextIngress.TCP_PATH);
+    tcpRequest.removeHeader("X-Firemud-Connection-Mode");
+    tcpRequest.addHeader("X-Firemud-Connection-Mode", "trusted_tcp_proxy");
+    tcpRequest.addHeader("X-Client-IP", "203.0.113.7");
+    tcpRequest.addHeader("X-Proxy-Connection-Id", UUID.randomUUID().toString());
+    var tcp =
+        AuthenticatedDirectTextIngress.authenticate(
+            new ServletServerHttpRequest(tcpRequest), 8444, "test", "123");
+
+    assertMissingLoginGuidance(browser, "Use LOGIN before REALMS or JOIN");
+    assertMissingLoginGuidance(tcp, "Use LOGIN <email> <password> before REALMS or JOIN");
+  }
+
+  private static void assertMissingLoginGuidance(
+      AuthenticatedDirectTextIngress ingress, String expected) {
+    var socket = mock(WebSocketSession.class);
+    var attributes = new HashMap<String, Object>();
+    attributes.put(AuthenticatedDirectTextIngress.ATTRIBUTE, ingress);
+    when(socket.getAttributes()).thenReturn(attributes);
+    when(socket.isOpen()).thenReturn(true);
+    var sessions = new AuthenticatedDirectTextSessions();
+    sessions.open(socket);
+    var receiver = new AuthenticatedDirectTextCommandReceiver(sessions, null, null, null);
+    for (var type : List.of(TextCommandType.REALMS, TextCommandType.JOIN)) {
+      var command = new TextCommand(type, List.of("world"), type.name() + " world");
+      var result = receiver.receive(socket, command).commandResult();
+      assertThat(result.accepted()).isFalse();
+      assertThat(result.errorCode()).isEqualTo("LOGIN_REQUIRED");
+      assertThat(result.errorMessage()).isEqualTo(expected);
+    }
+  }
+
+  @Test
   void bareLoginRefusesAnExpiredConnectionAndAnotherAccount() throws Exception {
     var late = new Player(ACCOUNT, 1_000L);
     Thread.sleep(1_100L);
@@ -143,6 +180,42 @@ class BrowserGameplaySocketTest {
     assertThat(player.connection.selectedScope).isSameAs(player.scope);
     assertThat(player.connection.joinedOrdinary.scope()).isSameAs(player.scope);
     var selected = player.scope.recordId();
+    verify(player.lobbies).join(any(), any(), eq(player.connection), eq(selected));
+  }
+
+  @Test
+  void playContinuesAnExplicitBrowserJoinAfterItsAnswerIsLost() throws Exception {
+    var player = new Player(ACCOUNT, 30_000L);
+    player.realmIs(INSTANCE);
+    var selected = player.scope.recordId();
+    var target = player.scope.publicTarget();
+    var menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
+    player.connection.menu = menu;
+    when(player.selections.resolve(menu, "world")).thenReturn(Optional.of(target));
+    when(player.lobbies.join(any(), any(), eq(player.connection), eq(selected)))
+        .thenThrow(new IllegalStateException("Lost JOIN answer"));
+
+    assertThat(player.type("REALMS world").accepted()).isTrue();
+    assertThat(player.type("JOIN world").errorCode()).isEqualTo("UNAVAILABLE");
+    assertThat(player.type("PLAY world").errorCode()).isEqualTo("UNAVAILABLE");
+    verify(player.selections, never()).browse();
+    verify(player.lobbies).realms(any(), any(), eq(player.connection), any(), eq("world"));
+    verify(player.lobbies, times(2)).join(any(), any(), eq(player.connection), eq(selected));
+  }
+
+  @Test
+  void retryWithAMissingLocalSelectionCannotStartAnotherJoin() throws Exception {
+    var player = new Player(ACCOUNT, 30_000L);
+    player.realmIs(INSTANCE);
+    var selected = player.scope.recordId();
+    when(player.lobbies.join(any(), any(), eq(player.connection), eq(selected)))
+        .thenThrow(new IllegalStateException("Lost JOIN answer"));
+    assertThat(player.type("PLAY world").errorCode()).isEqualTo("UNAVAILABLE");
+
+    player.connection.selectedScope = null;
+    assertThat(player.type("PLAY world").errorCode()).isEqualTo("CONNECT_SCOPE_MISMATCH");
+    verify(player.selections).browse();
+    verify(player.lobbies).realms(any(), any(), eq(player.connection), any(), eq("world"));
     verify(player.lobbies).join(any(), any(), eq(player.connection), eq(selected));
   }
 
@@ -219,6 +292,7 @@ class BrowserGameplaySocketTest {
       var target = mock(CanonicalPlayableTarget.class);
       when(target.canonicalTenantId()).thenReturn(TENANT);
       when(target.realmId()).thenReturn(REALM);
+      when(target.realmDisplayName()).thenReturn("Production");
       when(target.worldSlug()).thenReturn("world");
       when(target.realmSlug()).thenReturn("production");
       when(target.playableStateNamespaceId()).thenReturn(NAMESPACE);

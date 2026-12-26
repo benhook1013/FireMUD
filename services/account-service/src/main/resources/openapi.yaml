@@ -1131,6 +1131,10 @@ paths:
           description: Password updated
         '400':
           description: Invalid token
+        '429':
+          description: Too many simultaneous password checks; try again later
+        '503':
+          description: Password hashing is unavailable
   /auth/request-email-verification:
     post:
       summary: Request email verification
@@ -1221,6 +1225,10 @@ paths:
                     nullable: true
                   error:
                     $ref: '#/components/schemas/ErrorDetail'
+        '429':
+          description: Too many simultaneous password checks; try again later
+        '503':
+          description: Password hashing is unavailable
   /accounts/{accountId}/export:
     get:
       summary: Export Account and profile-local data across tenants

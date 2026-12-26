@@ -23,10 +23,12 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.concurrent.DefaultEventExecutor;
@@ -1161,6 +1163,7 @@ class TelnetServerHandlerTest {
       assertEquals(
           1.0,
           registry.counter("tcpproxy.telnet.discarded", "reason", "gateway_buffer_full").count());
+      assertEquals(0.0, registry.counter("discarded").count());
       verify(closeFuture).addListener(ChannelFutureListener.CLOSE);
     } finally {
       executor.shutdownGracefully();
@@ -1204,6 +1207,7 @@ class TelnetServerHandlerTest {
       assertEquals(
           0.0,
           registry.counter("tcpproxy.telnet.discarded", "reason", "gateway_buffer_full").count());
+      assertEquals(1.0, registry.counter("discarded").count());
     } finally {
       executor.shutdownGracefully();
     }
@@ -2571,7 +2575,7 @@ class TelnetServerHandlerTest {
 
     setWritable(channel, false);
     assertThat(channel.config().isAutoRead()).isFalse();
-    channel.writeInbound("HELP\r\n");
+    // No more accepted input while auto-read is paused.
     assertThat(channel.outboundMessages()).isEmpty();
 
     channel.advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() - 1, MILLISECONDS);
@@ -2620,34 +2624,164 @@ class TelnetServerHandlerTest {
   }
 
   @Test
-  void theNextGameMessageIsTakenOnlyAfterTheLastOneLeft() {
-    ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
-    Channel channel = writableChannel();
-    EventExecutor executor = mock(EventExecutor.class);
-    when(executor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
-        .thenReturn(mockScheduledFutureTyped());
-    when(ctx.channel()).thenReturn(channel);
-    when(ctx.executor()).thenReturn(executor);
+  void anAcceptedHelpResponseThatCannotBeWrittenClosesRatherThanDisappearing() {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    TelnetServerHandler handler = newHandler(registry, false);
+    EmbeddedChannel channel = new EmbeddedChannel(handler);
+    channel.freezeTime();
+    channel.outboundMessages().clear();
+    setWritable(channel, false);
+    // A decoder can already have produced this line in the same socket read.
+    channel.writeInbound("HELP\r\n");
+    assertFalse(channel.isOpen());
+    assertThat(channel.outboundMessages()).isEmpty();
+    assertEquals(
+        1.0, registry.counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
+  }
+
+  @Test
+  void anAcceptedNegotiationBufferIsReleasedAndFurtherDecodedLinesAreIgnored() throws Exception {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    TelnetServerHandler handler = newHandler(registry, false);
+    EmbeddedChannel channel = new EmbeddedChannel(handler);
+    channel.outboundMessages().clear();
+    setWritable(channel, false);
+    ByteBuf response = Unpooled.buffer(3).writeByte(255).writeByte(251).writeByte(1);
+    var method =
+        TelnetServerHandler.class.getDeclaredMethod(
+            "answer", ChannelHandlerContext.class, Object.class);
+    method.setAccessible(true);
+    var ctx = channel.pipeline().context(handler);
+    method.invoke(handler, ctx, response);
+    assertEquals(0, response.refCnt());
+    assertFalse(channel.isOpen());
+    handler.channelRead0(ctx, "HELP\r\n");
+    assertThat(channel.outboundMessages()).isEmpty();
+    assertEquals(
+        1.0, registry.counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
+  }
+
+  /** Hold exactly one write below the watermark without completing its promise. */
+  private record StalledGateway(
+      EmbeddedChannel channel,
+      SimpleMeterRegistry registry,
+      WebSocket socket,
+      WebSocket.Listener listener,
+      AtomicReference<ChannelPromise> unfinished,
+      AtomicInteger credits) {}
+
+  private StalledGateway stalledGateway() {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
     var listener = new AtomicReference<WebSocket.Listener>();
+    WebSocket socket = mock(WebSocket.class);
+    AtomicInteger credits = new AtomicInteger();
+    doAnswer(
+            call -> {
+              credits.addAndGet(Math.toIntExact((Long) call.getArgument(0)));
+              return null;
+            })
+        .when(socket)
+        .request(anyLong());
+    var unfinished = new AtomicReference<ChannelPromise>();
+    var hold =
+        new ChannelOutboundHandlerAdapter() {
+          @Override
+          public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+            if ("a room\n".equals(msg)) {
+              assertThat(unfinished.compareAndSet(null, promise)).isTrue();
+              return;
+            }
+            ctx.write(msg, promise);
+          }
+        };
     TelnetServerHandler handler =
         newHandler(
-            new SimpleMeterRegistry(),
+            registry,
             false,
             (ip, id, instance, tenant, world, realm, pointer, opened) -> {
               listener.set(opened);
               return new CompletableFuture<>();
             });
-    handler.channelActive(ctx);
-    EmbeddedChannel written = new EmbeddedChannel();
-    ChannelPromise unfinished = written.newPromise();
-    when(ctx.writeAndFlush("a room\n")).thenReturn(unfinished);
-    WebSocket socket = mock(WebSocket.class);
+    EmbeddedChannel channel = new EmbeddedChannel(hold, handler);
+    channel.freezeTime();
+    channel.outboundMessages().clear();
+    listener.get().onOpen(socket);
+    assertEquals(1, credits.get());
+    return new StalledGateway(channel, registry, socket, listener.get(), unfinished, credits);
+  }
 
-    listener.get().onText(socket, "a room", true);
-    verify(socket, never()).request(anyLong());
-    unfinished.setSuccess();
-    written.runPendingTasks();
-    verify(socket).request(1);
+  @Test
+  void theNextGameMessageIsTakenOnlyAfterTheLastOneLeft() {
+    StalledGateway fixture = stalledGateway();
+    // Simulate Java delivering each callback against one accumulated receive credit.
+    for (int i = 0; i < 3; i++) {
+      assertEquals(0, fixture.credits().decrementAndGet());
+      fixture.listener().onPing(fixture.socket(), ByteBuffer.allocate(0));
+      assertEquals(1, fixture.credits().get());
+      assertEquals(0, fixture.credits().decrementAndGet());
+      fixture.listener().onPong(fixture.socket(), ByteBuffer.allocate(0));
+      assertEquals(1, fixture.credits().get());
+    }
+    verify(fixture.socket(), never()).sendPong(any());
+    assertEquals(0, fixture.credits().decrementAndGet());
+    fixture.listener().onText(fixture.socket(), "a room", true);
+    assertThat(fixture.unfinished().get()).isNotNull();
+    assertEquals(0, fixture.credits().get());
+    assertThat(fixture.channel().isWritable()).isTrue();
+    fixture.unfinished().get().setSuccess();
+    fixture.channel().runPendingTasks();
+    assertEquals(1, fixture.credits().get());
+    fixture
+        .channel()
+        .advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis(), MILLISECONDS);
+    fixture.channel().runScheduledPendingTasks();
+    assertTrue(fixture.channel().isOpen());
+    fixture.channel().finishAndReleaseAll();
+  }
+
+  @Test
+  void aPendingGatewayWriteBelowTheWatermarkHasItsOwnDeadline() {
+    StalledGateway fixture = stalledGateway();
+    assertEquals(0, fixture.credits().decrementAndGet());
+    fixture.listener().onText(fixture.socket(), "a room", true);
+    assertThat(fixture.unfinished().get()).isNotNull();
+    assertTrue(fixture.channel().isWritable());
+    fixture
+        .channel()
+        .advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() - 1, MILLISECONDS);
+    fixture.channel().runScheduledPendingTasks();
+    assertTrue(fixture.channel().isOpen());
+    assertEquals(0, fixture.credits().get());
+    fixture.channel().advanceTimeBy(1, MILLISECONDS);
+    fixture.channel().runScheduledPendingTasks();
+    assertFalse(fixture.channel().isOpen());
+    fixture.unfinished().get().trySuccess();
+    fixture.channel().runPendingTasks();
+    assertEquals(0, fixture.credits().get());
+    assertEquals(
+        1.0,
+        fixture.registry().counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
+    fixture.channel().finishAndReleaseAll();
+  }
+
+  @Test
+  void aFailedGatewayWriteClosesWithoutReplenishingDemand() {
+    StalledGateway fixture = stalledGateway();
+    assertEquals(0, fixture.credits().decrementAndGet());
+    fixture.listener().onText(fixture.socket(), "a room", true);
+    fixture.unfinished().get().setFailure(new java.io.IOException("write failed"));
+    fixture.channel().runPendingTasks();
+    assertFalse(fixture.channel().isOpen());
+    assertEquals(0, fixture.credits().get());
+    assertEquals(1.0, fixture.registry().counter("discarded").count());
+    fixture
+        .channel()
+        .advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis(), MILLISECONDS);
+    fixture.channel().runScheduledPendingTasks();
+    assertEquals(
+        0.0,
+        fixture.registry().counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
+    fixture.channel().finishAndReleaseAll();
   }
 
   @ParameterizedTest
