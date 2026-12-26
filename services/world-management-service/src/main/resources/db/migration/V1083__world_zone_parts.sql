@@ -106,8 +106,12 @@ CREATE TABLE world_draft_part_transition (
         ('room','room_exit','world_design_aggregate_epoch','world_authored_topology_identity')),
     row_id BIGINT NOT NULL,
     expected_new JSONB NOT NULL,
-    PRIMARY KEY (transaction_id,table_name,row_id)
+    batch_number INTEGER NOT NULL,
+    PRIMARY KEY (row_id,table_name,transaction_id)
 );
+-- The row trigger consumes a single key. The batch reader must also skip index entries for
+-- rows consumed by earlier statements, which cannot be vacuumed in this transaction.
+CREATE INDEX world_transition_batch ON world_draft_part_transition(batch_number,transaction_id,table_name);
 REVOKE ALL ON world_draft_part_place,world_draft_part_transition FROM PUBLIC;
 
 INSERT INTO world_runtime_family_classification
@@ -218,7 +222,7 @@ $migration$;
 -- must exist in this same upload and in the region named by the exit. The private IDs are
 -- reserved at upload, but only this transaction can advance the corresponding epochs.
 CREATE FUNCTION world_install_zone_batch(
-    parent world_authored_topology_identity, part_digest TEXT, zone_key BIGINT, edges BOOLEAN)
+    parent world_authored_topology_identity, part_digest TEXT, zone_key BIGINT, edges BOOLEAN, batch INTEGER)
 RETURNS VOID LANGUAGE plpgsql SET search_path = pg_catalog, "${serviceSchema}" AS $$
 DECLARE
     kind TEXT := CASE WHEN edges THEN 'ROOM_EXIT' ELSE 'ROOM' END;
@@ -242,7 +246,7 @@ BEGIN
         WHERE edges AND target.family='ROOM' AND target.region_key=p.destination_region
     ), transitions AS (
         INSERT INTO world_draft_part_transition
-        SELECT txid_current(),t.name,t.key,t.image FROM images p
+        SELECT txid_current(),t.name,t.key,t.image,batch FROM images p
         CROSS JOIN LATERAL (VALUES
             (lower(kind),p.private_row_key,p.content),
             ('world_authored_topology_identity',p.mapping_id,to_jsonb(ROW(
@@ -262,28 +266,28 @@ BEGIN
     INSERT INTO world_authored_topology_identity
     SELECT r.* FROM world_draft_part_transition t
     CROSS JOIN LATERAL jsonb_populate_record(NULL::world_authored_topology_identity,t.expected_new) r
-    WHERE transaction_id=txid_current() AND table_name='world_authored_topology_identity';
+    WHERE batch_number=batch AND transaction_id=txid_current() AND table_name='world_authored_topology_identity';
     IF edges THEN
         INSERT INTO room_exit
         SELECT r.* FROM world_draft_part_transition t
         CROSS JOIN LATERAL jsonb_populate_record(NULL::room_exit,t.expected_new) r
-        WHERE transaction_id=txid_current() AND table_name='room_exit';
+        WHERE batch_number=batch AND transaction_id=txid_current() AND table_name='room_exit';
     ELSE
         INSERT INTO room
         SELECT r.* FROM world_draft_part_transition t
         CROSS JOIN LATERAL jsonb_populate_record(NULL::room,t.expected_new) r
-        WHERE transaction_id=txid_current() AND table_name='room';
+        WHERE batch_number=batch AND transaction_id=txid_current() AND table_name='room';
     END IF;
     INSERT INTO world_design_aggregate_epoch
     SELECT r.* FROM world_draft_part_transition t
     CROSS JOIN LATERAL jsonb_populate_record(NULL::world_design_aggregate_epoch,t.expected_new) r
-    WHERE transaction_id=txid_current() AND table_name='world_design_aggregate_epoch';
-    IF EXISTS (SELECT 1 FROM world_draft_part_transition WHERE transaction_id=txid_current()) THEN
+    WHERE batch_number=batch AND transaction_id=txid_current() AND table_name='world_design_aggregate_epoch';
+    IF EXISTS (SELECT 1 FROM world_draft_part_transition WHERE batch_number=batch AND transaction_id=txid_current()) THEN
         RAISE EXCEPTION 'Unconsumed World part transition' USING ERRCODE='23514';
     END IF;
 END;
 $$;
-REVOKE ALL ON FUNCTION world_install_zone_batch(world_authored_topology_identity,TEXT,BIGINT,BOOLEAN) FROM PUBLIC;
+REVOKE ALL ON FUNCTION world_install_zone_batch(world_authored_topology_identity,TEXT,BIGINT,BOOLEAN,INTEGER) FROM PUBLIC;
 
 -- Called only inside the original guarded fresh writer. Preserve the one-use OLD/NEW manifest,
 -- mapping and zero-to-one CAS for every place. The enclosing region fence advances once.
@@ -398,7 +402,7 @@ BEGIN
                         AND z.region_id=region_map.private_row_key AND z.name=part->>'name';
                 END IF;
             END IF;
-            PERFORM world_install_zone_batch(region_map,ref->>'digest',zone_key,pass=2);
+            PERFORM world_install_zone_batch(region_map,ref->>'digest',zone_key,pass=2,2*seq+pass);
         END LOOP;
     END LOOP;
     source_template := world_place_id(tenant,'room',world->>'start');
