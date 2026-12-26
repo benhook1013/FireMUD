@@ -916,6 +916,10 @@ paths:
                     $ref: '#/components/schemas/ErrorDetail'
         '400':
           description: Invalid credentials
+        '429':
+          description: Too many wrong passwords or simultaneous checks; try again later
+        '503':
+          description: Sign-in is unavailable
         '404':
           description: Direct Account login is not available in isolated checkout receiving mode. Use the canonical Gateway login for that mode.
   /auth/player-bootstrap:
@@ -945,6 +949,10 @@ paths:
                     $ref: '#/components/schemas/ErrorDetail'
         '400':
           description: Invalid credentials
+        '429':
+          description: Too many wrong passwords or simultaneous checks; try again later
+        '503':
+          description: Sign-in is unavailable
   /auth/bootstrap/worlds:
     get:
       summary: List caller-visible worlds for first-party gameplay bootstrap
@@ -1197,6 +1205,8 @@ paths:
                 $ref: '#/components/schemas/AccountDto'
         '400':
           description: Invalid account data
+        '403':
+          description: Registration is closed on this server
         '409':
           description: Username or canonical email already exists
           content:

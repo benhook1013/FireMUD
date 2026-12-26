@@ -10,6 +10,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.util.ReferenceCountUtil;
 import java.net.http.WebSocket;
 import java.net.http.WebSocket.Listener;
 import java.nio.ByteBuffer;
@@ -48,6 +49,13 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
   private static final Duration HEARTBEAT_INTERVAL = Duration.ofSeconds(30);
   private static final Duration IDLE_TIMEOUT = Duration.ofMinutes(5);
   private static final Duration WEBSOCKET_CLOSE_GRACE = Duration.ofSeconds(1);
+
+  /** How long a client may leave its answers unread before the connection is closed. */
+  static final Duration UNREAD_OUTPUT_TIMEOUT = Duration.ofSeconds(10);
+
+  /** How long a client may stay without sending anything for the game. */
+  static final Duration FIRST_COMMAND_TIMEOUT = Duration.ofMinutes(2);
+
   static final int DEFAULT_MAX_BUFFERED_LINES = 64;
   static final int MAX_GATEWAY_TEXT_BYTES = 64 * 1024;
   private static final String OK = "OK";
@@ -63,7 +71,30 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
           + "Type LOGIN <email> <password> to authenticate.\n"
           + "Type PLAY <world> after LOGIN to enter a world.\n"
           + "Type HELP for commands.\n";
-  private static final Set<String> SENSITIVE_COMMANDS = Set.of("LOGIN", "LOGON");
+
+  /** Only these words are logged. Anything else a player types may be a password. */
+  private static final Set<String> LOGGED_COMMANDS =
+      Set.of(
+          "WORLDS",
+          "REALMS",
+          "JOIN",
+          "CHARS",
+          "LOGIN",
+          "LOGON",
+          "LOGOUT",
+          "LOGOFF",
+          "QUIT",
+          "PLAY",
+          "LOOK",
+          "MOVE",
+          "WHO",
+          "SAY",
+          "TELL",
+          "WHISPER",
+          "GET",
+          "DROP",
+          "INVENTORY");
+
   private static final Set<String> VALID_CLOSE_SUBREASONS =
       Set.of(
           "user_logout",
@@ -106,6 +137,8 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
   private volatile boolean reconnecting;
   private volatile ScheduledFuture<?> heartbeatFuture;
   private volatile ScheduledFuture<?> idleFuture;
+  private ScheduledFuture<?> unreadOutputFuture;
+  private ScheduledFuture<?> firstCommandFuture;
   private volatile long lastActivityNanos;
   private volatile long connectionStartNanos;
   private volatile boolean mcpNegotiated;
@@ -499,13 +532,19 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
     });
   }
 
+  /** Behind an edge the socket's own peer is the edge, not the player. */
+  TelnetServerHandler withClientAddress(String address) {
+    clientIp = address;
+    return this;
+  }
+
   @Override
   public void channelActive(ChannelHandlerContext ctx) {
     context = ctx;
     try (CombinedLoggingContext ignored = openLoggingContext()) {
       touchActivity();
       var remote = ctx.channel() != null ? ctx.channel().remoteAddress() : null;
-      clientIp = extractIp(remote);
+      if (clientIp == null) clientIp = extractIp(remote);
       connectionStartNanos = System.nanoTime();
       connectionCounter.increment();
       updateBufferDepthGauge();
@@ -521,8 +560,63 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
         return;
       }
       ctx.writeAndFlush(INITIAL_GUIDANCE_MESSAGE);
+      firstCommandFuture =
+          ctx.executor()
+              .schedule(
+                  this::closeWithoutCommand,
+                  FIRST_COMMAND_TIMEOUT.toMillis(),
+                  TimeUnit.MILLISECONDS);
       bootstrapDefaultSessionIfConfigured();
     }
+  }
+
+  /** From its first command on, Game Session decides how long a client may stay signed out. */
+  private void closeWithoutCommand() {
+    if (webSocket.get() != null || reconnecting) return;
+    try (CombinedLoggingContext ignored = openLoggingContext()) {
+      failClose("idle_timeout", "Nothing was sent to the game; please reconnect");
+    }
+  }
+
+  /**
+   * Answers a client does not read stay in this process, so a client that stops reading is not read
+   * either, and is closed if it doesn't start again.
+   */
+  @Override
+  public void channelWritabilityChanged(ChannelHandlerContext ctx) {
+    boolean writable = ctx.channel().isWritable();
+    ctx.channel().config().setAutoRead(writable);
+    if (unreadOutputFuture != null) {
+      unreadOutputFuture.cancel(false);
+      unreadOutputFuture = null;
+    }
+    if (!writable) {
+      unreadOutputFuture =
+          ctx.executor()
+              .schedule(
+                  () -> closeUnreadOutput(ctx),
+                  UNREAD_OUTPUT_TIMEOUT.toMillis(),
+                  TimeUnit.MILLISECONDS);
+    }
+    ctx.fireChannelWritabilityChanged();
+  }
+
+  private void closeUnreadOutput(ChannelHandlerContext ctx) {
+    try (CombinedLoggingContext ignored = openLoggingContext()) {
+      logger.warn("Closing a Telnet connection that stopped reading its answers");
+      meterRegistry.counter("tcpproxy.telnet.discarded", "reason", "output_unread").increment();
+      ctx.close();
+    }
+  }
+
+  /** One read can hold thousands of short lines; their answers stop once the output is full. */
+  private static void answer(ChannelHandlerContext ctx, Object message) {
+    var channel = ctx.channel();
+    if (channel != null && !channel.isWritable()) {
+      ReferenceCountUtil.release(message);
+      return;
+    }
+    ctx.writeAndFlush(message);
   }
 
   @Override
@@ -541,7 +635,7 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
         // The line decoder retains the terminator for forwarded commands.
         if ("HELP".equals(extractCommandName(sanitized.stripTrailing()))) {
           touchActivity();
-          ctx.writeAndFlush(INITIAL_GUIDANCE_MESSAGE);
+          answer(ctx, INITIAL_GUIDANCE_MESSAGE);
           return;
         }
 
@@ -588,6 +682,8 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
       cancelInFlightGatewayConnection();
       stopHeartbeat();
       cancelIdleCheck();
+      if (unreadOutputFuture != null) unreadOutputFuture.cancel(false);
+      if (firstCommandFuture != null) firstCommandFuture.cancel(false);
       closeGatewayWebSocket();
       onDisconnect.run();
       Duration connectionDuration = null;
@@ -1040,19 +1136,8 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
       return;
     }
     String commandName = extractCommandName(trimmed);
-    if (SENSITIVE_COMMANDS.contains(commandName)) {
-      if (logger.isInfoEnabled()) {
-        logger.info("Received Telnet command: {} (arguments redacted)", commandName);
-      } else if (logger.isDebugEnabled()) {
-        logger.debug("Received Telnet command: {} (arguments redacted)", commandName);
-      }
-      return;
-    }
-    if (logger.isInfoEnabled()) {
-      logger.info("Received Telnet command: {}", trimmed);
-    } else if (logger.isDebugEnabled()) {
-      logger.debug("Received Telnet command: {}", trimmed);
-    }
+    if (!LOGGED_COMMANDS.contains(commandName)) commandName = "(other)";
+    logger.info("Received Telnet command: {}", commandName);
   }
 
   private static String extractCommandName(String sanitizedLine) {
@@ -1135,7 +1220,14 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
           if (overflow) {
             failClose("policy_violation", "Gateway response exceeded the maximum text limit");
           } else if (completeLine != null && !closing && context != null) {
-            context.writeAndFlush(completeLine + "\n");
+            // The next message is only taken once this one has left for the player.
+            var written = context.writeAndFlush(completeLine + "\n");
+            if (written != null) {
+              written.addListener(done -> {
+                if (!closing) webSocket.request(1);
+              });
+              return null;
+            }
           }
           if (closing) {
             return null;
@@ -1317,7 +1409,7 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
       boolean initialNegotiation = !mcpNegotiated;
       mcpNegotiated = true;
       if (advertiseMcp && initialNegotiation) {
-        ctx.writeAndFlush("#$#mcp version:2.1\r\n");
+        answer(ctx, "#$#mcp version:2.1\r\n");
       }
     }
     return cleaned.isBlank() ? null : cleaned;
@@ -1404,6 +1496,6 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
     responseBuf.writeByte(IAC);
     responseBuf.writeByte(response);
     responseBuf.writeByte(option);
-    ctx.writeAndFlush(responseBuf);
+    answer(ctx, responseBuf);
   }
 }

@@ -1899,12 +1899,15 @@ public class AccountServiceImpl implements AccountService {
 
   private PrimaryAuthentication authenticateAccountIdentity(
       String username, String password, boolean allowEmailLoginOtp) {
-    Optional<Account> accountOpt = findAccountForAuthentication(username);
-    Account account =
-        accountOpt.orElseThrow(() ->
-            new AuthenticationException(
-                AuthenticationErrorCodes.INVALID_CREDENTIALS, "Invalid credentials"));
-    return authenticateAccountIdentity(account, password, allowEmailLoginOtp);
+    var work = new GameplayCredentialVerificationWork(password);
+    try {
+      Account account =
+          findAccountForAuthentication(username).orElseThrow(this::invalidCredentials);
+      return authenticateAccountIdentity(account, password, allowEmailLoginOtp, work);
+    } finally {
+      // An unknown name costs exactly what a wrong password does.
+      work.complete();
+    }
   }
 
   private PrimaryAuthentication authenticateAccountIdentity(

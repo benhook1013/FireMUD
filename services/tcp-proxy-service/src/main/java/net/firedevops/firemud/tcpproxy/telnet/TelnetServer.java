@@ -11,27 +11,42 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.codec.LineBasedFrameDecoder;
+import io.netty.handler.codec.haproxy.HAProxyCommand;
+import io.netty.handler.codec.haproxy.HAProxyMessage;
+import io.netty.handler.codec.haproxy.HAProxyMessageDecoder;
+import io.netty.handler.codec.haproxy.HAProxyProxiedProtocol;
 import io.netty.handler.codec.string.StringDecoder;
 import io.netty.handler.codec.string.StringEncoder;
+import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslHandler;
+import io.netty.handler.ssl.SslHandshakeCompletionEvent;
+import io.netty.handler.timeout.ReadTimeoutHandler;
 import java.io.File;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.cert.CertificateParsingException;
+import java.security.cert.X509Certificate;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLPeerUnverifiedException;
+import javax.net.ssl.SSLSession;
 import net.firedevops.firemud.common.grpc.TlsCertificateWatcher;
 import net.firedevops.firemud.common.grpc.TlsServerCredentialCheck;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
@@ -49,7 +64,18 @@ import org.springframework.util.StringUtils;
 public final class TelnetServer {
   private static final Logger logger = LoggerFactory.getLogger(TelnetServer.class);
 
+  /** The edge sends its header and its TLS at once; nobody types them. */
+  private static final int EDGE_OPENING_TIMEOUT_SECONDS = 5;
+
+  /** The type of a URI among a certificate's subject alternative names. */
+  private static final Integer URI_NAME = 6;
+
+  private static final int NO_PORT = -1;
+
   private final int port;
+  private final int proxyProtocolPort;
+  private final String edgeCaPath;
+  private final String edgeIdentity;
   private final boolean tlsEnabled;
   private final String certPath;
   private final String keyPath;
@@ -84,14 +110,19 @@ public final class TelnetServer {
   private EventLoopGroup bossGroup;
   private EventLoopGroup workerGroup;
   private volatile Channel serverChannel;
+  private volatile Channel proxyProtocolChannel;
   private final AtomicBoolean running = new AtomicBoolean(false);
   private final Object tlsReloadMonitor = new Object();
   private volatile SslContext sslContext;
+  private volatile SslContext edgeSslContext;
   private volatile TlsCertificateWatcher tlsCertificateWatcher;
 
   @Autowired
   public TelnetServer(
       @Value("${TCP_PROXY_PORT:2323}") int port,
+      @Value("${TCP_PROXY_PROXY_PROTOCOL_PORT:}") Integer proxyProtocolPort,
+      @Value("${TCP_PROXY_PROXY_PROTOCOL_CLIENT_CA_CERT:}") String edgeCaPath,
+      @Value("${TCP_PROXY_PROXY_PROTOCOL_CLIENT_ID:}") String edgeIdentity,
       @Value("${TCP_PROXY_TLS_ENABLED:false}") boolean tlsEnabled,
       @Value("${TCP_PROXY_TLS_CERT:}") String certPath,
       @Value("${TCP_PROXY_TLS_KEY:}") String keyPath,
@@ -114,6 +145,9 @@ public final class TelnetServer {
         Objects.requireNonNull(gatewayWebSocketClient, "gatewayWebSocketClient");
     this.port = port;
     this.boundPort = port;
+    this.proxyProtocolPort = proxyProtocolPort == null ? NO_PORT : proxyProtocolPort;
+    this.edgeCaPath = edgeCaPath;
+    this.edgeIdentity = edgeIdentity;
     this.tlsEnabled = tlsEnabled;
     this.certPath = certPath;
     this.keyPath = keyPath;
@@ -170,10 +204,11 @@ public final class TelnetServer {
             "tcpproxy.buffer.depth", bufferDepth, java.util.concurrent.atomic.AtomicInteger::get)
         .register(meterRegistry);
     meterRegistry.counter("tcpproxy.websocket.reconnects").increment(0.0);
+    if (this.proxyProtocolPort != NO_PORT) validateEdgeConfiguration();
     if (tlsEnabled) {
       validateTlsConfiguration();
       try {
-        sslContext = buildServerSslContext();
+        loadServerSslContexts();
       } catch (SSLException e) {
         tlsMisconfigCounter.increment();
         String message = "TCP proxy TLS configuration failed to load";
@@ -204,6 +239,9 @@ public final class TelnetServer {
       RuntimeIdentity runtimeIdentity) {
     this(
         port,
+        null,
+        null,
+        null,
         tlsEnabled,
         certPath,
         keyPath,
@@ -239,6 +277,9 @@ public final class TelnetServer {
       GatewayWebSocketClient gatewayWebSocketClient) {
     this(
         port,
+        null,
+        null,
+        null,
         tlsEnabled,
         certPath,
         keyPath,
@@ -282,6 +323,9 @@ public final class TelnetServer {
       GatewayWebSocketClient gatewayWebSocketClient) {
     this(
         port,
+        null,
+        null,
+        null,
         tlsEnabled,
         certPath,
         keyPath,
@@ -309,7 +353,24 @@ public final class TelnetServer {
             null));
   }
 
-  private SslContext buildServerSslContext() throws SSLException {
+  private void validateEdgeConfiguration() {
+    if (tlsEnabled && StringUtils.hasText(edgeCaPath) && StringUtils.hasText(edgeIdentity)) return;
+    tlsMisconfigCounter.increment();
+    throw new IllegalStateException(
+        "TCP_PROXY_PROXY_PROTOCOL_PORT needs TCP_PROXY_TLS_ENABLED,"
+            + " TCP_PROXY_PROXY_PROTOCOL_CLIENT_CA_CERT and TCP_PROXY_PROXY_PROTOCOL_CLIENT_ID");
+  }
+
+  private record ServerSslContexts(SslContext telnet, SslContext edge) {}
+
+  private void loadServerSslContexts() throws SSLException {
+    ServerSslContexts loaded = buildServerSslContexts();
+    sslContext = loaded.telnet();
+    edgeSslContext = loaded.edge();
+  }
+
+  /** Both listeners get the same certificate and key, read once. */
+  private ServerSslContexts buildServerSslContexts() throws SSLException {
     Path certificatePath = Path.of(certPath).toAbsolutePath().normalize();
     Path privateKeyPath = Path.of(keyPath).toAbsolutePath().normalize();
     boolean certificateProjected = isProjectedSecretFile(certificatePath);
@@ -338,11 +399,19 @@ public final class TelnetServer {
             "TCP proxy Telnet TLS certificate and key resolve to different Secret generations");
       }
 
-      SslContext candidate =
+      ServerSslContexts candidate =
           TlsServerCredentialCheck.withUsableServerCredentials(
               certificateSnapshot,
               privateKeySnapshot,
-              (key, chain) -> SslContextBuilder.forServer(key, chain).build());
+              (key, chain) ->
+                  new ServerSslContexts(
+                      SslContextBuilder.forServer(key, chain).build(),
+                      proxyProtocolPort == NO_PORT
+                          ? null
+                          : SslContextBuilder.forServer(key, chain)
+                              .trustManager(new File(edgeCaPath))
+                              .clientAuth(ClientAuth.REQUIRE)
+                              .build()));
 
       if (!certificateSnapshot.equals(certificatePath.toRealPath())
           || !privateKeySnapshot.equals(privateKeyPath.toRealPath())) {
@@ -368,8 +437,7 @@ public final class TelnetServer {
     }
     synchronized (tlsReloadMonitor) {
       try {
-        SslContext replacement = buildServerSslContext();
-        sslContext = replacement;
+        loadServerSslContexts();
         logger.info("TCP proxy Telnet TLS certificate and key reloaded");
       } catch (SSLException | RuntimeException e) {
         tlsMisconfigCounter.increment();
@@ -443,72 +511,18 @@ public final class TelnetServer {
       allocatedWorkerGroup = new MultiThreadIoEventLoopGroup(NioIoHandler.newFactory());
       bossGroup = allocatedBossGroup;
       workerGroup = allocatedWorkerGroup;
-      ServerBootstrap b = new ServerBootstrap();
-      b.group(bossGroup, workerGroup)
-          .channel(NioServerSocketChannel.class)
-          .childHandler(
-              new ChannelInitializer<SocketChannel>() {
-                @Override
-                protected void initChannel(SocketChannel ch) {
-                  InetSocketAddress remoteAddress = ch.remoteAddress();
-                  String clientIp = extractIp(remoteAddress);
-                  if (tlsEnabled && !isTlsMaterialHealthy()) {
-                    logger.warn(
-                        "Rejecting Telnet TLS connection from {} because TLS material is unhealthy",
-                        clientIp != null ? clientIp : remoteAddress);
-                    ch.close();
-                    return;
-                  }
-                  if (!tryAcquireSlot(clientIp)) {
-                    logger.warn(
-                        "Rejecting Telnet connection from {} due to connection limits",
-                        clientIp != null ? clientIp : remoteAddress);
-                    ch.close();
-                    return;
-                  }
-                  var pipeline = ch.pipeline();
-                  SslContext activeSslContext = sslContext;
-                  if (tlsEnabled && activeSslContext != null) {
-                    pipeline.addLast(activeSslContext.newHandler(ch.alloc()));
-                  }
-                  pipeline
-                      .addLast(
-                          new ChannelInboundHandlerAdapter() {
-                            @Override
-                            public void channelInactive(ChannelHandlerContext ctx)
-                                throws Exception {
-                              releaseSlot(clientIp);
-                              super.channelInactive(ctx);
-                            }
-                          })
-                      .addLast(new LineBasedFrameDecoder(maxLineBytes, false, true))
-                      .addLast(new StringDecoder(StandardCharsets.ISO_8859_1))
-                      .addLast(new StringEncoder(StandardCharsets.ISO_8859_1))
-                      .addLast(
-                          new TelnetServerHandler(
-                              gatewayWsUrl,
-                              () -> {},
-                              () -> {},
-                              connectionCounter,
-                              discardedCommandCounter,
-                              advertiseMcp,
-                              meterRegistry,
-                              gameplayTrafficReady,
-                              webSocketConnector,
-                              eventService,
-                              bufferDepth,
-                              defaultGameInstanceId,
-                              defaultTenantId,
-                              defaultWorldSlug,
-                              defaultRealmSlug,
-                              defaultPointerVersion,
-                              runtimeIdentity,
-                              TelnetServer.this.maxBufferedLines));
-                }
-              });
-      serverChannel = b.bind(port).sync().channel();
+      serverChannel = listener(this::acceptDirect).bind(port).sync().channel();
       boundPort = ((InetSocketAddress) serverChannel.localAddress()).getPort();
       logger.info("Telnet server started on port {}", boundPort);
+      if (proxyProtocolPort != NO_PORT) {
+        // Whoever reaches this port chooses the address, so only the pod itself may.
+        proxyProtocolChannel =
+            listener(this::acceptFromEdge)
+                .bind(InetAddress.getLoopbackAddress(), proxyProtocolPort)
+                .sync()
+                .channel();
+        logger.info("Telnet edge listener started on port {}", getProxyProtocolPort());
+      }
     } catch (InterruptedException e) {
       running.set(false);
       IOException watcherCloseFailure = closeTlsCertificateWatcher();
@@ -533,6 +547,170 @@ public final class TelnetServer {
     }
   }
 
+  private ServerBootstrap listener(Consumer<SocketChannel> accept) {
+    return new ServerBootstrap()
+        .group(bossGroup, workerGroup)
+        .channel(NioServerSocketChannel.class)
+        .childHandler(
+            new ChannelInitializer<SocketChannel>() {
+              @Override
+              protected void initChannel(SocketChannel ch) {
+                accept.accept(ch);
+              }
+            });
+  }
+
+  private void acceptDirect(SocketChannel ch) {
+    InetSocketAddress remoteAddress = ch.remoteAddress();
+    String clientIp = extractIp(remoteAddress);
+    if (tlsEnabled && !isTlsMaterialHealthy()) {
+      logger.warn(
+          "Rejecting Telnet TLS connection from {} because TLS material is unhealthy",
+          clientIp != null ? clientIp : remoteAddress);
+      ch.close();
+      return;
+    }
+    if (!acquireSlotOrClose(ch, clientIp)) return;
+    SslContext activeSslContext = sslContext;
+    if (tlsEnabled && activeSslContext != null) {
+      ch.pipeline().addLast(activeSslContext.newHandler(ch.alloc()));
+    }
+    openTelnet(ch, clientIp);
+  }
+
+  /**
+   * The edge's plain header comes first, then its TLS. The address it names counts only once the
+   * edge has proved itself with its own certificate; until then nothing is read as Telnet.
+   */
+  private void acceptFromEdge(SocketChannel ch) {
+    if (!isTlsMaterialHealthy()) {
+      logger.warn("Rejecting an edge connection because TLS material is unhealthy");
+      ch.close();
+      return;
+    }
+    ch.pipeline()
+        .addLast(new ReadTimeoutHandler(EDGE_OPENING_TIMEOUT_SECONDS))
+        .addLast(new HAProxyMessageDecoder())
+        .addLast(new EdgeOpening(ch));
+  }
+
+  private final class EdgeOpening extends SimpleChannelInboundHandler<HAProxyMessage> {
+    private final SocketChannel channel;
+    private String clientIp;
+    private boolean refused;
+
+    EdgeOpening(SocketChannel channel) {
+      this.channel = channel;
+    }
+
+    @Override
+    protected void channelRead0(ChannelHandlerContext ctx, HAProxyMessage header) {
+      var protocol = header.proxiedProtocol();
+      if (header.command() != HAProxyCommand.PROXY
+          || (protocol != HAProxyProxiedProtocol.TCP4 && protocol != HAProxyProxiedProtocol.TCP6)) {
+        refuse(ctx, "no client address");
+        return;
+      }
+      clientIp = header.sourceAddress();
+      ctx.pipeline().addBefore(ctx.name(), null, edgeSslContext.newHandler(ctx.alloc()));
+    }
+
+    @Override
+    public void userEventTriggered(ChannelHandlerContext ctx, Object event) throws Exception {
+      if (!(event instanceof SslHandshakeCompletionEvent handshake)) {
+        super.userEventTriggered(ctx, event);
+        return;
+      }
+      if (!handshake.isSuccess()) {
+        refuse(ctx, handshake.cause().getClass().getSimpleName());
+        return;
+      }
+      if (!isEdge(ctx.pipeline().get(SslHandler.class).engine().getSession())) {
+        refuse(ctx, "not the edge's certificate");
+        return;
+      }
+      if (!acquireSlotOrClose(channel, clientIp)) return;
+      ctx.pipeline().remove(ReadTimeoutHandler.class);
+      openTelnet(channel, clientIp);
+      ctx.fireChannelActive();
+      ctx.pipeline().remove(this);
+    }
+
+    @Override
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+      refuse(ctx, cause.getClass().getSimpleName());
+    }
+
+    private void refuse(ChannelHandlerContext ctx, String reason) {
+      // One failure can arrive as an event and as an exception.
+      if (refused) return;
+      refused = true;
+      discardedCommandCounter.increment();
+      logger.warn("Closing a connection to the edge listener: {}", reason);
+      ctx.close();
+    }
+  }
+
+  /** The certificate must name the configured edge and nobody else. */
+  private boolean isEdge(SSLSession session) throws SSLPeerUnverifiedException {
+    try {
+      var names = ((X509Certificate) session.getPeerCertificates()[0]).getSubjectAlternativeNames();
+      return names != null
+          && names.stream()
+              .filter(name -> URI_NAME.equals(name.get(0)))
+              .map(name -> name.get(1))
+              .toList()
+              .equals(List.of(edgeIdentity));
+    } catch (CertificateParsingException unreadable) {
+      return false;
+    }
+  }
+
+  private boolean acquireSlotOrClose(SocketChannel ch, String clientIp) {
+    if (tryAcquireSlot(clientIp)) return true;
+    logger.warn(
+        "Rejecting Telnet connection from {} due to connection limits",
+        clientIp != null ? clientIp : ch.remoteAddress());
+    ch.close();
+    return false;
+  }
+
+  private void openTelnet(SocketChannel ch, String clientIp) {
+    ch.pipeline()
+        .addLast(
+            new ChannelInboundHandlerAdapter() {
+              @Override
+              public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+                releaseSlot(clientIp);
+                super.channelInactive(ctx);
+              }
+            })
+        .addLast(new LineBasedFrameDecoder(maxLineBytes, false, true))
+        .addLast(new StringDecoder(StandardCharsets.ISO_8859_1))
+        .addLast(new StringEncoder(StandardCharsets.ISO_8859_1))
+        .addLast(
+            new TelnetServerHandler(
+                    gatewayWsUrl,
+                    () -> {},
+                    () -> {},
+                    connectionCounter,
+                    discardedCommandCounter,
+                    advertiseMcp,
+                    meterRegistry,
+                    gameplayTrafficReady,
+                    webSocketConnector,
+                    eventService,
+                    bufferDepth,
+                    defaultGameInstanceId,
+                    defaultTenantId,
+                    defaultWorldSlug,
+                    defaultRealmSlug,
+                    defaultPointerVersion,
+                    runtimeIdentity,
+                    maxBufferedLines)
+                .withClientAddress(clientIp));
+  }
+
   @Timed(value = "tcpproxy.stop")
   public synchronized void stop() {
     if (!running.compareAndSet(true, false)) {
@@ -547,12 +725,16 @@ public final class TelnetServer {
       logger.error("Failed to close Telnet TLS certificate watcher", watcherCloseFailure);
     }
     try {
+      if (proxyProtocolChannel != null) {
+        proxyProtocolChannel.close().sync();
+      }
       if (serverChannel != null) {
         serverChannel.close().sync();
       }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
     } finally {
+      proxyProtocolChannel = null;
       serverChannel = null;
     }
     shutdownEventLoopGroups(bossGroup, workerGroup);
@@ -593,6 +775,12 @@ public final class TelnetServer {
   /** Expose the configured port for testing purposes. */
   public int getPort() {
     return boundPort;
+  }
+
+  /** The bound edge listener port, or -1 where there is none. */
+  int getProxyProtocolPort() {
+    Channel channel = proxyProtocolChannel;
+    return channel == null ? NO_PORT : ((InetSocketAddress) channel.localAddress()).getPort();
   }
 
   public boolean isRunning() {
