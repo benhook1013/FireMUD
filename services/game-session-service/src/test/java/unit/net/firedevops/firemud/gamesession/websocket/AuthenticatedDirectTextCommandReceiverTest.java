@@ -15,6 +15,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -28,6 +29,8 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Stream;
 import net.firedevops.firemud.account.v1.JoinPublicProductionMembershipResponse;
+import net.firedevops.firemud.common.authoring.WorldContent;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.ExpiredWorldSelectionException;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.StaleWorldSelectionException;
@@ -42,6 +45,7 @@ import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordin
 import net.firedevops.firemud.gamesession.presentation.TextPlayerOutputRenderer;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
+import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayHelpTopics;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
@@ -413,8 +417,8 @@ class AuthenticatedDirectTextCommandReceiverTest {
             null,
             null,
             beans.getBeanProvider(
-                net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner
-                    .class));
+                net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner.class),
+            null);
     var command = new TextCommand(TextCommandType.PLAY, List.of("demo"), "PLAY demo");
     when(connection.isOrdinaryTransport()).thenReturn(false);
     assertThat(receiver.receive(socket, command).commandResult().errorCode())
@@ -547,7 +551,8 @@ class AuthenticatedDirectTextCommandReceiverTest {
             null,
             null,
             null,
-            beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class));
+            beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class),
+            null);
 
     var join =
         receiver.receive(
@@ -600,6 +605,90 @@ class AuthenticatedDirectTextCommandReceiverTest {
         .withCurrentCompletedJoin(
             eq(original), eq(login), eq(connection), eq(scopeId), eq(joinId), any());
     verifyNoMoreInteractions(ordinary, lobby, selections);
+  }
+
+  @Test
+  void helpListsOnlyWhatWorksHereAndAddsTheWorldsTopicsInPlay() {
+    var socket = mock(WebSocketSession.class);
+    var sessions = mock(AuthenticatedDirectTextSessions.class);
+    var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(sessions.require(socket)).thenReturn(connection);
+    when(connection.isOrdinaryTransport()).thenReturn(true);
+    when(connection.beginCommand()).thenReturn(true);
+    var ordinary = mock(OrdinaryGameplayAdmissionOwner.class);
+    var published = mock(OrdinaryGameplayHelpTopics.class);
+    var beans = new StaticListableBeanFactory(Map.of("ordinary", ordinary, "help", published));
+    var receiver =
+        new AuthenticatedDirectTextCommandReceiver(
+            sessions,
+            beans.getBeanProvider(InitialGameplayLoginOwner.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class),
+            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class),
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class),
+            beans.getBeanProvider(OrdinaryGameplayHelpTopics.class));
+
+    assertThat(help(receiver, socket)).contains("LOGIN", "WORLDS").doesNotContain("LOOK", "PLAY <");
+    when(connection.isLoggedIn()).thenReturn(true);
+    assertThat(help(receiver, socket)).contains("REALMS", "JOIN", "PLAY").doesNotContain("LOOK");
+    assertThat(help(receiver, socket, "lawn")).startsWith("ERROR HELP_UNKNOWN_TOPIC ");
+    verifyNoInteractions(published);
+
+    connection.admittedOrdinary = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var scope = mock(DirectTextAuthenticatedLobbyScope.class);
+    var target = mock(CanonicalPlayableTarget.class);
+    when(scope.publicTarget()).thenReturn(target);
+    connection.joinedOrdinary =
+        new AuthenticatedDirectTextSessions.JoinedOrdinary(scope, UUID.randomUUID());
+    when(published.read(target)).thenReturn(WorldContentFixture.twoRooms().topics());
+    assertThat(help(receiver, socket))
+        .startsWith("OK HELP\nCommands:\n")
+        .contains("LOOK", "MOVE", "LOGOUT", "- HELP GARDEN: The test garden")
+        .doesNotContain("LOGIN", "PLAY");
+    for (var word : List.of("garden", "LAWN")) {
+      assertThat(help(receiver, socket, word))
+          .contains("The test garden\n\nIt lies east of the hall.\nThat is all.");
+    }
+    assertThat(help(receiver, socket, "north")).contains("MOVE <direction>");
+    assertThat(help(receiver, socket, "attic"))
+        .startsWith("ERROR HELP_UNKNOWN_TOPIC ")
+        .doesNotContain("attic");
+    assertThat(help(receiver, socket, "the", "garden"))
+        .startsWith("ERROR INVALID_ARGUMENT Usage: HELP");
+
+    // The commands stay readable when the world's own topics are not.
+    when(published.read(target)).thenThrow(new IllegalStateException("private-source"));
+    assertThat(help(receiver, socket)).contains("LOOK", "can't be read").doesNotContain("private");
+    assertThat(help(receiver, socket, "look")).contains("ways out");
+    assertThat(help(receiver, socket, "garden")).startsWith("ERROR UNAVAILABLE ");
+  }
+
+  @Test
+  void aTopicCanNeverHideACommand() {
+    // Every word the parser knows, whether or not the first walk supports that command yet.
+    for (var word : WorldContent.COMMAND_WORDS) {
+      assertThat(TextCommandType.fromToken(word)).as(word).isNotEqualTo(TextCommandType.UNKNOWN);
+    }
+    for (var type : TextCommandType.values()) {
+      if (TextCommandType.fromToken(type.name()) == type && type != TextCommandType.UNKNOWN) {
+        assertThat(WorldContent.COMMAND_WORDS).contains(type.name().toLowerCase(Locale.ROOT));
+      }
+    }
+  }
+
+  private static String help(
+      AuthenticatedDirectTextCommandReceiver receiver, WebSocketSession socket, String... words) {
+    var command =
+        new TextCommand(
+            TextCommandType.HELP, List.of(words), ("HELP " + String.join(" ", words)).strip());
+    var result = receiver.receive(socket, command);
+    return new TextPlayerOutputRenderer(new PresentationProperties())
+        .renderAll(command, result.commandResult(), result.outputs());
   }
 
   @ParameterizedTest

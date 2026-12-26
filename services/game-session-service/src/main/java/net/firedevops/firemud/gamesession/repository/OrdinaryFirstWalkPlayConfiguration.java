@@ -187,6 +187,12 @@ class OrdinaryFirstWalkPlayConfiguration {
   }
 
   @Bean
+  OrdinaryGameplayHelpTopics firstWalkHelpTopics(OrdinaryFirstWalkPlayerSources players) {
+    return new OrdinaryGameplayHelpTopics(
+        target -> players.published().readCurrent(target).policySetEvidence());
+  }
+
+  @Bean
   InitialGameplayLoginRedisBinding firstWalkLoginCoordination(
       FirstWalkWorkload workload, PinnedRedisClient firstWalkCoordinationRedis) {
     return new InitialGameplayLoginRedisBinding(

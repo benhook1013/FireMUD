@@ -167,6 +167,8 @@ message DevHumanPrepareReviewedDraftRequest {
   repeated DevHumanPrimary primary = 2;
   repeated bytes initial_draft_receipt = 3;
   repeated string commit_operation_id = 4;
+  // One built content file: zones, rooms, exits, start and HELP topics, as UTF-8 JSON.
+  repeated bytes world_content = 5;
 }
 message DevHumanPrepareReviewedDraftResponse {
   repeated int32 schema_version = 1;
@@ -181,6 +183,8 @@ message DevHumanCommitReviewedDraftRequest {
   repeated bytes initial_draft_receipt = 3;
   repeated string commit_operation_id = 4;
   repeated string reviewed_draft_digest = 5;
+  // The same content that was prepared.
+  repeated bytes world_content = 6;
 }
 message DevHumanCommitReviewedDraftResponse {
   repeated int32 schema_version = 1;

@@ -30,7 +30,9 @@ import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.So
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
+import net.firedevops.firemud.common.authoring.WorldContent;
 import net.firedevops.firemud.common.testing.DevInitialDraftReceiptFixture;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import org.junit.jupiter.api.Test;
 
 class AccountDevReviewedDraftPhaseTest {
@@ -45,7 +47,8 @@ class AccountDevReviewedDraftPhaseTest {
   private final AccountDevReviewedDraftPhase phase = phase(true, "playable-dev");
   private final DevInitialDraftCreationReceipt initial = DevInitialDraftReceiptFixture.create();
   private final UUID operation = UUID.randomUUID();
-  private final ProposalRequest proposal = new ProposalRequest(operation, initial);
+  private final WorldContent content = WorldContentFixture.twoRooms();
+  private final ProposalRequest proposal = new ProposalRequest(operation, initial, content);
   private final DraftCommitBinding reviewed =
       DraftCommitBinding.create(
           initial.target(),
@@ -76,7 +79,8 @@ class AccountDevReviewedDraftPhaseTest {
     when(actors.readRetainedOriginalDraft(operation)).thenReturn(Optional.empty());
     when(gameDesign.propose(proposal)).thenReturn(reviewed);
 
-    assertThatThrownBy(() -> phase.commit(CREATOR, initial, operation, "sha256:" + "b".repeat(64)))
+    assertThatThrownBy(
+            () -> phase.commit(CREATOR, initial, operation, content, "sha256:" + "b".repeat(64)))
         .isInstanceOf(IllegalStateException.class);
 
     verify(actors, never()).reserveReviewedDraft(any(), any(), any(), any());
@@ -101,7 +105,7 @@ class AccountDevReviewedDraftPhaseTest {
 
     for (var expected :
         List.of(Outcome.UNRESOLVED, Outcome.UNRESOLVED, Outcome.ABORTED, Outcome.COMMITTED)) {
-      var result = phase.commit(CREATOR, initial, operation, reviewed.digest());
+      var result = phase.commit(CREATOR, initial, operation, content, reviewed.digest());
       assertThat(result.outcome()).isEqualTo(expected);
       assertThat(result.commitId()).isEqualTo(reviewed.commitId());
     }
@@ -112,8 +116,8 @@ class AccountDevReviewedDraftPhaseTest {
     when(actors.readRetainedOriginalDraft(operation)).thenReturn(Optional.of(original.original()));
     when(owners.reconcile(operation)).thenReturn(Optional.of(Settlement.COMMITTED));
 
-    assertThat(phase.prepare(initial, operation)).isEqualTo(reviewed);
-    assertThat(phase.commit(CREATOR, initial, operation, reviewed.digest()).outcome())
+    assertThat(phase.prepare(initial, operation, content)).isEqualTo(reviewed);
+    assertThat(phase.commit(CREATOR, initial, operation, content, reviewed.digest()).outcome())
         .isEqualTo(Outcome.COMMITTED);
 
     verify(actors, never()).reserveReviewedDraft(any(), any(), any(), any());

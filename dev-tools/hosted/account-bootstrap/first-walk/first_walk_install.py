@@ -11,6 +11,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import first_walk_backup as backups
+import first_walk_content as world_content
 import first_walk_coordination as coordination
 import first_walk_layout as layout
 import first_walk_manifests as manifests
@@ -52,7 +53,7 @@ _TARGET_OWNERS = (layout.WORLD, layout.ENTITY, layout.AUTOMATION, layout.GAME_LO
 _RESERVED_NAMES = {"all", "everyone", "here", "me", "nobody", "self", "someone", "you"}
 _HOLD_SECONDS = 35  # Account's 30-second hold plus the two clocks' difference.
 STEPS = (
-    "keys", "terms", "characters", "cluster", "images", "manifests", "backing", "migration", "databases", "coordination",
+    "keys", "terms", "characters", "content", "cluster", "images", "manifests", "backing", "migration", "databases", "coordination",
     "account-and-design", "signer", "creator", "creator-terms", "players", "tenant", "draft", "target", "owners",
     "deliver", "commit", "publish",
     "game-session", "register", "launch", "issuer", "ingress", "browser", "join", "assignment", "walk",
@@ -61,7 +62,7 @@ STEPS = (
 _ONCE = {"keys", "cluster", "migration", "databases"}
 # Exit codes of `update`, besides 0 for updated or already current and 1 for stopped before any change.
 NEEDS_NEW_WORLD, PUT_BACK, UPDATE_NEEDS_A_PERSON = 10, 20, 30
-_LOCAL = {"keys", "terms", "characters", "cluster"}  # These run before there is a cluster to bind to.
+_LOCAL = {"keys", "terms", "characters", "content", "cluster"}  # These run before there is a cluster to bind to.
 
 
 class FirstWalkInstall:
@@ -110,6 +111,8 @@ class FirstWalkInstall:
 
     def install(self, last="walk"):
         require(last in STEPS, "Unknown step")
+        if self.options.world_content and self.journal.state("content") == "DONE":
+            world_content.require_retained(self.options.world_content, self.journal.receipt("content"))
         self._finish_update()
         self._finish_restart()
         for name in STEPS[:STEPS.index(last) + 1]:
@@ -159,6 +162,13 @@ class FirstWalkInstall:
     def step_characters(self):
         """The players' names, checked before anything exists: a character keeps its name for good."""
         return character_names(self.options.characters)
+
+    def step_content(self):
+        """The world to publish. Its text stays in the private folder and the owners' databases."""
+        return world_content.retain(self.folder, self.options.world_content)
+
+    def _content(self):
+        return world_content.read(self.folder, self.journal.receipt("content"))
 
     def step_cluster(self):
         create_kind_cluster(self.folder, self.options.kind, pinned_node_image(),
@@ -363,10 +373,19 @@ class FirstWalkInstall:
         return {"worldIdentityReceipt": digest(self.operators.deliver(self._receipt()))}
 
     def step_commit(self):
-        """Commit only the world that was reviewed in Git."""
-        draft, draft_digest = self.operators.prepare(self._receipt())
-        require_reviewed_content(draft)
-        return {"commitId": self.operators.commit(self._receipt(), draft_digest), "reviewedDraftDigest": draft_digest}
+        """Commit only the world in the retained content file."""
+        content = self._content()
+        try:
+            draft, draft_digest = self.operators.prepare(self._receipt(), content)
+        except owners.ContentRefused as refused:
+            # Nothing was reserved, so another file may still take this one's place.
+            source = self.journal.receipt("content")["file"]
+            self.journal.attempt("content")
+            raise RuntimeError(f"{source} was refused: {refused}. Nothing was published. "
+                               "Correct it and repeat with --world-content") from None
+        world_content.require_prepared(draft, content)
+        return {"commitId": self.operators.commit(self._receipt(), content, draft_digest),
+                "reviewedDraftDigest": draft_digest}
 
     def step_publish(self):
         self.operators.publish(self._receipt())
@@ -476,10 +495,12 @@ SELECT json_build_object(
     def step_walk(self):
         self.ensure_registered()
         unchecked = [person for person in layout.PLAYERS if self.journal.state(f"start-room-{person}") is None]
+        content = self._content()
         with self.answering() as attestor:
             return {"sessions": walking_proof(
-                self.cluster, self.keys, self.restart_services, unchecked=unchecked, playing=attestor.play,
-                checked=lambda person: self.journal.finish(f"start-room-{person}", {"room": layout.START_ROOM}))}
+                self.cluster, self.keys, self.restart_services, route=world_content.route(content),
+                topics=world_content.topics(content), unchecked=unchecked, playing=attestor.play,
+                checked=lambda person: self.journal.finish(f"start-room-{person}", {"seen": True}))}
 
     def answering(self):
         tenant = decode_initial_draft_receipt(self._receipt())["tenantId"]
@@ -508,7 +529,7 @@ SELECT json_build_object(
         """Whoever plays now may walk away, so a later proof can't expect the school any more."""
         for person in layout.PLAYERS:
             if self.journal.state(f"start-room-{person}") is None:
-                self.out(f"play: nobody has checked yet that the {person} starts in the school; now it can't be checked")
+                self.out(f"play: nobody has checked yet that the {person} starts in the first room; now it can't be checked")
                 self.journal.attempt(f"start-room-{person}")
 
     def serve(self):
@@ -677,45 +698,6 @@ def character_names(names):
     return dict(zip(layout.PLAYERS, names, strict=True))
 
 
-def reviewed_content():
-    return json.loads((Path(__file__).parent / "school-and-forest.json").read_text(encoding="utf-8"))
-
-
-def require_reviewed_content(draft):
-    """The owner's exact Draft must hold the two reviewed rooms and the way between them, nothing else."""
-    found, exits, rooms = {"rooms": [], "exits": []}, [], {}
-
-    def revisions(node):
-        if isinstance(node, dict):
-            if "aggregateType" in node and "logicalRevisionId" in node:
-                yield node
-                return
-            children = node.values()
-        elif isinstance(node, list):
-            children = node
-        elif isinstance(node, str) and node.startswith("{"):
-            children = [json.loads(node)]
-        else:
-            return
-        for child in children:
-            yield from revisions(child)
-
-    names = []
-    for row in revisions(json.loads(draft)):
-        if "room" in row:
-            rooms[row["aggregateId"]] = row["room"]["name"]
-            found["rooms"].append({"name": row["room"]["name"], "description": row["room"]["description"]})
-        elif "roomExit" in row:
-            exits.append(row["roomExit"])
-        else:
-            names.append(next(row[kind]["name"] for kind in ("region", "zone") if kind in row))
-    found["exits"] = [
-        {"from": rooms[row["fromRoomId"]], "direction": row["direction"], "to": rooms[row["toRoomId"]]} for row in exits
-    ]
-    found["region"], found["zone"] = names if len(names) == 2 else (None, None)
-    require(found == reviewed_content(), "The prepared Draft is not the reviewed school and forest")
-
-
 def pinned_node_image():
     """The repository's own Kind node pin."""
     pins = dict(line.split("=", 1) for line in (layout.REPO / "config/workflow-tool-versions.env").read_text(
@@ -735,6 +717,8 @@ def arguments(argv):
     parser.add_argument("--release", type=Path, help="a published version, a JSON file (update; install without building)")
     parser.add_argument("--characters", nargs=len(layout.PLAYERS), metavar="NAME",
                         help="the names of the two players' characters (first run)")
+    parser.add_argument("--world-content", type=Path,
+                        help="the built content file of the world to publish (first run; default: the small example)")
     parser.add_argument("--until", choices=STEPS, default="walk", help="stop after this step")
     parser.add_argument("--accept-creator-terms", action="store_true", help="accept the shown terms as the creator")
     parser.add_argument("--new-launch", action="store_true", help="only after LAUNCH_AUTHORIZATION_LOST")

@@ -15,6 +15,7 @@ import sys
 import time
 from pathlib import Path
 
+import first_walk_content as world_content
 import first_walk_layout as layout
 from first_walk_install import FirstWalkInstall
 from first_walk_proof import smoke_proof
@@ -49,7 +50,8 @@ class SmokeInstall(FirstWalkInstall):
     def step_walk(self):
         self.ensure_registered()
         with self.answering() as attestor:
-            return {"sessions": smoke_proof(self.cluster, self.keys, playing=attestor.play)}
+            return {"sessions": smoke_proof(
+                self.cluster, self.keys, route=world_content.route(self._content()), playing=attestor.play)}
 
 
 def problems(log):
@@ -90,7 +92,7 @@ def main(argv=None):
         clock = StepClock()
         tool = SmokeInstall(folder, argparse.Namespace(
             kind=options.kind, creator_terms=facts, creator_terms_document=document,
-            characters=("Ash", "Bryn"), accept_creator_terms=True, new_launch=False, release=None), out=clock)
+            characters=("Ash", "Bryn"), world_content=None, accept_creator_terms=True, new_launch=False, release=None), out=clock)
         try:
             tool.install()
         except Exception as failure:  # noqa: BLE001 -- every failure is reported by its class
