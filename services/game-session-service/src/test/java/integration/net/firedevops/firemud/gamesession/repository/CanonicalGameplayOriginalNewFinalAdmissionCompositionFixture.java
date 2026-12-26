@@ -701,6 +701,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   public long timeRecoveredLogout(boolean bounded) throws Exception {
     var id = decisionId();
     var work = new CanonicalGameplayAdmittedTeardownRepository(dsl()).read(id);
+    if (work == null) throw new AssertionError("Expected a retained admission before logout");
     new CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository(dsl())
         .prepare(
             UUID.nameUUIDFromBytes(work.execution().canonicalBytes()),
