@@ -61,6 +61,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -106,7 +107,8 @@ class RegionItemsPostgresIntegrationTest {
       kind("a wool cloak", "wool cloaks", "cloak").setWornWhere("back").build();
   private final ItemKind fixed =
       kind("a fixed lamp", "fixed lamps", "lamp").setCanCarry(false).build();
-  private final List<ItemKind> kinds = List.of(lamp, coins, bag, cloak, fixed);
+  private final ItemKind large = kind("a large bag", "large bags", "bag").setHolds(200).build();
+  private final List<ItemKind> kinds = List.of(lamp, coins, bag, cloak, fixed, large);
   private final List<Placement> ground =
       List.of(put(lamp, 1), put(coins, 10), put(bag, 1), put(fixed, 1));
   private RegionItemRepository items;
@@ -381,7 +383,7 @@ class RegionItemsPostgresIntegrationTest {
     ok(move(ash, GET, find(ground(), lamp), 1));
     var brass = find(carried(ash), lamp);
     ok(action(ash, PUT, lamp, 1, brass, canvas));
-    assertThat(find(ground(), bag).getContentsCount()).isOne();
+    assertThat(ground()).contains(canvas).noneMatch(item -> item.getKind().equals(lamp));
     ok(move(ash, GET, find(ground(), coins), 3));
     refused(action(ash, PUT, coins, 1, find(carried(ash), coins), canvas), "CONTAINER_FULL");
     ok(move(bryn, GET, canvas, 1));
@@ -417,6 +419,103 @@ class RegionItemsPostgresIntegrationTest {
     refused(action(bryn, PUT, bag, 1, owned, second), "NOT_CONTAINER");
     assertThat(total(lamp)).isOne();
     assertThat(total(coins)).isEqualTo(10);
+  }
+
+  private AtomicInteger countStatements() {
+    var count = new AtomicInteger();
+    items =
+        new RegionItemRepository(
+            DSL.using(
+                dsl.configuration()
+                    .deriveAppending(
+                        ExecuteListener.onExecuteStart(ctx -> count.incrementAndGet()))),
+            transactions,
+            100,
+            200);
+    return count;
+  }
+
+  private long rowsRead() {
+    return dsl.fetchSingle(
+            """
+            SELECT coalesce(sum(seq_tup_read+idx_tup_fetch),0) FROM pg_stat_xact_user_tables
+            WHERE schemaname=current_schema() AND relname IN ('entity_item_region','entity_item','entity_item_kind',
+              'characters','entity_preseeded_actor_assignment_operations','entity_preseeded_actor_runtime_projections')
+            """)
+        .get(0, Long.class);
+  }
+
+  private static PickedMove takeFrom(PlayerExecutionContext player, String container) {
+    var pick = RegionCommandExamples.GET_LAMP.toBuilder().setCommandId(id()).setPlayer(player);
+    pick.getPlaceBuilder().setRoomInstanceId(10);
+    pick.getActionBuilder().setKind(TAKE).setContainer(container);
+    return pick.build();
+  }
+
+  @Test
+  void packedRoomReadsOnlyTheSelectedBagOnceForBothPlayers() {
+    dsl.execute(
+        """
+        INSERT INTO entity_item(tenant_id,item_id,kind_id,stacks,quantity,version,game_instance_id,room_instance_id)
+        SELECT ?,uuidv7(),?,false,1,1,?,10 FROM generate_series(1,100)
+        """,
+        tenant,
+        UUID.fromString(large.getKindId()),
+        instance);
+    assertThat(
+            dsl.execute(
+                """
+                INSERT INTO entity_item(tenant_id,item_id,kind_id,stacks,quantity,version,container_id)
+                SELECT tenant_id,uuidv7(),?,false,1,1,item_id FROM entity_item CROSS JOIN generate_series(1,200)
+                WHERE tenant_id=? AND game_instance_id=? AND room_instance_id=10
+                """,
+                UUID.fromString(lamp.getKindId()),
+                tenant,
+                instance))
+        .isEqualTo(20000);
+    var count = countStatements();
+    var request =
+        ReadItemFactsRequest.newBuilder()
+            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick))
+            .addMoves(takeFrom(ash, "the BAG"));
+    var first = items.facts(request.build()).getFacts(0);
+    int one = count.getAndSet(0);
+    request.addMoves(takeFrom(bryn, "large bags"));
+    var read = new TransactionTemplate(transactions);
+    read.setReadOnly(true);
+    read.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+    read.executeWithoutResult(status -> {
+      var response = items.facts(request.build());
+      long rows = rowsRead();
+      int bytes = response.getSerializedSize();
+      System.out.println(
+          "Entity items for 2 TAKE commands in 100 full bags, "
+              + count.get()
+              + " statements, "
+              + rows
+              + " rows read, "
+              + bytes
+              + " bytes");
+      assertThat(count.get()).isEqualTo(one);
+      assertThat(rows).isPositive().isLessThan(1500L);
+      assertThat(bytes).isLessThan(200000);
+      assertThat(response.getFacts(0)).isEqualTo(first);
+      assertThat(response.getFacts(1).getItemsList()).isEqualTo(first.getItemsList());
+      var facts = first.getItemsList();
+      assertThat(facts).hasSize(300);
+      assertThat(facts.subList(0, 100)).allMatch(item -> item.getKind().equals(large));
+      assertThat(facts.subList(100, 300))
+          .allMatch(item -> item.getContainerId().equals(facts.getFirst().getItemId()));
+    });
+
+    // Only Ash now has a second kind of bag. Neither command should see the other's contents.
+    ok(create(ash, bag, 1));
+    request.getTurnBuilder().setTickId(tick);
+    var mixed = items.facts(request.build());
+    assertThat(mixed.getFacts(0).getItemsList())
+        .hasSize(101)
+        .noneMatch(item -> item.getHolder() == ItemFact.Holder.CONTAINER);
+    assertThat(mixed.getFacts(1).getItemsList()).isEqualTo(first.getItemsList());
   }
 
   @Test
@@ -494,6 +593,47 @@ class RegionItemsPostgresIntegrationTest {
       assertThat(items.apply(batch).getStored()).isEqualTo(first);
       assertThat(total(coins)).isEqualTo(expected);
     }
+  }
+
+  @Test
+  void delayedEmptySettlementIsIndependentAndCannotUndoALaterApply() {
+    var delayed = successor(successor(nextRegion()));
+    var empty =
+        SettleItemRegionRequest.newBuilder()
+            .setInstalling(delayed)
+            .setNothingForEntity(Empty.getDefaultInstance())
+            .build();
+    var earlier = batch(create(ash, coins, 1));
+    var first = items.apply(earlier);
+    assertThat(first.getStored().getAnswers(0).hasApplied()).isTrue();
+
+    // Hold the active region's row while a separate transaction installs the other region.
+    var independent = new TransactionTemplate(transactions);
+    independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    new TransactionTemplate(transactions)
+        .executeWithoutResult(status -> {
+          dsl.fetchSingle(
+              "SELECT 1 FROM entity_item_region WHERE tenant_id=? AND game_instance_id=? AND region_id=? FOR UPDATE",
+              tenant,
+              instance,
+              UUID.fromString(owner.getRegion().getRegionId()));
+          independent.executeWithoutResult(
+              other -> assertThat(items.settle(empty).hasInstalledWithoutItems()).isTrue());
+        });
+    owner = delayed;
+    var award = batch(create(bryn, coins, 2));
+    var answer = items.apply(award);
+    assertThat(answer.getStored().getAnswers(0).hasApplied()).isTrue();
+    assertThat(items.settle(empty).hasInstalledWithoutItems()).isTrue();
+    assertThat(items.apply(award)).isEqualTo(answer);
+    assertThat(items.apply(earlier)).isEqualTo(first);
+    assertThat(items.apply(seal(award.toBuilder().setBatchId(id()))).hasStaleTick()).isTrue();
+
+    // An intervening owner need never have contacted Entity.
+    install(successor(successor(delayed)));
+    assertThat(items.settle(empty).hasStaleOwner()).isTrue();
+    assertThat(items.apply(award)).isEqualTo(answer);
+    assertThat(total(coins)).isEqualTo(13);
   }
 
   @Test
@@ -581,16 +721,7 @@ class RegionItemsPostgresIntegrationTest {
         .executeWithoutResult(status -> {
           for (int n = 3; n <= 200; n++) people.add(player(n));
         });
-    var count = new AtomicInteger();
-    items =
-        new RegionItemRepository(
-            DSL.using(
-                dsl.configuration()
-                    .deriveAppending(
-                        ExecuteListener.onExecuteStart(ctx -> count.incrementAndGet()))),
-            transactions,
-            100,
-            200);
+    var count = countStatements();
     int one = measure(count, List.of(ash));
     // No ANALYZE. These worlds and items do not belong to any requested holder.
     dsl.execute(
@@ -622,13 +753,7 @@ class RegionItemsPostgresIntegrationTest {
               assertThat(result.getStored().getAnswersList())
                   .hasSize(people.size())
                   .allMatch(ItemAnswer::hasApplied);
-              return dsl.fetchSingle(
-                      """
-                      SELECT coalesce(sum(seq_tup_read+idx_tup_fetch),0) FROM pg_stat_xact_user_tables
-                      WHERE schemaname=current_schema() AND relname IN ('entity_item_region','entity_item','entity_item_kind',
-                        'characters','entity_preseeded_actor_assignment_operations','entity_preseeded_actor_runtime_projections')
-                      """)
-                  .get(0, Long.class);
+              return rowsRead();
             });
     long elapsed = Duration.ofNanos(System.nanoTime() - then).toMillis();
     System.out.println(

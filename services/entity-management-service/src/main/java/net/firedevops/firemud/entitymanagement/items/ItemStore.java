@@ -5,6 +5,7 @@ import static net.firedevops.firemud.entitymanagement.items.ItemHolder.ground;
 import static net.firedevops.firemud.entitymanagement.items.ItemHolder.inside;
 
 import io.grpc.Status;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -15,6 +16,7 @@ import java.util.Set;
 import java.util.UUID;
 import net.firedevops.firemud.common.command.ItemBatchContract;
 import net.firedevops.firemud.common.command.MoveBatchContract;
+import net.firedevops.firemud.common.command.RegionalWords.ItemNames;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatch;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
@@ -93,29 +95,29 @@ final class ItemStore {
         .isEmpty()) throw Status.FAILED_PRECONDITION.asRuntimeException();
     var version = version(moves, false);
     var roots = load(region.getTenantId(), roots(moves), version);
-    var containers = new LinkedHashSet<ItemHolder>();
-    for (var move : moves) {
-      if (move.getAction().getKind() == Kind.TAKE) {
-        for (var key : List.of(carried(move), ground(move))) {
-          for (var item : roots.get(key).values()) {
-            if (item.getKind().getHolds() > 0) containers.add(inside(item.getItemId()));
-          }
-        }
-      }
-    }
-    var contents = load(region.getTenantId(), containers, version);
+    var names = new ItemNames();
     var response = ReadItemFactsResponse.newBuilder().setTurn(turn);
+    var readers = new LinkedHashMap<ItemHolder, List<ItemFacts.Builder>>();
     for (var move : moves) {
-      var facts = ItemFacts.newBuilder().setCommandId(move.getCommandId());
-      for (var key : List.of(carried(move), ground(move))) {
-        for (var item : roots.get(key).values()) {
-          facts.addItems(item);
-          if (move.getAction().getKind() == Kind.TAKE && item.getKind().getHolds() > 0)
-            facts.addAllItems(contents.get(inside(item.getItemId())).values());
-        }
+      var facts = response.addFactsBuilder().setCommandId(move.getCommandId());
+      facts.addAllItems(roots.get(carried(move)).values());
+      facts.addAllItems(roots.get(ground(move)).values());
+      if (move.getAction().getKind() != Kind.TAKE) continue;
+
+      // Preserve every candidate for Game Logic, including ambiguous names and non-containers.
+      var matches =
+          names.matches(facts.getItemsList(), move.getAction().getContainer(), item -> true);
+      if (matches.size() != 1) continue;
+      var target = matches.firstEntry().getValue();
+      if (target.getKind().getHolds() > 0) {
+        readers.computeIfAbsent(inside(target.getItemId()), key -> new ArrayList<>()).add(facts);
       }
-      response.addFacts(facts);
     }
+    var contents = load(region.getTenantId(), readers.keySet(), version);
+    readers.forEach((key, requests) -> {
+      var children = contents.get(key).values();
+      for (var facts : requests) facts.addAllItems(children);
+    });
     return response.build();
   }
 

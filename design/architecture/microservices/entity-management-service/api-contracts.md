@@ -26,7 +26,7 @@ LOOK and INVENTORY each read the current ordinary player's assignment, projectio
 
 ### Regional item changes
 
-`ReadItemFacts` uses one snapshot for a turn. Each answer names its command and lists accessible items in UUIDv7 order within each holder. Only TAKE includes the contents of accessible containers. The player and World place in each pick bind the inventory and ground keys. Game Logic selects the item and quantity. Game Session seals that selection, its place and the effect ID.
+`ReadItemFacts` uses one snapshot for a turn. Each answer names its command and lists accessible items in UUIDv7 order within each holder. Only TAKE includes contents. Entity and Game Logic use the same name matching rule across carried and ground items. When exactly one kind matches and it is a container, Entity reads the oldest matching container’s contents once for all commands that name it. Ambiguous names return all the candidates without contents. The player and World place in each pick bind the inventory and ground keys. Game Logic selects the item and quantity. Game Session seals that selection, its place and the effect ID.
 
 Apply checks the sealed manifest and both retained answer sets before consulting live items. It evaluates members in order. An individual item needs the same holder and version. A stack needs the specified quantity left in that holder. PUT and TAKE also require the same accessible container and version. A refused member leaves other changes intact. CREATE awards the specified kind and quantity to the actor and has no player command.
 
