@@ -2115,13 +2115,26 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
   private static final String UNAVAILABLE_MESSAGE =
       "Original NEW final admission Redis readback is unavailable";
 
+  /** A refusal of this class's own. The log names the step that refused, never a key or value. */
   private static IllegalStateException unavailable() {
+    LOG.warn(
+        "{}: refused at {}",
+        UNAVAILABLE_MESSAGE,
+        StackWalker.getInstance()
+            .walk(
+                frames ->
+                    frames
+                        .filter(frame -> !"unavailable".equals(frame.getMethodName()))
+                        .findFirst()
+                        .map(frame -> frame.getMethodName() + ":" + frame.getLineNumber())
+                        .orElse("an unknown step")));
     return new IllegalStateException(UNAVAILABLE_MESSAGE);
   }
 
   /** The caller learns nothing about the cause. The log gets its type, never a key or value. */
   private static IllegalStateException unavailable(Throwable failure) {
-    if (!UNAVAILABLE_MESSAGE.equals(failure.getMessage())) {
+    boolean outOfTime = failure instanceof OperationCommandBudgetExpired;
+    if (outOfTime || !UNAVAILABLE_MESSAGE.equals(failure.getMessage())) {
       var cause = failure.getCause();
       LOG.warn(
           "{}: {} caused by {}",
@@ -2129,7 +2142,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
           failure.getClass().getSimpleName(),
           cause == null ? "nothing further" : cause.getClass().getSimpleName());
     }
-    return unavailable();
+    return new IllegalStateException(UNAVAILABLE_MESSAGE);
   }
 
   /** The existing command wait has no whole millisecond left on the operation deadline. */

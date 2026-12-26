@@ -2,6 +2,9 @@ package integration.net.firedevops.firemud.springcloudgateway;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.net.Socket;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -10,9 +13,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.command.text.LookCommandConstants;
+import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.springcloudgateway.SpringCloudGatewayApplication;
 import net.firedevops.firemud.springcloudgateway.config.GameplayWebSocketBridgeProperties;
 import net.firedevops.firemud.springcloudgateway.health.GameplayRouteReadinessHealthIndicator;
+import net.firedevops.firemud.springcloudgateway.websocket.GameplayWebSocketBridgeHandler;
+import net.firedevops.firemud.springcloudgateway.websocket.GameplayWebSocketObservability;
 import net.firedevops.firemud.test.GatewayTestProperties;
 import net.firedevops.firemud.test.NoGrpcServerTestConfiguration;
 import net.firedevops.firemud.test.ReactiveTestApplicationSupport;
@@ -35,11 +41,14 @@ import org.springframework.web.reactive.handler.SimpleUrlHandlerMapping;
 import org.springframework.web.reactive.socket.CloseStatus;
 import org.springframework.web.reactive.socket.WebSocketHandler;
 import org.springframework.web.reactive.socket.WebSocketMessage;
+import org.springframework.web.reactive.socket.client.ReactorNettyWebSocketClient;
 import org.springframework.web.reactive.socket.server.support.WebSocketHandlerAdapter;
 import org.springframework.web.socket.WebSocketHttpHeaders;
 import reactor.core.publisher.Mono;
 
 class GatewayGameplayBridgeIntegrationTest {
+  private static final Duration SILENCE_LIMIT = Duration.ofSeconds(2);
+
   private static volatile UpstreamHolder UPSTREAM;
   private static volatile ReactiveTestApplicationSupport.ReactiveAppHolder GATEWAY;
   private static final AtomicReference<String> TEST_UPSTREAM_URL = new AtomicReference<>();
@@ -154,6 +163,68 @@ class GatewayGameplayBridgeIntegrationTest {
     assertThat(UPSTREAM.seenTransportSessionIds()).hasSize(2);
     assertThat(UPSTREAM.seenTransportSessionIds().get(0))
         .isEqualTo(UPSTREAM.seenTransportSessionIds().get(1));
+  }
+
+  @Test
+  @SuppressWarnings("removal")
+  void quietClientThatAnswersPingsStaysConnectedAndGameSessionSeesNoPing() throws Exception {
+    ensureStarted();
+
+    WebSocketHttpHeaders headers = new WebSocketHttpHeaders();
+    headers.add("X-Proxy-Client-IP", "203.0.113.10");
+    headers.add("X-Proxy-Game-Instance-Id", "42");
+    headers.add("X-Proxy-Tenant-Id", "22");
+    headers.add("X-Proxy-Connection-Id", "bridge-test-conn");
+
+    try (WebSocketTestProbe probe = WebSocketTestProbe.connect(GATEWAY.websocketUrl(), headers)) {
+      probe.awaitStartsWith("UPSTREAM_READY", Duration.ofSeconds(5));
+      int answers = probe.responses().size();
+
+      Thread.sleep(SILENCE_LIMIT.multipliedBy(2).toMillis());
+
+      assertThat(probe.downstreamClosed()).isFalse();
+      // The stand-in answers every message it gets, so one more here would be a forwarded pong.
+      assertThat(probe.responses()).hasSize(answers);
+      probe.send("LOOK");
+      probe.awaitStartsWith("OK LOOK", Duration.ofSeconds(5));
+      assertThat(TEST_UPSTREAM_STATE.get().closedUpstreamSessions()).isEmpty();
+    }
+  }
+
+  @Test
+  void clientWhoseNetworkVanishedLosesItsUpstreamWithinTheSilenceLimit() throws Exception {
+    ensureStarted();
+    UpstreamRuntimeState state = TEST_UPSTREAM_STATE.get();
+    var gateway = URI.create(GATEWAY.websocketUrl());
+
+    // A plain socket keeps its TCP connection open but never answers a ping.
+    try (var socket = new Socket(gateway.getHost(), gateway.getPort())) {
+      socket
+          .getOutputStream()
+          .write(
+              ("GET "
+                      + gateway.getPath()
+                      + " HTTP/1.1\r\nHost: "
+                      + gateway.getAuthority()
+                      + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                      + "Sec-WebSocket-Version: 13\r\n"
+                      + "X-Proxy-Client-IP: 203.0.113.10\r\n"
+                      + "X-Proxy-Game-Instance-Id: 42\r\n"
+                      + "X-Proxy-Tenant-Id: 22\r\n"
+                      + "X-Proxy-Connection-Id: bridge-test-conn\r\n\r\n")
+                  .getBytes(StandardCharsets.US_ASCII));
+      TestAsyncAssertions.assertEventually(
+          "upstream connection of the client that will vanish",
+          Duration.ofSeconds(5),
+          () -> state.connectionCount() == 1);
+
+      TestAsyncAssertions.assertEventually(
+          "upstream close after the client fell silent",
+          SILENCE_LIMIT.multipliedBy(3),
+          () -> !state.closedUpstreamSessions().isEmpty());
+      assertThat(state.connectionCount()).isEqualTo(1);
+    }
   }
 
   private static synchronized void ensureStarted() {
@@ -303,6 +374,17 @@ class GatewayGameplayBridgeIntegrationTest {
     @Primary
     GameplayWebSocketBridgeProperties gameplayWebSocketBridgeProperties() {
       return new GameplayWebSocketBridgeProperties(TEST_UPSTREAM_URL.get(), 160, 250L, 256);
+    }
+
+    @Bean
+    @Primary
+    GameplayWebSocketBridgeHandler shortSilenceBridgeHandler(
+        ReactorNettyWebSocketClient client,
+        GameplayWebSocketBridgeProperties properties,
+        RuntimeIdentity runtimeIdentity,
+        GameplayWebSocketObservability observability) {
+      return new GameplayWebSocketBridgeHandler(
+          client, properties, runtimeIdentity, observability, null, SILENCE_LIMIT);
     }
   }
 

@@ -113,6 +113,11 @@ public final class GameplayWebSocketObservability {
     return close(POLICY_VIOLATION, EDGE_BACKPRESSURE, true, UNATTRIBUTED_FAILURE);
   }
 
+  /** No frame, not even the answer to a ping, reached this Gateway within the silence limit. */
+  CloseClassification silentClientClose() {
+    return close(IDLE_TIMEOUT, NO_SUBREASON, false);
+  }
+
   private static CloseClassification classifyLogout(String reason) {
     String subreason = canonicalLogoutSubreason(reason);
     if (subreason == null) {

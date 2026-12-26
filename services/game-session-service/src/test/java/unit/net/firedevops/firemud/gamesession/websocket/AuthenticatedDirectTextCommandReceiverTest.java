@@ -40,6 +40,7 @@ import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.presentation.TextPlayerOutputRenderer;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayBindingInventoryConflictException;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
@@ -523,7 +524,9 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var interrupted = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
     when(ordinary.begin(currentJoin)).thenReturn(interrupted, attempt);
     when(ordinary.admit(eq(interrupted), eq(currentJoin), eq(login), any()))
-        .thenThrow(OrdinaryGameplayAdmissionOwner.RegionStartingException.class);
+        .thenThrow(
+            OrdinaryGameplayAdmissionOwner.RegionStartingException.class,
+            CanonicalGameplayBindingInventoryConflictException.CharacterInPlay.class);
     when(ordinary.mayReplaceExpiredLocalAttempt(interrupted)).thenReturn(false, true);
     when(ordinary.admit(eq(attempt), eq(currentJoin), eq(login), any()))
         .thenAnswer(invocation -> {
@@ -561,10 +564,10 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var command = new TextCommand(TextCommandType.PLAY, List.of("demo"), "PLAY demo");
     // An unavailable scheduler leaves one attempt. Reuse it until the durable settlement
     // excludes FINAL. The next PLAY on this same live JOIN may then start a fresh one.
-    for (int i = 0; i < 2; i++) {
+    for (var reason : List.of("The region is still starting", "already in play")) {
       var waiting = receiver.receive(socket, command).commandResult();
-      assertThat(waiting.errorCode()).isEqualTo("UNAVAILABLE");
-      assertThat(waiting.errorMessage()).contains("Try PLAY again");
+      assertThat(waiting.accepted()).isFalse();
+      assertThat(waiting.errorMessage()).contains(reason).containsIgnoringCase("try PLAY again");
       assertThat(connection.ordinaryAttempt).isSameAs(interrupted);
       assertThat(connection.admittedOrdinary).isNull();
     }

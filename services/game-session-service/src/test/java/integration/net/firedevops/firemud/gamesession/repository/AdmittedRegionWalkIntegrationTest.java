@@ -28,6 +28,7 @@ import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.connection.RedisPassword;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
@@ -50,6 +51,12 @@ class AdmittedRegionWalkIntegrationTest
   @Container
   static final PostgreSQLContainer<?> WORLD =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
+
+  /** Account's decision lasts 15 seconds from setUp. World's migrations alone can take that. */
+  @BeforeAll
+  static void migrateWorld() {
+    RegionalSpeedServices.migrate(WORLD);
+  }
 
   @Override
   GenericContainer<?> redisContainer() {
