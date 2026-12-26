@@ -1,5 +1,7 @@
 package net.firedevops.firemud.gamelogic.region;
 
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.Status;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -35,11 +37,19 @@ public final class MovePlanner {
         RegionMovesServiceGrpc.newBlockingStub(world)
             .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
             .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer));
-    // gRPC also propagates the incoming deadline if it expires first.
     this(
         request ->
-            client.withDeadlineAfter(timeoutMs, TimeUnit.MILLISECONDS).readMoveRoutes(request),
+            client
+                .withDeadline(readDeadline(Context.current().getDeadline(), timeoutMs))
+                .readMoveRoutes(request),
         stepDelayMs);
+  }
+
+  // Game Session owns the end-to-end deadline, including the longer repeated PLAN.
+  static Deadline readDeadline(Deadline caller, long fallbackMs) {
+    return caller == null
+        ? Deadline.after(fallbackMs, TimeUnit.MILLISECONDS)
+        : caller.minimum(Deadline.after(2, TimeUnit.SECONDS));
   }
 
   MovePlanner(

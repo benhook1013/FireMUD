@@ -10,8 +10,11 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseServiceGrpc;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesRequest;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionExpirySettlementGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
@@ -384,6 +387,15 @@ public final class AccountGameplayAdmissionLeaseClient
     } catch (IllegalArgumentException malformed) {
       throw invalidEvidence("Account returned invalid original-new lineage evidence", malformed);
     }
+  }
+
+  /** One stream on the same pinned workload channel as the checks. */
+  public void watchAuthorityChanges(Consumer<WatchAuthorityChangesResponse> receive) {
+    requireNoAmbientSql("Authority watch requires no ambient SQL");
+    requireInitializedStub("Account lease service is not initialized")
+        .withMaxInboundMessageSize(8192)
+        .watchAuthorityChanges(WatchAuthorityChangesRequest.getDefaultInstance())
+        .forEachRemaining(receive);
   }
 
   /**

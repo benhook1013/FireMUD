@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.interfaces.RSAPublicKey;
@@ -14,6 +16,8 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import net.firedevops.firemud.common.config.CoordinationRedisConfiguration;
+import net.firedevops.firemud.common.config.RedisRoleAutoConfiguration;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.AccountSecurityCutoff;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.AuthorityTuple;
@@ -31,8 +35,8 @@ import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
-import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.boot.test.util.TestPropertyValues;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.serializer.RedisSerializer;
@@ -54,9 +58,11 @@ class FirstPartyConnectContextRedisIntegrationTest {
 
   @Container
   private static final GenericContainer<?> REDIS =
-      new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
+      new GenericContainer<>(TestContainerImages.redis())
+          .withExposedPorts(6379)
+          .withCommand("redis-server", "--maxmemory-policy", "noeviction");
 
-  private LettuceConnectionFactory connectionFactory;
+  private AnnotationConfigApplicationContext redisContext;
   private RedisTemplate<String, Object> template;
   private KeyPair keys;
   private FirstPartyConnectContextProperties properties;
@@ -65,14 +71,19 @@ class FirstPartyConnectContextRedisIntegrationTest {
   private FirstPartyConnectContext original;
 
   @BeforeEach
+  @SuppressWarnings("unchecked")
   void setUp() throws Exception {
-    connectionFactory =
-        new LettuceConnectionFactory(
-            new RedisStandaloneConfiguration(REDIS.getHost(), REDIS.getMappedPort(6379)));
-    connectionFactory.afterPropertiesSet();
-    template = new RedisTemplate<String, Object>();
-    template.setConnectionFactory(connectionFactory);
-    template.afterPropertiesSet();
+    // Exercise the same role bean used by Game Session, including its serializer and lifecycle.
+    // Only Coordination Redis is under test here, not physical isolation from the cache role.
+    redisContext = new AnnotationConfigApplicationContext();
+    TestPropertyValues.of(
+            "firemud.redis.coord.host=" + REDIS.getHost(),
+            "firemud.redis.coord.port=" + REDIS.getMappedPort(6379))
+        .applyTo(redisContext);
+    redisContext.registerBean(MeterRegistry.class, SimpleMeterRegistry::new);
+    redisContext.register(RedisRoleAutoConfiguration.class, CoordinationRedisConfiguration.class);
+    redisContext.refresh();
+    template = redisContext.getBean("coordinationRedisTemplate", RedisTemplate.class);
     template.execute(
         (RedisCallback<Void>)
             connection -> {
@@ -93,8 +104,8 @@ class FirstPartyConnectContextRedisIntegrationTest {
 
   @AfterEach
   void tearDown() {
-    if (connectionFactory != null) {
-      connectionFactory.destroy();
+    if (redisContext != null) {
+      redisContext.close();
     }
   }
 
