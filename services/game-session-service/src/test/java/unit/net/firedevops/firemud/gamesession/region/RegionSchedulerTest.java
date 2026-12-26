@@ -342,8 +342,8 @@ class RegionSchedulerTest {
     var healthy = generation(4);
     var attempts = new ArrayList<Long>();
     when(recovery.drained())
-        .thenAnswer(call -> time.get() == TimeUnit.SECONDS.toNanos(2)
-            ? List.of(failed, healthy) : List.of(failed));
+        .thenAnswer(call ->
+            time.get() == TimeUnit.SECONDS.toNanos(2) ? List.of(failed, healthy) : List.of(failed));
     doAnswer(
             call -> {
               long second = TimeUnit.NANOSECONDS.toSeconds(time.get());
