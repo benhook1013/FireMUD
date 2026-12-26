@@ -722,7 +722,12 @@ class RegionCommandPostgresIntegrationTest {
     var notice = store.pending(1).iterator().next();
     assertThat(notice.results().getFirst().commandId()).isEmpty();
     assertThat(notice.results().getFirst().brokenPath()).contains(2L);
-    assertThat(store.pending(1).iterator().next().id()).isNotEqualTo(notice.id());
+    var otherNotice = store.pending(1).iterator().next();
+    assertThat(otherNotice.id()).isNotEqualTo(notice.id());
+    TRANSACTIONS.set(0);
+    store.acknowledgeNotices(List.of(notice.id(), otherNotice.id()));
+    assertThat(TRANSACTIONS).hasValue(1);
+    assertThat(store.pending(10)).isEmpty();
   }
 
   @Test
