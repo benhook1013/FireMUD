@@ -126,6 +126,15 @@ public final class InitialGameplayLoginContextRedisClient {
     return mutate(coordinates, InitialGameplayLoginContextState.closed(coordinates), "CLOSE", held);
   }
 
+  /**
+   * Removes the CLOSED record of an original that Account finished for good. A late install needs
+   * the PENDING record, so absence refuses it as well.
+   */
+  boolean forgetClosed(InitialGameplayLoginAttemptCoordinates coordinates, HeldQualification held) {
+    return mutate(coordinates, InitialGameplayLoginContextState.closed(coordinates), "FORGET", held)
+        .isPresent();
+  }
+
   private Optional<InitialGameplayLoginContextState> mutate(
       InitialGameplayLoginAttemptCoordinates coordinates,
       InitialGameplayLoginContextState desired,
@@ -155,6 +164,9 @@ public final class InitialGameplayLoginContextRedisClient {
           }
         } else {
           priorBytes = commands.get(key);
+          if (priorBytes == null && "CLOSE".equals(operation)) priorBytes = new byte[0];
+        }
+        if (priorBytes == null || priorBytes.length > 0) {
           var prior = InitialGameplayLoginContextState.decode(priorBytes);
           if (!prior.coordinates().equals(coordinates)
               || "INSTALL".equals(operation)
@@ -188,7 +200,9 @@ public final class InitialGameplayLoginContextRedisClient {
           var reads = requirePinned(readback);
           requirePrincipal(reads);
           byte[] actual = reads.get(key);
-          if (!Arrays.equals(desiredBytes, actual)
+          if ("FORGET".equals(operation)) {
+            if (actual != null) throw unavailable();
+          } else if (!Arrays.equals(desiredBytes, actual)
               || !Long.valueOf(-1L).equals(reads.pttl(key))
               || !InitialGameplayLoginContextState.decode(actual).coordinates().equals(coordinates))
             throw unavailable();

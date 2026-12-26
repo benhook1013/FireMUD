@@ -20,7 +20,7 @@ REPLICA_HOST = "redis-coord-replica"
 # The finite migration driver and the runtime fixture must use the same
 # protected Redis process, including its TLS port and server incarnation.
 REDIS_PORT = 6380
-REDIS_MAXMEMORY = 256 * 1024 * 1024  # Half of what each container may use. Full means refused, never evicted.
+REDIS_MAXMEMORY = 512 * 1024 * 1024  # Half of what each container may use. Full means refused, never evicted.
 ENDPOINT = f"{PRIMARY_HOST}:{REDIS_PORT}"
 REPLICA_PRINCIPAL = "coord_replica"
 OWNER_PRINCIPAL = "coord_fixture_owner"
@@ -56,6 +56,7 @@ BASE_CONFIG_SHA256 = "1a49d22e5a1e7572e5a06f14c9c73975fe7f1dce258ddaf8a6117ae201
 
 ACCOUNT_PREFIX = "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_"
 GAME_SESSION_PREFIX = "FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_"
+_LOGIN_CONTEXT_KEYS = "~session:game:initial-context:v1:*"
 _CLIENTS = {
     "account_coord_app": ("account-service", ACCOUNT_PREFIX, (
         "~session:auth:token:*",
@@ -64,9 +65,7 @@ _CLIENTS = {
         "~session:auth:generation:tenant:*",
         "~session:auth:generation:membership:*",
     )),
-    "gamesession_coord_app": ("game-session-service", GAME_SESSION_PREFIX, (
-        "~session:game:initial-context:v1:*",
-    )),
+    "gamesession_coord_app": ("game-session-service", GAME_SESSION_PREFIX, (_LOGIN_CONTEXT_KEYS,)),
 }
 # Same named LOGIN command and key grants as docker-compose.pre-v1-login.override.yml.
 _COMMANDS = (
@@ -301,11 +300,13 @@ def game_session_selectors(*, initial_account_barrier, original_new_provisional,
         )
     if admission_ended:
         # Ending an admitted session or an expired attempt removes its indexes, region binding
-        # and issuer fields. The session key itself is only replaced by a closed marker.
+        # and issuer fields. The session key itself is only replaced by a closed marker. A LOGIN
+        # that Account finished for good loses its closed context.
         selectors += (
             f" ({_ORIGINAL_NEW_STRING_KEYS[1]} {' '.join(_REGION_BINDING_KEYS)} +del)"
             f" ({tenant_set_keys} {_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} +srem)"
             f" (~{issuer_key} +hdel)"
+            f" ({_LOGIN_CONTEXT_KEYS} +del)"
             f" ({string_keys} {tenant_set_keys} {_CAPACITY_EXECUTION_KEY} +evalsha_ro)"
         )
     if movement:

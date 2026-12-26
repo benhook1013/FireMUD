@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -229,8 +230,15 @@ class GameSessionWebSocketHandlerTest {
             argThat(message ->
                 "ERROR INVALID_CREDENTIALS Invalid credentials".equals(message.getPayload())));
     verify(session, never()).close(any());
-    Mockito.verifyNoInteractions(
-        interpreter, sessionAuthenticationService, sessionContextService, authenticatedSessions);
+    verify(authenticatedSessions, never()).close(any(), any());
+
+    when(authenticatedSessions.refusedTooManyLogins(session)).thenReturn(true);
+    handler.handleMessage(session, new TextMessage(command.rawLine()));
+
+    InOrder order = Mockito.inOrder(session, authenticatedSessions);
+    order.verify(session, times(2)).sendMessage(any());
+    order.verify(authenticatedSessions).close(session, new CloseStatus(1008, "policy_violation"));
+    Mockito.verifyNoInteractions(interpreter, sessionAuthenticationService, sessionContextService);
   }
 
   @Test

@@ -185,6 +185,7 @@ class BrowserGameplaySocketTest {
       when(sessions.require(socket)).thenReturn(connection);
       when(connection.connectContext()).thenReturn(ingress.connectContext());
       when(connection.isOrdinaryTransport()).thenReturn(true);
+      when(connection.touch()).thenReturn(true);
       when(connection.beginCommand()).thenReturn(true);
       when(connection.withLogin(any()))
           .thenAnswer(invocation -> {

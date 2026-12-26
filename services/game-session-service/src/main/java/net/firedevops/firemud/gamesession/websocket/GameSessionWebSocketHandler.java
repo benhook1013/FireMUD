@@ -225,6 +225,9 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
       } finally {
         if (command.type() == TextCommandType.LOGOUT && interpretation.commandResult().accepted())
           authenticatedSessions.close(session, new CloseStatus(1000, "logout"));
+        else if (command.type() == TextCommandType.LOGIN
+            && authenticatedSessions.refusedTooManyLogins(session))
+          authenticatedSessions.close(session, new CloseStatus(1008, "policy_violation"));
       }
       return;
     }

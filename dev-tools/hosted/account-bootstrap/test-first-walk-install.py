@@ -312,6 +312,7 @@ class KeysTest(unittest.TestCase):
             ("EVALSHA", "x", "1", issuer), ("HGET", issuer, "x"), ("HDEL", issuer, "x"),
             ("EVALSHA", "x", "3", lease, meta, move), ("HSET", move, "x", "1"), ("HGET", move, "x"),
             ("HLEN", move), ("DEL", move), ("HDEL", meta, "x"),
+            ("DEL", f"session:game:initial-context:v1:{one}"),
         ):
             with self.subTest(command=command):
                 self.assertEqual(dry_run(*command), "OK")
@@ -335,7 +336,7 @@ class KeysTest(unittest.TestCase):
         for member in ("redis-coord", "redis-coord-replica"):
             lines = shared_keys().redis_files(member, base_config())["redis.conf"].decode().splitlines()
             self.assertEqual([line for line in lines if line.startswith("maxmemory")],
-                             ["maxmemory 268435456", "maxmemory-policy noeviction"])
+                             ["maxmemory 536870912", "maxmemory-policy noeviction"])
 
     def test_the_names_of_the_people_differ_in_every_installation(self):
         keys = shared_keys()

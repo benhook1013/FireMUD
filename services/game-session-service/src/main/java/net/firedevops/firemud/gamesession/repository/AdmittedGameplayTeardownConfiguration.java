@@ -39,6 +39,7 @@ class AdmittedGameplayTeardownConfiguration {
       CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource issuerSource,
       AccountTenantCapacityClient account,
       CanonicalGameplayAdmittedTeardownOwner.OpenMoves moves,
+      ConnectedAdmissions connected,
       Clock clock) {}
 
   @Bean
@@ -57,6 +58,7 @@ class AdmittedGameplayTeardownConfiguration {
                     OperationDeadline.start(
                         sources.clock(), sources.clock().millis() + ACCOUNT_LIMIT.toMillis())),
         sources.moves(),
+        sources.connected(),
         sources.clock());
   }
 

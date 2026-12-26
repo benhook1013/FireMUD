@@ -83,6 +83,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var socket = mock(WebSocketSession.class);
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(connection.touch()).thenReturn(true);
     when(sessions.require(socket)).thenReturn(connection);
     ObjectProvider<InitialGameplayLoginOwner> logins = mock(ObjectProvider.class);
     ObjectProvider<DirectTextWorldSelectionService> selections = mock(ObjectProvider.class);
@@ -397,6 +398,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var socket = mock(WebSocketSession.class);
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(connection.touch()).thenReturn(true);
     when(sessions.require(socket)).thenReturn(connection);
     var ordinary =
         mock(net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner.class);
@@ -455,6 +457,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var socket = mock(WebSocketSession.class);
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(connection.touch()).thenReturn(true);
     when(sessions.require(socket)).thenReturn(connection);
     when(connection.isOrdinaryTransport()).thenReturn(true);
     when(connection.beginCommand()).thenReturn(true);
@@ -577,6 +580,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var socket = mock(WebSocketSession.class);
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(connection.touch()).thenReturn(true);
     when(sessions.require(socket)).thenReturn(connection);
     when(connection.isOrdinaryTransport()).thenReturn(true);
     when(connection.beginCommand()).thenReturn(true);
@@ -776,6 +780,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
   }
 
   private static void verifyOnlyTransportRead(AuthenticatedDirectTextSessions.Connection value) {
+    verify(value).touch();
     verify(value, atLeast(0)).connectContext();
     verifyNoMoreInteractions(value);
   }
@@ -784,6 +789,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var socket = mock(WebSocketSession.class);
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(connection.touch()).thenReturn(true);
     when(sessions.require(socket)).thenReturn(connection);
     when(connection.withLogin(any()))
         .thenAnswer(invocation -> {

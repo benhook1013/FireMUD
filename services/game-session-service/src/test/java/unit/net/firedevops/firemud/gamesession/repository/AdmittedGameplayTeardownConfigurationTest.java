@@ -60,6 +60,7 @@ class AdmittedGameplayTeardownConfigurationTest {
                             .class),
                     mock(AccountTenantCapacityClient.class),
                     transitionId -> {},
+                    transitionId -> false,
                     Clock.systemUTC()))
         .run(context ->
             assertThat(context)

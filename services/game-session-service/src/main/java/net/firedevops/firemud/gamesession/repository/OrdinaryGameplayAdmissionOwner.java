@@ -213,24 +213,16 @@ public final class OrdinaryGameplayAdmissionOwner {
     Objects.requireNonNull(attempt);
     synchronized (attempt) {
       if (attempt.owner != this) return false;
-      if (attempt.result == null && preparation.settledWithoutAdmission(attempt.transitionId)) {
-        return true;
-      }
+      // An admitted player plays until LOGOUT or the end of the connection, not until a time.
+      if (attempt.result != null) return false;
+      if (preparation.settledWithoutAdmission(attempt.transitionId)) return true;
       if (!attempt.leaseObserved) return false;
       long now = clock.millis();
       if (now <= 0) return false;
-      long upperBound = attempt.latestPossibleContinuityExpiry;
-      if (attempt.result != null) {
-        long actualExpiry = attempt.result.continuityExpiresAtMillis();
-        if (!attempt.transitionId.equals(attempt.result.transitionId())
-            || actualExpiry <= 0
-            || actualExpiry > upperBound) return false;
-        return now >= actualExpiry;
-      }
       // No guessed FINAL status: every valid eventual original FINAL admits strictly before its
       // immutable lease expires, and its canonical continuity duration is at most 300 seconds.
       // Use that maximum, not this instance's configured duration, to cover an exact owner retry.
-      return now >= upperBound;
+      return now >= attempt.latestPossibleContinuityExpiry;
     }
   }
 
@@ -303,9 +295,10 @@ public final class OrdinaryGameplayAdmissionOwner {
 
   /**
    * A fresh final owner read, a still OPEN issuer and an ACTIVE Account lineage are required on
-   * every use. Once admitted, final canonical-session continuity (not the initial LOGIN or short
-   * JOIN scope expiry) bounds the session; a started, finished or unreadable issuer cutoff and a
-   * revoked, stale or unreadable lineage refuse even on the same socket.
+   * every use. A player who stays connected may play for as long as these hold: neither the initial
+   * LOGIN, the short JOIN scope nor the resume window ends an admission in use. A started, finished
+   * or unreadable issuer cutoff and a revoked, stale or unreadable lineage refuse even on the same
+   * socket.
    */
   public VerifiedAdmission requireAdmitted(
       Admitted admitted,
@@ -323,14 +316,12 @@ public final class OrdinaryGameplayAdmissionOwner {
     if (!original.transitionId().equals(attempt.transitionId)
         || !original.finalSessionSha256().equals(actual.result().canonicalSessionSha256())
         || original.continuityExpiresAtMillis() != actual.result().continuityExpiresAtMillis()
-        || clock.millis() >= original.continuityExpiresAtMillis()
         || !actual.identity().equals(attempt.prepared.decision().candidate())) {
       throw unavailable();
     }
-    requireIssuerOpen(attempt.target, actual, original.continuityExpiresAtMillis());
+    requireIssuerOpen(attempt.target, actual);
     // Retained Game Session state cannot show an Account revocation, so ask Account every time.
     leases.requireActiveOriginalNewLineage(original.lineage());
-    if (clock.millis() >= original.continuityExpiresAtMillis()) throw unavailable();
     requireBound(attempt, scope, joinRequestId, login, current);
     return new VerifiedAdmission(actual.identity(), original);
   }
@@ -342,10 +333,8 @@ public final class OrdinaryGameplayAdmissionOwner {
    */
   private void requireIssuerOpen(
       CanonicalPlayableTarget target,
-      CanonicalGameplayOriginalNewFinalAdmissionReadRepository.OrdinaryAdmissionRead actual,
-      long continuityExpiresAtMillis) {
-    long cutoff =
-        Math.min(Math.addExact(clock.millis(), ISSUER_READ_MILLIS), continuityExpiresAtMillis);
+      CanonicalGameplayOriginalNewFinalAdmissionReadRepository.OrdinaryAdmissionRead actual) {
+    long cutoff = Math.addExact(clock.millis(), ISSUER_READ_MILLIS);
     var open =
         owners
             .issuerBarrier(target)
@@ -626,6 +615,10 @@ public final class OrdinaryGameplayAdmissionOwner {
         CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result) {
       this.attempt = attempt;
       this.result = result;
+    }
+
+    public boolean admits(UUID transitionId) {
+      return result.transitionId().equals(transitionId);
     }
   }
 
