@@ -1,0 +1,175 @@
+package net.firedevops.firemud.accountservice.service.session;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.HashMap;
+import java.util.Map;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicy;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicy.Signals;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbusePolicySource;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Backend;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Buckets;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Transport;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseSubjectKeys.DigestKey;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+
+/** The playtest's own limits over counters in memory; the Redis scripts have their own tests. */
+final class AccountFirstWalkPlayerSignInLimitsTest {
+  private static final Clock CLOCK =
+      Clock.fixed(Instant.parse("2026-12-26T00:00:00Z"), ZoneOffset.UTC);
+  private static final String OWNER = "owner@example.test";
+  private static final String HOME = "203.0.113.7";
+  private static final String ELSEWHERE = "198.51.100.9";
+
+  private final DigestKey key = new DigestKey("sign-in-test", new byte[32]);
+  private final Counters counters = new Counters();
+  private final AccountPlayerSignInLimits limits = limits();
+  private int checks;
+
+  @AfterEach
+  void closeKey() {
+    key.close();
+  }
+
+  @Test
+  void repeatedWrongPasswordsStopThatAddressButNotTheOwner() {
+    for (int i = 0; i < 5; i++) wrong(ELSEWHERE, OWNER);
+
+    assertThat(right(ELSEWHERE, OWNER)).isEqualTo("AUTH_RETRY_LATER");
+    assertThat(checks).isEqualTo(5);
+    assertThat(right(ELSEWHERE, "other@example.test")).isEqualTo("signed in");
+    assertThat(right(HOME, OWNER)).isEqualTo("signed in");
+    wrong(HOME, OWNER);
+    assertThat(right(HOME, OWNER)).isEqualTo("signed in");
+  }
+
+  @Test
+  void tryingManyNamesStopsThatAddressOnly() {
+    for (int i = 0; i < 20; i++) wrong("2001:db8:1:2::" + (i + 1), "name" + i + "@example.test");
+
+    assertThat(right("2001:db8:1:2::ffff", OWNER)).isEqualTo("AUTH_RETRY_LATER");
+    assertThat(right("2001:db8:1:3::1", OWNER)).isEqualTo("signed in");
+  }
+
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(strings = {"127.0.0.1", "10.42.0.1"})
+  void clientsThatShareOneAddressAreLimitedByNameOnly(String shared) {
+    for (int i = 0; i < 25; i++) wrong(shared, "name" + i + "@example.test");
+    for (int i = 0; i < 5; i++) wrong(shared, "guessed@example.test");
+
+    assertThat(right(shared, "GUESSED@example.test ")).isEqualTo("AUTH_RETRY_LATER");
+    assertThat(right(shared, OWNER)).isEqualTo("signed in");
+    assertThat(right(HOME, "guessed@example.test")).isEqualTo("signed in");
+  }
+
+  @Test
+  void onlyAWrongPasswordCounts() {
+    for (int i = 0; i < 30; i++) {
+      assertThat(right(HOME, OWNER)).isEqualTo("signed in");
+      assertThat(refused(HOME, OWNER, "AUTH_ACCOUNT_LOCKED")).isEqualTo("AUTH_ACCOUNT_LOCKED");
+    }
+  }
+
+  @Test
+  void withoutWorkingCountersNobodySignsIn() {
+    counters.failuresRecorded = false;
+    assertThat(refused(HOME, OWNER, "AUTH_INVALID_CREDENTIALS"))
+        .isEqualTo("AUTH_ABUSE_CONTROL_UNAVAILABLE");
+    checks = 0;
+    counters.available = false;
+    assertThat(right(HOME, OWNER)).isEqualTo("AUTH_ABUSE_CONTROL_UNAVAILABLE");
+    assertThat(right(null, OWNER)).isEqualTo("AUTH_ABUSE_CONTROL_UNAVAILABLE");
+    assertThat(checks).isZero();
+  }
+
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(strings = {" ", "tab\tname@example.test"})
+  void aNameNoAccountCanHaveIsRefusedWithoutACheck(String name) {
+    assertThat(right(HOME, name)).isEqualTo("AUTH_INVALID_CREDENTIALS");
+    assertThat(checks).isZero();
+  }
+
+  private void wrong(String address, String name) {
+    assertThat(refused(address, name, "AUTH_INVALID_CREDENTIALS"))
+        .isEqualTo("AUTH_INVALID_CREDENTIALS");
+  }
+
+  private String refused(String address, String name, String code) {
+    return signIn(address, name, code);
+  }
+
+  private String right(String address, String name) {
+    return signIn(address, name, null);
+  }
+
+  private String signIn(String address, String name, String denial) {
+    var refusal =
+        catchThrowableOfType(
+            AuthenticationException.class,
+            () ->
+                limits.signIn(
+                    address,
+                    Transport.TCP_PROXY,
+                    name,
+                    () -> {
+                      checks++;
+                      if (denial != null) throw new AuthenticationException(denial, "Denied");
+                      return "signed in";
+                    }));
+    return refusal == null ? "signed in" : refusal.getCode();
+  }
+
+  private AccountPlayerSignInLimits limits() {
+    var beans = new StaticListableBeanFactory();
+    beans.addBean(
+        "attempts",
+        new AccountPlayerSignInLimits.Attempts(
+            service(AccountFirstWalkCredentialAbuse.PLAYERS),
+            service(AccountFirstWalkCredentialAbuse.SHARED_ENTRY)));
+    return new AccountPlayerSignInLimits(
+        beans.getBeanProvider(AccountPlayerSignInLimits.Attempts.class));
+  }
+
+  private AccountCredentialAbuseService service(AccountCredentialAbusePolicy policy) {
+    return new AccountCredentialAbuseService(
+        AccountCredentialAbusePolicySource.controlled(policy, key), counters, CLOCK);
+  }
+
+  private static final class Counters implements Backend {
+    private final Map<String, Long> counts = new HashMap<>();
+    private boolean available = true;
+    private boolean failuresRecorded = true;
+
+    @Override
+    public Signals admit(AccountCredentialAbusePolicy policy, Buckets buckets, Instant now) {
+      if (!available) return null;
+      return new Signals(
+          counts.getOrDefault(buckets.source().redisKey(), 0L),
+          counts.getOrDefault(buckets.candidate().redisKey(), 0L),
+          counts.merge(buckets.pressure(), 1L, Long::sum));
+    }
+
+    @Override
+    public boolean recordFailure(
+        AccountCredentialAbusePolicy policy, Buckets buckets, Instant now) {
+      if (!failuresRecorded) return false;
+      counts.merge(buckets.source().redisKey(), 1L, Long::sum);
+      counts.merge(buckets.candidate().redisKey(), 1L, Long::sum);
+      return true;
+    }
+  }
+}

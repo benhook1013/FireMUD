@@ -73,6 +73,7 @@ import net.firedevops.firemud.accountservice.repository.PasswordResetTokenReposi
 import net.firedevops.firemud.accountservice.repository.RetainedSubscriptionEvidenceRepository;
 import net.firedevops.firemud.accountservice.service.AccountGenerationProjection;
 import net.firedevops.firemud.accountservice.service.AccountPasswordResetDraftSourceChangeRepository;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider.AcknowledgementRequirements;
@@ -3112,6 +3113,7 @@ class AccountGameplayDelegationRedisIntegrationTest {
               commitService,
               recoveryOwner,
               database.manager(),
+              AccountPlayerSignInLimits.concurrencyOnly(),
               Clock.systemUTC());
 
       // Simulate a discarded delivery after full owner response production. Retain its exact bytes

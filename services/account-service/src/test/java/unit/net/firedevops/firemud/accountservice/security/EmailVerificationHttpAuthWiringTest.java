@@ -16,6 +16,7 @@ import java.util.Map;
 import net.firedevops.firemud.accountservice.controller.AuthController;
 import net.firedevops.firemud.accountservice.dto.VerifyEmailRequest;
 import net.firedevops.firemud.accountservice.service.AccountService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.common.GlobalExceptionHandler;
 import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
 import net.firedevops.firemud.common.config.CommonSecurityServletAutoConfiguration;
@@ -55,7 +56,8 @@ class EmailVerificationHttpAuthWiringTest {
               .containsExactly("POST");
           AccountService owner = mock(AccountService.class);
           var mvc =
-              MockMvcBuilders.standaloneSetup(new AuthController(owner))
+              MockMvcBuilders.standaloneSetup(
+                      new AuthController(owner, AccountPlayerSignInLimits.concurrencyOnly()))
                   .addInterceptors(context.getBean(HttpJwtAuthInterceptor.class))
                   .build();
 
@@ -83,7 +85,8 @@ class EmailVerificationHttpAuthWiringTest {
           VerifyEmailRequest invalid = new VerifyEmailRequest("invalid-token");
           doThrow(new IllegalArgumentException("Invalid token")).when(owner).verifyEmail(invalid);
           var mvc =
-              MockMvcBuilders.standaloneSetup(new AuthController(owner))
+              MockMvcBuilders.standaloneSetup(
+                      new AuthController(owner, AccountPlayerSignInLimits.concurrencyOnly()))
                   .setControllerAdvice(new GlobalExceptionHandler())
                   .addInterceptors(context.getBean(HttpJwtAuthInterceptor.class))
                   .build();
