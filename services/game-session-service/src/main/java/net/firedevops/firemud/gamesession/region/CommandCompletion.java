@@ -129,7 +129,7 @@ final class CommandCompletion {
   private static void deliver(
       DSLContext tx, List<Record> rows, Long tick, Collection<BrokenActor> broken) {
     var notices = new LinkedHashMap<Destination, TickNoticePayload.Builder>();
-    var included = new java.util.HashMap<Address, Long>();
+    var replies = new java.util.HashMap<Address, CommandNoticeEntry.Builder>();
     for (var r : rows) {
       var dest =
           new Destination(
@@ -140,18 +140,22 @@ final class CommandCompletion {
               r.get("session_id") == null ? "SERVICE" : "CONNECTION",
               r.get("session_id") == null ? text(r, "source_kind") : text(r, "connection_server"));
       var entry =
-          CommandNoticeEntry.newBuilder()
+          notices
+              .computeIfAbsent(dest, ignored -> TickNoticePayload.newBuilder())
+              .addEntriesBuilder()
               .setCommandId(text(r, "command_id"))
               .setState(text(r, "outcome"));
-      if (r.get("session_id") != null) entry.setHolder(address(r).holder());
+      if (r.get("session_id") != null) {
+        var holder = address(r);
+        entry.setHolder(holder.holder());
+        replies.putIfAbsent(holder, entry);
+      }
       if (r.get("reason") != null) entry.setReason(text(r, "reason"));
       if (r.get("version") != null) entry.setResultVersion(number(r, "version"));
       if (r.get("room") != null) entry.setRoomInstanceId(number(r, "room"));
       if (number(r, "broken") > 0) {
         entry.setBrokenPath(number(r, "broken"));
-        included.merge(address(r), number(r, "broken"), Math::max);
       }
-      notices.computeIfAbsent(dest, ignored -> TickNoticePayload.newBuilder()).addEntries(entry);
     }
     // A transfer can leave all the command replies addressed to the old holder.
     // The current holder still needs the durable path watermark, even on an empty queue.
@@ -168,7 +172,11 @@ final class CommandCompletion {
               json(broken))) {
         var holder = address(current);
         long watermark = number(current, "broken_path");
-        if (included.getOrDefault(holder, 0L) >= watermark) continue;
+        var reply = replies.get(holder);
+        if (reply != null) {
+          reply.setBrokenPath(Math.max(reply.getBrokenPath(), watermark));
+          continue;
+        }
         var dest =
             new Destination(
                 text(current, "tenant_id"),
