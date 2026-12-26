@@ -814,6 +814,50 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
   }
 
   @Test
+  void twoPodsStartingTogetherInstallOneInitialPolicy() throws Exception {
+    Context c = context(false);
+    var repository = new AccountRecentReauthenticationPolicyRepository(c.dsl);
+    var installed = new CountDownLatch(1);
+    var commit = new CountDownLatch(1);
+    var firstPid = new AtomicInteger();
+    var secondPid = new AtomicInteger();
+    var secondEntered = new CountDownLatch(1);
+    var executor = Executors.newFixedThreadPool(2);
+    try {
+      var first =
+          executor.submit(() ->
+              c.tx(() -> {
+                firstPid.set(c.pid());
+                repository.installInitialForGameCreation();
+                installed.countDown();
+                awaitLatch(commit);
+                return null;
+              }));
+      assertThat(installed.await(5, TimeUnit.SECONDS)).isTrue();
+      var second =
+          executor.submit(() ->
+              c.tx(() -> {
+                secondPid.set(c.pid());
+                secondEntered.countDown();
+                repository.installInitialForGameCreation();
+                return null;
+              }));
+      awaitLatch(secondEntered);
+      awaitBlocked(c, secondPid.get(), firstPid.get());
+      commit.countDown();
+      first.get(10, TimeUnit.SECONDS);
+      second.get(10, TimeUnit.SECONDS);
+    } finally {
+      commit.countDown();
+      executor.shutdownNow();
+    }
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_policy_current"))
+        .isEqualTo(2L);
+    assertThat(c.count("SELECT count(*) FROM account_recent_reauthentication_policy_values"))
+        .isEqualTo(2L);
+  }
+
+  @Test
   void currentPolicyPointerWriterUsesOnlyItsExactSourceLock() throws Exception {
     Context c = context();
     String platformKey = "RECENT_REAUTH_POLICY:SELF_SERVICE_GAME_CREATION/PLATFORM";
@@ -2042,7 +2086,7 @@ class AccountRecentReauthenticationPostgresIntegrationTest {
       }
       Thread.onSpinWait();
     }
-    throw new IllegalStateException("Concurrent consume did not wait on the exact evidence row");
+    throw new IllegalStateException("The second transaction did not wait for the first");
   }
 
   private Context context() {

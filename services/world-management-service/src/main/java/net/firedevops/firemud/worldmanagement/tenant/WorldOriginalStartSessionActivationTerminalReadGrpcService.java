@@ -14,7 +14,7 @@ import net.firedevops.firemud.worldmanagement.v1.ReadOriginalStartSessionActivat
 import net.firedevops.firemud.worldmanagement.v1.ReadOriginalStartSessionActivationTerminalEvidenceResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldOriginalStartSessionActivationTerminalReadServiceGrpc;
 import org.jooq.exception.DataAccessException;
-import org.springframework.dao.TransientDataAccessException;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Standalone authenticated World terminal-read adapter; intentionally not runtime-registered. */
@@ -83,11 +83,19 @@ public final class WorldOriginalStartSessionActivationTerminalReadGrpcService
     WorldOriginalStartSessionActivationTerminalEvidence terminal;
     try {
       terminal = operation.apply(input.protectionEvidence());
-    } catch (TransientDataAccessException unavailable) {
+    } catch (CannotCreateTransactionException unavailable) {
       fail(observer, Status.UNAVAILABLE, "World activation terminal storage is unavailable");
       return;
-    } catch (DataAccessException failure) {
-      fail(observer, Status.INTERNAL, "World activation terminal storage failed");
+    } catch (DataAccessException | org.springframework.dao.DataAccessException failure) {
+      Status.Code code = WorldPreparationStorageFailureStatus.from(failure);
+      // Account repeats this call only when World is unavailable, also after a rolled-back race.
+      Status status = Status.fromCode(code == Status.Code.ABORTED ? Status.Code.UNAVAILABLE : code);
+      fail(
+          observer,
+          status,
+          status.getCode() == Status.Code.UNAVAILABLE
+              ? "World activation terminal storage is unavailable"
+              : "World activation terminal storage failed");
       return;
     } catch (WorldCanonicalInstanceActivationService.ActivationDeniedException current) {
       fail(observer, Status.FAILED_PRECONDITION, "World activation may still finish");

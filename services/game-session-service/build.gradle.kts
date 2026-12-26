@@ -227,6 +227,8 @@ dependencies {
     testImplementation(libs.grpc.inprocess)
     testImplementation(testFixtures(project(":common-platform-core")))
     testImplementation(testFixtures(project(":game-session-service")))
+    testImplementation(testFixtures(project(":common-test-support")))
+    testImplementation(libs.bouncycastle.pkix)
     testImplementation(project(":game-logic-service"))
 }
 

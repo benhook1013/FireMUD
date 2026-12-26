@@ -33,6 +33,10 @@ The current effective communication result is also exposed for operator/debug in
 | `FIREMUD_SERVICES_AUTOMATION_SCRIPTING_SERVICE` | gRPC endpoint for the Automation & Scripting Service | *(none)* |
 | `FIREMUD_SERVICES_SOCIAL_GROUPS_SERVICE` | gRPC endpoint for the Social & Groups Service | *(none)* |
 
+## Ordinary First Walk
+
+The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) starts Game Logic's private publication listener. It needs no extra settings.
+
 ## Proto Files
 
 gRPC service definitions can be found in [`protos/game-logic/v1`](../../../../protos/game-logic/v1). Rebuild the generated code with `./gradlew generateProto` after making changes.

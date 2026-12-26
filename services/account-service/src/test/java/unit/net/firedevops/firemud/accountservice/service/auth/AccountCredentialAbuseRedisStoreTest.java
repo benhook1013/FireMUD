@@ -423,6 +423,27 @@ class AccountCredentialAbuseRedisStoreTest {
   }
 
   @Test
+  void firstConnectionUsesTheSameDecisionBudgetAsTheCommandsAfterIt() {
+    var fixture = new AsyncFixture();
+    var waits = new java.util.ArrayList<Long>();
+    fixture.completion =
+        (command, evaluation, reply, timeout, unit) -> {
+          waits.add(timeout);
+          return reply;
+        };
+    var store =
+        new AccountCredentialAbuseRedisStore(
+            null,
+            fixture.nanos::get,
+            () -> {
+              fixture.nanos.set(Duration.ofMillis(1500).toNanos());
+              return CompletableFuture.completedFuture(fixture.connection);
+            });
+    assertThat(store.admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
+    assertThat(waits).hasSize(6).containsOnly(Duration.ofMillis(500).toNanos());
+  }
+
+  @Test
   void laterRedisWaitUsesOnlyTheRemainingDecisionBudget() {
     var fixture = new AsyncFixture();
     var waits = new java.util.ArrayList<Long>();

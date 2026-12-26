@@ -90,7 +90,9 @@ public class GrpcChannelFactory {
       }
     } else {
       sslBuilder.trustManager(new File(properties.getCaCert()));
-      if (properties.getCertChain() != null
+      if (properties.getKeys() != null) {
+        sslBuilder.keyManager(properties.getKeys());
+      } else if (properties.getCertChain() != null
           && !properties.getCertChain().isBlank()
           && properties.getPrivateKey() != null
           && !properties.getPrivateKey().isBlank()) {

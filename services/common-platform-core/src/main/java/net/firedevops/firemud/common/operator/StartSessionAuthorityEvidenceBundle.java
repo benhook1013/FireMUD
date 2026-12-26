@@ -429,9 +429,12 @@ public final class StartSessionAuthorityEvidenceBundle {
         cutoff,
         Set.of("accountAuthorityGeneration", "outboxStreamKey", "outboxSequence"),
         "accountSecurityCutoff");
-    positiveNumber(cutoff.get("accountAuthorityGeneration"), "accountAuthorityGeneration");
+    // Account copies this cutoff from its source event, where counters are decimal text.
+    positiveDecimal(
+        string(cutoff.get("accountAuthorityGeneration"), "accountAuthorityGeneration"),
+        "accountAuthorityGeneration");
     boundedText(cutoff.get("outboxStreamKey"), "outboxStreamKey", 256);
-    positiveNumber(cutoff.get("outboxSequence"), "outboxSequence");
+    positiveDecimal(string(cutoff.get("outboxSequence"), "outboxSequence"), "outboxSequence");
   }
 
   private static void validateTenantBillingCutoffs(Map<String, Object> cutoffs) {

@@ -21,6 +21,7 @@ import net.firedevops.firemud.gamedesign.draft.GameDesignDraftTerminalOutcomeRep
 import net.firedevops.firemud.gamedesign.draft.GameDesignReviewedBaseRepository;
 import net.firedevops.firemud.gamedesign.draft.GameDesignWorldSourceCommitService;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
+import net.firedevops.firemud.gamedesign.publication.TemplateReferenceRepository;
 import net.firedevops.firemud.gamedesign.service.FrozenAssetExportCandidate;
 import org.jooq.DSLContext;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -114,6 +115,7 @@ public final class OrdinaryDevGdsReviewedDraftRegistration {
                   sources,
                   transactions,
                   NAMESPACE),
+              new TemplateReferenceRepository(dsl),
               OrdinaryDevPublicationFactory.create(
                   clients, dsl, transactions, worldEndpoint, publication, requiredTls),
               transactions);

@@ -26,6 +26,7 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.FileBackedGrpcMtlsPolicy;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
+import net.firedevops.firemud.common.security.OrdinaryDevPrivateListener;
 import org.jooq.DSLContext;
 import org.springframework.transaction.PlatformTransactionManager;
 
@@ -71,7 +72,7 @@ final class AccountDevHumanIssuerManualFactory {
     }
     var authority = new AccountControlUiAuthority(sources, accounts, upstream, restrictions, dsl);
     var actors =
-        new AccountControlUiActorService(
+        AccountControlUiActorService.beforeSignerPublication(
             operations, authority, signers, registry, jwks, fences, transactions, clock);
     var issuer =
         new AccountControlUiIssuanceService(
@@ -156,12 +157,9 @@ final class AccountDevHumanIssuerManualFactory {
       throws SSLException {
     OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
         enabled, namespace, privateAddress);
-    OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
-        enabled, namespace, initialDraftEndpoint);
-    OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
-        enabled, namespace, deliveryEndpoint);
-    OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
-        enabled, namespace, reviewedDraftEndpoint);
+    OrdinaryDevPrivateListener.requireOwnerEndpoint("game-design-service", initialDraftEndpoint);
+    OrdinaryDevPrivateListener.requireOwnerEndpoint("game-design-service", deliveryEndpoint);
+    OrdinaryDevPrivateListener.requireOwnerEndpoint("game-design-service", reviewedDraftEndpoint);
     Objects.requireNonNull(reconciliation);
     AccountHostedTermsService terms = Objects.requireNonNull(creatorTerms).hostedTerms();
     var mtls =

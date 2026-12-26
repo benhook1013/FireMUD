@@ -14,6 +14,8 @@ import net.firedevops.firemud.account.v1.SettleFirstWalkLaunchResponse;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
 import net.firedevops.firemud.common.authoring.DevOperatorAction.Kind;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Turns a creator's current LAUNCH_FIRST_WALK hold into the one StartSession authorization for Game
@@ -22,6 +24,9 @@ import net.firedevops.firemud.common.authoring.DevOperatorCustody;
  */
 final class AccountFirstWalkLaunchAuthorizationGrpcService
     extends FirstWalkLaunchAuthorizationServiceGrpc.FirstWalkLaunchAuthorizationServiceImplBase {
+  private static final Logger LOG =
+      LoggerFactory.getLogger(AccountFirstWalkLaunchAuthorizationGrpcService.class);
+
   private final AccountDevOperatorAuthority custody;
   private final AccountStartSessionOperatorAuthorizationService startSession;
   private final AccountHostedTermsService terms;
@@ -59,6 +64,7 @@ final class AccountFirstWalkLaunchAuthorizationGrpcService
                   ByteString.copyFrom(issued.originalAccountPostAuthorizationTuple()))
               .build();
     } catch (RuntimeException refused) {
+      LOG.warn("First-walk launch {} was refused", operation, refused);
       unavailable(observer);
       return;
     }
@@ -84,6 +90,7 @@ final class AccountFirstWalkLaunchAuthorizationGrpcService
               .setReceiptDigest(settled.receiptDigest())
               .build();
     } catch (RuntimeException refused) {
+      LOG.warn("First-walk launch {} was refused", operation, refused);
       unavailable(observer);
       return;
     }
