@@ -99,6 +99,17 @@ class RegionalAudienceTest {
   }
 
   @Test
+  void roomSpeechUsesOnlyTheSealedListenersStillPresentAtFinish() {
+    var gone = actor(UUID.randomUUID().toString(), "Ash", 101);
+    var newcomer = actor(UUID.randomUUID().toString(), "Ash", 101);
+    var listeners = List.of(ASH, BRYN, newcomer);
+    var say = speech(Kind.SAY, ASH.getCharacterId(), gone.getCharacterId());
+    assertThat(observers(listeners, listeners, say)).containsOnlyKeys(ASH.getCharacterId());
+    var privateLine = speech(Kind.TELL, gone.getCharacterId());
+    assertThat(observers(listeners, listeners, privateLine)).isEmpty();
+  }
+
+  @Test
   void privateLinesNeverReachBystandersOrAReplacementListener() {
     var witness = actor(UUID.randomUUID().toString(), "Bryn", 101);
     var here = List.of(ASH, BRYN, witness);

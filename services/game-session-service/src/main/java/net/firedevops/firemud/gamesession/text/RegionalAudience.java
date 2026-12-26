@@ -52,19 +52,21 @@ public final class RegionalAudience {
     var action = move.getAction();
     var kind = action.getKind();
     if (kind != Kind.SAY && kind != Kind.WHISPER && kind != Kind.TELL) return Map.of();
+    var sealed = new HashSet<>(plan.getSpeech().getListenersList());
+    if (sealed.size() != plan.getSpeech().getListenersCount()
+        || sealed.size() > 99
+        || (kind != Kind.SAY && sealed.size() != 1)) return Map.of();
     var result = new HashMap<String, RegionalLine>();
     for (var listener : before) {
       if (listener.getCharacterId().equals(move.getPlayer().getCharacterId())) continue;
       if (kind != Kind.TELL && listener.getRoomInstanceId() != move.getPlace().getRoomInstanceId())
         continue;
       if (kind != Kind.SAY && !listener.getName().equalsIgnoreCase(action.getTarget())) continue;
-      result.put(listener.getCharacterId(), line);
+      // A person joining or disconnecting after seal cannot add a recipient or silence the
+      // remaining room. A private name must still resolve to the one sealed character.
+      if (sealed.contains(listener.getCharacterId())) result.put(listener.getCharacterId(), line);
+      else if (kind != Kind.SAY) return Map.of();
     }
-    var speech = plan.getSpeech();
-    if (result.size() > 99
-        || (kind != Kind.SAY && result.size() != 1)
-        || result.size() != speech.getListenersCount()
-        || !result.keySet().equals(new HashSet<>(speech.getListenersList()))) return Map.of();
     return result;
   }
 
