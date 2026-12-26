@@ -11,6 +11,7 @@ from base64 import b64decode
 
 import first_walk_layout as layout
 from first_walk_cluster import wait_until
+from first_walk_migration import create_command_operator
 from first_walk_proof import still_there
 from first_walk_registration import installed_scripts
 from first_walk_release import applied_migrations, conflicts, image_migrations, pending
@@ -80,6 +81,7 @@ def update(tool, release):
         tool.apply_objects(objects, force=True)  # Also over a setting that somebody changed by hand.
         tool.cluster.start(*layout.BACKING)
         tool.start_services()
+        create_command_operator(tool.cluster)
         tool.open_browser()
         tool.ensure_registered()
         tool.out("update: logging both players in, without moving them")

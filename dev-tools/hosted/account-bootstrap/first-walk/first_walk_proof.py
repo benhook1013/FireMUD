@@ -207,10 +207,10 @@ def still_there(cluster, keys, answering, *, out=print, telnet=telnet_player, tr
                 break
             except (RuntimeError, OSError) as failure:
                 out(f"The {person} could not play yet: {failure}")
-                # The stopped Game Session's hold on the region ends by itself, and PLAY is refused until then.
+                # Had Game Session been cut off, its hold on the region would end by itself within a minute.
                 if not left:
                     raise
-                sleep(_REGION_LEASE_SECONDS / 2)
+                sleep(30)
 
 
 def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_player, browser=browser_player,
