@@ -26,6 +26,7 @@ import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitleme
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient;
 import net.firedevops.firemud.gamesession.config.CanonicalGameplayAdmissionDecisionReadConfiguration;
+import net.firedevops.firemud.gamesession.region.RegionRoster;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerCurrentness.Current;
 import net.firedevops.firemud.gamesession.security.CanonicalGameplayOriginalNewCapacityExecutionReadWorkloadGuard;
@@ -144,6 +145,7 @@ class OrdinaryFirstWalkPlayConfiguration {
       DSLContext dsl,
       RuntimeIdentity runtime,
       RegionalLeaseOwner scheduler,
+      RegionRoster roster,
       OrdinaryFirstWalkPlayerSources players,
       AccountPlayerAdmissionEntitlementClient entitlements,
       AccountGameplayAdmissionLeaseClient leases,
@@ -163,6 +165,7 @@ class OrdinaryFirstWalkPlayConfiguration {
         firstWalkCoordinationRedis.uri(),
         runtime,
         scheduler,
+        roster,
         REGION_LEASE,
         new OrdinaryFirstWalkAdmission.AccountSources(entitlements, leases, capacity, jwks),
         new OrdinaryFirstWalkAdmission.WorldSources(

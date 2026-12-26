@@ -52,6 +52,7 @@ public final class RegionConnections implements RegionSessions {
   public HolderEvidence probe(Address address) {
     var player = live.get(address);
     if (player != null && player.served()) return HolderEvidence.SERVED;
+    if (player != null && player.stopped()) return HolderEvidence.GONE;
     return missing.apply(address);
   }
 
@@ -67,7 +68,7 @@ public final class RegionConnections implements RegionSessions {
         if (player != null && player.served()) {
           if (!player.result(result)) confirmed = false;
         } else {
-          var status = missing.apply(address);
+          var status = probe(address);
           if (status != HolderEvidence.GONE
               && status != HolderEvidence.REPLACED
               && status != HolderEvidence.CRASHED) confirmed = false;

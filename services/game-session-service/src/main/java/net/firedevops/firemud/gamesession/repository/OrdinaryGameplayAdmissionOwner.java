@@ -120,6 +120,7 @@ public final class OrdinaryGameplayAdmissionOwner {
       CanonicalGameplayAdmissionDecision decision,
       CanonicalInitialPlayerLocationRequest placement,
       CanonicalGameplayRegionLeaseOwner.Installation regionInstallation,
+      long observedRoom,
       Supplier<TenantCapacityAdmission.Request> capacityRequest) {}
 
   public Attempt begin(CurrentJoin join) {
@@ -692,6 +693,18 @@ public final class OrdinaryGameplayAdmissionOwner {
     AdmittedSessions.Binding binding() {
       var decision = attempt.prepared.decision();
       return new AdmittedSessions.Binding(decision.candidate(), decision.bindingGeneration());
+    }
+
+    long observedRoom() {
+      return attempt.prepared.observedRoom();
+    }
+
+    UUID realmId() {
+      return attempt.target.realmId();
+    }
+
+    UUID requestId() {
+      return attempt.requestId();
     }
 
     OriginalNewLineage lineage() {

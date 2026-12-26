@@ -18,17 +18,21 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
+import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.ContextClaims;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
+import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.region.RegionPlayerCommands;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
+import net.firedevops.firemud.gamesession.repository.RegionalPlay;
 import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextService;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCredentialPresentation;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
@@ -67,6 +71,31 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
   private final ObjectProvider<AdmittedSessions> admissions;
   private boolean shuttingDown;
   private volatile boolean running;
+  private RegionalPlay regional;
+
+  @Autowired(required = false)
+  void regionalPlay(RegionalPlay owner) {
+    regional = owner;
+  }
+
+  boolean receiveRegional(
+      WebSocketSession socket,
+      TextCommand command,
+      String locale,
+      RegionPlayerCommands.Answer output) {
+    if (regional == null) return false;
+    var connection = require(socket);
+    var player = connection.player;
+    if (player == null) return false;
+    return player.receive(
+        command,
+        locale,
+        result -> {
+          synchronized (socket) {
+            return connection.player == player && player.served() && output.write(result);
+          }
+        });
+  }
 
   /** Without a durable teardown owner, a LOGOUT of an ordinary admission stays refused. */
   AuthenticatedDirectTextSessions() {
@@ -214,6 +243,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
     OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
     private AdmittedSessions.Session served;
+    private volatile RegionPlayerCommands player;
+    private volatile EndReason endReason = EndReason.DISCONNECTED;
     String ordinaryPlaySelector;
 
     private Connection(
@@ -264,6 +295,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         // Reauthentication cannot discard an admitted binding without its termination owner.
         if (admittedFixture != null) throw new GameplayReloginUnavailableException();
         requireNoUnresolvedFixtureAttempt();
+        if (player != null) throw new GameplayReloginUnavailableException();
         if (ordinaryAttempt != null || admittedOrdinary != null) {
           if (!command.isHeldByCurrentThread()
               || ordinary == null
@@ -455,13 +487,29 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
      */
     void serve(OrdinaryGameplayAdmissionOwner.Admitted admitted) {
       var owner = admissions == null ? null : admissions.getIfAvailable();
-      if (owner != null) {
+      if (regional != null && owner == null) throw unavailable();
+      if (owner != null && served == null) {
         served =
             owner.serve(
                 admitted,
-                reason -> AuthenticatedDirectTextSessions.this.close(socket, ADMISSION_ENDED));
+                reason -> {
+                  endReason =
+                      switch (reason) {
+                        case ENDED_BY_ACCOUNT -> EndReason.ENDED_BY_ACCOUNT;
+                        case UNCONFIRMED -> EndReason.UNCONFIRMED;
+                        case CONTINUITY_OVER -> EndReason.CONTINUITY_OVER;
+                        case NOT_SERVED -> throw unavailable();
+                      };
+                  AuthenticatedDirectTextSessions.this.close(socket, ADMISSION_ENDED);
+                });
       }
+      if (regional != null && player == null) player = regional.open(admitted, this::isCurrent);
       admittedOrdinary = admitted;
+    }
+
+    String walkingPace() {
+      var currentPlayer = player;
+      return currentPlayer == null ? "" : ". " + currentPlayer.pace();
     }
 
     private void stopServing() {
@@ -475,12 +523,17 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
      */
     boolean endOrdinaryAdmission() {
       if (!command.isHeldByCurrentThread()) throw unavailable();
-      var owner = teardown();
-      var transition = possiblyAdmittedTransition();
-      if (owner == null
-          || transition.isEmpty()
-          || owner.end(transition.orElseThrow()) == AdmittedGameplayTeardown.Outcome.NOT_ADMITTED)
-        return false;
+      if (player != null) {
+        regional.end(player.address(), EndReason.LOGOUT);
+        player = null;
+      } else {
+        var owner = teardown();
+        var transition = possiblyAdmittedTransition();
+        if (owner == null
+            || transition.isEmpty()
+            || owner.end(transition.orElseThrow()) == AdmittedGameplayTeardown.Outcome.NOT_ADMITTED)
+          return false;
+      }
       stopServing();
       ordinaryAttempt = null;
       admittedOrdinary = null;
@@ -579,6 +632,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       var presentation = credentials;
       if (presentation != null) presentation.close();
       Optional<UUID> admitted = Optional.empty();
+      RegionPlayerCommands endingPlayer = null;
       try {
         drainPredecessor();
         lifetime.writeLock().lock();
@@ -591,7 +645,9 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           admittedFixture = null;
           // Closing revokes this connection's authority at once. The durable owner then ends the
           // committed admission; an unresolved attempt stays with its own recovery.
-          admitted = possiblyAdmittedTransition();
+          endingPlayer = player;
+          player = null;
+          if (endingPlayer == null) admitted = possiblyAdmittedTransition();
           stopServing();
           joinedOrdinary = null;
           admittedOrdinary = null;
@@ -609,7 +665,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         }
       } finally {
         try {
-          admitted.ifPresent(AuthenticatedDirectTextSessions.this::endClosedAdmission);
+          if (endingPlayer != null) regional.end(endingPlayer.address(), endReason);
+          else admitted.ifPresent(AuthenticatedDirectTextSessions.this::endClosedAdmission);
         } finally {
           drained.countDown();
         }

@@ -218,6 +218,7 @@ final class OrdinaryDevProvisionalAdmissionOwner {
         decision,
         placement,
         installation,
+        region.observation().getObservedRuntimeRoomKey(),
         () -> capacityRequest(attempt, join, login, current, decision));
   }
 

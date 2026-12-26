@@ -13,11 +13,13 @@ import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitleme
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient;
 import net.firedevops.firemud.gamesession.client.CanonicalPreseededActorRuntimeReferenceClient;
+import net.firedevops.firemud.gamesession.region.RegionRoster;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionBindingBridgeRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRosterSelectionService;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
 import net.firedevops.firemud.gamesession.service.CanonicalPublishedPlayerRouteReadService;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import org.jooq.DSLContext;
 
 /**
@@ -60,6 +62,7 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
       RedisURI coordinationUri,
       RuntimeIdentity runtime,
       RegionalLeaseOwner scheduler,
+      RegionRoster roster,
       Duration regionLeaseTtl,
       AccountSources account,
       WorldSources world,
@@ -130,7 +133,17 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
                 dsl, redis, tags, namespace, clock),
             clock,
             SESSION_MILLIS,
-            (installation, target) -> custody.admitted(installation));
+            (installation, target) -> {
+              custody.admitted(installation);
+              var source = installation.source;
+              roster.assigned(
+                  CommandRegion.newBuilder()
+                      .setTenantId(source.tenantId().toString())
+                      .setGameInstanceId(source.gameInstanceId().toString())
+                      .setRegionId(source.regionId().toString())
+                      .build(),
+                  installation.status.regionEpoch());
+            });
   }
 
   /**

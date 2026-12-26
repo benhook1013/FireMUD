@@ -450,14 +450,20 @@ public final class AuthenticatedDirectTextCommandReceiver {
         if (connection.admittedOrdinary != null) {
           owner.requireAdmitted(
               connection.admittedOrdinary, joined.scope(), joined.joinRequestId(), login, current);
-          return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
+          return success(
+              "Now playing "
+                  + joined.scope().publicTarget().realmDisplayName()
+                  + connection.walkingPace());
         }
         var recovered =
             owner.recoverAdmitted(pending, joined.scope(), joined.joinRequestId(), login, current);
         if (recovered.isPresent()) {
           if (!current.getAsBoolean()) throw new IllegalStateException();
           connection.serve(recovered.orElseThrow());
-          return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
+          return success(
+              "Now playing "
+                  + joined.scope().publicTarget().realmDisplayName()
+                  + connection.walkingPace());
         }
       }
       if (required(selections)
@@ -483,7 +489,10 @@ public final class AuthenticatedDirectTextCommandReceiver {
                   });
       if (!current.getAsBoolean()) throw new IllegalStateException();
       connection.serve(admitted);
-      return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
+      return success(
+          "Now playing "
+              + joined.scope().publicTarget().realmDisplayName()
+              + connection.walkingPace());
     });
   }
 

@@ -103,12 +103,16 @@ public final class RegionPlayerCommands {
     room = binding.room();
   }
 
-  Address address() {
+  public Address address() {
     return binding.address();
   }
 
-  boolean served() {
+  public boolean served() {
     return !stopped && served.getAsBoolean();
+  }
+
+  boolean stopped() {
+    return stopped;
   }
 
   boolean serves(ForwardedCommand command) {
@@ -126,6 +130,10 @@ public final class RegionPlayerCommands {
 
   /** The ordinary parser has already canonicalized direction aliases. */
   public boolean receive(TextCommand command, Answer reply) {
+    return receive(command, "", reply);
+  }
+
+  public boolean receive(TextCommand command, String locale, Answer reply) {
     if (!served()) return false;
     synchronized (this) {
       if (stopped) return false;
@@ -145,7 +153,7 @@ public final class RegionPlayerCommands {
             return immediate(reply, failure("INVALID_ARGUMENT", "Usage: LOOK"));
           if (reads.size() >= MAX_OUTSTANDING)
             return immediate(reply, failure("BUSY", "Too many room requests."));
-          var read = new Read(reply);
+          var read = new Read(reply, locale);
           reads.add(read);
           read.wake();
           workers.schedule(read::expire, 2, TimeUnit.SECONDS);
@@ -336,13 +344,15 @@ public final class RegionPlayerCommands {
 
   private final class Read implements Runnable {
     private final Answer reply;
+    private final String locale;
     private final Deadline deadline = Deadline.after(2, TimeUnit.SECONDS);
     private final RegionPlayerLook.Target target;
     private boolean running;
     private boolean dirty;
 
-    Read(Answer reply) {
+    Read(Answer reply, String locale) {
       this.reply = reply;
+      this.locale = locale == null ? "" : locale;
       target =
           new RegionPlayerLook.Target(
               binding.player(),
@@ -377,7 +387,8 @@ public final class RegionPlayerCommands {
       }
       TextCommandInterpretationResult response;
       try {
-        var result = look.attempt(target, hint, "", deadline, RegionPlayerCommands.this::served);
+        var result =
+            look.attempt(target, hint, locale, deadline, RegionPlayerCommands.this::served);
         synchronized (RegionPlayerCommands.this) {
           if (result == RegionPlayerLook.Pending.WAIT) {
             running = false;
