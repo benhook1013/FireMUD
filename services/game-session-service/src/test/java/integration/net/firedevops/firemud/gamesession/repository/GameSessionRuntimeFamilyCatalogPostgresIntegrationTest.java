@@ -98,12 +98,36 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
+  void loginCleanupUpgradeStartsANewHoldForExistingReceiptsAndKeepsReservationFences() {
+    try (Fixture f = fixture("1092")) {
+      UUID request = UUID.randomUUID();
+      UUID caller = UUID.randomUUID();
+      String journal = "game_session_initial_gameplay_login_journal";
+      f.dsl.execute("INSERT INTO " + journal + " (request_id, caller_context_id, expected_attempt_fence)"
+          + " VALUES (?, ?, 1), (gen_random_uuid(), gen_random_uuid(), 1)", request, caller);
+      f.dsl.execute("UPDATE " + journal + " SET abandoned=true, abandoned_at=now()-interval '60 days',"
+          + " retirement_request_bytes='x', disposal_operation_id=gen_random_uuid(),"
+          + " disposal_disposition='RETIRED',disposal_proof_kind='PHYSICAL_TOKEN_DENIAL'"
+          + " WHERE request_id=?", request);
+      migration(f.source, f.schema, f.history, "1093").migrate();
+      assertThat(f.count("game_session_login_attempt_fence")).isZero();
+      assertThat(f.dsl.fetchSingle("SELECT count(*) FROM " + journal
+          + " WHERE finished_at IS NULL").get(0, Long.class)).isOne();
+      assertThat(f.dsl.fetchSingle("SELECT deleted_count FROM gs_sweep_finished_logins(NULL,NULL)")
+          .get(0, Long.class)).isZero();
+      assertThatThrownBy(() -> f.dsl.execute("DELETE FROM " + journal + " WHERE request_id=?",request))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class);
+      assertThat(f.count(journal)).isEqualTo(2);
+    }
+  }
+
+  @Test
   void currentCombinedChainSealsEveryEmptyTableActualRenamesComponentsAndExplicitBlockingGaps() {
     try (Fixture f = fixture(null)) {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(30);
+      assertThat(catalog.catalogEpoch()).isEqualTo(31);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -235,7 +259,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1078",
               "catalog-installation:1090",
               "catalog-installation:1091",
-              "catalog-installation:1092")
+              "catalog-installation:1092",
+              "catalog-installation:1093")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -266,7 +291,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1078:")
                   || identity.contains(":1090:")
                   || identity.contains(":1091:")
-                  || identity.contains(":1092:"));
+                  || identity.contains(":1092:")
+                  || identity.contains(":1093:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -386,7 +412,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                 + " game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(30);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(31);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -545,7 +571,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1078",
               "1090",
               "1091",
-              "1092")) {
+              "1092",
+              "1093")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -590,7 +617,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(30);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(31);
     }
   }
 
