@@ -230,7 +230,7 @@ Release dependency-notice automation is a separate concern from repository scrip
 
 ---
 
-Runtime image builds and smoke proof retain their source commit and attempt identity. The branch promotion job serializes mutable-tag updates for each branch and verifies its live head inside the promotion queue.
+Runtime image builds and smoke proof retain their source commit and attempt identity. The branch promotion job serializes tag updates and reads the live branch head inside the promotion queue. Only a run whose commit is still the head moves the branch tags. If the branch has moved on, a commit still in its history publishes its smoke-tested images under its own SHA tags and leaves the branch tags to a newer run; a commit outside that history publishes nothing.
 
 ## PR Preview Environments
 

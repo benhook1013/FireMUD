@@ -1485,6 +1485,16 @@ PY
 cat > "$fixture_dir/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+moved_sha='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+if [[ "$*" == "api repos/benhook1013/FireMUD/compare/$HEAD_SHA...$moved_sha --jq .status" ]]; then
+  case "$RUNTIME_HEAD_MODE" in
+    rewritten) echo diverged ;;
+    behind) echo behind ;;
+    compare-failure) exit 1 ;;
+    *) echo ahead ;;
+  esac
+  exit 0
+fi
 [[ "$*" == "api repos/benhook1013/FireMUD/git/ref/heads/$HEAD_BRANCH --jq .object.sha" ]] || exit 2
 current_sha="$HEAD_SHA"
 prior_reads="$(wc -l < "$RUNTIME_HEAD_READ_LOG")"
@@ -1496,9 +1506,10 @@ if [[ "$RUNTIME_HEAD_MODE" == advance && "$prior_reads" -ge 1 ]] ||
   if [[ "$RUNTIME_TARGET_MODE" == alias-different ]]; then
     grep -Fxq "ghcr.io/benhook1013/account-service:$alias_name" "$RUNTIME_INSPECT_LOG"
   fi
-  current_sha='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
-  : > "$RUNTIME_HEAD_MOVED_MARKER"
+  current_sha="$moved_sha"
 fi
+case "$RUNTIME_HEAD_MODE" in superseded|rewritten|behind|compare-failure) current_sha="$moved_sha" ;; esac
+[[ "$current_sha" == "$HEAD_SHA" ]] || : > "$RUNTIME_HEAD_MOVED_MARKER"
 printf '%s\n' "$current_sha" >> "$RUNTIME_HEAD_READ_LOG"
 printf '%s\n' "$current_sha"
 EOF
@@ -1713,7 +1724,6 @@ if Path(writes).read_text().splitlines() != expected:
 PY_ALIASES
 }
 expected_account='ghcr.io/benhook1013/account-service'
-expected_create='buildx imagetools create --prefer-index=false --tag'
 
 # A manifest 404 with no positive package read must leave immutable tags untouched.
 rm -f "$fixture_dir/runtime-registry-marker"
@@ -1770,49 +1780,54 @@ if grep -Fq ':candidate-' "$fixture_dir/runtime-registry-marker"; then
   exit 1
 fi
 
-# Admit A at the first promotion read, allow its immutable tag, then observe B
-# at the fence immediately before develop/latest. The sink logs even refused
-# alias attempts, so its safety guard cannot hide a missing production fence.
-rm -f "$fixture_dir/runtime-registry-marker"
-movement_status=0
-run_runtime missing advance >"$fixture_dir/runtime-head-movement.output" \
-  2>"$fixture_dir/runtime-head-movement.error" || movement_status=$?
-if [[ "$movement_status" -ne 1 || ! -f "$fixture_dir/runtime-head-moved" ]]; then
-  echo "runtime publisher did not reject observed A-to-B branch movement at its publication fence" >&2
-  exit 1
-fi
-grep -Fq "Refusing canonical runtime publication: develop moved from ${head_sha} to ${base_sha}." \
-  "$fixture_dir/runtime-head-movement.error"
-if [[ "$(cat "$fixture_dir/runtime-head-reads")" != "${head_sha}"$'\n'"${base_sha}" ]]; then
-  echo "runtime branch movement fixture must expose A first and B before mutable alias promotion" >&2
-  exit 1
-fi
-if [[ ! -f "$fixture_dir/runtime-registry-marker" || \
-      "$(cat "$fixture_dir/runtime-registry-marker")" != "$expected_create ${expected_account}:${head_sha} ${expected_account}@${candidate_digest}" ]]; then
-  echo "runtime publisher must permit only the immutable A tag before rejecting movement, never develop/latest after it" >&2
-  exit 1
-fi
+# Once develop moves past A, A still publishes its own SHA tags, but no branch
+# tag is written after the move, whether it was missing or held other bytes. The
+# sink logs every attempted write, so a missing production fence cannot hide.
+assert_superseded_publication() {
+  local target_mode="$1" head_mode="$2" expected_tags="$3" expected_reads="$4"
+  rm -f "$fixture_dir/runtime-registry-marker"
+  run_runtime "$target_mode" "$head_mode" >"$fixture_dir/runtime-head-movement.output"
+  [[ -f "$fixture_dir/runtime-head-moved" ]]
+  python3 - "$fixture_dir" "$head_sha" "$base_sha" "$candidate_map" "$expected_tags" "$expected_reads" <<'PY_SUPERSEDED'
+import json
+from pathlib import Path
+import sys
 
-# An existing alias with a different digest requires the same post-read branch check.
-rm -f "$fixture_dir/runtime-registry-marker"
-movement_status=0
-run_runtime alias-different advance >"$fixture_dir/runtime-head-movement.output" \
-  2>"$fixture_dir/runtime-head-movement.error" || movement_status=$?
-[[ "$movement_status" -eq 1 && -f "$fixture_dir/runtime-head-moved" ]]
-grep -Fq "Refusing canonical runtime publication: develop moved from ${head_sha} to ${base_sha}." \
-  "$fixture_dir/runtime-head-movement.error"
-[[ "$(cat "$fixture_dir/runtime-registry-marker")" == "$expected_create ${expected_account}:${head_sha} ${expected_account}@${candidate_digest}" ]]
+root, head, moved, digests, first_tags, reads_at_head = sys.argv[1:]
+root = Path(root)
+expected = []
+for service, digest in json.loads(digests).items():
+    repository = f"ghcr.io/benhook1013/{service}"
+    tags = [head] + (first_tags.split() if service == "account-service" else [])
+    expected += [f"buildx imagetools create --prefer-index=false --tag {repository}:{tag} {repository}@{digest}" for tag in tags]
+if (root / "runtime-registry-marker").read_text().splitlines() != expected:
+    raise SystemExit("superseded promotion must write every SHA tag and no branch tag after the move")
+reads = (root / "runtime-head-reads").read_text().splitlines()
+at_head = int(reads_at_head)
+if reads[:at_head] != [head] * at_head or set(reads[at_head:]) != {moved}:
+    raise SystemExit("branch movement fixture did not move the branch at the expected read")
+PY_SUPERSEDED
+}
+assert_superseded_publication missing superseded '' 0
+assert_superseded_publication missing advance '' 1
+assert_superseded_publication alias-different advance '' 1
+# A later move must independently fence the latest tag.
+assert_superseded_publication missing advance-before-latest develop 2
 
-# A third-read movement must independently fence the latest alias.
-rm -f "$fixture_dir/runtime-registry-marker"
-movement_status=0
-run_runtime missing advance-before-latest >"$fixture_dir/runtime-head-movement.output" \
-  2>"$fixture_dir/runtime-head-movement.error" || movement_status=$?
-[[ "$movement_status" -eq 1 && -f "$fixture_dir/runtime-head-moved" ]]
-grep -Fq "Refusing canonical runtime publication: develop moved from ${head_sha} to ${base_sha}." \
-  "$fixture_dir/runtime-head-movement.error"
-[[ "$(cat "$fixture_dir/runtime-head-reads")" == "${head_sha}"$'\n'"${head_sha}"$'\n'"${base_sha}" ]]
-[[ "$(cat "$fixture_dir/runtime-registry-marker")" == "$expected_create ${expected_account}:${head_sha} ${expected_account}@${candidate_digest}"$'\n'"$expected_create ${expected_account}:develop ${expected_account}@${candidate_digest}" ]]
+# A commit that is not in the branch's history, or whose position cannot be read,
+# publishes nothing at all.
+for head_mode in rewritten behind compare-failure; do
+  rm -f "$fixture_dir/runtime-registry-marker"
+  if run_runtime missing "$head_mode" >"$fixture_dir/runtime-head-movement.output" \
+    2>"$fixture_dir/runtime-head-movement.error"; then
+    echo "runtime publisher accepted a commit outside the branch history ($head_mode)" >&2
+    exit 1
+  fi
+  [[ ! -e "$fixture_dir/runtime-registry-marker" ]]
+  [[ "$head_mode" == compare-failure ]] ||
+    grep -Fq "Refusing canonical runtime publication: ${head_sha} is not in the history of develop at ${base_sha}." \
+      "$fixture_dir/runtime-head-movement.error"
+done
 
 rm -f "$fixture_dir/runtime-registry-marker"
 run_runtime matching

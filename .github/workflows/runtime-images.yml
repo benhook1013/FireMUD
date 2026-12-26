@@ -2820,6 +2820,17 @@ jobs:
 
           source ./dev-tools/hosted/shared/protected-runtime-image-registry.sh
 
+          # Pushes keep landing while images build and smoke. A superseded commit
+          # still publishes its own SHA tags; the branch tags wait for a newer run.
+          may_move_branch_tag() {
+            local position
+            read_branch_position position
+            [[ "$position" == current ]] || {
+              echo "Leaving $1 for a newer ${HEAD_BRANCH} run: ${HEAD_SHA} is no longer its head."
+              return 1
+            }
+          }
+
           promote_alias() {
             local source="$1" target="$2" fixed="$3" retained_digest="${4:-}"
             local source_digest="${source##*@}" existing_digest target_digest
@@ -2834,7 +2845,7 @@ jobs:
                 exit 1
               fi
               if [[ "$fixed" != true ]]; then
-                assert_current_branch_head
+                may_move_branch_tag "$target" || return 0
               fi
               docker buildx imagetools create --prefer-index=false --tag "$target" "$source"
             else
@@ -2844,7 +2855,7 @@ jobs:
                 exit 1
               fi
               if [[ "$existing_digest" != "$source_digest" ]]; then
-                assert_current_branch_head
+                may_move_branch_tag "$target" || return 0
                 docker buildx imagetools create --prefer-index=false --tag "$target" "$source"
               fi
             fi
@@ -2865,7 +2876,7 @@ jobs:
             sha_tag="ghcr.io/benhook1013/${service}:${HEAD_SHA}"
             branch_tag="ghcr.io/benhook1013/${service}:${HEAD_BRANCH}"
 
-            assert_current_branch_head
+            read_branch_position branch_position # Refuses a commit outside the branch.
             promote_alias "$candidate" "$sha_tag" true "${retained_fixed[$service]}"
             promote_alias "$candidate" "$branch_tag" false
             if [[ "$HEAD_BRANCH" == develop ]]; then
