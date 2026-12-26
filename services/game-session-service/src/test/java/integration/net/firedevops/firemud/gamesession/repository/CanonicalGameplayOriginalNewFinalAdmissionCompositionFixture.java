@@ -112,6 +112,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private Server server;
   private volatile boolean originReceivingEnabled;
   private volatile long sessionDurationMillis = 120_000L;
+  private volatile ConnectedAdmissions connected = transitionId -> false;
 
   public static CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture open(
       DriverManagerDataSource accountDataSource,
@@ -693,6 +694,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     return admission;
   }
 
+  /** Whether every admission's player counts as connected to teardown owners composed from now. */
+  public void playersAreConnected(boolean value) {
+    connected = transitionId -> value;
+  }
+
   /** A separately composed owner stands for a restarted process: it shares no memory. */
   public CanonicalGameplayAdmittedTeardownOwner teardown(
       CanonicalGameplayAdmittedTeardownOwner.ReceiptDelivery account,
@@ -725,6 +731,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         binding.currentIssuerSource(),
         account,
         transitionId -> {},
+        connected,
         clock);
   }
 

@@ -34,11 +34,10 @@ public final class AccountInitialGameplayLoginDisposalOwner {
         transaction.execute(
             status -> repository.begin(request, verifiedOriginalGameSessionWorkload));
     if (intent == null) throw new DisposalUnavailableException();
-    // NO_TOKEN means positively qualified nonissuance, not Redis absence or "never signed".
-    // The independent authoritative primary readback closes the guard/shape boundary; retained
-    // binding-history/restore qualification is unavailable, so these originals remain PENDING.
+    // The committed guard is read back in its own transaction. NO_TOKEN says that no usable token
+    // exists or can follow, not that nothing was ever signed.
     if (intent.tokenHash() == null) {
-      var result = transaction.execute(status -> repository.readUnqualifiedNoBinding(intent));
+      var result = transaction.execute(status -> repository.readNoToken(intent));
       if (result == null) throw new DisposalUnavailableException();
       return result;
     }

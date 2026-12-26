@@ -230,11 +230,12 @@ public final class AccountInitialGameplayLoginDisposalRepository {
   }
 
   /**
-   * Independent primary readback of the no-key guard and complete current binding shape. This
-   * deliberately returns PENDING: immutable current shape is not retained-history/restore
-   * qualification, and no protected producer of that qualification currently exists.
+   * The guard of this original committed before any token was bound to it. The issuance row is
+   * written before a token leaves Account, and the guard refuses every later write of that row, so
+   * no usable token exists or can be created. A binding that a database restore lost needs no
+   * exception: every use of a gameplay token reads its issuance row and refuses without one.
    */
-  public InitialGameplayLoginDisposalResult readUnqualifiedNoBinding(Intent intent) {
+  public InitialGameplayLoginDisposalResult readNoToken(Intent intent) {
     requireTransaction();
     requireDurablePrimary();
     Objects.requireNonNull(intent);
@@ -294,9 +295,7 @@ public final class AccountInitialGameplayLoginDisposalRepository {
             != null) {
       throw unavailable();
     }
-    // No guessed key/Redis lookup, no invented history boolean, and no claim that signing did not
-    // occur. A restored earlier all-null row can satisfy this shape, so it is not terminal proof.
-    return current.result(Disposition.PENDING);
+    return current.noToken();
   }
 
   private void requireDurablePrimary() {
@@ -489,6 +488,15 @@ public final class AccountInitialGameplayLoginDisposalRepository {
 
     public InitialGameplayLoginDisposalResult result(Disposition disposition) {
       return new InitialGameplayLoginDisposalResult(requestId, contextId, operationId, disposition);
+    }
+
+    private InitialGameplayLoginDisposalResult noToken() {
+      return new InitialGameplayLoginDisposalResult(
+          requestId,
+          contextId,
+          operationId,
+          Disposition.NO_TOKEN,
+          InitialGameplayLoginDisposalResult.ProofKind.NO_ISSUANCE_BINDING);
     }
 
     @Override

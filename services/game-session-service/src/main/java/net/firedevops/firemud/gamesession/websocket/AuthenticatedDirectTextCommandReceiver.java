@@ -178,6 +178,9 @@ public final class AuthenticatedDirectTextCommandReceiver {
     final OrdinaryGameplayAdmissionOwner ordinary;
     try {
       connection = sessions.require(socket);
+      if (!connection.touch()) {
+        return failure("RATE_LIMIT", "Too many commands at once; wait a moment");
+      }
       ordinary = ordinaryOwner();
     } catch (RuntimeException unavailable) {
       return failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");

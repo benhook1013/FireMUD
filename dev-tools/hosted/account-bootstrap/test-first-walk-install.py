@@ -290,6 +290,7 @@ class KeysTest(unittest.TestCase):
             ("EVALSHA", "x", "1", issuer), ("HGET", issuer, "x"), ("HDEL", issuer, "x"),
             ("EVALSHA", "x", "3", lease, meta, move), ("HSET", move, "x", "1"), ("HGET", move, "x"),
             ("HLEN", move), ("DEL", move), ("HDEL", meta, "x"),
+            ("DEL", f"session:game:initial-context:v1:{one}"),
         ):
             with self.subTest(command=command):
                 self.assertEqual(dry_run(*command), "OK")

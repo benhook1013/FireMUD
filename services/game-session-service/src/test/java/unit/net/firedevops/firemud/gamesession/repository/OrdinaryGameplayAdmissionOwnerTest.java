@@ -602,7 +602,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
   }
 
   @Test
-  void knownFinalMayReleaseOnlyAfterItsActualContinuityExpiry() {
+  void anAdmittedAttemptIsNeverReplacedForItsAge() {
     var f = new Fixture();
     var clock = mock(Clock.class);
     var owner =
@@ -636,10 +636,10 @@ class OrdinaryGameplayAdmissionOwnerTest {
     when(finalResult.transitionId()).thenReturn(attempt.transitionId());
     when(finalResult.continuityExpiresAtMillis()).thenReturn(65_000L);
     attempt.completeOnce(() -> finalResult);
-    when(clock.millis()).thenReturn(64_999L);
-    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
-    when(clock.millis()).thenReturn(65_000L);
-    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isTrue();
+    for (long now : new long[] {64_999L, 65_000L, 10_000L + 300_000L}) {
+      when(clock.millis()).thenReturn(now);
+      assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
+    }
     verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader, f.issuer);
   }
 
@@ -1026,6 +1026,10 @@ class OrdinaryGameplayAdmissionOwnerTest {
           () ->
               p.owner.requireAdmitted(
                   admitted, p.f.scope, p.f.join.requestId(), p.f.login, () -> true);
+      use.execute();
+      // A connected player keeps playing long after the resume window ended.
+      long nextDay = p.result.continuityExpiresAtMillis() + 86_400_000L;
+      when(p.clock.millis()).thenReturn(nextDay);
       use.execute();
 
       // A cutoff changes neither the retained final session nor the Account lineage.

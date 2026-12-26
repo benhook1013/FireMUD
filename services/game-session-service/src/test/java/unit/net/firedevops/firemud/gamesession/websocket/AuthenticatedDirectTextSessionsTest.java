@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -13,6 +14,7 @@ import static org.mockito.Mockito.when;
 import com.google.protobuf.ByteString;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -21,6 +23,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorityEvidenceValidator;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
@@ -791,6 +794,107 @@ class AuthenticatedDirectTextSessionsTest {
     ending.require(dropped).ordinaryAttempt = droppedAttempt;
     ending.close(dropped, CloseStatus.GOING_AWAY);
     verify(teardown, org.mockito.Mockito.timeout(5_000)).end(droppedTransition);
+  }
+
+  @Test
+  void aConnectionNobodySignsInOnIsClosedAndTypingOnlyDelaysThat() throws Exception {
+    var idle = new CloseStatus(1001, "idle_timeout");
+    var now = new AtomicLong(-1L);
+    var timed = new AuthenticatedDirectTextSessions(null, now::get);
+    var quiet = socket("42");
+    var typing = socket("43");
+    timed.open(quiet);
+    timed.open(typing);
+    for (int minute = 1; minute < 10; minute++) {
+      now.addAndGet(Duration.ofMinutes(1).toNanos());
+      timed.require(typing).touch();
+      timed.closeIdle();
+      verify(quiet, times(minute < 2 ? 0 : 1)).close(idle);
+      verify(typing, never()).close(any());
+    }
+    now.addAndGet(Duration.ofMinutes(1).toNanos());
+    timed.require(typing).touch();
+    timed.closeIdle();
+    verify(typing).close(idle);
+  }
+
+  @Test
+  void aConnectionThatFloodsCommandsIsRefusedUntilItsOwnAllowanceReturns() throws Exception {
+    var now = new AtomicLong();
+    var timed = new AuthenticatedDirectTextSessions(null, now::get);
+    var flooding = socket("42");
+    var other = socket("43");
+    timed.open(flooding);
+    timed.open(other);
+    var beans = new StaticListableBeanFactory();
+    var receiver =
+        new AuthenticatedDirectTextCommandReceiver(
+            timed,
+            beans.getBeanProvider(InitialGameplayLoginOwner.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class),
+            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class));
+    var realms = new TextCommand(TextCommandType.REALMS, List.of("demo"), "REALMS demo");
+    for (int i = 0; i < AuthenticatedDirectTextSessions.COMMAND_BURST; i++) {
+      assertThat(receiver.receive(flooding, realms).commandResult().errorCode())
+          .isEqualTo("LOGIN_REQUIRED");
+    }
+    assertThat(receiver.receive(flooding, realms).commandResult().errorCode())
+        .isEqualTo("RATE_LIMIT");
+    assertThat(receiver.receive(other, realms).commandResult().errorCode())
+        .isEqualTo("LOGIN_REQUIRED");
+    now.addAndGet(Duration.ofMillis(100).toNanos());
+    assertThat(timed.require(flooding).touch()).isTrue();
+    assertThat(timed.require(flooding).touch()).isFalse();
+  }
+
+  @Test
+  void aSignedInPlayerIsClosedOnlyAfterFiveQuietMinutesAndNeverDuringACommand() throws Exception {
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    var beans = new StaticListableBeanFactory(Map.of("teardown", teardown));
+    var now = new AtomicLong();
+    var timed =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class), now::get);
+    var socket = socket();
+    timed.open(socket);
+    var connection = timed.require(socket);
+    connection.login(fixture().owner(), "player@example.test", "secret".toCharArray());
+    var transition = UUID.randomUUID();
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(transition));
+    var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    when(admitted.admits(transition)).thenReturn(true);
+    connection.ordinaryAttempt = attempt;
+    connection.admittedOrdinary = admitted;
+    for (int minute = 0; minute < 3 * 60; minute += 14) {
+      now.addAndGet(Duration.ofMinutes(14).toNanos());
+      timed.closeIdle();
+      connection.touch();
+    }
+    assertThat(timed.isConnected(transition)).isTrue();
+    assertThat(timed.isConnected(UUID.randomUUID())).isFalse();
+
+    now.addAndGet(AuthenticatedDirectTextSessions.SIGNED_IN_QUIET.toNanos());
+    var held = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      var command =
+          executor.submit(() -> {
+            assertThat(connection.beginCommand()).isTrue();
+            held.countDown();
+            await(release);
+            connection.endCommand();
+          });
+      await(held);
+      timed.closeIdle();
+      assertThat(timed.isConnected(transition)).isTrue();
+      release.countDown();
+      command.get(5, TimeUnit.SECONDS);
+    }
+    timed.closeIdle();
+    verify(socket).close(new CloseStatus(1001, "idle_timeout"));
+    assertThat(timed.isConnected(transition)).isFalse();
+    verify(teardown, org.mockito.Mockito.timeout(5_000)).end(transition);
   }
 
   @Test

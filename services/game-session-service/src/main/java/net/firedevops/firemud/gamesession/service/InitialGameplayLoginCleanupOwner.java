@@ -33,6 +33,12 @@ public final class InitialGameplayLoginCleanupOwner {
 
   private static final int PAGE = 64;
 
+  /** Pages one sweep works through; the next sweep carries on after them. */
+  private static final int PAGES_PER_SWEEP = 4;
+
+  /** Where the next sweep starts. Empty means at the beginning. */
+  private Optional<UUID> sweptTo = Optional.empty();
+
   /** Originals whose abandonment never became durable. Non-secret, and lost with this process. */
   private final Set<InitialGameplayLoginAttemptCoordinates> unrecorded =
       ConcurrentHashMap.newKeySet();
@@ -103,11 +109,14 @@ public final class InitialGameplayLoginCleanupOwner {
       recorded = true;
       unrecorded.remove(coordinates);
       Optional<InitialGameplayLoginDisposalResult> previous = retainedReceipt;
-      return closure
-          .withAcknowledgedClosure(
-              coordinates,
-              acknowledged -> retireWithinQualifiedClosure(coordinates, acknowledged, previous))
-          .orElseGet(() -> held(coordinates, previous));
+      var observation =
+          closure
+              .withAcknowledgedClosure(
+                  coordinates,
+                  acknowledged -> retireWithinQualifiedClosure(coordinates, acknowledged, previous))
+              .orElseGet(() -> held(coordinates, previous));
+      if (terminal(observation)) forget(coordinates);
+      return observation;
     } catch (RuntimeException unavailableOrConflicting) {
       // No potentially sensitive transport/SQL/parser diagnostics become retained evidence.
       String reason =
@@ -128,9 +137,10 @@ public final class InitialGameplayLoginCleanupOwner {
   /**
    * Repeats the exact retirement of every abandoned original without a terminal Account receipt,
    * including originals another process abandoned. It never abandons an attempt nobody gave up. One
-   * stuck original does not hold back the others. Returns how many are left.
+   * stuck original does not hold back the others. One call works through a bounded number of
+   * originals and the next one carries on from there. Returns how many of those it tried are left.
    */
-  public int resumeUnfinished() {
+  public synchronized int resumeUnfinished() {
     requireNoTransaction();
     var remaining = new HashSet<InitialGameplayLoginAttemptCoordinates>();
     for (var coordinates : List.copyOf(unrecorded)) {
@@ -140,16 +150,27 @@ public final class InitialGameplayLoginCleanupOwner {
         remaining.add(coordinates);
       }
     }
-    Optional<UUID> after = Optional.empty();
-    while (true) {
-      var page = journal.readUnfinishedAbandonments(after, PAGE);
+    for (int pages = 0; pages < PAGES_PER_SWEEP; pages++) {
+      var page = journal.readUnfinishedAbandonments(sweptTo, PAGE);
       for (var coordinates : page) {
         if (!remaining.contains(coordinates) && !terminal(abandonAndRetire(coordinates))) {
           remaining.add(coordinates);
         }
       }
-      if (page.size() < PAGE) return remaining.size();
-      after = Optional.of(page.getLast().requestId());
+      if (page.size() < PAGE) {
+        sweptTo = Optional.empty();
+        break;
+      }
+      sweptTo = Optional.of(page.getLast().requestId());
+    }
+    return remaining.size();
+  }
+
+  private void forget(InitialGameplayLoginAttemptCoordinates coordinates) {
+    try {
+      closure.forget(coordinates);
+    } catch (RuntimeException unavailable) {
+      LOG.warn("Initial LOGIN cleanup operation=FORGET causes={}", FailureCauses.of(unavailable));
     }
   }
 

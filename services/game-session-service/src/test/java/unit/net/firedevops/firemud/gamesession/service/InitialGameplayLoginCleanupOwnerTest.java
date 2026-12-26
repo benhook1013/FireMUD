@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -357,6 +358,50 @@ class InitialGameplayLoginCleanupOwnerTest {
     fixture.response = receipt(Disposition.RETIRED);
     assertThat(fixture.owner.resumeUnfinished()).isZero();
     assertThat(fixture.snapshot.retainedReceipt()).contains(fixture.response);
+  }
+
+  @Test
+  void onlyATerminalAnswerLetsTheClosedRecordGoAndAFailureToRemoveItChangesNothing() {
+    Fixture fixture = new Fixture();
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.ACCOUNT_PENDING);
+    verify(fixture.closure, never()).forget(any());
+    fixture.response =
+        new InitialGameplayLoginDisposalResult(
+            fixture.response.requestId(),
+            fixture.response.callerContextId(),
+            fixture.response.disposalOperationId(),
+            Disposition.NO_TOKEN,
+            ProofKind.NO_ISSUANCE_BINDING);
+    doThrow(new IllegalStateException("Controlled Redis failure"))
+        .when(fixture.closure)
+        .forget(ORIGINAL);
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status())
+        .isEqualTo(Status.ACCOUNT_NO_TOKEN);
+    verify(fixture.closure).forget(ORIGINAL);
+    assertThat(fixture.snapshot.retainedReceipt()).contains(fixture.response);
+  }
+
+  @Test
+  void aLongBacklogIsWorkedThroughOverSeveralSweeps() {
+    Fixture fixture = new Fixture();
+    var ids = java.util.stream.LongStream.rangeClosed(1, 5 * 64).boxed().toList();
+    doAnswer(
+            invocation -> {
+              Optional<UUID> after = invocation.getArgument(0);
+              return ids.stream()
+                  .map(id -> new UUID(0x4000L, 0x8000000000000000L | id))
+                  .filter(id -> after.isEmpty() || id.compareTo(after.orElseThrow()) > 0)
+                  .limit(64)
+                  .map(id -> new InitialGameplayLoginAttemptCoordinates(id, UUID.randomUUID(), 1))
+                  .toList();
+            })
+        .when(fixture.journal)
+        .readUnfinishedAbandonments(any(), anyInt());
+    doThrow(new IllegalStateException("Controlled journal failure"))
+        .when(fixture.journal)
+        .abandon(any());
+
+    assertThat(fixture.owner.resumeUnfinished()).isEqualTo(4 * 64);
   }
 
   @Test

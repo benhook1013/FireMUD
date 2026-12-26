@@ -209,6 +209,16 @@ final class CanonicalGameplayAdmittedTeardownRepository {
         .getValues("transition_id", UUID.class);
   }
 
+  /** Whether something already decided to end this admission. */
+  boolean begun(UUID transitionId) {
+    noAmbientTransaction();
+    return dsl.fetchOne(
+            "SELECT 1 FROM game_session_original_new_admitted_logout_intent"
+                + " WHERE transition_id = ?",
+            transitionId)
+        != null;
+  }
+
   /** Waits for any batch selection already in flight, then reports whether effects remain. */
   boolean effectsUnsettled(UUID transitionId) {
     noAmbientTransaction();

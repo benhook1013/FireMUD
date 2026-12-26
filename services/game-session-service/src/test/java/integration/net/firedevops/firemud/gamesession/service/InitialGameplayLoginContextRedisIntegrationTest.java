@@ -223,6 +223,7 @@ class InitialGameplayLoginContextRedisIntegrationTest {
               .addCommand(CommandType.EVALSHA)
               .addCommand(CommandType.GET)
               .addCommand(CommandType.SET)
+              .addCommand(CommandType.DEL)
               .addCommand(CommandType.TYPE)
               .addCommand(CommandType.PTTL)
               .addCommand(CommandType.PEXPIRETIME));
@@ -849,20 +850,17 @@ class InitialGameplayLoginContextRedisIntegrationTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"absent", "replaced", "newer-attempt"})
-  void originalClosureCannotCreateAbsentOrTouchReplacementAndNewContext(String condition) {
+  @ValueSource(strings = {"replaced", "newer-attempt"})
+  void originalClosureCannotTouchReplacementAndNewContext(String condition) {
     var original = coordinates();
     own(original);
-    byte[] before = null;
-    if (!condition.equals("absent")) {
-      var replacement =
-          new InitialGameplayLoginAttemptCoordinates(
-              UUID.randomUUID(),
-              original.callerContextId(),
-              condition.equals("newer-attempt") ? 8 : 7);
-      before = InitialGameplayLoginContextState.pending(replacement).encode();
-      admin.set(key(original), before);
-    }
+    var replacement =
+        new InitialGameplayLoginAttemptCoordinates(
+            UUID.randomUUID(),
+            original.callerContextId(),
+            condition.equals("newer-attempt") ? 8 : 7);
+    byte[] before = InitialGameplayLoginContextState.pending(replacement).encode();
+    admin.set(key(original), before);
     var newContext = coordinates();
     seed(newContext);
     var called = new AtomicBoolean();
@@ -878,10 +876,38 @@ class InitialGameplayLoginContextRedisIntegrationTest {
                 }))
         .isEmpty();
     assertThat(called).isFalse();
-    if (before == null) assertThat(admin.get(key(original))).isNull();
-    else assertThat(admin.get(key(original))).containsExactly(before);
+    assertThat(admin.get(key(original))).containsExactly(before);
     assertThat(admin.get(key(newContext)))
         .containsExactly(InitialGameplayLoginContextState.pending(newContext).encode());
+  }
+
+  @Test
+  void anAbsentOriginalIsClosedAgainstLateWritesAndForgottenOnlyWhileClosed() throws Exception {
+    var original = coordinates();
+    own(original);
+    var client =
+        client(
+            new TracedProvider(writer),
+            new ControlledAuthority(),
+            new AcknowledgementPolicy(Profile.REPLICATED, 1, 1, 3_000));
+    var closure = new InitialGameplayLoginRedisAttemptClosure(client);
+    byte[] closed = InitialGameplayLoginContextState.closed(original).encode();
+    assertThat(closure.withAcknowledgedClosure(original, ignored -> true)).contains(true);
+    assertThat(admin.get(key(original))).containsExactly(closed);
+    assertThat(client.createPending(original)).isEmpty();
+    assertThat(client.install(original, validatedResult(original, UUID.randomUUID()))).isEmpty();
+    assertThat(admin.get(key(original))).containsExactly(closed);
+
+    closure.forget(original);
+    assertThat(admin.get(key(original))).isNull();
+    assertThat(client.install(original, validatedResult(original, UUID.randomUUID()))).isEmpty();
+    assertThat(admin.get(key(original))).isNull();
+
+    var open = coordinates();
+    seed(open);
+    closure.forget(open);
+    assertThat(admin.get(key(open)))
+        .containsExactly(InitialGameplayLoginContextState.pending(open).encode());
   }
 
   @Test

@@ -1987,7 +1987,7 @@ class AccountGameplayDelegationRedisIntegrationTest {
         assertThat(disposal.retire(disposalRequest, CALLER_WORKLOAD).disposition())
             .isEqualTo(
                 net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult
-                    .Disposition.PENDING);
+                    .Disposition.NO_TOKEN);
       }
       assertThatThrownBy(() -> signer.preparePendingCandidate(request))
           .satisfies(failure ->
@@ -2072,7 +2072,7 @@ class AccountGameplayDelegationRedisIntegrationTest {
                   assertThat(owner.retire(identity, CALLER_WORKLOAD).disposition())
                       .isEqualTo(
                           net.firedevops.firemud.accountservice.dto
-                              .InitialGameplayLoginDisposalResult.Disposition.PENDING));
+                              .InitialGameplayLoginDisposalResult.Disposition.NO_TOKEN));
       var signer =
           AccountGameplayDelegationCommitSignerFixture.create(
               temporaryDirectory,
@@ -2101,15 +2101,14 @@ class AccountGameplayDelegationRedisIntegrationTest {
     assertThat(first.disposition())
         .isEqualTo(
             net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult.Disposition
-                .PENDING);
+                .NO_TOKEN);
     assertThat(first.proofKind())
         .isEqualTo(
             net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult.ProofKind
-                .NONE);
+                .NO_ISSUANCE_BINDING);
     assertThat(owner.retire(identity, CALLER_WORKLOAD)).isEqualTo(first);
     var intent = inTransaction(database, () -> disposals.begin(identity, CALLER_WORKLOAD));
-    assertThat(inTransaction(database, () -> disposals.readUnqualifiedNoBinding(intent)))
-        .isEqualTo(first);
+    assertThat(inTransaction(database, () -> disposals.readNoToken(intent))).isEqualTo(first);
     for (UUID resolvedAccount : List.of(account, otherAccount)) {
       assertThatThrownBy(() ->
               inTransaction(
@@ -2138,7 +2137,7 @@ class AccountGameplayDelegationRedisIntegrationTest {
         .isInstanceOf(
             net.firedevops.firemud.accountservice.repository
                 .AccountInitialGameplayLoginDisposalRepository.DisposalConflictException.class);
-    // A syntactically complete requested terminal proof cannot invent intact binding history.
+    // The answer is read afresh each time; the retained guard itself never changes state.
     assertThatThrownBy(() ->
             inTransaction(
                 database,
@@ -2170,15 +2169,14 @@ class AccountGameplayDelegationRedisIntegrationTest {
                 "SELECT request_id FROM account_initial_gameplay_login_disposals WHERE request_id = ?",
                 rolledBackRequest))
         .isNull();
-    assertThatThrownBy(() ->
-            inTransaction(database, () -> disposals.readUnqualifiedNoBinding(rolledBackIntent)))
+    assertThatThrownBy(() -> inTransaction(database, () -> disposals.readNoToken(rolledBackIntent)))
         .isInstanceOf(
             net.firedevops.firemud.accountservice.repository
                 .AccountInitialGameplayLoginDisposalRepository.DisposalUnavailableException.class);
     assertThat(owner.retire(rollbackIdentity, CALLER_WORKLOAD).disposition())
         .isEqualTo(
             net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult.Disposition
-                .PENDING);
+                .NO_TOKEN);
     org.mockito.Mockito.verifyNoInteractions(registry);
   }
 
@@ -2286,7 +2284,7 @@ class AccountGameplayDelegationRedisIntegrationTest {
         assertThat(owner.retire(identity, CALLER_WORKLOAD).disposition())
             .isEqualTo(
                 net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult
-                    .Disposition.PENDING);
+                    .Disposition.NO_TOKEN);
         assertThat(provider.openedConnections()).isZero();
       }
       assertThatThrownBy(() -> signer.preparePendingCandidate(request))
@@ -3371,11 +3369,11 @@ class AccountGameplayDelegationRedisIntegrationTest {
       var absent =
           new net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalRequest(
               absentRequest, UUID.randomUUID(), null);
-      var held = disposalOwner.retire(absent, CALLER_WORKLOAD);
-      assertThat(held.disposition())
+      var neverIssued = disposalOwner.retire(absent, CALLER_WORKLOAD);
+      assertThat(neverIssued.disposition())
           .isEqualTo(
               net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult
-                  .Disposition.PENDING);
+                  .Disposition.NO_TOKEN);
       var delayed =
           new CanonicalGameplayLoginRequest(
               absentRequest,

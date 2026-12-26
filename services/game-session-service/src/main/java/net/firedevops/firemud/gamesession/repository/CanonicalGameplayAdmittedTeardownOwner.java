@@ -48,6 +48,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
   private final CanonicalGameplayIssuerBindingLocalRetirementRedisOwner retirementRedis;
   private final ReceiptDelivery account;
   private final OpenMoves moves;
+  private final ConnectedAdmissions connected;
   private final Clock clock;
 
   CanonicalGameplayAdmittedTeardownOwner(
@@ -58,6 +59,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerStateSource issuerSource,
       ReceiptDelivery account,
       OpenMoves moves,
+      ConnectedAdmissions connected,
       Clock clock) {
     this.teardowns = new CanonicalGameplayAdmittedTeardownRepository(dsl);
     this.intents = new CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository(dsl);
@@ -78,6 +80,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
             redis, scripts, projections, retirements, issuerSource);
     this.account = Objects.requireNonNull(account);
     this.moves = Objects.requireNonNull(moves);
+    this.connected = Objects.requireNonNull(connected);
     this.clock = Objects.requireNonNull(clock);
   }
 
@@ -150,8 +153,8 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
 
   /**
    * Settles every lost FINAL, resumes every unfinished teardown, and starts one for each admission
-   * whose session continuity is over. One stuck original never holds back the others. Returns how
-   * many are left.
+   * whose session continuity is over and whose player is not connected. One stuck original never
+   * holds back the others. Returns how many are left.
    */
   public int resumeUnfinished() {
     int remaining = resolveLostFinals();
@@ -160,6 +163,8 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       var page = teardowns.unfinished(clock.millis(), after, PAGE);
       for (UUID transitionId : page) {
         try {
+          // Continuity bounds a return after a lost connection, never the play of a connected one.
+          if (!teardowns.begun(transitionId) && connected.isConnected(transitionId)) continue;
           end(transitionId);
           var work = teardowns.read(transitionId);
           if (work != null && work.state() != State.RETIRED) remaining++;

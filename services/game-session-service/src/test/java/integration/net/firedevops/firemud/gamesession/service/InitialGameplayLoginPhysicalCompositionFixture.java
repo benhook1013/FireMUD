@@ -194,7 +194,15 @@ public final class InitialGameplayLoginPhysicalCompositionFixture implements Aut
    */
   public InitialGameplayLoginCleanupOwner.CleanupObservation abandonOriginalAfterCustodyLoss() {
     var observation = outcome.abandonOriginalAfterCustodyLoss();
-    assertThat(physicalReadback().state()).isEqualTo(InitialGameplayLoginContextState.State.CLOSED);
+    if (observation.status() == InitialGameplayLoginCleanupOwner.Status.ACCOUNT_RETIRED) {
+      // Account finished this original for good, so its record is gone.
+      try (var connection = writer.connect(ByteArrayCodec.INSTANCE)) {
+        assertThat(connection.sync().get(key(coordinates()))).isNull();
+      }
+    } else {
+      assertThat(physicalReadback().state())
+          .isEqualTo(InitialGameplayLoginContextState.State.CLOSED);
+    }
     var retained = journal.readCommitted(coordinates()).orElseThrow();
     assertThat(retained.abandoned()).isTrue();
     assertThat(retained.frozenRetirementRequest()).isPresent();
@@ -262,7 +270,7 @@ public final class InitialGameplayLoginPhysicalCompositionFixture implements Aut
       require(pending.coordinates().equals(original));
       require(pending.state() == InitialGameplayLoginContextState.State.PENDING);
     } else {
-      require("CLOSE".equals(operation) && committed.abandoned());
+      require(("CLOSE".equals(operation) || "FORGET".equals(operation)) && committed.abandoned());
     }
     mutations.add(operation);
   }

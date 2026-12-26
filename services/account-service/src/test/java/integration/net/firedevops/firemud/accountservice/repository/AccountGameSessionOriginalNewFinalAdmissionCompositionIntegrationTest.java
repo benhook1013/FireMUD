@@ -1032,7 +1032,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
-  void expiredBoundTokenEndsTheLineageBeforeItsContinuityDoes() throws Exception {
+  void theLineageOutlivesItsTokenAndTheResumeWindowButNoRevocation() throws Exception {
     try (Session session = session()) {
       session.gs.useLongestSession();
       session.complete();
@@ -1044,7 +1044,16 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
       session.restartAccount(Clock.fixed(tokenExpiry.minusSeconds(1), ZoneOffset.UTC));
       session.client.requireActiveOriginalNewLineage(lineage);
-      session.restartAccount(Clock.fixed(tokenExpiry, ZoneOffset.UTC));
+      // From here the token is dead, so neither its registry entry nor the window matters.
+      session.restartAccount(
+          Clock.fixed(
+              Instant.ofEpochMilli(genesis.confirmedContinuityExpiresAtMillis())
+                  .plus(Duration.ofHours(3)),
+              ZoneOffset.UTC));
+      session.client.requireActiveOriginalNewLineage(lineage);
+      session.redis.dropRegistryRecord(lineage.tokenSha256());
+      session.client.requireActiveOriginalNewLineage(lineage);
+      session.revokeLineage();
       assertLineageRefused(session.client, lineage, Status.Code.FAILED_PRECONDITION);
     }
   }
@@ -1274,10 +1283,15 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(second.physicalSession()).containsExactly(returnedSession);
       assertThat(session.gs.servingIndexImage()).isEqualTo(serving);
 
-      // An admission nobody logged out of is ended once its session continuity is over.
+      // An admission nobody logged out of is ended once its session continuity is over and its
+      // player is not connected.
       assertThat(session.gs.teardown(account, CLOCK, true).resumeUnfinished()).isZero();
       assertThat(second.physicalSession()).containsExactly(returnedSession);
       var later = Clock.offset(CLOCK, Duration.ofHours(1));
+      session.gs.playersAreConnected(true);
+      assertThat(session.gs.teardown(account, later, true).resumeUnfinished()).isZero();
+      assertThat(second.physicalSession()).containsExactly(returnedSession);
+      session.gs.playersAreConnected(false);
       assertThat(session.gs.teardown(account, later, true).resumeUnfinished()).isZero();
       assertThat(session.teardownState(returned.transitionId())).isEqualTo("RETIRED");
       assertThat(session.gs.servingIndexImage()).isEmpty();

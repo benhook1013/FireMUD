@@ -16,6 +16,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.ContextClaims;
@@ -24,6 +25,7 @@ import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTranspo
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
+import net.firedevops.firemud.gamesession.repository.ConnectedAdmissions;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
@@ -37,6 +39,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.SmartLifecycle;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.WebSocketSession;
@@ -45,17 +48,38 @@ import org.springframework.web.socket.WebSocketSession;
  * Exact live backend-generation custody. Numeric session IDs and SQL observations cannot mint it.
  */
 @Component
-public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
+public final class AuthenticatedDirectTextSessions implements SmartLifecycle, ConnectedAdmissions {
   private static final Logger LOG = LoggerFactory.getLogger(AuthenticatedDirectTextSessions.class);
   private static final String ATTRIBUTE = AuthenticatedDirectTextSessions.class.getName();
   private static final CloseStatus GENERATION_CLOSED =
       new CloseStatus(1012, "backend_generation_closed");
+  private static final CloseStatus IDLE = new CloseStatus(1001, "idle_timeout");
+
+  /** How long a signed-out connection may send nothing. */
+  static final Duration SIGNED_OUT_QUIET = Duration.ofMinutes(2);
+
+  /** How long a connection may stay signed out at all. */
+  static final Duration SIGNED_OUT_LIMIT = Duration.ofMinutes(10);
+
+  /**
+   * Long enough to read or think. It also frees a character whose player vanished without the
+   * network noticing, so it can't be hours.
+   */
+  static final Duration SIGNED_IN_QUIET = Duration.ofMinutes(15);
+
+  /** Commands a connection may send at once, and how fast that allowance comes back. */
+  static final int COMMAND_BURST = 20;
+
+  private static final long COMMAND_NANOS = Duration.ofMillis(100).toNanos();
+
   // An orderly stop waits this long for its players' admissions to end.
   private static final Duration TEARDOWN_WAIT = Duration.ofSeconds(15);
   private final Map<String, Connection> current = new ConcurrentHashMap<>();
   private final Set<Thread> ending = ConcurrentHashMap.newKeySet();
   private final Object lifecycleMonitor = new Object();
   private final ObjectProvider<AdmittedGameplayTeardown> teardowns;
+  private final LongSupplier nanos;
+  private final AtomicBoolean closingIdle = new AtomicBoolean();
   private boolean shuttingDown;
   private volatile boolean running;
 
@@ -66,7 +90,13 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
 
   @Autowired
   public AuthenticatedDirectTextSessions(ObjectProvider<AdmittedGameplayTeardown> teardowns) {
+    this(teardowns, System::nanoTime);
+  }
+
+  AuthenticatedDirectTextSessions(
+      ObjectProvider<AdmittedGameplayTeardown> teardowns, LongSupplier nanos) {
     this.teardowns = teardowns;
+    this.nanos = nanos;
   }
 
   private AdmittedGameplayTeardown teardown() {
@@ -165,6 +195,42 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     }
   }
 
+  /**
+   * Runs beside the shared scheduler, because closing a connection can wait for its last command.
+   */
+  @Scheduled(fixedDelayString = "${firemud.game-session.idle-connections.sweep-ms:15000}")
+  void startClosingIdle() {
+    if (!closingIdle.compareAndSet(false, true)) return;
+    Thread.ofVirtual()
+        .name("idle-connections-sweep")
+        .start(() -> {
+          try {
+            closeIdle();
+          } finally {
+            closingIdle.set(false);
+          }
+        });
+  }
+
+  void closeIdle() {
+    for (var connection : current.values()) {
+      if (!connection.isIdle()) continue;
+      try {
+        close(connection.socket, IDLE);
+      } catch (RuntimeException unresolved) {
+        LOG.warn("An idle connection could not be closed and will be tried again", unresolved);
+      }
+    }
+  }
+
+  @Override
+  public boolean isConnected(UUID transitionId) {
+    return current.values().stream()
+        .filter(Connection::isCurrent)
+        .map(connection -> connection.admittedOrdinary)
+        .anyMatch(admitted -> admitted != null && admitted.admits(transitionId));
+  }
+
   private static AuthenticatedDirectTextIngress ingress(WebSocketSession socket) {
     Object value = socket.getAttributes().get(AuthenticatedDirectTextIngress.ATTRIBUTE);
     if (!(value instanceof AuthenticatedDirectTextIngress ingress)) throw unavailable();
@@ -200,8 +266,12 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     volatile InstalledFixtureFinalAdmission.Admitted admittedFixture;
     JoinedOrdinary joinedOrdinary;
     OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
-    OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
+    volatile OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
     String ordinaryPlaySelector;
+    private final long openedNanos = nanos.getAsLong();
+    private volatile long lastCommandNanos = openedNanos;
+    // When the whole allowance is back. Only guarded by touch().
+    private long allowanceFullNanos = openedNanos;
 
     private Connection(
         WebSocketSession socket, AuthenticatedDirectTextIngress ingress, Connection predecessor) {
@@ -393,6 +463,27 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     /** What a browser socket's connect token was issued for; empty on every other transport. */
     Optional<ContextClaims> connectContext() {
       return ingress.connectContext();
+    }
+
+    /**
+     * Called for every command, whatever becomes of it. False when this connection sends commands
+     * faster than its own allowance, which no other connection shares.
+     */
+    synchronized boolean touch() {
+      long now = nanos.getAsLong();
+      lastCommandNanos = now;
+      long used = Math.max(0, allowanceFullNanos - now);
+      if (used > (COMMAND_BURST - 1) * COMMAND_NANOS) return false;
+      allowanceFullNanos = now + used + COMMAND_NANOS;
+      return true;
+    }
+
+    private boolean isIdle() {
+      if (!isCurrent() || command.isLocked()) return false;
+      long now = nanos.getAsLong();
+      long quiet = now - lastCommandNanos;
+      if (outcome != null) return quiet >= SIGNED_IN_QUIET.toNanos();
+      return quiet >= SIGNED_OUT_QUIET.toNanos() || now - openedNanos >= SIGNED_OUT_LIMIT.toNanos();
     }
 
     boolean beginCommand() {

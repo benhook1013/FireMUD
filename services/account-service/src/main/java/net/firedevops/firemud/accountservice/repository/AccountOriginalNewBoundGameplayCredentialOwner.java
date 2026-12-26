@@ -585,11 +585,14 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
    * Requires one confirmed original lineage to be ACTIVE now. This is a read: it confirms, renews
    * and repairs nothing, and returning grants no admission.
    *
-   * <p>The certificate-verified Game Session workload is the caller. The initial LOGIN is not
-   * presented because it may expire before the admitted session does.
+   * <p>The certificate-verified Game Session workload is the caller, and it presents no token: the
+   * LOGIN token and the bound one both expire long before a player who keeps playing leaves. After
+   * admission the bound token opens nothing, so its expiry and the end of the resume window do not
+   * end the lineage. Every revocation is a durable SQL fact and does; the registry entry is
+   * required only for as long as the token lives.
    *
-   * @throws LineageNotActiveException when the lineage is definitely revoked, superseded, expired
-   *     or not the exact confirmed one; any other failure is unknown state
+   * @throws LineageNotActiveException when the lineage is definitely revoked, superseded or not the
+   *     exact confirmed one; any other failure is unknown state
    */
   public void requireActiveLineage(OriginalNewLineage lineage) {
     GrpcPeerIdentity peer = requireGameSessionCaller();
@@ -613,8 +616,11 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
           }
           return exact;
         });
-    tokenRegistry.requireExactOriginalNewActiveRecord(active);
-    requireContinuity(active);
+    long nowMillis = clock.millis();
+    if (nowMillis <= 0L) throw unavailable();
+    if (Math.floorDiv(nowMillis, 1_000L) < active.expiresAtEpochSecond()) {
+      tokenRegistry.requireExactOriginalNewActiveRecord(active);
+    }
   }
 
   private void requireConfirmedLineage(
@@ -636,17 +642,6 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
                 exact.issuanceFence()))) {
       throw new LineageNotActiveException();
     }
-    requireContinuity(exact);
-  }
-
-  private void requireContinuity(Genesis exact) {
-    long nowMillis = clock.millis();
-    if (nowMillis <= 0L) throw unavailable();
-    // No refresh replaces the bound token, so its own expiry ends the lineage too. The registry
-    // keeps the record past that expiry only for cleanup.
-    if (nowMillis >= exact.confirmedContinuityExpiresAtMillis()
-        || Math.floorDiv(nowMillis, 1_000L) >= exact.expiresAtEpochSecond())
-      throw new LineageNotActiveException();
   }
 
   /** A caller that stopped waiting must not leave this read holding a connection on a lock. */

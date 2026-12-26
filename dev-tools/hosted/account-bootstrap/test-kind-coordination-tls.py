@@ -26,6 +26,7 @@ from kind_coordination_tls import (
     ReplicaInput,
     RunScope,
     _verify_tls,
+    game_session_selectors,
     render,
 )
 from kind_installed_issuer_layout import installed_issuer_partition_key
@@ -248,6 +249,17 @@ class CoordinationTransportTest(unittest.TestCase):
         ):
             self.assertFalse(allows(command, key), (command, key))
         self.assertFalse(allows("+evalsha", meta, execution))
+
+    def test_ended_admissions_may_delete_a_closed_login_context_but_no_session(self):
+        flags = {"initial_account_barrier": True, "original_new_provisional": True, "original_new_final": True}
+        context = "~session:game:initial-context:v1:*"
+        self.assertNotIn("+del", game_session_selectors(**flags))
+        ended = game_session_selectors(**flags, admission_ended=True)
+        self.assertIn(f" ({context} +del)", ended)
+        deletable = [rule for rule in re.findall(r"\(([^()]*)\)", ended) if "+del" in rule.split()]
+        session = f"session:game:{{g1-{'a' * 32}}}:" + ":".join(["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"] * 2)
+        for rule in deletable:
+            self.assertFalse(any(fnmatchcase(session, key[1:]) for key in rule.split() if key.startswith("~")), rule)
 
     def test_final_admission_requires_explicit_opt_in_and_provisional_owner(self):
         scope = replace(SCOPE, run_id="firemud-play-acde0123")

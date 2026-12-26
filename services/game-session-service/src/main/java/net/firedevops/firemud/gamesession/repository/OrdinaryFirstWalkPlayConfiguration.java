@@ -236,7 +236,8 @@ class OrdinaryFirstWalkPlayConfiguration {
       GrpcFirstWalkIssuerCohortSourceClient cohorts,
       OrdinaryFirstWalkIssuerBootstrap issuers,
       AccountTenantCapacityClient capacity,
-      ObjectProvider<OrdinaryFirstWalkAdmission> admission) {
+      ObjectProvider<OrdinaryFirstWalkAdmission> admission,
+      ConnectedAdmissions connected) {
     // A finished admission has no public target any more, so its issuer is World's current one.
     BudgetedCurrentIssuerStateSource current =
         budget ->
@@ -258,6 +259,7 @@ class OrdinaryFirstWalkPlayConfiguration {
         capacity,
         // Admission itself needs the teardown owner, so it is looked up when a move is open.
         transitionId -> admission.getObject().settleMove(transitionId),
+        connected,
         Clock.systemUTC());
   }
 
