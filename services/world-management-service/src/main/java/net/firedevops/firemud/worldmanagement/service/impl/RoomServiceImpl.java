@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import net.firedevops.firemud.common.i18n.LocalizedTextVariants;
+import net.firedevops.firemud.common.redis.CacheRedis;
 import net.firedevops.firemud.worldmanagement.config.WorldProperties;
 import net.firedevops.firemud.worldmanagement.dto.RoomSnapshotDto;
 import net.firedevops.firemud.worldmanagement.dto.RoomSnapshotDto.RoomExitSnapshotDto;
@@ -36,7 +37,7 @@ public class RoomServiceImpl implements RoomService {
   private static final String DEFAULT_SOURCE_LOCALE = "en-NZ";
 
   private final RoomInstanceRepository roomInstanceRepository;
-  private final RedisTemplate<String, Object> redisTemplate;
+  @CacheRedis private final RedisTemplate<String, Object> redisTemplate;
   private final MeterRegistry meterRegistry;
   private final WorldProperties worldProperties;
   private final RoomInstanceExitRepository roomInstanceExitRepository;

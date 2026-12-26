@@ -51,7 +51,7 @@ management:
         liveness:
           include: livenessState
         readiness:
-          include: readinessState,db,redis,gameplayPathReadiness
+          include: readinessState,db,coordinationRedis,cacheRedis,gameplayPathReadiness
 game:
   tick-duration-ms: 1000
   tick-max-commands: 50

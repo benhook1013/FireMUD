@@ -4,6 +4,7 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.List;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.service.GameplayRuntimeRoomIds;
 import net.firedevops.firemud.gamesession.service.MovementEffectIdempotencyService;
 import net.firedevops.firemud.gamesession.service.SessionContext;
@@ -24,7 +25,7 @@ public final class RedisMovementEffectIdempotencyService
       value = "EI_EXPOSE_REP2",
       justification = "RedisTemplate is a shared Spring bean used only internally")
   public RedisMovementEffectIdempotencyService(
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       @Value("${FIREMUD_AUTH_SESSION_EXPIRATION_MS:3600000}") long sessionExpirationMs) {
     this.redisTemplate = redisTemplate;
     this.sessionTtl = Duration.ofMillis(sessionExpirationMs);
