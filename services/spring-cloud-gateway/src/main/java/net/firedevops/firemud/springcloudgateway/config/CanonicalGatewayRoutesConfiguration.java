@@ -133,6 +133,13 @@ public class CanonicalGatewayRoutesConfiguration {
                 2,
                 "POST"),
             route(
+                "account-auth-logout",
+                environment.getProperty(
+                    "FIREMUD_GATEWAY_ROUTE_ACCOUNT_URI", "http://account-service:8080"),
+                "/api/account/auth/logout",
+                2,
+                "POST"),
+            route(
                 "account-auth-request-password-reset",
                 environment.getProperty(
                     "FIREMUD_GATEWAY_ROUTE_ACCOUNT_URI", "http://account-service:8080"),

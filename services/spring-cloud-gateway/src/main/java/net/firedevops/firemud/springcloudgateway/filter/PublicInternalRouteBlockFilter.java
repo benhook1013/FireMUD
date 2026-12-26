@@ -32,21 +32,18 @@ public class PublicInternalRouteBlockFilter implements WebFilter, Ordered {
   private static final PathPattern UNAVAILABLE_PUBLIC_JOIN_ROUTE =
       PATH_PATTERN_PARSER.parse("/api/account/auth/bootstrap/join");
 
-  private final boolean joinAvailable;
+  private final boolean browserAvailable;
 
   public PublicInternalRouteBlockFilter() {
     this(false, false);
   }
 
-  /**
-   * Browser JOIN is available only beside the first-walk browser connection, where Telnet JOIN
-   * already uses the same Account operation.
-   */
+  /** Browser JOIN and logout are available only beside the first-walk browser connection. */
   @Autowired
   public PublicInternalRouteBlockFilter(
       @Value("${firemud.first-walk.enabled:false}") boolean firstWalk,
       @Value("${firemud.first-walk.browser.enabled:false}") boolean browser) {
-    joinAvailable = firstWalk && browser;
+    browserAvailable = firstWalk && browser;
   }
 
   @Override
@@ -67,15 +64,16 @@ public class PublicInternalRouteBlockFilter implements WebFilter, Ordered {
   private boolean targetsBlockedPath(HttpMethod method, PathContainer pathWithinApplication) {
     return targetsBlockedInternalPath(pathWithinApplication)
         || targetsUnavailableExternalAccountPath(pathWithinApplication)
-        || targetsUnavailablePublicJoinRoute(method, pathWithinApplication.value());
+        || targetsUnavailableBrowserRoute(method, pathWithinApplication.value());
   }
 
-  private boolean targetsUnavailablePublicJoinRoute(HttpMethod method, String path) {
-    if (joinAvailable || !HttpMethod.POST.equals(method)) {
+  private boolean targetsUnavailableBrowserRoute(HttpMethod method, String path) {
+    if (browserAvailable || !HttpMethod.POST.equals(method)) {
       return false;
     }
     String canonicalPath = canonicalizePublicRoutePath(path);
-    return UNAVAILABLE_PUBLIC_JOIN_ROUTE.matches(PathContainer.parsePath(canonicalPath));
+    return "/api/account/auth/logout".equals(canonicalPath)
+        || UNAVAILABLE_PUBLIC_JOIN_ROUTE.matches(PathContainer.parsePath(canonicalPath));
   }
 
   private String canonicalizePublicRoutePath(String path) {
