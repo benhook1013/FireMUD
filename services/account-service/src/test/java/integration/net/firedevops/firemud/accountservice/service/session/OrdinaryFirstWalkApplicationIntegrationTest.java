@@ -348,6 +348,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
       assertThat(qualification.acquire(scope, binding)).isEmpty();
       unlock(installer);
     }
+    aLostLeaseStillKeepsTheInstallerOutUntilTheTransactionEnds(scope, binding);
     // Leases never take the whole pool, and every one of them comes back.
     for (int round = 0; round < 2; round++) {
       var leases = new ArrayList<Lease>();
@@ -358,6 +359,60 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
       leases.forEach(Lease::close);
     }
     assertThat(installerCanReset()).isTrue();
+  }
+
+  /** The lease's own connection dies after the last check, before the transaction commits. */
+  private void aLostLeaseStillKeepsTheInstallerOutUntilTheTransactionEnds(
+      String scope, String binding) throws Exception {
+    AccountFirstWalkTestInstall.binding(install, 8, runId());
+    var transaction = new TransactionTemplate(running.getBean(PlatformTransactionManager.class));
+    try (var installer = installerConnection();
+        var held =
+            running
+                .getBean(AccountTenantCreationAdmissionCoordinationQualification.class)
+                .acquire(scope, binding)
+                .orElseThrow()) {
+      int lease = leaseBackend(installer);
+      transaction.executeWithoutResult(ignored -> {
+        held.requireCurrent();
+        terminate(installer, lease);
+        // Before any second check, which would itself join the lock.
+        assertThat(installerCanResetNow()).isFalse();
+        assertThatThrownBy(held::requireCurrent).hasMessageContaining("unavailable");
+      });
+      assertThat(installerCanReset()).isTrue();
+    }
+  }
+
+  private static int leaseBackend(java.sql.Connection installer) throws Exception {
+    try (var statement = installer.createStatement();
+        var result =
+            statement.executeQuery(
+                "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND mode = 'ShareLock'")) {
+      assertThat(result.next()).isTrue();
+      int pid = result.getInt(1);
+      assertThat(result.next()).isFalse();
+      return pid;
+    }
+  }
+
+  private static void terminate(java.sql.Connection installer, int pid) {
+    try (var statement = installer.prepareStatement("SELECT pg_terminate_backend(?, 5000)")) {
+      statement.setInt(1, pid);
+      try (var result = statement.executeQuery()) {
+        assertThat(result.next() && result.getBoolean(1)).isTrue();
+      }
+    } catch (java.sql.SQLException failed) {
+      throw new IllegalStateException(failed);
+    }
+  }
+
+  private static boolean installerCanResetNow() {
+    try {
+      return installerCanReset();
+    } catch (Exception failed) {
+      throw new IllegalStateException(failed);
+    }
   }
 
   /** The materializer's and readiness owners' normal steps, with Kubernetes' mounts by hand. */

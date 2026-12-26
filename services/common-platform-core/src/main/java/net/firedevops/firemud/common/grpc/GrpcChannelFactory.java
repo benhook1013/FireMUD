@@ -7,8 +7,6 @@ import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.io.File;
 import java.io.InputStream;
 import java.time.Duration;
-import java.util.Objects;
-import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLException;
 
 /** Builds outbound gRPC channels with FireMUD's standard TLS and keepalive behavior. */
@@ -19,22 +17,6 @@ public class GrpcChannelFactory {
    * admit pings at this rate or they answer with GOAWAY {@code too_many_pings}.
    */
   public static final Duration KEEP_ALIVE_TIME = Duration.ofSeconds(30);
-
-  private final KeyManagerFactory keys;
-
-  /** Reads the client certificate and key files once, when each channel is built. */
-  public GrpcChannelFactory() {
-    this(null);
-  }
-
-  private GrpcChannelFactory(KeyManagerFactory keys) {
-    this.keys = keys;
-  }
-
-  /** Channels that present {@code keys} instead of the client certificate and key files. */
-  public static GrpcChannelFactory presenting(KeyManagerFactory keys) {
-    return new GrpcChannelFactory(Objects.requireNonNull(keys, "keys"));
-  }
 
   public ManagedChannel buildChannel(
       String target, int defaultPort, CommonGrpcClientProperties properties, boolean keepAlive)
@@ -108,8 +90,8 @@ public class GrpcChannelFactory {
       }
     } else {
       sslBuilder.trustManager(new File(properties.getCaCert()));
-      if (keys != null) {
-        sslBuilder.keyManager(keys);
+      if (properties.getKeys() != null) {
+        sslBuilder.keyManager(properties.getKeys());
       } else if (properties.getCertChain() != null
           && !properties.getCertChain().isBlank()
           && properties.getPrivateKey() != null
