@@ -7,6 +7,7 @@ public final class FirstWalkPorts {
   public static final int WORLD_AUTHORING = 17610;
   public static final int WORLD_LAUNCH = 17611;
   public static final int WORLD_READ = 17612;
+  public static final int WORLD_PLAYER = 17613;
   public static final int WORLD_OPERATOR = 17619;
   public static final int GAME_DESIGN_TENANT_CREATION = 17620;
   public static final int GAME_DESIGN_INITIAL_DRAFT = 17621;

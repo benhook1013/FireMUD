@@ -102,18 +102,36 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
 
   /** Builds and validates one snapshot from exact UUID-qualified Account owner reads. */
   public Snapshot readCurrent(UUID accountUuid, UUID tenantUuid) {
-    return readCurrent(accountUuid, tenantUuid, null);
+    return readCurrent(accountUuid, tenantUuid, null, null, null).orElseThrow();
+  }
+
+  /**
+   * A confirmed lineage is not a new admission. An independently verified newer Account source with
+   * a non-ACTIVE lifecycle or a verified newer tenant authority is a definite refusal, not an
+   * unavailable positive snapshot. All other source and identity inconsistencies still throw.
+   */
+  Optional<Snapshot> readCurrentForConfirmedLineage(
+      UUID accountUuid,
+      UUID tenantUuid,
+      long admittedIssuanceFence,
+      long admittedTenantGeneration) {
+    return readCurrent(
+        accountUuid, tenantUuid, null, admittedIssuanceFence, admittedTenantGeneration);
   }
 
   /** Requalifies an unchanged membership only under the exact currently verified paid receipt. */
   Snapshot requalifyPaidAcquisition(
       UUID accountUuid, UUID tenantUuid, AccountHostingSubscriptionCurrentReceipt receipt) {
     Objects.requireNonNull(receipt);
-    return readCurrent(accountUuid, tenantUuid, receipt);
+    return readCurrent(accountUuid, tenantUuid, receipt, null, null).orElseThrow();
   }
 
-  private Snapshot readCurrent(
-      UUID accountUuid, UUID tenantUuid, AccountHostingSubscriptionCurrentReceipt paidReceipt) {
+  private Optional<Snapshot> readCurrent(
+      UUID accountUuid,
+      UUID tenantUuid,
+      AccountHostingSubscriptionCurrentReceipt paidReceipt,
+      Long admittedIssuanceFence,
+      Long admittedTenantGeneration) {
     requireOwnerTransaction();
     requireCanonicalUuid(accountUuid, "Account UUID");
     requireCanonicalUuid(tenantUuid, "tenant UUID");
@@ -142,7 +160,19 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
         accounts
             .findByAccountUuid(accountUuid)
             .orElseThrow(() -> unavailable("Canonical Account row is absent"));
-    requireActiveCanonicalAccount(account, accountUuid, currentSources.account());
+    requireCanonicalAccountIdentity(account, accountUuid, currentSources.account());
+    if (account.getLifecycleState() != AccountLifecycleState.ACTIVE) {
+      // The prior lineage was ACTIVE. A lawful lifecycle transition has a closed source event
+      // and advances its issuance fence. Missing or contradictory evidence remains unavailable.
+      if (admittedIssuanceFence != null
+          && admittedIssuanceFence > 0L
+          && account.getLifecycleState() != null
+          && currentSources.account().checkpoint().sequence() > 0L
+          && composite.issuanceFence().value() > admittedIssuanceFence) {
+        return Optional.empty();
+      }
+      throw unavailable("Current Account lifecycle or insert provenance is unavailable");
+    }
 
     FreshTenantCreationEvidence freshTenant =
         freshTenants
@@ -217,16 +247,6 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
         currentSources.account(),
         currentSources.canonicalAccountProjection().sourceEvent());
 
-    checkpoints.add(
-        validatorCheckpoint(tenantCheckpoint.outboxStreamKey(), tenantCheckpoint.outboxSequence()));
-    sourceEvents.add(
-        sourceEvidence(
-            tenantCheckpoint.outboxStreamKey(),
-            tenantCheckpoint.outboxSequence(),
-            tenantCheckpoint.sourceEventId(),
-            tenantCheckpoint.sourceEventDigest(),
-            decodeUtf8(tenantEvent.payload(), "tenant authority event")));
-
     MembershipEvent memberEvent = null;
     Optional<Checkpoint> memberCheckpoint = outbox.readCheckpoint(memberStream);
     if (membership.isPresent()) {
@@ -271,6 +291,70 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
       checkpoints.add(validatorCheckpoint(memberStream, 0L));
     }
 
+    // Tenant source publication does not rewrite every membership checkpoint. For an admitted
+    // lineage only, a strict generation advance can be a definite refusal. Revalidate the
+    // membership against its exact historical tenant event, never by weakening the current
+    // snapshot validator or returning that historical carrier as current admission evidence.
+    boolean supersededTenant = false;
+    TenantAuthorityEventV1Codec.Event snapshotTenant = tenantEvent;
+    String snapshotTenantId = tenantCheckpoint.sourceEventId();
+    String snapshotTenantDigest = tenantCheckpoint.sourceEventDigest();
+    if (admittedTenantGeneration != null && memberEvent != null) {
+      long memberTenantGeneration =
+          Long.parseLong(
+              memberEvent.authorityTuple().tenantAuthorityGeneration().get(tenantUuid.toString()));
+      if (memberTenantGeneration < tenantScope.generation()) {
+        if (admittedTenantGeneration <= 0L || memberTenantGeneration < admittedTenantGeneration) {
+          throw unavailable("Retained membership tenant authority predates the admitted lineage");
+        }
+        if (tenantEvent.tenantAuthoritySourceVersion() != tenantScope.generation()) {
+          throw unavailable("Current tenant authority generation and source version differ");
+        }
+        var cutoff =
+            memberEvent
+                .authorityTuple()
+                .tenantBillingCutoff()
+                .orElseThrow(() -> unavailable("Historical membership tenant cutoff is absent"))
+                .get(tenantUuid.toString());
+        if (cutoff == null
+            || !Long.toString(memberTenantGeneration).equals(cutoff.tenantAuthorityGeneration())
+            || !tenantEvent.outboxStreamKey().equals(cutoff.outboxStreamKey())
+            || Long.parseLong(cutoff.outboxSequence()) >= tenantEvent.outboxSequence()
+            || Long.parseLong(cutoff.tenantBillingSequence())
+                >= tenantEvent.tenantBillingSequence()) {
+          throw unavailable("Historical membership tenant cutoff is inconsistent");
+        }
+        Event historical =
+            outbox
+                .findEvent(cutoff.outboxStreamKey(), Long.parseLong(cutoff.outboxSequence()))
+                .orElseThrow(() -> unavailable("Historical tenant authority event is absent"));
+        snapshotTenant = TenantAuthorityEventV1Codec.verify(historical.payload());
+        if (!freshTenant.equals(snapshotTenant.sourceEvidence())
+            || !tenantUuid.equals(snapshotTenant.tenantId())
+            || snapshotTenant.tenantAuthorityGeneration() != memberTenantGeneration
+            || snapshotTenant.tenantAuthoritySourceVersion() != memberTenantGeneration
+            || !historical.outboxStreamKey().equals(snapshotTenant.outboxStreamKey())
+            || historical.outboxSequence() != snapshotTenant.outboxSequence()
+            || !historical.requestId().equals(snapshotTenant.requestId().toString())
+            || !historical.eventId().equals(snapshotTenant.eventId().toString())
+            || !historical.eventDigest().equals(snapshotTenant.eventDigest())) {
+          throw unavailable("Historical tenant authority event differs from its exact source");
+        }
+        snapshotTenantId = historical.eventId();
+        snapshotTenantDigest = historical.eventDigest();
+        supersededTenant = true;
+      }
+    }
+    checkpoints.add(
+        validatorCheckpoint(snapshotTenant.outboxStreamKey(), snapshotTenant.outboxSequence()));
+    sourceEvents.add(
+        sourceEvidence(
+            snapshotTenant.outboxStreamKey(),
+            snapshotTenant.outboxSequence(),
+            snapshotTenantId,
+            snapshotTenantDigest,
+            decodeUtf8(snapshotTenant.payload(), "tenant authority event")));
+
     checkpoints.sort(
         Comparator.comparing(
             RuntimeMembershipAuthorityEvidenceValidator.Checkpoint::outboxStreamKey, UTF8_ORDER));
@@ -279,7 +363,8 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
         new AuthorityTuple(
             Long.toString(composite.issuer().generation()),
             Long.toString(composite.account().generation()),
-            Map.of(tenantUuid.toString(), Long.toString(tenantScope.generation())),
+            Map.of(
+                tenantUuid.toString(), Long.toString(snapshotTenant.tenantAuthorityGeneration())),
             Map.of(tenantUuid.toString(), Long.toString(membershipScope.generation())),
             List.of(),
             currentSources
@@ -294,10 +379,10 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
                 Map.of(
                     tenantUuid.toString(),
                     new TenantBillingCutoff(
-                        Long.toString(tenantEvent.tenantAuthorityGeneration()),
-                        Long.toString(tenantEvent.tenantBillingSequence()),
-                        tenantEvent.outboxStreamKey(),
-                        Long.toString(tenantEvent.outboxSequence())))));
+                        Long.toString(snapshotTenant.tenantAuthorityGeneration()),
+                        Long.toString(snapshotTenant.tenantBillingSequence()),
+                        snapshotTenant.outboxStreamKey(),
+                        Long.toString(snapshotTenant.outboxSequence())))));
     Snapshot snapshot =
         new Snapshot(
             ISSUER,
@@ -321,10 +406,10 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
             .equals(tuple.tenantAuthorityGeneration())) {
       appendPaidCheckpoint(
           accountUuid, tenantUuid, paidReceipt, tenantEvent, pair, memberEvent, snapshot);
-      return readCurrent(accountUuid, tenantUuid);
+      return Optional.of(readCurrent(accountUuid, tenantUuid));
     }
     RuntimeMembershipAuthorityEvidenceValidator.validate(snapshot);
-    return snapshot;
+    return supersededTenant ? Optional.empty() : Optional.of(snapshot);
   }
 
   private void appendPaidCheckpoint(
@@ -394,7 +479,7 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
     }
   }
 
-  private static void requireActiveCanonicalAccount(
+  private static void requireCanonicalAccountIdentity(
       Account account, UUID accountUuid, CurrentSourceEvidence source) {
     if (account.getId() == null
         || account.getId() <= 0L
@@ -402,7 +487,6 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
         || account.getAccountUuidProvenance() != AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT
         || account.getAccountUuidSourceNumericId() == null
         || account.getAccountUuidSourceNumericId() <= 0L
-        || account.getLifecycleState() != AccountLifecycleState.ACTIVE
         || !Objects.equals(source.accountSourceNumericId(), account.getId())
         || !AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT
             .name()

@@ -91,7 +91,7 @@ class WorldCanonicalInitialPlayerLocationRepositoryPostgresIntegrationTest {
               "INITIAL_REGION_MAPPING_SQL");
       queryField.setAccessible(true);
       String regionMappingSql = java.util.Objects.requireNonNull((String) queryField.get(null));
-      Object[] unboundSelectors = new Object[15];
+      Object[] unboundSelectors = new Object[14];
       assertThat(dsl.fetch("EXPLAIN " + regionMappingSql, unboundSelectors)).isNotEmpty();
 
       var associationRepository =

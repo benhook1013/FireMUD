@@ -29,6 +29,7 @@ class OrdinaryFirstWalkWorldConfigurationTest {
   private static final int[] PORTS = {
     FirstWalkPorts.WORLD_AUTHORING,
     FirstWalkPorts.WORLD_LAUNCH,
+    FirstWalkPorts.WORLD_PLAYER,
     FirstWalkPorts.WORLD_READ,
     FirstWalkPorts.WORLD_OPERATOR
   };
@@ -58,7 +59,7 @@ class OrdinaryFirstWalkWorldConfigurationTest {
   }
 
   @Test
-  void bindsItsFourPrivateListenersAndReleasesThem() {
+  void bindsItsFivePrivateListenersAndReleasesThem() {
     FirstWalkStartupContract.exactWhenOn(runner, install, PORTS);
   }
 

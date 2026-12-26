@@ -9,6 +9,7 @@ import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.Context;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -30,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -355,6 +357,52 @@ class AccountJwtJwksApiTransportTest {
   }
 
   @Test
+  void observationBodyUsesRemainingCallerDeadlineInsteadOfFreshTransportTimeout() throws Exception {
+    CountDownLatch bodyStarted = new CountDownLatch(1);
+    CountDownLatch releaseBody = new CountDownLatch(1);
+    CountDownLatch bodyHandlerCompleted = new CountDownLatch(1);
+    AtomicBoolean releaseBodyTimedOut = new AtomicBoolean();
+    HttpsServer server =
+        startServer(
+            pki.trustedServer(),
+            exchange -> {
+              exchange.getResponseHeaders().set("Content-Type", "application/json");
+              exchange.sendResponseHeaders(200, 0);
+              try (OutputStream body = exchange.getResponseBody()) {
+                body.write('{');
+                body.flush();
+                bodyStarted.countDown();
+                releaseBodyTimedOut.set(!releaseBody.await(3, TimeUnit.SECONDS));
+              } catch (IOException ignored) {
+                // The client closes the response stream at the caller's deadline.
+              } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+              } finally {
+                bodyHandlerCompleted.countDown();
+              }
+            });
+    AccountJwtJwksApiBinding binding = transportBinding(server, pki.trustedCa(), NORMAL_TIMEOUT);
+    try (var scheduler = Executors.newSingleThreadScheduledExecutor();
+        ApiOperation operation = binding.beginOperation();
+        Context.CancellableContext caller =
+            Context.ROOT.withDeadlineAfter(500, TimeUnit.MILLISECONDS, scheduler)) {
+      long startedAt = System.nanoTime();
+      try {
+        assertThatThrownBy(
+                () -> operation.sendObservation(ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null, caller))
+            .isInstanceOf(AccountJwtJwksApiBinding.ApiTransportException.class);
+        assertThat(bodyStarted.await(1, TimeUnit.SECONDS)).isTrue();
+        assertThat(Duration.ofNanos(System.nanoTime() - startedAt))
+            .isLessThan(Duration.ofSeconds(2));
+      } finally {
+        releaseBody.countDown();
+      }
+    }
+    assertThat(bodyHandlerCompleted.await(1, TimeUnit.SECONDS)).isTrue();
+    assertThat(releaseBodyTimedOut.get()).isFalse();
+  }
+
+  @Test
   void oversizedHttpsResponseIsRejectedWithoutAcceptingPartialBytes() throws Exception {
     AtomicInteger handlerCalls = new AtomicInteger();
     byte[] oversized = new byte[1024 * 1024 + 1];
@@ -383,7 +431,7 @@ class AccountJwtJwksApiTransportTest {
     fixture.projectToken("..0002", "renewed-test-bearer", "token");
 
     assertThatThrownBy(() -> inFlight.send(ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null))
-        .isInstanceOf(AccountJwtJwksApiBinding.BindingRejectedException.class);
+        .isInstanceOf(AccountJwtJwksApiBinding.BearerRenewedException.class);
     inFlight.close();
     assertThat(binding.current().namespace()).isEqualTo(NAMESPACE);
   }

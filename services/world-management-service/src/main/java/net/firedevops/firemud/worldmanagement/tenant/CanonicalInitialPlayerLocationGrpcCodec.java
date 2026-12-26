@@ -264,8 +264,7 @@ final class CanonicalInitialPlayerLocationGrpcCodec {
     if (placement.getOutcome()
             != CanonicalInitialPlayerLocationOutcome
                 .CANONICAL_INITIAL_PLAYER_LOCATION_OUTCOME_APPLIED
-        || placementRoomKey != result.runtimeRoomInstanceKey()
-        || result.lifecycleEvidence().runtimeRoomInstanceId() != result.runtimeRoomInstanceKey()
+        || result.lifecycleEvidence().runtimeRoomInstanceId() != placementRoomKey
         || !result.placementResult().startLocation().equals(lifecycle.startLocation())
         || !"ACTIVE".equals(lifecycle.lifecycleStatus())
         || lifecycle.lifecycleEpoch() != selection.activeLifecycleEpoch()

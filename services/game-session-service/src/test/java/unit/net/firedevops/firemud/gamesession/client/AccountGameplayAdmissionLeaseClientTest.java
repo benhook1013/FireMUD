@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.account.v1.AbortGameplayAdmissionLeaseRequest;
@@ -46,6 +47,8 @@ import net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequ
 import net.firedevops.firemud.account.v1.FinalizeGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.IssueOriginalNewGameplayCredentialRequest;
 import net.firedevops.firemud.account.v1.OriginalNewAdmissionConfirmationResponse;
+import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageRequest;
+import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageResponse;
 import net.firedevops.firemud.account.v1.ReadGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
@@ -53,6 +56,7 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalAckReceiptEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalLeaseRequest;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.State;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Candidate;
@@ -714,6 +718,101 @@ class AccountGameplayAdmissionLeaseClientTest {
                 .hasNoCause();
             assertThat(throwableText(failure)).doesNotContain(JWT);
           });
+    } finally {
+      stop(server);
+    }
+  }
+
+  @Test
+  void lineageReadAcceptsOnlyTheExactActiveReplyWithinItsShortDeadline() throws Exception {
+    var lineage =
+        new OriginalNewLineage(REQUEST_ID, OTHER_ID, 7L, "a".repeat(64), "b".repeat(64), 1L, 9L);
+    var changed =
+        new OriginalNewLineage(REQUEST_ID, OTHER_ID, 7L, "a".repeat(64), "b".repeat(64), 1L, 10L);
+    var peers = new CopyOnWriteArrayList<String>();
+    var deadlines = new CopyOnWriteArrayList<Deadline>();
+    var remaining = new CopyOnWriteArrayList<Long>();
+    var mode = new AtomicInteger();
+    Server server =
+        server(
+            "account-server",
+            new AccountGameplayAdmissionLeaseServiceGrpc
+                .AccountGameplayAdmissionLeaseServiceImplBase() {
+              @Override
+              public void readActiveOriginalNewGameplayLineage(
+                  ReadActiveOriginalNewGameplayLineageRequest request,
+                  StreamObserver<ReadActiveOriginalNewGameplayLineageResponse> observer) {
+                capture(peers, deadlines, remaining);
+                var requested =
+                    AccountGameplayAdmissionLeaseGrpcCodec.parseReadActiveOriginalNewLineageRequest(
+                        request);
+                switch (mode.get()) {
+                  case 0 -> reply(observer, requested);
+                  case 1 -> reply(observer, changed);
+                  case 2 -> observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+                  case 3 -> observer.onError(Status.UNAVAILABLE.asRuntimeException());
+                  default -> {
+                    // Never answer; only the client deadline can end the call.
+                  }
+                }
+              }
+
+              private void reply(
+                  StreamObserver<ReadActiveOriginalNewGameplayLineageResponse> observer,
+                  OriginalNewLineage active) {
+                observer.onNext(
+                    AccountGameplayAdmissionLeaseGrpcCodec.toReadActiveOriginalNewLineageResponse(
+                        active));
+                observer.onCompleted();
+              }
+            });
+    try (var client = client(server)) {
+      client.init();
+      client.requireActiveOriginalNewLineage(lineage);
+      assertThat(peers).containsExactly(GAME_SESSION_PEER);
+      assertThat(remaining.getFirst()).isPositive().isLessThanOrEqualTo(2_000_000_000L);
+
+      try (var executor = Executors.newSingleThreadExecutor()) {
+        // TLS reload owns this monitor while constructing its replacement channel.
+        synchronized (client) {
+          var read = executor.submit(() -> client.requireActiveOriginalNewLineage(lineage));
+          read.get(5L, TimeUnit.SECONDS);
+        }
+        // A caller's shorter gRPC context deadline still bounds the selected RPC.
+        try (var scheduler = Executors.newSingleThreadScheduledExecutor()) {
+          try (var context = Context.current().withDeadlineAfter(1L, TimeUnit.SECONDS, scheduler)) {
+            context.run(() -> client.requireActiveOriginalNewLineage(lineage));
+          }
+        }
+      }
+      assertThat(peers).containsExactly(GAME_SESSION_PEER, GAME_SESSION_PEER, GAME_SESSION_PEER);
+      assertThat(remaining.get(1)).isPositive().isLessThanOrEqualTo(2_000_000_000L);
+      assertThat(remaining.get(2)).isPositive().isLessThanOrEqualTo(1_000_000_000L);
+
+      mode.set(1);
+      assertThatThrownBy(() -> client.requireActiveOriginalNewLineage(lineage))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Account returned invalid original-new lineage evidence");
+      for (var refusal :
+          List.of(
+              Status.Code.FAILED_PRECONDITION,
+              Status.Code.UNAVAILABLE,
+              Status.Code.DEADLINE_EXCEEDED)) {
+        mode.incrementAndGet();
+        assertSanitizedStatusFailure(
+            () -> client.requireActiveOriginalNewLineage(lineage),
+            refusal,
+            "Account original-new lineage is not active");
+      }
+      TransactionSynchronizationManager.setActualTransactionActive(true);
+      try {
+        assertThatThrownBy(() -> client.requireActiveOriginalNewLineage(lineage))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("requires no ambient SQL");
+      } finally {
+        TransactionSynchronizationManager.setActualTransactionActive(false);
+      }
+      assertThat(peers).hasSize(7);
     } finally {
       stop(server);
     }

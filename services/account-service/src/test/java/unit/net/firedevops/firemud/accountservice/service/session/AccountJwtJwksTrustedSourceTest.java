@@ -403,7 +403,7 @@ class AccountJwtJwksTrustedSourceTest {
     when(operation.binding()).thenReturn(parsed);
     var reviewStatus = new AtomicInteger(503);
     var json = JsonMapper.builder().build();
-    when(operation.send(any(), any()))
+    when(operation.sendObservation(any(), any(), any()))
         .thenAnswer(invocation -> {
           ApiCall call = invocation.getArgument(0);
           int status = call == ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL ? reviewStatus.get() : 200;
