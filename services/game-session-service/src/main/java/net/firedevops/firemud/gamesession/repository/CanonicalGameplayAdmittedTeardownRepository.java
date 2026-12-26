@@ -217,7 +217,7 @@ final class CanonicalGameplayAdmittedTeardownRepository {
             + """
                   AND (retry.next_try_at IS NULL OR retry.next_try_at <= statement_timestamp())
                 ORDER BY coalesce(retry.next_try_at, t.created_at), t.transition_id
-                LIMIT 1 FOR NO KEY UPDATE OF source SKIP LOCKED
+                LIMIT 1 FOR NO KEY UPDATE OF t, source SKIP LOCKED
             )
             INSERT INTO game_session_admitted_teardown_retry AS r
                 (transition_id, duty, attempts, next_try_at)
@@ -383,7 +383,7 @@ final class CanonicalGameplayAdmittedTeardownRepository {
         != 1) throw conflict();
   }
 
-  private static void noAmbientTransaction() {
+  static void noAmbientTransaction() {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) throw conflict();
   }

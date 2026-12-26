@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -20,6 +21,7 @@ import net.firedevops.firemud.gamesession.repository.AdmittedTeardownSweep.Duty;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class AdmittedGameplayTeardownConfigurationTest {
   private static final String GAMEPLAY = "firemud.game-session.authenticated-gameplay.enabled=";
@@ -69,6 +71,24 @@ class AdmittedGameplayTeardownConfigurationTest {
                 .hasNotFailed()
                 .hasSingleBean(AdmittedGameplayTeardown.class)
                 .hasSingleBean(AdmittedGameplayTeardownConfiguration.Sweep.class));
+  }
+
+  @Test
+  void aCallerCannotDispatchWorkFromInsideItsTransaction() {
+    var sweep =
+        new AdmittedTeardownSweep(
+            duty -> {
+              throw new AssertionError("Unexpected claim");
+            },
+            (duty, id) -> false,
+            Duration.ofSeconds(4));
+    TransactionSynchronizationManager.initSynchronization();
+    try {
+      assertThatThrownBy(sweep::run)
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
+    } finally {
+      TransactionSynchronizationManager.clearSynchronization();
+    }
   }
 
   @Test

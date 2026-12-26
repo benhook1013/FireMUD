@@ -44,6 +44,8 @@ final class AdmittedTeardownSweep {
 
   /** Counts deferred attempts, including a busy or timed out duty. Never counts the backlog. */
   int run() {
+    // Spring tracks transactions on the calling thread, before we dispatch any work.
+    CanonicalGameplayAdmittedTeardownRepository.noAmbientTransaction();
     int deferred = 0;
     for (Duty duty : Duty.values()) {
       if (Thread.currentThread().isInterrupted()) break;

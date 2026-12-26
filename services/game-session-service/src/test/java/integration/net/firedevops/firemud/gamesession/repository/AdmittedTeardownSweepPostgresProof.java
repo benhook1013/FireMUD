@@ -44,6 +44,7 @@ final class AdmittedTeardownSweepPostgresProof {
       scoped.setMaximumPoolSize(5);
       try (var workers = new HikariDataSource(scoped)) {
         var proof = new AdmittedTeardownSweepPostgresProof(DSL.using(workers, SQLDialect.POSTGRES));
+        proof.lockedTransition();
         proof.backlog();
         proof.race();
         proof.crashBeforeCall();
@@ -90,6 +91,25 @@ final class AdmittedTeardownSweepPostgresProof {
         SELECT transition_id,'TERMINAL' state FROM game_session_canonical_binding_transition
         WHERE candidate_binding_ref>160
         """);
+  }
+
+  private void lockedTransition() {
+    // The retry row references the transition. Skip a locked parent before the insert can wait.
+    UUID first =
+        sql.transactionResult(configuration -> {
+          UUID locked =
+              DSL.using(configuration)
+                  .fetchSingle(
+                      """
+                      SELECT transition_id FROM game_session_canonical_binding_transition
+                      WHERE status='PROVISIONAL' ORDER BY created_at, transition_id LIMIT 1 FOR UPDATE
+                      """)
+                  .get(0, UUID.class);
+          assertThat(claims.claim(FINAL, 100)).isNotNull().isNotEqualTo(locked);
+          return locked;
+        });
+    assertThat(claims.claim(FINAL, 100)).isEqualTo(first);
+    sql.execute("DELETE FROM " + RETRY);
   }
 
   private void backlog() {
