@@ -589,7 +589,11 @@ class RegistrationTest(unittest.TestCase):
         self.operators = FakeOperators(self.events)
         self.world = [{"metadata": {}}]
         self.registration = registrations.Registration(
-            SimpleNamespace(items=lambda *_: self.world), self.operators, self.journal)
+            SimpleNamespace(items=lambda *_: self.world), self.operators, self.journal, sleep=self.wait)
+
+    def wait(self, seconds):
+        self.assertGreater(seconds, owners.REGISTER_SECONDS)
+        self.events.append("wait")
 
     def register(self, raw):
         return self.registration.register(raw, wire.digest(raw))
@@ -630,12 +634,14 @@ class RegistrationTest(unittest.TestCase):
         self.journal.registration = {"revision": 0, "digest": wire.digest(b"two"), "state": "SENT"}
         self.operators.arriving = [b"two"]
         self.registration.revoke_before_change()
+        self.assertEqual(self.events[2:], ["wait", "revoke", "revoke"])
         self.assertEqual([row["revoked"] for row in self.operators.rows], [True, True])
         self.assertEqual((self.journal.registration["revision"], self.journal.registration["state"]), (2, "REVOKED"))
 
     def test_a_first_registration_that_never_arrived_leaves_nothing_to_revoke(self):
         self.journal.registration = {"revision": 0, "digest": wire.digest(b"one"), "state": "SENT"}
         self.registration.revoke_before_change()
+        self.assertEqual(self.events, ["wait", "revoke"])
         self.assertIsNone(self.journal.registration)
 
     def test_a_world_pod_that_is_ending_still_counts(self):
@@ -1367,7 +1373,8 @@ class InstallOrderTest(unittest.TestCase):
                 self.operators = FakeServiceOperators(self.events, self.cluster)
             tool.cluster, tool.operators = self.cluster, self.operators
             tool.operators.journal = tool.journal
-            tool.registration = registrations.Registration(self.cluster, self.operators, tool.journal)
+            tool.registration = registrations.Registration(
+                self.cluster, self.operators, tool.journal, sleep=self.sleeps.append)
         return tool.cluster
 
     def run_tool(self, **options):
