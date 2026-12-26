@@ -754,6 +754,30 @@ final class RegionRunTest {
   }
 
   @Test
+  void noReplyToAnAuthorizedSettlementCannotStartAnotherWorldCall() {
+    var before = start(REGION);
+    loseReply = true;
+    tick(before);
+    var original = open;
+    unavailable = Phase.SETTLE;
+    resumeAt.set(TimeUnit.SECONDS.toNanos(30));
+    var next =
+        new RegionRun(new Target(REGION, 1, Optional.of(installed), 250), services, time.get());
+    when(recovery.reserveRetry(any(), eq(original.id())))
+        .thenReturn(new RegionCommands.Retry(17_285, 0, false))
+        .thenReturn(new RegionCommands.Retry(17_285, 0, true));
+    next.run();
+    time.set(next.retryAt);
+    next.run();
+    assertThat(next.lost()).isTrue();
+    assertThat(open).isSameAs(original);
+    assertThat(outcome).isNull();
+    verify(calls, times(2)).settle(any(), any()); // Startup and the authorized recovery.
+    verify(calls).apply(any(), any(), anyBoolean());
+    verify(recovery, never()).finish(any(), any(), any());
+  }
+
+  @Test
   void anExhaustedApplyNeverDispatchesAnotherCopyOrInventsAReply() {
     loseReply = true;
     var run = start(REGION);
