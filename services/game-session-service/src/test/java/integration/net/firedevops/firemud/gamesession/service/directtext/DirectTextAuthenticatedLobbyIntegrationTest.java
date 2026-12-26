@@ -435,7 +435,13 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
     assertThat(second.requestId()).isNotEqualTo(first.requestId());
     assertThat(dsl.fetchCount(DSL.table(SCOPE))).isEqualTo(2);
     assertThat(dsl.fetchCount(DSL.table(JOIN))).isEqualTo(2);
-    assertThat(parentJson()).isEqualTo(parentBeforeMigration);
+    // V1093 adds exactly these two columns, and this LOGIN is still in use.
+    var expected =
+        dsl.fetchSingle(
+                "SELECT (?::jsonb || '{\"finished_at\":null,\"next_try_at\":null}'::jsonb)::text AS value",
+                parentBeforeMigration)
+            .get("value", String.class);
+    assertThat(parentJson()).isEqualTo(expected);
   }
 
   @Test
