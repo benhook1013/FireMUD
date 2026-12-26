@@ -1,12 +1,12 @@
 package net.firedevops.firemud.gamesession.service;
 
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayLoginAccountClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
@@ -26,7 +26,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 /**
  * Unregistered original LOGIN cleanup orchestration. No Authenticate dispatch/replay, credential
  * reconstruction, live context installation, admission or wire success is offered. Ordinary secret
- * loss is cleanup-only; all retained originals remain lifecycle owned without an expiry policy.
+ * loss is cleanup-only; terminal receipt retention belongs to the journal.
  */
 public final class InitialGameplayLoginCleanupOwner {
   private static final Logger LOG = LoggerFactory.getLogger(InitialGameplayLoginCleanupOwner.class);
@@ -35,7 +35,7 @@ public final class InitialGameplayLoginCleanupOwner {
 
   /** Originals whose abandonment never became durable. Non-secret, and lost with this process. */
   private final Set<InitialGameplayLoginAttemptCoordinates> unrecorded =
-      ConcurrentHashMap.newKeySet();
+      Collections.synchronizedSet(new LinkedHashSet<>());
 
   private final InitialGameplayLoginCoordinationJournalRepository journal;
   private final InitialGameplayLoginAttemptClosure closure;
@@ -125,32 +125,32 @@ public final class InitialGameplayLoginCleanupOwner {
     }
   }
 
-  /**
-   * Repeats the exact retirement of every abandoned original without a terminal Account receipt,
-   * including originals another process abandoned. It never abandons an attempt nobody gave up. One
-   * stuck original does not hold back the others. Returns how many are left.
-   */
+  /** One bounded pass. Return the number of attempted retirements that still need work. */
   public int resumeUnfinished() {
     requireNoTransaction();
+    // Rotate failed local writes without copying the entire backlog or starving the durable queue.
+    List<InitialGameplayLoginAttemptCoordinates> local;
+    synchronized (unrecorded) {
+      local = unrecorded.stream().limit(PAGE / 4).toList();
+      for (var original : local) {
+        unrecorded.remove(original);
+        unrecorded.add(original);
+      }
+    }
     var remaining = new HashSet<InitialGameplayLoginAttemptCoordinates>();
-    for (var coordinates : List.copyOf(unrecorded)) {
+    for (var coordinates : local) {
       if (neverReserved(coordinates)) {
         unrecorded.remove(coordinates);
       } else if (!terminal(abandonAndRetire(coordinates))) {
         remaining.add(coordinates);
       }
     }
-    Optional<UUID> after = Optional.empty();
-    while (true) {
-      var page = journal.readUnfinishedAbandonments(after, PAGE);
-      for (var coordinates : page) {
-        if (!remaining.contains(coordinates) && !terminal(abandonAndRetire(coordinates))) {
-          remaining.add(coordinates);
-        }
+    for (var coordinates : journal.claimDueAbandonments(PAGE - local.size())) {
+      if (!remaining.contains(coordinates) && !terminal(abandonAndRetire(coordinates))) {
+        remaining.add(coordinates);
       }
-      if (page.size() < PAGE) return remaining.size();
-      after = Optional.of(page.getLast().requestId());
     }
+    return remaining.size();
   }
 
   /** Account is asked only after a reservation was read back, so without one nothing is left. */
@@ -164,7 +164,8 @@ public final class InitialGameplayLoginCleanupOwner {
 
   private static boolean terminal(CleanupObservation observation) {
     return observation.status() == Status.ACCOUNT_RETIRED
-        || observation.status() == Status.ACCOUNT_NO_TOKEN;
+        || observation.status() == Status.ACCOUNT_NO_TOKEN
+        || observation.status() == Status.ACCOUNT_EXPIRED;
   }
 
   private CleanupObservation retireWithinQualifiedClosure(
@@ -200,6 +201,7 @@ public final class InitialGameplayLoginCleanupOwner {
           case PENDING -> Status.ACCOUNT_PENDING;
           case RETIRED -> Status.ACCOUNT_RETIRED;
           case NO_TOKEN -> Status.ACCOUNT_NO_TOKEN;
+          case EXPIRED -> Status.ACCOUNT_EXPIRED;
         },
         previous,
         Optional.of(receipt));
@@ -255,7 +257,8 @@ public final class InitialGameplayLoginCleanupOwner {
     HELD,
     ACCOUNT_PENDING,
     ACCOUNT_RETIRED,
-    ACCOUNT_NO_TOKEN
+    ACCOUNT_NO_TOKEN,
+    ACCOUNT_EXPIRED
   }
 
   /**

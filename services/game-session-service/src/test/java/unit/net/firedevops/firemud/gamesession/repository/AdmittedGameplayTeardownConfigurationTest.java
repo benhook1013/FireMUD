@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -8,14 +9,19 @@ import static org.mockito.Mockito.when;
 
 import io.lettuce.core.RedisClient;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
+import net.firedevops.firemud.gamesession.repository.AdmittedTeardownSweep.Duty;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class AdmittedGameplayTeardownConfigurationTest {
   private static final String GAMEPLAY = "firemud.game-session.authenticated-gameplay.enabled=";
@@ -65,6 +71,62 @@ class AdmittedGameplayTeardownConfigurationTest {
                 .hasNotFailed()
                 .hasSingleBean(AdmittedGameplayTeardown.class)
                 .hasSingleBean(AdmittedGameplayTeardownConfiguration.Sweep.class));
+  }
+
+  @Test
+  void aCallerCannotDispatchWorkFromInsideItsTransaction() {
+    var sweep =
+        new AdmittedTeardownSweep(
+            duty -> {
+              throw new AssertionError("Unexpected claim");
+            },
+            (duty, id) -> false,
+            Duration.ofSeconds(4));
+    TransactionSynchronizationManager.initSynchronization();
+    try {
+      assertThatThrownBy(sweep::run)
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);
+    } finally {
+      TransactionSynchronizationManager.clearSynchronization();
+    }
+  }
+
+  @Test
+  void aBlockedCallCannotTakeTheNextSliceOrOverlapItself() throws Exception {
+    var claimed = new ConcurrentHashMap<Duty, Integer>();
+    var resume = new CountDownLatch(1);
+    var finished = new CountDownLatch(1);
+    var sweep =
+        new AdmittedTeardownSweep(
+            duty -> {
+              int count = claimed.merge(duty, 1, Integer::sum);
+              return duty == Duty.RELEASE || count == 1 ? UUID.randomUUID() : null;
+            },
+            (duty, id) -> {
+              if (duty == Duty.RELEASE) {
+                try {
+                  if (!resume.await(5, TimeUnit.SECONDS))
+                    throw new AssertionError("Blocked scheduler");
+                } catch (InterruptedException stopped) {
+                  throw new AssertionError(stopped);
+                } finally {
+                  finished.countDown();
+                }
+              }
+              return true;
+            },
+            Duration.ofMillis(250));
+    try {
+      assertThat(sweep.run()).isOne();
+      assertThat(sweep.run()).isOne();
+      assertThat(claimed)
+          .containsEntry(Duty.RELEASE, 1)
+          .containsEntry(Duty.FINAL, 3)
+          .containsEntry(Duty.RECEIPT, 3);
+    } finally {
+      resume.countDown();
+    }
+    assertThat(finished.await(5, TimeUnit.SECONDS)).isTrue();
   }
 
   @Test

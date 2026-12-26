@@ -753,6 +753,90 @@ class InitialGameplayLoginContextRedisIntegrationTest {
   }
 
   @Test
+  void refusalDefersTheExactRetryAndTheClosedContextRejectsLateInstallationAfterCleanup()
+      throws Exception {
+    var contexts =
+        client(
+            new TracedProvider(writer),
+            new ControlledAuthority(),
+            new AcknowledgementPolicy(Profile.REPLICATED, 1, 1, 3_000));
+    var account = mock(CanonicalGameplayLoginAccountClient.class);
+    var cleanup = cleanup(contexts, account);
+    var owner = new InitialGameplayLoginOwner(contexts, cleanup, account);
+    var operation = UUID.randomUUID();
+    var calls = new java.util.concurrent.atomic.AtomicInteger();
+    when(account.authenticate(any(AuthenticateRequest.class), any()))
+        .thenThrow(io.grpc.Status.UNAUTHENTICATED.asRuntimeException());
+    when(account.retireInitialGameplayLogin(any()))
+        .thenAnswer(invocation -> {
+          var request =
+              invocation.getArgument(
+                  0, net.firedevops.firemud.account.v1.RetireInitialGameplayLoginRequest.class);
+          var original = coordinates(request);
+          assertThat(request.hasTokenWitness()).isFalse();
+          boolean initial = calls.incrementAndGet() == 1;
+          return new InitialGameplayLoginDisposalResult(
+              original.requestId(),
+              original.callerContextId(),
+              operation,
+              initial ? Disposition.PENDING : Disposition.EXPIRED,
+              initial ? ProofKind.NONE : ProofKind.GUARD_WINDOW_ELAPSED);
+        });
+    try (var result =
+        owner.receive(
+            new InitialGameplayLoginCredentialPresentation(
+                "player@example.test", "203.0.113.10", "incorrect-password".toCharArray()))) {
+      var original = result.coordinates();
+      ownedKeys.add(InitialGameplayLoginContextRedisKeys.contextKey(original.callerContextId()));
+      assertThat(result.status())
+          .isEqualTo(InitialGameplayLoginOwner.Status.CLEANUP_ACCOUNT_PENDING);
+      assertThat(admin.get(key(original)))
+          .containsExactly(InitialGameplayLoginContextState.closed(original).encode());
+      var dsl = DSL.using(journalDataSource, SQLDialect.POSTGRES);
+      assertThat(
+              dsl.fetchSingle(
+                      "SELECT next_try_at > now()+interval '5 minutes' FROM game_session_initial_gameplay_login_journal")
+                  .get(0, Boolean.class))
+          .isTrue();
+      owner.resumeUnfinishedCleanup();
+      assertThat(calls.get()).isOne();
+      try (var late = validatedResult(original, UUID.randomUUID())) {
+        assertThat(contexts.install(original, late)).isEmpty();
+        dsl.execute("UPDATE game_session_initial_gameplay_login_journal SET next_try_at=now()");
+        owner.resumeUnfinishedCleanup();
+        assertThat(calls.get()).isEqualTo(2);
+        assertThat(
+                journal
+                    .readCommitted(original)
+                    .orElseThrow()
+                    .retainedReceipt()
+                    .orElseThrow()
+                    .disposition())
+            .isEqualTo(Disposition.EXPIRED);
+        dsl.execute(
+            "ALTER TABLE game_session_initial_gameplay_login_journal DISABLE TRIGGER gs_login_retention");
+        try {
+          dsl.execute(
+              "UPDATE game_session_initial_gameplay_login_journal SET finished_at=now()-interval '8 days'");
+        } finally {
+          dsl.execute(
+              "ALTER TABLE game_session_initial_gameplay_login_journal ENABLE TRIGGER gs_login_retention");
+        }
+        assertThat(
+                dsl.fetchSingle("SELECT deleted_count FROM gs_sweep_finished_logins(null,null)")
+                    .get(0, Long.class))
+            .isOne();
+        assertThat(journal.readCommitted(original)).isEmpty();
+        assertThat(contexts.install(original, late)).isEmpty();
+        assertThat(admin.get(key(original)))
+            .containsExactly(InitialGameplayLoginContextState.closed(original).encode());
+        owner.resumeUnfinishedCleanup();
+        assertThat(calls.get()).isEqualTo(2);
+      }
+    }
+  }
+
+  @Test
   void ownerClosesExactOriginalAndWipesResultWhenCredentialCustodyEndsAfterAccountResponse()
       throws Exception {
     var authority = new ControlledAuthority();

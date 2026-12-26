@@ -341,8 +341,7 @@ class InitialGameplayLoginCleanupOwnerTest {
   @Test
   void aHeldRetirementIsResumedFromTheJournalUntilAccountIsTerminal() {
     Fixture fixture = new Fixture();
-    when(fixture.journal.readUnfinishedAbandonments(Optional.empty(), 64))
-        .thenReturn(List.of(ORIGINAL));
+    when(fixture.journal.claimDueAbandonments(64)).thenReturn(List.of(ORIGINAL));
     doReturn(Optional.empty())
         .doAnswer(invocation -> {
           Function<AcknowledgedClosure, CleanupObservation> continuation =
@@ -401,8 +400,7 @@ class InitialGameplayLoginCleanupOwnerTest {
     fixture.failAbandon = true;
     assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
     fixture.failAbandon = false;
-    when(fixture.journal.readUnfinishedAbandonments(Optional.empty(), 64))
-        .thenReturn(List.of(ORIGINAL));
+    when(fixture.journal.claimDueAbandonments(63)).thenReturn(List.of(ORIGINAL));
     fixture.events.clear();
 
     assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1);
@@ -455,6 +453,7 @@ class InitialGameplayLoginCleanupOwnerTest {
           case PENDING -> ProofKind.NONE;
           case RETIRED -> ProofKind.PHYSICAL_TOKEN_DENIAL;
           case NO_TOKEN -> ProofKind.NO_ISSUANCE_BINDING;
+          case EXPIRED -> ProofKind.GUARD_WINDOW_ELAPSED;
         });
   }
 
