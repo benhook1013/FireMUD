@@ -11,7 +11,8 @@ if action == 'ACQUIRE' then
 end
 if action ~= 'READ' and action ~= 'RENEW' and action ~= 'RELEASE' then return -1 end
 if redis.call('GET', key) ~= token then return 0 end
-if action == 'RELEASE' then return redis.call('DEL', key) end
+-- Immediate expiry uses the same permission as a renewal. The token was checked above.
+if action == 'RELEASE' then return redis.call('PEXPIRE', key, 0) end
 local remaining = redis.call('PTTL', key)
 if remaining <= 0 then return 0 end
 if action == 'READ' then return remaining end
