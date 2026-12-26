@@ -1,6 +1,10 @@
 package net.firedevops.firemud.gamesession;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -12,6 +16,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.gamesession.command.text.TextCommandInterpreter;
+import net.firedevops.firemud.gamesession.presentation.LookViewOutput;
 import net.firedevops.firemud.gamesession.service.CommandService;
 import net.firedevops.firemud.gamesession.service.GameplayAdmissionPointerAuthorityService;
 import net.firedevops.firemud.gamesession.service.GameplayAdmissionPointerMutation;
@@ -19,6 +25,11 @@ import net.firedevops.firemud.gamesession.service.TickService;
 import net.firedevops.firemud.gamesession.test.LookTestFixtures;
 import net.firedevops.firemud.gamesession.testsupport.GameplayAsyncAssertions;
 import net.firedevops.firemud.gamesession.testsupport.GameplayCrossServiceStack;
+import org.aopalliance.intercept.MethodInterceptor;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -35,17 +46,43 @@ final class TickCommandDriver implements CommandDriver {
   private final Map<String, CompletableFuture<Boolean>> pending = new ConcurrentHashMap<>();
   private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(9);
   private final List<ScheduledFuture<?>> tasks = new ArrayList<>();
-  private final boolean periodicTicks;
-  private long idleWorld;
+  private final CommandScenario.Mode mode;
+  private final List<Long> instances = new ArrayList<>();
+  private int queued;
+
+  // Only the batch fixture interposes on the automatic processTick call inside enqueue.
+  // Enqueue still writes through the real engine. The driver calls that engine directly to drain.
+  static class ManualTicks {
+    private TickService engine;
+
+    @Bean
+    @Primary
+    TickService queueOnly(@Qualifier("tickServiceImpl") TickService delegate) {
+      engine = delegate;
+      var proxy = new ProxyFactory(delegate);
+      proxy.addAdvice(
+          (MethodInterceptor)
+              invocation ->
+                  invocation.getMethod().getName().equals("processTick")
+                      ? null
+                      : invocation.proceed());
+      return (TickService) proxy.getProxy();
+    }
+  }
 
   TickCommandDriver(
       PostgreSQLContainer<?> postgres,
       GenericContainer<?> redis,
       Connection reader,
-      boolean periodicTicks)
+      CommandScenario.Mode mode)
       throws Exception {
-    this.periodicTicks = periodicTicks;
+    this.mode = mode;
     this.reader = reader;
+    boolean batch = mode == CommandScenario.Mode.BATCH;
+    Class<?>[] configs =
+        batch
+            ? new Class<?>[] {CommandWork.class, CommandWork.Channels.class, ManualTicks.class}
+            : new Class<?>[] {CommandWork.class, CommandWork.Channels.class};
     stack =
         GameplayCrossServiceStack.defaultDemoBuilder(postgres, redis, 7000L)
             .withSocialEnabled(true)
@@ -60,12 +97,15 @@ final class TickCommandDriver implements CommandDriver {
                     "logging.level.net.firedevops",
                     "WARN"))
             .withGameLogicProps(Map.of("logging.level.root", "WARN"))
-            .withGameSessionConfigs(CommandWork.class, CommandWork.Channels.class)
+            .withGameSessionConfigs(configs)
             .withGameLogicConfigs(CommandWork.Channels.class)
             .start();
     try {
       commands = stack.gameSessionBean(CommandService.class);
-      ticks = stack.gameSessionBean(TickService.class);
+      ticks =
+          batch
+              ? stack.gameSessionBean(ManualTicks.class).engine
+              : stack.gameSessionBean(TickService.class);
       work = stack.gameSessionBean(CommandWork.CountingDatabase.class);
       stack
           .gameSessionBean(LettuceConnectionFactory.class)
@@ -75,6 +115,11 @@ final class TickCommandDriver implements CommandDriver {
       stack.close();
       throw failure;
     }
+  }
+
+  @Override
+  public boolean supports(CommandScenario scenario) {
+    return true;
   }
 
   @Override
@@ -90,7 +135,7 @@ final class TickCommandDriver implements CommandDriver {
                       connection -> connection.serverCommands().info("replication"));
           return info != null && info.getProperty("slave0", "").contains("state=online");
         });
-    // Exclude unrelated sweeps. Enqueue still runs its immediate tick on the real command path.
+    // Exclude unrelated sweeps. Only the batch fixture suppresses the immediate tick.
     stack
         .gameSessionBean(ScheduledAnnotationBeanPostProcessor.class)
         .getScheduledTasks()
@@ -99,7 +144,6 @@ final class TickCommandDriver implements CommandDriver {
     // Like GameplayLoadScenarios, skip target 2 reserved for the built-in sandbox.
     stack.insertRunningGameInstance(1L, 7000L, 7L, false);
     var authority = stack.gameSessionBean(GameplayAdmissionPointerAuthorityService.class);
-    List<Long> instances = new ArrayList<>();
     for (int w = 0; w < worlds; w++) {
       long instance = stack.insertRunningGameInstance(1L, 7100L + w, 7L, false);
       instances.add(instance);
@@ -143,8 +187,10 @@ final class TickCommandDriver implements CommandDriver {
       }
     }
     work.verifyJdbcCounts();
-    idleWorld = instances.getFirst();
-    if (periodicTicks) {
+    if (mode == CommandScenario.Mode.BATCH || mode == CommandScenario.Mode.IDLE) {
+      return;
+    }
+    if (mode != CommandScenario.Mode.QUICK) {
       for (long world : instances) {
         tasks.add(
             scheduler.scheduleWithFixedDelay(
@@ -159,8 +205,20 @@ final class TickCommandDriver implements CommandDriver {
   }
 
   @Override
-  public boolean move(int player, String direction) throws Exception {
-    var response = commands.enqueue(Long.toString(session(player)), direction, false);
+  public boolean send(int player, Command command) throws Exception {
+    String id = Long.toString(session(player));
+    if (command == Command.LOOK) {
+      // LOOK returns its view synchronously. Its tick ledger entry has no movement effect.
+      var result = stack.gameSessionBean(TextCommandInterpreter.class).interpret(id, "look", false);
+      if (!result.commandResult().accepted()) {
+        return false;
+      }
+      assertTrue(
+          result.outputs().stream().anyMatch(output -> output.payload() instanceof LookViewOutput),
+          "Accepted LOOK must return a room view");
+      return true;
+    }
+    var response = commands.enqueue(id, command == Command.NORTH ? "north" : "south", false);
     if (!response.accepted()) {
       return false;
     }
@@ -193,8 +251,33 @@ final class TickCommandDriver implements CommandDriver {
   }
 
   @Override
-  public void idleTick() {
-    ticks.processTick(1L, idleWorld);
+  public void queueMove(int player) {
+    var response = commands.enqueue(Long.toString(session(player)), "north", false);
+    assertTrue(response.accepted(), () -> "Batch move refused: " + response.errorCode());
+    queued++;
+  }
+
+  @Override
+  public void tick(int world) throws SQLException {
+    long instance = instances.get(world);
+    ticks.processTick(1L, instance);
+    // The separate observer also catches a swallowed tick failure or an unintended early drain.
+    try (var check =
+        reader.prepareStatement(
+            """
+            SELECT last_committed_tick_id,
+                   (SELECT count(*) FROM gameplay_command WHERE game_instance_id = ?
+                        AND gameplay_result = 'APPLIED' AND completed_at IS NOT NULL)
+            FROM runtime_region_status WHERE tenant_id = 1 AND game_instance_id = ?
+            """)) {
+      check.setLong(1, instance);
+      check.setLong(2, instance);
+      try (var result = check.executeQuery()) {
+        assertTrue(result.next(), "Missing world");
+        assertEquals(1L, result.getLong(1), "Expected exactly one committed tick");
+        assertEquals(queued, result.getInt(2), "Expected the whole batch to apply");
+      }
+    }
   }
 
   @Override
