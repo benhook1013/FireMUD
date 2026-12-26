@@ -411,9 +411,7 @@ final class RegionBatch {
                 ? CommandTransitions.firstStepTick(
                     tick + 1,
                     Optional.of(tick),
-                    plan.hasStepDelayMs() ? plan.getStepDelayMs() : null,
-                    plan.hasSpeech(),
-                    action,
+                    plan.getStepDelayMs(),
                     region.get("tick_interval_ms", Integer.class))
                 : 0;
         steps.add(

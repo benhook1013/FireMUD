@@ -517,6 +517,39 @@ final class RegionRunTest {
     verify(db).seal(any(), any());
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {1, 200})
+  void uncommittedFinishRetriesWithoutAnotherApplyHoweverOftenItFails(int failures) {
+    doThrow(new IllegalStateException("lock not available")).when(db).finish(any(), any(), any());
+    var left = new AtomicLong(failures - 1L);
+    doAnswer(
+            i -> {
+              if (left.getAndDecrement() > 0) throw new IllegalStateException("lock not available");
+              return finish(i.getArgument(0), i.getArgument(2));
+            })
+        .when(recovery)
+        .finish(any(), any(), any());
+    var run = start(REGION);
+    tick(run);
+    assertThat(run.phase).isEqualTo(Phase.FINISH);
+    assertThat(run.retryAt).isEqualTo(TimeUnit.MILLISECONDS.toNanos(250));
+    for (int i = 1; i < failures; i++) {
+      time.set(run.retryAt);
+      run.run();
+      assertThat(run.phase).isEqualTo(Phase.FINISH);
+      assertThat(outcome).isNull();
+      assertThat(run.retryAt - time.get()).isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(5));
+    }
+    time.set(run.retryAt);
+    run.run();
+    assertThat(run.phase).isEqualTo(Phase.DUE);
+    assertThat(run.turn().getTickId()).isOne();
+    assertThat(outcome).isEqualTo("applied");
+    verify(calls).apply(any(), any(), anyBoolean());
+    verify(db).seal(any(), any());
+    verify(recovery, times(failures)).finish(any(), any(), any());
+  }
+
   @Test
   void shutdownDuringAcquisitionWithdrawsTheLateGrantBeforeInstall() {
     var run = new RegionRun(new Target(REGION, 1, Optional.empty(), 250), services, 0);
