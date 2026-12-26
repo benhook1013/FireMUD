@@ -72,6 +72,7 @@ SELECT (SELECT count(*) FROM pg_class c JOIN pg_roles r ON r.oid=c.relowner JOIN
      + (SELECT count(*) FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner JOIN pg_namespace n ON n.oid=p.pronamespace
          WHERE r.rolname='{STORAGE_USER}' AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema');
 """
+COMMAND_OPERATOR = "firemud_command_operator"
 _ROSTER = """
 SELECT json_build_object(
   'roles', (SELECT json_agg(rolname ORDER BY rolname) FROM pg_roles WHERE rolcanlogin),
@@ -100,6 +101,24 @@ def roles_sql(password_of):
         lines.append(f"REVOKE ALL ON DATABASE {database} FROM PUBLIC;")
     lines += ["REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;", "REVOKE CONNECT ON DATABASE template1 FROM PUBLIC;"]
     return "\n".join(lines)
+
+
+def command_operator_sql():
+    """Who may let one stuck batch of moves be sent again. Nobody logs in as it; an administrator takes it on."""
+    schema = layout.DATABASES[layout.GAME_SESSION]
+    return "\n".join([
+        f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{COMMAND_OPERATOR}') THEN",
+        f"  CREATE ROLE {COMMAND_OPERATOR} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS; END IF; END $$;",
+        f"GRANT USAGE ON SCHEMA {schema} TO {COMMAND_OPERATOR};",
+        f"GRANT SELECT ON {schema}.gs_command_region, {schema}.gs_command_batch TO {COMMAND_OPERATOR};",
+        f"GRANT UPDATE (state) ON {schema}.gs_command_region TO {COMMAND_OPERATOR};",
+        f"GRANT UPDATE (retry_state) ON {schema}.gs_command_batch TO {COMMAND_OPERATOR};",
+    ])
+
+
+def create_command_operator(cluster):
+    """Its tables exist only once Game Session has started. Repeating this changes nothing."""
+    cluster.admin_sql(layout.DATABASES[layout.GAME_SESSION], command_operator_sql())
 
 
 def transfer_sql():

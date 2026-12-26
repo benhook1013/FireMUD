@@ -18,7 +18,6 @@ _DIRECTION = {layout.START_ROOM: "EAST", layout.FAR_ROOM: "WEST"}
 _OTHER = {layout.START_ROOM: layout.FAR_ROOM, layout.FAR_ROOM: layout.START_ROOM}
 _ORIGIN = "http://localhost:8080"  # One of the overlay's allowed origins.
 _COOKIE = "Firemud-Connect-Token"
-_REGION_LEASE_SECONDS = 60
 _COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 _ROOM_LINE = re.compile(r"^Room: (.+?)(?: \(ID: [^)]*\))?$", re.MULTILINE)
 
@@ -215,7 +214,7 @@ def still_there(cluster, keys, answering, *, out=print, telnet=telnet_player, tr
 
 
 def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_player, browser=browser_player,
-                  websocket=require_public_websocket_closed, sleep=time.sleep, playing=nullcontext):
+                  websocket=require_public_websocket_closed, playing=nullcontext):
     """Two players walk while both are connected, the second also from a browser. A restart moves neither.
 
     ``unchecked`` are the players whose first room nobody has seen yet: each must start in the school.
@@ -242,9 +241,7 @@ def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_p
         stayed()
         player.leave()
     sessions.append(websocket(cluster, keys))
-    restart()
-    # The stopped Game Session's hold on the region is never given back early; PLAY is refused until it ends.
-    sleep(_REGION_LEASE_SECONDS)
+    restart()  # A stopped Game Session gives its hold on the region back, so the first PLAY must work at once.
     for person, connect in zip(layout.PLAYERS, (telnet, browser), strict=True):
         with connect(cluster, keys) as player:
             player.enter(person, keys.password(person), playing)

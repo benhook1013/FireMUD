@@ -87,7 +87,7 @@ kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind
     --namespace playable-dev logs deployment/account-service --container account-service
 ```
 
-Use `get pods` in place of `logs ...` for an overview. Only read this way; don't change anything by hand.
+Use `get pods` in place of `logs ...` for an overview. Only read this way; don't change anything by hand, except for [stuck moves](#stuck-moves).
 
 ## Update
 
@@ -137,7 +137,7 @@ Data that was put back is marked before Game Session starts, so that it keeps ev
 - **Browser.** A browser connects with a single-use token ([ADR 0029](../../../../design/architecture/decisions/adr-0029-single-use-gameplay-connect-token-carriage.md)). A new Coordination Redis can't say which tokens were already spent, so Gateway refuses all browsers until every older token has expired. The tool waits for that and then opens it, here and after `restart-services` and `reregister`. The same wait starts when Gateway loses an answer from Redis while it spends a token, or finds Redis above 90% of its memory limit. If browsers are refused for more than a minute while Telnet works, run `reregister`. Telnet doesn't depend on any of this.
 - **Join.** Gateway and TCP Proxy start first. Then each player joins over Telnet as anyone would: LOGIN, WORLDS, REALMS, JOIN, LOGOUT. Joining needs no INITIAL signer; only PLAY does.
 - **Character.** You choose nothing. The creator signs in and orders one preseeded character for each player, Account records the order and Game Session carries it out. If Account answers that a player hasn't joined or may not play, nothing was ordered: the tool stops, and the next run lets the players join first.
-- **Walk.** Telnet over TLS for the first player: LOGIN, WORLDS, REALMS, JOIN, PLAY, LOOK, MOVE EAST, LOOK, MOVE WEST, LOOK, once more to the forest. While the first is still connected, the second player does the same, and the first must still be in the forest. LOOK never lists other players. The second player then comes back as a browser does and walks on from there. Then all services restart, the tool waits 60 seconds for the stopped Game Session's hold on the region to end, and both players must still be in the forest, the first over Telnet and the second from the browser connection. A public WebSocket without a connect token must be refused.
+- **Walk.** Telnet over TLS for the first player: LOGIN, WORLDS, REALMS, JOIN, PLAY, LOOK, MOVE EAST, LOOK, MOVE WEST, LOOK, once more to the forest. While the first is still connected, the second player does the same, and the first must still be in the forest. LOOK never lists other players. The second player then comes back as a browser does and walks on from there. Then all services restart and both players must still be in the forest at their first PLAY, the first over Telnet and the second from the browser connection. A public WebSocket without a connect token must be refused.
 - **Only changer.** One lock per folder. Don't change the namespace by hand while an installation exists.
 - **Revoke first.** Every cluster change first revokes World's current registration and reads that back. If World still serves the old one, nothing is changed. After a registration that was cut off before World answered, the tool first waits 70 seconds: World writes none after its call's 60-second deadline, so its answer is final then. Only a new observation, registered as a new artifact, restores it. Starting Gateway and TCP Proxy counts as a change too.
 - **No blind retries.** Operation IDs are written down before use. A lost reply is read back, or the same operation ID is repeated where its owner defines that as the exact retry. `publish` also keeps its sign-in and repeats it for a minute, because Account lets only that sign-in continue a publication that stopped halfway. A launch claim that was never used is replaced only after its 30 seconds are over and Game Session shows no attempt for it.
@@ -160,6 +160,15 @@ Data that was put back is marked before Game Session starts, so that it keeps ev
   ```
 
 - **After `publish`**, never delete the cluster by hand: it holds the world.
+
+## Stuck moves
+
+If World never answers for a batch of moves, that region stops until a person has looked at it. Follow [the runbook](../../../../design/architecture/system-architecture-tick-incident-runbook.md#unanswered-regional-moves-in-playable-dev). The step `game-session` creates the database role that it uses, `firemud_command_operator`, with only the rights it needs and no login. This is the one case in which you change something by hand. Open the database as below, type the password `postgres` from `keys/passwords.json` in the installation's folder, and start with `SET search_path = game_session_service;`.
+
+```bash
+kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind-firemud-playable-dev \
+    --namespace playable-dev exec -it deployment/postgres -- psql -U postgres -d game_session_service
+```
 
 ## Proof
 
