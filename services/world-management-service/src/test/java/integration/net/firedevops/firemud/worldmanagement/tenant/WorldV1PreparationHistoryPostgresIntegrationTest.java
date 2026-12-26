@@ -35,7 +35,6 @@ import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvi
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateEvidence;
 import net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence;
-import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence.Participant;
 import net.firedevops.firemud.common.publication.AccountPublicationAuthorizationBinding;
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionBinding;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
@@ -286,33 +285,32 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
     migration(source, schema, "1015").migrate();
     assertThat(rows(sql, queries)).isEqualTo(before);
     assertThat(history(sql)).containsAll(historyBeforeUpgrade);
-      assertThat(prepare(sql, write, exactInput)).isEqualTo(original);
-      // Read the original frozen graph's actual selector after V1015. Supplying it now cannot
-      // reinterpret the already retained selector-null schema-1 preparation as schema 2.
-      var originalSelector =
-          publishedEvidence(
-              new WorldPublishedStartLocationRepository(
-                      sql, captures, new WorldDraftGraphApplicationRepository(sql, fence, mapper))
-                  .readCommitted(captureRequest.selection())
-                  .orElseThrow());
-      var changed = (tools.jackson.databind.node.ObjectNode) mapper.readTree(exactInput);
-      changed.put("schemaVersion", 2);
-      changed.put(
-          "worldStartLocationEvidenceBase64",
-          java.util.Base64.getEncoder().encodeToString(originalSelector.canonicalBytes()));
-      String promoted = mapper.writeValueAsString(changed);
-      assertThatThrownBy(() ->
-              write.executeWithoutResult(ignored ->
-                  sql.fetchSingle(
-                      "SELECT * FROM world_prepare_canonical_instance(?,?)",
-                      promoted,
-                      DraftAuthorizationFenceBinding.digest(
-                          promoted.getBytes(StandardCharsets.UTF_8)))))
-          .isInstanceOf(DataAccessException.class)
-          .hasMessageContaining(
-              "V2 preparation requires original complete World selector evidence");
-      assertThat(rows(sql, queries)).isEqualTo(before);
-      assertSelector(sql, null);
+    assertThat(prepare(sql, write, exactInput)).isEqualTo(original);
+    // Read the original frozen graph's actual selector after V1015. Supplying it now cannot
+    // reinterpret the already retained selector-null schema-1 preparation as schema 2.
+    var originalSelector =
+        publishedEvidence(
+            new WorldPublishedStartLocationRepository(
+                    sql, captures, new WorldDraftGraphApplicationRepository(sql, fence, mapper))
+                .readCommitted(captureRequest.selection())
+                .orElseThrow());
+    var changed = (tools.jackson.databind.node.ObjectNode) mapper.readTree(exactInput);
+    changed.put("schemaVersion", 2);
+    changed.put(
+        "worldStartLocationEvidenceBase64",
+        java.util.Base64.getEncoder().encodeToString(originalSelector.canonicalBytes()));
+    String promoted = mapper.writeValueAsString(changed);
+    assertThatThrownBy(() ->
+            write.executeWithoutResult(ignored ->
+                sql.fetchSingle(
+                    "SELECT * FROM world_prepare_canonical_instance(?,?)",
+                    promoted,
+                    DraftAuthorizationFenceBinding.digest(
+                        promoted.getBytes(StandardCharsets.UTF_8)))))
+        .isInstanceOf(DataAccessException.class)
+        .hasMessageContaining("V2 preparation requires original complete World selector evidence");
+    assertThat(rows(sql, queries)).isEqualTo(before);
+    assertSelector(sql, null);
     var historyAfterUpgrade = history(sql);
     var current = migration(source, schema, null);
     current.migrate();
@@ -574,7 +572,6 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
   }
 
   /** Original V1025 evolved twelve-field carrier; no Account protection is invented. */
-
   @org.junit.jupiter.api.Test
   void unqualifiedFrozenHistoryCannotGainAccountOrderOrCompleteInventory() throws Exception {
     String schema = "world_unqualified_history_" + UUID.randomUUID().toString().replace("-", "");

@@ -495,8 +495,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    *       completed tenant creation and initial Draft, which are fixtures.
    * </ul>
    *
-   * <p>The world is as large as a content file may make it, and a record that repeated it would
-   * be too large to send.
+   * <p>The world is as large as a content file may make it, and a record that repeated it would be
+   * too large to send.
    *
    * <p>The character is ordered through Account's real operator listener: the creator signs in, and
    * a separate account that has joined receives it.

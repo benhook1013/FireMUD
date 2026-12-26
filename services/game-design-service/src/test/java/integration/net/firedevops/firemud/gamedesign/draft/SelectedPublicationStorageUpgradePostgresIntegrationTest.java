@@ -395,8 +395,7 @@ class SelectedPublicationStorageUpgradePostgresIntegrationTest {
             throw new IllegalStateException(failure);
           }
         });
-    return new Fixture(
-        schema, dsl, operation, new GameDesignPublicationOperationRepository(dsl));
+    return new Fixture(schema, dsl, operation, new GameDesignPublicationOperationRepository(dsl));
   }
 
   private static TargetProof target(Version version) {
