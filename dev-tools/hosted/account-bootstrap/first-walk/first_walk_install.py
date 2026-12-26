@@ -3,17 +3,21 @@
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
+import first_walk_backup as backups
 import first_walk_coordination as coordination
 import first_walk_layout as layout
 import first_walk_manifests as manifests
 import first_walk_migration as migration
 import first_walk_operators as owners
 import first_walk_terms as creator_terms
+import first_walk_update as updates
 from first_walk_attestor import require_no_fixture_owner, serve_initial_account
 from first_walk_cluster import (
     FirstWalkCluster,
@@ -21,12 +25,15 @@ from first_walk_cluster import (
     create_kind_cluster,
     delete_own_cluster,
     require_owner_uid,
+    start_own_node,
     wait_until,
 )
 from first_walk_keys import InstallKeys, lifecycle_objects
-from first_walk_open import keep_open
-from first_walk_proof import join_world, walking_proof
-from first_walk_registration import Registration, observe
+from first_walk_open import keep_open, serve
+from first_walk_proof import TELNET_PORT, WEBSOCKET_PORT, join_world, walking_proof
+from first_walk_public import PROXY_PORT, PublicAddress, require_origin
+from first_walk_registration import Registration, observe, processes
+from first_walk_release import DRIVER, read_release
 from first_walk_signer import SignerLifecycle, trust_config
 from first_walk_state import Journal, OutcomeUnknown, install_lock, private_folder
 from first_walk_wire import decode_initial_draft_receipt, digest, launch_request, target_descriptor
@@ -50,14 +57,17 @@ STEPS = (
 )
 # A started step of these cannot be repeated. Its own read-back decides, or the tool stops.
 _ONCE = {"keys", "cluster", "migration", "databases"}
+# Exit codes of `update`, besides 0 for updated or already current and 1 for stopped before any change.
+NEEDS_NEW_WORLD, PUT_BACK, UPDATE_NEEDS_A_PERSON = 10, 20, 30
 _LOCAL = {"keys", "terms", "cluster"}  # These run before there is a cluster to bind to.
 
 
 class FirstWalkInstall:
     def __init__(self, folder, options, *, runner=run, sleep=time.sleep, out=print):
-        self.folder, self.options, self._runner, self._sleep, self._out = folder, options, runner, sleep, out
+        self.folder, self.options, self.runner, self._sleep, self.out = folder, options, runner, sleep, out
         self.journal = Journal(folder)
         self.keys = InstallKeys(folder)
+        self.address = PublicAddress(folder)
         self.base_config = (layout.REPO / "config/redis/redis.conf").read_bytes()
         self.cluster = self.operators = self.registration = None
 
@@ -67,7 +77,7 @@ class FirstWalkInstall:
         if self.cluster is None:
             require_no_fixture_owner(self.folder)
             self.cluster = FirstWalkCluster.bind(
-                self.folder, self.journal.receipt("cluster"), runner=self._runner,
+                self.folder, self.journal.receipt("cluster"), runner=self.runner,
                 before_change=lambda: self.registration.revoke_before_change(),
                 administrator=lambda: self.keys.password("postgres"))
             self.operators = owners.Operators(self.cluster, self.keys, self.journal)
@@ -96,14 +106,15 @@ class FirstWalkInstall:
 
     def install(self, last="walk"):
         require(last in STEPS, "Unknown step")
+        self._finish_update()
         self._finish_restart()
         for name in STEPS[:STEPS.index(last) + 1]:
             if name not in _LOCAL and self.cluster is None:
                 self.bind()
             if self.journal.state(name) == "DONE" and name != "walk":
-                self._out(f"{name}: already done")
+                self.out(f"{name}: already done")
                 continue
-            self._out(f"{name}: running")
+            self.out(f"{name}: running")
             step = getattr(self, "step_" + name.replace("-", "_"))
             if self.journal.state(name) == "ATTEMPTED" and name in _ONCE:
                 receipt = self._recover(name)
@@ -111,7 +122,7 @@ class FirstWalkInstall:
                 self.journal.attempt(name)
                 receipt = step()
             self.journal.finish(name, receipt)
-            self._out(f"{name}: done")
+            self.out(f"{name}: done")
 
     def _recover(self, name):
         """A once-only step was cut off. Accept only a complete result."""
@@ -138,17 +149,17 @@ class FirstWalkInstall:
 
     def step_cluster(self):
         create_kind_cluster(self.folder, self.options.kind, pinned_node_image(),
-                            self.journal.operation("cluster-marker"), runner=self._runner)
+                            self.journal.operation("cluster-marker"), runner=self.runner)
         kube = ["kubectl", "--kubeconfig", str(self.folder / "kubeconfig"), "--context", f"kind-{layout.CLUSTER}"]
-        self._runner([*kube, "create", "namespace", layout.NAMESPACE], None)
+        self.runner([*kube, "create", "namespace", layout.NAMESPACE], None)
 
         def identity(*names):
-            return self._runner([*kube, "get", *names, "-o", "jsonpath={.metadata.uid}"], None).strip()
+            return self.runner([*kube, "get", *names, "-o", "jsonpath={.metadata.uid}"], None).strip()
 
         container = _container(layout.NODE)
         directories = [f"{layout.NODE_DATA}/{name}" for name in layout.BACKING]
         node = ["docker", "--host", "unix:///var/run/docker.sock", "exec", container["Id"]]
-        self._runner([*node, "install", "-d", "-m", "0700", "-o", str(layout.DATA_UID), "-g", str(layout.DATA_UID),
+        self.runner([*node, "install", "-d", "-m", "0700", "-o", str(layout.DATA_UID), "-g", str(layout.DATA_UID),
                       *directories], None)
         return {
             "containerId": container["Id"], "nodeUid": identity("node", layout.NODE),
@@ -157,19 +168,41 @@ class FirstWalkInstall:
         }
 
     def step_images(self):
-        """Import locally built images by digest. Nothing is pulled into the cluster."""
-        head = self._runner(["git", "-C", str(layout.REPO), "rev-parse", "HEAD"], None).strip()
-        dirty = self._runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=no"], None)
+        """Import local images by digest. Nothing is pulled into the cluster."""
+        return self.import_images()
+
+    def checkout(self):
+        return self.runner(["git", "-C", str(layout.REPO), "rev-parse", "HEAD"], None).strip()
+
+    def require_installed_checkout(self):
+        """This tool compares the installation with the scripts, manifests and counts of its own checkout."""
+        if self.journal.state("images") == "DONE":
+            installed = self.journal.receipt("images")["head"]
+            require(self.checkout() == installed,
+                    f"This installation runs {installed}. Use the checkout of that commit, or update to another one")
+
+    def import_images(self):
+        head = self.checkout()
+        release = self.options.release and read_release(self.options.release)
+        require(not release or release["commit"] == head, "The checkout is not on the commit that the release file names")
+        dirty = self.runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=no"], None)
         require(not dirty.strip(), "The checkout has uncommitted changes, so its images have no exact source")
-        local = {name: runtime_image_tag(head, name) for name in layout.SERVICES}
-        local["driver"] = f"firemud-game-session-migration-driver:{head}"
-        local["materializer"] = f"firemud-{layout.MATERIALIZER}:{head}"
-        for reference in local.values():
-            label = self._runner(["docker", "--host", "unix:///var/run/docker.sock", "image", "inspect", reference,
+        if release:
+            local = dict(release["images"])
+        else:
+            local = {name: runtime_image_tag(head, name) for name in layout.SERVICES}
+            local[DRIVER] = f"{DRIVER}:{head}"
+            local[layout.MATERIALIZER] = f"firemud-{layout.MATERIALIZER}:{head}"
+        for name, reference in local.items():
+            label = self.runner(["docker", "--host", "unix:///var/run/docker.sock", "image", "inspect", reference,
                                   "--format", f'{{{{index .Config.Labels "{_SOURCE_LABEL}"}}}}'], None).strip()
             require(label == head, f"{reference} was not built from this checkout")
-        compose = (layout.REPO / "docker/docker-compose.yml").read_text(encoding="utf-8")
-        for name, source in (("postgres", pinned_postgres_source(compose)), ("redis", REDIS_IMAGE),
+            if release:
+                # The import takes a local name for the exact image that the digest found.
+                local[name] = f"firemud-playable-dev-{name}:{head}"
+                self.runner(["docker", "--host", "unix:///var/run/docker.sock", "tag", reference, local[name]], None)
+        services = {name: local[name] for name in layout.SERVICES}
+        for name, source in (("postgres", _postgres_source()), ("redis", REDIS_IMAGE),
                              ("redis-cache", _CACHE_IMAGE)):
             local[name] = f"firemud-playable-dev-{name}:{head}"
             local_backing_image(source, local[name])
@@ -178,25 +211,42 @@ class FirstWalkInstall:
             for name, reference in local.items()
         }
         redis = pinned.pop("redis")
-        return {"head": head, "driver": pinned.pop("driver"), "materializer": pinned.pop("materializer"),
+        return {"head": head, "local": services, "driver": pinned.pop(DRIVER),
+                "materializer": pinned.pop(layout.MATERIALIZER),
                 "workloads": {**dict.fromkeys(layout.REDIS, redis), **pinned}}
 
-    def _overlay(self):
-        return manifests.pinned_overlay(self.cluster.render_overlay(), self.journal.receipt("images")["workloads"])
+    def postgres_major(self):
+        return re.search(r"postgres:([0-9]+)", _postgres_source())[1]
+
+    def _overlay(self, images=None):
+        images = images or self.journal.receipt("images")
+        return self.address.applied(manifests.pinned_overlay(self.cluster.render_overlay(), images["workloads"]))
+
+    def _inputs(self):
+        serving_ca = self.cluster.get("configmap", "kube-root-ca.crt")["data"]["ca.crt"]
+        return [
+            manifests.scope_config(self.cluster), *self.keys.public_config(),
+            *self.address.applied(self.keys.secrets(self.base_config)),
+            trust_config(self.cluster, self.keys, serving_ca),
+            creator_terms.configuration(self.folder, self.journal.receipt("terms"), self.cluster,
+                                        self.journal.operation)]
+
+    def objects(self, images):
+        """Everything one version declares, for an installation that already has its signer and its world."""
+        return [*self._inputs(), *self._overlay(images)]
 
     def step_manifests(self):
         """Secrets and configuration first, then every workload at zero replicas."""
-        serving_ca = self.cluster.get("configmap", "kube-root-ca.crt")["data"]["ca.crt"]
-        self.cluster.apply([
-            manifests.scope_config(self.cluster), *self.keys.public_config(), *self.keys.secrets(self.base_config),
-            trust_config(self.cluster, self.keys, serving_ca),
-            creator_terms.configuration(self.folder, self.journal.receipt("terms"), self.cluster,
-                                        self.journal.operation)])
+        self.cluster.apply(self._inputs())
         # From here on only the materializer writes the signer Secret, and only Account the public keys.
         missing = [row for row in lifecycle_objects() if self.cluster.find(row["kind"], row["metadata"]["name"]) is None]
         if missing:
             self.cluster.apply(missing)
-        self.cluster.apply(self._overlay())
+        return self.apply_objects(self._overlay())
+
+    def apply_objects(self, objects, *, force=False):
+        """World's patch follows at once, because World refuses to run as another image than it was told."""
+        self.cluster.apply(objects, force=force)
         world = self.cluster.get("deployment", layout.WORLD)
         self.cluster.change("patch", "deployment", layout.WORLD, "--type=strategic", "--patch-file=/dev/stdin",
                             body=manifests.world_identity_patch(world))
@@ -234,7 +284,7 @@ class FirstWalkInstall:
         game_session = manifests.deployments(self._overlay())[layout.GAME_SESSION]
         return SignerLifecycle(
             self.cluster, self.keys, owners.call, image=self.journal.receipt("images")["materializer"],
-            game_session=game_session, sleep=self._sleep, out=self._out).establish()
+            game_session=game_session, sleep=self._sleep, out=self.out).establish()
 
     def step_creator(self):
         return {"accountId": self.operators.register_person("creator")}
@@ -247,7 +297,7 @@ class FirstWalkInstall:
         terms = self.operators.read_creator_terms(self._creator())
         require(digest(terms["document"]) == self.journal.receipt("terms")["document"],
                 "Account shows another document than the one you gave")
-        creator_terms.show(terms, self._out)
+        creator_terms.show(terms, self.out)
         require(self.options.accept_creator_terms,
                 "Read the terms above. If you accept them and the statement is true, repeat with --accept-creator-terms")
         return self.operators.accept_creator_terms(terms)
@@ -409,12 +459,12 @@ SELECT json_build_object(
     def step_walk(self):
         self.ensure_registered()
         unchecked = [person for person in layout.PLAYERS if self.journal.state(f"start-room-{person}") is None]
-        with self._answering() as attestor:
+        with self.answering() as attestor:
             return {"sessions": walking_proof(
                 self.cluster, self.keys, self.restart_services, unchecked=unchecked, playing=attestor.play,
                 checked=lambda person: self.journal.finish(f"start-room-{person}", {"room": layout.START_ROOM}))}
 
-    def _answering(self):
+    def answering(self):
         tenant = decode_initial_draft_receipt(self._receipt())["tenantId"]
         realm = self.journal.receipt("issuer")["playableStateNamespaceId"]
         grants = [{"accountId": account, "tenantId": tenant, "playableStateNamespaceId": realm}
@@ -425,39 +475,111 @@ SELECT json_build_object(
 
     def play(self):
         """Let a person on this machine log in and walk by hand until they stop it."""
+        if self.options.service:
+            self.serve()
+            return
         self.bind()
+        self._finish_update()
         if not self._finish_restart():
+            self.open_browser()
             self.ensure_registered()
+        self._players_may_leave()
+        with self.answering() as attestor:
+            keep_open(self.cluster, self.keys, attestor, out=self.out)
+
+    def _players_may_leave(self):
+        """Whoever plays now may walk away, so a later proof can't expect the school any more."""
         for person in layout.PLAYERS:
             if self.journal.state(f"start-room-{person}") is None:
-                # Whoever plays now may walk away, so a later proof can't expect the school any more.
-                self._out(f"play: nobody has checked yet that the {person} starts in the school; now it can't be checked")
+                self.out(f"play: nobody has checked yet that the {person} starts in the school; now it can't be checked")
                 self.journal.attempt(f"start-room-{person}")
-        with self._answering() as attestor:
-            keep_open(self.cluster, self.keys, attestor, out=self._out)
+
+    def serve(self):
+        """Keep the game open for a service manager, also after the machine or a service restarted."""
+        start_own_node(self.journal.receipt("cluster")["containerId"], runner=self.runner)
+        self.reregister()
+        registered = processes(self.cluster)
+        # Again, after looking: a service that restarted since the first time is either registered now, and then
+        # differs from what was seen, or was seen. Without a restart this changes nothing.
+        self.ensure_registered()
+        self._players_may_leave()
+        with self.answering() as attestor:
+            serve(self.cluster, attestor, telnet_port=self.options.telnet_port, gateway_port=self.options.gateway_port,
+                  proxy_port=self.options.telnet_proxy_port if self.address.origin else None,
+                  registered=registered, processes=lambda: processes(self.cluster), out=self.out)
+
+    def public(self):
+        """Give the installation its public name, now and for every later version."""
+        self.bind()
+        self._finish_update()
+        require_origin(self.options.origin)
+        self.journal.attempt("restart")  # Written first: if this is cut off, the next command restarts the services.
+        self.address.write_edge(self.keys)
+        self.address.keep(self.options.origin)  # Last, so that a public name always has its proxy's files.
+        self.out(f"public: {self.options.origin}; restarting the services")
+        self.restart_services()
+
+    def _apply_address(self):
+        """While the services are stopped. The next restart does it again if this one is cut off."""
+        if self.address.origin is None:
+            return
+        rows = self.objects(self.journal.receipt("images"))
+        self.cluster.apply([row for row in rows if self.address.changes(row)], force=True)
+
+    def backup(self):
+        self.bind()
+        self._finish_update()
+        self._finish_restart()
+        backups.backup(self, self.options.to)
+
+    def restore(self):
+        self.bind()
+        self._finish_update()
+        backups.restore(self, self.options.source)
 
     def restart_services(self):
         """Stop and start every service on the same volumes, then register the new processes."""
         self.bind()
         self.journal.attempt("restart")  # Written first: any later command finishes a restart that was cut off.
+        self.stop_services()
+        self._apply_address()
+        self.start_services()
+        self.open_browser()
+        registered = self.ensure_registered()
+        self.journal.finish("restart", {})
+        return registered
+
+    def stop_services(self):
         self.cluster.stop(*reversed(layout.INGRESS))
         self.cluster.stop(layout.GAME_SESSION, *_TARGET_OWNERS, *_AUTHORING)
+
+    def start_services(self):
         self.refresh_coordination()
         self.cluster.start(*_AUTHORING)
         self._require_listeners(layout.ACCOUNT)
         self.cluster.start(*_TARGET_OWNERS)
         self.cluster.start(layout.GAME_SESSION)
         self.cluster.start(*layout.INGRESS)
-        self.open_browser()
-        registered = self.ensure_registered()
-        self.journal.finish("restart", {})
-        return registered
+
+    def update(self):
+        """Move to the version of this checkout and keep the world. Returns whether anything changed."""
+        self.bind()
+        require(self.journal.state("restart") != "ATTEMPTED",
+                "A restart was cut off. First run `reregister` from the checkout of the installed version")
+        return updates.update(self, read_release(self.options.release))
+
+    def _finish_update(self):
+        """An update that was cut off left the data half changed. Put the version before it back."""
+        if self.journal.state(updates.STEP) == "ATTEMPTED":
+            self.out("update: was cut off, putting the version before it back")
+            self.bind()
+            updates.put_back(self)
 
     def _finish_restart(self):
         """If an earlier restart was cut off, its services may still be stopped. Start it over."""
         if self.journal.state("restart") != "ATTEMPTED":
             return None
-        self._out("restart-services: was cut off, running it again")
+        self.out("restart-services: was cut off, running it again")
         return self.restart_services()
 
     def _require_listeners(self, service):
@@ -466,6 +588,7 @@ SELECT json_build_object(
     def reregister(self):
         """After a PC restart every process is new. Storage first, then the services, then World's registration."""
         wait_until(self.bind, 300, "the cluster to answer")
+        self._finish_update()
         require(self.journal.state("register") == "DONE", "Nothing was registered yet; run install again")
 
         def is_up(name):
@@ -503,15 +626,27 @@ SELECT json_build_object(
         require(self.options.kind, "Give the kind program with --kind")
         created = self.journal.receipt("cluster")["containerId"] if self.journal.state("cluster") == "DONE" else None
         deleted = delete_own_cluster(self.folder, self.options.kind, self.journal.operation("cluster-marker"),
-                                     created=created, runner=self._runner)
-        self._out(("The cluster was deleted. " if deleted else "There was no cluster. ")
+                                     created=created, runner=self.runner)
+        self.out(("The cluster was deleted. " if deleted else "There was no cluster. ")
                   + "Start again with a new, empty folder; this one holds only keys of the discarded installation")
 
     def status(self):
         for name in STEPS:
-            self._out(f"{name}: {self.journal.state(name) or 'NOT STARTED'}")
+            self.out(f"{name}: {self.journal.state(name) or 'NOT STARTED'}")
+        if self.journal.state("images") == "DONE":
+            self.out(f"version: {self.journal.receipt('images')['head']}")
+        if self.address.origin:
+            self.out(f"public name: {self.address.origin}")
+        if self.keys.complete:
+            self.out(f"certificates between the services are valid until {self.keys.valid_until():%Y-%m-%d}")
+        if self.journal.state(updates.STEP) == "ATTEMPTED":
+            self.out("update: was cut off; the next command puts the version before it back")
         known = self.journal.registration
-        self._out("registration, as last recorded here: " + ("none" if known is None else f"{known['state']} revision {known['revision']}"))
+        self.out("registration, as last recorded here: " + ("none" if known is None else f"{known['state']} revision {known['revision']}"))
+
+
+def _postgres_source():
+    return pinned_postgres_source((layout.REPO / "docker/docker-compose.yml").read_text(encoding="utf-8"))
 
 
 def reviewed_content():
@@ -563,23 +698,36 @@ def pinned_node_image():
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=(
-        "install", "walk", "play", "restart-services", "reregister", "status", "discard"))
+        "install", "walk", "play", "restart-services", "reregister", "update", "public", "backup", "restore",
+        "status", "discard"))
     parser.add_argument("--folder", type=Path, required=True, help="owner-only folder outside every checkout")
     parser.add_argument("--kind", type=Path, help="absolute path of the kind program (first run, discard)")
     parser.add_argument("--creator-terms", type=Path, help="your creator terms facts, a JSON file (first run)")
     parser.add_argument("--creator-terms-document", type=Path, help="the exact terms text to show (first run)")
+    parser.add_argument("--release", type=Path, help="a published version, a JSON file (update; install without building)")
     parser.add_argument("--until", choices=STEPS, default="walk", help="stop after this step")
     parser.add_argument("--accept-creator-terms", action="store_true", help="accept the shown terms as the creator")
     parser.add_argument("--new-launch", action="store_true", help="only after LAUNCH_AUTHORIZATION_LOST")
+    parser.add_argument("--service", action="store_true", help="play: for a service manager instead of a person")
+    parser.add_argument("--telnet-port", type=int, default=TELNET_PORT, help="play --service: Telnet port on 127.0.0.1")
+    parser.add_argument("--gateway-port", type=int, default=WEBSOCKET_PORT, help="play --service: Gateway's port")
+    parser.add_argument("--telnet-proxy-port", type=int, default=PROXY_PORT,
+                        help="play --service: port on 127.0.0.1 for the public name's Telnet proxy")
+    parser.add_argument("--origin", help="public: the page's address, for example https://play.example.org")
+    parser.add_argument("--to", type=Path, help="backup: a new or empty private folder")
+    parser.add_argument("--from", type=Path, dest="source", help="restore: a folder that backup wrote")
     return parser.parse_args(argv)
 
 
 def main(argv=None):
-    options = arguments(argv)
+    options, tool = arguments(argv), None
     try:
         folder = private_folder(options.folder)
-        with install_lock(folder):
+        # Status only reads, so it also answers while the game is kept open.
+        with nullcontext() if options.command == "status" else install_lock(folder):
             tool = FirstWalkInstall(folder, options)
+            if options.command not in ("status", "discard", "update"):
+                tool.require_installed_checkout()
             if options.command == "status":
                 tool.status()
             elif options.command == "install":
@@ -594,15 +742,37 @@ def main(argv=None):
             elif options.command == "restart-services":
                 require(tool.journal.state("ingress") == "DONE", "Finish the installation first")
                 tool.restart_services()
+            elif options.command == "update":
+                require(options.release, "Name the version with --release")
+                require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
+                tool.update()
+            elif options.command == "public":
+                require(options.origin, "Give --origin")
+                require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
+                tool.public()
+            elif options.command == "backup":
+                require(options.to, "Name an empty folder with --to")
+                require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
+                tool.backup()
+            elif options.command == "restore":
+                require(options.source, "Name the backup with --from")
+                tool.restore()
             elif options.command == "discard":
                 tool.discard()
             else:
                 tool.reregister()
+    except updates.NeedsNewWorld as refused:
+        print(f"Stopped: {refused}", file=sys.stderr)
+        return NEEDS_NEW_WORLD
+    except updates.PutBack as undone:
+        print(f"Stopped: {undone}", file=sys.stderr)
+        return PUT_BACK
     except (OutcomeUnknown, RuntimeError, ValueError, subprocess.SubprocessError, OSError) as failure:
         # Never the command or its output: only what this tool itself wrote.
         text = str(failure) if isinstance(failure, (RuntimeError, ValueError)) else type(failure).__name__
         print(f"Stopped: {text}", file=sys.stderr)
-        return 1
+        cut_off = tool is not None and tool.journal.state(updates.STEP) == "ATTEMPTED"
+        return UPDATE_NEEDS_A_PERSON if cut_off else 1
     return 0
 
 

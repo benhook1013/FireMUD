@@ -74,6 +74,8 @@ def write_private(path, contents):
         contents = contents.encode()
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as handle:
         handle.write(contents)
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 class KindBacking:

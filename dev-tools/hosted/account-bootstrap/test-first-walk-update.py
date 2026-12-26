@@ -1,0 +1,461 @@
+"""Updating a kept first-walk world against fakes: what is refused, what is put back and what is kept. No cluster."""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from base64 import b64encode
+from contextlib import contextmanager, redirect_stderr
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from zipfile import ZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "first-walk"))
+
+import first_walk_install as installer
+import first_walk_layout as layout
+import first_walk_registration as registrations
+import first_walk_release as releases
+import first_walk_state as state
+import first_walk_update as updates
+
+OLD, NEW = "a" * 40, "b" * 40
+DIGEST = "sha256:" + "0" * 64
+
+
+def private_temporary(test):
+    holder = tempfile.TemporaryDirectory()
+    test.addCleanup(holder.cleanup)
+    folder = Path(holder.name).resolve()
+    folder.chmod(0o700)
+    return folder
+
+
+def release(**changes):
+    return {"schema": releases.SCHEMA, "commit": NEW,
+            "images": {name: f"ghcr.io/x/{name}@{DIGEST}" for name in releases.IMAGES}, **changes}
+
+
+class ReleaseFileTest(unittest.TestCase):
+    def read(self, body):
+        path = private_temporary(self) / "release.json"
+        path.write_text(json.dumps(body), encoding="utf-8")
+        return releases.read_release(path)
+
+    def test_only_a_complete_file_with_exact_images_is_read(self):
+        self.assertEqual(self.read(release())["commit"], NEW)
+        images = release()["images"]
+        for wrong in (
+            release(schema="other"), release(commit="develop"), release(extra=1),
+            release(images={**images, "minio": f"x@{DIGEST}"}),
+            release(images={name: value for name, value in images.items() if name != layout.WORLD}),
+            release(images={**images, layout.WORLD: "ghcr.io/x/world:latest"}),
+            release(images={**images, layout.WORLD: f"--privileged@{DIGEST}"}),
+        ):
+            with self.subTest(wrong), self.assertRaises(RuntimeError):
+                self.read(wrong)
+
+
+class MigrationTest(unittest.TestCase):
+    def test_checksum_is_flyways_own(self):
+        """The row Flyway 11 wrote for this repository's own file."""
+        content = (layout.REPO / "services/common-saga/src/main/resources/db/migration/saga"
+                   / "V1002__saga_step_table.sql").read_bytes()
+        self.assertEqual(releases.checksum(content), 539193468)
+        for other in (content.replace(b"\n", b"\r\n"), b"\xef\xbb\xbf" + content):
+            self.assertEqual(releases.checksum(other), 539193468)
+
+    def jar(self, own, shared):
+        library = io.BytesIO()
+        with ZipFile(library, "w") as archive:
+            for name in shared:
+                archive.writestr(name, "SELECT 1;")
+        path = private_temporary(self) / "app.jar"
+        with ZipFile(path, "w") as archive:
+            for name in own:
+                archive.writestr("BOOT-INF/classes/" + name, "SELECT 1;")
+            archive.writestr("BOOT-INF/lib/common-saga-0.1.0.jar", library.getvalue())
+            archive.writestr("BOOT-INF/lib/other.jar", b"never opened")
+        return path
+
+    def test_a_jar_holds_its_own_and_the_shared_migrations(self):
+        found = releases.jar_migrations(self.jar(
+            ["db/migration/V1.0__first_table.sql", "db/migration/V1001.1__x.sql", "db/migration/V1001.1__x.sql.conf",
+             "application.yml"], ["db/migration/saga/V1000__saga.sql"]))
+        self.assertEqual({version: row["description"] for version, row in found.items()},
+                         {(1,): "first table", (1001, 1): "x", (1000,): "saga"})
+
+    def test_a_migration_that_cannot_be_compared_is_refused(self):
+        for own, shared in ((["db/migration/R__view.sql"], []), (["db/migration/V2__Code.class"], []),
+                            (["db/migration/V1__a.sql", "db/migration/V1.0__b.sql"], []),
+                            (["db/migration/V1__a.sql"], ["db/migration/saga/V1__a.sql"])):
+            with self.subTest(own), self.assertRaises(RuntimeError):
+                releases.jar_migrations(self.jar(own, shared))
+
+    def test_only_newer_migrations_may_be_added(self):
+        first, second = {"description": "one", "checksum": 1}, {"description": "two", "checksum": 2}
+        applied = {(1,): first, (2,): second}
+        self.assertEqual(releases.conflicts(applied, {**applied, (10,): first}), [])
+        self.assertEqual(releases.pending(applied, {**applied, (10,): first, (9, 1): first}), ["V9.1", "V10"])
+        for packaged, words in (
+            ({(1,): first}, "no longer exists"), ({(1,): first, (2,): {**second, "checksum": 3}}, "has changed"),
+            ({(1,): first, (2,): {**second, "description": "x"}}, "has changed"),
+            ({**applied, (1, 5): first}, "comes before V2"),
+        ):
+            (reason,) = releases.conflicts(applied, packaged)
+            self.assertIn(words, reason)
+
+
+SCRIPTS = {"installedScript": {"scriptSha256": "1"}}
+ROW = {(1,): {"description": "one", "checksum": 1}}
+
+
+def redis_files(users):
+    return {name: b64encode(content.encode()).decode() for name, content in (
+        ("redis.conf", "maxmemory 1"), ("users.acl", users))}
+
+
+class FakeCluster:
+    """Holds the data and the version as one value, so that putting back is visible."""
+
+    def __init__(self, events):
+        self.events = events
+        self.running, self.data, self.copy, self.version = True, "old data", None, OLD
+        self.where, self.refuse, self.room_left = {"c1": 1}, False, True
+        self.kept = None
+
+    def sql(self, _database, _statement):
+        return json.dumps(self.where)
+
+    def exec(self, *_args):
+        return "19\n"
+
+    def find(self, kind, name):
+        if name == "new":
+            return None
+        if name == "redis-coord-tls":
+            users = f"user coord_ops_ro one\nuser gamesession_coord_app {self.version}\n"
+            return {"kind": "Secret", "metadata": {"name": name, "uid": "u"}, "immutable": True, "data": redis_files(users)}
+        return {"kind": "Deployment" if kind == "deployment" else "Secret",
+                "metadata": {"name": name, "uid": "u", "resourceVersion": "1", "annotations": {
+                    "deployment.kubernetes.io/revision": "3"}},
+                "data": {"key": self.version},
+                "spec": {"replicas": 1, "version": self.version}, "status": {"ready": 1}}
+
+    def apply(self, objects, *, force=False, only_try=False):
+        if only_try:
+            assert "changed" not in [row["metadata"]["name"] for row in objects]
+            if self.refuse:
+                raise RuntimeError("immutable")
+            return
+        assert not self.running and force
+        self.events.append("apply old")
+        assert all("uid" not in row["metadata"] and "status" not in row for row in objects)
+        (deployment,) = (row for row in objects if row["kind"] == "Deployment")
+        assert deployment["spec"]["replicas"] == 0
+        self.version = deployment["spec"]["version"]
+
+    def change(self, verb, *args):
+        self.events.append(" ".join((verb, *args[:2])))
+
+    def stop(self, *names):
+        if "postgres" in names:
+            self.running = False
+            self.events.append("stop data")
+
+    def start(self, *names):
+        if "postgres" in names:
+            self.running = True
+
+    def data_can_be_copied(self):
+        return self.room_left
+
+    def copy_data(self):
+        assert not self.running
+        self.copy = self.data
+
+    def has_copy(self):
+        return self.copy is not None
+
+    def copy_back(self):
+        assert not self.running
+        self.data = self.copy
+
+    def forget_copy(self):
+        self.copy = None
+
+    def forget_images(self, kept):
+        self.kept = kept
+
+
+class FakeTool:
+    postgres = "19"
+
+    def __init__(self, folder):
+        self.folder, self.events, self.said = folder, [], []
+        self.cluster, self.journal = FakeCluster(self.events), state.Journal(folder)
+        self.keys = self.runner = None
+        self.registration = registrations.Registration(self.cluster, None, self.journal)
+        self.operators = SimpleNamespace(read_registration=lambda: {
+            "artifact": json.dumps({"issuerCohort": {**SCRIPTS, "other": 1}})})
+        self.redis, self.fails, self.no_key, self.observer = "redis@1", None, False, "one"
+        self.journal.finish("images", self.images(OLD))
+
+    def out(self, line):
+        self.said.append(line)
+
+    def images(self, head):
+        return {"head": head, "local": {name: name for name in layout.SERVICES}, "driver": f"d@{head}",
+                "materializer": f"m@{head}", "workloads": {"redis-coord": "redis@1", layout.WORLD: f"w@{head}"}}
+
+    def import_images(self):
+        images = self.images(NEW)
+        images["workloads"]["redis-coord"] = self.redis
+        return images
+
+    def postgres_major(self):
+        return self.postgres
+
+    def objects(self, _images):
+        if self.no_key:
+            raise KeyError("coord/new")
+        secrets = [{"kind": "Secret", "metadata": {"name": name}, "immutable": True, "data": {"key": value}}
+                   for name, value in (("same", OLD), ("changed", NEW))]
+        users = f"user coord_ops_ro {self.observer}\nuser gamesession_coord_app {NEW}\n"
+        secrets.append({"kind": "Secret", "metadata": {"name": "redis-coord-tls"}, "immutable": True,
+                        "data": redis_files(users)})
+        return [*secrets, *({"kind": kind, "metadata": {"name": name}} for kind, name in (
+            ("PersistentVolume", "v"), ("Deployment", layout.WORLD), ("ConfigMap", "new")))]
+
+    def maybe_fail(self, name):
+        if self.fails == name:
+            self.fails = None
+            raise RuntimeError(f"no {name}")
+
+    def apply_objects(self, _objects, *, force):
+        assert force
+        assert not self.cluster.running and self.cluster.copy == "old data"
+        assert [line for line in self.events if "delete" in line] == [
+            "delete secret changed", "delete secret redis-coord-tls"]
+        self.cluster.version = NEW
+
+    def stop_services(self):
+        self.events.append("stop services")
+
+    def start_services(self):
+        assert self.cluster.running
+        if self.cluster.version == NEW:
+            self.cluster.data = "new data"
+        self.events.append(f"start {self.cluster.version[0]} on {self.cluster.data}")
+        self.maybe_fail("start")
+
+    def open_browser(self):
+        pass
+
+    def ensure_registered(self):
+        self.maybe_fail("registration")
+        self.journal.registration = {"revision": 2, "digest": "x", "state": "ACTIVE"}
+
+    @contextmanager
+    def answering(self):
+        yield SimpleNamespace(play=None)
+
+
+class UpdateTest(unittest.TestCase):
+    def setUp(self):
+        self.tool = FakeTool(private_temporary(self))
+        self.packaged = dict(ROW)
+        self.probe = lambda *_a, **_k: self.tool.maybe_fail("play")
+        for name, value in (
+            ("installed_scripts", lambda: SCRIPTS), ("applied_migrations", lambda *_: ROW),
+            ("image_migrations", lambda *_: self.packaged), ("still_there", lambda *a, **k: self.probe(*a, **k)),
+        ):
+            patcher = patch.object(updates, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def head(self):
+        return self.tool.journal.receipt("images")["head"]
+
+    def test_a_newer_version_runs_on_the_kept_world(self):
+        self.packaged[(2,)] = ROW[(1,)]
+        self.assertTrue(updates.update(self.tool, release()))
+        cluster = self.tool.cluster
+        self.assertEqual((self.head(), cluster.version, cluster.data, cluster.copy), (NEW, NEW, "new data", None))
+        self.assertEqual(self.tool.journal.state("update"), "DONE")
+        self.assertEqual(cluster.kept, {f"{name}@{head}" for name in "dmw" for head in (OLD, NEW)} | {"redis@1"})
+        self.assertFalse((self.tool.folder / "update-before.json").exists())
+        self.assertIn(f"update: {layout.WORLD} brings V2", self.tool.said)
+        self.tool.events.clear()
+        self.assertFalse(updates.update(self.tool, release()))
+        self.assertEqual(self.tool.events, [])
+
+    def test_a_move_before_the_services_stopped_counts(self):
+        stop = self.tool.stop_services
+
+        def moving():
+            self.tool.cluster.where = {"c1": 2}
+            stop()
+
+        self.tool.stop_services = moving
+        self.assertTrue(updates.update(self.tool, release()))
+
+    def test_a_copy_left_by_an_earlier_command_is_never_put_back(self):
+        self.tool.cluster.copy = "older data"
+        self.tool.cluster.data = "old data"
+
+        def cut_off():
+            raise KeyboardInterrupt
+
+        self.tool.stop_services, stop = cut_off, self.tool.stop_services
+        with self.assertRaises(KeyboardInterrupt):
+            updates.update(self.tool, release())
+        self.tool.stop_services = stop
+        with self.assertRaises(updates.PutBack):
+            updates.update(self.tool, release())
+        self.assertEqual(self.tool.cluster.data, "old data")
+
+    def test_old_images_that_stay_do_not_make_an_update_fail(self):
+        def busy(_kept):
+            raise RuntimeError("in use")
+
+        self.tool.cluster.forget_images = busy
+        self.assertTrue(updates.update(self.tool, release()))
+        self.assertEqual(self.head(), NEW)
+        self.assertFalse((self.tool.folder / "update-before.json").exists())
+
+    def test_what_needs_a_new_world_is_found_before_any_change(self):
+        def scripts():
+            self.enterContext(patch.object(updates, "installed_scripts", lambda: {"installedScript": {"scriptSha256": "2"}}))
+
+        for words, spoil in (
+            ("no longer exists", self.packaged.clear), ("Kubernetes refuses", lambda: setattr(self.tool.cluster, "refuse", True)),
+            ("Coordination Redis", lambda: setattr(self.tool, "redis", "redis@2")),
+            ("PostgreSQL 20", lambda: setattr(self.tool, "postgres", "20")), ("Redis scripts", scripts),
+            ("other settings", lambda: setattr(self.tool, "observer", "two")),
+            ("needs a key", lambda: setattr(self.tool, "no_key", True)),
+        ):
+            with self.subTest(words):
+                self.tool = FakeTool(private_temporary(self))
+                spoil()
+                with self.assertRaisesRegex(updates.NeedsNewWorld, words):
+                    updates.update(self.tool, release())
+                self.assertEqual((self.tool.events, self.head(), self.tool.journal.state("update")), ([], OLD, None))
+                self.packaged.update(ROW)
+
+    def test_too_little_disk_space_changes_nothing(self):
+        self.tool.cluster.room_left = False
+        with self.assertRaisesRegex(RuntimeError, "disk space"):
+            updates.update(self.tool, release())
+        self.assertEqual(self.tool.events, [])
+
+    def test_a_version_that_does_not_work_is_undone_with_its_data(self):
+        def moved(*_args, **_kwargs):
+            self.tool.cluster.where = {"c1": 2}
+
+        for failing in ("start", "registration", "play", "a move"):
+            with self.subTest(failing):
+                self.tool = FakeTool(private_temporary(self))
+                self.tool.fails = failing
+                if failing == "a move":
+                    self.probe = moved
+                with self.assertRaisesRegex(updates.PutBack, "old version runs again"):
+                    updates.update(self.tool, release())
+                cluster = self.tool.cluster
+                self.assertEqual((self.head(), cluster.version, cluster.data, cluster.copy, cluster.running),
+                                 (OLD, OLD, "old data", None, True))
+                self.assertEqual(self.tool.events[self.tool.events.index("apply old") - 3:][:3],
+                                 ["delete configmap new", "delete secret changed", "delete secret redis-coord-tls"])
+                # The old version's own tool registers it again.
+                self.assertIsNone(self.tool.journal.registration)
+                self.assertEqual(self.tool.journal.state("update"), "DONE")
+
+    def test_a_cut_off_update_is_undone_by_the_next_command(self):
+        for cut_off in ("copy_data", "copy_back"):
+            with self.subTest(cut_off):
+                self.tool = FakeTool(private_temporary(self))
+                self.tool.fails = "play" if cut_off == "copy_back" else None
+                with (patch.object(self.tool.cluster, cut_off, side_effect=KeyboardInterrupt),
+                      self.assertRaises(KeyboardInterrupt)):
+                    updates.update(self.tool, release())
+                self.assertEqual(self.tool.journal.state("update"), "ATTEMPTED")
+                with self.assertRaisesRegex(updates.PutBack, "cut off"):
+                    updates.update(self.tool, release())
+                self.assertEqual((self.head(), self.tool.cluster.version, self.tool.cluster.data),
+                                 (OLD, OLD, "old data"))
+
+
+class CommandTest(unittest.TestCase):
+    """The exit codes that an automatic updater acts on."""
+
+    def run_command(self, command, failure=None, *, head=OLD, cut_off=False):
+        folder = private_temporary(self)
+        journal = state.Journal(folder)
+        journal.finish("images", {"head": OLD})
+        journal.finish("assignment", {})
+        path = folder / "release.json"
+        path.write_text(json.dumps(release()), encoding="utf-8")
+
+        def act(tool):
+            if cut_off:
+                tool.journal.attempt("update")
+            if failure:
+                raise failure
+
+        errors = io.StringIO()
+        with (patch.object(installer.FirstWalkInstall, "checkout", lambda _t: head),
+              patch.object(installer.FirstWalkInstall, command, act), redirect_stderr(errors)):
+            return installer.main([command, "--folder", str(folder), "--release", str(path)]), errors.getvalue()
+
+    def test_exit_codes(self):
+        for failure, cut_off, code in (
+            (None, False, 0), (RuntimeError("no Docker"), False, 1), (updates.NeedsNewWorld("x"), False, 10),
+            (updates.PutBack("x"), False, 20), (RuntimeError("x"), True, 30),
+        ):
+            self.assertEqual(self.run_command("update", failure, cut_off=cut_off)[0], code)
+
+    def test_only_the_installed_versions_own_tool_runs_it(self):
+        self.assertEqual(self.run_command("play")[0], 0)
+        code, said = self.run_command("play", head=NEW)
+        self.assertEqual(code, 1)
+        self.assertIn(OLD, said)
+
+
+@unittest.skipIf(os.name == "nt", "POSIX shell")
+class CopyTest(unittest.TestCase):
+    def test_the_copy_is_complete_and_the_volume_directories_stay(self):
+        import subprocess
+
+        import first_walk_cluster as clusters
+
+        root = private_temporary(self)
+        data = root / "data"
+        for name in layout.BACKING:
+            (data / name / "deep").mkdir(parents=True)
+            (data / name / "deep/.hidden").write_text("old", encoding="ascii")
+        cluster = object.__new__(clusters.FirstWalkCluster)
+        cluster.dock, cluster._before_change = [], lambda: None
+        cluster._run = lambda argv, _body, **_k: subprocess.run(argv, check=True, capture_output=True, text=True).stdout
+        with patch.object(layout, "NODE_DATA", str(data)), patch.object(clusters, "_COPY", str(root / "copy")):
+            self.assertTrue(cluster.data_can_be_copied())
+            self.assertFalse(cluster.has_copy())
+            cluster.copy_data()
+            before = [(data / name / "deep").stat().st_ino for name in layout.BACKING]
+            for name in layout.BACKING:
+                (data / name / "deep/.hidden").write_text("new", encoding="ascii")
+                (data / name / "extra one/two").mkdir(parents=True)
+                (data / name / "extra one/two/file").touch()
+            cluster.copy_back()
+            self.assertEqual([(data / name / "deep").stat().st_ino for name in layout.BACKING], before)
+            for name in layout.BACKING:
+                self.assertEqual([path.name for path in (data / name).iterdir()], ["deep"])
+                self.assertEqual((data / name / "deep/.hidden").read_text(encoding="ascii"), "old")
+            cluster.forget_copy()
+            self.assertFalse(cluster.has_copy())
+
+
+if __name__ == "__main__":
+    unittest.main()

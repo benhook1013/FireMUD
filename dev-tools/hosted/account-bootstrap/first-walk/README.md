@@ -70,9 +70,13 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
 
 | Command | Use |
 | --- | --- |
-| `status` | Shows each step and World's registration. |
+| `status` | Shows the installed version, each step and World's registration, also while the game is open. |
 | `walk` | Repeats the walking proof. |
 | `play` | Keeps the game open so that you can log in and walk by hand; see below. |
+| `update` | Moves the installation to another version and keeps the world; see [Update](#update). |
+| `play --service` | Keeps the game open for a service manager; see [Always on](#always-on). |
+| `public` | Gives the game a public name; see [Always on](#always-on). |
+| `backup`, `restore` | Saves the world to a folder and puts it back; see [Backup](#backup). |
 | `restart-services` | Stops and starts all services on the same data. |
 | `reregister` | Run it after a machine, WSL or Docker restart. Every process is new then, so World and Account refuse until they are observed again. If Docker didn't start the node, first run `docker start firemud-playable-dev-control-plane`. |
 | `discard --kind ...` | Gives up an installation that has no tenant yet. |
@@ -87,6 +91,89 @@ kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind
 ```
 
 Use `get pods` in place of `logs ...` for an overview. Only read this way; don't change anything by hand.
+
+## Update
+
+`update` moves an installation to the version of the current checkout. It keeps the world, the accounts, the characters and where they stand.
+
+1. Stop `play`. One command at a time holds the folder.
+2. Keep the installed version's checkout, and put another checkout on the new commit, with no uncommitted changes.
+3. Build the new version's images as in [Run it](#run-it), or pull them and describe them in a release file:
+
+   ```json
+   {"schema": "firemud-playable-release/v1", "commit": "<40 hex digits>",
+    "images": {"account-service": "registry/name@sha256:...", "...": "..."}}
+   ```
+
+   The file names the nine services, `account-jwt-materializer` and `firemud-game-session-migration-driver`, each by digest. Every image must carry the label `net.firedevops.firemud.play.source` with that commit. `install` takes the same `--release FILE`.
+4. From the new checkout:
+
+   ```bash
+   python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py update \
+       --folder ~/.local/state/firemud-first-walk --release ~/release.json
+   ```
+
+First it checks everything that can be known beforehand and changes nothing. Then it stops all services, PostgreSQL and Redis, copies their data inside the node, starts the new version and logs both players in without moving them. If that fails, or a character is in another room, it puts the old version and the old data back. Whoever plays during an update is disconnected.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The new version runs, or it was already installed. |
+| 1 | It stopped before it changed anything, for a reason that can be fixed: a missing image, a wrong checkout, too little disk space. |
+| 10 | This version can't keep the installed world. Nothing was changed and the old version still runs. |
+| 20 | The new version failed. The old version is back on its old data. |
+| 30 | Putting the old version back failed too. Run `update` again; if that doesn't help, look at the logs. The copy of the old data stays in the node until the old version is back. |
+
+**Exit 10** has one of these causes: a migration that was already applied has changed or disappeared, a new migration would run before one that was applied, Game Session's Redis scripts changed, Coordination Redis has other settings, Coordination Redis or PostgreSQL has another version, the version needs a key that is only made at installation, or Kubernetes refuses to change an installed object that way. Before v1 those changes are allowed and need a new world ([ADR 0185](../../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)). A version that only adds migrations keeps the world; [ADR 0188](../../../../design/architecture/decisions/adr-0188-one-kept-playtest-world-before-v1.md) proposes that for the playtest server.
+
+**Which checkout.** `play`, `walk`, `restart-services`, `reregister` and `install` run only from the installed version's checkout, because they describe that version to Account and World. `status` shows which one that is. After exit 0 it is the new checkout, otherwise still the old one. After exit 20, the old checkout's next `play`, `walk` or `reregister` registers the old version again; until then nobody can log in.
+
+## Always on
+
+`play --service` is `play` for a service manager. It has no page and writes no password file. It listens only on 127.0.0.1, by default on 2323 for Telnet and 8080 for Gateway; `--telnet-port` and `--gateway-port` change that. At each start it starts the stopped Kind node, waits for every service and registers the installation again, so it also recovers from a restart of the machine. It ends with an error when a service restarted by itself, because World and Account refuse until the new process is registered; the service manager then starts it again. A systemd unit:
+
+```ini
+[Unit]
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=notify
+User=<UID 1000>
+WorkingDirectory=<checkout of the installed version>
+ExecStart=<python3> dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py play --service --folder <folder>
+TimeoutStartSec=30min
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`systemctl enable --now` starts it now and after every restart of the machine.
+
+Stop the unit before any other command except `status`: only one command at a time holds the folder.
+
+**Public name.** By default the game accepts only a page on this machine. To let a proxy on this machine publish it:
+
+```bash
+python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py public --folder ~/.local/state/firemud-first-walk \
+    --origin https://play.example.org
+```
+
+All services restart once, and later versions keep the name. From then on Gateway accepts only that page, so the page that `play` can serve on this machine no longer works. This tool opens nothing to the outside. The proxy owns the public certificate and ends TLS for both ways in:
+
+- Telnet: `play --service` now also listens on 127.0.0.1:2325 (`--telnet-proxy-port`), which leads to TCP Proxy's listener for an edge that already ended TLS ([ADR 0033](../../../../design/architecture/decisions/adr-0033-public-player-facing-telnet-requires-tls.md)). The proxy proves itself there with the certificate and key in `telnet-edge/client.pem` in the install folder, and checks TCP Proxy against `telnet-edge/ca.crt`. Every connection must start with a PROXY protocol header that names the player's address. Only `public` ever replaces those two files; reload the proxy after it. Never publish port 2323.
+- Browsers: send only `/ws/game` and the `/api/account/auth` paths that `/play` uses to Gateway, and replace `X-Forwarded-For` with the real address. Gateway believes that header from 127.0.0.1.
+
+**Certificates between the services** are valid for one year, and nothing renews them. `status` shows until when. An installation that should live longer needs that work first.
+
+## Backup
+
+`backup --to DIR` writes the world, the accounts, the characters and the positions to a new or empty folder with mode 0700. The game stops for a few minutes, because PostgreSQL and Redis must be copied at the same moment. A folder without `backup.json` is not a complete backup. It also holds everything secret about the installation, in `installation.tar.gz`, all keys and passwords and Account's signing key, and in `cluster.tar.gz`, Kubernetes' own store and keys. Whoever has a backup can act as the server, so encrypt it before it leaves the machine.
+
+`restore --from DIR` replaces the installed data with a backup and starts the game on it. Everything that happened after the backup is lost, so make a new backup first if the current data may still be needed. The installed version stays; it may be newer than the backup as long as it only added migrations.
+
+A backup returns only to the installation it came from. World's launch is tied to this exact cluster and namespace, and `restore` can't move it to another one yet. Each backup already holds what such a move would need and what can't be made again: `installation.tar.gz` and `cluster.tar.gz`. `restore` checks that all files of the backup are whole, and changes nothing if one is not.
 
 ## Steps
 
@@ -124,10 +211,16 @@ Use `get pods` in place of `logs ...` for an overview. Only read this way; don't
 
 ## Proof
 
-Run the tests with `python3 dev-tools/hosted/account-bootstrap/test-first-walk-install.py`. They cover the exact order, resume, refusals, key custody, the signer's order and its lost or expired plan, terms, assignment, the rendered overlay and its settings, mounts and ports against the Java sources (needs `kubectl`), real mutual TLS on loopback (needs `grpcio`) and the INITIAL signer's socket. The trust files that the tool writes are also read by the real Java parsers in `AccountFirstWalkSignerTrustFilesTest` and `FirstWalkBindingTest`.
+Run the tests with `python3 dev-tools/hosted/account-bootstrap/test-first-walk-install.py` and `test-first-walk-update.py` and `test-first-walk-service.py` beside it. They cover the exact order, resume, refusals, key custody, the signer's order and its lost or expired plan, terms, assignment, the rendered overlay and its settings, mounts and ports against the Java sources (needs `kubectl`), real mutual TLS on loopback (needs `grpcio`) and the INITIAL signer's socket. The trust files that the tool writes are also read by the real Java parsers in `AccountFirstWalkSignerTrustFilesTest` and `FirstWalkBindingTest`.
 
 On a cloud machine, an installation went through every step without help in about 20 minutes, with the images already built. The whole walk passed on Telnet and from a browser connection, with all services restarted in the middle. After a restart of the machine `reregister` brought it back in about three minutes. When Game Session was killed in the middle of a MOVE, the move was finished once and the player could go on after about 90 seconds. The same held for two players, both when both were moving and when one was moving while the other was in PLAY. `play` was used by hand over Telnet and on the `/play` page in Chromium.
 
+`update` was tried on such an installation with prebuilt images. A version with a new migration in Account, Game Session and World was installed in about five minutes, and both players stood where they had stopped. A version that had changed an applied migration was refused with exit 10 while the game kept running. A version whose migration failed was undone with exit 20 after about ten minutes, most of it waiting for the new services, and both players could go on in the old version.
+
+`play --service` was tried on the same installation. It let both players in through its ports and closed within seconds when it was stopped. After World's Pod was killed it ended by itself, and the next start had the game open again in less than two minutes. `backup` took two and a half minutes. After it a player walked to the other room, and `restore` brought the player back to where the backup had them.
+
+A second installation was then run the way the playtest server runs it: as another user than the owner of the checkout, with [the server's HAProxy configuration](../../playtest/README.md) in front and a public name set. `update` brought it from an earlier commit to a newer one with three new migrations in six minutes. One player walked over Telnet through HAProxy, TCP Proxy and Gateway, and another signed in and played on `/play` in Chromium through the same HAProxy. TCP Proxy refused a connection without a client certificate, with another service's certificate and without a PROXY header, took IPv4 and IPv6 addresses from the header, and closed the sixth connection of one address while another address could still connect. A `backup` and a `restore` that were killed while they copied data were both repaired by the next start of `play --service`, and a backup without Redis's data was refused before anything changed. The cluster used at most 6.2 GB of memory and the whole machine 6.7 GB, both during the update.
+
 **Not proven:** any other machine, and an installation with less memory or a slower processor. The first PLAY after a restart is the slowest: 16 to 20 seconds on the cloud machine, with its last step at 3.4 to 4.4 of 8 seconds, and let in after 6 of 6 restarts. With two of the four processors kept busy it took 24 seconds and was about 13 seconds into Account's 15-second lease, so a much slower machine would be refused. Logging in again and repeating PLAY then works, because the services have warmed up.
 
-**Known gaps:** only the two players this tool registered can enter, because the INITIAL signer answers for nobody else and only while `walk` or `play` runs. Services connect to PostgreSQL without checking its certificate, because their JDBC settings have no option for it. Each service has its own cache-Redis login, but those logins are not limited to their own keys. The registration records `automation-runtime` and `plugin-store` as unproven gaps with their writer off; that rests on the deployed settings, not on a check of their code.
+**Known gaps:** only the two players this tool registered can enter, because the INITIAL signer answers for nobody else and only while `walk` or `play` runs. Services connect to PostgreSQL over TLS without checking its certificate, because their JDBC settings have no option for it. All Pods run on one node, so nobody can stand in between without already controlling that machine; the option must come before the database ever leaves it. The network policy lets the Pods of this namespace reach each other, because every private listener, database and Redis checks who is calling. It lets Account and the materializer reach port 6443 on any private address, because Docker may give the node a new address after a restart. The registration records `automation-runtime` and `plugin-store` as unproven gaps with their writer off; that rests on the deployed settings, not on a check of their code.
