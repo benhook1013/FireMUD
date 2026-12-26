@@ -370,12 +370,14 @@ public final class AccountGameplayAdmissionLeaseClient
     requireNoAmbientSql("Original-new lineage read requires no ambient SQL");
     var wireRequest =
         AccountGameplayAdmissionLeaseGrpcCodec.toReadActiveOriginalNewLineageRequest(lineage);
+    Deadline deadline = Deadline.after(LINEAGE_DEADLINE_SECONDS, TimeUnit.SECONDS);
     try {
       AccountGameplayAdmissionLeaseGrpcCodec.requireActiveOriginalNewLineageResponse(
           lineage,
-          requireInitializedStub("Account lease service is not initialized")
-              .withDeadlineAfter(LINEAGE_DEADLINE_SECONDS, TimeUnit.SECONDS)
-              .readActiveOriginalNewGameplayLineage(wireRequest));
+          withPublishedInitializedStub(
+              "Account lease service is not initialized",
+              stub ->
+                  stub.withDeadline(deadline).readActiveOriginalNewGameplayLineage(wireRequest)));
     } catch (StatusRuntimeException failure) {
       throw statusFailure("Account original-new lineage is not active", failure);
     } catch (IllegalArgumentException malformed) {

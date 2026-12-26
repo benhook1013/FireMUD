@@ -3,21 +3,29 @@ package net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifier;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationSigner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationTokenRegistry;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeCryptography;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredentialRequest;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import org.jooq.DSLContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -63,6 +71,86 @@ class AccountOriginalNewBoundGameplayCredentialOwnerTest {
                       .isEqualTo(Status.Code.FAILED_PRECONDITION));
         });
     verifyNoInteractions(dataSource, callerVerifier, signer, tokenRegistry, responseCryptography);
+  }
+
+  @Test
+  void cancelledLineageCallerDoesNotAcquireSqlOrReadRegistry() {
+    DataSource dataSource = mock(DataSource.class);
+    AccountGameplayAdmissionCallerVerifier callerVerifier = mock();
+    AccountGameplayDelegationSigner signer = mock();
+    AccountGameplayDelegationTokenRegistry tokenRegistry = mock();
+    AccountResponseEnvelopeCryptography responseCryptography = mock();
+    var owner =
+        new AccountOriginalNewBoundGameplayCredentialOwner(
+            dataSource,
+            "test",
+            callerVerifier,
+            signer,
+            tokenRegistry,
+            responseCryptography,
+            Clock.fixed(Instant.parse("2026-10-27T00:00:00Z"), ZoneOffset.UTC));
+    var peer =
+        GrpcPeerIdentity.parseUri("spiffe://firemud/ns/test/sa/game-session-service").orElseThrow();
+    OriginalNewLineage lineage = mock();
+    try (var caller =
+        Context.current().withValue(GrpcPeerIdentity.CONTEXT_KEY, peer).withCancellation()) {
+      caller.cancel(null);
+      caller.run(() ->
+          assertThatThrownBy(() -> owner.requireActiveLineage(lineage))
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessage("Original-new bound gameplay credential is unavailable"));
+    }
+    verifyNoInteractions(dataSource, callerVerifier, signer, tokenRegistry, responseCryptography);
+  }
+
+  @Test
+  void lineageReadRefreshesTheRemainingDeadlineBeforeEachSourceStage() {
+    var now = new AtomicLong();
+    var ticker =
+        new Deadline.Ticker() {
+          @Override
+          public long nanoTime() {
+            return now.get();
+          }
+        };
+    DSLContext dsl = mock();
+    try (var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var caller =
+            Context.current()
+                .withDeadline(Deadline.after(10, TimeUnit.SECONDS, ticker), scheduler)) {
+      caller.run(() -> {
+        AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl);
+        now.set(TimeUnit.MILLISECONDS.toNanos(9_500));
+        AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl);
+        now.set(TimeUnit.SECONDS.toNanos(10));
+        assertThatThrownBy(() -> AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("Original-new bound gameplay credential is unavailable");
+      });
+    }
+    verify(dsl).fetch("SELECT set_config('statement_timeout', ?, true)", "2000ms");
+    verify(dsl).fetch("SELECT set_config('statement_timeout', ?, true)", "500ms");
+    verifyNoMoreInteractions(dsl);
+  }
+
+  @Test
+  void lineageReadCancellationDuringTimeoutSetupStopsBeforeTheSourceRead() {
+    try (var caller = Context.current().withCancellation()) {
+      DSLContext dsl =
+          mock(
+              DSLContext.class,
+              invocation -> {
+                caller.cancel(null);
+                return null;
+              });
+      caller.run(() ->
+          assertThatThrownBy(
+                  () -> AccountOriginalNewBoundGameplayCredentialOwner.stopWithCaller(dsl))
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessage("Original-new bound gameplay credential is unavailable"));
+      verify(dsl).fetch("SELECT set_config('statement_timeout', ?, true)", "2000ms");
+      verifyNoMoreInteractions(dsl);
+    }
   }
 
   @Test

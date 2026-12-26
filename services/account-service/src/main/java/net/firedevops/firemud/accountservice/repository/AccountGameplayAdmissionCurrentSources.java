@@ -434,7 +434,11 @@ public final class AccountGameplayAdmissionCurrentSources {
     requireWritableSerializableAccountTransaction();
     lockExactAccountFirst(accountId);
     if (AccountGlobalPendingIntentReader.hasPending(dsl, accountId)) return false;
-    Snapshot current = membershipSnapshots.readCurrent(accountId, tenantId);
+    var snapshot =
+        membershipSnapshots.readCurrentForConfirmedLineage(
+            accountId, tenantId, admitted.issuanceFence());
+    if (snapshot.isEmpty()) return false;
+    Snapshot current = snapshot.orElseThrow();
     return current.membershipExists()
         && "ACTIVE".equals(current.membershipLifecycleState())
         && current.gameplayAdmissionAllowed()
