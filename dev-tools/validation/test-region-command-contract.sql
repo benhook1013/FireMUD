@@ -7,6 +7,12 @@ SET LOCAL search_path = contract_session;
 CREATE TABLE existing_data AS SELECT 42 AS value;
 \ir ../../services/game-session-service/src/contract/V1093__region_commands.sql
 
+-- Adjacent 15-minute pieces using the high 48 bits of UUIDv7.
+CREATE TABLE history_first PARTITION OF gs_command_history
+    FOR VALUES FROM ('019d22d0-7000-7000-8000-000000000000') TO ('019d22de-2ba0-7000-8000-000000000000');
+CREATE TABLE history_next PARTITION OF gs_command_history
+    FOR VALUES FROM ('019d22de-2ba0-7000-8000-000000000000') TO ('019d22eb-e740-7000-8000-000000000000');
+
 DO $test$
 DECLARE
     tenant UUID := gen_random_uuid();
@@ -28,6 +34,8 @@ BEGIN
     IF (SELECT refuse_before FROM gs_command_cutoff) <> '2026-01-02 00:00:00+00' THEN
         RAISE EXCEPTION 'regressed ID cutoff';
     END IF;
+    IF (SELECT keep_for <> interval '2 hours' OR result_keep_for <> interval '2 hours'
+        FROM gs_command_cutoff) THEN RAISE EXCEPTION 'unexpected retention'; END IF;
     INSERT INTO gs_command_region (tenant_id,game_instance_id,region_id,region_epoch,
         executor_fence,owner_count,tick_interval_ms,state)
     VALUES (tenant,instance,region,1,'opaque',7,250,'ACTIVE');
@@ -49,7 +57,7 @@ BEGIN
         front_end_generation,session_sequence,content_fingerprint,normalized_request,command_revision,
         actor_order,priority,due_tick_id,source_kind,lane,cost,first_tick,depends_on_place,is_step,path_number,
         accepted_at,state)
-    VALUES (tenant,instance,uuidv7(),region,1,namespace,'SHARED',subject,actor,connection,1,
+    VALUES (tenant,instance,'019d22d0-7001-7000-8000-000000000001',region,1,namespace,'SHARED',subject,actor,connection,1,
         1,1,sha256('v1:NORTH'),'v1:NORTH',1,1,10,0,'command','ACTION',1,14,true,true,1,now(),'WAITING');
     BEGIN
         UPDATE gs_region_command SET content_fingerprint='short';
@@ -59,7 +67,7 @@ BEGIN
     BEGIN
         UPDATE gs_region_command SET normalized_request=NULL;
         RAISE EXCEPTION 'lost waiting request';
-    EXCEPTION WHEN check_violation THEN NULL;
+    EXCEPTION WHEN not_null_violation THEN NULL;
     END;
     -- A higher-priority, already due HIT must not pass a paced NORTH.
     INSERT INTO gs_region_command (tenant_id,game_instance_id,command_id,region_id,region_epoch,
@@ -67,7 +75,7 @@ BEGIN
         front_end_generation,session_sequence,content_fingerprint,normalized_request,command_revision,
         actor_order,priority,due_tick_id,source_kind,lane,cost,first_tick,depends_on_place,is_step,path_number,
         accepted_at,state)
-    VALUES (tenant,instance,uuidv7(),region,1,namespace,'SHARED',subject,actor,connection,1,
+    VALUES (tenant,instance,'019d22de-2ba0-7000-8000-000000000000',region,1,namespace,'SHARED',subject,actor,connection,1,
         1,2,sha256('v1:HIT'),'v1:HIT',1,2,0,0,'command','ACTION',1,0,true,false,1,now(),'WAITING');
     IF (SELECT first_tick FROM gs_region_command WHERE state='WAITING' AND depends_on_place
         AND actor_id=actor AND namespace_id=namespace ORDER BY actor_order LIMIT 1) IS DISTINCT FROM 14 THEN
@@ -76,7 +84,11 @@ BEGIN
     IF pg_get_indexdef('gs_waiting_heads'::regclass) NOT LIKE '%namespace_id, actor_id, actor_order)%' THEN
         RAISE EXCEPTION 'wrong order in waiting index';
     END IF;
-    UPDATE gs_region_command SET state='NOT_APPLIED',reason='CANCELLED',finished_at=now() WHERE NOT is_step;
+    WITH dropped AS (DELETE FROM gs_region_command WHERE NOT is_step RETURNING *)
+    INSERT INTO gs_command_history (tenant_id,game_instance_id,command_id,subject_id,actor_id,
+        region_id,region_epoch,finished_at,content_fingerprint,state,reason)
+    SELECT tenant_id,game_instance_id,command_id,subject_id,actor_id,region_id,region_epoch,
+        now(),content_fingerprint,'NOT_APPLIED','CANCELLED' FROM dropped;
     UPDATE gs_region_command SET first_tick=0 WHERE is_step;
     INSERT INTO gs_command_batch (tenant_id,game_instance_id,region_id,region_epoch,tick_id,
         batch_id,executor_fence,owner_count,member_count,world_count,sealed_at)
@@ -99,18 +111,36 @@ BEGIN
     BEGIN
         UPDATE gs_region_command SET normalized_request=NULL WHERE state='IN_BATCH';
         RAISE EXCEPTION 'lost sealed request';
-    EXCEPTION WHEN check_violation THEN NULL;
+    EXCEPTION WHEN not_null_violation THEN NULL;
     END;
     BEGIN
-        UPDATE gs_region_command SET state='APPLIED',result_version=1,finished_at=now() WHERE state='IN_BATCH';
+        UPDATE gs_region_command SET state='APPLIED' WHERE state='IN_BATCH';
         RAISE EXCEPTION 'changed local refusal';
     EXCEPTION WHEN check_violation THEN NULL;
     END;
-    UPDATE gs_region_command SET state='REFUSED',reason='WALL',finished_at=now(),normalized_request=NULL
-        WHERE state='IN_BATCH';
+    -- The admission cutoff may overtake the ID before its batch finishes.
+    UPDATE gs_command_cutoff SET refuse_before=uuid_extract_timestamp('019d22de-2ba0-7000-8000-000000000000');
+    IF NOT EXISTS (SELECT FROM gs_region_command WHERE uuid_extract_timestamp(command_id) <
+        (SELECT refuse_before FROM gs_command_cutoff)) THEN RAISE EXCEPTION 'missing working pin'; END IF;
+    WITH finished AS (DELETE FROM gs_region_command WHERE state='IN_BATCH' RETURNING *)
+    INSERT INTO gs_command_history (tenant_id,game_instance_id,command_id,subject_id,actor_id,
+        region_id,region_epoch,tick_id,batch_id,ordinal,finished_at,content_fingerprint,state,reason)
+    SELECT tenant_id,game_instance_id,command_id,subject_id,actor_id,region_id,region_epoch,0,
+        batch_id,ordinal,now(),content_fingerprint,'REFUSED',plan_refusal FROM finished;
     UPDATE gs_command_batch SET finished_at=now();
-    UPDATE gs_command_region SET open_batch_id=NULL,last_tick=0,last_batch_tick=0;
+    UPDATE gs_command_region SET last_finished_batch_id=open_batch_id,open_batch_id=NULL,last_tick=0,last_batch_tick=0;
     INSERT INTO gs_tick_notice VALUES (tenant,instance,region,1,0);
+    IF EXISTS (SELECT FROM gs_region_command) OR (SELECT count(*) FROM history_next)<>1
+       OR NOT EXISTS (SELECT FROM history_first h CROSS JOIN gs_command_cutoff c
+                      WHERE h.finished_at > now() - c.result_keep_for) THEN
+        RAISE EXCEPTION 'lost recent result or wrong piece';
+    END IF;
+    BEGIN
+        INSERT INTO gs_command_history SELECT * FROM history_first;
+        RAISE EXCEPTION 'duplicate terminal result';
+    EXCEPTION WHEN unique_violation THEN NULL;
+    END;
+    DELETE FROM gs_command_batch WHERE finished_at IS NOT NULL;
     INSERT INTO gs_command_batch (tenant_id,game_instance_id,region_id,region_epoch,tick_id,
         batch_id,executor_fence,owner_count,member_count,world_count,world_manifest,world_digest,sealed_at)
     VALUES (tenant,instance,region,1,1,gen_random_uuid(),'opaque',7,1,1,'moves',sha256('moves'),now());
@@ -125,6 +155,12 @@ BEGIN
         RAISE EXCEPTION 'lost digest after finish';
     EXCEPTION WHEN check_violation THEN NULL;
     END;
+    IF (SELECT reason FROM gs_command_history h JOIN gs_command_region r
+        ON h.batch_id=r.last_finished_batch_id WHERE h.ordinal=0) IS DISTINCT FROM 'WALL'
+       OR (SELECT count(*) FROM gs_tick_notice)<>1 THEN
+        RAISE EXCEPTION 'replacing header lost result or undelivered notice';
+    END IF;
+    DELETE FROM gs_tick_notice;
     IF (SELECT value FROM existing_data) IS DISTINCT FROM 42 THEN
         RAISE EXCEPTION 'changed existing data';
     END IF;
@@ -143,43 +179,30 @@ DECLARE
     region UUID := gen_random_uuid();
     batch UUID := gen_random_uuid();
 BEGIN
-    INSERT INTO world_move_region VALUES (tenant,instance,region,1,'opaque',7,-1,NULL,NULL);
-    INSERT INTO world_move_batch VALUES (tenant,instance,batch,region,1,0,'opaque',7,now(),sha256('batch'),3);
-    INSERT INTO world_move_answer VALUES
-        (tenant,instance,batch,0,uuidv7(),gen_random_uuid(),uuidv7(),'APPLIED',1,NULL),
-        (tenant,instance,batch,1,uuidv7(),gen_random_uuid(),uuidv7(),'REFUSED',NULL,'WALL'),
-        (tenant,instance,batch,3,uuidv7(),gen_random_uuid(),uuidv7(),'NEVER',NULL,NULL);
-    BEGIN
-        INSERT INTO world_move_answer VALUES
-            (tenant,instance,batch,1,uuidv7(),gen_random_uuid(),uuidv7(),'NEVER',NULL,NULL);
-        RAISE EXCEPTION 'duplicate ordinal';
-    EXCEPTION WHEN unique_violation THEN NULL;
-    END;
-    BEGIN
-        UPDATE world_move_answer SET new_version=2 WHERE result='NEVER';
-        RAISE EXCEPTION 'version on NEVER';
-    EXCEPTION WHEN check_violation THEN NULL;
-    END;
+    INSERT INTO world_move_region (tenant_id,game_instance_id,region_id,region_epoch,executor_fence,owner_count)
+        VALUES (tenant,instance,region,1,'opaque',7);
     BEGIN
         UPDATE world_move_region SET settled_batch_id=batch;
-        RAISE EXCEPTION 'settlement missing digest';
+        RAISE EXCEPTION 'missing settlement answers';
     EXCEPTION WHEN check_violation THEN NULL;
     END;
-    UPDATE world_move_region SET settled_batch_id=batch,settled_digest=sha256('batch'),
-        executor_fence='successor',owner_count=9,last_batch_tick=0;
+    -- Stand-ins for the two serialized MoveBatchAnswers values. Java tests validate members.
+    UPDATE world_move_region SET executor_fence='successor',owner_count=9,last_batch_tick=5,
+        latest_batch_id=batch,latest_answers='five',settled_batch_id=batch,settled_answers='five';
     BEGIN
-        UPDATE world_move_region SET region_epoch=2;
-        RAISE EXCEPTION 'pinned settlement crossed epoch';
-    EXCEPTION WHEN foreign_key_violation THEN NULL;
+        UPDATE world_move_region SET latest_answers='changed';
+        RAISE EXCEPTION 'inconsistent answers for one batch';
+    EXCEPTION WHEN check_violation THEN NULL;
     END;
-    BEGIN
-        DELETE FROM world_move_answer;
-        DELETE FROM world_move_batch;
-        RAISE EXCEPTION 'deleted the current settlement';
-    EXCEPTION WHEN foreign_key_violation THEN NULL;
-    END;
-    IF (SELECT count(*) FROM world_move_answer) <> 3 THEN
-        RAISE EXCEPTION 'lost settlement answers';
+    UPDATE world_move_region SET last_batch_tick=6,latest_batch_id=gen_random_uuid(),latest_answers='six';
+    UPDATE world_move_region SET last_batch_tick=7,latest_batch_id=gen_random_uuid(),latest_answers='seven';
+    IF NOT EXISTS (SELECT FROM world_move_region WHERE latest_answers='seven'
+        AND settled_batch_id=batch AND settled_answers='five') THEN
+        RAISE EXCEPTION 'lost replay after later applies';
+    END IF;
+    UPDATE world_move_region SET executor_fence='next',owner_count=10,settled_batch_id=NULL,settled_answers=NULL;
+    IF NOT EXISTS (SELECT FROM world_move_region WHERE latest_answers='seven' AND last_batch_tick=7) THEN
+        RAISE EXCEPTION 'empty settle lost latest answer';
     END IF;
     IF (SELECT value FROM existing_data) IS DISTINCT FROM 42 THEN
         RAISE EXCEPTION 'changed existing data';

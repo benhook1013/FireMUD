@@ -1,9 +1,12 @@
 -- Proposed Game Session DDL. Kept out of Flyway until the command path is installed.
 -- Initialize once with database time minus the configured ID window. Intake
 -- must fail closed if the row is missing. Cleanup locks it for update, writes
--- GREATEST(refuse_before, clock_timestamp() - window) and commits before deletion.
+-- GREATEST(refuse_before, clock_timestamp() - keep_for) and commits before deletion.
 CREATE TABLE gs_command_cutoff (
     singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    keep_for INTERVAL NOT NULL DEFAULT interval '2 hours' CHECK (isfinite(keep_for) AND keep_for > interval '0'),
+    result_keep_for INTERVAL NOT NULL DEFAULT interval '2 hours'
+        CHECK (isfinite(result_keep_for) AND result_keep_for > interval '0'),
     refuse_before TIMESTAMPTZ NOT NULL CHECK (isfinite(refuse_before))
 );
 
@@ -22,6 +25,9 @@ CREATE TABLE gs_command_region (
     world_work_tick BIGINT NOT NULL DEFAULT -1 CHECK (world_work_tick BETWEEN -1 AND last_batch_tick),
     entity_work_tick BIGINT NOT NULL DEFAULT -1 CHECK (entity_work_tick BETWEEN -1 AND last_batch_tick),
     open_batch_id UUID,
+    -- This stays when seal replaces the finished header. Repeated finish writes nothing.
+    last_finished_batch_id UUID,
+    CHECK (open_batch_id IS DISTINCT FROM last_finished_batch_id OR open_batch_id IS NULL),
     state TEXT NOT NULL CHECK (state IN ('SETTLING', 'ACTIVE', 'PAUSED', 'STALLED'))
 );
 
@@ -69,8 +75,8 @@ CREATE TABLE gs_command_actor (
     broken_path BIGINT NOT NULL DEFAULT 0 CHECK (broken_path BETWEEN 0 AND last_path)
 );
 
--- Freeze the sole World manifest at seal. Finish may discard the bytes
--- with the normalized requests, retaining the digest and all outcomes.
+-- One header per region. Replace a finished header at the next seal, even
+-- across idle ticks. Keep the World manifest immutable until finish.
 CREATE TABLE gs_command_batch (
     tenant_id UUID NOT NULL,
     game_instance_id UUID NOT NULL,
@@ -78,7 +84,7 @@ CREATE TABLE gs_command_batch (
     region_epoch BIGINT NOT NULL CHECK (region_epoch > 0),
     tick_id BIGINT NOT NULL CHECK (tick_id >= 0),
     batch_id UUID NOT NULL UNIQUE,
-    PRIMARY KEY (tenant_id, game_instance_id, region_id, region_epoch, tick_id),
+    PRIMARY KEY (tenant_id, game_instance_id, region_id),
     FOREIGN KEY (tenant_id, game_instance_id, region_id) REFERENCES gs_command_region,
     UNIQUE (tenant_id, game_instance_id, region_id, region_epoch, batch_id),
     executor_fence TEXT NOT NULL CHECK (executor_fence <> ''),
@@ -95,8 +101,6 @@ CREATE TABLE gs_command_batch (
     CHECK (world_count = 0 OR world_manifest IS NOT NULL OR finished_at IS NOT NULL),
     CHECK (world_manifest IS NULL OR (world_count > 0 AND world_digest = sha256(world_manifest)))
 );
-CREATE UNIQUE INDEX gs_one_open_batch ON gs_command_batch (tenant_id, game_instance_id, region_id)
-    WHERE finished_at IS NULL;
 
 ALTER TABLE gs_command_region ADD FOREIGN KEY
     (tenant_id, game_instance_id, region_id, region_epoch, open_batch_id)
@@ -127,8 +131,6 @@ CREATE TABLE gs_region_command (
     batch_id UUID,
     step_delay_ms BIGINT CHECK (step_delay_ms >= 0),
     effect_id UUID CHECK (effect_id IS NULL OR uuid_extract_version(effect_id) IS NOT DISTINCT FROM 7),
-    result_version BIGINT CHECK (result_version > 0),
-    finished_at TIMESTAMPTZ,
     priority INTEGER NOT NULL,
     cost INTEGER NOT NULL CHECK (cost > 0),
     ordinal INTEGER CHECK (ordinal >= 0),
@@ -139,30 +141,23 @@ CREATE TABLE gs_region_command (
     playable_state_scope TEXT NOT NULL CHECK (playable_state_scope IN ('SHARED', 'ISOLATED')),
     binding_generation NUMERIC NOT NULL CHECK (binding_generation > 0 AND binding_generation = trunc(binding_generation) AND binding_generation < 'Infinity'),
     content_fingerprint BYTEA NOT NULL CHECK (octet_length(content_fingerprint) = 32),
-    normalized_request BYTEA CHECK (octet_length(normalized_request) > 0),
+    normalized_request BYTEA NOT NULL CHECK (octet_length(normalized_request) > 0),
     source_kind TEXT NOT NULL CHECK (source_kind <> ''),
     lane TEXT NOT NULL CHECK (lane IN ('ACTION', 'EFFECT')),
     group_key TEXT,
-    state TEXT NOT NULL CHECK (state IN
-        ('WAITING', 'IN_BATCH', 'APPLIED', 'REFUSED', 'NEVER', 'NOT_APPLIED', 'LOST_BEFORE_STAGING')),
+    state TEXT NOT NULL CHECK (state IN ('WAITING', 'IN_BATCH')),
     plan_refusal TEXT CHECK (plan_refusal <> ''),
-    reason TEXT CHECK (reason <> ''),
     FOREIGN KEY (tenant_id, game_instance_id, region_id) REFERENCES gs_command_region,
     FOREIGN KEY (tenant_id, game_instance_id, region_id, region_epoch, batch_id)
         REFERENCES gs_command_batch (tenant_id, game_instance_id, region_id, region_epoch, batch_id),
-    CHECK (finished_at IS NOT NULL OR normalized_request IS NOT NULL),
-    CHECK (normalized_request IS NULL OR content_fingerprint = sha256(normalized_request)),
-    CHECK ((state IN ('IN_BATCH', 'APPLIED', 'REFUSED', 'NEVER')) = (batch_id IS NOT NULL)),
+    CHECK (content_fingerprint = sha256(normalized_request)),
+    CHECK ((state = 'IN_BATCH') = (batch_id IS NOT NULL)),
     CHECK ((batch_id IS NOT NULL) = (ordinal IS NOT NULL)),
     CHECK ((batch_id IS NOT NULL) = (plan_cost IS NOT NULL)),
     CHECK ((batch_id IS NOT NULL) = (step_delay_ms IS NOT NULL)),
     CHECK ((batch_id IS NOT NULL) = (plan_refusal IS NOT NULL OR effect_id IS NOT NULL)),
-    CHECK (plan_refusal IS NULL OR (effect_id IS NULL AND
-        (state = 'IN_BATCH' OR (state = 'REFUSED' AND reason = plan_refusal)))),
-    CHECK ((effect_id IS NOT NULL) = (plan_ordinal IS NOT NULL)),
-    CHECK ((state = 'APPLIED') = (result_version IS NOT NULL)),
-    CHECK ((state IN ('REFUSED', 'NOT_APPLIED', 'LOST_BEFORE_STAGING')) = (reason IS NOT NULL)),
-    CHECK ((state IN ('WAITING', 'IN_BATCH')) = (finished_at IS NULL))
+    CHECK (plan_refusal IS NULL OR effect_id IS NULL),
+    CHECK ((effect_id IS NOT NULL) = (plan_ordinal IS NOT NULL))
 );
 CREATE UNIQUE INDEX gs_batch_members ON gs_region_command (batch_id, ordinal) WHERE batch_id IS NOT NULL;
 -- Select the typed head before testing first_tick. Priority cannot bypass it.
@@ -176,15 +171,47 @@ CREATE INDEX gs_waiting_independent ON gs_region_command
 CREATE INDEX gs_waiting_due ON gs_region_command
     (tenant_id, game_instance_id, region_id, region_epoch, first_tick) WHERE state = 'WAITING';
 CREATE INDEX gs_unfinished_binding ON gs_region_command
-    (tenant_id, game_instance_id, session_id, binding_generation) WHERE finished_at IS NULL;
+    (tenant_id, game_instance_id, session_id, binding_generation);
 
+-- Move every terminal command here once, atomically with removal from
+-- gs_region_command. No foreign keys in either direction. Create 15-minute
+-- partitions ahead of time using half-open UUIDv7 millisecond boundaries.
+-- Drop only below the committed cutoff with no possible working insert,
+-- recent finish (result_keep_for from finished_at), recovery or hold.
+-- Integrators must register rolling partitions in the sealed inventory.
+CREATE TABLE gs_command_history (
+    tenant_id UUID NOT NULL,
+    game_instance_id UUID NOT NULL,
+    command_id UUID NOT NULL CHECK (uuid_extract_version(command_id) IS NOT DISTINCT FROM 7),
+    PRIMARY KEY (tenant_id, game_instance_id, command_id),
+    subject_id UUID NOT NULL,
+    actor_id UUID NOT NULL,
+    region_id UUID NOT NULL,
+    region_epoch BIGINT NOT NULL CHECK (region_epoch > 0),
+    tick_id BIGINT CHECK (tick_id >= 0),
+    batch_id UUID,
+    effect_id UUID CHECK (effect_id IS NULL OR uuid_extract_version(effect_id) IS NOT DISTINCT FROM 7),
+    result_version BIGINT CHECK (result_version > 0),
+    finished_at TIMESTAMPTZ NOT NULL,
+    ordinal INTEGER CHECK (ordinal >= 0),
+    content_fingerprint BYTEA NOT NULL CHECK (octet_length(content_fingerprint) = 32),
+    state TEXT NOT NULL CHECK (state IN ('APPLIED', 'REFUSED', 'NEVER', 'NOT_APPLIED', 'LOST_BEFORE_STAGING')),
+    reason TEXT CHECK (reason <> ''),
+    CHECK ((state IN ('APPLIED', 'REFUSED', 'NEVER')) = (batch_id IS NOT NULL)),
+    CHECK ((batch_id IS NOT NULL) = (ordinal IS NOT NULL)),
+    CHECK ((batch_id IS NOT NULL) = (tick_id IS NOT NULL)),
+    CHECK (state = 'REFUSED' OR (batch_id IS NOT NULL) = (effect_id IS NOT NULL)),
+    CHECK ((state = 'APPLIED') = (result_version IS NOT NULL)),
+    CHECK ((state IN ('REFUSED', 'NOT_APPLIED', 'LOST_BEFORE_STAGING')) = (reason IS NOT NULL))
+) PARTITION BY RANGE (command_id);
+CREATE INDEX gs_history_members ON gs_command_history (batch_id, ordinal) WHERE batch_id IS NOT NULL;
+
+-- Delivery can lag the next seal. Delete the notice only after delivery.
 CREATE TABLE gs_tick_notice (
     tenant_id UUID NOT NULL,
     game_instance_id UUID NOT NULL,
     region_id UUID NOT NULL,
-    region_epoch BIGINT NOT NULL,
-    tick_id BIGINT NOT NULL,
-    PRIMARY KEY (tenant_id, game_instance_id, region_id, region_epoch, tick_id),
-    FOREIGN KEY (tenant_id, game_instance_id, region_id, region_epoch, tick_id)
-        REFERENCES gs_command_batch
+    region_epoch BIGINT NOT NULL CHECK (region_epoch > 0),
+    tick_id BIGINT NOT NULL CHECK (tick_id >= 0),
+    PRIMARY KEY (tenant_id, game_instance_id, region_id, region_epoch, tick_id)
 );
