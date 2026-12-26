@@ -71,7 +71,9 @@ class PublicAddressTest(unittest.TestCase):
         self.assertEqual(web["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"],
                          f"https://{HOST}")
         self.assertEqual(telnet["spec"]["template"]["spec"]["containers"][0]["env"],
-                         [{"name": "A", "value": "b"}, {"name": "TCP_PROXY_PROXY_PROTOCOL_PORT", "value": "2325"},
+                         [{"name": "A", "value": "b"}, {"name": "TCP_PROXY_MAX_CONNECTIONS", "value": "80"},
+                          {"name": "TCP_PROXY_MAX_CONNECTIONS_PER_IP", "value": "5"},
+                          {"name": "TCP_PROXY_PROXY_PROTOCOL_PORT", "value": "2325"},
                           {"name": "TCP_PROXY_PROXY_PROTOCOL_CLIENT_CA_CERT", "value": "/telnet-tls/ca.crt"},
                           {"name": "TCP_PROXY_PROXY_PROTOCOL_CLIENT_ID",
                            "value": "spiffe://firemud/ns/playable-dev/sa/telnet-edge"}])
@@ -160,8 +162,11 @@ class ServiceTest(unittest.TestCase):
             manager.bind(address)
 
             def answering(stopped):
-                self.assertEqual(manager.recv(100), b"READY=1")
+                manager.setblocking(False)
+                with self.assertRaises(BlockingIOError):  # Not ready before the first look at the processes.
+                    manager.recv(100)
                 self.assertFalse(stopped(0))
+                self.assertEqual(manager.recv(100), b"READY=1")
                 os.kill(os.getpid(), signal.SIGTERM)
                 self.assertTrue(stopped(5))
 
@@ -226,7 +231,7 @@ ROWS = {(1,): {"description": "one", "checksum": 1}, (1, 2): {"description": "tw
 class BackupTest(unittest.TestCase):
     def setUp(self):
         self.folder, self.events = private_temporary(self), []
-        self.data, self.copy = b"world", None
+        self.data, self.copy, self.whole = b"world", None, True
         self.packaged = ROWS
         events = self.events
 
@@ -238,7 +243,8 @@ class BackupTest(unittest.TestCase):
             self.copy = None
 
         self.cluster = SimpleNamespace(
-            get=lambda kind, name: {"kind": kind, "metadata": {"name": name}}, data_can_be_copied=lambda: True, copy_data=copy_data, forget_copy=forget,
+            get=lambda kind, name: {"kind": kind, "metadata": {"name": name}}, data_can_be_copied=lambda _bytes=0: True, data_bytes=lambda: 1,
+            copy_is_whole=lambda: self.whole, copy_data=copy_data, forget_copy=forget,
             stop=lambda *names: events.append(f"stop {' '.join(names)}"), start=lambda *names: events.append(f"start {' '.join(names)}"),
             save_copy=lambda path: path.write_bytes(self.copy),
             load_copy=lambda path: setattr(self, "copy", path.read_bytes()))
@@ -301,7 +307,10 @@ class BackupTest(unittest.TestCase):
              lambda: journal.finish("cluster", {"clusterUid": "c"})),
             ("migrations differ", lambda: (journal.finish("images", {**images, "head": "b"}), setattr(self, "packaged", {})),
              lambda: journal.finish("images", images)),
-            ("damaged", lambda: (target / "data.tar.gz").write_bytes(b"other"), lambda: None),
+            ("misses a part", lambda: setattr(self, "whole", False), lambda: setattr(self, "whole", True)),
+            ("installation.tar.gz is damaged", lambda: (target / "installation.tar.gz").rename(target / "away"),
+             lambda: (target / "away").rename(target / "installation.tar.gz")),
+            ("data.tar.gz is damaged", lambda: (target / "data.tar.gz").write_bytes(b"other"), lambda: None),
             ("no complete backup", (target / "backup.json").unlink, lambda: None),
         ):
             self.events.clear()
@@ -328,7 +337,8 @@ class BackupTest(unittest.TestCase):
     def test_the_file_holds_the_whole_copy(self):
         root = private_temporary(self)
         cluster = object.__new__(clusters.FirstWalkCluster)
-        cluster.dock, cluster._run = [], lambda argv, _body, **_k: installer.subprocess.run(argv, check=True)
+        cluster.dock, cluster._run = [], lambda argv, _body, **_k: installer.subprocess.run(
+            argv, check=True, capture_output=True, text=True).stdout
         with patch.object(clusters, "_COPY", str(root / "copy")):
             (root / "copy/postgres").mkdir(parents=True)
             (root / "copy/postgres/.hidden").write_text("row", encoding="ascii")
@@ -337,6 +347,12 @@ class BackupTest(unittest.TestCase):
             (root / "copy/postgres/extra").touch()
             cluster.load_copy(root / "file")
             self.assertEqual([path.name for path in (root / "copy/postgres").iterdir()], [".hidden"])
+            for name in ("postgres/data/PG_VERSION", *(f"{name}/appendonlydir/appendonly.aof.manifest"
+                                                       for name in layout.REDIS)):
+                self.assertFalse(cluster.copy_is_whole())
+                (root / "copy" / name).parent.mkdir(parents=True)
+                (root / "copy" / name).write_text("x", encoding="ascii")
+            self.assertTrue(cluster.copy_is_whole())
 
 
 class CommandTest(unittest.TestCase):

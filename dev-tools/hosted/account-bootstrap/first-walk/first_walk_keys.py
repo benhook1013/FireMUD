@@ -49,6 +49,9 @@ _CACHE_KEYS = {
     layout.WORLD: ("room:*",),
     layout.GATEWAY: ("request_rate_limiter.*",),
 }
+# Spring's RedisTemplate writes a key as a serialized Java string: these seven bytes, two of them its length, and then
+# the key. StringRedisTemplate writes the key alone. The services use both, also for the same key.
+_JAVA_STRING = "?" * 7
 # What Account's sign-in limit script needs, on its own keys only.
 _ABUSE_ACL = ("~ratelimit:account-credential:v1:* +hello +ping +client|setinfo +acl|whoami +script|load +evalsha "
               "+info +time +dbsize +strlen +get +set +memory|usage +del +pexpiretime")
@@ -247,7 +250,7 @@ class InstallKeys:
         elif member == "redis-cache":
             users += [
                 " ".join([f"user {name} reset on #{self._hash('cache/' + name)} resetchannels",
-                          *("~" + keys for keys in _CACHE_KEYS.get(name, ())), "+@all -@admin -@dangerous +info"])
+                          *(f"~{form}{keys}" for keys in _CACHE_KEYS.get(name, ()) for form in ("", _JAVA_STRING)), "+@all -@admin -@dangerous +info"])
                 for name in (*layout.DATABASES, layout.GATEWAY)
             ]
             users.append(f"user account_cache_app reset on #{self._hash('abuse-cache')} resetchannels {_ABUSE_ACL}")

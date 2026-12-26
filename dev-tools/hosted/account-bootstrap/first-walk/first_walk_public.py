@@ -9,6 +9,10 @@ from kind_native_backing import require, write_private
 
 PROXY_PORT = 2325  # TCP Proxy's listener for a proxy that already ended TLS and names the player's address.
 _LISTENER = {
+    # The proxy in front allows 60 players in all and 5 for each address, so they normally meet its limits first. The
+    # rest is for this machine's own connections and those that are just closing.
+    "TCP_PROXY_MAX_CONNECTIONS": "80",
+    "TCP_PROXY_MAX_CONNECTIONS_PER_IP": "5",
     "TCP_PROXY_PROXY_PROTOCOL_PORT": str(PROXY_PORT),
     # The workload CA lies beside TCP Proxy's own Telnet certificate; only this one identity of it may connect.
     "TCP_PROXY_PROXY_PROTOCOL_CLIENT_CA_CERT": "/telnet-tls/ca.crt",

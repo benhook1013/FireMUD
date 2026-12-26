@@ -229,11 +229,11 @@ class KeysTest(unittest.TestCase):
         final = keys.redis_files("redis-coord", base_config())["users.acl"].decode()
         self.assertNotIn("coord_migration_observer", final)
 
-    @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"), "Redis is not installed")
-    def test_each_service_may_run_what_the_walk_needs_and_no_more(self):
+    def redis_with(self, member):
+        """A local Redis with the installed logins of one member, and a function that runs one command there."""
         folder = private_temporary(self)
-        users = shared_keys().redis_files("redis-coord", base_config())["users.acl"].decode()
-        lines = "\n".join(row for row in users.splitlines() if row.split()[1].endswith("_coord_app"))
+        users = shared_keys().redis_files(member, base_config())["users.acl"].decode()
+        lines = "\n".join(row for row in users.splitlines() if row.split()[1] not in ("default", "coord_replica", "playable_dev_observer"))
         # Redis before 7.2 knows neither command, and no step under test uses them.
         lines = lines.replace(" +client|setinfo", "").replace(" +waitaof", "")
         (folder / "users.acl").write_text("user default on nopass ~* &* +@all\n" + lines + "\n")
@@ -244,14 +244,34 @@ class KeysTest(unittest.TestCase):
         self.addCleanup(server.wait, 10)
         self.addCleanup(server.terminate)
 
-        def redis(*command):
-            return subprocess.run(["redis-cli", "-s", endpoint, *command],
-                                  capture_output=True, text=True, timeout=10, check=False).stdout.strip()
+        def redis(*command, last=None):
+            """``last`` is a last argument with bytes that no command line can hold."""
+            return subprocess.run(["redis-cli", "-s", endpoint, *(["-x"] if last else []), *command], input=last,
+                                  capture_output=True, timeout=10, check=False).stdout.decode().strip()
 
         for _ in range(100):
             if redis("PING") == "PONG":
                 break
             time.sleep(0.05)
+        return redis
+
+    @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"), "Redis is not installed")
+    def test_a_service_may_use_its_cache_keys_in_both_forms_that_spring_writes(self):
+        redis = self.redis_with("redis-cache")
+        for user, key, allowed in (
+            (layout.ACCOUNT, b"session:auth:account:1:" + b"a" * 64, True), (layout.WORLD, b"room:1", True),
+            (layout.GAME_SESSION, b"sessionctx:1", True), (layout.WORLD, b"session:auth:account:1:a", False),
+            (layout.GAME_DESIGN, b"room:1", False), (layout.ACCOUNT, b"ratelimit:account-credential:v1:a", False),
+        ):
+            java = b"\xac\xed\x00\x05t" + len(key).to_bytes(2, "big") + key
+            for form in (key, java):
+                with self.subTest(user=user, form=form):
+                    answer = redis("ACL", "DRYRUN", user, "GET", last=form)
+                    self.assertEqual(answer, "OK") if allowed else self.assertIn("no permissions", answer)
+
+    @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"), "Redis is not installed")
+    def test_each_service_may_run_what_the_walk_needs_and_no_more(self):
+        redis = self.redis_with("redis-coord")
 
         def dry_run(*command, user="gamesession_coord_app"):
             return redis("ACL", "DRYRUN", user, *command)
@@ -308,7 +328,7 @@ class KeysTest(unittest.TestCase):
             self.assertIn("resetchannels", users[name])
             self.assertNotIn("~*", keys)
             if name != layout.ACCOUNT:
-                self.assertFalse([word for word in keys if word.startswith(("~session:", "~ratelimit:a", "~ratelimit:*"))])
+                self.assertFalse([word for word in keys if word[1:].lstrip("?").startswith(("session:", "ratelimit:a", "ratelimit:*"))])
         self.assertFalse([word for name in (layout.GAME_DESIGN, layout.GAME_LOGIC) for word in users[name] if "~" in word])
 
     def test_coordination_redis_has_a_limit_and_never_evicts(self):

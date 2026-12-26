@@ -5,6 +5,7 @@ import shlex
 import signal
 import socket
 import subprocess
+import sys
 import time
 from contextlib import contextmanager, redirect_stdout, suppress
 from threading import Event
@@ -175,11 +176,13 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
              pod_port(cluster, layout.GATEWAY, "The Gateway", WEBSOCKET_PORT, gateway_port)]
     if proxy_port:
         ports.append(pod_port(cluster, layout.TCP_PROXY, "Telnet for the proxy", PROXY_PORT, proxy_port))
-    looked, missed = clock() - _LOOK_SECONDS, 0  # The first look comes at once.
+    looked, missed, ready = clock() - _LOOK_SECONDS, 0, False  # The first look comes at once.
+
+    visible = sys.stdout  # The answers' own lines are hidden below, this function's are not.
 
     with signals() as stop:
         def stopped(seconds):
-            nonlocal looked, missed
+            nonlocal looked, missed, ready
             for port in ports:
                 port.keep()
             if clock() - looked >= _LOOK_SECONDS:
@@ -187,6 +190,13 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
                 try:
                     require(processes() == registered, _RESTARTED)
                     missed = 0
+                    if not ready:
+                        # Only now every port is open, PLAY is answered and the registered processes still run.
+                        ready = True
+                        with redirect_stdout(visible):
+                            out(f"play: open on 127.0.0.1, Telnet on port {telnet_port} and the Gateway on port"
+                                f" {gateway_port}")
+                        _tell_systemd("READY=1")
                 except (RuntimeError, subprocess.SubprocessError) as failure:
                     # A busy Kubernetes may miss an answer or two. Another process is no such thing.
                     missed += 1
@@ -197,8 +207,6 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
         try:
             for port in ports:
                 port.start()
-            out(f"play: open on 127.0.0.1, Telnet on port {telnet_port} and the Gateway on port {gateway_port}")
-            _tell_systemd("READY=1")
             with open(os.devnull, "w", encoding="utf-8") as nowhere, redirect_stdout(nowhere):
                 attestor.keep_answering(stopped)
             _tell_systemd("STOPPING=1")

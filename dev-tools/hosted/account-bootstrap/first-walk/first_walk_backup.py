@@ -33,6 +33,7 @@ def backup(tool, target):
         "version": tool.journal.receipt("images")["head"], "cluster": tool.journal.receipt("cluster"),
         "migrations": {service: _written(applied_migrations(tool.cluster, database))
                        for service, database in layout.DATABASES.items()},
+        "bytes": tool.cluster.data_bytes(),
     }
     _save_installation(tool, target / _INSTALLATION)
     updates.write_before(tool)
@@ -46,6 +47,7 @@ def backup(tool, target):
     updates.forget_before(tool, {"backup": facts["at"]})
     tool.out("backup: the game runs again; writing the file")
     try:
+        require(tool.cluster.copy_is_whole(), "The copy misses a part of the data, so there is no backup")
         tool.cluster.save_copy(target / _DATA)
     finally:
         tool.cluster.forget_copy()
@@ -66,7 +68,8 @@ def restore(tool, source):
     require(facts.get("schema") == _SCHEMA, "This is another kind of backup")
     require(facts["cluster"] == tool.journal.receipt("cluster"),
             "This backup belongs to another installation. A world can only return to the cluster it was launched in")
-    require(facts["sha256"] == _digest(source / _DATA), "The backup is damaged")
+    for name, known in ((_DATA, "sha256"), (_INSTALLATION, "installationSha256")):
+        require((source / name).is_file() and facts.get(known) == _digest(source / name), f"The backup's {name} is damaged")
     images = tool.journal.receipt("images")
     if facts["version"] != images["head"]:
         require("local" in images, "This backup is from another version than the installed one")
@@ -74,9 +77,12 @@ def restore(tool, source):
             require(not conflicts(_read(facts["migrations"][service]),
                                   image_migrations(images["local"][service], tool.runner)),
                     f"The installed version can't run on this backup, because {service}'s migrations differ")
-    require(tool.cluster.data_can_be_copied(), "The node has too little free disk space for the backup")
+    require(tool.cluster.data_can_be_copied(facts["bytes"]), "The node has too little free disk space for the backup")
     tool.out(f"restore: putting back the world of {facts['at']}")
     tool.cluster.load_copy(source / _DATA)
+    if not tool.cluster.copy_is_whole():
+        tool.cluster.forget_copy()
+        raise RuntimeError("The backup misses a part of the data. Nothing was changed")
     updates.write_before(tool)
     tool.journal.attempt(updates.STEP)  # If this is cut off, the next command finishes it.
     updates.put_back(tool)

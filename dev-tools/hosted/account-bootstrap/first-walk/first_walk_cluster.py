@@ -285,10 +285,13 @@ class FirstWalkCluster:
 
     # A copy of all retained data inside the node, made and put back while nothing uses the data
 
-    def data_can_be_copied(self):
-        used = self._run([*self.dock, "du", "-s", "-B1", layout.NODE_DATA], None, timeout=60).split()[0]
+    def data_bytes(self):
+        return int(self._run([*self.dock, "du", "-s", "-B1", layout.NODE_DATA], None, timeout=60).split()[0])
+
+    def data_can_be_copied(self, at_least=0):
+        """``at_least`` is the size of other data that comes in its place."""
         free = self._run([*self.dock, "df", "-B1", "--output=avail", layout.NODE_DATA], None).split()[-1]
-        return int(free) > 3 * int(used)
+        return int(free) > 3 * max(self.data_bytes(), at_least)
 
     def copy_data(self):
         """The copy gets its final name only when it is complete."""
@@ -298,6 +301,12 @@ class FirstWalkCluster:
 
     def has_copy(self):
         return self._run([*self.dock, "sh", "-c", f"test -d {_COPY} && echo yes || echo no"], None).strip() == "yes"
+
+    def copy_is_whole(self):
+        """Whether it holds what each store can't start without. Its complete bytes are checked by their digest."""
+        needed = ["postgres/data/PG_VERSION", *(f"{name}/appendonlydir/appendonly.aof.manifest" for name in layout.REDIS)]
+        test = " && ".join(f"test -s {_COPY}/{path}" for path in needed)
+        return self._run([*self.dock, "sh", "-c", f"{test} && echo yes || echo no"], None).strip() == "yes"
 
     def copy_back(self):
         """Files are replaced and directories stay. Game Session knows Coordination's store by its directories."""
