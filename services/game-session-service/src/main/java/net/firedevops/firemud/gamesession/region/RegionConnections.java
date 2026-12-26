@@ -1,12 +1,11 @@
 package net.firedevops.firemud.gamesession.region;
 
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
-import java.util.function.ToLongFunction;
 import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
@@ -18,8 +17,7 @@ import net.firedevops.firemud.gamesession.v1.RegionOwner;
 public final class RegionConnections implements RegionSessions {
   private final ConcurrentMap<Address, RegionPlayerCommands> live = new ConcurrentHashMap<>();
   private final String server;
-  private final BiConsumer<RegionCommands.Target, RegionOwner> installation;
-  private final ToLongFunction<Address> localGeneration;
+  private final Optional<RegionRoster> roster;
   private final Predicate<Address> registered;
   private final Predicate<Address> superseded;
   private final Function<Address, HolderEvidence> missing;
@@ -27,27 +25,18 @@ public final class RegionConnections implements RegionSessions {
 
   public RegionConnections(
       String server, Function<Address, HolderEvidence> missing, Consumer<Address> teardown) {
-    this(
-        server,
-        (target, owner) -> {},
-        address -> address.holder().getFrontEndGeneration(),
-        ignored -> true,
-        ignored -> false,
-        missing,
-        teardown);
+    this(server, Optional.empty(), ignored -> true, ignored -> false, missing, teardown);
   }
 
   RegionConnections(
       String server,
-      BiConsumer<RegionCommands.Target, RegionOwner> installation,
-      ToLongFunction<Address> localGeneration,
+      Optional<RegionRoster> roster,
       Predicate<Address> registered,
       Predicate<Address> superseded,
       Function<Address, HolderEvidence> missing,
       Consumer<Address> teardown) {
     this.server = server;
-    this.installation = installation;
-    this.localGeneration = localGeneration;
+    this.roster = roster;
     this.registered = registered;
     this.superseded = superseded;
     this.missing = missing;
@@ -55,13 +44,24 @@ public final class RegionConnections implements RegionSessions {
   }
 
   @Override
+  public void installing(RegionCommands.Target target, RegionOwner owner) {
+    roster.ifPresent(local -> local.installing(target, owner));
+  }
+
+  @Override
   public void installed(RegionCommands.Target target, RegionOwner owner) {
-    installation.accept(target, owner);
+    roster.ifPresent(local -> local.installed(target, owner));
+  }
+
+  private long localGeneration(Address address) {
+    return roster.isPresent()
+        ? roster.get().localGeneration(address)
+        : address.holder().getFrontEndGeneration();
   }
 
   public boolean local(Address address) {
     return server.equals(address.server())
-        && localGeneration.applyAsLong(address) == address.holder().getFrontEndGeneration();
+        && localGeneration(address) == address.holder().getFrontEndGeneration();
   }
 
   public boolean current(Address address) {
@@ -99,7 +99,7 @@ public final class RegionConnections implements RegionSessions {
   public HolderEvidence probe(Address address) {
     // Only the settling scheduler asks this question, after proving its lease and installation.
     if (!server.equals(address.server())) return HolderEvidence.NO_REPLY;
-    long generation = localGeneration.applyAsLong(address);
+    long generation = localGeneration(address);
     long requested = address.holder().getFrontEndGeneration();
     if (generation > requested) return HolderEvidence.CRASHED;
     if (generation < requested) return HolderEvidence.NO_REPLY;

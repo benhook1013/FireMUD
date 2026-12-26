@@ -319,6 +319,7 @@ final class RegionRun {
       return;
     }
     // Repeat the identical fence and correlation if the installation commit reply was lost.
+    services.sessions.installing(target, owner);
     var installed = services.recovery.install(target, owner, control.lease.correlation());
     if (!current()) return;
     services.sessions.installed(target, owner);

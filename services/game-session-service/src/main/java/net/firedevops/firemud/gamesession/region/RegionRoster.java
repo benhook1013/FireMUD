@@ -23,6 +23,7 @@ public final class RegionRoster {
   private record FrontEnd(RegionOwner owner, long generation) {}
 
   private final Map<CommandRegion, FrontEnd> frontEnds = new ConcurrentHashMap<>();
+  private final Map<CommandRegion, FrontEnd> attempts = new ConcurrentHashMap<>();
   private final Map<CommandRegion, Target> targets = new ConcurrentHashMap<>();
   private final DSLContext db;
   private final String server;
@@ -61,18 +62,30 @@ public final class RegionRoster {
     return List.copyOf(targets.values());
   }
 
-  private void installed(Target target, RegionOwner owner) {
-    frontEnds.compute(
+  // The install may commit, lose its reply and then lose the lease. Remember the exact fence
+  // we proposed. Only a subsequent verified installation can publish its generation.
+  void installing(Target target, RegionOwner owner) {
+    attempts.compute(
         owner.getRegion(),
-        (scope, before) -> {
-          if (before != null && before.owner().equals(owner)) return before;
-          boolean retained =
-              before != null && target.prior().filter(before.owner()::equals).isPresent();
-          return new FrontEnd(owner, retained ? before.generation() : owner.getOwnerCount());
+        (scope, attempted) -> {
+          if (attempted != null && attempted.owner().equals(owner)) return attempted;
+          var previous = frontEnds.get(scope);
+          var prior = target.prior();
+          if (attempted != null && prior.filter(attempted.owner()::equals).isPresent())
+            previous = attempted;
+          boolean retained = previous != null && prior.filter(previous.owner()::equals).isPresent();
+          return new FrontEnd(owner, retained ? previous.generation() : owner.getOwnerCount());
         });
   }
 
-  private long localGeneration(Address address) {
+  void installed(Target target, RegionOwner owner) {
+    var local = attempts.get(target.region());
+    if (local == null || !local.owner().equals(owner))
+      throw new IllegalStateException("Unexpected region installation");
+    frontEnds.put(target.region(), local);
+  }
+
+  long localGeneration(Address address) {
     var local = frontEnds.get(address.region());
     return local == null ? 0 : local.generation();
   }
@@ -114,8 +127,7 @@ public final class RegionRoster {
       AdmittedGameplayTeardown teardown, RegionalLeaseOwner leases) {
     return new RegionConnections(
         CONNECTION_SERVER,
-        this::installed,
-        this::localGeneration,
+        Optional.of(this),
         address ->
             leases
                 .registered(address.region())

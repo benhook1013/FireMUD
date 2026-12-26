@@ -7,6 +7,9 @@ import net.firedevops.firemud.gamesession.v1.RegionOwner;
 
 /** The connection holder owns the output gate and rechecks generation at the actual write. */
 public interface RegionSessions {
+  /** Remember a proposed fence without granting any right to answer for its sockets. */
+  default void installing(RegionCommands.Target target, RegionOwner owner) {}
+
   default void installed(RegionCommands.Target target, RegionOwner owner) {}
 
   void stopOutput(Address address);

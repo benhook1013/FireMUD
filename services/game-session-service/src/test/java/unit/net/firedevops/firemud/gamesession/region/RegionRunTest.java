@@ -582,6 +582,7 @@ final class RegionRunTest {
     var run = new RegionRun(new Target(REGION, 1, Optional.empty(), 250), services, 0);
     run.run();
     var order = inOrder(recovery, sessions, calls);
+    order.verify(sessions).installing(run.target, installed);
     order.verify(recovery).install(run.target, installed, "correlation");
     order.verify(sessions).installed(run.target, installed);
     order.verify(calls).settle(any(), any());

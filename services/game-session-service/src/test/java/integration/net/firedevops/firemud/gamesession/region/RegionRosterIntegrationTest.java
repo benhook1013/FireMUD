@@ -65,6 +65,7 @@ class RegionRosterIntegrationTest {
       var lease = original.acquire(REGION, epoch, 60000).orElseThrow();
       var one = SEVEN.toBuilder().setOwnerCount(1).build();
       var initial = store.targets().iterator().next();
+      old.installing(initial, one);
       store.install(initial, one, lease.correlation());
       old.installed(initial, one);
       assertThat(lease.current()).isTrue();
@@ -88,9 +89,20 @@ class RegionRosterIntegrationTest {
       var retry = store.targets().iterator().next();
       RegionalSpeedServices.expireOnlyGrant(REDIS);
       lease.retire();
+      var interrupted = original.acquire(REGION, epoch, 60000).orElseThrow();
+      var unseen =
+          one.toBuilder().setOwnerCount(2).setExecutorFence(UUID.randomUUID().toString()).build();
+      old.installing(retry, unseen);
+      store.install(retry, unseen, interrupted.correlation());
+      // Lose the SQL reply and the lease before the proposed fence is confirmed.
+      RegionalSpeedServices.expireOnlyGrant(REDIS);
+      interrupted.retire();
       var reacquired = original.acquire(REGION, epoch, 60000).orElseThrow();
       var resumed =
-          one.toBuilder().setOwnerCount(2).setExecutorFence(UUID.randomUUID().toString()).build();
+          one.toBuilder().setOwnerCount(3).setExecutorFence(UUID.randomUUID().toString()).build();
+      retry = store.targets().iterator().next();
+      old.installing(retry, resumed);
+      old.installing(retry, resumed);
       store.install(retry, resumed, reacquired.correlation());
       assertThat(reacquired.current()).isTrue();
       old.installed(retry, resumed);
@@ -122,26 +134,28 @@ class RegionRosterIntegrationTest {
         // The old process remains alive and has not yet observed the loss of its grant.
         RegionalSpeedServices.expireOnlyGrant(REDIS);
         var successor = replacement.acquire(REGION, epoch, 60000).orElseThrow();
-        var third =
+        var newOwner =
             resumed.toBuilder()
                 .setExecutorFence(UUID.randomUUID().toString())
-                .setOwnerCount(3)
+                .setOwnerCount(4)
                 .build();
-        recovery.install(target, third, successor.correlation());
+        next.installing(target, newOwner);
+        assertThat(next.probe(address)).isEqualTo(HolderEvidence.NO_REPLY);
+        recovery.install(target, newOwner, successor.correlation());
         assertThat(second.abandoned()).isEmpty();
         assertThat(next.deliver(notice(address))).isFalse();
         assertThat(successor.current()).isTrue();
-        next.installed(target, third);
+        next.installed(target, newOwner);
         assertThat(next.probe(address)).isEqualTo(HolderEvidence.CRASHED);
         assertThat(next.deliver(notice(address))).isFalse();
-        assertThat(recovery.activate(third, Map.of())).isTrue();
+        assertThat(recovery.activate(newOwner, Map.of())).isTrue();
         assertThat(next.deliver(notice(address))).isFalse();
-        successor.activated(third);
-        assertThat(second.owner(REGION, epoch)).contains(third);
+        successor.activated(newOwner);
+        assertThat(second.owner(REGION, epoch)).contains(newOwner);
         assertThat(first.owner(REGION, epoch)).isEmpty();
         assertThat(second.abandoned()).containsExactly(address);
         assertThat(next.deliver(notice(address))).isTrue();
-        var newer = second.address(third, actor.getSessionId(), "2");
+        var newer = second.address(newOwner, actor.getSessionId(), "2");
         assertThat(newer.server()).isEqualTo(address.server());
         assertThat(old.deliver(notice(newer))).isFalse();
         assertThat(old.current(address)).isFalse();
@@ -152,7 +166,7 @@ class RegionRosterIntegrationTest {
                 next.deliver(
                     notice(
                         second.address(
-                            third.toBuilder().setOwnerCount(4).build(),
+                            newOwner.toBuilder().setOwnerCount(5).build(),
                             actor.getSessionId(),
                             "3"))))
             .isFalse();
