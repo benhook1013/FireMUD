@@ -17,6 +17,8 @@ import net.firedevops.firemud.gamelogic.v1.MovePlan;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
 import net.firedevops.firemud.gamelogic.v1.ResolveRegionLookRequest;
+import net.firedevops.firemud.gamesession.v1.BrokenPathNotice;
+import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
 import net.firedevops.firemud.gamesession.v1.ForwardedCommand;
@@ -162,7 +164,7 @@ public final class RegionCommandExamples {
   public static final Instant CREATED = Instant.ofEpochMilli(0x019d22d07000L);
   public static final CommandIntake.IdWindow WINDOW =
       new CommandIntake.IdWindow(
-          CREATED.plusSeconds(1), Duration.ofHours(24), Duration.ofSeconds(1));
+          CREATED.plusSeconds(1), CREATED.minus(Duration.ofHours(24)), Duration.ofSeconds(1));
   public static final CommandIntake.Locked OPEN =
       new CommandIntake.Locked(SEVEN, Optional.of("1"), 1, 0, true, 1, 0);
 
@@ -344,7 +346,9 @@ public final class RegionCommandExamples {
   // 17. Even without a receipt, neither old ID can create new work.
   public static final CommandIntake.IdWindow AFTER_CLEANUP =
       new CommandIntake.IdWindow(
-          CREATED.plus(Duration.ofHours(26)), WINDOW.maxAge(), WINDOW.futureAllowance());
+          CREATED.plus(Duration.ofHours(26)),
+          CREATED.plus(Duration.ofHours(2)),
+          WINDOW.futureAllowance());
   public static final long LATER_WORLD_TICK = 15;
 
   // 18. Each save and finish changes the preceding steps seen by LOOK.
@@ -368,4 +372,59 @@ public final class RegionCommandExamples {
               11,
               LookDecision.READ,
               102));
+
+  public static final CommandHolder HOLDER_A =
+      CommandHolder.newBuilder()
+          .setSessionId(FIRST.getPlayer().getSessionId())
+          .setBindingGeneration("1")
+          .setFrontEndGeneration(1)
+          .build();
+
+  // 19. Repeated notice of NORTH's failure cannot advance EAST's path.
+  public record LateNotice(
+      long currentPath, BrokenPathNotice north, BrokenPathNotice east, Queued south) {}
+
+  public static final LateNotice LATE_NOTICE =
+      new LateNotice(
+          2,
+          BrokenPathNotice.newBuilder().setHolder(HOLDER_A).setBrokenPath(1).build(),
+          BrokenPathNotice.newBuilder().setHolder(HOLDER_A).setBrokenPath(2).build(),
+          new Queued(State.WAITING, 2, true));
+
+  // 20. A's saved work now belongs to B, but the return address stays A.
+  public static final CommandHolder HOLDER_B =
+      HOLDER_A.toBuilder()
+          .setBindingGeneration("2")
+          .setSessionId("94f09289-cd11-4db1-a1e0-9e328919ef67")
+          .setFrontEndGeneration(2)
+          .build();
+
+  public record HolderReply(
+      CommandHolder asked, Optional<CommandHolder> current, Disposition expected) {}
+
+  public static final List<HolderReply> GONE =
+      List.of(
+          new HolderReply(HOLDER_A, Optional.empty(), Disposition.WAIT),
+          new HolderReply(HOLDER_A, Optional.of(HOLDER_B), Disposition.ASK_HOLDER),
+          new HolderReply(HOLDER_B, Optional.of(HOLDER_B), Disposition.DROP));
+
+  // 21. The clock has gone back since cleanup committed its new cutoff.
+  public static final CommandIntake.IdWindow RESUMED_SAVE =
+      new CommandIntake.IdWindow(
+          WINDOW.databaseNow(), AFTER_CLEANUP.refuseBefore(), WINDOW.futureAllowance());
+
+  // 22. Owner 9 still needs its Settle result for 5 after applying 6 and 7.
+  public record Retained(
+      SettleRegionRequest install, MoveBatchAnswers answers, List<Long> laterTicks) {}
+
+  private static Retained retained() {
+    var five = BATCH.toBuilder().setTurn(TURN.toBuilder().setTickId(5)).build();
+    five = five.toBuilder().setDigest(MoveBatchContract.digest(five)).build();
+    return new Retained(
+        TAKEOVER.toBuilder().setOpenBatch(five).build(),
+        LATE_SEND.getFirst().lasting().toBuilder().setDigest(five.getDigest()).build(),
+        List.of(6L, 7L));
+  }
+
+  public static final Retained SETTLED_FIVE = retained();
 }

@@ -269,9 +269,9 @@ class RegionCommandContractTest {
             .toList());
     assertFalse(new Queued(State.WAITING, 5, true).droppedByFailure(c.brokenPath()));
     assertFalse(new Queued(State.IN_BATCH, 1, true).droppedByFailure(c.brokenPath()));
-    assertTrue(new Queued(State.WAITING, 1, true).droppedByStepBack(2));
-    assertFalse(new Queued(State.IN_BATCH, 1, true).droppedByStepBack(2));
-    assertFalse(new Queued(State.WAITING, 3, true).droppedByStepBack(2));
+    assertTrue(new Queued(State.WAITING, 1, true).droppedByStepBack(2, Admission.ACCEPT));
+    assertFalse(new Queued(State.IN_BATCH, 1, true).droppedByStepBack(2, Admission.ACCEPT));
+    assertFalse(new Queued(State.WAITING, 3, true).droppedByStepBack(2, Admission.ACCEPT));
   }
 
   @Test
@@ -309,16 +309,24 @@ class RegionCommandContractTest {
   @Test
   void ownerLossAloneCannotCancelCommands() {
     for (var c : LOST_OWNER) {
-      assertEquals(c.expected(), CommandTransitions.waitingAfterHandoff(c.holder(), false));
+      assertEquals(
+          c.expected(),
+          CommandTransitions.waitingAfterHandoff(
+              HOLDER_A, Optional.of(HOLDER_A), c.holder(), false));
       assertEquals(c.command() == State.LOST_BEFORE_STAGING, c.expected() == Disposition.LOST);
     }
     assertEquals(
         Disposition.ASK_HOLDER,
-        CommandTransitions.waitingAfterHandoff(HolderEvidence.NOT_SERVED, false));
+        CommandTransitions.waitingAfterHandoff(
+            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.NOT_SERVED, false));
     assertEquals(
-        Disposition.WAIT, CommandTransitions.waitingAfterHandoff(HolderEvidence.NO_REPLY, false));
+        Disposition.WAIT,
+        CommandTransitions.waitingAfterHandoff(
+            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.NO_REPLY, false));
     assertEquals(
-        Disposition.DROP, CommandTransitions.waitingAfterHandoff(HolderEvidence.NO_REPLY, true));
+        Disposition.DROP,
+        CommandTransitions.waitingAfterHandoff(
+            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.NO_REPLY, true));
   }
 
   @Test
@@ -436,18 +444,21 @@ class RegionCommandContractTest {
   @Test
   void transferKeepsSavedInputButRejectsTheOldGeneration() {
     assertEquals(
-        Disposition.KEEP, CommandTransitions.waitingAfterHandoff(HolderEvidence.REPLACED, false));
+        Disposition.KEEP,
+        CommandTransitions.waitingAfterHandoff(
+            HOLDER_A, Optional.of(HOLDER_A), HolderEvidence.REPLACED, false));
     assertEquals(
-        Admission.REFUSE,
+        Admission.STALE_BINDING,
         CommandIntake.admission(WINDOW, SECOND, true, Optional.empty(), TRANSFERRED));
     assertEquals(
-        Admission.REFUSE,
+        Admission.STALE_BINDING,
         CommandIntake.admission(
             WINDOW,
             FIRST,
             true,
             Optional.empty(),
             new Locked(SEVEN, Optional.empty(), 1, 0, true, 1, 0)));
+    assertFalse(Admission.STALE_BINDING.breaksPath(true));
     assertFalse(CommandTransitions.lostWithServer(State.WAITING, 1, 1, true));
     assertFalse(CommandTransitions.lostWithServer(State.WAITING, 2, 1, false));
     assertFalse(CommandTransitions.lostWithServer(State.IN_BATCH, 1, 1, false));
@@ -456,7 +467,7 @@ class RegionCommandContractTest {
 
   @Test
   void deletedIdsAndBatchesStayRetired() {
-    assertTrue(AFTER_CLEANUP.pastRetention(FIRST.getCommandId(), java.time.Duration.ofHours(1)));
+    assertTrue(AFTER_CLEANUP.pastCutoff(FIRST.getCommandId()));
     assertEquals(
         Admission.REFUSE,
         CommandIntake.admission(AFTER_CLEANUP, FIRST, true, Optional.empty(), OPEN));
@@ -466,11 +477,11 @@ class RegionCommandContractTest {
     assertFalse(WINDOW.accepts("not-timestamped"));
     assertFalse(
         new CommandIntake.IdWindow(
-                CREATED.minusSeconds(2), WINDOW.maxAge(), WINDOW.futureAllowance())
+                CREATED.minusSeconds(2), WINDOW.refuseBefore(), WINDOW.futureAllowance())
             .accepts(FIRST.getCommandId()));
     assertTrue(
         new CommandIntake.IdWindow(
-                CREATED.plus(WINDOW.maxAge()), WINDOW.maxAge(), WINDOW.futureAllowance())
+                CREATED.plus(java.time.Duration.ofHours(24)), CREATED, WINDOW.futureAllowance())
             .accepts(FIRST.getCommandId()));
     assertEquals(
         Apply.STALE_TICK,
@@ -537,5 +548,56 @@ class RegionCommandContractTest {
         BatchTransitions.settle(Optional.of(TAKEOVER), TAKEOVER, Optional.empty()));
     assertEquals(
         Settle.REPLAY, BatchTransitions.settle(Optional.of(INSTALL), INSTALL, Optional.empty()));
+  }
+
+  @Test
+  void lateAndRepeatedPathNoticesAreIdempotent() {
+    var c = LATE_NOTICE;
+    long resumed = CommandTransitions.resumedPath(c.currentPath(), c.north().getBrokenPath());
+    assertEquals(2, resumed);
+    assertEquals(2, CommandTransitions.resumedPath(resumed, c.north().getBrokenPath()));
+    assertFalse(c.south().droppedByFailure(c.north().getBrokenPath()));
+    assertTrue(c.south().droppedByFailure(c.east().getBrokenPath()));
+    assertTrue(Admission.REFUSE.breaksPath(true));
+    assertFalse(Admission.NOT_OWNER.breaksPath(true));
+    assertFalse(Admission.REFUSE.breaksPath(false));
+    assertFalse(new Queued(State.WAITING, 1, true).droppedByStepBack(2, Admission.REFUSE));
+  }
+
+  @Test
+  void goneIsOnlyDecisiveForTheHolderStillGoverningUnderLock() {
+    for (var reply : GONE) {
+      assertEquals(
+          reply.expected(),
+          CommandTransitions.waitingAfterHandoff(
+              reply.asked(), reply.current(), HolderEvidence.GONE, false));
+    }
+  }
+
+  @Test
+  void theFinalAgeCheckUsesTheCommittedCutoffEvenAfterClockRollback() {
+    assertTrue(WINDOW.accepts(FIRST.getCommandId()));
+    assertFalse(RESUMED_SAVE.accepts(FIRST.getCommandId()));
+    assertEquals(
+        AFTER_CLEANUP.refuseBefore(), RESUMED_SAVE.advancedCutoff(java.time.Duration.ofDays(2)));
+    assertEquals(
+        AFTER_CLEANUP.refuseBefore(), AFTER_CLEANUP.advancedCutoff(java.time.Duration.ofHours(24)));
+  }
+
+  @Test
+  void laterAppliesCannotChangeTheOriginalSettleResponse() {
+    var c = SETTLED_FIVE;
+    var install = c.install();
+    assertEquals(5, install.getOpenBatch().getTurn().getTickId());
+    for (long tick : c.laterTicks()) {
+      assertTrue(tick > install.getOpenBatch().getTurn().getTickId());
+      assertEquals(
+          Settle.REPLAY,
+          BatchTransitions.settle(Optional.of(install), install, Optional.of(c.answers())));
+      assertEquals(
+          Apply.RETURN_STORED,
+          BatchTransitions.apply(
+              Optional.of(NINE), tick, install.getOpenBatch(), Optional.of(c.answers())));
+    }
   }
 }
