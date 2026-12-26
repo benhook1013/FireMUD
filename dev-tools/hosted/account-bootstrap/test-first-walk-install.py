@@ -1072,12 +1072,12 @@ class OpenForPlayersTest(unittest.TestCase):
         port._process.kill()
         port._process.wait()
         port._command = unready
-        port.keep()
-        port.keep()
+        self.assertFalse(port.keep())
+        self.assertFalse(port.keep())
         self.assertFalse(port._answers())
         port._command = command
-        port.keep()
-        port.keep()
+        self.assertTrue(port.keep())
+        self.assertTrue(port.keep())
         self.assertTrue(port._answers())
         port._process.kill()
         port._process.wait()

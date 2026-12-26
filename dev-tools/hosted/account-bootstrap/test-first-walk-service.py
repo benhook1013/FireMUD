@@ -144,11 +144,11 @@ class PublicAddressTest(unittest.TestCase):
 class ServiceTest(unittest.TestCase):
     def setUp(self):
         self.folder, self.ports, self.said, self.now = private_temporary(self), [], [], 0
-        self.running = lambda: ["a"]
+        self.running, self.closed = lambda: ["a"], set()
 
     def serve(self, answering, **options):
         def pod_port(_cluster, _deployment, name, port, local):
-            return SimpleNamespace(start=lambda: self.ports.append((name, port, local)), keep=lambda: None,
+            return SimpleNamespace(name=name, start=lambda: self.ports.append((name, port, local)), keep=lambda: name not in self.closed,
                                    stop=lambda: self.ports.append("stop " + name))
 
         with patch.object(opened, "pod_port", pod_port):
@@ -175,6 +175,16 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(manager.recv(100), b"STOPPING=1")
         self.assertEqual(self.ports, [("Telnet", 2323, 1), ("The Gateway", 8080, 2), "stop The Gateway", "stop Telnet"])
         self.assertEqual([path.name for path in self.folder.iterdir()], ["notify"])  # No password file.
+
+    def test_it_is_ready_only_while_every_port_is_open(self):
+        def answering(stopped):
+            for closed in ({"Telnet"}, {"Telnet for the proxy"}, set()):
+                self.assertEqual(self.said, [])
+                self.closed, self.now = closed, self.now + 60
+                stopped(0)
+            self.assertEqual(len(self.said), 1)
+
+        self.serve(answering, proxy_port=3)
 
     def test_the_public_proxy_gets_a_port_of_its_own(self):
         self.serve(lambda _stopped: None, proxy_port=3)
@@ -250,6 +260,8 @@ class BackupTest(unittest.TestCase):
             load_copy=lambda path: setattr(self, "copy", path.read_bytes()))
         (self.folder / "keys").mkdir()
         (self.folder / "keys/passwords.json").write_text("{}", encoding="ascii")
+        (self.folder / "telnet-edge").mkdir()
+        (self.folder / "telnet-edge/client.pem").write_text("pem", encoding="ascii")
         journal = state.Journal(self.folder)
         journal.finish("cluster", {"clusterUid": "c"})
         journal.finish("images", {"head": "a", "local": dict.fromkeys(layout.SERVICES, "image")})
@@ -281,6 +293,7 @@ class BackupTest(unittest.TestCase):
         self.assertEqual({path.stat().st_mode & 0o077 for path in target.iterdir() if path.name != "data.tar.gz"}, {0})
         with tarfile.open(target / "installation.tar.gz") as archive:
             self.assertEqual(archive.extractfile("keys/passwords.json").read(), b"{}")
+            self.assertEqual(archive.extractfile("telnet-edge/client.pem").read(), b"pem")
             self.assertNotIn("update", json.load(archive.extractfile("journal.json"))["steps"])
             self.assertEqual([row["metadata"]["name"] for row in json.load(archive.extractfile("signer.json"))],
                              ["jwt-signing-keys", "jwt-jwks"])

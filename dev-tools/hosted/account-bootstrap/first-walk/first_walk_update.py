@@ -50,6 +50,8 @@ def update(tool, release):
     images = tool.import_images()
     try:
         objects = tool.objects(images)
+        for person in layout.PLAYERS:
+            tool.keys.sign_in(person)  # The check at the end logs in with these.
     except (KeyError, FileNotFoundError):
         raise NeedsNewWorld("This version needs a key or password that an installation gets only when it is made."
                             " Nothing was changed") from None

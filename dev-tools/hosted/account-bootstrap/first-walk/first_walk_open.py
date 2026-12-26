@@ -58,18 +58,22 @@ class LocalPort:
             time.sleep(0.2)
 
     def keep(self):
-        """One try for each call, so that Ctrl+C is seen between two. Gives up after ``_REOPEN_SECONDS``."""
+        """One try for each call, so that Ctrl+C is seen between two. Gives up after ``_REOPEN_SECONDS``.
+
+        Returns whether the port is open."""
         if self._process.poll() is None:
             self._ended = None
-            return
+            return True
         self._ended = self._ended or time.monotonic()
         try:
             self.start()
+            return True
         except (RuntimeError, subprocess.SubprocessError):
             self.stop()
             # The Pod behind the port may just have been replaced and not be ready yet.
             if time.monotonic() - self._ended >= _REOPEN_SECONDS:
                 raise
+            return False
 
     def stop(self):
         if self._process is None or self._process.poll() is not None:
@@ -183,14 +187,13 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, regi
     with signals() as stop:
         def stopped(seconds):
             nonlocal looked, missed, ready
-            for port in ports:
-                port.keep()
+            closed = [port.name for port in ports if not port.keep()]
             if clock() - looked >= _LOOK_SECONDS:
                 looked = clock()
                 try:
                     require(processes() == registered, _RESTARTED)
                     missed = 0
-                    if not ready:
+                    if not closed and not ready:
                         # Only now every port is open, PLAY is answered and the registered processes still run.
                         ready = True
                         with redirect_stdout(visible):
