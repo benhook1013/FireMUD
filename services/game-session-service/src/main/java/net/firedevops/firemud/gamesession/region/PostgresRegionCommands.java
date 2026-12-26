@@ -316,7 +316,7 @@ public final class PostgresRegionCommands
           var batch =
               tx.fetchSingle(
                   """
-                  select attempts, sealed_at + interval '24 hours' <= statement_timestamp() as expired,
+                  select attempts, retry_state, sealed_at + interval '24 hours' <= statement_timestamp() as expired,
                          floor(extract(epoch from statement_timestamp()-last_attempt_at)*1000)::bigint as elapsed
                     from gs_command_batch
                    where batch_id=?::uuid and finished_at is null and world_count>0
@@ -324,7 +324,34 @@ public final class PostgresRegionCommands
                   """,
                   batchId);
           int attempts = batch.get("attempts", Integer.class);
-          if (attempts >= MAX_WORLD_ATTEMPTS || batch.get("expired", Boolean.class)) {
+          var state = text(batch, "retry_state");
+          boolean exhausted = attempts >= MAX_WORLD_ATTEMPTS || batch.get("expired", Boolean.class);
+          if ("MANUAL".equals(state)) {
+            // The operator authorized one settlement. Commit consumption before the RPC.
+            require(exhausted && "SETTLING".equals(text(region, "state")));
+            require(
+                tx.execute(
+                        """
+                        update gs_command_batch set retry_state='SENT', attempts=attempts+1
+                         where batch_id=?::uuid and retry_state='MANUAL' and finished_at is null
+                        """,
+                        batchId)
+                    == 1);
+            return new Retry(Math.incrementExact(attempts), 0, false);
+          }
+          // A lost commit reply, lost World reply or restart after SENT cannot authorize a
+          // second dispatch. A conflict must never become eligible just because time passed.
+          if (exhausted || state != null) {
+            if (state == null || "SENT".equals(state)) {
+              require(
+                  tx.execute(
+                          """
+                          update gs_command_batch set retry_state='EXHAUSTED'
+                           where batch_id=?::uuid and finished_at is null
+                          """,
+                          batchId)
+                      == 1);
+            }
             require(
                 tx.execute(
                         """
@@ -359,7 +386,18 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          lock(tx, owner);
+          var region = lock(tx, owner);
+          var open = text(region, "open_batch_id");
+          if (open != null) {
+            require(
+                tx.execute(
+                        """
+                        update gs_command_batch set retry_state='CONFLICT'
+                         where batch_id=?::uuid and finished_at is null
+                        """,
+                        open)
+                    == 1);
+          }
           var r = owner.getRegion();
           return tx.execute(
               "update gs_command_region set state='STALLED' where " + REGION,

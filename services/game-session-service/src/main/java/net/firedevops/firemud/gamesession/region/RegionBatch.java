@@ -121,10 +121,10 @@ final class RegionBatch {
                   ?,case when ? then statement_timestamp() end)
                 on conflict(tenant_id,game_instance_id,region_id) do update
                   set (region_epoch,tick_id,batch_id,executor_fence,owner_count,member_count,world_count,world_manifest,
-                       world_digest,sealed_at,attempts,last_attempt_at,finished_at)=
+                       world_digest,sealed_at,attempts,last_attempt_at,finished_at,retry_state)=
                       (excluded.region_epoch,excluded.tick_id,excluded.batch_id,excluded.executor_fence,excluded.owner_count,
                        excluded.member_count,excluded.world_count,excluded.world_manifest,excluded.world_digest,
-                       excluded.sealed_at,excluded.attempts,excluded.last_attempt_at,null)
+                       excluded.sealed_at,excluded.attempts,excluded.last_attempt_at,null,null)
                   where gs_command_batch.finished_at is not null
                 """,
                 scope.getTenantId(),
