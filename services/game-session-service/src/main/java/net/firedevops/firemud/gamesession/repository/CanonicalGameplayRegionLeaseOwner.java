@@ -770,9 +770,7 @@ final class CanonicalGameplayRegionLeaseOwner {
           prior != null && !prior.leaseTokenCorrelation().equals(grant.tokenCorrelation());
       // The first owner and its finished start commit together.
       var handoffPreparation =
-          pending != null || replacingOwner || prior == null
-              ? preparation
-              : null;
+          pending != null || replacingOwner || prior == null ? preparation : null;
       var provisionalSource =
           transferOwner != null
               ? provisionalInstallationSource(evidence, transferSource, transferTopologyCandidate)

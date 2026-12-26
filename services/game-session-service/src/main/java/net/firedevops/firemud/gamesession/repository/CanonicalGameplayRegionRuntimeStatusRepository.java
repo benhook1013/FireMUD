@@ -266,7 +266,9 @@ final class CanonicalGameplayRegionRuntimeStatusRepository {
     if (updated != 1) throw unavailable();
   }
 
-  /** Every start of a region that has no owner yet, and whether one is known to have reached Redis. */
+  /**
+   * Every start of a region that has no owner yet, and whether one is known to have reached Redis.
+   */
   CanonicalGameplayRegionLeaseRedisOwner.StartLineage findStartLineage(Source source) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(source, "source");

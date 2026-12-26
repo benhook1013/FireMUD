@@ -2414,7 +2414,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThat(starts.lateWrite(first)).isEqualTo(1L);
       starts.endLease();
 
-      starts.owner(second.transitionId(), starts.world)
+      starts
+          .owner(second.transitionId(), starts.world)
           .installForTransition(second.transitionId(), starts.world.request());
 
       starts.assertInstalled(second.transitionId());
@@ -2683,8 +2684,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       assertThat(status.find(source)).isPresent();
       assertThat(redis.admin().type(leaseKey)).isEqualTo("string");
       assertThat(redis.admin().hget(metaKey, ascii("first_timeline_operation_id")))
-          .containsExactly(
-              ascii(row.get("initialization_operation_id", UUID.class).toString()));
+          .containsExactly(ascii(row.get("initialization_operation_id", UUID.class).toString()));
     }
 
     void assertRefusedUnchanged(WorldFixture player) {

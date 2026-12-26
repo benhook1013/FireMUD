@@ -223,8 +223,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
 
   @Test
   @SuppressWarnings({"unchecked", "rawtypes"})
-  void missingPhysicalValueAfterRecordedOpenRefusesWithoutFreshScriptAttempt()
-      throws Exception {
+  void missingPhysicalValueAfterRecordedOpenRefusesWithoutFreshScriptAttempt() throws Exception {
     UUID requestId = UUID.randomUUID();
     UUID callerContextId = UUID.randomUUID();
     UUID initializerId = UUID.randomUUID();

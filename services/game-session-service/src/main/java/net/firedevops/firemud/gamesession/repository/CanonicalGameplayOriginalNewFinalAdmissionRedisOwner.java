@@ -2121,13 +2121,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
         "{}: refused at {}",
         UNAVAILABLE_MESSAGE,
         StackWalker.getInstance()
-            .walk(
-                frames ->
-                    frames
-                        .filter(frame -> !"unavailable".equals(frame.getMethodName()))
-                        .findFirst()
-                        .map(frame -> frame.getMethodName() + ":" + frame.getLineNumber())
-                        .orElse("an unknown step")));
+            .walk(frames ->
+                frames
+                    .filter(frame -> !"unavailable".equals(frame.getMethodName()))
+                    .findFirst()
+                    .map(frame -> frame.getMethodName() + ":" + frame.getLineNumber())
+                    .orElse("an unknown step")));
     return new IllegalStateException(UNAVAILABLE_MESSAGE);
   }
 

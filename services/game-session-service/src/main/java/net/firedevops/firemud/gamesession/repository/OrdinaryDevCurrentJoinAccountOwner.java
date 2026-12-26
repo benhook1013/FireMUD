@@ -55,10 +55,14 @@ final class OrdinaryDevCurrentJoinAccountOwner {
    * have been written is only read back, never created again.
    */
   void requireInitialOpen(
-      CurrentJoin join, CanonicalGameplayLoginResult login, Identity registration) {
+      CurrentJoin join,
+      CanonicalGameplayLoginResult login,
+      Identity registration,
+      Deadline preparation) {
     var target = join.scope().publicTarget();
     initial.loadTrust();
-    var owner = owner(target, registration, Deadline.after(OBSERVATION_SECONDS, TimeUnit.SECONDS));
+    var observation = Deadline.after(OBSERVATION_SECONDS, TimeUnit.SECONDS).minimum(preparation);
+    var owner = owner(target, registration, observation);
     var proof =
         owner.verifyOrInitialize(
             join.scope().original(),

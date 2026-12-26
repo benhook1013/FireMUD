@@ -209,8 +209,7 @@ class CanonicalGameplayProtectedIncarnationReceiverPostgresIntegrationTest {
   }
 
   @Test
-  void lostDispatchClaimReplyLeavesAccountOpenUncertainUntilALaterCallCreatesIt()
-      throws Exception {
+  void lostDispatchClaimReplyLeavesAccountOpenUncertainUntilALaterCallCreatesIt() throws Exception {
     String sensitiveMessage = "secret-dispatch-claim-reply-token-and-source-93746";
     Logger logger =
         (Logger) LoggerFactory.getLogger(CanonicalGameplayAccountInitialBarrierRedisOwner.class);

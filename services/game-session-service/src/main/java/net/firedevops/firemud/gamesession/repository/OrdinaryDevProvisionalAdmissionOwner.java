@@ -109,7 +109,7 @@ final class OrdinaryDevProvisionalAdmissionOwner {
             assignment.captureId(),
             assignment.graphSha256(),
             assignment.preparationInputDigest());
-    account.requireInitialOpen(join, login, registration);
+    account.requireInitialOpen(join, login, registration, deadline);
     requireCurrent(join, login, current, target, registration, deadline);
     var epoch = regionEpoch(source, deadline);
     requireCurrent(join, login, current, target, registration, deadline);
