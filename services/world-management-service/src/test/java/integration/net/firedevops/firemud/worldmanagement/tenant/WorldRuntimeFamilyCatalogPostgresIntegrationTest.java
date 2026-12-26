@@ -84,7 +84,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
     try (Fixture f = fixture(null)) {
       var evidence = f.owner().read(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(27);
+      assertThat(catalog.catalogEpoch()).isEqualTo(28);
       assertThat(catalog.schemaFacts())
           .anyMatch(fact ->
               fact.kind() == FactKind.MIGRATION
@@ -370,7 +370,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
         migration(f.source, f.schema, null).migrate();
         Request read = request();
         var original = f.owner().read(read);
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(27);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(28);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_option_probe"))
@@ -421,7 +421,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       assertThatThrownBy(() -> f.owner().read(request()))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(27);
+      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(28);
     }
   }
 
@@ -580,7 +580,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       Request read = request();
       var original = f.owner().read(read);
       long installedEpoch = original.catalog().catalogEpoch();
-      assertThat(installedEpoch).isEqualTo(27);
+      assertThat(installedEpoch).isEqualTo(28);
       long installedRows = f.count("world_runtime_family_catalog_epoch");
       assertThat(installedRows).isEqualTo(installedEpoch);
       long futureEpoch = installedEpoch + 1;

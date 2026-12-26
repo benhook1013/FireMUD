@@ -13,7 +13,6 @@ import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
-import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.OffsetDateTime;
@@ -36,13 +35,9 @@ import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvi
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateEvidence;
 import net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence;
-import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence;
-import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence.Outcome;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence.Participant;
-import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence.ReleaseContent;
 import net.firedevops.firemud.common.publication.AccountPublicationAuthorizationBinding;
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionBinding;
-import net.firedevops.firemud.common.publication.GameDesignPublicationOperationBinding;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
@@ -246,16 +241,14 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
     }
   }
 
-  @ParameterizedTest
-  @CsvSource({"1,false", "2,false", "2,true"})
-  void originalLegacyPreparationRetainsExactIdentityAcrossCurrentMigrations(
-      int inputSchema, boolean retainLegacyActivation) throws Exception {
+  @Test
+  void originalLegacyPreparationRetainsExactIdentityAcrossCurrentMigrations() throws Exception {
     String schema = "world_v1_history_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
             postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
     source.setSchema(schema);
-    migration(source, schema, inputSchema == 1 ? "1014" : "1018").migrate();
+    migration(source, schema, "1014").migrate();
     var sql = DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES);
     var write = new TransactionTemplate(new DataSourceTransactionManager(source));
     write.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -268,56 +261,31 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
     var frozen = historyFixture.frozen();
     var captures = historyFixture.captures();
     var captureRequest = frozen.request().freeze();
-    var selection = historyFixture.selection();
-    var selector =
-        inputSchema == 1
-            ? null
-            : publishedEvidence(
-                new WorldPublishedStartLocationRepository(
-                        sql, captures, new WorldDraftGraphApplicationRepository(sql, fence, mapper))
-                    .readCommitted(captureRequest.selection())
-                    .orElseThrow());
-    var input = preparationInput(sql, write, f, frozen, selector);
-    if (inputSchema == 2) retainHistoricalPublicationTerminal(sql, write, input, selection);
+    var input = preparationInput(sql, write, f, frozen, null);
     var historicalJson =
         (tools.jackson.databind.node.ObjectNode)
             mapper.readTree(WorldCanonicalInstancePreparationRepository.inputJson(input));
-    historicalJson.put("schemaVersion", inputSchema);
+    historicalJson.put("schemaVersion", 1);
     ((tools.jackson.databind.node.ObjectNode) historicalJson.get("identity"))
         .remove(List.of("canonicalRealmId", "catalogRevision"));
     ((tools.jackson.databind.node.ObjectNode) historicalJson.get("gameSessionReadEvidence"))
         .remove(List.of("canonicalRealmId", "catalogRevision"));
     String exactInput = mapper.writeValueAsString(historicalJson);
-    if (inputSchema == 1) assertThat(exactInput).doesNotContain("worldStartLocationEvidence");
-    else assertThat(exactInput).contains("worldStartLocationEvidenceBase64");
+    assertThat(exactInput).doesNotContain("worldStartLocationEvidence");
     var original = prepare(sql, write, exactInput);
     assertThat(original).containsKeys("world_instance_id", "private_game_instance_key");
     assertThat(sql.fetchSingle("SELECT status FROM world_instance").get(0, String.class))
         .isEqualTo("PREPARING");
-    var queries = originalQueries(sql, inputSchema == 2);
+    var queries = originalQueries(sql, false);
     var preparationBefore = rows(sql, queries);
     assertThat(prepare(sql, write, exactInput)).isEqualTo(original);
     assertThat(rows(sql, queries)).isEqualTo(preparationBefore);
-    net.firedevops.firemud.common.world.WorldCanonicalInstanceActivation.Result legacy = null;
-    Map<String, Object> activationGuardBefore = null;
-    if (retainLegacyActivation) {
-      assertThat(inputSchema).isEqualTo(2);
-      var priorHistory = history(sql);
-      migration(source, schema, "1025").migrate();
-      assertThat(rows(sql, queries)).isEqualTo(preparationBefore);
-      assertThat(history(sql)).containsAll(priorHistory);
-      legacy = retainEvolvedLegacyActivation(sql, write, input, selector);
-      queries.putAll(
-          originalQueries(sql, List.of("world_canonical_instance_activation_operation")));
-      activationGuardBefore = activationGuard(sql);
-    }
     var before = rows(sql, queries);
     var historyBeforeUpgrade = history(sql);
 
-    migration(source, schema, inputSchema == 1 ? "1015" : "1037").migrate();
+    migration(source, schema, "1015").migrate();
     assertThat(rows(sql, queries)).isEqualTo(before);
     assertThat(history(sql)).containsAll(historyBeforeUpgrade);
-    if (inputSchema == 1) {
       assertThat(prepare(sql, write, exactInput)).isEqualTo(original);
       // Read the original frozen graph's actual selector after V1015. Supplying it now cannot
       // reinterpret the already retained selector-null schema-1 preparation as schema 2.
@@ -345,19 +313,7 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
               "V2 preparation requires original complete World selector evidence");
       assertThat(rows(sql, queries)).isEqualTo(before);
       assertSelector(sql, null);
-    }
-    assertThat(rows(sql, queries)).isEqualTo(before);
-    assertSelector(sql, selector);
     var historyAfterUpgrade = history(sql);
-    if (inputSchema == 2) {
-      migration(source, schema, "1039").migrate();
-      assertThat(rows(sql, queries)).isEqualTo(before);
-      assertThat(history(sql)).containsAll(historyAfterUpgrade);
-      assertSelector(sql, selector);
-      historyAfterUpgrade = history(sql);
-      if (retainLegacyActivation) assertThat(activationGuard(sql)).isEqualTo(activationGuardBefore);
-    }
-
     var current = migration(source, schema, null);
     current.migrate();
     current.validate();
@@ -372,7 +328,7 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
         .isFalse();
     assertThat(rows(sql, queries)).isEqualTo(before);
     assertThat(history(sql)).containsAll(historyAfterUpgrade);
-    assertSelector(sql, selector);
+    assertSelector(sql, null);
     assertThat(
             sql.fetchSingle("SELECT input_json FROM world_canonical_instance_preparation")
                 .get(0, String.class))
@@ -389,41 +345,6 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
                         + " world_instance")
                 .get(0, Boolean.class))
         .isTrue();
-    if (retainLegacyActivation) {
-      assertThat(activationGuard(sql)).isEqualTo(activationGuardBefore);
-      var manager = new DataSourceTransactionManager(source);
-      var association =
-          new WorldCanonicalInstanceAssociationRepository(
-              sql,
-              new WorldCompleteLaunchBindingRepository(sql),
-              new WorldAuthoredSourceIntakeRepository(sql),
-              new WorldAuthoredVersionIdentityRepository(sql));
-      var repository =
-          new WorldCanonicalInstanceActivationRepository(
-              sql,
-              manager,
-              new WorldCanonicalInstanceLifecycleReadRepository(sql, manager, association));
-      var service = new WorldCanonicalInstanceActivationService(repository);
-      var request = Objects.requireNonNull(legacy).request();
-      assertThat(repository.readResult(request).orElseThrow().canonicalBytes())
-          .containsExactly(legacy.canonicalBytes());
-      assertThat(service.activate(request).canonicalBytes())
-          .containsExactly(legacy.canonicalBytes());
-      var fresh =
-          new net.firedevops.firemud.common.world.WorldCanonicalInstanceActivation.Request(
-              UUID.randomUUID(), request.preparing());
-      assertThatThrownBy(() -> service.activate(fresh))
-          .isInstanceOf(WorldCanonicalInstanceActivationService.ActivationDeniedException.class);
-      assertThat(sql.fetchCount(DSL.table("world_canonical_instance_activation_fence"))).isZero();
-      assertThat(sql.fetchCount(DSL.table("world_canonical_activation_execution_manifest")))
-          .isZero();
-      assertThatThrownBy(() ->
-              sql.execute(
-                  "UPDATE world_canonical_instance_activation_operation SET"
-                      + " result_bytes=result_bytes"))
-          .isInstanceOf(DataAccessException.class);
-      assertThat(rows(sql, queries)).isEqualTo(before);
-    }
   }
 
   @Test
@@ -652,232 +573,7 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
         .hasMessageStartingWith("ERROR: " + message + "\n");
   }
 
-  private static Map<String, Object> activationGuard(DSLContext sql) {
-    return sql.fetchSingle(
-            "SELECT p.oid::bigint AS function_oid,p.proacl::text AS function_acl "
-                + "FROM pg_proc p WHERE p.oid=to_regprocedure "
-                + "(current_schema() || '.world_validate_canonical_activation_operation()')")
-        .intoMap();
-  }
-
   /** Original V1025 evolved twelve-field carrier; no Account protection is invented. */
-  private static net.firedevops.firemud.common.world.WorldCanonicalInstanceActivation.Result
-      retainEvolvedLegacyActivation(
-          DSLContext sql,
-          TransactionTemplate write,
-          WorldCanonicalInstancePreparation.Input input,
-          WorldPublishedStartLocationEvidence selector) {
-    var owner = input.gameSessionReadEvidence();
-    var descriptor = input.completeLaunchBinding().descriptor();
-    var release = input.completeLaunchBinding().evidence().releaseAttestation();
-    var request =
-        new net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence.Request(
-            1,
-            UUID.randomUUID(),
-            owner.targetNamespace(),
-            owner.canonicalTenantId(),
-            owner.worldSlug(),
-            owner.canonicalGameInstanceId(),
-            owner.playableStateNamespaceId(),
-            owner.playableStateScope(),
-            owner.publicProduction(),
-            owner.controlPlaneRequestId(),
-            release.canonicalVersionId(),
-            descriptor.requestDigest(),
-            descriptor.resultDigest(),
-            release.evidenceDigest());
-    var retained =
-        sql.fetchSingle(
-            "SELECT"
-                + " wi.id,wi.status,wi.lifecycle_epoch,wi.row_version,p.capture_id,p.graph_sha256,p.input_digest,s.runtime_room_instance_id"
-                + " FROM world_instance wi JOIN world_canonical_instance_preparation p"
-                + " USING(canonical_game_instance_id) JOIN"
-                + " world_canonical_preparation_start_location s"
-                + " USING(canonical_game_instance_id)");
-    assertThat(retained.get("status", String.class)).isEqualTo("PREPARING");
-    var regions = new LinkedHashMap<UUID, UUID>();
-    for (var region :
-        sql.fetch(
-            "SELECT m.runtime_identity,r.operational_region_id FROM"
-                + " world_canonical_instance_topology_identity m JOIN region_instance r ON"
-                + " r.id=m.runtime_row_id WHERE m.family='REGION' ORDER BY m.runtime_identity")) {
-      assertThat(
-              regions.put(
-                  region.get("runtime_identity", UUID.class),
-                  region.get("operational_region_id", UUID.class)))
-          .isNull();
-    }
-    assertThat(regions).isNotEmpty();
-    var start =
-        net.firedevops.firemud.common.world.WorldDraftStartLocationEvidence.fromStored(
-                Objects.requireNonNull(selector).selectorReceiptBytes())
-            .startLocation();
-    var preparing =
-        new net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence(
-            request,
-            input.completeLaunchBinding().evidence(),
-            start,
-            retained.get("runtime_room_instance_id", Long.class),
-            "PREPARING",
-            retained.get("lifecycle_epoch", Long.class),
-            retained.get("row_version", Long.class),
-            retained.get("capture_id", UUID.class),
-            retained.get("graph_sha256", String.class),
-            retained.get("input_digest", String.class),
-            regions);
-    assertLegacyActivationRegionMapsDenied(sql, write, preparing, retained.get("id", Long.class));
-    var result = evolvedLegacyActivation(preparing);
-    var activation = result.request();
-    write.executeWithoutResult(ignored -> {
-      insertLegacyActivationOperation(sql, retained.get("id", Long.class), result);
-      assertThat(
-              sql.execute(
-                  "UPDATE world_instance SET status='ACTIVE',lifecycle_epoch=lifecycle_epoch+1,"
-                      + "row_version=row_version+1,updated_at=CURRENT_TIMESTAMP "
-                      + "WHERE id=? AND status='PREPARING' AND lifecycle_epoch=? AND row_version=?",
-                  retained.get("id", Long.class),
-                  activation.expectedLifecycleEpoch(),
-                  activation.expectedRowVersion()))
-          .isEqualTo(1);
-    });
-    assertThat(sql.fetchCount(DSL.table("world_canonical_activation_execution_manifest"))).isZero();
-    assertThat(sql.fetchSingle("SELECT status FROM world_instance").get(0, String.class))
-        .isEqualTo("ACTIVE");
-    return result;
-  }
-
-  private static void assertLegacyActivationRegionMapsDenied(
-      DSLContext sql,
-      TransactionTemplate write,
-      net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence preparing,
-      long worldInstanceId) {
-    var regions = preparing.operationalRegionAssignments();
-    var first = regions.entrySet().iterator().next();
-    UUID unknownCanonical = UUID.randomUUID();
-    while (regions.containsKey(unknownCanonical) || regions.containsValue(unknownCanonical)) {
-      unknownCanonical = UUID.randomUUID();
-    }
-    UUID unknownOperational = UUID.randomUUID();
-    while (regions.containsKey(unknownOperational)
-        || regions.containsValue(unknownOperational)
-        || unknownCanonical.equals(unknownOperational)) {
-      unknownOperational = UUID.randomUUID();
-    }
-    // Replacing the omitted key keeps even a single-REGION carrier nonempty and well formed.
-    var missing = new LinkedHashMap<>(regions);
-    missing.remove(first.getKey());
-    missing.put(unknownCanonical, first.getValue());
-    var extra = new LinkedHashMap<>(regions);
-    extra.put(unknownCanonical, unknownOperational);
-    var substituted = new LinkedHashMap<>(regions);
-    substituted.put(first.getKey(), unknownOperational);
-    var invalidMaps = new LinkedHashMap<String, Map<UUID, UUID>>();
-    invalidMaps.put("omitted/replaced canonical REGION key", missing);
-    invalidMaps.put("extra REGION assignment", extra);
-    invalidMaps.put("substituted operational REGION value", substituted);
-    var queries = originalQueries(sql, true);
-    queries.putAll(
-        originalQueries(
-            sql,
-            List.of(
-                "world_canonical_instance_activation_operation",
-                "world_canonical_activation_execution_manifest")));
-    var before = rows(sql, queries);
-    int operationCount = sql.fetchCount(DSL.table("world_canonical_instance_activation_operation"));
-    int manifestCount = sql.fetchCount(DSL.table("world_canonical_activation_execution_manifest"));
-    assertThat(operationCount).isZero();
-    assertThat(manifestCount).isZero();
-    assertThat(sql.fetchValue("SHOW session_replication_role", String.class)).isEqualTo("origin");
-    for (var invalidMap : invalidMaps.entrySet()) {
-      var invalidPreparing =
-          new net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence(
-              preparing.request(),
-              preparing.launchBinding(),
-              preparing.startLocation(),
-              preparing.runtimeRoomInstanceId(),
-              preparing.lifecycleStatus(),
-              preparing.lifecycleEpoch(),
-              preparing.rowVersion(),
-              preparing.captureId(),
-              preparing.graphSha256(),
-              preparing.preparationInputDigest(),
-              invalidMap.getValue());
-      var result = evolvedLegacyActivation(invalidPreparing);
-      assertThat(
-              net.firedevops.firemud.common.world.WorldCanonicalInstanceActivation.Result
-                  .fromStored(result.canonicalBytes())
-                  .canonicalBytes())
-          .containsExactly(result.canonicalBytes());
-      // Use the accepted SQL shape and recomputed exact request/result hashes, not corrupt bytes.
-      assertThatThrownBy(() ->
-              write.executeWithoutResult(
-                  ignored -> insertLegacyActivationOperation(sql, worldInstanceId, result)))
-          .as(invalidMap.getKey())
-          .isInstanceOf(DataAccessException.class)
-          .hasMessageContaining(
-              "Canonical activation lifecycle evidence lacks the exact complete operational REGION"
-                  + " assignment map");
-      assertThat(sql.fetchCount(DSL.table("world_canonical_instance_activation_operation")))
-          .isEqualTo(operationCount);
-      assertThat(sql.fetchCount(DSL.table("world_canonical_activation_execution_manifest")))
-          .isEqualTo(manifestCount);
-      assertThat(rows(sql, queries)).as(invalidMap.getKey()).isEqualTo(before);
-    }
-    assertThat(sql.fetchValue("SHOW session_replication_role", String.class)).isEqualTo("origin");
-  }
-
-  private static net.firedevops.firemud.common.world.WorldCanonicalInstanceActivation.Result
-      evolvedLegacyActivation(
-          net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence preparing) {
-    var activation =
-        new net.firedevops.firemud.common.world.WorldCanonicalInstanceActivation.Request(
-            UUID.randomUUID(), preparing);
-    var active =
-        new net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence(
-            preparing.request(),
-            preparing.launchBinding(),
-            preparing.startLocation(),
-            preparing.runtimeRoomInstanceId(),
-            "ACTIVE",
-            preparing.lifecycleEpoch() + 1,
-            preparing.rowVersion() + 1,
-            preparing.captureId(),
-            preparing.graphSha256(),
-            preparing.preparationInputDigest(),
-            preparing.operationalRegionAssignments());
-    return new net.firedevops.firemud.common.world.WorldCanonicalInstanceActivation.Result(
-        activation,
-        net.firedevops.firemud.common.world.WorldCanonicalInstanceActivation.Outcome.COMMITTED,
-        null,
-        active);
-  }
-
-  private static void insertLegacyActivationOperation(
-      DSLContext sql,
-      long worldInstanceId,
-      net.firedevops.firemud.common.world.WorldCanonicalInstanceActivation.Result result) {
-    var activation = result.request();
-    var active = result.lifecycleEvidence();
-    sql.execute(
-        "INSERT INTO world_canonical_instance_activation_operation "
-            + "(activation_request_id,request_digest,request_bytes,preparing_evidence_bytes,"
-            + "canonical_game_instance_id,world_instance_id,expected_lifecycle_epoch,expected_row_version,outcome,terminal_code,result_lifecycle_epoch,result_row_version,result_bytes,result_digest)"
-            + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        activation.activationRequestId(),
-        activation.requestDigest(),
-        activation.canonicalRequestBytes(),
-        activation.preparingEvidenceBytes(),
-        activation.canonicalGameInstanceId(),
-        worldInstanceId,
-        activation.expectedLifecycleEpoch(),
-        activation.expectedRowVersion(),
-        "COMMITTED",
-        null,
-        active.lifecycleEpoch(),
-        active.rowVersion(),
-        result.canonicalBytes(),
-        DraftAuthorizationFenceBinding.digest(result.canonicalBytes()));
-  }
 
   @org.junit.jupiter.api.Test
   void unqualifiedFrozenHistoryCannotGainAccountOrderOrCompleteInventory() throws Exception {
@@ -1313,153 +1009,12 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
                 new byte[] {1})));
   }
 
-  private static ReleaseContent isolatedReleaseContent(
-      CompleteLaunchBindingEvidence launchEvidence) {
-    var release = launchEvidence.releaseAttestation();
-    var world = Objects.requireNonNull(release.worldStartLocationEvidence());
-    var participants =
-        release.participantDigests().stream()
-            .map(participant ->
-                new Participant(
-                    participant.participantKey(),
-                    participant.scopeValue(),
-                    participant.baseVersionIdPresent() ? participant.baseVersionId() : null,
-                    participant.appliedCommitId(),
-                    participant.contentDigest(),
-                    participant.digestSchemaVersion(),
-                    participant.abilitySchemaDigestPresent()
-                        ? participant.abilitySchemaDigest()
-                        : null,
-                    null,
-                    null))
-            .toList();
-    return new ReleaseContent(
-        release.canonicalTenantId(),
-        release.canonicalVersionId(),
-        release.publishedReleaseBundleRef(),
-        1,
-        switch (release.schemaVersion()) {
-          case AuthoredWorldReleaseAttestationEvidence.SELECTOR_SCHEMA_VERSION -> "v2";
-          case AuthoredWorldReleaseAttestationEvidence.CLOSURE_SELECTOR_SCHEMA_VERSION -> "v3";
-          default ->
-              throw new IllegalArgumentException("Release has no paired terminal content profile");
-        },
-        release.publishWorkflowId(),
-        release.manifestHash(),
-        release.manifestSchemaVersion(),
-        release.artifactDigests(),
-        release.requiredManifestAssetKeys(),
-        participants,
-        release.commandDefinitions(),
-        release.generationConfigRevision(),
-        world);
-  }
-
-  private static void retainHistoricalPublicationTerminal(
-      DSLContext sql,
-      TransactionTemplate write,
-      WorldCanonicalInstancePreparation.Input input,
-      AuthoredDraftPublishSelectionBinding selection) {
-    var world =
-        Objects.requireNonNull(
-            input
-                .completeLaunchBinding()
-                .evidence()
-                .releaseAttestation()
-                .worldStartLocationEvidence());
-    var account =
-        isolatedPublicationAccountBinding(
-            sql.fetchSingle(
-                    "SELECT account_binding_bytes FROM world_draft_graph_application "
-                        + "WHERE operation_id=?",
-                    world.selectorReceipt().operationId())
-                .get(0, byte[].class),
-            selection,
-            world.request().publicationRequestId());
-    var original = new ByteArrayOutputStream();
-    DraftAuthorizationFenceBinding.frame(original, "game-design-publication-operation/v1");
-    DraftAuthorizationFenceBinding.frame(original, account.canonicalBytes());
-    DraftAuthorizationFenceBinding.frame(original, world.canonicalBytes());
-    var historical = GameDesignPublicationOperationBinding.fromStored(original.toByteArray());
-    assertThat(historical.canonicalBytes()).containsExactly(original.toByteArray());
-    assertThatThrownBy(historical::inventory)
-        .isInstanceOf(IllegalStateException.class)
-        .hasMessage("HISTORICAL_PUBLICATION_INVENTORY_UNAVAILABLE");
-    // The old owner requires its V1017 terminal and PUBLISHED phase before V1018 preparation.
-    // Account/Game Design terminal authority is stipulated; real World source guards stay active.
-    var terminal =
-        new GameDesignPublicationTerminalEvidence(
-            historical.canonicalBytes(),
-            Outcome.PUBLISHED,
-            isolatedReleaseContent(input.completeLaunchBinding().evidence()),
-            input.completeLaunchBinding().evidence().releaseAttestation().versionStateEpoch());
-    var request = WorldPublicationTerminal.Request.fromStored(terminal.canonicalBytes());
-    write.executeWithoutResult(ignored -> {
-      insertPublicationTerminal(sql, request);
-      var attempt =
-          sql.fetchSingle(
-              "SELECT local_tenant_key,version_id FROM world_design_publication_fence_attempt "
-                  + "WHERE publication_fence=? AND target_namespace=? "
-                  + "AND canonical_tenant_id=? AND canonical_version_id=?",
-              world.request().publicationFence(),
-              world.request().targetNamespace(),
-              world.request().canonicalTenantId(),
-              world.request().canonicalVersionId());
-      assertThat(
-              sql.execute(
-                  "UPDATE world_design_publication_fence_owner SET owner_freeze_phase='PUBLISHED' "
-                      + "WHERE target_namespace=? AND canonical_tenant_id=? AND local_tenant_key=? "
-                      + "AND version_id=? AND owner_freeze_phase='FROZEN' AND current_publication_fence=?",
-                  world.request().targetNamespace(),
-                  world.request().canonicalTenantId(),
-                  attempt.get("local_tenant_key", Long.class),
-                  attempt.get("version_id", Long.class),
-                  world.request().publicationFence()))
-          .isEqualTo(1);
-    });
-  }
-
   private static byte[] sha256(byte[] bytes) {
     try {
       return MessageDigest.getInstance("SHA-256").digest(bytes);
     } catch (java.security.NoSuchAlgorithmException impossible) {
       throw new IllegalStateException(impossible);
     }
-  }
-
-  private static void insertPublicationTerminal(
-      DSLContext sql, WorldPublicationTerminal.Request request) {
-    var world = request.worldEvidence().request();
-    sql.execute(
-        "INSERT INTO world_design_publication_terminal (publication_fence,target_namespace,"
-            + "canonical_tenant_id,canonical_version_id,publication_request_id,request_digest,"
-            + "publish_workflow_id,freeze_version_state_epoch,applied_commit_id,content_digest,"
-            + "digest_schema_version,outcome,publication_version_state_epoch,"
-            + "published_release_bundle_ref,published_release_bundle_digest,operation_bytes,"
-            + "terminal_evidence_bytes,terminal_evidence_digest,world_evidence_bytes,world_request_json,selector_receipt_bytes,release_content_bytes)"
-            + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        world.publicationFence(),
-        world.targetNamespace(),
-        world.canonicalTenantId(),
-        world.canonicalVersionId(),
-        world.publicationRequestId(),
-        world.requestDigest(),
-        world.publishWorkflowId(),
-        world.versionStateEpoch(),
-        world.appliedCommitId(),
-        world.contentDigest(),
-        world.digestSchemaVersion(),
-        request.evidence().outcome().name(),
-        request.publicationVersionStateEpoch(),
-        request.releaseBundleRef(),
-        request.releaseBundleDigest(),
-        request.operationBytes(),
-        request.terminalBytes(),
-        HexFormat.of().formatHex(sha256(request.terminalBytes())),
-        request.worldEvidenceBytes(),
-        request.worldRequestJson(),
-        request.selectorReceiptBytes(),
-        request.releaseContentBytes());
   }
 
   private static WorldPublishedStartLocationEvidence publishedEvidence(

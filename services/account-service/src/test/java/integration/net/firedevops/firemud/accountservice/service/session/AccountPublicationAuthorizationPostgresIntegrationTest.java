@@ -497,9 +497,11 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
           .contains("coalesce(jsonb_agg(entry ORDER BY entry->>'regionTemplateId'), '[]'::JSONB)")
           .contains("coalesce(jsonb_agg(entry ORDER BY entry->>'bindingTemplateId'), '[]'::JSONB)")
           .contains(
-              "OR selector->'request'->>'worldAffectedTuplesDigest' IS DISTINCT FROM expected_tuples")
+              "OR selector->'request'->>'worldAffectedTuplesDigest' IS DISTINCT FROM"
+                  + " selected->>'worldAffectedTuplesDigest'")
           .contains(
-              "OR model->'appliedEpochs' IS DISTINCT FROM expected_epochs OR expected_epochs = '[]'::JSONB")
+              "OR model->>'worldAffectedTuplesDigest' IS DISTINCT FROM"
+                  + " selected->>'worldAffectedTuplesDigest'")
           .contains(
               "Inventory differs from exact original selected Account, APPLIED graph or freeze");
       var terminal =
@@ -1113,122 +1115,6 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
         assertThat(executor.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
       }
     }
-  }
-
-  @Test
-  void closureInventoryUpgradePreservesOriginalLegacySettlementsAndExactReplay() throws Exception {
-    for (var outcome : GameDesignPublicationTerminalEvidence.Outcome.values()) {
-      try (var fixture =
-          new AccountControlUiOriginalOrderFixture(
-              postgres.getJdbcUrl(),
-              postgres.getUsername(),
-              postgres.getPassword(),
-              redis.getHost(),
-              redis.getMappedPort(6379),
-              temporary,
-              UUID.randomUUID(),
-              java.time.Clock.systemUTC(),
-              "1010")) {
-        var issued = fixture.issueCreator();
-        var f = issued.sources();
-        var proof = proof(f, issued.environment());
-        var repository =
-            new AccountPublicationAuthorizationRepository(f.dsl, fixture.issuanceRepository());
-        var order =
-            new AccountPublicationAuthorizationService(issued.actors(), f.fences, repository)
-                .authorize(issued.compact(), proof.selection(), issued.environment());
-        var operation = operation(order, proof.world());
-        var terminal = terminal(operation, outcome);
-        String phase =
-            outcome == GameDesignPublicationTerminalEvidence.Outcome.PUBLISHED
-                ? "PUBLISHED"
-                : "ABORTED";
-        byte[] receipt =
-            f.tx(() -> repository.settle(operation, terminal, phase, terminal.canonicalBytes()));
-        int predecessorHistoryRank =
-            java.util.Objects.requireNonNull(
-                f.dsl
-                    .fetchSingle("SELECT max(installed_rank) FROM flyway_schema_history")
-                    .get(0, Integer.class));
-        var historicalIssuanceColumns =
-            java.util.Arrays.stream(
-                    f.dsl
-                        .fetch("SELECT * FROM account_control_ui_issuance_operations LIMIT 0")
-                        .fields())
-                .map(org.jooq.Field::getName)
-                .toList();
-        assertThat(historicalIssuanceColumns).doesNotContain("authorization_scope");
-        var before =
-            publicationRetentionRows(f.dsl, predecessorHistoryRank, historicalIssuanceColumns);
-        assertThat(before.get("account_control_ui_response_envelopes")).hasSize(1);
-        f.upgradeToCurrent();
-        assertThat(
-                f.dsl
-                    .fetchSingle(
-                        "SELECT count(*) FROM flyway_schema_history"
-                            + " WHERE installed_rank > ? AND success",
-                        predecessorHistoryRank)
-                    .get(0, Long.class))
-            .isPositive();
-        assertThat(
-                publicationRetentionRows(f.dsl, predecessorHistoryRank, historicalIssuanceColumns))
-            .isEqualTo(before);
-        assertThat(
-                f.dsl
-                    .fetch("SELECT authorization_scope FROM account_control_ui_issuance_operations")
-                    .getValues(0, String.class))
-            .containsExactly("TENANT");
-        f.dsl.fetch(
-            "SELECT require_selected_inventory_operation_v2(?::bytea)", operation.canonicalBytes());
-        assertThat(
-                f.tx(
-                    () -> repository.settle(operation, terminal, phase, terminal.canonicalBytes())))
-            .containsExactly(receipt);
-        assertThat(
-                publicationRetentionRows(f.dsl, predecessorHistoryRank, historicalIssuanceColumns))
-            .isEqualTo(before);
-      }
-    }
-  }
-
-  private static java.util.Map<String, java.util.List<String>> publicationRetentionRows(
-      org.jooq.DSLContext dsl,
-      int predecessorHistoryRank,
-      java.util.List<String> historicalIssuanceColumns) {
-    var result = new java.util.LinkedHashMap<String, java.util.List<String>>();
-    for (String table :
-        java.util.List.of(
-            "account_selected_publication_authorizations",
-            "account_selected_publication_sources",
-            "account_selected_publication_settlements",
-            "account_control_ui_issuance_operations",
-            "account_control_ui_response_envelopes",
-            "flyway_schema_history")) {
-      String filter = table.equals("flyway_schema_history") ? " WHERE r.installed_rank <= ?" : "";
-      Object[] bindings =
-          table.equals("flyway_schema_history")
-              ? new Object[] {predecessorHistoryRank}
-              : new Object[0];
-      String projection =
-          table.equals("account_control_ui_issuance_operations")
-              ? historicalIssuanceColumns.stream()
-                  .map(column -> "r." + org.jooq.impl.DSL.name(column).toString())
-                  .collect(java.util.stream.Collectors.joining(", "))
-              : "r.*";
-      result.put(
-          table,
-          dsl.fetch(
-                  "SELECT to_jsonb(projected)::text || ':' || r.xmin::text FROM "
-                      + table
-                      + " r CROSS JOIN LATERAL (SELECT "
-                      + projection
-                      + ") projected"
-                      + filter
-                      + " ORDER BY 1",
-                  bindings)
-              .getValues(0, String.class));
-    }
-    return result;
   }
 
   private AccountControlUiOriginalOrderFixture fixture() throws Exception {

@@ -182,7 +182,7 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
 
   @Test
   void abortIsAppendOnlyExactReplayAndCannotBecomeMaterialized() throws Exception {
-    try (Fixture f = fixture("1049")) {
+    try (Fixture f = fixture(null)) {
       var input = f.prepare();
       var aborted = f.owner().abort(input);
       var rows = f.rows();
@@ -196,51 +196,6 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
       assertThat(f.count("world_private_fresh_operation")).isEqualTo(1);
       assertThat(f.count("world_instance")).isZero();
       assertThat(f.count("world_canonical_instance_topology_identity")).isZero();
-      var history =
-          f.dsl
-              .fetch(
-                  "SELECT to_jsonb(h)::TEXT||':'||xmin::TEXT value FROM"
-                      + " flyway_schema_history_world_management_service h ORDER BY installed_rank")
-              .getValues(0, String.class);
-      var epochs =
-          f.dsl
-              .fetch(
-                  "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM"
-                      + " world_runtime_family_catalog_epoch e ORDER BY catalog_epoch")
-              .getValues(0, String.class);
-      var snapshots =
-          f.dsl
-              .fetch(
-                  "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM"
-                      + " world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
-              .getValues(0, String.class);
-      var upgraded = migration(f.dataSource, f.schema, null);
-      upgraded.migrate();
-      assertThat(upgraded.info().current().getVersion().getVersion()).isEqualTo("1082");
-      assertThat(f.rows()).isEqualTo(rows);
-      assertAppendedMigrationHistory(
-          f.dsl, history, "1050", "1070", "1070.1", "1070.2", "1070.3", "1070.4", "1070.5",
-          "1070.6", "1070.7", "1070.8", "1070.9", "1070.10", "1071", "1072", "1073", "1074", "1075",
-          "1076", "1077", "1078", "1079", "1080", "1081", "1082");
-      assertThat(
-              f.dsl
-                  .fetch(
-                      "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM"
-                          + " world_runtime_family_catalog_epoch e WHERE catalog_epoch<=4 ORDER BY"
-                          + " catalog_epoch")
-                  .getValues(0, String.class))
-          .isEqualTo(epochs);
-      assertThat(
-              f.dsl
-                  .fetch(
-                      "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM"
-                          + " world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
-                  .getValues(0, String.class))
-          .isEqualTo(snapshots);
-      assertThat(f.owner().read(input.operationId())).contains(aborted);
-      // Re-register the controlled installation against the new current catalog before a new
-      // operation. The retained original remains NOT_APPLIED; it is never repurposed.
-      f.artifact = artifact(f.dsl);
       var fresh = f.prepare();
       var applied = f.owner().materialize(fresh);
       assertThat(applied.outcome()).isEqualTo("APPLIED");

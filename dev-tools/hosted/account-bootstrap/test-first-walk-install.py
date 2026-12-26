@@ -1844,7 +1844,7 @@ class InstallRefusalTest(unittest.TestCase):
         for written, refusal in (
             (b"\xff", "not UTF-8 JSON"), (b"Secret Attic", "not UTF-8 JSON"), (b"[]", "not a built world"),
             (json.dumps(broken).encode(), "can't be read"), (json.dumps(alone).encode(), "walking proof"),
-            (b" " * (256 * 1024 + 1), "larger than 256 KiB"),
+            (b" " * (1024 * 1024 + 1), "larger than 1 MiB"),
         ):
             source.write_bytes(written)
             with self.assertRaisesRegex(RuntimeError, refusal) as refused:
