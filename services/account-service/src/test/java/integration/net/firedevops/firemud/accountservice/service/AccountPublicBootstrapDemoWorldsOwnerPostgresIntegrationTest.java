@@ -87,7 +87,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Real pre-V1028 Account SQL, demo mutations, source-head selection and discovery composition.
+ * Real current Account SQL, demo mutations, source-head selection and discovery composition.
  * Bootstrap JWT signing uses a local test key and the actual caller verifier/persisted Account; the
  * active-session registry and complete Game Session collection are controlled inputs. Fresh Game
  * Design evidence is imported as a fixture, not obtained from an authenticated owner call. The
@@ -619,7 +619,6 @@ class AccountPublicBootstrapDemoWorldsOwnerPostgresIntegrationTest {
         .defaultSchema(schema)
         .placeholders(Map.of("serviceSchema", schema))
         .locations("classpath:db/migration")
-        .target("1027.2")
         .load()
         .migrate();
     return new Fixture(dataSource);
@@ -725,11 +724,8 @@ class AccountPublicBootstrapDemoWorldsOwnerPostgresIntegrationTest {
               clock,
               transactions,
               NAMESPACE);
-      assertThat(
-              Objects.requireNonNull(
-                      dsl.fetchOne("SELECT to_regclass('subscription_lifecycle_receipts')"))
-                  .get(0))
-          .isNull();
+      // The demo worlds are listed with no paid hosting on record.
+      assertThat(dsl.fetchCount(DSL.table("subscription_lifecycle_receipts"))).isZero();
     }
 
     private FreshTenantCreationEvidence enrollTenant() {
