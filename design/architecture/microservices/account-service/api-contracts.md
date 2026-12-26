@@ -466,7 +466,7 @@ Implemented Account-valued REST selectors and response fields use canonical Acco
 | --- | --- | --- |
 | `GET` | `/ping` | Simple health check |
 | `POST` | `/auth/login` | **Current route; partial target behavior.** Authenticate the global platform account and return a `control-ui` token without authoritative tenant selection. Registry-backed issuance and complete scoped-role authority remain target gaps. |
-| `POST` | `/auth/logout` | **Target-state only; not currently routable.** Account applies the per-token logout mutation defined in [JWT and Token Contracts](../../system-architecture-jwt-and-token-contracts.md); other devices and unrelated gameplay bindings remain active. |
+| `POST` | `/auth/logout` | **Browser first walk only.** [Log out this page](#browser-logout) with its player-bootstrap bearer. Control UI logout remains a target. |
 | `POST` | `/auth/logout-all` | **Target-state only; not currently routable.** Account applies the account-wide logout mutation defined in [JWT and Token Contracts](../../system-architecture-jwt-and-token-contracts.md) and emits the local account-security event consumed by gameplay cleanup. |
 | `POST` | `/auth/request-password-reset` | Request account-scoped password reset by normalized email with a neutral known/unknown response |
 | `POST` | `/auth/complete-password-reset` | Complete account-scoped password reset |
@@ -572,7 +572,15 @@ Success returns the usual `data` fields `accountId`, `bootstrapToken`, `issuedAt
 
 ### Logout Retry and Idempotency
 
-The canonical token refresh, replacement, generation, revocation, fencing, logout, and retry contract is defined in [JWT and Token Contracts](../../system-architecture-jwt-and-token-contracts.md). At this Account boundary, `/auth/logout` and `/auth/logout-all` accept the declared request identity, apply the Account-owned durable registry/authority mutation, and publish the local audit/outbox consequence. Raw JWT values are not exposed in API responses or local evidence. The current legacy Account session-key implementation does not yet provide the target registry-backed retry proof.
+The canonical token refresh, replacement, generation, revocation, fencing, logout, and retry contract is defined in [JWT and Token Contracts](../../system-architecture-jwt-and-token-contracts.md). **Target behavior:** At this Account boundary, `/auth/logout` and `/auth/logout-all` accept the declared request identity, apply the Account-owned durable registry/authority mutation, and publish the local audit/outbox consequence. Raw JWT values are not exposed in API responses or local evidence. The full registry-backed retry contract remains a target; `/auth/logout-all` is not currently routable. **Current behavior:** only the default-off browser first walk implements `/auth/logout` for one player-bootstrap sign-in, recording its own per-token proof as described below; it does not implement control UI or account-wide logout.
+
+### Browser Logout
+
+With the [browser connection](../spring-cloud-gateway/configuration.md#browser-connection) enabled, the page posts to `/api/account/auth/logout` with `Authorization: Bearer <player-bootstrap>` and one `Idempotency-Key` containing a fresh canonical UUID. Keep that key for retries. A new request requires the exact signed, active player-bootstrap session. A missing Redis record alone proves nothing. Only an exact retry can finish a recorded logout without that active session.
+
+Account commits a record for that sign-in under the same Account row lock that orders connect issuance and LOGIN. Both issuance transactions check the sign-in under this lock, including when recovering a response. The record immediately prevents further issuance and LOGIN with any still unexchanged token from this sign-in. Account deletes only this session's Redis key. Other pages' sign-ins and already established games remain independent.
+
+HTTP 202 with `data.ended=false` means logout is pending. The page can now revoke its cookie through Gateway. Account returns HTTP 200 with `data.ended=true` only after the Redis removal is acknowledged and a check under the lock proves no associated connect token remains within its lifetime plus the maximum clock skew. Account retains the proof with the current issuance fence. It revisits up to 16 pending records every five seconds if the page closes. A lost reply or HTTP 503 leaves logout unconfirmed. Repeat the same request as described in [ADR 0031](../../decisions/adr-0031-revocation-safe-session-token-rotation-and-logout.md).
 
 ## Runtime Membership and Entitlement API Consequences
 

@@ -267,8 +267,9 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
       if (!lifetime.writeLock().tryLock()) throw unavailable();
       try {
         requireLive();
-        // Reauthentication cannot discard an admitted binding without its termination owner.
-        if (admittedFixture != null) throw new GameplayReloginUnavailableException();
+        // Reauthentication cannot discard a pending browser JOIN or an admitted fixture binding.
+        if (pendingBrowserJoin != null || admittedFixture != null)
+          throw new GameplayReloginUnavailableException();
         requireNoUnresolvedFixtureAttempt();
         if (ordinaryAttempt != null || admittedOrdinary != null) {
           if (!command.isHeldByCurrentThread()
@@ -286,7 +287,6 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         }
         menu = null;
         selectedScope = null;
-        pendingBrowserJoin = null;
         joinedFixture = null;
         admittedFixture = null;
         joinedOrdinary = null;

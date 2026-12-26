@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 
 import io.micrometer.core.instrument.MeterRegistry;
@@ -22,9 +23,13 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
+import java.net.StandardProtocolFamily;
 import java.net.URI;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -209,7 +214,7 @@ class TelnetServerTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"203.0.113.7", "2001:db8:0:0:0:0:0:7"})
+  @ValueSource(strings = {"203.0.113.7", "2001:db8:0:0:0:0:0:7", "2001:db8::7"})
   void theEdgeNamesTheClientForLimitsAndForTheGateway(String client) throws Exception {
     GatewayWebSocketClient gateway = gatewayClient();
     var registry = new SimpleMeterRegistry();
@@ -221,7 +226,7 @@ class TelnetServerTest {
       assertGuidance(first.getInputStream());
       Mockito.verify(gateway, Mockito.timeout(5_000))
           .connect(
-              Mockito.eq(client),
+              Mockito.eq(InetAddress.ofLiteral(client).getHostAddress()),
               Mockito.anyString(),
               Mockito.any(),
               Mockito.any(),
@@ -240,6 +245,96 @@ class TelnetServerTest {
         assertEquals(0.0, proxyProtocolDiscards(registry));
       }
     }
+  }
+
+  static Stream<Arguments> directEdgeAddressPairs() {
+    return Stream.of(
+        Arguments.of("::1", "::1", "0:0:0:0:0:0:0:1"),
+        Arguments.of("127.0.0.1", "::ffff:7f00:1", "127.0.0.1"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("directEdgeAddressPairs")
+  void directAndEdgeIpShareOneSlotAndReleaseTheSameKey(
+      String directAddress, String edgeAddress, String sameAddress) throws Exception {
+    if ("::1".equals(directAddress)) {
+      requireIpv6Loopback();
+    }
+    var registry = new SimpleMeterRegistry();
+    server = newServerWithEdgeListener(gatewayClient(), registry);
+    server.start();
+
+    // Connect from an actual loopback socket, not a simulated remote address.
+    try (Socket direct = new Socket(InetAddress.ofLiteral(directAddress), server.getPort())) {
+      direct.setSoTimeout(TLS_READ_TIMEOUT_MILLIS);
+      try (Socket tls = overTls(direct, "nobody", "")) {
+        assertGuidance(tls.getInputStream());
+        assertEquals(1, server.getActiveConnectionCount());
+        try (Socket edge = connectEdge(edgeAddress, "edge")) {
+          assertClosed(edge);
+        }
+        assertEquals(1, server.getActiveConnectionCount());
+      }
+    }
+    TestAsyncAssertions.assertEventually(
+        "the direct socket releases its canonical slot",
+        Duration.ofSeconds(5),
+        () -> server.getActiveConnectionCount() == 0);
+
+    try (Socket edge = connectEdge(edgeAddress, "edge")) {
+      assertGuidance(edge.getInputStream());
+      assertEquals(1, server.getActiveConnectionCount());
+      try (Socket same = connectEdge(sameAddress, "edge")) {
+        assertClosed(same);
+      }
+      assertEquals(1, server.getActiveConnectionCount());
+    }
+    TestAsyncAssertions.assertEventually(
+        "the edge socket releases its canonical slot",
+        Duration.ofSeconds(5),
+        () -> server.getActiveConnectionCount() == 0);
+    try (Socket same = connectEdge(sameAddress, "edge")) {
+      assertGuidance(same.getInputStream());
+    }
+    assertEquals(2.0, registry.get("tcpproxy.connections.limit.exceeded").counter().count());
+    assertEquals(0.0, proxyProtocolDiscards(registry));
+  }
+
+  /** Skip only the physical socket case on a machine without IPv6 loopback support. */
+  private static void requireIpv6Loopback() throws IOException {
+    var loopback = InetAddress.ofLiteral("::1");
+    assumeTrue(
+        NetworkInterface.getByInetAddress(loopback) != null,
+        "IPv6 loopback is not configured on this machine");
+    try (var probe = ServerSocketChannel.open(StandardProtocolFamily.INET6)) {
+      probe.bind(new InetSocketAddress(loopback, 0));
+    } catch (UnsupportedOperationException unavailable) {
+      assumeTrue(false, "IPv6 protocol family is unavailable: " + unavailable.getMessage());
+    } catch (SocketException unavailable) {
+      // This is the independent platform probe, not a connection to the server
+      // under test. Other socket or server failures must still fail the test.
+      String message = unavailable.getMessage();
+      if ("Protocol family unavailable".equals(message)
+          || "Address family not supported by protocol".equals(message)) {
+        assumeTrue(false, "IPv6 protocol family is unavailable: " + message);
+      }
+      throw unavailable;
+    }
+  }
+
+  @Test
+  void canonicalDirectAndEdgeAddressesMatchWithoutSockets() {
+    String ipv6 =
+        TelnetServer.extractIp(new InetSocketAddress(InetAddress.ofLiteral("2001:db8::7"), 0));
+    assertEquals(ipv6, TelnetServer.canonicalEdgeClientIp("2001:db8::7"));
+    assertEquals(ipv6, TelnetServer.canonicalEdgeClientIp("2001:db8:0:0:0:0:0:7"));
+    String ipv4 =
+        TelnetServer.extractIp(new InetSocketAddress(InetAddress.ofLiteral("127.0.0.1"), 0));
+    assertEquals(ipv4, TelnetServer.canonicalEdgeClientIp("127.0.0.1"));
+    assertEquals(ipv4, TelnetServer.canonicalEdgeClientIp("::ffff:7f00:1"));
+    assertEquals(ipv4, TelnetServer.canonicalEdgeClientIp("::ffff:127.0.0.1"));
+    assertThrows(
+        IllegalArgumentException.class, () -> TelnetServer.canonicalEdgeClientIp("not-a-literal"));
   }
 
   @ParameterizedTest

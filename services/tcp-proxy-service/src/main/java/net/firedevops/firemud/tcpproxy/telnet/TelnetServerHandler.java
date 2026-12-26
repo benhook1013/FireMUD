@@ -576,7 +576,7 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
 
   /** From its first command on, Game Session decides how long a client may stay signed out. */
   private void closeWithoutCommand() {
-    if (webSocket.get() != null || reconnecting) return;
+    if (closing || firstCommandFuture == null) return;
     try (CombinedLoggingContext ignored = openLoggingContext()) {
       failClose("idle_timeout", "Nothing was sent to the game; please reconnect");
     }
@@ -724,6 +724,12 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
         if (bufferOverflow) {
           handleBufferOverflow();
           return;
+        }
+        // Only a line accepted for forwarding ends this deadline, not a
+        // preconnected Gateway or the locally answered HELP command.
+        if (firstCommandFuture != null) {
+          firstCommandFuture.cancel(false);
+          firstCommandFuture = null;
         }
         updateBufferDepthGauge();
         drainBuffer();

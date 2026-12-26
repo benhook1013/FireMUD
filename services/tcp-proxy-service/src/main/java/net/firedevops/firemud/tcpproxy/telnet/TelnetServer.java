@@ -619,7 +619,18 @@ public final class TelnetServer {
         refuse(ctx, "no client address");
         return;
       }
-      clientIp = header.sourceAddress();
+      // Use the same literal representation as a directly accepted socket.
+      // This is not trusted until the edge certificate and TLS address agree.
+      try {
+        if (header.sourceAddress() == null) {
+          refuse(ctx, "no client address");
+          return;
+        }
+        clientIp = canonicalEdgeClientIp(header.sourceAddress());
+      } catch (IllegalArgumentException invalid) {
+        refuse(ctx, "invalid client address");
+        return;
+      }
       ctx.pipeline().addBefore(ctx.name(), null, edgeSslContext.newHandler(ctx.alloc()));
     }
 
@@ -891,7 +902,11 @@ public final class TelnetServer {
     }
   }
 
-  private String extractIp(InetSocketAddress remote) {
+  static String canonicalEdgeClientIp(String literal) {
+    return InetAddress.ofLiteral(literal).getHostAddress();
+  }
+
+  static String extractIp(InetSocketAddress remote) {
     if (remote == null) {
       return null;
     }

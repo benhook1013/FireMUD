@@ -2612,6 +2612,75 @@ class TelnetServerHandlerTest {
     assertThat(channel.outboundMessages().toString()).contains("DISCONNECT idle_timeout ");
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"", "HELP\r\n"})
+  void aPreconnectedGatewayDoesNotCountAsPlayerInput(String input) {
+    var gateway = new RecordingWebSocket();
+    var connected = new AtomicBoolean();
+    var handler =
+        newHandler(
+            new SimpleMeterRegistry(),
+            false,
+            (ip, id, instance, tenant, world, realm, pointer, opened) -> {
+              opened.onOpen(gateway);
+              connected.set(true);
+              return CompletableFuture.completedFuture(gateway);
+            });
+    EmbeddedChannel channel = new EmbeddedChannel(handler);
+    assertThat(connected.get()).isTrue();
+    channel.freezeTime();
+    channel.outboundMessages().clear();
+    channel.advanceTimeBy(1, TimeUnit.MINUTES);
+    if (!input.isEmpty()) channel.writeInbound(input);
+    channel.advanceTimeBy(1, TimeUnit.MINUTES);
+    channel.runScheduledPendingTasks();
+
+    assertThat(gateway.sentTexts).isEmpty();
+    assertThat(channel.isOpen()).isFalse();
+    assertThat(channel.outboundMessages().toString()).contains("DISCONNECT idle_timeout ");
+    channel.finishAndReleaseAll();
+  }
+
+  @Test
+  void aPendingDefaultGatewayConnectionDoesNotCountAsPlayerInput() {
+    var pending = new CompletableFuture<WebSocket>();
+    var listener = new AtomicReference<WebSocket.Listener>();
+    var handler =
+        newHandler(new SimpleMeterRegistry(), false, capturingConnector(listener, pending));
+    EmbeddedChannel channel = new EmbeddedChannel(handler);
+    channel.freezeTime();
+    assertThat(listener.get()).isNotNull(); // Default metadata started a connection.
+    channel.advanceTimeBy(TelnetServerHandler.FIRST_COMMAND_TIMEOUT.toMillis(), MILLISECONDS);
+    channel.runScheduledPendingTasks();
+
+    assertThat(channel.isOpen()).isFalse();
+    assertThat(pending.isCancelled()).isTrue();
+    assertThat(channel.outboundMessages().toString()).contains("DISCONNECT idle_timeout ");
+    channel.finishAndReleaseAll();
+  }
+
+  @Test
+  void aPreconnectedGatewayWithAcceptedPlayerInputDoesNotCloseAtFirstCommandDeadline() {
+    var gateway = new RecordingWebSocket();
+    var handler =
+        newHandler(
+            new SimpleMeterRegistry(),
+            false,
+            (ip, id, instance, tenant, world, realm, pointer, opened) -> {
+              opened.onOpen(gateway);
+              return CompletableFuture.completedFuture(gateway);
+            });
+    EmbeddedChannel channel = new EmbeddedChannel(handler);
+    channel.freezeTime();
+    channel.writeInbound("WORLDS\r\n");
+    assertThat(gateway.sentTexts).containsExactly("WORLDS\n");
+    channel.advanceTimeBy(TelnetServerHandler.FIRST_COMMAND_TIMEOUT.toMillis(), MILLISECONDS);
+    channel.runScheduledPendingTasks();
+
+    assertThat(channel.isOpen()).isTrue();
+    channel.finishAndReleaseAll();
+  }
+
   @Test
   void aClientThatSentACommandIsLeftToTheGame() {
     EmbeddedChannel channel = new EmbeddedChannel(undirectedHandler(new CompletableFuture<>()));

@@ -77,6 +77,17 @@ public final class BrowserPlayFixture {
             beans.getBeanProvider(OrdinaryGameplayAdmissionOwner.class));
   }
 
+  public CommandEnqueueResult worlds() {
+    return receiver
+        .receive(socket, new TextCommand(TextCommandType.WORLDS, List.of(), "WORLDS"))
+        .commandResult();
+  }
+
+  public CommandEnqueueResult realms(String selector) {
+    var command = new TextCommand(TextCommandType.REALMS, List.of(selector), "REALMS " + selector);
+    return receiver.receive(socket, command).commandResult();
+  }
+
   public CommandEnqueueResult play(String selector) {
     var command = new TextCommand(TextCommandType.PLAY, List.of(selector), "PLAY " + selector);
     return receiver.receive(socket, command).commandResult();

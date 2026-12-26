@@ -5,6 +5,7 @@ import java.util.Properties;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
@@ -90,18 +91,36 @@ final class CoordinationRedisGate implements DisposableBean {
   }
 
   private void confirm() {
-    var server = info(properties.getCoord());
+    confirm(this::info);
+  }
+
+  void confirm(Function<RedisProperties.Role, Properties> probe) {
+    var server = probe.apply(properties.getCoord());
+    requireNoEviction(server);
+    if (RedisRoleEndpoint.isConfigured(properties.getCache())
+        && !properties.isEphemeralTestSharedEndpoint()) {
+      var coordinationId = required(server, "run_id");
+      var cacheId = required(probe.apply(properties.getCache()), "run_id");
+      // A process restart between the two role samples can look like isolation.
+      // Re-read coordination before classifying equality or opening the client.
+      var confirmed = probe.apply(properties.getCoord());
+      if (!coordinationId.equals(required(confirmed, "run_id"))) {
+        throw new IllegalStateException("Coordination Redis changed during role confirmation");
+      }
+      requireNoEviction(confirmed);
+      if (coordinationId.equals(cacheId)) {
+        throw new UnsafeCoordinationRedisException(
+            "FIREMUD_REDIS_COORD_* and FIREMUD_REDIS_CACHE_* reach the same Redis process.");
+      }
+    }
+  }
+
+  private static void requireNoEviction(Properties server) {
     var policy = required(server, "maxmemory_policy");
     if (!"noeviction".equals(policy)) {
       throw new UnsafeCoordinationRedisException(
           "Coordination Redis may evict keys: its maxmemory-policy is %s, not noeviction."
               .formatted(policy));
-    }
-    if (RedisRoleEndpoint.isConfigured(properties.getCache())
-        && !properties.isEphemeralTestSharedEndpoint()
-        && required(server, "run_id").equals(required(info(properties.getCache()), "run_id"))) {
-      throw new UnsafeCoordinationRedisException(
-          "FIREMUD_REDIS_COORD_* and FIREMUD_REDIS_CACHE_* reach the same Redis process.");
     }
   }
 

@@ -452,11 +452,17 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
     assertThat(browser.play("1").errorCode()).isEqualTo("UNAVAILABLE");
     var frozen = joinJson();
 
+    assertThat(browser.worlds().errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
+    assertThat(browser.realms("1").errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
     // Both ordinals would select the same target, but they are different inputs.
     assertThat(browser.play("01").errorCode()).isEqualTo("INVALID_ARGUMENT");
     assertThat(browser.play("1").errorCode()).isEqualTo("UNAVAILABLE");
     clock.now = NOW.plusSeconds(60);
     assertThat(browser.play("1").accepted()).isFalse();
+    clock.now = NOW.plusSeconds(301);
+    var expired = browser.play("1");
+    assertThat(expired.accepted()).isFalse();
+    assertThat(expired.errorMessage()).contains("Reconnect").doesNotContain("WORLDS");
     assertThat(joinJson()).isEqualTo(frozen);
     assertThat(dsl.fetchCount(DSL.table(SCOPE))).isOne();
     verify(account).issueDirectTextConnectScope(any(), any());
@@ -484,6 +490,8 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
     assertThat(browser.play("1").errorCode()).isEqualTo("UNAVAILABLE");
     assertThat(loseReadback).isFalse();
     var frozen = joinJson();
+    assertThat(browser.worlds().errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
+    assertThat(browser.realms("1").errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
     if (!stillCurrent) realms();
 
     assertThat(browser.play("1").accepted()).isEqualTo(stillCurrent);
