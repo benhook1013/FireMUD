@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "first-walk"))
 
 import first_walk_backup as backups
 import first_walk_cluster as clusters
+import first_walk_coordination as coordination
 import first_walk_install as installer
 import first_walk_keys as keyring
 import first_walk_layout as layout
@@ -269,7 +270,7 @@ class BackupTest(unittest.TestCase):
         self.tool = SimpleNamespace(
             folder=self.folder, cluster=self.cluster, journal=journal, runner=None, out=lambda _line: None,
             stop_services=lambda: events.append("stop services"), start_services=lambda: events.append("start services"),
-            open_browser=lambda: None, ensure_registered=lambda: events.append("register"),
+            open_browser=lambda: None, require_whole_coordination=lambda: None, ensure_registered=lambda: events.append("register"),
             reregister=lambda: events.append("reregister"))
         for target, name, value in (
             (backups, "applied_migrations", lambda *_: ROWS), (backups, "image_migrations", lambda *_: self.packaged),
@@ -346,15 +347,28 @@ class BackupTest(unittest.TestCase):
             undo()
             self.assertEqual((self.events, self.data), ([], b"world"))
 
+    def lost(self):
+        raise coordination.CoordinationLost("lost")
+
+    def test_a_world_that_lost_data_is_no_ordinary_backup(self):
+        target = private_temporary(self) / "new"
+        self.tool.require_whole_coordination = self.lost
+        with self.assertRaises(coordination.CoordinationLost):
+            backups.backup(self.tool, target)
+        self.assertEqual((self.events, target.exists()), ([], False))
+
     def test_a_restore_can_save_the_present_world_first(self):
         old, present = private_temporary(self), private_temporary(self)
         backups.backup(self.tool, old)
         self.data, said = b"present", []
         self.tool.out = said.append
+        self.tool.require_whole_coordination = self.lost
+        self.events.clear()
         backups.restore(self.tool, old, keep=present)
         self.assertIn("old passwords", " ".join(said))
         self.assertIn("repeat every block and password change", said[-1])
         self.assertEqual(self.data, b"world")
+        self.assertNotIn("register", self.events)
         backups.restore(self.tool, present)
         self.assertEqual(self.data, b"present")
 
@@ -431,6 +445,16 @@ class BackupTest(unittest.TestCase):
 
 
 class CommandTest(unittest.TestCase):
+    def test_lost_data_has_an_exit_code_of_its_own(self):
+        def lost(_tool):
+            raise coordination.CoordinationLost("Coordination Redis has lost data")
+
+        folder = private_temporary(self)
+        with (patch.object(installer.FirstWalkInstall, "require_installed_checkout"),
+              patch.object(installer.FirstWalkInstall, "reregister", lost), redirect_stderr(io.StringIO()) as said):
+            self.assertEqual(installer.main(["reregister", "--folder", str(folder)]), 40)
+        self.assertIn("lost data", said.getvalue())
+
     def test_public_backup_and_restore_name_what_is_missing(self):
         folder = private_temporary(self)
         for command, option in (("public", "--origin"), ("backup", "--to"), ("restore", "--from")):

@@ -296,6 +296,7 @@ class KeysTest(unittest.TestCase):
         self.assertEqual(dry_run("HGETALL", ready, user="account_coord_app"), "OK")
         self.assertIn("no permissions", dry_run("HSET", ready, "state", "OPEN", user="account_coord_app"))
         self.assertEqual(dry_run("HSET", ready, "state", "OPEN", user="gateway_coord_app"), "OK")
+        self.assertEqual(dry_run("HGET", installed_issuer_partition_key(), "x", user="coord_ops_ro"), "OK")
         self.assertIn("no permissions", dry_run("GET", token, user="gateway_coord_app"))
         for command in (("DEL", token), ("DEL", "session:auth:tenant:1:" + "a" * 64),
                         ("SET", "session:auth:creation-admission:other", "x")):
@@ -1421,6 +1422,7 @@ class InstallOrderTest(unittest.TestCase):
                 "driver": "d", "materializer": "m", "workloads": {}}),
             (installer, "trust_config", lambda *_: {"kind": "ConfigMap", "metadata": {"name": "trust"}}),
             (coordination, "refresh", lambda *_: events.append("coordination") or {"bindingId": SHA, "fence": 1}),
+            (coordination, "require_whole", lambda *_: None),
             (manifests, "deployments", lambda _objects: {layout.GAME_SESSION: {}}),
             (installer, "SignerLifecycle", lambda *_a, **_k: SimpleNamespace(
                 establish=lambda: events.append("signer") or {"signer": "ACTIVE"})),
@@ -2256,6 +2258,61 @@ class CoordinationTest(unittest.TestCase):
         self.cluster.volumes["redis-coord"] = (str(uuid4()), str(uuid4()))
         with self.assertRaisesRegex(RuntimeError, "other volumes"):
             self.refresh()
+
+
+class WholeCoordinationTest(unittest.TestCase):
+    OLD, NOW, NEXT = A, B, C
+
+    def check(self, held, *known, **options):
+        """``known`` is what PostgreSQL says each time it is asked; the last answer stays."""
+        answers, asked = list(known), []
+
+        def execute(name, *command, body=None, **_):
+            asked.append((name, command[command.index("--user") + 1:], body))
+            return held + "\n"
+
+        cluster = SimpleNamespace(exec=execute, sql=lambda *_: answers.pop(0) if len(answers) > 1 else answers[0])
+        coordination.require_whole(cluster, shared_keys(), sleep=lambda _seconds: None, **options)
+        return asked
+
+    def test_redis_holds_the_revision_that_postgresql_confirmed_or_noted(self):
+        asked = self.check(self.NOW, self.NOW)
+        self.assertEqual(asked, [("redis-coord", ("coord_ops_ro", "HGET", installed_issuer_partition_key(),
+                                                  "!issuer-partition-mutation-revision/v1"),
+                                  shared_keys().password("coord/coord_ops_ro") + "\n")])
+        self.check(self.NOW, f"{self.NOW} {self.NEXT}")
+        self.check(self.NEXT, f"{self.NOW} {self.NEXT}")
+
+    def test_an_empty_or_older_store_is_lost(self):
+        for held, known in (("", self.NOW), (self.OLD, self.NOW), (self.OLD, f"{self.NOW} {self.NEXT}"),
+                            (self.NOW, self.OLD), (self.NOW, "")):
+            with self.subTest(held=held, known=known), self.assertRaisesRegex(coordination.CoordinationLost, "restore"):
+                self.check(held, known)
+
+    def test_a_change_during_the_check_is_looked_at_again(self):
+        self.assertEqual(len(self.check(self.NEXT, self.NOW, f"{self.NOW} {self.NEXT}", self.NEXT)), 2)
+        changing = (str(uuid4()) for _ in range(20))
+        with self.assertRaisesRegex(RuntimeError, "all the time") as failure:
+            self.check(self.NOW, *changing)
+        self.assertNotIsInstance(failure.exception, coordination.CoordinationLost)
+
+    def test_a_redis_that_does_not_answer_is_not_called_lost(self):
+        with self.assertRaisesRegex(RuntimeError, "can't be read") as failure:
+            self.check("LOADING Redis is loading the dataset in memory", self.NOW)
+        self.assertNotIsInstance(failure.exception, coordination.CoordinationLost)
+
+    def test_lost_data_closes_the_world_and_registers_nothing(self):
+        folder, calls = private_temporary(self), []
+        tool = installer.FirstWalkInstall(folder, SimpleNamespace())
+        tool.registration = SimpleNamespace(revoke_before_change=lambda: calls.append("revoke"))
+        with (patch.object(tool, "bind"), patch.object(tool, "refresh_coordination", lambda: self.fail("went on")),
+              patch.object(coordination, "require_whole", side_effect=coordination.CoordinationLost("lost")) as looked):
+            tool.require_whole_coordination()
+            looked.assert_not_called()
+            tool.journal.finish("issuer", {})
+            with self.assertRaises(coordination.CoordinationLost):
+                tool.ensure_registered()
+        self.assertEqual(calls, ["revoke"])
 
 
 class CharacterNamesTest(unittest.TestCase):
