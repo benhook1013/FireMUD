@@ -37,7 +37,7 @@ class WorldLookupPlansPostgresIntegrationTest {
   private static final JsonMapper JSON = JsonMapper.builder().build();
 
   @Test
-  void moveReadsBoundedRowsWithEmptyAndFreshStatistics() {
+  void lookAndMoveReadOnlyBoundedRowsWithEmptyAndFreshStatistics() {
     var source =
         new DriverManagerDataSource(
             POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
@@ -87,6 +87,22 @@ class WorldLookupPlansPostgresIntegrationTest {
     var tenant = player.get("tenant");
     var instance = player.get("inst");
     var region = player.get("region");
+    checkPlans(
+        sql,
+        worlds,
+        "LOOK",
+        RegionLookRoom.ROOM_QUERY,
+        1,
+        tenant,
+        instance,
+        player.get("ns"),
+        "SHARED",
+        player.get("actor"),
+        player.get("account"),
+        player.get("realm"),
+        region,
+        1L,
+        0L);
     for (int count : List.of(1, 100)) {
       String picks =
           sql.fetchSingle(
@@ -133,7 +149,9 @@ class WorldLookupPlansPostgresIntegrationTest {
       var root = JSON.readTree(sql.fetchSingle(explain).get(0, String.class)).get(0).get("Plan");
       assertThat(root.get("Actual Rows").asDouble()).as(label).isEqualTo(count);
       int expansions = checkScans(root, label);
-      assertThat(expansions).as(label + " pick expansions").isEqualTo(1);
+      assertThat(expansions)
+          .as(label + " pick expansions")
+          .isEqualTo(operation.equals("LOOK") ? 0 : 1);
     }
     sql.execute("DEALLOCATE lookup");
   }
@@ -141,7 +159,7 @@ class WorldLookupPlansPostgresIntegrationTest {
   private static int checkScans(JsonNode node, String label) {
     double loops = node.get("Actual Loops").asDouble();
     int expansions = 0;
-    // The sole table function in MOVE is jsonb_to_recordset.
+    // The sole table function in MOVE is jsonb_to_recordset. LOOK has none.
     if ("Function Scan".equals(node.get("Node Type").asString())) {
       assertThat(loops).as(label + " pick loops").isEqualTo(1);
       expansions++;

@@ -717,7 +717,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
     ReflectionTestUtils.setField(
         attempt,
         "prepared",
-        new OrdinaryGameplayAdmissionOwner.PreparedOriginal(decision, null, null, null));
+        new OrdinaryGameplayAdmissionOwner.PreparedOriginal(decision, null, null, 101, null));
     var selector = mock(Selector.class);
     var lineage =
         new OriginalNewLineage(
@@ -858,6 +858,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
                   .setCharacterUuid(character.toString())
                   .build(),
               mock(CanonicalGameplayRegionLeaseOwner.Installation.class),
+              101,
               () -> mock(TenantCapacityAdmission.Request.class));
         });
     var attempt = owner.begin(f.join);
@@ -936,7 +937,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
               (original, join, login, current) -> {
                 preparations.incrementAndGet();
                 return new OrdinaryGameplayAdmissionOwner.PreparedOriginal(
-                    decision, installation.worldRequest, installation, () -> capacity);
+                    decision, installation.worldRequest, installation, 101, () -> capacity);
               },
               f.bridge,
               f.leases,

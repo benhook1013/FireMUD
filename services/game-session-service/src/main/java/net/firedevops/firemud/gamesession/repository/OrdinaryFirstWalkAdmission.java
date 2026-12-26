@@ -13,16 +13,18 @@ import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitleme
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient;
 import net.firedevops.firemud.gamesession.client.CanonicalPreseededActorRuntimeReferenceClient;
+import net.firedevops.firemud.gamesession.region.RegionRoster;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionBindingBridgeRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRosterSelectionService;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
 import net.firedevops.firemud.gamesession.service.CanonicalPublishedPlayerRouteReadService;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import org.jooq.DSLContext;
 
 /**
  * Composes ordinary PLAY for the launched {@code playable-dev} world from its real owners. One
- * instance serves the process: its region custody holds the only grant of every region here.
+ * instance serves the process: its region custody shares the scheduler's live grant.
  */
 final class OrdinaryFirstWalkAdmission implements AutoCloseable {
   static final String NAMESPACE = "playable-dev";
@@ -59,6 +61,8 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
       DSLContext dsl,
       RedisURI coordinationUri,
       RuntimeIdentity runtime,
+      RegionalLeaseOwner scheduler,
+      RegionRoster roster,
       Duration regionLeaseTtl,
       AccountSources account,
       WorldSources world,
@@ -72,18 +76,19 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
     var tags = new CanonicalGameplayTenantGameplayTagRepository(dsl, namespace, 1);
     var regionLeases =
         CanonicalGameplayRegionLeaseOwnerFactory.compose(
-            dsl,
-            redis,
-            coordinationUri,
-            RedisScriptCatalog.fromContributions(
-                List.of(
-                    new CanonicalGameplayRegionLeaseRedisScriptContribution(),
-                    new CanonicalGameplayRegionBindingBridgeRedisScriptContribution())),
-            registration.incarnations(),
-            world.regions(),
-            runtime,
-            regionLeaseTtl,
-            clock);
+                dsl,
+                redis,
+                coordinationUri,
+                RedisScriptCatalog.fromContributions(
+                    List.of(
+                        new CanonicalGameplayRegionLeaseRedisScriptContribution(),
+                        new CanonicalGameplayRegionBindingBridgeRedisScriptContribution())),
+                registration.incarnations(),
+                world.regions(),
+                runtime,
+                regionLeaseTtl,
+                clock)
+            .scheduledBy(scheduler);
     var bridge = new CanonicalGameplayRegionBindingBridgeOwner(regionLeases, world.actors(), null);
     var players =
         new OrdinaryDevCurrentJoinAccountOwner(
@@ -128,9 +133,17 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
                 dsl, redis, tags, namespace, clock),
             clock,
             SESSION_MILLIS,
-            // No region runs commands yet, so an admitted player needs nothing more from its
-            // region.
-            (installation, target) -> {});
+            (installation, target) -> {
+              custody.admitted(installation);
+              var source = installation.source;
+              roster.assigned(
+                  CommandRegion.newBuilder()
+                      .setTenantId(source.tenantId().toString())
+                      .setGameInstanceId(source.gameInstanceId().toString())
+                      .setRegionId(source.regionId().toString())
+                      .build(),
+                  installation.status.regionEpoch());
+            });
   }
 
   /**

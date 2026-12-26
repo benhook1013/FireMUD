@@ -18,6 +18,12 @@ Entity captures one immutable response per read-request UUID in its own transact
 
 Malformed input uses `INVALID_ARGUMENT`; catalog drift, missing or contradictory retained evidence uses bounded `FAILED_PRECONDITION`; transient storage/dependency failure uses `UNAVAILABLE`; serialization/deadlock SQL conflicts use `ABORTED`; unexpected storage/programming failures use `INTERNAL`. Descriptions omit private SQL/upstream details and no failure emits a partial response or response-level error. Conditional and `UNRESOLVED` catalog entries can be reported as exact facts, but remain blocking initialization consequences, never successful row classifications or permission to discard state.
 
+## Regional LOOK
+
+The private first-walk listener accepts only Game Logic's `ReadLookEntities` on port 17632 over mutual TLS.
+
+Game Logic's `ReadLookEntities` reads the current ordinary player's assignment, runtime projection, character and possible ground sources in one statement. This first walk serves only a current, owner-resolved, unquarantined player on proven empty ground. Any item source in the instance prevents an empty result. The projection identity, generation and fence supply Entity's component version. Until Entity has regional mutations, it can prove only a [work span](../../system-architecture-ticks.md#look-and-contract-checks) with last work tick `-1`. A later last work tick requires a stored applied watermark and the read fails closed without one.
+
 ## Ordinary Account ownership
 
 Ordinary character request/response Account identities use canonical lowercase non-nil Account UUIDs under [ADR 0020](../../decisions/adr-0020-scoped-domain-and-operational-identifiers.md) and the [Account identity contract](../account-service/api-contracts.md#account-uuid-response-and-rest-selector-identity). Entity persists this owner in the existing `characters.account_uuid` column. Numeric `characters.account_id` is retained source-row evidence only, never a public selector or response identity; numeric wire fallback and inferred UUID mappings are not supported.

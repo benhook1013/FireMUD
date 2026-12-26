@@ -446,6 +446,14 @@ class AuthenticatedDirectTextCommandReceiverTest {
         .isEqualTo("Run JOIN <world> before PLAY <world>");
     verify(connection).withLogin(any());
     verify(connection).endCommand();
+    for (var input :
+        List.of(
+            new TextCommand(TextCommandType.LOOK, List.of(), "LOOK"),
+            new TextCommand(TextCommandType.MOVE, List.of("north"), "MOVE north"))) {
+      var refusal = receiver.receive(socket, input).commandResult();
+      assertThat(refusal.errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
+      assertThat(refusal.errorMessage()).isEqualTo("Complete PLAY before " + input.type().name());
+    }
     verifyNoInteractions(ordinary);
   }
 
@@ -509,7 +517,11 @@ class AuthenticatedDirectTextCommandReceiverTest {
             })
         .when(connection)
         .serve(admitted);
-    when(ordinary.begin(currentJoin)).thenReturn(attempt);
+    var interrupted = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    when(ordinary.begin(currentJoin)).thenReturn(interrupted, attempt);
+    when(ordinary.admit(eq(interrupted), eq(currentJoin), eq(login), any()))
+        .thenThrow(OrdinaryGameplayAdmissionOwner.RegionStartingException.class);
+    when(ordinary.mayReplaceExpiredLocalAttempt(interrupted)).thenReturn(false, true);
     when(ordinary.admit(eq(attempt), eq(currentJoin), eq(login), any()))
         .thenAnswer(invocation -> {
           assertThat(invocation.<BooleanSupplier>getArgument(3).getAsBoolean()).isTrue();
@@ -544,13 +556,23 @@ class AuthenticatedDirectTextCommandReceiverTest {
     assertThat(connection.joinedOrdinary.scope()).isSameAs(scope);
     assertThat(connection.joinedOrdinary.joinRequestId()).isEqualTo(joinId);
     var command = new TextCommand(TextCommandType.PLAY, List.of("demo"), "PLAY demo");
+    // An unavailable scheduler leaves one attempt. Reuse it until the durable settlement
+    // excludes FINAL. The next PLAY on this same live JOIN may then start a fresh one.
+    for (int i = 0; i < 2; i++) {
+      var waiting = receiver.receive(socket, command).commandResult();
+      assertThat(waiting.errorCode()).isEqualTo("UNAVAILABLE");
+      assertThat(waiting.errorMessage()).contains("Try PLAY again");
+      assertThat(connection.ordinaryAttempt).isSameAs(interrupted);
+      assertThat(connection.admittedOrdinary).isNull();
+    }
+    verify(ordinary).begin(currentJoin);
     var first = receiver.receive(socket, command);
 
     assertThat(first.commandResult().accepted()).isTrue();
     assertThat(connection.ordinaryAttempt).isSameAs(attempt);
     assertThat(connection.admittedOrdinary).isSameAs(admitted);
     assertThat(connection.ordinaryPlaySelector).isEqualTo("demo");
-    verify(ordinary).begin(currentJoin);
+    verify(ordinary, times(2)).begin(currentJoin);
     verify(ordinary).admit(eq(attempt), eq(currentJoin), eq(login), any());
     verify(ordinary, never()).requireAdmitted(any(), any(), any(), any(), any());
 
@@ -566,12 +588,15 @@ class AuthenticatedDirectTextCommandReceiverTest {
     assertThat(connection.ordinaryAttempt).isSameAs(attempt);
     assertThat(connection.admittedOrdinary).isSameAs(admitted);
     verify(ordinary).requireAdmitted(eq(admitted), eq(scope), eq(joinId), eq(login), any());
-    verify(ordinary).begin(currentJoin);
+    verify(ordinary, times(2)).begin(currentJoin);
     verify(ordinary).admit(eq(attempt), eq(currentJoin), eq(login), any());
-    verify(ordinary, never()).recoverAdmitted(any(), any(), any(), any(), any());
-    verify(selections, times(2)).resolve(menu, "demo");
+    verify(ordinary, times(2)).admit(eq(interrupted), eq(currentJoin), eq(login), any());
+    verify(ordinary, times(2)).mayReplaceExpiredLocalAttempt(interrupted);
+    verify(ordinary, times(2))
+        .recoverAdmitted(eq(interrupted), eq(scope), eq(joinId), eq(login), any());
+    verify(selections, times(4)).resolve(menu, "demo");
     verify(lobby).join(original, login, connection, scopeId);
-    verify(lobby)
+    verify(lobby, times(3))
         .withCurrentCompletedJoin(
             eq(original), eq(login), eq(connection), eq(scopeId), eq(joinId), any());
     verifyNoMoreInteractions(ordinary, lobby, selections);

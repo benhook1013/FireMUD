@@ -13,12 +13,15 @@ import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.common.security.GatewayConnectContextKeys;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.GatewayVerificationKeySource;
+import net.firedevops.firemud.gamesession.region.RegionScheduler;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
+import net.firedevops.firemud.gamesession.repository.RegionalPlay;
 import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextService;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupSweep;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
+import net.firedevops.firemud.gamesession.service.impl.TickScheduler;
 import net.firedevops.firemud.test.FiremudAuthTestProperties;
 import net.firedevops.firemud.test.FirstWalkTestInstall;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
@@ -144,12 +147,15 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
 
     @Test
     void composesOneOwnerForEachStepAndAccountsThreeReads() {
+      assertThat(context.getBeansOfType(TickScheduler.class)).isEmpty();
       for (var owner :
           new Class<?>[] {
             InitialGameplayLoginOwner.class,
             InitialGameplayLoginCleanupSweep.class,
             DirectTextAuthenticatedLobbyOwner.class,
             OrdinaryGameplayAdmissionOwner.class,
+            RegionScheduler.class,
+            RegionalPlay.class,
             AdmittedGameplayTeardown.class
           }) {
         assertThat(context.getBeanNamesForType(owner)).as(owner.getSimpleName()).hasSize(1);

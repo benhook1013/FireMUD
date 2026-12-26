@@ -14,9 +14,23 @@ final class SteadyLoad {
 
   private SteadyLoad() {}
 
+  enum Arrival {
+    SPREAD,
+    TOGETHER;
+
+    long offset(int player, int players) {
+      return this == SPREAD ? player * SECOND / players : 0;
+    }
+  }
+
   private record Reply(Command command, boolean accepted, long due, long completed) {}
 
   static Result run(CommandDriver driver, CommandScenario scenario, int seconds) throws Exception {
+    return run(driver, scenario, seconds, Arrival.SPREAD);
+  }
+
+  static Result run(CommandDriver driver, CommandScenario scenario, int seconds, Arrival arrival)
+      throws Exception {
     int players = scenario.players();
     if (players < 1 || scenario.worlds() < 1 || seconds < 1) {
       throw new IllegalArgumentException("Steady load needs positive players, worlds and seconds");
@@ -25,6 +39,8 @@ final class SteadyLoad {
     scenario.enter(driver);
     var before = driver.counts();
     List<Long> delays = new ArrayList<>();
+    List<Long> lookDelays = new ArrayList<>();
+    List<Long> moveDelays = new ArrayList<>();
     List<Integer> waiting = new ArrayList<>();
     int sent = 0;
     int looks = 0;
@@ -39,7 +55,7 @@ final class SteadyLoad {
         while (waiting.size() < seconds) {
           int second = sent / players;
           int player = sent % players;
-          long due = start + second * SECOND + player * SECOND / players;
+          long due = start + second * SECOND + arrival.offset(player, players);
           long stall = lastAnswer + CommandScenario.NO_PROGRESS.toNanos();
           long now = System.nanoTime();
           long remaining = Math.min(due - now, stall - now);
@@ -51,7 +67,9 @@ final class SteadyLoad {
               continue; // A reply after cutoff was still outstanding during the measurement.
             }
             if (reply.accepted()) {
-              delays.add(reply.completed() - reply.due());
+              long elapsed = reply.completed() - reply.due();
+              delays.add(elapsed);
+              (reply.command() == Command.LOOK ? lookDelays : moveDelays).add(elapsed);
               lastAnswer = Math.max(lastAnswer, reply.completed());
               if (reply.command() == Command.LOOK) {
                 views++;
@@ -85,6 +103,8 @@ final class SteadyLoad {
             looks,
             views,
             List.copyOf(waiting),
+            p99(lookDelays),
+            p99(moveDelays),
             new CommandScenario.Result(
                 jammed,
                 refused,
@@ -98,6 +118,13 @@ final class SteadyLoad {
     }
   }
 
+  static String p99(List<Long> values) {
+    if (values.isEmpty()) return "n/a";
+    var sorted = values.stream().sorted().toList();
+    return String.format(
+        Locale.ROOT, "%.2fms", sorted.get((sorted.size() * 99 + 99) / 100 - 1) / 1e6);
+  }
+
   private static Command command(int player, int second) {
     if ((player + second) % 2 == 0) {
       return Command.LOOK;
@@ -106,7 +133,13 @@ final class SteadyLoad {
   }
 
   record Result(
-      int sent, int looks, int views, List<Integer> waiting, CommandScenario.Result stats) {
+      int sent,
+      int looks,
+      int views,
+      List<Integer> waiting,
+      String lookP99,
+      String moveP99,
+      CommandScenario.Result stats) {
     String growth() {
       if (waiting.size() < 2) {
         return "unknown";
@@ -119,7 +152,7 @@ final class SteadyLoad {
       return String.format(
           Locale.ROOT,
           "%s sent=%d (LOOK=%d MOVE=%d) answered=%d (LOOK=%d MOVE=%d) refused=%d waiting=%d "
-              + "due-to-answer p50=%s p95=%s p99=%s moves/s=%.2f waiting-by-second=%s growing=%s%s",
+              + "due-to-answer p50=%s p95=%s p99=%s LOOK-p99=%s MOVE-p99=%s moves/s=%.2f waiting-by-second=%s growing=%s%s",
           stats.jammed() ? "JAMMED" : "finished",
           sent,
           looks,
@@ -132,6 +165,8 @@ final class SteadyLoad {
           stats.percentile(50),
           stats.percentile(95),
           stats.percentile(99),
+          lookP99,
+          moveP99,
           (answered - views) * 1e9 / stats.elapsed(),
           waiting,
           growth(),

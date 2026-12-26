@@ -2,7 +2,12 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import com.google.protobuf.Empty;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
@@ -13,6 +18,7 @@ import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.protocol.CommandKeyword;
 import io.lettuce.core.protocol.CommandType;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -22,8 +28,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
@@ -31,11 +39,23 @@ import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
+import net.firedevops.firemud.gamesession.region.RegionCalls;
+import net.firedevops.firemud.gamesession.region.RegionCommands;
+import net.firedevops.firemud.gamesession.region.RegionScheduler;
+import net.firedevops.firemud.gamesession.region.RegionSessions;
+import net.firedevops.firemud.gamesession.region.RegionSettings;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.test.TestContainerImages;
+import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.testcontainers.containers.GenericContainer;
@@ -52,6 +72,298 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
   @Container
   private static final GenericContainer<?> REDIS =
       new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(PORT);
+
+  @Test
+  void schedulerTakesTheLiveGrantOnceAndOldRenewalCannotMoveItsExpiry() throws Exception {
+    try (var redis = RedisFixture.open()) {
+      var config = new RedisStandaloneConfiguration(REDIS.getHost(), REDIS.getMappedPort(PORT));
+      config.setUsername(PRINCIPAL);
+      config.setPassword(PASSWORD);
+      var factory = new LettuceConnectionFactory(config);
+      factory.afterPropertiesSet();
+      var recovery = org.mockito.Mockito.mock(RegionCommands.Recovery.class);
+      try (var scheduler = new RegionalLeaseOwner(new StringRedisTemplate(factory), recovery)) {
+        var play =
+            new CanonicalGameplayRegionLeaseRedisOwner(
+                redis.ownerClient(), RedisFixture.redisUri(PRINCIPAL, PASSWORD), redis.catalog());
+        var source = source(GAME_INSTANCE_ID_A);
+        var region =
+            CommandRegion.newBuilder()
+                .setTenantId(TENANT_ID.toString())
+                .setGameInstanceId(GAME_INSTANCE_ID_A.toString())
+                .setRegionId(OPERATIONAL_REGION_ID.toString())
+                .build();
+        var requests = new java.util.HashMap<CommandRegion, Long>();
+        scheduler.onTransferRequest(requests::put);
+        scheduler.requestTransfer(source, 7);
+        assertThat(requests).containsExactly(java.util.Map.entry(region, 7L));
+        assertThat(scheduler.forTransfer(source, 7, identity("play"))).isEmpty();
+        assertThat(redis.admin().dbsize()).isZero();
+        seedMeta(redis.admin(), source);
+        var original = play.acquire(source, 7, Duration.ofSeconds(30), identity("play"));
+        var key = ascii(original.key());
+        assertThat(scheduler.acquire(region, 7, 30000)).isEmpty();
+
+        // Stop just after the renewal enters the grant's critical section.
+        assertThat((boolean) ReflectionTestUtils.invokeMethod(original, "beginRenewal")).isTrue();
+        try {
+          assertThatThrownBy(() -> original.handoffTo(scheduler))
+              .isInstanceOf(IllegalStateException.class);
+        } finally {
+          ReflectionTestUtils.invokeMethod(original, "endRenewal");
+        }
+        original.handoffTo(scheduler);
+        var taken = scheduler.acquire(region, 7, 30000).orElseThrow();
+        assertThat(taken.correlation()).isEqualTo(original.tokenCorrelation());
+        assertThat(taken.current()).isTrue();
+        var owner =
+            RegionOwner.newBuilder()
+                .setRegion(region)
+                .setRegionEpoch(7)
+                .setExecutorFence("first")
+                .setOwnerCount(1)
+                .build();
+        taken.activated(owner);
+        assertThat(scheduler.isActive(original)).isFalse();
+        org.mockito.Mockito.when(recovery.active(owner, taken.correlation(), "play"))
+            .thenReturn(true);
+        assertThat(scheduler.isActive(original)).isTrue();
+        assertThat(scheduler.forTransfer(source, 7, identity("play"))).isEmpty();
+        original.handoffTo(scheduler);
+        assertThat(scheduler.acquire(region, 7, 30000)).isEmpty();
+        long expiry = redis.admin().pexpiretime(key);
+        assertThatThrownBy(() -> play.renew(original, Duration.ofMinutes(1)))
+            .isInstanceOf(IllegalStateException.class);
+        // Bounded admissions can still revalidate but cannot extend the lease.
+        play.forHandoffDeadline(Clock.systemUTC(), System.currentTimeMillis() + 5000)
+            .renew(original, Duration.ofMinutes(1));
+        assertThat(redis.admin().pexpiretime(key)).isEqualTo(expiry);
+        redis.admin().flushdb();
+        assertThat(scheduler.isActive(original)).isFalse();
+        taken.retire();
+        // A restart with only PostgreSQL progress must not require or rebuild old tick metadata.
+        var first = CompletableFuture.supplyAsync(() -> scheduler.acquire(region, 7, 30000));
+        var second = CompletableFuture.supplyAsync(() -> scheduler.acquire(region, 7, 30000));
+        var winners =
+            java.util.stream.Stream.of(
+                    first.get(5, TimeUnit.SECONDS), second.get(5, TimeUnit.SECONDS))
+                .flatMap(java.util.Optional::stream)
+                .toList();
+        assertThat(winners).hasSize(1);
+        var next = winners.getFirst();
+        assertThat(next.correlation()).isNotEqualTo(taken.correlation());
+        assertThat(taken.renew()).isFalse();
+        assertThat(next.current()).isTrue();
+        assertThat(next.renew()).isTrue();
+        var server = identity("successor");
+        assertThat(scheduler.forTransfer(source, 7, server)).isEmpty();
+        var successor = owner.toBuilder().setExecutorFence("fresh").setOwnerCount(2).build();
+        next.activated(successor);
+        assertThat(scheduler.forTransfer(source, 7, server)).isEmpty();
+        org.mockito.Mockito.when(recovery.active(successor, next.correlation(), "successor"))
+            .thenReturn(true);
+        assertThat(scheduler.forTransfer(source, 7, identity("other"))).isEmpty();
+        assertThat(scheduler.forTransfer(source, 8, server)).isEmpty();
+        assertThat(scheduler.forTransfer(source(GAME_INSTANCE_ID_B), 7, server)).isEmpty();
+        assertThat(scheduler.isActive(original)).isFalse();
+        var loan = scheduler.forTransfer(source, 7, server).orElseThrow();
+        assertThat(loan.tokenCorrelation()).isEqualTo(next.correlation());
+        assertThat(scheduler.isActive(loan)).isTrue();
+        assertThat(redis.admin().dbsize()).isOne();
+        assertThatThrownBy(() -> play.requireCurrent(loan))
+            .isInstanceOf(IllegalStateException.class);
+        seedMeta(redis.admin(), source);
+        play.requireCurrent(loan);
+        assertThatThrownBy(() -> play.renew(loan, Duration.ofMinutes(1)))
+            .isInstanceOf(IllegalStateException.class);
+        redis.admin().pexpire(key, 10000);
+        play.forHandoffDeadline(Clock.systemUTC(), System.currentTimeMillis() + 5000)
+            .renewForTransfer(loan, Duration.ofSeconds(3));
+        assertThat(redis.admin().pttl(key)).isGreaterThan(20000L);
+        next.retire();
+        assertThat(scheduler.forTransfer(source, 7, server)).isEmpty();
+        assertThat(scheduler.isActive(loan)).isFalse();
+        assertThatThrownBy(() ->
+                play.forHandoffDeadline(Clock.systemUTC(), System.currentTimeMillis() + 5000)
+                    .renewForTransfer(loan, Duration.ofSeconds(30)))
+            .isInstanceOf(IllegalStateException.class);
+      } finally {
+        factory.destroy();
+      }
+    }
+  }
+
+  @Test
+  void closingSpringContextReleasesBeforeRedisStopsAndRestartCanImmediatelyAcquire()
+      throws Exception {
+    try (var redis = RedisFixture.open()) {
+      var config = new RedisStandaloneConfiguration(REDIS.getHost(), REDIS.getMappedPort(PORT));
+      config.setUsername(PRINCIPAL);
+      config.setPassword(PASSWORD);
+      var region =
+          CommandRegion.newBuilder()
+              .setTenantId(TENANT_ID.toString())
+              .setGameInstanceId(GAME_INSTANCE_ID_A.toString())
+              .setRegionId(OPERATIONAL_REGION_ID.toString())
+              .build();
+      var key =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.lease(
+                  TENANT_ID, GAME_INSTANCE_ID_A, OPERATIONAL_REGION_ID));
+      var commands = mock(RegionCommands.class);
+      var recovery = mock(RegionCommands.Recovery.class);
+      var calls = mock(RegionCalls.class);
+      when(recovery.targets())
+          .thenReturn(List.of(new RegionCommands.Target(region, 7, Optional.empty(), 250)));
+      when(recovery.install(any(), any(), anyString()))
+          .thenReturn(new RegionCommands.Installed(-1, Optional.empty()));
+      when(calls.settle(any(), any()))
+          .thenReturn(
+              SettleRegionResponse.newBuilder()
+                  .setInstalledWithoutMoves(Empty.getDefaultInstance())
+                  .build());
+      when(recovery.activate(any(), any())).thenReturn(true);
+      var settings = new RegionSettings(250, 80, 60000, 4, 1, 2, 2, 3, 256, 64, 4);
+      for (int start = 0; start < 2; start++) {
+        var active = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(
+                i -> {
+                  active.countDown();
+                  return java.util.Map.of();
+                })
+            .when(commands)
+            .pickOrAdvance(any(), any());
+        var factory = new LettuceConnectionFactory(config);
+        try (var context = new GenericApplicationContext()) {
+          context.registerBean(LettuceConnectionFactory.class, () -> factory);
+          context.registerBean(
+              RegionalLeaseOwner.class,
+              () -> {
+                try {
+                  var client =
+                      new StringRedisTemplate(context.getBean(LettuceConnectionFactory.class));
+                  return new RegionalLeaseOwner(client, recovery);
+                } catch (IOException failure) {
+                  throw new UncheckedIOException(failure);
+                }
+              },
+              definition -> definition.setDestroyMethodName("close"));
+          context.registerBean(
+              RegionScheduler.class,
+              () ->
+                  new RegionScheduler(
+                      commands,
+                      recovery,
+                      context.getBean(RegionalLeaseOwner.class),
+                      mock(RegionSessions.class),
+                      calls,
+                      settings),
+              definition -> definition.setDestroyMethodName("close"));
+          context.refresh();
+          assertThat(active.await(5, TimeUnit.SECONDS)).isTrue();
+          assertThat(redis.admin().pttl(key)).isGreaterThan(30000);
+        }
+        assertThat(factory.isRunning()).isFalse();
+        assertThat(redis.admin().get(key)).isNull();
+      }
+    }
+  }
+
+  @Test
+  void releaseDrainsOnCloseAndCannotRemoveASuccessor() throws Exception {
+    try (var redis = RedisFixture.open()) {
+      var config = new RedisStandaloneConfiguration(REDIS.getHost(), REDIS.getMappedPort(PORT));
+      config.setUsername(PRINCIPAL);
+      config.setPassword(PASSWORD);
+      var factory = new LettuceConnectionFactory(config);
+      factory.afterPropertiesSet();
+      var recovery = org.mockito.Mockito.mock(RegionCommands.Recovery.class);
+      var key =
+          ascii(
+              CanonicalGameplayRegionRedisKeys.lease(
+                  TENANT_ID, GAME_INSTANCE_ID_A, OPERATIONAL_REGION_ID));
+      var region =
+          CommandRegion.newBuilder()
+              .setTenantId(TENANT_ID.toString())
+              .setGameInstanceId(GAME_INSTANCE_ID_A.toString())
+              .setRegionId(OPERATIONAL_REGION_ID.toString())
+              .build();
+      try {
+        var template = new StringRedisTemplate(factory);
+        try (var scheduler = new RegionalLeaseOwner(template, recovery)) {
+          var grant = scheduler.acquire(region, 7, 60000).orElseThrow();
+          assertThat(grant.expired()).isFalse();
+          assertThat(grant.renew()).isTrue();
+          long checked = principalChecks(redis.admin());
+          assertThat(checked).isPositive();
+          assertThat(grant.current()).isTrue();
+          assertThat(grant.renew()).isTrue();
+          assertThat(principalChecks(redis.admin())).isEqualTo(checked);
+          factory.resetConnection();
+          assertThat(grant.current()).isTrue();
+          assertThat(principalChecks(redis.admin())).isEqualTo(checked + 1);
+          // Simulate a lost socket without deleting the lease. The same grant can resume.
+          factory.stop();
+          assertThatThrownBy(grant::renew).isInstanceOf(IllegalStateException.class);
+          assertThat(grant.expired()).isFalse();
+          factory.start();
+          assertThat(grant.renew()).isTrue();
+          grant.retire();
+          assertThat(grant.expired()).isTrue();
+        }
+        assertThat(redis.admin().get(key)).isNull();
+        byte[] successor = ascii(UUID.randomUUID().toString());
+        try (var scheduler = new RegionalLeaseOwner(template, recovery)) {
+          scheduler.acquire(region, 7, 60000).orElseThrow();
+          redis.admin().psetex(key, 60000, successor);
+          // Close while the old grant is still settling. Its release must compare the token.
+        }
+        assertThat(redis.admin().get(key)).isEqualTo(successor);
+      } finally {
+        factory.destroy();
+      }
+    }
+  }
+
+  private static long principalChecks(RedisCommands<byte[], byte[]> admin) {
+    String prefix = "cmdstat_acl|whoami:calls=";
+    return admin
+        .info("commandstats")
+        .lines()
+        .filter(line -> line.startsWith(prefix))
+        .mapToLong(line -> Long.parseLong(line.substring(prefix.length(), line.indexOf(','))))
+        .findFirst()
+        .orElse(0);
+  }
+
+  @Test
+  void interruptionAfterRelinquishingLeavesNoRenewerUntilExpiry() throws Exception {
+    try (var redis = RedisFixture.open()) {
+      var play =
+          new CanonicalGameplayRegionLeaseRedisOwner(
+              redis.ownerClient(), RedisFixture.redisUri(PRINCIPAL, PASSWORD), redis.catalog());
+      var source = source(GAME_INSTANCE_ID_A);
+      seedMeta(redis.admin(), source);
+      var grant = play.acquire(source, 7, Duration.ofSeconds(30), identity("play"));
+      long expiry = redis.admin().pexpiretime(ascii(grant.key()));
+      // Simulate failure at the receiver before publishing the retained grant.
+      var factory = new LettuceConnectionFactory(REDIS.getHost(), REDIS.getMappedPort(PORT));
+      factory.afterPropertiesSet();
+      try (var receiver =
+          new RegionalLeaseOwner(
+              new StringRedisTemplate(factory),
+              org.mockito.Mockito.mock(RegionCommands.Recovery.class))) {
+        factory.stop();
+        assertThatThrownBy(() -> grant.handoffTo(receiver))
+            .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> play.renew(grant, Duration.ofMinutes(1)))
+            .isInstanceOf(IllegalStateException.class);
+        assertThat(redis.admin().pexpiretime(ascii(grant.key()))).isEqualTo(expiry);
+      } finally {
+        factory.destroy();
+      }
+    }
+  }
 
   @Test
   void physicalImageRetainsAbsoluteExpiryRatherThanOnlyItsPresence() {

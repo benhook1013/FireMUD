@@ -30,6 +30,12 @@ The current legacy generation-rule DTO requires an explicit positive `versionId`
 
 Canonical source intake and Version association revalidate the fixed Game Session URI, leaf and retained evidence before owner access. Authenticated remote reads precede the World owner transaction; the explicit canonical preparation operation retains independently allocated private keys and committed readback. The registered `PrepareWorldInstance` RPC dispatches this operation only with canonical fixture mode enabled; ordinary preparation and the historical bootstrap remain separate. The explicit default-off fixture owner supports canonical activation and exact ACTIVE replay of the retained fixture binding. This does not enable Human activation, player placement or protected PLAY. A separate protected Human initial-admission hold source now supports manual acquire/read and exact terminal finalization, but remains unregistered and does not enable a default runtime path. The [storage contract](./runtime-and-data.md#fixed-fixture-preparing-owner) owns persistence; [the World tracker](../../../project-management/implementation-tracking/world-runtime-and-movement.md#canonical-human-initial-admission-hold-source) distinguishes focused composition proof from current qualification.
 
+## Regional LOOK
+
+World registers `ReadLookRoom` alongside `ReadMoveRoutes` on the private first-walk listener at port 17614. Game Logic can call these reads. Only Game Session can apply or settle move batches on that listener.
+
+World answers Game Logic's `ReadLookRoom` from one statement snapshot. It matches the player, active world and lifecycle, room topology, operational region and installed region epoch. The regional batch watermark must cover the last World work tick in the [requested span](../../system-architecture-ticks.md#look-and-contract-checks). A stale room hint returns only the current room ID. Otherwise the response includes the localized room, exits in stored order, and a component version based on lifecycle, room, location version and applied tick. This presentation read takes no player or region write lock.
+
 ## gRPC APIs
 
 - `GetRoom` – retrieves room data including exits and environmental effects through `RoomInstanceRef`.
