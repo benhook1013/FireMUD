@@ -367,12 +367,14 @@ final class RegionBatch {
     for (var row :
         tx.fetch(
             """
-            with steps as (select * from jsonb_to_recordset(?::jsonb) as s(namespace_id uuid,actor_id uuid,
+            -- Join on the world's columns. As constants they invite a scan of the whole world.
+            with steps as materialized (select ?::uuid as tenant_id,?::uuid as game_instance_id,s.*
+              from jsonb_to_recordset(?::jsonb) as s(namespace_id uuid,actor_id uuid,
                 broken bigint,next_tick bigint)), changed as (
               update gs_command_actor a set broken_path=greatest(a.broken_path,s.broken),
                 last_step_tick=case when s.broken=0 then ? else a.last_step_tick end
               from steps s where (a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id)
-                 =(?::uuid,?::uuid,s.namespace_id,s.actor_id)
+                 =(s.tenant_id,s.game_instance_id,s.namespace_id,s.actor_id)
               returning a.tenant_id,a.game_instance_id,a.namespace_id,a.actor_id,s.broken,s.next_tick
             ), paced as (
               update gs_region_command c set first_tick=greatest(c.due_tick_id,a.next_tick),
@@ -384,10 +386,10 @@ final class RegionBatch {
             select c.*,a.broken from gs_region_command c join changed a using(tenant_id,game_instance_id,namespace_id,actor_id)
               where c.state='WAITING' and c.depends_on_place and c.path_number<=a.broken
             """,
-            json(steps),
-            tick,
             scope.getTenantId(),
-            scope.getGameInstanceId())) {
+            scope.getGameInstanceId(),
+            json(steps),
+            tick)) {
       ends.add(End.drop(row, State.NOT_APPLIED, "EARLIER_STEP_FAILED", number(row, "broken")));
     }
   }

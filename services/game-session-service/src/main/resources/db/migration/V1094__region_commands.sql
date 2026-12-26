@@ -53,7 +53,9 @@ CREATE TABLE gs_command_session (
         ('ENDED_BY_ACCOUNT', 'UNCONFIRMED', 'CONTINUITY_OVER', 'LOGOUT', 'DISCONNECTED')),
     capacity INTEGER NOT NULL CHECK (capacity > 0),
     places_used INTEGER NOT NULL DEFAULT 0 CHECK (places_used BETWEEN 0 AND capacity),
-    UNIQUE (tenant_id, game_instance_id, session_id)
+    -- Lead with the session. Leading with the world as the primary key does can make PostgreSQL
+    -- pick this index for one actor's row, and then read every session in the world.
+    UNIQUE (session_id, tenant_id, game_instance_id)
 );
 
 -- Check places_used in the drain query so each admission and finish can update it in place.
