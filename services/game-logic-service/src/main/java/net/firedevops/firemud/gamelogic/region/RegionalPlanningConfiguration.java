@@ -19,7 +19,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 
 /**
- * One private registration for both operations. Never publish the handler on the ordinary server.
+ * One private registration for all regional requests. Never publish the handler on the ordinary
+ * server.
  */
 public class RegionalPlanningConfiguration {
   private static final int PLANNING_PORT = FirstWalkPorts.GAME_LOGIC_REGION_PLANNING;
@@ -37,21 +38,36 @@ public class RegionalPlanningConfiguration {
   }
 
   @Bean(destroyMethod = "shutdownNow")
+  ManagedChannel planningEntityChannel(FirstWalkWorkload workload) throws IOException {
+    int port = FirstWalkPorts.ENTITY_REGION_LOOK;
+    return workload
+        .channels()
+        .buildNonRetryingChannel(
+            FirstWalkWorkload.endpoint("entity-management-service", port),
+            port,
+            workload.tls(),
+            false);
+  }
+
+  @Bean(destroyMethod = "shutdownNow")
   Server planningListener(
       FirstWalkWorkload workload,
       @Qualifier("planningWorldChannel") ManagedChannel world,
+      @Qualifier("planningEntityChannel") ManagedChannel entity,
       RegionPlanningRpc.RegionLook look,
       @Value("${firemud.regions.call-budget-ms:80}") long timeout,
       @Value("${firemud.movement.step-delay-ms:1000}") long delay)
       throws IOException {
     if (delay < 0) throw new IllegalArgumentException("Negative step delay");
-    var planner = new MovePlanner(world, FirstWalkWorkload.NAMESPACE, timeout, region -> delay);
+    var planner =
+        new MovePlanner(world, entity, FirstWalkWorkload.NAMESPACE, timeout, region -> delay);
     var access =
         new PrivateMethodAccess(
             Map.of(
                 PrivateMethodAccess.workload(FirstWalkWorkload.NAMESPACE, "game-session-service"),
                 Set.of(
                     RegionPlanningServiceGrpc.getPlanMovesMethod().getFullMethodName(),
+                    RegionPlanningServiceGrpc.getResolveInventoryMethod().getFullMethodName(),
                     RegionPlanningServiceGrpc.getResolveRegionLookMethod().getFullMethodName())));
     var rpc =
         new RegionPlanningRpc(FirstWalkWorkload.NAMESPACE, access::requireCaller, planner, look);
