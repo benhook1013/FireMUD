@@ -49,15 +49,17 @@ To restore, stop `firemud-playtest` and use the install tool's `restore`.
 As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every finding of the security reviews is settled.
 
 1. Move the GitHub runner to its own new user. Check with `ps -u firemud` that nothing of `firemud` is left except containers that happen to share its number. Check with `id` and `sudo -l -U` that the new user has no `sudo` or `docker`, and that it can't read `/etc/rancher/k3s/k3s.yaml` or use `k3s kubectl`.
-2. Install `haproxy age zstd rclone git python3-grpcio python3-cryptography python3-yaml python3-websocket`, then GitHub's own `gh` package (2.49 or newer), and `kubectl` and the pinned `kind` in `/usr/local/bin`. Set `fs.inotify.max_user_instances=1024` in `/etc/sysctl.d/90-firemud-playtest.conf` and load it. Run `systemctl disable --now haproxy` for now.
+2. Install `haproxy age zstd rclone git python3-grpcio python3-cryptography python3-yaml python3-websocket`, then GitHub's own current `gh` package (the signature check was tried with 2.89), and `kubectl` and the pinned `kind` in `/usr/local/bin`. Set `fs.inotify.max_user_instances=1024` in `/etc/sysctl.d/90-firemud-playtest.conf` and load it. Run `systemctl disable --now haproxy` for now.
 3. Create the folders and the source:
 
    ```bash
+   umask 022
    root=/var/lib/firemud-playtest
    install -d -m 755 $root $root/releases $root/public /opt/firemud-playtest /etc/firemud-playtest
    install -d -m 711 $root/backups
    install -d -m 700 -o firemud -g firemud $root/world $root/home
    git clone --bare https://github.com/benhook1013/FireMUD.git $root/source.git
+   find $root/source.git ! -user root -o -perm /022   # Has to print nothing.
    ```
 
 4. Copy `playtest_server.py` to `/opt/firemud-playtest`, the units to `/etc/systemd/system` and `haproxy.cfg` to `/etc/haproxy`. They are copies on purpose: an update of the game never changes them. Copy `firemud-playtest.nft` to `/etc/firemud-playtest/firewall.nft` and run `systemctl enable --now firemud-playtest-firewall`. It keeps the entrance closed from outside until step 9, and other users of this server away from the game's own ports.
