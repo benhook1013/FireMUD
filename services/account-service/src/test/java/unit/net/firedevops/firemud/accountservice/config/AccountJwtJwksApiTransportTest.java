@@ -357,8 +357,7 @@ class AccountJwtJwksApiTransportTest {
   }
 
   @Test
-  void observationBodyUsesRemainingCallerDeadlineInsteadOfFreshTransportTimeout()
-      throws Exception {
+  void observationBodyUsesRemainingCallerDeadlineInsteadOfFreshTransportTimeout() throws Exception {
     CountDownLatch bodyStarted = new CountDownLatch(1);
     CountDownLatch releaseBody = new CountDownLatch(1);
     CountDownLatch bodyHandlerCompleted = new CountDownLatch(1);
@@ -393,7 +392,8 @@ class AccountJwtJwksApiTransportTest {
                 () -> operation.sendObservation(ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null, caller))
             .isInstanceOf(AccountJwtJwksApiBinding.ApiTransportException.class);
         assertThat(bodyStarted.await(1, TimeUnit.SECONDS)).isTrue();
-        assertThat(Duration.ofNanos(System.nanoTime() - startedAt)).isLessThan(Duration.ofSeconds(2));
+        assertThat(Duration.ofNanos(System.nanoTime() - startedAt))
+            .isLessThan(Duration.ofSeconds(2));
       } finally {
         releaseBody.countDown();
       }

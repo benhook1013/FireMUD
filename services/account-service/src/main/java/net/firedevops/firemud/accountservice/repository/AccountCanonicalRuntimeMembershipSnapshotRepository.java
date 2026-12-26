@@ -106,9 +106,9 @@ public final class AccountCanonicalRuntimeMembershipSnapshotRepository {
   }
 
   /**
-   * A confirmed lineage is not a new admission. An independently verified newer Account source
-   * with a non-ACTIVE lifecycle is a definite refusal, not an unavailable positive snapshot.
-   * All other source and identity inconsistencies still throw.
+   * A confirmed lineage is not a new admission. An independently verified newer Account source with
+   * a non-ACTIVE lifecycle is a definite refusal, not an unavailable positive snapshot. All other
+   * source and identity inconsistencies still throw.
    */
   Optional<Snapshot> readCurrentForConfirmedLineage(
       UUID accountUuid, UUID tenantUuid, long admittedIssuanceFence) {

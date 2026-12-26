@@ -347,7 +347,8 @@ public final class AccountJwtJwksConfigMapClient {
   private void verifyEnvironment(ApiSession operation, Context caller) {
     ParsedBinding binding = operation.binding();
     ApiResponse selfReview =
-        send(operation, ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL, SELF_SUBJECT_REVIEW_REQUEST, caller);
+        send(
+            operation, ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL, SELF_SUBJECT_REVIEW_REQUEST, caller);
     if (selfReview.statusCode() == 408
         || selfReview.statusCode() == 429
         || (selfReview.statusCode() >= 500 && selfReview.statusCode() < 600)) {

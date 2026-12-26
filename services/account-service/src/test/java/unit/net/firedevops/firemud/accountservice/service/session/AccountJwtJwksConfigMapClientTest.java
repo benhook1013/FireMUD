@@ -225,12 +225,11 @@ class AccountJwtJwksConfigMapClientTest {
     api.bearerRotationsAfterSelfReview = 1;
     try (Context.CancellableContext caller = Context.ROOT.withCancellation()) {
       api.beforeRenewalFailure = () -> caller.cancel(null);
-      caller.run(
-          () ->
-              assertThatThrownBy(client::observe)
-                  .isInstanceOfSatisfying(
-                      AccountJwtJwksConfigMapClient.ApiFailureException.class,
-                      failure -> assertThat(failure.statusCode()).isZero()));
+      caller.run(() ->
+          assertThatThrownBy(client::observe)
+              .isInstanceOfSatisfying(
+                  AccountJwtJwksConfigMapClient.ApiFailureException.class,
+                  failure -> assertThat(failure.statusCode()).isZero()));
     }
     assertThat(api.operationCount).isEqualTo(1);
     assertThat(api.calls).containsExactly(ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL);
@@ -243,12 +242,11 @@ class AccountJwtJwksConfigMapClientTest {
     try (var scheduler = Executors.newSingleThreadScheduledExecutor();
         Context.CancellableContext caller =
             Context.ROOT.withDeadlineAfter(0, TimeUnit.NANOSECONDS, scheduler)) {
-      caller.run(
-          () ->
-              assertThatThrownBy(client::observe)
-                  .isInstanceOfSatisfying(
-                      AccountJwtJwksConfigMapClient.ApiFailureException.class,
-                      failure -> assertThat(failure.statusCode()).isZero()));
+      caller.run(() ->
+          assertThatThrownBy(client::observe)
+              .isInstanceOfSatisfying(
+                  AccountJwtJwksConfigMapClient.ApiFailureException.class,
+                  failure -> assertThat(failure.statusCode()).isZero()));
     }
     assertThat(api.operationCount).isZero();
     assertThat(api.calls).isEmpty();

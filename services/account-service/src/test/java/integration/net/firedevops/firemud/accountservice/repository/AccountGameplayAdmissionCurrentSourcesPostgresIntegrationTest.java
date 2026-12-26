@@ -291,7 +291,8 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     var admitted = mock(AccountOriginalNewBoundGameplayIssuanceRepository.Genesis.class);
     var json = tools.jackson.databind.json.JsonMapper.builder().build();
     when(admitted.accountId()).thenReturn(accountId);
-    when(admitted.issuanceFence()).thenReturn(Long.parseLong((String) retained.get("issuanceFence")));
+    when(admitted.issuanceFence())
+        .thenReturn(Long.parseLong((String) retained.get("issuanceFence")));
     when(admitted.authorityTupleCanonicalBytes())
         .thenReturn(
             net.firedevops.firemud.common.json.Rfc8785CanonicalJson.canonicalizeUtf8(
@@ -300,8 +301,9 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         .thenReturn(
             net.firedevops.firemud.common.json.Rfc8785CanonicalJson.canonicalizeUtf8(
                 json.writeValueAsString(retained.get("membershipBaseline"))));
-    assertThat(fixture.inCurrentSources(
-            sources -> sources.currentAuthorityMatches(admitted, fixture.tenantUuid)))
+    assertThat(
+            fixture.<Boolean>inCurrentSources(
+                sources -> sources.currentAuthorityMatches(admitted, fixture.tenantUuid)))
         .isTrue();
 
     // This controlled producer retains the real Account source change, event, receipt and
@@ -310,20 +312,22 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         fixture.transaction.execute(status ->
             advanceControlledClosedAccountSource(
                 fixture,
-                fixture.sourceEvidence.readCurrentIssuerAccountSources("firemud-account-service", accountId),
+                fixture.sourceEvidence.readCurrentIssuerAccountSources(
+                    "firemud-account-service", accountId),
                 AccountLifecycleState.SECURITY_LOCKED));
     assertThat(fixture.accounts.findByAccountUuid(accountId).orElseThrow().getLifecycleState())
         .isEqualTo(AccountLifecycleState.SECURITY_LOCKED);
     assertThat(inactive.issuanceFence().value()).isGreaterThan(admitted.issuanceFence());
-    assertThat(fixture.inCurrentSources(
-            sources -> sources.currentAuthorityMatches(admitted, fixture.tenantUuid)))
+    assertThat(
+            fixture.<Boolean>inCurrentSources(
+                sources -> sources.currentAuthorityMatches(admitted, fixture.tenantUuid)))
         .isFalse();
 
     // No confirmed ACTIVE lineage could have been admitted under the inactive Account's same
     // fence. An inconsistent retained selector must remain unavailable, not a proven mismatch.
     when(admitted.issuanceFence()).thenReturn(inactive.issuanceFence().value());
     assertThatThrownBy(() ->
-            fixture.inCurrentSources(
+            fixture.<Boolean>inCurrentSources(
                 sources -> sources.currentAuthorityMatches(admitted, fixture.tenantUuid)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Current Account lifecycle or insert provenance is unavailable");
