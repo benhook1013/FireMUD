@@ -16,7 +16,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
-/** Loopback PostgreSQL relay. Drop replies to a chosen command without closing the client socket. */
+/**
+ * Loopback PostgreSQL relay. Drop replies to a chosen command without closing the client socket.
+ */
 final class IssuerReadRelay implements AutoCloseable {
   private final ServerSocket listener;
   private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
