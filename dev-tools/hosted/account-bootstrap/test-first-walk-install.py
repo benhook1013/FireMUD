@@ -336,7 +336,7 @@ class KeysTest(unittest.TestCase):
         for member in ("redis-coord", "redis-coord-replica"):
             lines = shared_keys().redis_files(member, base_config())["redis.conf"].decode().splitlines()
             self.assertEqual([line for line in lines if line.startswith("maxmemory")],
-                             ["maxmemory 268435456", "maxmemory-policy noeviction"])
+                             ["maxmemory 536870912", "maxmemory-policy noeviction"])
 
     def test_the_names_of_the_people_differ_in_every_installation(self):
         keys = shared_keys()

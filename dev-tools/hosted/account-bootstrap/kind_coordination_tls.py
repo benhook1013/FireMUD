@@ -20,7 +20,7 @@ REPLICA_HOST = "redis-coord-replica"
 # The finite migration driver and the runtime fixture must use the same
 # protected Redis process, including its TLS port and server incarnation.
 REDIS_PORT = 6380
-REDIS_MAXMEMORY = 256 * 1024 * 1024  # Half of what each container may use. Full means refused, never evicted.
+REDIS_MAXMEMORY = 512 * 1024 * 1024  # Half of what each container may use. Full means refused, never evicted.
 ENDPOINT = f"{PRIMARY_HOST}:{REDIS_PORT}"
 REPLICA_PRINCIPAL = "coord_replica"
 OWNER_PRINCIPAL = "coord_fixture_owner"
