@@ -34,10 +34,14 @@ import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactor
  * Coordination Redis must not evict keys, and must not be the cache's process under another name
  * (ADR 0171).
  *
- * <p>Every connection asks its own server as the last step of its handshake, on a reconnect too, so
- * a server that was replaced since the last check is refused before it receives a command. The
- * check does not pin one process: a restarted server passes it again without help. Commands pay
- * nothing for this.
+ * <p>Every coordination connection asks its own server as the last step of its handshake, on a
+ * reconnect too, so a server that was replaced since the last check is refused before it receives a
+ * command. The check does not pin one process: a restarted server passes it again without help.
+ * Commands pay nothing for this.
+ *
+ * <p>A process that was found separate is not compared with the cache again, so coordination can
+ * reconnect to it while the cache is down. The cache may move to that process later, so every
+ * connection of the cache client checks that too, and then only the cache is refused.
  *
  * <p>A server that answers wrongly stops startup. One that cannot be asked yet, for example because
  * it is still starting, is asked again in the background; until it answers, the client stays
@@ -53,6 +57,7 @@ final class CoordinationRedisGate implements DisposableBean {
   private final RedisProperties properties;
   private final ClientResources resources;
   private final ClientResources checkedResources;
+  private final ClientResources cacheResources;
   private ScheduledExecutorService retries;
   private volatile RuntimeException closedBecause;
 
@@ -62,18 +67,27 @@ final class CoordinationRedisGate implements DisposableBean {
   CoordinationRedisGate(RedisProperties properties, ClientResources resources) {
     this.properties = properties;
     this.resources = resources;
-    // These share the event loops and metrics of the resources they come from.
-    checkedResources =
-        resources
-            .mutate()
-            .nettyCustomizer(
-                new NettyCustomizer() {
-                  @Override
-                  public void afterChannelInitialized(Channel channel) {
-                    CheckedHandshake.install(channel, resources, CoordinationRedisGate.this::check);
-                  }
-                })
-            .build();
+    checkedResources = checked(this::check);
+    cacheResources = checked(channel -> checkCache(info(channel)));
+  }
+
+  /** These share the event loops and metrics of the resources they come from. */
+  private ClientResources checked(Function<Channel, CompletionStage<Void>> check) {
+    return resources
+        .mutate()
+        .nettyCustomizer(
+            new NettyCustomizer() {
+              @Override
+              public void afterChannelInitialized(Channel channel) {
+                CheckedHandshake.install(channel, resources, check);
+              }
+            })
+        .build();
+  }
+
+  /** What the cache client uses in a service that has both roles. */
+  ClientResources cacheResources() {
+    return cacheResources;
   }
 
   /** The coordination client, started now if the servers allow it, or as soon as they do. */
@@ -117,6 +131,7 @@ final class CoordinationRedisGate implements DisposableBean {
       retries.shutdownNow();
     }
     checkedResources.shutdown();
+    cacheResources.shutdown();
   }
 
   private void retry(LettuceConnectionFactory client) {
@@ -178,6 +193,19 @@ final class CoordinationRedisGate implements DisposableBean {
                   coordination.get().thenAccept(still -> requireSeparate(still, cacheServer)));
         })
         .whenComplete((ignored, failure) -> report(failure));
+  }
+
+  /** Refuses the cache a process that coordination uses. Coordination itself is not asked. */
+  CompletionStage<Void> checkCache(CompletionStage<Properties> cache) {
+    if (properties.isEphemeralTestSharedEndpoint()) {
+      return CompletableFuture.completedFuture(null);
+    }
+    return cache.thenAccept(server -> {
+      if (required(server, "run_id").equals(separateRunId)) {
+        throw new IllegalStateException(
+            "FIREMUD_REDIS_CACHE_* now reaches the Redis process that Coordination Redis uses.");
+      }
+    });
   }
 
   private void requireSeparate(Properties coordination, Properties cache) {

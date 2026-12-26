@@ -50,6 +50,27 @@ class CoordinationRedisGateTest {
   }
 
   @Test
+  void theCacheIsRefusedTheProcessThatCoordinationUses() {
+    openBothRoles();
+    // Nothing is known about coordination yet, and the cache does not wait for it.
+    assertThat(checkCache("a")).succeedsWithin(SOON);
+
+    coordination.addAll(List.of(info("a", "noeviction"), info("a", "noeviction")));
+    cache.add(info("cache", "allkeys-lru"));
+    assertThat(check()).succeedsWithin(SOON);
+    assertThat(checkCache("cache")).succeedsWithin(SOON);
+    assertThat(checkCache("a"))
+        .failsWithin(SOON)
+        .withThrowableOfType(ExecutionException.class)
+        .havingRootCause()
+        .withMessageContaining("Coordination Redis uses");
+
+    // Coordination keeps its server.
+    coordination.add(info("a", "noeviction"));
+    assertThat(check()).succeedsWithin(SOON);
+  }
+
+  @Test
   void aConnectionThatDoesNotOutliveTheCachesAnswerProvesNothing() {
     openBothRoles();
     coordination.add(info("old", "noeviction"));
@@ -92,6 +113,7 @@ class CoordinationRedisGateTest {
     properties.setEphemeralTestSharedEndpoint(true);
     coordination.add(info("a", "noeviction"));
     assertThat(check()).succeedsWithin(SOON);
+    assertThat(checkCache("a")).succeedsWithin(SOON);
   }
 
   private void openBothRoles() {
@@ -110,6 +132,11 @@ class CoordinationRedisGateTest {
 
   private CompletableFuture<Void> check() {
     return gate.check(() -> next(coordination), () -> next(cache)).toCompletableFuture();
+  }
+
+  private CompletableFuture<Void> checkCache(String runId) {
+    return gate.checkCache(CompletableFuture.completedFuture(info(runId, "allkeys-lru")))
+        .toCompletableFuture();
   }
 
   /** The next answer, or the failure of a server that gives none. */

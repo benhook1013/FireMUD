@@ -280,6 +280,59 @@ class RedisRoleSeparationIntegrationTest {
     }
   }
 
+  /** The cache's address moves to the Coordination server that was already checked. */
+  @Test
+  void aCacheThatMovesOntoCoordinationIsRefusedAlone() throws Exception {
+    try (var listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        var forwarding = Executors.newVirtualThreadPerTaskExecutor()) {
+      var server = new AtomicReference<GenericContainer<?>>(CACHE);
+      forwarding.execute(() -> acceptRedis(listener, forwarding, server::get));
+      try {
+        gameSession
+            .withUserConfiguration(Consumers.class)
+            .withPropertyValues(endpoint("coord", COORDINATION))
+            .withPropertyValues(
+                "firemud.redis.cache.host=" + listener.getInetAddress().getHostAddress(),
+                "firemud.redis.cache.port=" + listener.getLocalPort())
+            .run(context -> {
+              var coordination =
+                  context.getBean("coordinationRedisHealthIndicator", HealthIndicator.class);
+              var cache = context.getBean("cacheRedisHealthIndicator", HealthIndicator.class);
+              var queue = context.getBean(TickQueueControlService.class);
+              var limits = context.getBean(IpConnectionLimiterImpl.class);
+              assertThat(limits.tryRegister("192.0.2.1", 7L)).isTrue();
+              enqueue(queue, "first");
+
+              server.set(COORDINATION);
+              redis(CACHE, "CLIENT", "KILL", "TYPE", "normal");
+              awaitStatus(cache, Status.DOWN);
+              var held =
+                  CompletableFuture.supplyAsync(
+                      () -> limits.tryRegister("192.0.2.2", 8L), forwarding);
+              Thread.sleep(1500);
+              assertThat(held).isNotDone();
+
+              // Coordination goes on, on a new connection as well.
+              redis(COORDINATION, "CLIENT", "KILL", "TYPE", "normal");
+              awaitStatus(coordination, Status.UP);
+              enqueue(queue, "second");
+              assertThat(redis(COORDINATION, "KEYS", "*"))
+                  .contains("gamesession:tick:queue:42")
+                  .doesNotContain("ipconn:", "sessionip:");
+
+              server.set(CACHE);
+              assertThat(held.get(45, TimeUnit.SECONDS)).isTrue();
+              awaitStatus(cache, Status.UP);
+              assertThat(redis(CACHE, "KEYS", "*")).contains("ipconn:192.0.2.2");
+              assertThat(redis(COORDINATION, "KEYS", "*")).doesNotContain("ipconn:");
+            });
+      } finally {
+        listener.close();
+        forwarding.shutdownNow();
+      }
+    }
+  }
+
   private static void enqueue(TickQueueControlService queue, String commandId) {
     queue.enqueueCommand(42L, 9001L, commandId, "look", false);
   }
