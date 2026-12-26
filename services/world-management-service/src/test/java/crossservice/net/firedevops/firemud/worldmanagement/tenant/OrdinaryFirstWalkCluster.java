@@ -656,6 +656,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
                 + ",filesystem:"
                 + repositoryRoot()
                     .resolve("services/common-saga/src/main/resources/db/migration/saga"),
+            "--otel.endpoint=disabled",
             "--firemud.redis.cache.host=localhost",
             "--firemud.redis.cache.port=" + cachePort,
             "--firemud.redis.coord.host=" + coordination.getHost(),
