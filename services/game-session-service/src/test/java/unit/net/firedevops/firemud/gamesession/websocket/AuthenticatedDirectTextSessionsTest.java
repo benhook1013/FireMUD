@@ -25,19 +25,24 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorityEvidenceValidator;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
+import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
+import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
 import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
+import net.firedevops.firemud.gamesession.region.RegionPlayerCommands;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
+import net.firedevops.firemud.gamesession.repository.RegionalPlay;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.InstalledFixtureActorPlacement;
@@ -796,6 +801,50 @@ class AuthenticatedDirectTextSessionsTest {
     ending.require(dropped).ordinaryAttempt = droppedAttempt;
     ending.close(dropped, CloseStatus.GOING_AWAY);
     verify(teardown, org.mockito.Mockito.timeout(5_000)).end(droppedTransition);
+  }
+
+  @Test
+  void replacingTheTransportClosesOnlyItsOriginalRegionalOutputAndDefersTeardown()
+      throws Exception {
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    var admissions = mock(AdmittedSessions.class);
+    var beans =
+        new StaticListableBeanFactory(Map.of("teardown", teardown, "admissions", admissions));
+    var sessions =
+        new AuthenticatedDirectTextSessions(
+            beans.getBeanProvider(AdmittedGameplayTeardown.class),
+            beans.getBeanProvider(AdmittedSessions.class));
+    var regional = mock(RegionalPlay.class);
+    sessions.regionalPlay(regional);
+    var socket = socket();
+    sessions.open(socket);
+    var connection = sessions.require(socket);
+    var admitted = mock(OrdinaryGameplayAdmissionOwner.Admitted.class);
+    var commands = mock(RegionPlayerCommands.class);
+    var address = mock(Address.class);
+    when(commands.address()).thenReturn(address);
+    when(commands.served()).thenReturn(true);
+    when(regional.open(any(), any())).thenReturn(commands);
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(UUID.randomUUID()));
+    connection.ordinaryAttempt = attempt;
+    connection.serve(admitted);
+    var pending = new AtomicReference<RegionPlayerCommands.Answer>();
+    when(commands.receive(any(), org.mockito.ArgumentMatchers.eq("en-NZ"), any()))
+        .thenAnswer(call -> {
+          pending.set(call.getArgument(2));
+          return true;
+        });
+    var look = new TextCommand(TextCommandType.LOOK, List.of(), "look");
+    var output = mock(RegionPlayerCommands.Answer.class);
+    assertThat(sessions.receiveRegional(socket, look, "en-NZ", output)).isTrue();
+    var replacement = socket();
+    sessions.open(replacement);
+    assertThat(sessions.receiveRegional(replacement, look, "en-NZ", output)).isFalse();
+    assertThat(pending.get().write(mock(TextCommandInterpretationResult.class))).isFalse();
+    verify(regional).end(address, EndReason.DISCONNECTED);
+    verifyNoInteractions(output, teardown);
+    sessions.closeAll();
   }
 
   @Test

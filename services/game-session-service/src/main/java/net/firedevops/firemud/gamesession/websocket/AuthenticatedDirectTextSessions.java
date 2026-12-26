@@ -87,7 +87,8 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     var connection = require(socket);
     var player = connection.player;
     if (player == null) return false;
-    return player.receive(
+    // A revoked generation may no longer speak, even to report that the command is unavailable.
+    player.receive(
         command,
         locale,
         result -> {
@@ -95,6 +96,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
             return connection.player == player && player.served() && output.write(result);
           }
         });
+    return true;
   }
 
   /** Without a durable teardown owner, a LOGOUT of an ordinary admission stays refused. */

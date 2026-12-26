@@ -210,27 +210,28 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
     if (authenticatedDirectText(session)) {
       TextCommand command = parser.parse(message.getPayload());
       if (command.type() == TextCommandType.NOOP) return;
-      if (authenticatedSessions.receiveRegional(
-          session,
-          command,
-          resolveLocaleTag(session),
-          result -> {
-            try {
-              sendProtocolMessage(
-                  session,
-                  outputProjector.projectCommandResponse(
+      if ((command.type() == TextCommandType.MOVE || command.type() == TextCommandType.LOOK)
+          && authenticatedSessions.receiveRegional(
+              session,
+              command,
+              resolveLocaleTag(session),
+              result -> {
+                try {
+                  sendProtocolMessage(
                       session,
-                      command,
-                      result,
-                      result.outputs(),
-                      resolveLocaleTag(session),
-                      settingsResolver.presentation(null),
-                      null));
-              return true;
-            } catch (IOException gone) {
-              return false;
-            }
-          })) return;
+                      outputProjector.projectCommandResponse(
+                          session,
+                          command,
+                          result,
+                          result.outputs(),
+                          resolveLocaleTag(session),
+                          settingsResolver.presentation(null),
+                          null));
+                  return true;
+                } catch (IOException gone) {
+                  return false;
+                }
+              })) return;
       var interpretation = authenticatedReceiver.receive(session, command);
       try {
         sendProtocolMessage(
