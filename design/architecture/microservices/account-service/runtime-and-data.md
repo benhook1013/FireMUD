@@ -303,6 +303,23 @@ Token refresh, replacement, generation, revocation, fencing, and logout are cano
 
 Game Session orchestrates binding-refresh installation and reconciliation through Account-owned operations; it never writes Account-owned registry or authority state. Current runtime still uses the legacy Account session keys rather than the target issued-token registry, so the target refresh, replacement, fencing, and logout proof remains unavailable.
 
+### LOGIN and PLAY attempt retention
+
+This inventory covers ordinary LOGIN and PLAY, including optional writes. A **held** row has no proven last read and stays under [ADR 0163](../../decisions/adr-0163-service-owned-retention-classes-with-cross-service-safety.md). [Game Session](../game-session-service/runtime-and-data.md#login-and-play-attempt-retention) owns the live context and binding.
+
+| Account tables | When work ends | Last reader and retention |
+| --- | --- | --- |
+| `account_gameplay_delegation_issuance_operations`, `account_gameplay_delegation_auth_evidence_bundles`, `account_gameplay_token_identity_fences` | The original is committed and retired. A signed candidate alone can still be pending. | Held. Exact request replay, disposal, token checks, evidence validation and foreign keys depend on the identity, commit proof and fence even after token expiry. |
+| `account_initial_gameplay_login_disposals` | Account proves physical denial for `RETIRED`. The alternate `NO_TOKEN` proof is unavailable. | Held. The durable guard excludes all later issuance. A restored Game Session can repeat the exact disposal indefinitely using the original identity, denial bytes and proof. |
+| `account_gameplay_delegation_response_envelopes` | Issuance is committed, the matching disposal is `RETIRED` and response recovery has expired. | The exact credential retry ends at token expiry (at most 300 seconds from issuance). Disposal bars candidate lookup before the envelope read. Keep the ciphertext for at least seven further days, and indefinitely for any PLAY lease referencing its request. Disposal replay uses the retained guard, never this ciphertext. |
+| `connect_token_issuance_operation`, `connect_token_response_envelope`, `connect_token_login_exchange` | The connect response is terminal and reconciled. Exchange spends the token for one LOGIN. | The [connect owner](#connect-token-issuance-persistence-and-retention) sets response recovery and receipt deadlines per operation. The exchange references the receipt. Hold these rows here because a 30-second token limit does not establish a restore or exchange replay horizon. |
+| `account_credential_admission_reservations`, `account_email_login_challenge` | The credential limiter settles the window or the challenge is consumed or expires. | The limiter alone releases a slot after settlement or confirmed expiry, with no bound while unresolved. The credential owner already cleans challenges at their own expiry. Neither is a LOGIN disposal receipt. |
+| `account_gameplay_admission_lease_allocations`, `account_gameplay_admission_lease_operations`, `account_gameplay_admission_original_commit_ack_receipts`, `account_gameplay_admission_abort_resolutions`, `account_gameplay_admission_expiry_settlements` | Commit or definitive abort settles the decision. Expiry after at most 15 seconds ends freshness only. | Held. Exact replay, orphan cleanup, startup settlement and Game Session teardown depend on the allocation and original evidence. Historical `account_gameplay_admission_commit_confirmations` stay protected even though writes have stopped. |
+| `account_original_new_bound_gameplay_issuances`, `account_finalized_capacity_retirements` | Admission is confirmed and the exact lineage and used units are retired. | Held for rebind, confirmation, assignment proof and duplicate teardown. The bound credential has its own lineage. |
+| `account_tenant_capacity_evaluations`, `account_tenant_capacity_reservations`, `account_tenant_capacity_attempt_history`, `account_tenant_capacity_recovery_evidence`, `account_capacity_origin_decisions`, `account_capacity_origin_refusal_slots` | The original is refused, released or finalized with teardown settled. | Held under the [capacity evidence lifecycle](#capacity-evidence-lifecycle). Rearm, conservation, retry and restore may still need prior attempts. |
+
+This cleanup never removes generations, lease or evidence fences, limiter floors, quota balances, audit records or outbox events. A successful PLAY or a disconnected transport alone cannot release any LOGIN evidence.
+
 ## Membership and Entitlement Authority
 
 Billing-safe mutation authority contract:
