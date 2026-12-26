@@ -2,6 +2,7 @@ package net.firedevops.firemud.common.command;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Empty;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
@@ -129,13 +130,21 @@ public final class RegionCommandExamples {
   public static final MovePlan OTHER_ROUTE = ROUTE.toBuilder().setMove(OTHER).build();
 
   // 1. The later command cannot inherit the cancelled command's plan.
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Generated protobuf messages are immutable.")
   public record Cancellation(
       PlanMovesRequest pick,
       PlanMovesResponse plan,
       Map<String, PickedMove> waiting,
       List<MovePlan> sealed,
       long nextTick,
-      MovePlan nextPlan) {}
+      MovePlan nextPlan) {
+    public Cancellation {
+      waiting = Map.copyOf(waiting);
+      sealed = List.copyOf(sealed);
+    }
+  }
 
   public static final Cancellation CANCELLED =
       new Cancellation(
@@ -174,12 +183,16 @@ public final class RegionCommandExamples {
   public static final Instant CREATED = Instant.ofEpochMilli(0x019d22d07000L);
   public static final CommandIntake.IdWindow WINDOW =
       new CommandIntake.IdWindow(
-          CREATED.plusSeconds(1), CREATED.minus(Duration.ofHours(24)), Duration.ofSeconds(1));
+          CREATED.plusSeconds(1), CREATED.minus(Duration.ofHours(2)), Duration.ofSeconds(1));
   public static final CommandIntake.Locked OPEN =
       new CommandIntake.Locked(SEVEN, Optional.of("1"), 1, 0, true, 1, 0);
 
   // 2. The two saves compete for the same last place.
-  public record Saves(List<ForwardedCommand> arrivals, int free, int accepted) {}
+  public record Saves(List<ForwardedCommand> arrivals, int free, int accepted) {
+    public Saves {
+      arrivals = List.copyOf(arrivals);
+    }
+  }
 
   public static final Saves ONE_PLACE = new Saves(List.of(FIRST, SECOND), 1, 1);
 
@@ -216,6 +229,9 @@ public final class RegionCommandExamples {
         .build();
   }
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Generated protobuf messages are immutable.")
   public record Race(boolean applyFirst, MoveBatchAnswers lasting) {}
 
   public static final List<Race> LATE_SEND =
@@ -240,8 +256,16 @@ public final class RegionCommandExamples {
   public static final Walking EMPTY_QUEUE = new Walking(10, 11, 1000, 250, 14, 12, false);
 
   // 6. The wall affects later place-dependent work only.
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Generated protobuf messages are immutable.")
   public record Failure(
-      MovePlan failedStep, long brokenPath, Map<String, Queued> waiting, List<String> dropped) {}
+      MovePlan failedStep, long brokenPath, Map<String, Queued> waiting, List<String> dropped) {
+    public Failure {
+      waiting = Map.copyOf(waiting);
+      dropped = List.copyOf(dropped);
+    }
+  }
 
   public static final Failure FAILED_EAST =
       new Failure(
@@ -275,7 +299,12 @@ public final class RegionCommandExamples {
           new Loss(HolderEvidence.CRASHED, Disposition.LOST, State.LOST_BEFORE_STAGING));
 
   // 9. This is a real batch and a finished tick even with zero World members.
-  public record LocalBatch(List<MovePlan> sealed, int worldCalls, List<State> results) {}
+  public record LocalBatch(List<MovePlan> sealed, int worldCalls, List<State> results) {
+    public LocalBatch {
+      sealed = List.copyOf(sealed);
+      results = List.copyOf(results);
+    }
+  }
 
   public static final LocalBatch ALL_REFUSED =
       new LocalBatch(List.of(WALL), 0, List.of(State.REFUSED));
@@ -332,6 +361,9 @@ public final class RegionCommandExamples {
           .toList();
 
   // 14. A late finish must return the stored result and leave new work alone.
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Generated protobuf messages are immutable.")
   public record Repeat(
       BatchTransitions.Progress progress, PickedMove waiting, BatchTransitions.Finish expected) {}
 
@@ -356,14 +388,18 @@ public final class RegionCommandExamples {
   // 17. Even without a receipt, neither old ID can create new work.
   public static final CommandIntake.IdWindow AFTER_CLEANUP =
       new CommandIntake.IdWindow(
-          CREATED.plus(Duration.ofHours(26)),
+          CREATED.plus(Duration.ofHours(4)),
           CREATED.plus(Duration.ofHours(2)),
           WINDOW.futureAllowance());
   public static final long LATER_WORLD_TICK = 15;
 
   // 18. Each save and finish changes the preceding steps seen by LOOK.
   public record LookBarrier(
-      List<PrecedingStep> steps, long nextTick, LookDecision expected, long room) {}
+      List<PrecedingStep> steps, long nextTick, LookDecision expected, long room) {
+    public LookBarrier {
+      steps = List.copyOf(steps);
+    }
+  }
 
   public static final List<LookBarrier> NORTH_EAST_LOOK =
       List.of(
@@ -391,6 +427,9 @@ public final class RegionCommandExamples {
           .build();
 
   // 19. Repeated notice of NORTH's failure cannot advance EAST's path.
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Generated protobuf messages are immutable.")
   public record LateNotice(
       long currentPath, BrokenPathNotice north, BrokenPathNotice east, Queued south) {}
 
@@ -409,6 +448,9 @@ public final class RegionCommandExamples {
           .setFrontEndGeneration(2)
           .build();
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Generated protobuf messages are immutable.")
   public record HolderReply(
       CommandHolder asked, Optional<CommandHolder> current, Disposition expected) {}
 
@@ -424,8 +466,15 @@ public final class RegionCommandExamples {
           WINDOW.databaseNow(), AFTER_CLEANUP.refuseBefore(), WINDOW.futureAllowance());
 
   // 22. Owner 9 still needs its Settle result for 5 after applying 6 and 7.
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Generated protobuf messages are immutable.")
   public record Retained(
-      SettleRegionRequest install, MoveBatchAnswers answers, List<Long> laterTicks) {}
+      SettleRegionRequest install, MoveBatchAnswers answers, List<Long> laterTicks) {
+    public Retained {
+      laterTicks = List.copyOf(laterTicks);
+    }
+  }
 
   private static Retained retained() {
     var five = BATCH.toBuilder().setTurn(TURN.toBuilder().setTickId(5)).build();
@@ -437,4 +486,12 @@ public final class RegionCommandExamples {
   }
 
   public static final Retained SETTLED_FIVE = retained();
+
+  // 23. A lost group reply includes a refusal without a row and a saved step on a new path.
+  public static final List<ForwardedCommand> LOST_GROUP =
+      List.of(FIRST, SECOND.toBuilder().setPathNumber(2).build());
+  public static final List<CommandIntake.RepeatAnswer> LOST_GROUP_ANSWERS =
+      List.of(
+          CommandIntake.RepeatAnswer.REFUSED_NEVER_SAVED,
+          CommandIntake.RepeatAnswer.RETURN_EXISTING);
 }

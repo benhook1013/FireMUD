@@ -97,7 +97,25 @@ public final class BatchTransitions {
     REJECT
   }
 
-  /** The stored outcome lookup is scoped to the exact requested batch. A replay writes nothing. */
+  /** Terminal rows read by tenant, instance, region, epoch, tick and batch, in ordinal order. */
+  public record FinishedMember(int ordinal, String commandId) {}
+
+  /** A last-finished ID alone cannot supply missing results. */
+  public static boolean completeHistory(Sealed batch, List<FinishedMember> results) {
+    if (results.isEmpty() || results.size() != batch.plans().size()) {
+      return false;
+    }
+    for (int i = 0; i < results.size(); i++) {
+      var row = results.get(i);
+      if (row.ordinal() != i
+          || !row.commandId().equals(batch.plans().get(i).getMove().getCommandId())) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** alreadyFinished requires completeHistory for this batch. A replay writes nothing. */
   public static Finish finish(
       Progress current,
       RegionOwner writer,
@@ -163,6 +181,24 @@ public final class BatchTransitions {
       }
     }
     return member == batch.getMembersCount();
+  }
+
+  /** The two answer sets of one locked World region. Only successful operations change them. */
+  public record WorldAnswers(
+      Optional<MoveBatchAnswers> latest, Optional<MoveBatchAnswers> settled) {
+    public Optional<MoveBatchAnswers> find(String batchId) {
+      return latest
+          .filter(a -> batchId.equals(a.getBatchId()))
+          .or(() -> settled.filter(a -> batchId.equals(a.getBatchId())));
+    }
+
+    public WorldAnswers afterApply(MoveBatchAnswers answers) {
+      return new WorldAnswers(Optional.of(answers), settled);
+    }
+
+    public WorldAnswers afterInstallation(Optional<MoveBatchAnswers> answers) {
+      return new WorldAnswers(answers.or(() -> latest), answers);
+    }
   }
 
   public enum Apply {

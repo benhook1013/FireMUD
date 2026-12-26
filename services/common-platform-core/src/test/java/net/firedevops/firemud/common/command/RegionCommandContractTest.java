@@ -369,8 +369,7 @@ class RegionCommandContractTest {
     }
     assertTrue(CommandIntake.PreviousGroup.SETTLED.permitsNext());
     assertEquals(
-        Admission.OUT_OF_ORDER,
-        CommandIntake.admission(WINDOW, SECOND, true, Optional.empty(), OPEN));
+        Admission.GAP, CommandIntake.admission(WINDOW, SECOND, true, Optional.empty(), OPEN));
   }
 
   @Test
@@ -488,7 +487,7 @@ class RegionCommandContractTest {
             .accepts(FIRST.getCommandId()));
     assertTrue(
         new CommandIntake.IdWindow(
-                CREATED.plus(java.time.Duration.ofHours(24)), CREATED, WINDOW.futureAllowance())
+                CREATED.plus(java.time.Duration.ofHours(2)), CREATED, WINDOW.futureAllowance())
             .accepts(FIRST.getCommandId()));
     assertEquals(
         Apply.STALE_TICK,
@@ -590,7 +589,7 @@ class RegionCommandContractTest {
     assertEquals(
         AFTER_CLEANUP.refuseBefore(), RESUMED_SAVE.advancedCutoff(java.time.Duration.ofDays(2)));
     assertEquals(
-        AFTER_CLEANUP.refuseBefore(), AFTER_CLEANUP.advancedCutoff(java.time.Duration.ofHours(24)));
+        AFTER_CLEANUP.refuseBefore(), AFTER_CLEANUP.advancedCutoff(java.time.Duration.ofHours(2)));
   }
 
   @Test
@@ -623,7 +622,7 @@ class RegionCommandContractTest {
             Map.of(
                     otherOwner, Admission.NOT_OWNER,
                     TRANSFERRED, Admission.STALE_BINDING,
-                    repeated, Admission.OUT_OF_ORDER)
+                    repeated, Admission.REPEATED)
                 .entrySet()) {
           var result = CommandIntake.admission(window, FIRST, true, known, entry.getKey());
           assertEquals(entry.getValue(), result);
@@ -637,7 +636,7 @@ class RegionCommandContractTest {
         Admission.REFUSED_ID,
         CommandIntake.admission(WINDOW, changed, true, Optional.of(Binding.of(FIRST)), OPEN));
     var gap = CommandIntake.admission(AFTER_CLEANUP, SECOND, true, collision, OPEN);
-    assertEquals(Admission.OUT_OF_ORDER, gap);
+    assertEquals(Admission.GAP, gap);
     assertFalse(gap.settlesSequence());
     assertFalse(gap.breaksPath(true));
     assertEquals(
@@ -720,5 +719,94 @@ class RegionCommandContractTest {
           MoveBatchContract.valid(
               BATCH.toBuilder().setMembers(0, member.toBuilder().setMove(invalid)).build()));
     }
+  }
+
+  @Test
+  void repeatedGroupReturnsTheSavedRecordOrADefiniteRefusalWithoutSettlingAgain() {
+    var north = LOST_GROUP.getFirst();
+    var east = LOST_GROUP.getLast();
+    var broken = new Locked(SEVEN, Optional.of("1"), 1, 0, true, 1, 1);
+    assertEquals(
+        Admission.EARLIER_STEP_FAILED,
+        CommandIntake.admission(WINDOW, north, true, Optional.empty(), broken));
+    var next = new Locked(SEVEN, Optional.of("1"), 1, 1, true, 1, 1);
+    assertEquals(
+        Admission.ACCEPT, CommandIntake.admission(WINDOW, east, true, Optional.empty(), next));
+    var settled = new Locked(SEVEN, Optional.of("1"), 1, 2, true, 0, 1);
+    var records = Map.of(east.getCommandId(), Binding.of(east));
+    for (int i = 0; i < LOST_GROUP.size(); i++) {
+      var input = LOST_GROUP.get(i);
+      var known = Optional.ofNullable(records.get(input.getCommandId()));
+      var decision = CommandIntake.admission(WINDOW, input, true, known, settled);
+      assertEquals(Admission.REPEATED, decision);
+      assertFalse(decision.breaksPath(true));
+      assertFalse(decision.settlesSequence());
+      assertEquals(
+          LOST_GROUP_ANSWERS.get(i), CommandIntake.repeatedAnswer(WINDOW, input, known, settled));
+    }
+    assertEquals(
+        CommandIntake.RepeatAnswer.EXPIRED_UNKNOWN,
+        CommandIntake.repeatedAnswer(AFTER_CLEANUP, east, Optional.empty(), settled));
+    assertEquals(
+        CommandIntake.RepeatAnswer.RETURN_EXISTING,
+        CommandIntake.repeatedAnswer(AFTER_CLEANUP, east, Optional.of(Binding.of(east)), settled));
+    assertEquals(
+        CommandIntake.RepeatAnswer.REFUSED_ID,
+        CommandIntake.repeatedAnswer(WINDOW, east, Optional.of(Binding.of(north)), settled));
+    for (var row : List.of(OPEN, TRANSFERRED, next)) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> CommandIntake.repeatedAnswer(WINDOW, east, Optional.empty(), row));
+    }
+  }
+
+  @Test
+  void lateFinishNeedsItsPieceAndStartsASeparateResultWindow() {
+    var keep = Duration.ofHours(2);
+    var cutoff = CREATED.plusSeconds(14 * 60);
+    var finish = CREATED.plus(Duration.ofHours(3));
+    var now = new CommandIntake.IdWindow(finish, cutoff, Duration.ZERO);
+    var later = new CommandIntake.IdWindow(finish.plus(keep), cutoff, Duration.ZERO);
+    var old =
+        new CommandIntake.HistoryPiece(cutoff, Optional.of(finish), false, false, false, false);
+    assertFalse(old.canDrop(now, keep, true));
+    assertFalse(old.canDrop(later, keep, false));
+    assertTrue(old.canDrop(later, keep, true));
+    for (var piece :
+        List.of(
+            new CommandIntake.HistoryPiece(
+                cutoff.plusMillis(1), Optional.empty(), false, false, false, false),
+            new CommandIntake.HistoryPiece(cutoff, Optional.empty(), true, false, false, false),
+            new CommandIntake.HistoryPiece(cutoff, Optional.empty(), false, true, false, false),
+            new CommandIntake.HistoryPiece(cutoff, Optional.empty(), false, false, true, false),
+            new CommandIntake.HistoryPiece(cutoff, Optional.empty(), false, false, false, true))) {
+      assertFalse(piece.canDrop(later, keep, true));
+    }
+  }
+
+  @Test
+  void repeatFinishRequiresAllTerminalMembersInOrder() {
+    var one = new BatchTransitions.FinishedMember(0, NORTH.getCommandId());
+    var two = new BatchTransitions.FinishedMember(1, OTHER.getCommandId());
+    assertTrue(BatchTransitions.completeHistory(MIXED, List.of(one, two)));
+    assertFalse(BatchTransitions.completeHistory(MIXED, List.of(two, one)));
+    assertFalse(BatchTransitions.completeHistory(MIXED, List.of(one)));
+    assertFalse(BatchTransitions.completeHistory(MIXED, List.of(one, one)));
+    assertFalse(BatchTransitions.completeHistory(MIXED, List.of()));
+  }
+
+  @Test
+  void worldKeepsOnlyLatestAndInstalledAnswers() {
+    var five = SETTLED_FIVE.answers();
+    var six = five.toBuilder().setBatchId("019d22d0-70cd-7845-82b7-1334e1ac9732").build();
+    var seven = five.toBuilder().setBatchId("019d22d0-70cd-7845-82b7-1334e1ac9733").build();
+    var empty = new BatchTransitions.WorldAnswers(Optional.empty(), Optional.empty());
+    var slots = empty.afterInstallation(Optional.of(five)).afterApply(six).afterApply(seven);
+    assertEquals(Optional.of(five), slots.find(five.getBatchId()));
+    assertEquals(Optional.of(seven), slots.find(seven.getBatchId()));
+    assertTrue(slots.find(six.getBatchId()).isEmpty());
+    var next = slots.afterInstallation(Optional.empty());
+    assertTrue(next.find(five.getBatchId()).isEmpty());
+    assertEquals(Optional.of(seven), next.find(seven.getBatchId()));
   }
 }
