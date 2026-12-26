@@ -7,6 +7,7 @@ import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -25,18 +26,95 @@ import net.firedevops.firemud.gamelogic.region.RegionPlanningRpc;
 import net.firedevops.firemud.gamelogic.service.LookAggregationService;
 import net.firedevops.firemud.gamelogic.service.LookResultRenderer;
 import net.firedevops.firemud.gamelogic.v1.RegionPlanningServiceGrpc;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.RegionLookClient;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import net.firedevops.firemud.worldmanagement.tenant.RegionalSpeedWorld;
+import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.testcontainers.containers.PostgreSQLContainer;
 
 /** Three private loopback services. All reads, planning, settlement and applies use real mTLS. */
 public final class RegionalSpeedServices implements AutoCloseable {
+  private static final Path WORLD =
+      Path.of("../world-management-service/src/main/resources/db/migration");
+
+  public record AdmittedPlayer(CanonicalGameplayBindingIdentity identity, UUID realm) {}
+
+  private static String prefix(Path path, String stop) throws Exception {
+    String sql = Files.readString(path);
+    return sql.substring(0, sql.indexOf(stop)).replace("${serviceSchema}", "speed");
+  }
+
+  public static void populate(
+      PostgreSQLContainer<?> pg, int count, int worlds, Optional<AdmittedPlayer> admission)
+      throws Exception {
+    Flyway.configure()
+        .dataSource(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword())
+        .schemas("world_management_service")
+        .defaultSchema("world_management_service")
+        .placeholders(Map.of("serviceSchema", "world_management_service"))
+        .locations(
+            "filesystem:" + WORLD.toAbsolutePath().normalize(),
+            "filesystem:"
+                + Path.of("../common-saga/src/main/resources/db/migration/saga")
+                    .toAbsolutePath()
+                    .normalize())
+        .load()
+        .migrate();
+    try (var connection = pg.createConnection("");
+        var sql = connection.createStatement()) {
+      sql.execute("create schema speed");
+      sql.execute("set search_path to speed,world_management_service,public");
+      var seed =
+          Files.readString(Path.of("src/test/resources/regional-speed.sql"))
+              .replace(":players", Integer.toString(count))
+              .replace(":worlds", Integer.toString(worlds));
+      int projections = seed.indexOf("CREATE TABLE world_instance");
+      sql.execute(seed.substring(0, projections));
+      if (admission.isPresent()) {
+        if (count != 1 || worlds != 1)
+          throw new IllegalArgumentException("Expected a single admission");
+        var player = admission.orElseThrow();
+        var id = player.identity();
+        var db = DSL.using(connection, SQLDialect.POSTGRES);
+        db.execute(
+            "update worlds set tenant=?,instance=?,region=?,realm=?,namespace=?",
+            id.tenantId(),
+            id.gameInstanceId(),
+            id.regionId(),
+            player.realm(),
+            id.playableStateNamespaceId());
+        db.execute(
+            "update players p set tenant=w.tenant,instance=w.instance,region=w.region,realm=w.realm,namespace=w.namespace,account=?,actor=?,session=? from worlds w",
+            id.accountId(),
+            id.characterId(),
+            UUID.fromString(id.sessionId()));
+      }
+      sql.execute(seed.substring(projections));
+      sql.execute(
+          prefix(
+              WORLD.resolve("V1078__world_player_movement.sql"),
+              "DROP TRIGGER trg_world_guard_initial_character_location"));
+      sql.execute(
+          prefix(
+              WORLD.resolve("V1081__region_move_answers.sql"),
+              "INSERT INTO world_runtime_family_classification"));
+      sql.execute(
+          "create trigger guard before update on character_location for each row execute function world_guard_character_movement()");
+      sql.execute(
+          prefix(
+              Path.of("src/main/resources/db/migration/V1094__region_commands.sql"),
+              "INSERT INTO game_session_runtime_family_classification"));
+      sql.execute("analyze");
+    }
+  }
+
   private static final String NS = "playable-dev";
   private static final String PREFIX = "spiffe://firemud/ns/" + NS + "/sa/";
   private static final String SESSION = "game-session-service";

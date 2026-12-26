@@ -60,7 +60,20 @@ public final class RegionalPlay {
 
   public RegionPlayerCommands open(
       OrdinaryGameplayAdmissionOwner.Admitted admitted, BooleanSupplier current) {
-    var binding = admitted.binding();
+    return open(
+        admitted.binding(),
+        admitted.realmId(),
+        admitted.requestId(),
+        admitted.observedRoom(),
+        current);
+  }
+
+  RegionPlayerCommands open(
+      AdmittedSessions.Binding binding,
+      UUID realm,
+      UUID request,
+      long room,
+      BooleanSupplier current) {
     var identity = binding.identity();
     var player =
         PlayerExecutionContext.newBuilder()
@@ -70,9 +83,9 @@ public final class RegionalPlay {
             .setPlayableStateNamespaceId(identity.playableStateNamespaceId().toString())
             .setPlayableStateScope(identity.playableStateScope())
             .setCharacterId(identity.characterId().toString())
-            .setRealmId(admitted.realmId().toString())
+            .setRealmId(realm.toString())
             .setSessionId(identity.sessionId())
-            .setRequestId(admitted.requestId().toString())
+            .setRequestId(request.toString())
             .build();
     var region =
         CommandRegion.newBuilder()
@@ -89,7 +102,6 @@ public final class RegionalPlay {
                 && admissions.current(session) instanceof AdmittedSessions.Served live
                 && live.binding().equals(binding);
     long epoch = identity.regionEpoch().longValueExact();
-    long room = admitted.observedRoom();
     if (room <= 0) throw new IllegalStateException("PLAY has no room");
     var owner = awaitOwner(region, epoch, served);
     Supplier<RegionOwner> refresh = () -> roster.owner(region, epoch).orElseThrow();

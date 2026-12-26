@@ -4,7 +4,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.zaxxer.hikari.HikariDataSource;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -43,7 +42,6 @@ import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
-import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
@@ -57,8 +55,6 @@ import org.testcontainers.containers.PostgreSQLContainer;
  * socket.
  */
 final class RegionalCommandDriver implements CommandDriver {
-  private static final Path WORLD =
-      Path.of("../world-management-service/src/main/resources/db/migration");
   private static final String SERVER = "speed";
   private final Path scratch;
   private final PostgreSQLContainer<?> pg =
@@ -99,58 +95,13 @@ final class RegionalCommandDriver implements CommandDriver {
     return pool;
   }
 
-  private static String prefix(Path path, String stop) throws Exception {
-    String sql = Files.readString(path);
-    return sql.substring(0, sql.indexOf(stop)).replace("${serviceSchema}", "speed");
-  }
-
-  private void populate(int count, int worlds) throws Exception {
-    Flyway.configure()
-        .dataSource(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword())
-        .schemas("world_management_service")
-        .defaultSchema("world_management_service")
-        .placeholders(Map.of("serviceSchema", "world_management_service"))
-        .locations(
-            "filesystem:" + WORLD.toAbsolutePath().normalize(),
-            "filesystem:"
-                + Path.of("../common-saga/src/main/resources/db/migration/saga")
-                    .toAbsolutePath()
-                    .normalize())
-        .load()
-        .migrate();
-    try (var connection = pg.createConnection("");
-        var sql = connection.createStatement()) {
-      sql.execute("create schema speed");
-      sql.execute("set search_path to speed,world_management_service,public");
-      var seed = Files.readString(Path.of("src/test/resources/regional-speed.sql"));
-      sql.execute(
-          seed.replace(":players", Integer.toString(count))
-              .replace(":worlds", Integer.toString(worlds)));
-      sql.execute(
-          prefix(
-              WORLD.resolve("V1078__world_player_movement.sql"),
-              "DROP TRIGGER trg_world_guard_initial_character_location"));
-      sql.execute(
-          prefix(
-              WORLD.resolve("V1081__region_move_answers.sql"),
-              "INSERT INTO world_runtime_family_classification"));
-      sql.execute(
-          "create trigger guard before update on character_location for each row execute function world_guard_character_movement()");
-      sql.execute(
-          prefix(
-              Path.of("src/main/resources/db/migration/V1094__region_commands.sql"),
-              "INSERT INTO game_session_runtime_family_classification"));
-      sql.execute("analyze");
-    }
-  }
-
   @Override
   public void enter(int count, int worlds) throws Exception {
     cleanup.push(pg);
     cleanup.push(redis);
     pg.start();
     redis.start();
-    populate(count, worlds);
+    RegionalSpeedServices.populate(pg, count, worlds, Optional.empty());
     db = DSL.using(pool("speed", 12), SQLDialect.POSTGRES);
     var reserve = DSL.using(pool("speed", 6), SQLDialect.POSTGRES);
     new CommandHistory(reserve, Duration.ofSeconds(5)).prepare();
