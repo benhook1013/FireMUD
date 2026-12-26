@@ -107,6 +107,9 @@ public final class CanonicalGameplayLoginResult implements AutoCloseable {
           || !GameSessionAccountDelegationProfile.PROFILE.equals(response.getTokenProfile()))
         throw invalid();
       UUID accountId = uuid(response.getAccountId());
+      if (originalRequest.hasConnectLogin()
+          && !originalRequest.getConnectLogin().getAccountId().equals(response.getAccountId()))
+        throw invalid();
       UUID jti = v4(response.getTokenJti());
       String compact = response.getAuthToken();
       if (compact.isEmpty()
@@ -176,7 +179,22 @@ public final class CanonicalGameplayLoginResult implements AutoCloseable {
       if (transport != GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_TRUSTED_TCP_PROXY
           && transport
               != GameplayLoginTransportClass
-                  .GAMEPLAY_LOGIN_TRANSPORT_CLASS_RUN_OWNED_FIXTURE_WEBSOCKET) throw invalid();
+                  .GAMEPLAY_LOGIN_TRANSPORT_CLASS_RUN_OWNED_FIXTURE_WEBSOCKET
+          && transport
+              != GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_FIRST_PARTY_WEB)
+        throw invalid();
+      boolean firstPartyWeb =
+          transport == GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_FIRST_PARTY_WEB;
+      if (firstPartyWeb != request.hasConnectLogin()) throw invalid();
+      if (firstPartyWeb) {
+        var login = request.getConnectLogin();
+        if (!login.getUnknownFields().asMap().isEmpty()
+            || !request.getEmail().isEmpty()
+            || !request.getPassword().isEmpty()
+            || !UUID.fromString(login.getAccountId()).toString().equals(login.getAccountId()))
+          throw invalid();
+        v4(login.getConnectTokenJti());
+      }
       v4(request.getRequestId());
       v4(request.getSourceContext().getCallerContextId());
       String address = request.getSourceContext().getCanonicalClientAddress();

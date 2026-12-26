@@ -442,6 +442,33 @@ class CanonicalGameplayLoginResultTest {
         .isInstanceOf(CanonicalGameplayLoginResult.InvalidResultException.class);
   }
 
+  @Test
+  void aBrowserLoginOnlyAcceptsTheAccountItsConnectTokenNames() throws Exception {
+    var wire = response(claims());
+    var verifier = verifier();
+    assertThat(
+            CanonicalGameplayLoginResult.fromAuthenticatedResponse(
+                wire, browserRequest(ACCOUNT), verifier, CLOCK))
+        .isNotNull();
+    var other = browserRequest(UUID.randomUUID());
+    assertThatThrownBy(() ->
+            CanonicalGameplayLoginResult.fromAuthenticatedResponse(wire, other, verifier, CLOCK))
+        .isInstanceOf(CanonicalGameplayLoginResult.InvalidResultException.class);
+  }
+
+  private static AuthenticateRequest browserRequest(UUID account) {
+    var request = request().toBuilder().clearEmail().clearPassword();
+    request
+        .getSourceContextBuilder()
+        .setTransportClass(
+            GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_FIRST_PARTY_WEB);
+    request
+        .getConnectLoginBuilder()
+        .setAccountId(account.toString())
+        .setConnectTokenJti(UUID.randomUUID().toString());
+    return request.build();
+  }
+
   private static CanonicalGameplayLoginResult decode(AuthenticateResponse wire) throws Exception {
     return CanonicalGameplayLoginResult.fromAuthenticatedResponse(
         wire, request(), verifier(), CLOCK);

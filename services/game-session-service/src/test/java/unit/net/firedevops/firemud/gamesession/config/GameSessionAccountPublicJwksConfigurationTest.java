@@ -32,8 +32,8 @@ import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceCusto
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceIdentity;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceUnavailableException;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.TrustedPublicJwksSource;
-import net.firedevops.firemud.gamesession.service.AccountPublicJwksReadClient;
-import net.firedevops.firemud.gamesession.service.GameSessionAccountPublicJwksSource;
+import net.firedevops.firemud.common.security.AccountPublicJwksReadClient;
+import net.firedevops.firemud.common.security.MountedAccountPublicJwksSource;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
@@ -52,7 +52,7 @@ class GameSessionAccountPublicJwksConfigurationTest {
       runner.run(context -> {
         assertThat(context).hasNotFailed();
         assertThat(context).doesNotHaveBean(AccountPublicJwksReadClient.class);
-        assertThat(context).doesNotHaveBean(GameSessionAccountPublicJwksSource.class);
+        assertThat(context).doesNotHaveBean(MountedAccountPublicJwksSource.class);
         assertThat(context).doesNotHaveBean(AccountPublicJwksCache.class);
         assertThat(context).doesNotHaveBean(AccountAsymmetricJwtVerifier.class);
         assertThat(context)
@@ -105,7 +105,7 @@ class GameSessionAccountPublicJwksConfigurationTest {
 
   @Test
   void cacheInitializesFromActualSourcePinAndRefreshesBeforeCompositionReturns() {
-    var source = mock(GameSessionAccountPublicJwksSource.class);
+    var source = mock(MountedAccountPublicJwksSource.class);
     SourceIdentity identity =
         new SourceIdentity(
             "test",
@@ -130,7 +130,7 @@ class GameSessionAccountPublicJwksConfigurationTest {
   void sharedCacheAndVerifierComposeFromAuthenticatedSnapshotWithoutReadinessMetadata()
       throws Exception {
     // Controlled source only. This is composition proof, not producer or deployment custody.
-    var source = mock(GameSessionAccountPublicJwksSource.class);
+    var source = mock(MountedAccountPublicJwksSource.class);
     SourceIdentity identity =
         new SourceIdentity(
             "test",
@@ -175,7 +175,7 @@ class GameSessionAccountPublicJwksConfigurationTest {
 
   @Test
   void preparedStartupStaysEmptyAndScheduledInvocationRequiresEligibleRecovery() throws Exception {
-    var source = mock(GameSessionAccountPublicJwksSource.class);
+    var source = mock(MountedAccountPublicJwksSource.class);
     SourceIdentity identity =
         new SourceIdentity(
             "test",

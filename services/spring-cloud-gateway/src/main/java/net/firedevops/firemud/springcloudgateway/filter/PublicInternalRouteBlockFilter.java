@@ -4,6 +4,8 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Set;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.Ordered;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
@@ -30,6 +32,23 @@ public class PublicInternalRouteBlockFilter implements WebFilter, Ordered {
   private static final PathPattern UNAVAILABLE_PUBLIC_JOIN_ROUTE =
       PATH_PATTERN_PARSER.parse("/api/account/auth/bootstrap/join");
 
+  private final boolean joinAvailable;
+
+  public PublicInternalRouteBlockFilter() {
+    this(false, false);
+  }
+
+  /**
+   * Browser JOIN is available only beside the first-walk browser connection, where Telnet JOIN
+   * already uses the same Account operation.
+   */
+  @Autowired
+  public PublicInternalRouteBlockFilter(
+      @Value("${firemud.first-walk.enabled:false}") boolean firstWalk,
+      @Value("${firemud.first-walk.browser.enabled:false}") boolean browser) {
+    joinAvailable = firstWalk && browser;
+  }
+
   @Override
   public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
     PathContainer pathWithinApplication = exchange.getRequest().getPath().pathWithinApplication();
@@ -52,7 +71,7 @@ public class PublicInternalRouteBlockFilter implements WebFilter, Ordered {
   }
 
   private boolean targetsUnavailablePublicJoinRoute(HttpMethod method, String path) {
-    if (!HttpMethod.POST.equals(method)) {
+    if (joinAvailable || !HttpMethod.POST.equals(method)) {
       return false;
     }
     String canonicalPath = canonicalizePublicRoutePath(path);
