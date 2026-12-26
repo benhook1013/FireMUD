@@ -8,6 +8,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import io.grpc.Status;
 import io.grpc.stub.ServerCallStreamObserver;
@@ -84,6 +85,9 @@ final class AccountAuthorityNoticesPostgresIntegrationTest {
   }
 
   @Test
+  @SuppressFBWarnings(
+      value = {"OBL_UNSATISFIED_OBLIGATION", "ODR_OPEN_DATABASE_RESOURCE"},
+      justification = "Mockito verifies close on a mock. The listener closes the real connection.")
   void aReadTimeoutClosesTheConnectionBeforeListeningAgain() throws Exception {
     var database = databases.checkout();
     var source = mock(DataSource.class);
