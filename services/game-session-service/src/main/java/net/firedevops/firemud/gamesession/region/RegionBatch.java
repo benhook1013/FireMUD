@@ -280,7 +280,7 @@ final class RegionBatch {
               Optional.ofNullable(r.get("result_version", Long.class))));
     }
     require(
-        ("ACTIVE".equals(text(region, "state")) || "SETTLING".equals(text(region, "state")))
+        List.of("ACTIVE", "SETTLING", "CLOSING").contains(text(region, "state"))
             && BatchTransitions.finish(progress, writer, batch, false, answers)
                 == BatchTransitions.Finish.COMMIT);
     // A step saved during this finish must be paced or dropped by it, so wait for its intake first.

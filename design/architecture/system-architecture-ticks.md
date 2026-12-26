@@ -91,7 +91,9 @@ One region row has three users, and only an owner change may stop intake.
 
 Intake must not take `FOR SHARE`. With steady typing some intake always holds the region, so every pick would skip it and its clock would stop.
 
-PostgreSQL lets new intake join while an owner change waits, so that wait could last as long as people type. An installation therefore first commits the region as SETTLING under its recorded owner. Intake then answers from an unlocked read, and the owner change waits only for intake already under way. If the installer stops between the two steps, the prior owner is still recorded and the next installation starts from it.
+PostgreSQL lets new intake join while an owner change waits, so that wait could last as long as people type. An installation by a new owner therefore first commits the region as CLOSING under its recorded owner. Intake then answers from an unlocked read, and the owner change waits only for intake already under way. The change itself records the new owner and moves the region to SETTLING, and only that owner's activation makes it ACTIVE. Repeating an installation that already committed changes nothing.
+
+The prior owner can finish its sealed batch in a CLOSING region but can never activate it again, however late its request arrives. If the installer stops between the two steps, the next installation starts from the prior owner. Should that owner still hold a lease, it withdraws at its next discovery scan, so the region never stays closed.
 
 A transaction waits at most 500 ms for a lock. A shorter wait rolls back and repeats whole groups under load, which costs more than waiting.
 

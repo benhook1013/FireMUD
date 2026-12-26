@@ -47,6 +47,7 @@ import net.firedevops.firemud.gamesession.service.impl.TickScheduler;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.CommandTurn;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -206,6 +207,40 @@ class RegionSchedulerTest {
             return false;
           });
       assertThat(callsStarted.get()).isEqualTo(2);
+    }
+  }
+
+  @Test
+  void anOwnerWhoseSuccessorDiedMakesWayForANewInstallation() throws Exception {
+    var installed = new java.util.concurrent.CopyOnWriteArrayList<RegionOwner>();
+    when(recovery.install(any(), any(), anyString()))
+        .thenAnswer(i -> {
+          installed.add(i.getArgument(1));
+          return new Installed(-1, Optional.empty());
+        });
+    var serving = new java.util.concurrent.CopyOnWriteArrayList<RegionOwner>();
+    doAnswer(i -> serving.add(i.getArgument(0))).when(lease).activated(any());
+    try (var scheduler = clock(250)) {
+      scheduler.reconcile(List.of(target(REGION, 250)));
+      pulseUntil(scheduler, () -> serving.size() == 1);
+      var first = serving.getFirst();
+      scheduler.reconcile(List.of(new Target(REGION, 1, Optional.of(first), 250)));
+      verify(lease, never()).retire();
+      // Its lease is still good, but a successor closed the region and was never heard of again.
+      var closing = List.of(new Target(REGION, 1, Optional.of(first), 250, true));
+      pulseUntil(
+          scheduler,
+          () -> {
+            scheduler.reconcile(closing);
+            return installed.size() == 2;
+          });
+      verify(lease).retire();
+      assertThat(installed.getLast().getOwnerCount()).isEqualTo(2);
+      // The successor sees the same region until its own installation commits, and carries on.
+      scheduler.reconcile(closing);
+      pulseUntil(scheduler, () -> serving.size() == 2);
+      assertThat(serving).isEqualTo(installed);
+      verify(lease).retire();
     }
   }
 

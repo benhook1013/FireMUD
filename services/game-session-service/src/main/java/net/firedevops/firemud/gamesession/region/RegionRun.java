@@ -177,11 +177,15 @@ final class RegionRun {
     return !lost() && control.lease != null && now - control.renewAt >= 0;
   }
 
-  /** A competing installation can win between discovery and the installation CAS. */
+  /**
+   * A competing installation can win between discovery and the installation CAS. Once a successor
+   * has started closing our region we can never serve it again, even if that successor has died.
+   */
   boolean superseded(Target observed) {
     return observed
         .prior()
-        .filter(p -> p.getOwnerCount() >= owner.getOwnerCount() && !p.equals(owner))
+        .filter(
+            p -> p.equals(owner) ? observed.closing() : p.getOwnerCount() >= owner.getOwnerCount())
         .isPresent();
   }
 

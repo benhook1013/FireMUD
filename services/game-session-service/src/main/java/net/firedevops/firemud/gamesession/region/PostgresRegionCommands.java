@@ -97,7 +97,8 @@ public final class PostgresRegionCommands
                       target.region(),
                       open ? number(row, "region_epoch") : target.epoch(),
                       Optional.of(owner(row)),
-                      open ? row.get("tick_interval_ms", Integer.class) : target.intervalMs()));
+                      open ? row.get("tick_interval_ms", Integer.class) : target.intervalMs(),
+                      "CLOSING".equals(text(row, "state"))));
             }
           }
           return List.copyOf(result);
@@ -168,9 +169,9 @@ public final class PostgresRegionCommands
 
   /**
    * PostgreSQL lets new intake join a key share lock while an owner change waits behind it, so
-   * under steady typing the wait would never end. Intake locks only active regions. Commit SETTLING
-   * first and just the intake already under way is left. If we stop here, the prior owner is still
-   * recorded, and the next installation starts again from it.
+   * under steady typing the wait would never end. Intake locks only active regions. Commit CLOSING
+   * first and just the intake already under way is left. The prior owner stays recorded so that the
+   * next installation can start from it if we stop here, but it can never activate again.
    */
   private void closeToIntake(Target target, RegionOwner installing) {
     var scope = target.region();
@@ -179,8 +180,10 @@ public final class PostgresRegionCommands
         tx -> {
           var row = lockForWork(tx, scope);
           requireInstallable(row, target, installing);
+          // A repeat after a lost reply. This owner may already have opened the region.
+          if (owner(row).equals(installing)) return 0;
           return tx.execute(
-              "update gs_command_region set state='SETTLING' where state='ACTIVE' and " + REGION,
+              "update gs_command_region set state='CLOSING' where " + REGION,
               scope.getTenantId(),
               scope.getGameInstanceId(),
               scope.getRegionId());
@@ -194,7 +197,7 @@ public final class PostgresRegionCommands
         current.getRegionEpoch() != target.epoch()
             || number(row, "tick_interval_ms") == target.intervalMs());
     require(
-        current.equals(installing)
+        (current.equals(installing) && !"CLOSING".equals(text(row, "state")))
             || (target.prior().filter(current::equals).isPresent()
                 && CommandTransitions.installsSuccessor(
                     current, installing, row.get("open_batch_id") != null)));
@@ -497,7 +500,7 @@ public final class PostgresRegionCommands
         db,
         tx -> {
           var regionState = text(lockForWork(tx, owner), "state");
-          require("ACTIVE".equals(regionState) || "SETTLING".equals(regionState));
+          require(List.of("ACTIVE", "SETTLING", "CLOSING").contains(regionState));
           var r = owner.getRegion();
           var h = address.holder();
           int created =
