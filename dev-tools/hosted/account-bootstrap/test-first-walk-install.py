@@ -192,6 +192,12 @@ class KeysTest(unittest.TestCase):
             usage = leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
             self.assertEqual(set(usage), {ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH})
             leaf.verify_directly_issued_by(authority)
+        for name, trusted in (("", True), ("7f000001.telnet-edge.", True), ("7f000001.", False)):
+            result = subprocess.run(
+                ["openssl", "verify", "-CAfile", keys.root / "workload-ca/ca.crt",
+                 "-verify_hostname", name + "tcp-proxy-service.playable-dev.svc.cluster.local",
+                 keys.root / "leaf/playable-dev-telnet-server/tls.crt"], capture_output=True, check=False)
+            self.assertEqual(result.returncode == 0, trusted, name)
         operator = x509.load_pem_x509_certificate(keys.read("operator/tls.crt"))
         with self.assertRaises(ValueError):
             operator.verify_directly_issued_by(authority)

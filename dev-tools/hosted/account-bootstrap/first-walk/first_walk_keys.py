@@ -62,7 +62,10 @@ _LEAVES = {
     "playable-dev-gateway-internal-ws": (
         (layout.service_dns("spring-cloud-gateway-mtls"),), None, layout.GATEWAY),
     "playable-dev-tcp-proxy-bridge": ((layout.service_dns(layout.TCP_PROXY),), layout.TCP_PROXY, layout.TCP_PROXY),
-    "playable-dev-telnet-server": ((layout.service_dns(layout.TCP_PROXY),), None, layout.TCP_PROXY),
+    # The proxy in front asks for a name that starts with the player's address.
+    "playable-dev-telnet-server": (
+        (layout.service_dns(layout.TCP_PROXY), f"*.{layout.TELNET_EDGE}.{layout.service_dns(layout.TCP_PROXY)}"),
+        None, layout.TCP_PROXY),
     **{f"{name}-tls": ((name, layout.service_dns(name)), None, name) for name in layout.BACKING},
     f"{layout.MATERIALIZER}-client": ((), layout.MATERIALIZER, layout.MATERIALIZER),
 }
