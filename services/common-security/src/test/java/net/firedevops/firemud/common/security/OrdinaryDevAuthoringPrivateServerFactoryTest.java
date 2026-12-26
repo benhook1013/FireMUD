@@ -146,6 +146,7 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                           DevInitialDraftSourceDeliveryGrpcCodec.MAX_REQUEST_WIRE_BYTES;
                       case WORLD_FIRST_WALK_READ,
                           WORLD_FIRST_WALK_PLAYER,
+                          WORLD_REGION_MOVES,
                           GDS_FIRST_WALK_LAUNCH_READ ->
                           GrpcRequestBytePolicy.ORDINARY_MAXIMUM_BYTES;
                       case GAME_SESSION_FIRST_WALK_LAUNCH_READ ->
@@ -248,6 +249,12 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               WorldFirstWalkInstanceReadServiceGrpc.getReadCurrentFirstWalkInstanceMethod(),
               WorldFirstWalkIssuerCohortReadServiceGrpc
                   .getReadCurrentFirstWalkIssuerCohortMethod());
+      case WORLD_REGION_MOVES ->
+          List.of(
+              net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc.getReadMoveRoutesMethod(),
+              net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc.getApplyMoveBatchMethod(),
+              net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc.getSettleRegionMethod(),
+              net.firedevops.firemud.worldmanagement.v1.RegionMovesServiceGrpc.getReadLookRoomMethod());
       case WORLD_FIRST_WALK_PLAYER ->
           List.of(
               CanonicalInitialPlayerLocationServiceGrpc.getPlaceInitialPlayerMethod(),

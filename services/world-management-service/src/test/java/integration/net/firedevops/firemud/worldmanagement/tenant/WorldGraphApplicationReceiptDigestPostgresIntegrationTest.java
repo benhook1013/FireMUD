@@ -104,7 +104,7 @@ class WorldGraphApplicationReceiptDigestPostgresIntegrationTest {
       fresh.migrate();
       fresh.validate();
       assertThat(fresh.info().pending()).isEmpty();
-      assertThat(fresh.info().current().getVersion().getVersion()).isEqualTo("1080");
+      assertThat(fresh.info().current().getVersion().getVersion()).isEqualTo("1081");
 
       FunctionMetadata graph = functionMetadata(freshDsl, freshSchema, GRAPH_GUARD);
       FunctionMetadata receipt = functionMetadata(freshDsl, freshSchema, RECEIPT_GUARD);
