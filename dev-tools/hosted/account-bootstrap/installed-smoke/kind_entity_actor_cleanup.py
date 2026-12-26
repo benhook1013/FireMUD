@@ -168,6 +168,7 @@ REVOKE UPDATE (status,character_uuid,completed_at) ON entity_management_service.
 REVOKE UPDATE (playable_state_namespace_id) ON entity_management_service.entity_playable_state_namespace_scopes FROM entity_fixture_actor_writer;
 REVOKE UPDATE (entity_tenant_row_id) ON entity_management_service.entity_tenant_identities FROM entity_fixture_actor_writer;
 REVOKE INSERT ON entity_management_service.entity_preseeded_actor_runtime_projections FROM entity_fixture_actor_writer;
+REVOKE SELECT (assignment_uuid) ON entity_management_service.entity_ordinary_dev_assignment_refusals FROM entity_fixture_actor_writer;
 REVOKE USAGE ON SEQUENCE entity_management_service.entity_runtime_entity_id_sequence,
   entity_management_service.characters_id_seq,
   entity_management_service.entity_tenant_identities_entity_tenant_row_id_seq FROM entity_fixture_actor_writer;
