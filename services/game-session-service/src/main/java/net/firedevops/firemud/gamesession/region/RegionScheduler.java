@@ -50,6 +50,7 @@ public final class RegionScheduler implements AutoCloseable {
   private boolean closed;
   private boolean started;
   private boolean deliveryQueued;
+  private boolean discoveryQueued;
 
   public RegionScheduler(
       RegionCommands commands,
@@ -81,6 +82,23 @@ public final class RegionScheduler implements AutoCloseable {
     delivery.scheduleWithFixedDelay(this::deliver, 0, 1, TimeUnit.SECONDS);
     teardown.scheduleWithFixedDelay(this::drain, 0, 1, TimeUnit.SECONDS);
     clock.scheduleWithFixedDelay(this::pulse, 0, 2, TimeUnit.MILLISECONDS);
+  }
+
+  /**
+   * Coalesce transfer requests on the discovery thread. An in-flight scan may already have
+   * snapshotted the roster, so allow one follow-up. Never interrupt a live slot's backoff.
+   */
+  synchronized void requestDiscovery(CommandRegion region, long epoch) {
+    if (!started || closed || discoveryQueued) return;
+    var slot = regions.get(region);
+    if (slot != null && !slot.run.lost() && slot.run.target.epoch() >= epoch) return;
+    discoveryQueued = true;
+    discovery.execute(() -> {
+      synchronized (RegionScheduler.this) {
+        discoveryQueued = false;
+      }
+      discover();
+    });
   }
 
   /** Backpressure for new moves only. Outstanding commands retain their identities. */

@@ -22,6 +22,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.ObjLongConsumer;
 import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
@@ -60,6 +61,7 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
           2, Thread.ofPlatform().daemon().name("region-release-", 0).factory());
   private final RegionCommands.Recovery recovery;
   private final Script script;
+  private volatile ObjLongConsumer<CommandRegion> transferRequest;
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -100,14 +102,31 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     }
   }
 
+  /** Bind the scheduler's assignment hint when composing the playable service. */
+  public void onTransferRequest(ObjLongConsumer<CommandRegion> request) {
+    transferRequest = java.util.Objects.requireNonNull(request);
+  }
+
+  /** Once per validated transfer, before the bounded wait. This never grants a lease. */
+  void requestTransfer(Source source, long epoch) {
+    if (epoch < 1) throw unavailable();
+    var request = transferRequest;
+    if (request != null) {
+      request.accept(scope(source.tenantId(), source.gameInstanceId(), source.regionId()), epoch);
+    }
+  }
+
+  private static CommandRegion scope(UUID tenant, UUID instance, UUID region) {
+    return CommandRegion.newBuilder()
+        .setTenantId(tenant.toString())
+        .setGameInstanceId(instance.toString())
+        .setRegionId(region.toString())
+        .build();
+  }
+
   /** Receives only a relinquished, physically verified PLAY grant. Never export its token. */
   void accept(UUID tenant, UUID instance, UUID region, long epoch, String token) {
-    var scope =
-        CommandRegion.newBuilder()
-            .setTenantId(tenant.toString())
-            .setGameInstanceId(instance.toString())
-            .setRegionId(region.toString())
-            .build();
+    var scope = scope(tenant, instance, region);
     var grant = new Grant(scope, epoch, 1, token, false);
     if (!grant.current() || pending.putIfAbsent(scope, grant) != null) throw unavailable();
   }
