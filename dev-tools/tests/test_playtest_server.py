@@ -401,17 +401,26 @@ class Entrance(unittest.TestCase):
         self.assertEqual(200, self.ask("GET", "/play")[0])
 
     def test_telnet_passes_bytes_through_and_limits_one_address(self):
-        arrived = []
-        clients = [socket.create_connection(("127.0.0.1", self.telnet), timeout=5) for _ in range(8)]
+        clients, arrived = [], []
+        self.telnet_backend.settimeout(5)
         try:
-            clients[0].sendall(b"hello")
+            for number in range(5):
+                clients.append(socket.create_connection(("127.0.0.1", self.telnet), timeout=5))
+                clients[-1].sendall(str(number).encode())
+                arrived.append(self.telnet_backend.accept()[0])
+                arrived[-1].settimeout(5)
+                self.assertEqual(str(number).encode(), arrived[-1].recv(1))
+            for _ in range(3):
+                # The refusal can arrive before or after connect() returns.
+                with (
+                    self.assertRaises((ConnectionError, EOFError)),
+                    socket.create_connection(("127.0.0.1", self.telnet), timeout=5) as refused,
+                ):
+                    if not refused.recv(1):
+                        raise EOFError
             self.telnet_backend.settimeout(1)
             with self.assertRaises(TimeoutError):
-                while True:
-                    arrived.append(self.telnet_backend.accept()[0])
-            self.assertEqual(5, len(arrived))
-            arrived[0].settimeout(5)
-            self.assertEqual(b"hello", arrived[0].recv(5))
+                self.telnet_backend.accept()
         finally:
             for client in (*clients, *arrived):
                 client.close()
