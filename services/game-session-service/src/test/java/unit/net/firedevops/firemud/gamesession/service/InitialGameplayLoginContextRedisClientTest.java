@@ -89,9 +89,12 @@ class InitialGameplayLoginContextRedisClientTest {
       assertThat(appender.list).hasSize(1);
       ILoggingEvent event = appender.list.getFirst();
       assertThat(event.getFormattedMessage())
-          .isEqualTo("Initial LOGIN context operation=QUALIFICATION reason=ACQUISITION_FAILED")
+          .startsWith(
+              "Initial LOGIN context operation=QUALIFICATION reason=ACQUISITION_FAILED causes=")
           .doesNotContain("secret evidence binding diagnostic");
-      assertThat(event.getArgumentArray()).containsExactly("QUALIFICATION", "ACQUISITION_FAILED");
+      assertThat(event.getArgumentArray())
+          .hasSize(3)
+          .startsWith("QUALIFICATION", "ACQUISITION_FAILED");
       assertThat(event.getThrowableProxy()).isNull();
     } finally {
       logger.detachAppender(appender);

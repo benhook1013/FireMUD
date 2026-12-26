@@ -56,8 +56,6 @@ import net.firedevops.firemud.account.v1.RecordPrivatePromotionResultRequest;
 import net.firedevops.firemud.account.v1.RecordSecretObservationRequest;
 import net.firedevops.firemud.accountjwtmaterializer.CanonicalMaterializerDriver;
 import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding;
-import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding.ApiCall;
-import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding.ApiResponse;
 import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding.ParsedBinding;
 import net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBinding;
 import net.firedevops.firemud.accountservice.config.AccountPublicJwksReadWorkloadGuard;
@@ -121,7 +119,6 @@ class AccountPublicJwksWriterWindowPostgresIntegrationTest {
   private static final String CLUSTER_UID = "11111111-1111-4111-8111-111111111111";
   private static final String NAMESPACE_UID = "22222222-2222-4222-8222-222222222222";
   private static final String SECRET_UID = "33333333-3333-4333-8333-333333333333";
-  private static final String CONFIG_MAP_UID = "44444444-4444-4444-8444-444444444444";
   private static final String API_DIGEST = "c".repeat(64);
   private static final String API_REVISION = "api-r1";
   private final Set<String> schemas = ConcurrentHashMap.newKeySet();
@@ -753,7 +750,7 @@ class AccountPublicJwksWriterWindowPostgresIntegrationTest {
     private final AccountJwtJwksPrepublicationService prepublication;
     private final AccountJwtSignerBootstrapCoordinator coordinator;
     private final AccountPublicJwksReadService publicRead;
-    private final ControlledTransport transport;
+    private final ControlledJwksTransport transport;
     private final AccountJwtSignerMaterializerTrustBinding materializerProvider;
     private final DefaultListableBeanFactory ownerBeans;
     private final List<String> materializerResponses = new java.util.ArrayList<>();
@@ -828,7 +825,7 @@ class AccountPublicJwksWriterWindowPostgresIntegrationTest {
               API_DIGEST);
       var api = mock(AccountJwtJwksApiBinding.class);
       when(api.current()).thenReturn(parsed);
-      transport = new ControlledTransport(parsed);
+      transport = new ControlledJwksTransport(parsed);
       configMap = new AccountJwtJwksConfigMapClient(() -> transport);
       desired = new AccountJwtSignerDesiredStateRepository(dsl);
       publication = new AccountJwtJwksPublicationRepository(dsl, desired);
@@ -1325,135 +1322,6 @@ class AccountPublicJwksWriterWindowPostgresIntegrationTest {
       return java.util.Objects.requireNonNull(
           dsl.resultQuery("SELECT COUNT(*) FROM " + table).fetchOne(0, Long.class));
     }
-  }
-
-  private static final class ControlledTransport
-      implements AccountJwtJwksConfigMapClient.ApiSession {
-    private final ParsedBinding binding;
-    private Map<String, String> data =
-        Map.of("jwks.json", "{\"keys\":[]}", "unrelated.txt", "preserve");
-    private String version = "41";
-    private int patches;
-    private boolean unavailable;
-    private final AtomicBoolean losePatchReply = new AtomicBoolean();
-    private int lostPatchReplies;
-    private Runnable projectPublishedData = () -> {};
-    private Runnable beforePatch = () -> {};
-    private Runnable afterPatch = () -> {};
-
-    private ControlledTransport(ParsedBinding binding) {
-      this.binding = binding;
-    }
-
-    @Override
-    public ParsedBinding binding() {
-      return binding;
-    }
-
-    @Override
-    public ApiResponse send(ApiCall call, byte[] body) {
-      try {
-        if (unavailable && call == ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL) {
-          return response(503, Map.of());
-        }
-        return switch (call) {
-          case REVIEW_AUTHENTICATED_PRINCIPAL ->
-              response(
-                  201,
-                  Map.of(
-                      "apiVersion",
-                      "authentication.k8s.io/v1",
-                      "kind",
-                      "SelfSubjectReview",
-                      "status",
-                      Map.of("userInfo", Map.of("username", binding.expectedApiUsername()))));
-          case READ_KUBE_SYSTEM_NAMESPACE, READ_TARGET_NAMESPACE ->
-              response(
-                  200,
-                  Map.of(
-                      "apiVersion",
-                      "v1",
-                      "kind",
-                      "Namespace",
-                      "metadata",
-                      Map.of(
-                          "name",
-                              call == ApiCall.READ_KUBE_SYSTEM_NAMESPACE
-                                  ? "kube-system"
-                                  : binding.namespace(),
-                          "uid",
-                              call == ApiCall.READ_KUBE_SYSTEM_NAMESPACE
-                                  ? CLUSTER_UID
-                                  : NAMESPACE_UID),
-                      "status",
-                      Map.of("phase", "Active")));
-          case READ_JWKS_CONFIG_MAP -> configMapResponse();
-          case PATCH_JWKS_CONFIG_MAP -> {
-            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-            beforePatch.run();
-            var patch = JSON.readTree(body);
-            assertThat(patch.path("metadata").path("uid").asText()).isEqualTo(CONFIG_MAP_UID);
-            assertThat(patch.path("metadata").path("resourceVersion").asText()).isEqualTo(version);
-            assertThat(patch.path("data").size()).isEqualTo(2);
-            assertThat(patch.path("data").has("jwks.json")).isTrue();
-            assertThat(patch.path("data").has("jwt-generation.json")).isTrue();
-            Map<String, String> changed = new LinkedHashMap<>(data);
-            for (String key : List.of("jwks.json", "jwt-generation.json")) {
-              changed.put(key, patch.path("data").path(key).asText());
-            }
-            data = Map.copyOf(changed);
-            version = Integer.toString(Integer.parseInt(version) + 1);
-            patches++;
-            projectPublishedData.run();
-            afterPatch.run();
-            if (losePatchReply.getAndSet(false)) {
-              lostPatchReplies++;
-              throw new AccountJwtJwksApiBinding.ApiTransportException();
-            }
-            yield configMapResponse();
-          }
-          default -> throw new IllegalStateException("Unexpected controlled API endpoint");
-        };
-      } catch (RuntimeException failure) {
-        throw failure;
-      } catch (Exception failure) {
-        throw new IllegalStateException(failure);
-      }
-    }
-
-    private ApiResponse configMapResponse() throws Exception {
-      return response(
-          200,
-          Map.of(
-              "apiVersion",
-              "v1",
-              "kind",
-              "ConfigMap",
-              "metadata",
-              Map.of(
-                  "name",
-                  "jwt-jwks",
-                  "namespace",
-                  binding.namespace(),
-                  "uid",
-                  CONFIG_MAP_UID,
-                  "resourceVersion",
-                  version),
-              "data",
-              data));
-    }
-
-    private static ApiResponse response(int status, Map<String, ?> value) throws Exception {
-      return new ApiResponse(status, JSON.writeValueAsBytes(value));
-    }
-
-    private void clearHooks() {
-      beforePatch = () -> {};
-      afterPatch = () -> {};
-    }
-
-    @Override
-    public void close() {}
   }
 
   private static String privateBundleJson(

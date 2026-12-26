@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -188,12 +189,13 @@ class InitialGameplayLoginCleanupOwnerTest {
       assertThat(appender.list).hasSize(1);
       ILoggingEvent event = appender.list.getFirst();
       assertThat(event.getFormattedMessage())
-          .isEqualTo("Initial LOGIN cleanup operation=ABANDON_AND_RETIRE reason=" + reason)
+          .startsWith(
+              "Initial LOGIN cleanup operation=ABANDON_AND_RETIRE reason=" + reason + " causes=")
           .doesNotContain(
               sensitiveMessage,
               ORIGINAL.requestId().toString(),
               ORIGINAL.callerContextId().toString());
-      assertThat(event.getArgumentArray()).containsExactly(reason);
+      assertThat(event.getArgumentArray()).hasSize(2).startsWith(reason);
       assertThat(event.getThrowableProxy()).isNull();
       verify(fixture.journal).abandon(ORIGINAL);
       verifyNoInteractions(fixture.closure, fixture.account);
@@ -336,6 +338,94 @@ class InitialGameplayLoginCleanupOwnerTest {
     verifyNoInteractions(fixture.journal, fixture.closure, fixture.account);
   }
 
+  @Test
+  void aHeldRetirementIsResumedFromTheJournalUntilAccountIsTerminal() {
+    Fixture fixture = new Fixture();
+    when(fixture.journal.readUnfinishedAbandonments(Optional.empty(), 64))
+        .thenReturn(List.of(ORIGINAL));
+    doReturn(Optional.empty())
+        .doAnswer(invocation -> {
+          Function<AcknowledgedClosure, CleanupObservation> continuation =
+              invocation.getArgument(1);
+          return Optional.of(continuation.apply(new AcknowledgedClosure(ORIGINAL)));
+        })
+        .when(fixture.closure)
+        .withAcknowledgedClosure(any(), any());
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
+
+    assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1); // Account still answers PENDING.
+    fixture.response = receipt(Disposition.RETIRED);
+    assertThat(fixture.owner.resumeUnfinished()).isZero();
+    assertThat(fixture.snapshot.retainedReceipt()).contains(fixture.response);
+  }
+
+  @Test
+  void anAbandonmentTheJournalCouldNotRecordIsRecordedBeforeAccountIsAsked() {
+    Fixture fixture = new Fixture();
+    fixture.response = receipt(Disposition.RETIRED);
+    fixture.failAbandon = true;
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
+    assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1);
+    assertThat(fixture.snapshot.abandoned()).isFalse();
+    verifyNoInteractions(fixture.account);
+
+    fixture.failAbandon = false;
+    fixture.events.clear();
+    assertThat(fixture.owner.resumeUnfinished()).isZero();
+    assertThat(fixture.events.indexOf("abandon")).isNotNegative();
+    assertThat(fixture.events.indexOf("abandon")).isLessThan(fixture.events.indexOf("account"));
+    assertThat(fixture.snapshot.retainedReceipt()).contains(fixture.response);
+  }
+
+  @Test
+  void anAttemptThatWasNeverReservedIsForgottenOnceTheJournalAnswers() {
+    Fixture fixture = new Fixture();
+    fixture.failAbandon = true;
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
+    doThrow(new IllegalStateException("Controlled journal failure"))
+        .doReturn(Optional.empty())
+        .when(fixture.journal)
+        .readCommitted(ORIGINAL);
+
+    assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1);
+    assertThat(fixture.owner.resumeUnfinished()).isZero();
+    clearInvocations(fixture.journal);
+    assertThat(fixture.owner.resumeUnfinished()).isZero();
+    verify(fixture.journal, never()).abandon(any());
+    verifyNoInteractions(fixture.account);
+  }
+
+  @Test
+  void anAttemptRecordedByTheSweepButStillPendingIsTriedAndCountedOnce() {
+    Fixture fixture = new Fixture();
+    fixture.failAbandon = true;
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
+    fixture.failAbandon = false;
+    when(fixture.journal.readUnfinishedAbandonments(Optional.empty(), 64))
+        .thenReturn(List.of(ORIGINAL));
+    fixture.events.clear();
+
+    assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1);
+    assertThat(fixture.events).containsOnlyOnce("account");
+  }
+
+  @Test
+  void anAbandonmentWhoseCommitWasNotAcknowledgedIsRetriedByThisProcess() {
+    Fixture fixture = new Fixture();
+    fixture.response = receipt(Disposition.RETIRED);
+    fixture.transactions.failCommit = true;
+    assertThat(fixture.owner.abandonAndRetire(ORIGINAL).status()).isEqualTo(Status.HELD);
+    assertThat(fixture.owner.resumeUnfinished()).isEqualTo(1);
+    verifyNoInteractions(fixture.account);
+
+    fixture.transactions.failCommit = false;
+    assertThat(fixture.owner.resumeUnfinished()).isZero();
+    assertThat(fixture.snapshot.retainedReceipt()).contains(fixture.response);
+    fixture.events.clear();
+    assertThat(fixture.owner.resumeUnfinished()).isZero();
+    assertThat(fixture.events).isEmpty();
+  }
+
   private static InitialGameplayLoginJournalSnapshot snapshot(
       InitialGameplayLoginAttemptCoordinates coordinates,
       boolean abandoned,
@@ -386,6 +476,7 @@ class InitialGameplayLoginCleanupOwnerTest {
     private InitialGameplayLoginJournalSnapshot snapshot =
         snapshot(ORIGINAL, false, Optional.empty(), Optional.empty(), Optional.empty());
     private InitialGameplayLoginDisposalResult response = receipt(Disposition.PENDING);
+    private boolean failAbandon;
 
     private Fixture() {
       when(journal.reserve(ORIGINAL))
@@ -403,6 +494,7 @@ class InitialGameplayLoginCleanupOwnerTest {
       when(journal.abandon(ORIGINAL))
           .thenAnswer(invocation -> {
             assertTransaction();
+            if (failAbandon) throw new IllegalStateException("Controlled journal failure");
             events.add("abandon");
             snapshot =
                 snapshot(

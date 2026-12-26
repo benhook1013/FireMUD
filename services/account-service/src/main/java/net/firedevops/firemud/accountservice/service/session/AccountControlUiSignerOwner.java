@@ -43,6 +43,30 @@ public final class AccountControlUiSignerOwner {
     return capture(null);
   }
 
+  /** Whether a signer is ACTIVE and nothing is being promoted; needs the Account transaction. */
+  boolean hasCommitted() {
+    var current = trust.current().orElseThrow(SignerSourceUnavailableException::new);
+    return repository
+        .readEnrollmentState(signerBinding(current))
+        .filter(state -> state.durableActive().isPresent() && state.preparedOperationId().isEmpty())
+        .isPresent();
+  }
+
+  /** Proves from the two mounts that the current key is exactly the captured signer. */
+  void requireMounted(Capture committed) {
+    AccountMountedJwtSignerBundle.observeMounted(
+        privateRoot, Path.of("current.key"), publicRoot, Path.of("jwks.json"), committed.expected);
+  }
+
+  private static AccountJwtSignerDesiredStateRepository.Binding signerBinding(
+      AccountJwtSignerMaterializerTrustBinding.Binding materializer) {
+    return new AccountJwtSignerDesiredStateRepository.Binding(
+        materializer.environmentId(),
+        materializer.clusterId(),
+        materializer.namespace(),
+        CustodyMode.INTERIM_ACCOUNT_ONLY_MOUNTED_FALLBACK);
+  }
+
   /** Original retained owner receipt, independently re-read rather than treated as caller proof. */
   public Capture requireOriginal(byte[] originalReceipt) {
     var observed = capture(Objects.requireNonNull(originalReceipt));
@@ -69,12 +93,7 @@ public final class AccountControlUiSignerOwner {
         || !materializer.expectedNamespaceUid().equals(publicApi.expectedNamespaceUid())) {
       throw new SignerSourceUnavailableException();
     }
-    var binding =
-        new AccountJwtSignerDesiredStateRepository.Binding(
-            materializer.environmentId(),
-            materializer.clusterId(),
-            materializer.namespace(),
-            CustodyMode.INTERIM_ACCOUNT_ONLY_MOUNTED_FALLBACK);
+    var binding = signerBinding(materializer);
     var fence =
         new TrustFence(
             materializer.expectedClusterIncarnationUid(),

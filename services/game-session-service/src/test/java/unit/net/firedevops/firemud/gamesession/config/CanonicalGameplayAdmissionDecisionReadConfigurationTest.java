@@ -11,8 +11,7 @@ class CanonicalGameplayAdmissionDecisionReadConfigurationTest {
   @Test
   void bindsOnlyTheFourSupportedAccountReads() {
     var receiver = mock(CanonicalGameplayAdmissionDecisionReadGrpcService.class);
-    var binding =
-        CanonicalGameplayAdmissionDecisionReadConfiguration.bindSpringDecisionReads(receiver);
+    var binding = CanonicalGameplayAdmissionDecisionReadConfiguration.bindDecisionReads(receiver);
     var service = CanonicalGameplayAdmissionDecisionReadServiceGrpc.SERVICE_NAME;
     assertThat(binding.getServiceDescriptor().getName()).isEqualTo(service);
     assertThat(

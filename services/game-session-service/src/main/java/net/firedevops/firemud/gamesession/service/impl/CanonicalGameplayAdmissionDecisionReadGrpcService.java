@@ -18,6 +18,7 @@ import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecis
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadEvidence;
+import net.firedevops.firemud.common.world.GrpcFirstWalkInstanceSourceClient;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleClient;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
@@ -61,6 +62,7 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcService
   private final CanonicalPublishedPlayerRouteReadService publishedReader;
   private final CanonicalGameInstanceLaunchAssociationRepository launchReader;
   private final WorldCanonicalInstanceLifecycleClient world;
+  private final GrpcFirstWalkInstanceSourceClient firstWalkWorld;
 
   public CanonicalGameplayAdmissionDecisionReadGrpcService(
       CanonicalGameplayBindingInventoryRepository repository,
@@ -87,6 +89,47 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcService
       CanonicalPublishedPlayerRouteReadService publishedReader,
       CanonicalGameInstanceLaunchAssociationRepository launchReader,
       WorldCanonicalInstanceLifecycleClient world) {
+    this(
+        repository,
+        workloadGuard,
+        workloadNamespace,
+        closureOwner,
+        routeReader,
+        publishedReader,
+        launchReader,
+        world,
+        null);
+  }
+
+  /** Explicit ordinary first-walk source-only registration. No generic World/source fallback. */
+  public static CanonicalGameplayAdmissionDecisionReadGrpcService ordinaryFirstWalkSource(
+      CanonicalGameplayBindingInventoryRepository repository,
+      CanonicalPlayerRouteReadService routeReader,
+      CanonicalPublishedPlayerRouteReadService publishedReader,
+      CanonicalGameInstanceLaunchAssociationRepository launchReader,
+      GrpcFirstWalkInstanceSourceClient firstWalkWorld) {
+    return new CanonicalGameplayAdmissionDecisionReadGrpcService(
+        repository,
+        new CanonicalGameplayAdmissionDecisionReadWorkloadGuard("playable-dev"),
+        "playable-dev",
+        null,
+        Objects.requireNonNull(routeReader),
+        Objects.requireNonNull(publishedReader),
+        Objects.requireNonNull(launchReader),
+        null,
+        Objects.requireNonNull(firstWalkWorld));
+  }
+
+  private CanonicalGameplayAdmissionDecisionReadGrpcService(
+      CanonicalGameplayBindingInventoryRepository repository,
+      CanonicalGameplayAdmissionDecisionReadWorkloadGuard workloadGuard,
+      String workloadNamespace,
+      CanonicalGameplayOriginalNewCandidateClosureRedisOwner closureOwner,
+      CanonicalPlayerRouteReadService routeReader,
+      CanonicalPublishedPlayerRouteReadService publishedReader,
+      CanonicalGameInstanceLaunchAssociationRepository launchReader,
+      WorldCanonicalInstanceLifecycleClient world,
+      GrpcFirstWalkInstanceSourceClient firstWalkWorld) {
     this.repository = Objects.requireNonNull(repository, "Game Session decision owner required");
     this.workloadGuard =
         Objects.requireNonNull(workloadGuard, "Account-only decision-read guard required");
@@ -99,6 +142,7 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcService
     this.publishedReader = publishedReader;
     this.launchReader = launchReader;
     this.world = world;
+    this.firstWalkWorld = firstWalkWorld;
   }
 
   /** Complete canonical discovery only; this manually composed receiver grants no admission. */
@@ -249,7 +293,10 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcService
       fail(observer, Status.PERMISSION_DENIED);
       return;
     }
-    if (routeReader == null || publishedReader == null || launchReader == null || world == null) {
+    if (routeReader == null
+        || publishedReader == null
+        || launchReader == null
+        || (world == null && firstWalkWorld == null)) {
       fail(observer, Status.UNAVAILABLE);
       return;
     }
@@ -262,6 +309,10 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcService
       }
       var launchBefore = readCurrentLaunch(before);
       if (launchBefore.association().isRunOwnedFixture()) {
+        if (firstWalkWorld != null) {
+          fail(observer, Status.FAILED_PRECONDITION);
+          return;
+        }
         var fixtureResponse = readRunOwnedFixtureOwner(parsed, before, launchBefore);
         if (fixtureResponse == null) {
           fail(observer, Status.FAILED_PRECONDITION);
@@ -289,7 +340,8 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcService
                 descriptor.resultDigest(),
                 association.launchBindingEvidence().releaseAttestation().evidenceDigest());
         requireOutsideSourceSql();
-        var lifecycle = readWorld(lifecycleRequest);
+        var firstWalk = firstWalkWorld == null ? null : firstWalkWorld.read(lifecycleRequest);
+        var lifecycle = firstWalk == null ? readWorld(lifecycleRequest) : firstWalk.lifecycle();
         if (lifecycle == null
             || !lifecycleRequest.equals(lifecycle.request())
             || !"ACTIVE".equals(lifecycle.lifecycleStatus())
@@ -306,6 +358,10 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcService
         }
         var launchAfter = readCurrentLaunch(after);
         if (!launchBefore.equals(launchAfter) || !sourceBefore.equals(sourceAfter)) {
+          fail(observer, Status.FAILED_PRECONDITION);
+          return;
+        }
+        if (firstWalk != null && !firstWalk.equals(firstWalkWorld.read(lifecycleRequest))) {
           fail(observer, Status.FAILED_PRECONDITION);
           return;
         }

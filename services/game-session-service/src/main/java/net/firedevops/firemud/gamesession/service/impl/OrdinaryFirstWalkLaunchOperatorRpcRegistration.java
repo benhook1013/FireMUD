@@ -23,13 +23,13 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.TrustManagerFactory;
-import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.gamesession.service.OrdinaryFirstWalkLaunchCoordinator;
+import net.firedevops.firemud.gamesession.service.OrdinaryFirstWalkLaunchCoordinator.Launched;
 import net.firedevops.firemud.gamesession.v1.FirstWalkLaunchOperatorServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.LaunchFirstWalkRealmRequest;
 import net.firedevops.firemud.gamesession.v1.LaunchFirstWalkRealmResponse;
@@ -79,7 +79,7 @@ public final class OrdinaryFirstWalkLaunchOperatorRpcRegistration {
       String loopbackAddress,
       KeyManagerFactory gameSessionServerKeys,
       TrustManagerFactory operatorOnlyTrust,
-      Function<UUID, OrdinaryFirstWalkLaunchResult> launch) {
+      Function<UUID, Launched> launch) {
     OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
         enabled, namespace, loopbackAddress);
     if (!loopbackAddress.startsWith("127.0.0.1:")) {
@@ -101,9 +101,9 @@ public final class OrdinaryFirstWalkLaunchOperatorRpcRegistration {
 
   private static final class OperatorService
       extends FirstWalkLaunchOperatorServiceGrpc.FirstWalkLaunchOperatorServiceImplBase {
-    private final Function<UUID, OrdinaryFirstWalkLaunchResult> launch;
+    private final Function<UUID, Launched> launch;
 
-    OperatorService(Function<UUID, OrdinaryFirstWalkLaunchResult> launch) {
+    OperatorService(Function<UUID, Launched> launch) {
       this.launch = launch;
     }
 
@@ -132,13 +132,15 @@ public final class OrdinaryFirstWalkLaunchOperatorRpcRegistration {
       }
       final LaunchFirstWalkRealmResponse response;
       try {
-        var receipt = launch.apply(operation);
+        var launched = launch.apply(operation);
         response =
             LaunchFirstWalkRealmResponse.newBuilder()
                 .setSchemaVersion(1)
                 .setOperatorOperationId(operation.toString())
-                .setCanonicalLaunchReceipt(ByteString.copyFrom(receipt.canonicalBytes()))
-                .setReceiptDigest(receipt.digest())
+                .setCanonicalLaunchReceipt(ByteString.copyFrom(launched.receipt().canonicalBytes()))
+                .setReceiptDigest(launched.receipt().digest())
+                .setIssuerAnchorDigest(launched.issuer().anchorDigest())
+                .setIssuerLiveEpoch(launched.issuer().liveEpoch())
                 .build();
       } catch (RuntimeException unfinished) {
         // The cause stays in this service's log. Some launches can never finish, so the caller only

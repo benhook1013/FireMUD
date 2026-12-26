@@ -56,10 +56,11 @@ public class CanonicalGameplayAdmissionDecisionReadConfiguration {
     var receiver =
         CanonicalGameplayAdmissionAbortManualFactory.createDecisionReadReceiver(
             dsl, workloadNamespace, routeReader, publishedReader, launchReader, world);
-    return () -> bindSpringDecisionReads(receiver);
+    return () -> bindDecisionReads(receiver);
   }
 
-  static ServerServiceDefinition bindSpringDecisionReads(
+  /** The four reads Account may make; also used by the ordinary first-walk composition. */
+  public static ServerServiceDefinition bindDecisionReads(
       CanonicalGameplayAdmissionDecisionReadGrpcService receiver) {
     return ServerServiceDefinition.builder(
             CanonicalGameplayAdmissionDecisionReadServiceGrpc.SERVICE_NAME)

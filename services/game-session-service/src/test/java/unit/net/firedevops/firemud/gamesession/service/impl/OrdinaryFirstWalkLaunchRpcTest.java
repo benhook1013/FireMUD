@@ -35,7 +35,9 @@ import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
+import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerBootstrap.Open;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkLaunchRepository;
+import net.firedevops.firemud.gamesession.service.OrdinaryFirstWalkLaunchCoordinator.Launched;
 import net.firedevops.firemud.gamesession.v1.FirstWalkLaunchOperatorServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.LaunchFirstWalkRealmRequest;
 import net.firedevops.firemud.gamesession.v1.LaunchFirstWalkRealmResponse;
@@ -94,7 +96,7 @@ class OrdinaryFirstWalkLaunchRpcTest {
                 operation -> {
                   launched.add(operation);
                   if (launched.size() > 1) throw new IllegalStateException("not finished");
-                  return receipt;
+                  return new Launched(receipt, new Open(null, DIGEST, "7"));
                 })
             .start();
     try {
@@ -124,6 +126,7 @@ class OrdinaryFirstWalkLaunchRpcTest {
       assertThat(response.getCanonicalLaunchReceipt().toByteArray())
           .containsExactly(receipt.canonicalBytes());
       assertThat(response.getReceiptDigest()).isEqualTo(receipt.digest());
+      assertThat(response.getIssuerLiveEpoch()).isEqualTo("7");
       assertThat(refusal(pki, "operator", server, wire, null)).isEqualTo(Status.Code.UNAVAILABLE);
       assertThat(launched)
           .containsExactly(request.operatorOperationId(), request.operatorOperationId());
@@ -265,11 +268,7 @@ class OrdinaryFirstWalkLaunchRpcTest {
   }
 
   private static Server server(
-      boolean enabled,
-      String namespace,
-      String address,
-      Pki pki,
-      Function<UUID, OrdinaryFirstWalkLaunchResult> launch)
+      boolean enabled, String namespace, String address, Pki pki, Function<UUID, Launched> launch)
       throws Exception {
     return OrdinaryFirstWalkLaunchOperatorRpcRegistration.createUnstarted(
         enabled,

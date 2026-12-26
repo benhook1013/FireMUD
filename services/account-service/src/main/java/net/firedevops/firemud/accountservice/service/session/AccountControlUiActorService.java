@@ -52,16 +52,11 @@ public final class AccountControlUiActorService {
   private final AccountControlUiSignerOwner signers;
   private final AccountControlUiCoordination registry;
   private final AccountJwtJwksTrustedSource publicSource;
-  private final SourceIdentity publicSourcePin;
-  private final AccountPublicJwksCache publicJwksCache;
+  private volatile PinnedSource pinned;
   private final DraftAuthorizationFenceRepository fences;
   private final TransactionTemplate transaction;
   private final Clock clock;
 
-  @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification =
-          "Injected Draft fence repository is an internal Account owner transaction collaborator.")
   public AccountControlUiActorService(
       AccountControlUiIssuanceRepository operations,
       AccountControlUiAccountAuthority authority,
@@ -71,6 +66,37 @@ public final class AccountControlUiActorService {
       DraftAuthorizationFenceRepository fences,
       PlatformTransactionManager transactions,
       Clock clock) {
+    this(operations, authority, signers, registry, publicSource, fences, transactions, clock, true);
+  }
+
+  /**
+   * For a process that has to start before its first signer is published: the public key source is
+   * pinned by the first use instead of here. Until then every use fails; once set, the pin never
+   * changes.
+   */
+  static AccountControlUiActorService beforeSignerPublication(
+      AccountControlUiIssuanceRepository operations,
+      AccountControlUiAccountAuthority authority,
+      AccountControlUiSignerOwner signers,
+      AccountControlUiCoordination registry,
+      AccountJwtJwksTrustedSource publicSource,
+      DraftAuthorizationFenceRepository fences,
+      PlatformTransactionManager transactions,
+      Clock clock) {
+    return new AccountControlUiActorService(
+        operations, authority, signers, registry, publicSource, fences, transactions, clock, false);
+  }
+
+  private AccountControlUiActorService(
+      AccountControlUiIssuanceRepository operations,
+      AccountControlUiAccountAuthority authority,
+      AccountControlUiSignerOwner signers,
+      AccountControlUiCoordination registry,
+      AccountJwtJwksTrustedSource publicSource,
+      DraftAuthorizationFenceRepository fences,
+      PlatformTransactionManager transactions,
+      Clock clock,
+      boolean requirePublishedSource) {
     this.operations = Objects.requireNonNull(operations);
     this.authority = Objects.requireNonNull(authority);
     this.signers = Objects.requireNonNull(signers);
@@ -78,12 +104,26 @@ public final class AccountControlUiActorService {
     this.publicSource = Objects.requireNonNull(publicSource);
     this.fences = Objects.requireNonNull(fences);
     this.clock = Objects.requireNonNull(clock);
-    this.publicSourcePin = this.publicSource.sourceIdentity();
-    this.publicJwksCache =
-        new AccountPublicJwksCache(
-            this.publicSource, publicSourcePin, this.clock, Duration.ofSeconds(30));
+    if (requirePublishedSource) pinned();
     transaction = new TransactionTemplate(Objects.requireNonNull(transactions));
     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+  }
+
+  private record PinnedSource(SourceIdentity identity, AccountPublicJwksCache cache) {}
+
+  private PinnedSource pinned() {
+    var current = pinned;
+    if (current != null) return current;
+    synchronized (this) {
+      if (pinned == null) {
+        var identity = publicSource.sourceIdentity();
+        pinned =
+            new PinnedSource(
+                identity,
+                new AccountPublicJwksCache(publicSource, identity, clock, Duration.ofSeconds(30)));
+      }
+      return pinned;
+    }
   }
 
   public AuthenticatedActor authenticate(
@@ -506,9 +546,10 @@ public final class AccountControlUiActorService {
   AcceptedSignerKey readAcceptedSignerKey(String keyId) {
     outsideSql();
     try {
+      // The source refuses to load before it is pinned, and after a restart this can be first.
+      var identity = pinned().identity();
       String fingerprint =
-          AccountJwtJwksTrustedSource.publicKeyFingerprint(
-                  publicSource.load(), publicSourcePin, keyId)
+          AccountJwtJwksTrustedSource.publicKeyFingerprint(publicSource.load(), identity, keyId)
               .orElseThrow(AccountControlUiActorService::denied);
       return new AcceptedSignerKey(keyId, fingerprint);
     } catch (AccountPublicJwksCache.SourceUnavailableException unavailable) {
@@ -558,8 +599,8 @@ public final class AccountControlUiActorService {
   SignedObservation verifySigned(String compactJwt) {
     outsideSql();
     return new SignedObservation(
-        new AccountAsymmetricJwtVerifier(publicJwksCache, clock).verify(compactJwt, POLICY),
-        publicSourcePin);
+        new AccountAsymmetricJwtVerifier(pinned().cache(), clock).verify(compactJwt, POLICY),
+        pinned().identity());
   }
 
   void requireSignerIdentity(

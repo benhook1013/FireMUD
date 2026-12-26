@@ -16,6 +16,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
@@ -108,7 +109,7 @@ public final class InitialGameplayLoginContextRedisClient {
       held.requireCurrent();
       return Optional.of(held);
     } catch (RuntimeException unavailable) {
-      warn("QUALIFICATION", "ACQUISITION_FAILED");
+      warn("QUALIFICATION", "ACQUISITION_FAILED", unavailable);
       if (lease != null) {
         try {
           lease.close();
@@ -197,13 +198,21 @@ public final class InitialGameplayLoginContextRedisClient {
       held.requireCurrent();
       return Optional.of(desired);
     } catch (RuntimeException failure) {
-      warn(operation, "MUTATION_FAILED");
+      warn(operation, "MUTATION_FAILED", failure);
       return Optional.empty();
     }
   }
 
   private static void warn(String operation, String reason) {
     LOG.warn("Initial LOGIN context operation={} reason={}", operation, reason);
+  }
+
+  private static void warn(String operation, String reason, RuntimeException failure) {
+    LOG.warn(
+        "Initial LOGIN context operation={} reason={} causes={}",
+        operation,
+        reason,
+        FailureCauses.of(failure));
   }
 
   private RedisScriptDescriptor requireDescriptor() {

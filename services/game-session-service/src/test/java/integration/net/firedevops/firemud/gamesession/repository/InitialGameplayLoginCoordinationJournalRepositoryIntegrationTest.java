@@ -2,6 +2,7 @@ package integration.net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import com.google.protobuf.ByteString;
 import java.nio.charset.StandardCharsets;
@@ -536,6 +537,67 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
       assertThatThrownBy(() -> journal.readRetainedPage(Optional.empty(), limit))
           .isInstanceOf(IllegalArgumentException.class);
     }
+  }
+
+  @Test
+  void onlyAbandonedOriginalsWithoutATerminalReceiptAreUnfinished() {
+    var reserved = coordinates();
+    var held = coordinates();
+    var pending = coordinates();
+    var retired = coordinates();
+    var tokenless = coordinates();
+    var all = List.of(reserved, held, pending, retired, tokenless);
+    all.forEach(this::reserve);
+    transactions.executeWithoutResult(status -> {
+      journal.abandon(held);
+      for (var original : List.of(pending, retired, tokenless)) {
+        journal.abandon(original);
+        journal.freezeRetirementRequest(original);
+      }
+      journal.recordDisposalReceipt(
+          pending, receipt(pending, UUID.randomUUID(), Disposition.PENDING));
+      journal.recordDisposalReceipt(
+          tokenless, receipt(tokenless, UUID.randomUUID(), Disposition.NO_TOKEN));
+      journal.recordDisposalReceipt(
+          retired, receipt(retired, UUID.randomUUID(), Disposition.RETIRED));
+    });
+
+    var first = journal.readUnfinishedAbandonments(Optional.empty(), 1);
+    var second = journal.readUnfinishedAbandonments(Optional.of(first.getFirst().requestId()), 128);
+    assertThat(first).hasSize(1);
+    assertThat(second).hasSize(1);
+    assertThat(List.of(first.getFirst(), second.getFirst()))
+        .containsExactlyInAnyOrder(held, pending);
+    assertThat(journal.readUnfinishedAbandonments(Optional.of(second.getFirst().requestId()), 128))
+        .isEmpty();
+  }
+
+  @Test
+  void aRowSomeoneElseKeepsLockedFailsInsteadOfWaitingForever() throws Exception {
+    var stuck = coordinates();
+    var next = coordinates();
+    reserve(stuck);
+    reserve(next);
+    try (var holder = dataSource.getConnection()) {
+      holder.setAutoCommit(false);
+      DSL.using(holder, SQLDialect.POSTGRES)
+          .fetchSingle(
+              "SELECT request_id FROM " + TABLE + " WHERE request_id = ? FOR UPDATE",
+              stuck.requestId());
+      assertTimeoutPreemptively(
+          Duration.ofSeconds(20),
+          () -> {
+            assertThatThrownBy(
+                    () -> transactions.executeWithoutResult(status -> journal.abandon(stuck)))
+                .isInstanceOfSatisfying(
+                    DataAccessException.class,
+                    failure -> assertThat(failure.sqlState()).isEqualTo("55P03"));
+            transactions.executeWithoutResult(status -> journal.abandon(next));
+          });
+      holder.rollback();
+    }
+    assertThat(journal.readCommitted(stuck).orElseThrow().abandoned()).isFalse();
+    assertThat(journal.readCommitted(next).orElseThrow().abandoned()).isTrue();
   }
 
   private void reserve(InitialGameplayLoginAttemptCoordinates original) {

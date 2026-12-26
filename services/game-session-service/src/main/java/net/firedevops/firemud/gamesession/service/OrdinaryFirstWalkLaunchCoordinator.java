@@ -11,6 +11,9 @@ import net.firedevops.firemud.gamesession.client.FirstWalkLaunchAuthorizationCli
 import net.firedevops.firemud.gamesession.client.FirstWalkLaunchAuthorizationClient.Authorization;
 import net.firedevops.firemud.gamesession.client.StartSessionOperatorRedemptionClient;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository;
+import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkCurrentness;
+import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerBootstrap;
+import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerBootstrap.Open;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkLaunchRepository;
 import org.jooq.DSLContext;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -18,8 +21,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 /**
  * Runs the one launch that a creator's held operator operation permits: Account authorizes it, this
- * service reserves and redeems that authorization once, the launch owner opens the realm, and
- * Account settles the hold from the retained receipt.
+ * service reserves and redeems that authorization once, the launch owner opens the realm, Account
+ * settles the hold from the retained receipt, and the gameplay issuer is opened.
  *
  * <p>Repeating a call never authorizes twice. Once the launch is retained the call continues from
  * retained evidence; an attempt that was reserved but never retained stays reconciliation-only.
@@ -50,7 +53,12 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
     OrdinaryFirstWalkLaunchResult continueRetained(OrdinaryFirstWalkLaunchRequest request);
 
     String settle(UUID operatorOperationId);
+
+    Open openIssuer(OrdinaryFirstWalkLaunchRequest request, OrdinaryFirstWalkLaunchResult receipt);
   }
+
+  /** The committed launch receipt and the open gameplay issuer. */
+  public record Launched(OrdinaryFirstWalkLaunchResult receipt, Open issuer) {}
 
   OrdinaryFirstWalkLaunchCoordinator(Steps steps) {
     this.steps = Objects.requireNonNull(steps, "steps");
@@ -68,12 +76,16 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
       GameSessionStartSessionOperatorAttemptRepository attempts,
       StartSessionOperatorRedemptionClient redemption,
       FirstWalkLaunchAuthorizationClient authorizations,
-      OrdinaryDevLaunchOwner owner) {
+      OrdinaryDevLaunchOwner owner,
+      OrdinaryFirstWalkCurrentness currentness,
+      OrdinaryFirstWalkIssuerBootstrap issuer) {
     if (!enabled || !OrdinaryFirstWalkLaunchRequest.NAMESPACE.equals(namespace)) {
       throw new IllegalArgumentException("Explicit playable-dev launch coordinator required");
     }
     Objects.requireNonNull(authorizations, "authorizations");
     Objects.requireNonNull(owner, "owner");
+    Objects.requireNonNull(currentness, "currentness");
+    Objects.requireNonNull(issuer, "issuer");
     var launches = new OrdinaryFirstWalkLaunchRepository(dsl, attempts, transactions);
     var redeemer =
         new GameSessionStartSessionOperatorAuthorizationCoordinator(
@@ -117,11 +129,21 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
           public String settle(UUID operation) {
             return authorizations.settle(operation);
           }
+
+          @Override
+          public Open openIssuer(
+              OrdinaryFirstWalkLaunchRequest request, OrdinaryFirstWalkLaunchResult receipt) {
+            return issuer.ensureOpen(
+                currentness
+                    .requireLaunched(
+                        request.canonicalTenantId(), receipt.realmId(), receipt.gameInstanceId())
+                    .identity());
+          }
         });
   }
 
   /** Launches, continues or reads back; call again with the same operation after any failure. */
-  public OrdinaryFirstWalkLaunchResult launch(UUID operatorOperationId) {
+  public Launched launch(UUID operatorOperationId) {
     Objects.requireNonNull(operatorOperationId, "operatorOperationId");
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
@@ -135,7 +157,7 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
     }
   }
 
-  private OrdinaryFirstWalkLaunchResult run(UUID operation) {
+  private Launched run(UUID operation) {
     var original = live.get(operation);
     var request = original != null ? original.request() : steps.retained(operation);
     OrdinaryFirstWalkLaunchResult receipt;
@@ -166,7 +188,7 @@ public final class OrdinaryFirstWalkLaunchCoordinator {
     if (!receipt.digest().equals(steps.settle(operation))) {
       throw unavailable("Account settled another receipt");
     }
-    return receipt;
+    return new Launched(receipt, steps.openIssuer(request, receipt));
   }
 
   private record Live(

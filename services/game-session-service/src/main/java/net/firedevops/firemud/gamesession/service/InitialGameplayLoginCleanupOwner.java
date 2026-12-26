@@ -1,7 +1,13 @@
 package net.firedevops.firemud.gamesession.service;
 
+import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayLoginAccountClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
@@ -24,6 +30,12 @@ import org.springframework.transaction.support.TransactionTemplate;
  */
 public final class InitialGameplayLoginCleanupOwner {
   private static final Logger LOG = LoggerFactory.getLogger(InitialGameplayLoginCleanupOwner.class);
+
+  private static final int PAGE = 64;
+
+  /** Originals whose abandonment never became durable. Non-secret, and lost with this process. */
+  private final Set<InitialGameplayLoginAttemptCoordinates> unrecorded =
+      ConcurrentHashMap.newKeySet();
 
   private final InitialGameplayLoginCoordinationJournalRepository journal;
   private final InitialGameplayLoginAttemptClosure closure;
@@ -79,6 +91,7 @@ public final class InitialGameplayLoginCleanupOwner {
     Objects.requireNonNull(coordinates, "coordinates");
     requireNoTransaction();
     Optional<InitialGameplayLoginDisposalResult> retainedReceipt = Optional.empty();
+    boolean recorded = false;
     try {
       var abandoned = transaction.execute(status -> journal.abandon(coordinates));
       requireSnapshot(coordinates, abandoned);
@@ -87,6 +100,8 @@ public final class InitialGameplayLoginCleanupOwner {
       if (!readback.abandoned()) {
         throw new JournalUnavailableException();
       }
+      recorded = true;
+      unrecorded.remove(coordinates);
       Optional<InitialGameplayLoginDisposalResult> previous = retainedReceipt;
       return closure
           .withAcknowledgedClosure(
@@ -97,9 +112,59 @@ public final class InitialGameplayLoginCleanupOwner {
       // No potentially sensitive transport/SQL/parser diagnostics become retained evidence.
       String reason =
           unavailableOrConflicting instanceof JournalConflictException ? "CONFLICT" : "UNAVAILABLE";
-      LOG.warn("Initial LOGIN cleanup operation=ABANDON_AND_RETIRE reason={}", reason);
+      LOG.warn(
+          "Initial LOGIN cleanup operation=ABANDON_AND_RETIRE reason={} causes={}",
+          reason,
+          FailureCauses.of(unavailableOrConflicting));
+      if (unavailableOrConflicting instanceof JournalConflictException) {
+        unrecorded.remove(coordinates);
+      } else if (!recorded) {
+        unrecorded.add(coordinates);
+      }
       return held(coordinates, retainedReceipt);
     }
+  }
+
+  /**
+   * Repeats the exact retirement of every abandoned original without a terminal Account receipt,
+   * including originals another process abandoned. It never abandons an attempt nobody gave up. One
+   * stuck original does not hold back the others. Returns how many are left.
+   */
+  public int resumeUnfinished() {
+    requireNoTransaction();
+    var remaining = new HashSet<InitialGameplayLoginAttemptCoordinates>();
+    for (var coordinates : List.copyOf(unrecorded)) {
+      if (neverReserved(coordinates)) {
+        unrecorded.remove(coordinates);
+      } else if (!terminal(abandonAndRetire(coordinates))) {
+        remaining.add(coordinates);
+      }
+    }
+    Optional<UUID> after = Optional.empty();
+    while (true) {
+      var page = journal.readUnfinishedAbandonments(after, PAGE);
+      for (var coordinates : page) {
+        if (!remaining.contains(coordinates) && !terminal(abandonAndRetire(coordinates))) {
+          remaining.add(coordinates);
+        }
+      }
+      if (page.size() < PAGE) return remaining.size();
+      after = Optional.of(page.getLast().requestId());
+    }
+  }
+
+  /** Account is asked only after a reservation was read back, so without one nothing is left. */
+  private boolean neverReserved(InitialGameplayLoginAttemptCoordinates coordinates) {
+    try {
+      return journal.readCommitted(coordinates).isEmpty();
+    } catch (RuntimeException unavailable) {
+      return false;
+    }
+  }
+
+  private static boolean terminal(CleanupObservation observation) {
+    return observation.status() == Status.ACCOUNT_RETIRED
+        || observation.status() == Status.ACCOUNT_NO_TOKEN;
   }
 
   private CleanupObservation retireWithinQualifiedClosure(

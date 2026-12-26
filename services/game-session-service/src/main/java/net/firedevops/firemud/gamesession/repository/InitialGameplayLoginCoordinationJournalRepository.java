@@ -211,6 +211,30 @@ public final class InitialGameplayLoginCoordinationJournalRepository {
     });
   }
 
+  /** Abandoned originals whose Account retirement has no terminal receipt yet. */
+  public List<InitialGameplayLoginAttemptCoordinates> readUnfinishedAbandonments(
+      Optional<UUID> afterRequestId, int limit) {
+    Objects.requireNonNull(afterRequestId, "afterRequestId");
+    if (limit <= 0 || limit > 128) {
+      throw new IllegalArgumentException("LOGIN journal page size must be between 1 and 128");
+    }
+    requireNoTransaction();
+    return dsl.connectionResult(connection -> {
+      requireConnection(connection, false);
+      return DSL.using(connection, SQLDialect.POSTGRES)
+          .fetch(
+              "SELECT * FROM "
+                  + TABLE
+                  + " WHERE abandoned AND disposal_disposition IS DISTINCT FROM 'RETIRED'"
+                  + " AND disposal_disposition IS DISTINCT FROM 'NO_TOKEN'"
+                  + " AND (?::uuid IS NULL OR request_id > ?::uuid) ORDER BY request_id LIMIT ?",
+              afterRequestId.orElse(null),
+              afterRequestId.orElse(null),
+              limit)
+          .map(row -> decode(row).coordinates());
+    });
+  }
+
   private InitialGameplayLoginJournalSnapshot locked(
       InitialGameplayLoginAttemptCoordinates coordinates) {
     Record row =
@@ -298,6 +322,8 @@ public final class InitialGameplayLoginCoordinationJournalRepository {
       requireConnection(connection, true);
       return null;
     });
+    // One held row must fail its own attempt, not stop the cleanup sweep behind it.
+    dsl.execute("SET LOCAL lock_timeout = '5s'");
   }
 
   private static void requireConnection(Connection connection, boolean mutation)
