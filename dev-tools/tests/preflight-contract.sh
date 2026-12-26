@@ -245,6 +245,9 @@ import os
 import pathlib
 import sys
 
+if any("pg_stat_activity" in arg for arg in sys.argv):
+    print(0)
+    raise SystemExit
 pathlib.Path(os.environ["PSQL_CAPTURE"]).write_bytes(sys.stdin.buffer.read())
 pathlib.Path(os.environ["PSQL_ARGS_CAPTURE"]).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
 ''',
