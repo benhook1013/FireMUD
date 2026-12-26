@@ -1804,6 +1804,12 @@ final class CanonicalGameplayRegionLeaseOwner {
         status.ownerInstanceId());
   }
 
+  private boolean boundedBridge() {
+    // A grant shared with the scheduler can change hands during PLAY. Every bridge proof
+    // needs an operation deadline even when the Redis client opens a connection per check.
+    return scheduler != null || redisOwner.requiresHeldTransport();
+  }
+
   BridgeContext currentBridgeContext(Installation installation) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(installation, "installation");
@@ -1839,7 +1845,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       requireLiveTransferFreshness(transferFreshness);
     }
     OperationDeadline bridgeDeadline =
-        transferFreshness == null && redisOwner.requiresHeldTransport()
+        transferFreshness == null && boundedBridge()
             ? OperationDeadline.start(clock, Long.MAX_VALUE)
                 .withElapsedLimit(
                     Duration.ofMillis(
@@ -1971,7 +1977,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     Objects.requireNonNull(reference, "runtimeReference");
     if (!installation.owner.equals(this) || installation.evidence == null) throw unavailable();
 
-    if (deadline == null) {
+    if (deadline == null && scheduler == null) {
       var proof =
           readOriginalNewFinalBindingProof(
               installation, finalAdmissionSource, reference, null, redisOwner);
@@ -1982,7 +1988,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     }
     return CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
         clock,
-        deadline,
+        deadline == null ? OperationDeadline.start(clock, Long.MAX_VALUE) : deadline,
         budget -> {
           var proof =
               redisOwner.onOneConnection(
@@ -2351,7 +2357,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     if (deadline != null) {
       return redisOwner.forHandoffDeadline(clock, deadline);
     }
-    if (redisOwner.requiresHeldTransport()) throw unavailable();
+    if (boundedBridge()) throw unavailable();
     return redisOwner;
   }
 
@@ -2374,8 +2380,7 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayRuntimeActorReference reference,
       String preparedWorldSourceDigest) {
     BridgeContext context = currentBridgeContext(installation);
-    var freshness =
-        redisOwner.requiresHeldTransport() ? context.grantDeadline() : context.transferFreshness();
+    var freshness = boundedBridge() ? context.grantDeadline() : context.transferFreshness();
     requireLiveTransferFreshness(freshness);
     var currentWorld =
         resolveExactBridgeSource(
