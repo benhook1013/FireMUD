@@ -26,6 +26,30 @@ service OrdinaryDevPreseededActorAssignmentService {
       returns (AssignPreseededActorResponse);
   rpc ReadAssignmentReceipt(AssignPreseededActorRequest)
       returns (OrdinaryDevPreseededActorAssignmentReceipt);
+  // Account only. After the original order expired, either finds the committed assignment or
+  // records a permanent refusal that also blocks every later write.
+  rpc ResolveExpiredAssignment(AssignPreseededActorRequest)
+      returns (OrdinaryDevPreseededActorAssignmentOutcome);
+  // Account only. Returns what is already recorded; absence is NOT_FOUND and decides nothing.
+  rpc ReadAssignmentOutcome(AssignPreseededActorRequest)
+      returns (OrdinaryDevPreseededActorAssignmentOutcome);
+}
+
+message OrdinaryDevPreseededActorAssignmentOutcome {
+  uint32 schema_version = 1;
+  oneof result {
+    OrdinaryDevPreseededActorAssignmentReceipt committed = 2;
+    OrdinaryDevPreseededActorAssignmentRefusal refused = 3;
+  }
+}
+
+// Permanent proof that this assignment did not create an actor and never will.
+message OrdinaryDevPreseededActorAssignmentRefusal {
+  uint32 schema_version = 1;
+  AssignPreseededActorRequest intent = 2;
+  // The exact original Account order that expired before any assignment committed.
+  string original_grant_digest = 3;
+  int64 expired_grant_epoch_millis = 4;
 }
 
 message OrdinaryDevPreseededActorAssignmentReceipt {

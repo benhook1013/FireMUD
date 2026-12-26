@@ -6,6 +6,11 @@ option java_multiple_files = true;
 
 // Explicit private dedicated operator mTLS listener only. No credential is returned.
 service DevHumanAuthoringOperatorService {
+  // Registers one person of this installation, its creator or a player, through Account's own
+  // registration rules. The same operation id and details return the original account. It refuses
+  // taken details, and any new person once the installation has eight accounts.
+  rpc RegisterHuman(DevHumanRegisterHumanRequest)
+      returns (DevHumanRegisterHumanResponse);
   // Signs the creator in and returns the installer's exact terms and adult statement to show.
   rpc ReadCreatorTerms(DevHumanReadCreatorTermsRequest) returns (DevHumanReadCreatorTermsResponse);
   // Records the signed-in creator's explicit answer. The same acceptance id returns its original.
@@ -26,6 +31,16 @@ service DevHumanAuthoringOperatorService {
   // primary request id continue an interrupted publication.
   rpc PublishCommittedDraft(DevHumanPublishCommittedDraftRequest)
       returns (DevHumanPublishCommittedDraftResponse);
+  // Holds the creator's permission for one exact launch for at most 30 seconds. It launches
+  // nothing: Game Session's LaunchFirstWalkRealm must start within that time.
+  rpc ClaimFirstWalkLaunch(DevHumanClaimFirstWalkLaunchRequest)
+      returns (DevHumanClaimFirstWalkLaunchResponse);
+  // The one authored first-walk character. The original creator orders it for a player who has
+  // already joined the world. Registered only when the published-realm source is supplied.
+  rpc AssignPreseeded(DevHumanAssignPreseededRequest)
+      returns (DevHumanAssignPreseededResponse);
+  rpc ReadPreseededReceipt(DevHumanReadPreseededReceiptRequest)
+      returns (DevHumanAssignPreseededResponse);
 }
 
 // Repeated fields retain duplicate occurrence visibility. Human primary inputs are transient.
@@ -34,6 +49,19 @@ message DevHumanPrimary {
   repeated string caller_context_id = 2;
   repeated string email = 3;
   repeated string secret = 4;
+}
+// The secret is transient: only Account's ordinary salted verifier is stored.
+message DevHumanRegisterHumanRequest {
+  repeated int32 schema_version = 1;
+  repeated string operation_id = 2;
+  repeated string username = 3;
+  repeated string email = 4;
+  repeated string secret = 5;
+}
+message DevHumanRegisterHumanResponse {
+  repeated int32 schema_version = 1;
+  repeated string operation_id = 2;
+  repeated string account_id = 3;
 }
 message DevHumanReadCreatorTermsRequest {
   repeated int32 schema_version = 1;
@@ -175,4 +203,52 @@ message DevHumanPublishCommittedDraftResponse {
   // PUBLISHED, ABORTED, or UNRESOLVED. Retry UNRESOLVED with the same operation id.
   repeated string outcome = 3;
   repeated string publish_request_id = 4;
+}
+
+message DevHumanClaimFirstWalkLaunchRequest {
+  repeated int32 schema_version = 1;
+  repeated DevHumanPrimary primary = 2;
+  repeated bytes initial_draft_receipt = 3;
+  // Canonical ordinary-first-walk-launch-request/v1 of the published world.
+  repeated bytes canonical_launch_request = 4;
+}
+message DevHumanClaimFirstWalkLaunchResponse {
+  repeated int32 schema_version = 1;
+  repeated string operator_operation_id = 2;
+  repeated int64 valid_before_epoch_millis = 3;
+  // HELD or COMMITTED.
+  repeated string outcome = 4;
+}
+
+// The fixed first-walk choice, the creator's transient primary sign-in and the original operation
+// id. The player is an account of this installation. Account derives the tenant, version, creator,
+// assignment id and target from owner records.
+message DevHumanAssignPreseededRequest {
+  repeated int32 schema_version = 1;
+  repeated string operator_operation_id = 2;
+  repeated string character_choice = 3;
+  repeated string primary_email = 4;
+  repeated string primary_secret = 5;
+  repeated string player_account_id = 6;
+}
+
+message DevHumanAssignPreseededResponse {
+  enum Refusal {
+    REFUSAL_UNSPECIFIED = 0;
+    PLAYER_NOT_ELIGIBLE = 1;
+  }
+  repeated int32 schema_version = 1;
+  repeated string operator_operation_id = 2;
+  repeated string outcome = 3;
+  repeated bytes committed_receipt = 4;
+  repeated string committed_receipt_digest = 5;
+  // Alone with the operation id. Nothing was ordered: the player has not joined or may not play.
+  // The same operation id may be ordered again after the player's JOIN.
+  repeated Refusal refusal = 6;
+}
+
+// Reads one settled receipt. It takes no sign-in and issues no grant.
+message DevHumanReadPreseededReceiptRequest {
+  repeated int32 schema_version = 1;
+  repeated string operator_operation_id = 2;
 }

@@ -494,6 +494,101 @@ public final class GrpcRequestBytePolicy {
                     .MAX_REQUEST_WIRE_BYTES)));
   }
 
+  /** Account custody keeps its server bound; the operation read has a smaller request cap. */
+  public static GrpcRequestBytePolicy devOperatorCustody() {
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.account.v1.DevOperatorCustodyServiceGrpc
+                    .getReadPreseededOperationMethod(),
+                net.firedevops.firemud.common.authoring.PreseededAssignmentOperationCodec
+                    .MAX_REQUEST_BYTES)));
+  }
+
+  /** Entity's ordinary assignment write plus its Account, World and Game Session reads. */
+  public static GrpcRequestBytePolicy ordinaryDevEntityPreseededAssignment() {
+    int limit =
+        net.firedevops.firemud.common.authoring.OrdinaryDevPreseededAssignmentWire.MAX_WIRE_BYTES;
+    return new GrpcRequestBytePolicy(
+        limit,
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.entitymanagement.v1
+                    .OrdinaryDevPreseededActorAssignmentServiceGrpc.getAssignPreseededActorMethod(),
+                limit),
+            new MethodBound(
+                net.firedevops.firemud.entitymanagement.v1
+                    .OrdinaryDevPreseededActorAssignmentServiceGrpc
+                    .getReadAssignmentReceiptMethod(),
+                limit),
+            new MethodBound(
+                net.firedevops.firemud.entitymanagement.v1
+                    .OrdinaryDevPreseededActorAssignmentServiceGrpc
+                    .getResolveExpiredAssignmentMethod(),
+                limit),
+            new MethodBound(
+                net.firedevops.firemud.entitymanagement.v1
+                    .OrdinaryDevPreseededActorAssignmentServiceGrpc
+                    .getReadAssignmentOutcomeMethod(),
+                limit),
+            new MethodBound(
+                CanonicalPreseededActorAssignmentServiceGrpc
+                    .getReadPreseededActorRuntimeReferenceMethod(),
+                limit),
+            new MethodBound(
+                CanonicalPreseededActorAssignmentServiceGrpc
+                    .getReadPreseededActorAssignmentReceiptMethod(),
+                limit),
+            new MethodBound(
+                net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterServiceGrpc
+                    .getListPreseededRosterMethod(),
+                limit),
+            new MethodBound(
+                net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterServiceGrpc
+                    .getReadSelectedPreseededAssignmentMethod(),
+                limit)));
+  }
+
+  /** Game Session's reverse owner reads for Entity; no retirement and no mutation. */
+  public static GrpcRequestBytePolicy ordinaryDevGameSessionPreseededRosterReads() {
+    return new GrpcRequestBytePolicy(
+        net.firedevops.firemud.common.world.CanonicalGameplayRosterReferenceEvidence
+            .MAX_REQUEST_BYTES,
+        List.of(
+            new MethodBound(
+                CanonicalGameplayRosterOwnerReadServiceGrpc
+                    .getGetCanonicalGameplayRosterOwnerReadMethod(),
+                net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadGrpcCodec
+                    .MAX_REQUEST_BYTES),
+            new MethodBound(
+                CanonicalGameplayRosterOwnerReadServiceGrpc
+                    .getGetPreseededActorAssignmentOwnerReadMethod(),
+                net.firedevops.firemud.common.world.PreseededActorAssignmentOwnerReadGrpcCodec
+                    .MAX_REQUEST_BYTES),
+            new MethodBound(
+                CanonicalGameplayRosterOwnerReadServiceGrpc
+                    .getGetCanonicalGameplayRosterReferenceMethod(),
+                net.firedevops.firemud.common.world.CanonicalGameplayRosterReferenceEvidence
+                    .MAX_REQUEST_BYTES)));
+  }
+
+  /** Game Session's published-realm discovery and owner read for Account's assignment. */
+  public static GrpcRequestBytePolicy ordinaryDevGameSessionAssignmentSource() {
+    return new GrpcRequestBytePolicy(
+        AUTHORING_SELECTOR_BYTES,
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.gamesession.v1
+                    .CanonicalGameplayAdmissionDecisionReadServiceGrpc
+                    .getListVisiblePublicProductionAdmissionTargetsMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamesession.v1
+                    .CanonicalGameplayAdmissionDecisionReadServiceGrpc
+                    .getGetPublishedRealmAdmissionOwnerReadMethod(),
+                AUTHORING_SELECTOR_BYTES)));
+  }
+
   public void requireExactlyRegistered(List<ServerServiceDefinition> services) {
     Set<MethodDescriptor<?, ?>> found =
         java.util.Collections.newSetFromMap(new IdentityHashMap<>());

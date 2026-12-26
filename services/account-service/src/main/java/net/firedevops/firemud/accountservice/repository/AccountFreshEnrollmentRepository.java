@@ -1,11 +1,13 @@
 package net.firedevops.firemud.accountservice.repository;
 
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.accountservice.dto.AccountPlatformRestrictionBirthSource.Category;
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.Operation;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.jooq.impl.DSL;
 
 /**
  * Manually composed internal new-Account enrollment. No Spring bean, registration route, issuer or
@@ -89,6 +91,25 @@ public final class AccountFreshEnrollmentRepository {
                   request.enrollmentId());
           return readResult(Objects.requireNonNull(completed));
         });
+  }
+
+  /** The account this enrollment originally created, if it committed. */
+  public Optional<UUID> originalAccount(UUID enrollmentId) {
+    return dsl.fetchOptional(
+            "SELECT account_uuid FROM account_fresh_enrollments WHERE enrollment_id = ?",
+            Objects.requireNonNull(enrollmentId))
+        .map(row -> row.get("account_uuid", UUID.class));
+  }
+
+  /** Whether this is exactly the request, verifier included, that the enrollment was made with. */
+  public boolean isOriginalRequest(AccountFreshEnrollmentRequest request) {
+    return dsl.fetchExists(
+        DSL.selectOne()
+            .from("account_fresh_enrollments")
+            .where(
+                "enrollment_id = ? AND request_digest = ?",
+                request.enrollmentId(),
+                request.requestDigest()));
   }
 
   private void checkCompletedSourceBoundary() {

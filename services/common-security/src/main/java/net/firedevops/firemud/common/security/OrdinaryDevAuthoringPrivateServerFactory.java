@@ -45,7 +45,10 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     GDS_PUBLICATION,
     GAME_LOGIC_PUBLICATION,
     ENTITY_PUBLICATION,
-    AUTOMATION_PUBLICATION
+    AUTOMATION_PUBLICATION,
+    ENTITY_PRESEEDED_ASSIGNMENT,
+    GAME_SESSION_PRESEEDED_ROSTER_READ,
+    GAME_SESSION_ASSIGNMENT_SOURCE_READ
   }
 
   private static final Pattern ADDRESS =
@@ -120,6 +123,12 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
           case GAME_LOGIC_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.gameLogic();
           case ENTITY_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.entity();
           case AUTOMATION_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.automation();
+          case ENTITY_PRESEEDED_ASSIGNMENT ->
+              GrpcRequestBytePolicy.ordinaryDevEntityPreseededAssignment();
+          case GAME_SESSION_PRESEEDED_ROSTER_READ ->
+              GrpcRequestBytePolicy.ordinaryDevGameSessionPreseededRosterReads();
+          case GAME_SESSION_ASSIGNMENT_SOURCE_READ ->
+              GrpcRequestBytePolicy.ordinaryDevGameSessionAssignmentSource();
         };
     // Only these purposes carry a creator credential in protected metadata; every other
     // private listener keeps the transport's smaller default.

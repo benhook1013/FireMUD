@@ -32,6 +32,7 @@ import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAut
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.TenantProvenanceKind;
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.VerifiedTenantProvenance;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantCreationBootstrapOperationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantCreationBootstrapOperationRepository.StoredOperation;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRepository;
@@ -46,6 +47,7 @@ import net.firedevops.firemud.common.account.authority.MembershipAuthorityEventV
 import net.firedevops.firemud.common.account.authority.MembershipAuthorityEventV1Codec.AuthorityTuple;
 import net.firedevops.firemud.common.account.authority.MembershipAuthorityEventV1Codec.MembershipEvent;
 import net.firedevops.firemud.common.account.authority.RuntimeMembershipAuthorityEvidenceValidator;
+import net.firedevops.firemud.common.account.authority.TenantAuthorityEventV1Codec;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
@@ -71,6 +73,7 @@ public class AccountCreatorMembershipSourceReader {
   private final AccountAuthorityOutboxRepository authorityOutboxRepository;
   private final AccountAuthoritySourceEvidenceRepository sourceEvidenceRepository;
   private final AccountTenantCreationBootstrapOperationRepository bootstrapOperations;
+  private final AccountTenantAuthorityEventRepository tenantEvents;
 
   @SuppressFBWarnings(
       value = "CT_CONSTRUCTOR_THROW",
@@ -86,7 +89,8 @@ public class AccountCreatorMembershipSourceReader {
       AccountAuthorityGenerationRepository generations,
       AccountAuthorityOutboxRepository outbox,
       AccountAuthoritySourceEvidenceRepository sources,
-      AccountTenantCreationBootstrapOperationRepository bootstrapOperations) {
+      AccountTenantCreationBootstrapOperationRepository bootstrapOperations,
+      AccountTenantAuthorityEventRepository tenantEvents) {
     this.accountRepository = Objects.requireNonNull(accounts);
     this.joinOperationRepository = Objects.requireNonNull(joins);
     this.membershipRepository = Objects.requireNonNull(memberships);
@@ -97,6 +101,7 @@ public class AccountCreatorMembershipSourceReader {
     this.authorityOutboxRepository = Objects.requireNonNull(outbox);
     this.sourceEvidenceRepository = Objects.requireNonNull(sources);
     this.bootstrapOperations = Objects.requireNonNull(bootstrapOperations);
+    this.tenantEvents = Objects.requireNonNull(tenantEvents);
   }
 
   /** Explicit owner enrollment/readback, never an absent-row authority inference. */
@@ -118,7 +123,7 @@ public class AccountCreatorMembershipSourceReader {
     CompositeSnapshot upstream =
         authorityGenerationRepository.readCompositeSnapshot(
             ISSUER, accountUuid, List.of(tenantUuid), List.of());
-    readCurrentUpstreamSourceEvidence(accountUuid, tenantUuid, upstream);
+    readCurrentUpstreamSourceEvidence(accountUuid, tenantUuid, upstream, Optional.empty());
     bootstrapOperations.assertNoContradictoryMembershipHistory(accountUuid, tenantUuid);
     String stream = membershipStreamKey(accountUuid, tenantUuid);
     if (authorityOutboxRepository.readCheckpoint(stream).isPresent()) {
@@ -140,7 +145,7 @@ public class AccountCreatorMembershipSourceReader {
     CompositeSnapshot authority = readSnapshot(accountUuid, tenantUuid);
     requireMatchingFence(authority, only(authority.memberships(), "membership"), accountUuid);
     CurrentSourceEvidence sources =
-        readCurrentUpstreamSourceEvidence(accountUuid, tenantUuid, authority);
+        readCurrentUpstreamSourceEvidence(accountUuid, tenantUuid, authority, Optional.empty());
     List<OutboxCheckpointEntry> checkpoints = new ArrayList<>(sources.checkpoints());
     checkpoints.add(new OutboxCheckpointEntry(stream, "0"));
     requireUnchangedAccountIdentity(account, accountUuid);
@@ -153,7 +158,7 @@ public class AccountCreatorMembershipSourceReader {
         tenantUuid.toString(),
         Map.of(tenantUuid.toString(), "1"),
         "1",
-        currentAuthorityTuple(tenantUuid, authority, sources),
+        birthAuthorityTuple(tenantUuid, authority, sources),
         decimal(authority.issuanceFence().value()),
         Instant.now(),
         stream,
@@ -174,8 +179,14 @@ public class AccountCreatorMembershipSourceReader {
     requirePersistedAccountIdentity(account, accountUuid);
     joinOperationRepository.lockAccount(account.getId());
     CompositeSnapshot authority = readSnapshot(accountUuid, tenantUuid);
+    // An entitlement advances the tenant without a membership transition. Capture that exact
+    // retained event; a tenant without one must still be at its birth generation.
+    Optional<TenantAuthorityEventV1Codec.Event> tenantEvent =
+        tenantEvents.hasCurrentSource(tenantUuid)
+            ? Optional.of(tenantEvents.readCurrentSourceSelection(tenantUuid).checkpoint())
+            : Optional.empty();
     CurrentSourceEvidence upstream =
-        readCurrentUpstreamSourceEvidence(accountUuid, tenantUuid, authority);
+        readCurrentUpstreamSourceEvidence(accountUuid, tenantUuid, authority, tenantEvent);
     FreshTenantCreationEvidence creation =
         freshTenantIdentityAssociationRepository
             .read(tenantUuid)
@@ -285,9 +296,11 @@ public class AccountCreatorMembershipSourceReader {
     checkpoints.add(new OutboxCheckpointEntry(stream, "1"));
     List<OutboxSourceEvidence> sources = new ArrayList<>(upstream.sourceEvidence());
     sources.add(sourceEvidence(checkpoint, event));
-    AuthorityTuple tuple = currentAuthorityTuple(tenantUuid, authority, upstream);
+    AuthorityTuple birthTuple = birthAuthorityTuple(tenantUuid, authority, upstream);
     Map<String, String> version =
         Map.of(tenantUuid.toString(), Long.toString(membership.getMembershipVersion()));
+    // The creator's one membership event was committed at the tenant's birth, so it is bound to
+    // that generation; the later tenant event is verified by its own owner above.
     var boundEvent =
         RuntimeMembershipAuthorityEvidenceValidator.validate(
             validatorSnapshot(
@@ -299,7 +312,7 @@ public class AccountCreatorMembershipSourceReader {
                 version,
                 Long.toString(memberSource.generation()),
                 List.of("tenantAdmin"),
-                tuple,
+                birthTuple,
                 decimal(authority.issuanceFence().value()),
                 orderedCheckpoints(checkpoints),
                 orderedSourceEvidence(sources)));
@@ -313,12 +326,25 @@ public class AccountCreatorMembershipSourceReader {
     if (!Optional.of(creation).equals(freshTenantIdentityAssociationRepository.read(tenantUuid))) {
       throw new IllegalStateException("Creator fresh tenant source changed during capture");
     }
+    tenantEvent.ifPresent(current -> {
+      checkpoints.removeIf(value -> value.outboxStreamKey().equals(current.outboxStreamKey()));
+      checkpoints.add(
+          new OutboxCheckpointEntry(
+              current.outboxStreamKey(), Long.toString(current.outboxSequence())));
+      sources.add(
+          new OutboxSourceEvidence(
+              current.outboxStreamKey(),
+              Long.toString(current.outboxSequence()),
+              current.eventId().toString(),
+              current.eventDigest(),
+              new String(current.payload(), StandardCharsets.UTF_8)));
+    });
     return new CreatorControlCaptureSources(
         accountUuid,
         tenantUuid,
         authority,
         version,
-        tuple,
+        currentAuthorityTuple(tenantUuid, birthTuple, tenantEvent),
         decimal(authority.issuanceFence().value()),
         pair,
         roles,
@@ -331,7 +357,10 @@ public class AccountCreatorMembershipSourceReader {
   }
 
   private CurrentSourceEvidence readCurrentUpstreamSourceEvidence(
-      UUID accountUuid, UUID tenantUuid, CompositeSnapshot authority) {
+      UUID accountUuid,
+      UUID tenantUuid,
+      CompositeSnapshot authority,
+      Optional<TenantAuthorityEventV1Codec.Event> tenantEvent) {
     IssuerAccountSourceSnapshot source =
         sourceEvidenceRepository.readCurrentIssuerAccountSources(ISSUER, accountUuid);
     ScopeState tenant = only(authority.tenants(), "tenant");
@@ -349,12 +378,7 @@ public class AccountCreatorMembershipSourceReader {
         || source.issuer().sourceVersion() != authority.issuer().sourceVersion()
         || source.account().generation() != authority.account().generation()
         || source.account().sourceVersion() != authority.account().sourceVersion()
-        || tenant.generation() != 1L
-        || tenant.sourceVersion() != 1L
-        || authorityOutboxRepository
-            .readCheckpoint(
-                MembershipAuthorityEventV1Codec.EVENT_STREAM_PREFIX + "tenant/" + tenantUuid)
-            .isPresent()) {
+        || !tenantStateMatches(tenantUuid, tenant, tenantEvent)) {
       throw new IllegalStateException(
           "Current creator upstream sources are unavailable or mismatched");
     }
@@ -406,23 +430,69 @@ public class AccountCreatorMembershipSourceReader {
                     c.accountAuthorityGeneration(), c.outboxStreamKey(), c.outboxSequence())));
   }
 
+  /** The tenant is at its birth generation, or at exactly the generation its event established. */
+  private boolean tenantStateMatches(
+      UUID tenantUuid, ScopeState tenant, Optional<TenantAuthorityEventV1Codec.Event> tenantEvent) {
+    Optional<Checkpoint> stored =
+        authorityOutboxRepository.readCheckpoint(TenantAuthorityEventV1Codec.streamKey(tenantUuid));
+    if (tenantEvent.isEmpty()) {
+      return tenant.generation() == 1L && tenant.sourceVersion() == 1L && stored.isEmpty();
+    }
+    var event = tenantEvent.orElseThrow();
+    return tenantUuid.equals(event.tenantId())
+        && tenant.generation() == event.tenantAuthorityGeneration()
+        && tenant.sourceVersion() == event.tenantAuthoritySourceVersion()
+        && stored
+            .filter(checkpoint ->
+                checkpoint.outboxStreamKey().equals(event.outboxStreamKey())
+                    && checkpoint.outboxSequence() == event.outboxSequence()
+                    && checkpoint.sourceEventId().equals(event.eventId().toString())
+                    && checkpoint.sourceEventDigest().equals(event.eventDigest()))
+            .isPresent();
+  }
+
   private CompositeSnapshot readSnapshot(UUID accountUuid, UUID tenantUuid) {
     return authorityGenerationRepository.readCompositeSnapshot(
         ISSUER, accountUuid, List.of(tenantUuid), List.of(tenantUuid));
   }
 
-  private static AuthorityTuple currentAuthorityTuple(
+  /** The tuple at the tenant's birth generation, which the creator's membership event carries. */
+  private static AuthorityTuple birthAuthorityTuple(
       UUID tenantUuid, CompositeSnapshot authority, CurrentSourceEvidence sources) {
     return new AuthorityTuple(
         decimal(authority.issuer().generation()),
         decimal(authority.account().generation()),
-        Map.of(tenantUuid.toString(), decimal(only(authority.tenants(), "tenant").generation())),
+        Map.of(tenantUuid.toString(), "1"),
         Map.of(
             tenantUuid.toString(),
             decimal(only(authority.memberships(), "membership").generation())),
         List.of(),
         sources.accountSecurityCutoff(),
         Optional.empty());
+  }
+
+  private static AuthorityTuple currentAuthorityTuple(
+      UUID tenantUuid,
+      AuthorityTuple birth,
+      Optional<TenantAuthorityEventV1Codec.Event> tenantEvent) {
+    if (tenantEvent.isEmpty()) return birth;
+    var event = tenantEvent.orElseThrow();
+    String generation = decimal(event.tenantAuthorityGeneration());
+    return new AuthorityTuple(
+        birth.issuerAuthGeneration(),
+        birth.accountAuthorityGeneration(),
+        Map.of(tenantUuid.toString(), generation),
+        birth.membershipAuthorityGeneration(),
+        birth.privateRealmGrantVersions(),
+        birth.accountSecurityCutoff(),
+        Optional.of(
+            Map.of(
+                tenantUuid.toString(),
+                new MembershipAuthorityEventV1Codec.TenantBillingCutoff(
+                    generation,
+                    decimal(event.tenantBillingSequence()),
+                    event.outboxStreamKey(),
+                    decimal(event.outboxSequence())))));
   }
 
   private static void requireMatchingFence(

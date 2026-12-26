@@ -1748,19 +1748,37 @@ if [[ "$*" == *"/actions/runs/"* ]]; then
     else
       pull_requests="[{\"number\":${PR_NUMBER},\"base\":{\"sha\":\"${BASE_SHA}\"},\"head\":{\"sha\":\"${HEAD_SHA}\"}}]"
     fi
-  elif [[ "${GH_SCENARIO:-}" =~ ^retargeted-(stale-then-current-tuple|other-head|other-pr)$ ]]; then
+  elif [[ "${GH_SCENARIO:-}" =~ ^(retargeted|dynamic-retargeted)-(stale-then-current-tuple|other-head|other-pr|wrong-path|wrong-workflow|wrong-repository|inconsistent-name|wrong-title|missing-name)$ ]]; then
     # After a base change GitHub reports the pull request current base and
     # head on every run, including the earlier-base run for the same head.
     pull_requests="[{\"number\":${PR_NUMBER},\"base\":{\"sha\":\"${BASE_SHA}\"},\"head\":{\"sha\":\"${HEAD_SHA}\"}}]"
     if [[ "${run_id}" == "200" ]]; then
       case "${GH_SCENARIO}" in
-        retargeted-stale-then-current-tuple)
+        retargeted-stale-then-current-tuple|dynamic-retargeted-*)
           display_title="${workflow_name} pr-${PR_NUMBER} base-cccccccccccccccccccccccccccccccccccccccc head-${HEAD_SHA}" ;;
         retargeted-other-head)
           display_title="${workflow_name} pr-${PR_NUMBER} base-cccccccccccccccccccccccccccccccccccccccc head-dddddddddddddddddddddddddddddddddddddddd" ;;
         retargeted-other-pr)
           display_title="${workflow_name} pr-456 base-cccccccccccccccccccccccccccccccccccccccc head-${HEAD_SHA}" ;;
       esac
+      # Reproduce GitHub's dynamic run-name shape on an earlier base.
+      # All variants still have a current exact full success: a foreign or
+      # inconsistent older row must not be silently discarded as stale.
+      if [[ "${GH_SCENARIO:-}" == dynamic-retargeted-* ]]; then
+        case "${GH_SCENARIO}" in
+          dynamic-retargeted-other-head) display_title="${workflow_name} pr-${PR_NUMBER} base-cccccccccccccccccccccccccccccccccccccccc head-dddddddddddddddddddddddddddddddddddddddd" ;;
+          dynamic-retargeted-other-pr) display_title="${workflow_name} pr-456 base-cccccccccccccccccccccccccccccccccccccccc head-${HEAD_SHA}" ;;
+          dynamic-retargeted-wrong-path) workflow_path='.github/workflows/other.yml' ;;
+          dynamic-retargeted-wrong-workflow) workflow_id=99 ;;
+          dynamic-retargeted-wrong-repository) run_repository='other-owner/firemud' ;;
+          dynamic-retargeted-wrong-title) display_title="Security Checks pr-${PR_NUMBER} base-cccccccccccccccccccccccccccccccccccccccc head-${HEAD_SHA}" ;;
+        esac
+        workflow_name="$display_title"
+        case "${GH_SCENARIO}" in
+          dynamic-retargeted-inconsistent-name) workflow_name="CI — Validation pr-${PR_NUMBER} base-${BASE_SHA} head-${HEAD_SHA}" ;;
+          dynamic-retargeted-missing-name) workflow_name='' ;;
+        esac
+      fi
     fi
   fi
   if [[ "${GH_SCENARIO:-}" == "fork-empty-association" ||
@@ -1948,7 +1966,7 @@ JSON
   same-timestamp-newer-failure)
     printf '[{"total_count":2,"check_runs":[{"app":{"slug":"github-actions"},"name":"Validation Gate","id":100,"details_url":"https://github.com/example/firemud/actions/runs/100/job/100","status":"completed","conclusion":"success","completed_at":"2026-07-30T02:00:00Z","started_at":"2026-07-30T01:00:00Z","created_at":"2026-07-30T01:00:00Z"},{"app":{"slug":"github-actions"},"name":"Validation Gate","id":101,"details_url":"https://github.com/example/firemud/actions/runs/101/job/101","status":"completed","conclusion":"failure","completed_at":"2026-07-30T02:00:00Z","started_at":"2026-07-30T01:00:00Z","created_at":"2026-07-30T01:00:00Z"}]}]\n'
     ;;
-  stale-then-current-tuple|retargeted-stale-then-current-tuple|retargeted-other-head|retargeted-other-pr)
+  stale-then-current-tuple|retargeted-stale-then-current-tuple|retargeted-other-head|retargeted-other-pr|dynamic-retargeted-*)
     printf '[{"total_count":2,"check_runs":[{"app":{"slug":"github-actions"},"name":"Validation Gate","id":200,"details_url":"https://github.com/example/firemud/actions/runs/200/job/200","status":"completed","conclusion":"success","completed_at":"2026-07-30T01:00:00Z","started_at":"2026-07-30T00:00:00Z","created_at":"2026-07-30T00:00:00Z"},{"app":{"slug":"github-actions"},"name":"Validation Gate","id":201,"details_url":"https://github.com/example/firemud/actions/runs/201/job/201","status":"completed","conclusion":"success","completed_at":"2026-07-30T02:00:00Z","started_at":"2026-07-30T01:00:00Z","created_at":"2026-07-30T01:00:00Z"}]}]\n'
     ;;
   cross-workflow-same-name|fork-empty-association|dynamic-run-name|dynamic-run-name-fork-empty|wrong-run-name|wrong-job-workflow-name|empty-wrong-pr|empty-wrong-base|populated-wrong-base|empty-wrong-head|populated-wrong-head|empty-wrong-title|empty-malformed-association|other-pr-association|valid-new-tuple)
@@ -2289,7 +2307,7 @@ for failure_mode in transient network rate-limit permanent permission; do
   }
 done
 
-for scenario in no-local-workflow-file latest-pending-preferred missing-created-at self-run-excluded fork-head-same-sha fork-empty-association dynamic-run-name dynamic-run-name-fork-empty run-path-ref-suffix run-path-ref-suffix-plus run-path-ref-suffix-at details-url-query details-url-fragment valid-new-tuple stale-then-current-tuple retargeted-stale-then-current-tuple completed-cancelled-missing-step completed-skipped-missing-step completed-stale-missing-step; do
+for scenario in no-local-workflow-file latest-pending-preferred missing-created-at self-run-excluded fork-head-same-sha fork-empty-association dynamic-run-name dynamic-run-name-fork-empty run-path-ref-suffix run-path-ref-suffix-plus run-path-ref-suffix-at details-url-query details-url-fragment valid-new-tuple stale-then-current-tuple retargeted-stale-then-current-tuple dynamic-retargeted-stale-then-current-tuple completed-cancelled-missing-step completed-skipped-missing-step completed-stale-missing-step; do
   count_file="$tmp_dir/success-$scenario"
   run_action "$count_file" none "$scenario"
   [[ "$(<"$count_file")" == 1 && "$(<"$count_file-output")" == assessment=success ]] || {
@@ -2305,7 +2323,7 @@ for scenario in no-prior pending-predecessor queued-null-started-at multiple-met
   }
 done
 
-for scenario in job-failure-retry completed-preservation-step-lag completed-preservation-step-persistent-lag pending-missing-step-with-failed-substantive failed-predecessor newer-failure-over-success same-timestamp-newer-failure duplicate-invalid-run-identity cross-workflow-same-name malformed-run-path-ref-suffix malformed-details-url-suffix wrong-run-repository wrong-run-name wrong-job-workflow-name unknown-app unknown-check-name invalid-job-id missing-job-id unsupported-status missing-timestamp empty-wrong-pr empty-wrong-base empty-wrong-head empty-wrong-title empty-malformed-association other-pr-association retargeted-other-head retargeted-other-pr; do
+for scenario in job-failure-retry completed-preservation-step-lag completed-preservation-step-persistent-lag pending-missing-step-with-failed-substantive failed-predecessor newer-failure-over-success same-timestamp-newer-failure duplicate-invalid-run-identity cross-workflow-same-name malformed-run-path-ref-suffix malformed-details-url-suffix wrong-run-repository wrong-run-name wrong-job-workflow-name unknown-app unknown-check-name invalid-job-id missing-job-id unsupported-status missing-timestamp empty-wrong-pr empty-wrong-base empty-wrong-head empty-wrong-title empty-malformed-association other-pr-association retargeted-other-head retargeted-other-pr dynamic-retargeted-other-head dynamic-retargeted-other-pr dynamic-retargeted-wrong-path dynamic-retargeted-wrong-workflow dynamic-retargeted-wrong-repository dynamic-retargeted-inconsistent-name dynamic-retargeted-wrong-title dynamic-retargeted-missing-name; do
   count_file="$tmp_dir/rejected-$scenario"
   if run_action "$count_file" none "$scenario" >"$tmp_dir/rejected-log-$scenario" 2>&1; then
     echo "assessment accepted invalid or unavailable evidence: $scenario" >&2; exit 1
