@@ -1,4 +1,12 @@
 -- Proposed Game Session DDL. Kept out of Flyway until the command path is installed.
+-- Initialize once with database time minus the configured ID window. Intake
+-- must fail closed if the row is missing. Cleanup locks it for update, writes
+-- GREATEST(refuse_before, clock_timestamp() - window) and commits before deletion.
+CREATE TABLE gs_command_cutoff (
+    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    refuse_before TIMESTAMPTZ NOT NULL CHECK (isfinite(refuse_before))
+);
+
 -- The region is the serialization point. A new epoch does not replace its row.
 CREATE TABLE gs_command_region (
     tenant_id UUID NOT NULL,

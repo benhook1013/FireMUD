@@ -2,6 +2,7 @@ package net.firedevops.firemud.common.command;
 
 import java.util.List;
 import java.util.Optional;
+import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.LookFloor;
 import net.firedevops.firemud.gamesession.v1.LookProof;
 import net.firedevops.firemud.gamesession.v1.LookWorkSpan;
@@ -55,7 +56,18 @@ public final class CommandTransitions {
     LOST
   }
 
-  public static Disposition waitingAfterHandoff(HolderEvidence evidence, boolean expired) {
+  /** Read the governing holder under the actor lock, after receiving the answer. */
+  public static Disposition waitingAfterHandoff(
+      CommandHolder asked,
+      Optional<CommandHolder> governing,
+      HolderEvidence evidence,
+      boolean expired) {
+    if (governing.isEmpty()) {
+      return Disposition.WAIT;
+    }
+    if (!asked.equals(governing.get())) {
+      return Disposition.ASK_HOLDER;
+    }
     return switch (evidence) {
       case NOT_SERVED -> Disposition.ASK_HOLDER;
       case NO_REPLY -> expired ? Disposition.DROP : Disposition.WAIT;
@@ -149,8 +161,11 @@ public final class CommandTransitions {
       return state == State.WAITING && dependsOnPlace && path <= brokenPath;
     }
 
-    public boolean droppedByStepBack(long newPath) {
-      return state == State.WAITING && dependsOnPlace && path < newPath;
+    public boolean droppedByStepBack(long newPath, CommandIntake.Admission decision) {
+      return decision == CommandIntake.Admission.ACCEPT
+          && state == State.WAITING
+          && dependsOnPlace
+          && path < newPath;
     }
   }
 

@@ -21,9 +21,10 @@ public final class CommandIntake {
     }
   }
 
-  public record IdWindow(Instant databaseNow, Duration maxAge, Duration futureAllowance) {
+  /** Snapshot taken under a shared lock after the region, session and actor locks. */
+  public record IdWindow(Instant databaseNow, Instant refuseBefore, Duration futureAllowance) {
     public IdWindow {
-      if (!maxAge.isPositive() || futureAllowance.isNegative()) {
+      if (futureAllowance.isNegative()) {
         throw new IllegalArgumentException("Invalid command ID window");
       }
     }
@@ -33,14 +34,20 @@ public final class CommandIntake {
         return false;
       }
       var created = createdAt(commandId);
-      return !created.isBefore(databaseNow.minus(maxAge))
-          && !created.isAfter(databaseNow.plus(futureAllowance));
+      return !created.isBefore(refuseBefore) && !created.isAfter(databaseNow.plus(futureAllowance));
     }
 
-    public boolean pastRetention(String commandId, Duration margin) {
-      return margin.isPositive()
-          && isV7(commandId)
-          && createdAt(commandId).isBefore(databaseNow.minus(maxAge).minus(margin));
+    /** Cleanup must commit this value before considering any deletion. */
+    public Instant advancedCutoff(Duration window) {
+      if (!window.isPositive()) {
+        throw new IllegalArgumentException("Invalid retention window");
+      }
+      var proposed = databaseNow.minus(window);
+      return proposed.isAfter(refuseBefore) ? proposed : refuseBefore;
+    }
+
+    public boolean pastCutoff(String commandId) {
+      return isV7(commandId) && createdAt(commandId).isBefore(refuseBefore);
     }
 
     private static Instant createdAt(String id) {
@@ -60,9 +67,15 @@ public final class CommandIntake {
   public enum Admission {
     RETURN_EXISTING,
     REFUSE,
+    STALE_BINDING,
     NOT_OWNER,
     EARLIER_STEP_FAILED,
-    ACCEPT
+    ACCEPT;
+
+    /** Only a definitive refusal by the responsible binding can break a path. */
+    public boolean breaksPath(boolean dependsOnPlace) {
+      return dependsOnPlace && (this == REFUSE || this == EARLIER_STEP_FAILED);
+    }
   }
 
   /** The lookup key is (tenant, instance, command ID), independent of current routing. */
@@ -102,8 +115,10 @@ public final class CommandIntake {
     }
     if (!row.served()
         || row.openGeneration().filter(command.getBindingGeneration()::equals).isEmpty()
-        || row.frontEndGeneration() != command.getFrontEndGeneration()
-        || command.getSessionSequence() <= 0
+        || row.frontEndGeneration() != command.getFrontEndGeneration()) {
+      return Admission.STALE_BINDING;
+    }
+    if (command.getSessionSequence() <= 0
         || command.getSessionSequence() != row.lastSettledSequence() + 1
         || command.getPathNumber() <= 0) {
       return Admission.REFUSE;

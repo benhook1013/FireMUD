@@ -18,6 +18,16 @@ DECLARE
     subject UUID := gen_random_uuid();
     batch UUID := gen_random_uuid();
 BEGIN
+    INSERT INTO gs_command_cutoff (refuse_before) VALUES ('2026-01-02 00:00:00+00');
+    BEGIN
+        INSERT INTO gs_command_cutoff (refuse_before) VALUES (now());
+        RAISE EXCEPTION 'two ID cutoffs';
+    EXCEPTION WHEN unique_violation THEN NULL;
+    END;
+    UPDATE gs_command_cutoff SET refuse_before = greatest(refuse_before, '2026-01-01 00:00:00+00');
+    IF (SELECT refuse_before FROM gs_command_cutoff) <> '2026-01-02 00:00:00+00' THEN
+        RAISE EXCEPTION 'regressed ID cutoff';
+    END IF;
     INSERT INTO gs_command_region (tenant_id,game_instance_id,region_id,region_epoch,
         executor_fence,owner_count,tick_interval_ms,state)
     VALUES (tenant,instance,region,1,'opaque',7,250,'ACTIVE');

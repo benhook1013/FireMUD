@@ -44,6 +44,19 @@ message ForwardedCommandGroup {
   repeated ForwardedCommand commands = 1;
 }
 
+// Route notices to the original connection. Advance to max(current, broken + 1).
+message BrokenPathNotice {
+  CommandHolder holder = 1;
+  int64 broken_path = 2;
+}
+
+// Capture before asking the holder. Check again under the actor lock.
+message CommandHolder {
+  string session_id = 1;
+  string binding_generation = 2;
+  int64 front_end_generation = 3;
+}
+
 // Immutable correlation through pick, planning, and seal. A new pick cannot
 // use an answer from a different command revision, owner or tick.
 message CommandTurn {
