@@ -829,6 +829,7 @@ class RegionCommandContractTest {
             .setHolder(HOLDER_B)
             .setState(State.APPLIED.name())
             .setResultVersion(7)
+            .setRoomInstanceId(102)
             .build();
     var saved =
         TickNoticePayload.newBuilder().addEntries(failed).addEntries(applied).build().toByteArray();

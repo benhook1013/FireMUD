@@ -72,6 +72,7 @@ message CommandNoticeEntry {
   string reason = 4;
   optional int64 result_version = 5;
   optional int64 broken_path = 6;
+  optional int64 room_instance_id = 7;
 }
 
 // Immutable correlation through pick, planning, and seal. A new pick cannot
