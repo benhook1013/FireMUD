@@ -351,7 +351,7 @@ public final class StartSessionTemplateAssociationReadService {
                 Status.FAILED_PRECONDITION
                     .withDescription("Exact template source capture unavailable")
                     .asRuntimeException());
-    if (!templateCapture.snapshot().binding().equals(selected.selectedCommit())) {
+    if (!templateCapture.snapshot().binding().reference().equals(selected.selectedCommit())) {
       throw new IllegalStateException("START_SESSION_CAPTURE_SOURCE_ENTRY_CONFLICT");
     }
     List<TemplateConfigSource.Entry> capturedTemplateEntries =

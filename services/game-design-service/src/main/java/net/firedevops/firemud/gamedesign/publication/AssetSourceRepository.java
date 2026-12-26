@@ -354,7 +354,7 @@ public final class AssetSourceRepository {
     var snapshot =
         readSnapshot(selection.target(), selection.selectedCommit().commitId()).orElseThrow();
     var head = head(selection.target());
-    if (!snapshot.binding().equals(selection.selectedCommit())
+    if (!snapshot.binding().reference().equals(selection.selectedCommit())
         || !snapshot.sourceEpoch().equals(head.get("source_epoch", String.class))
         || !snapshot.binding().commitId().equals(head.get("visible_commit_id", UUID.class)))
       throw new IllegalStateException("ASSET_SOURCE_NOT_SYNCHRONIZED");

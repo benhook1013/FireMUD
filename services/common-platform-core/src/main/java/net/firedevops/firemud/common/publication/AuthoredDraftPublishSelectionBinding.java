@@ -12,6 +12,7 @@ import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
+import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -23,6 +24,7 @@ import tools.jackson.databind.ObjectMapper;
  */
 public final class AuthoredDraftPublishSelectionBinding {
   private static final ObjectMapper JSON = new ObjectMapper();
+  private static final String SCHEMA_VERSION = "2";
   private static final UUID NIL_UUID = new UUID(0L, 0L);
 
   private static final int MAX_REMEMBERED_LENGTH = 1024 * 1024;
@@ -31,46 +33,61 @@ public final class AuthoredDraftPublishSelectionBinding {
 
   private record Stored(String json, String digest) {}
 
+  /** The owners' result vector grows with the commit, so only its digest is kept. */
+  private record StoredFence(
+      UUID requestId,
+      UUID commitId,
+      String inputDigest,
+      String resultVectorDigest,
+      String createdAt) {
+    private StoredFence {
+      requireDigest(resultVectorDigest, "resultVectorDigest");
+      if (!OffsetDateTime.parse(createdAt).toInstant().toString().equals(createdAt)) {
+        throw new IllegalArgumentException("createdAt must be a canonical instant");
+      }
+    }
+  }
+
   private final PublishIntent intent;
   private final TargetProof target;
-  private final DraftCommitBinding selectedCommit;
+  private final DraftCommitBinding.Reference selectedCommit;
+  private final String helpTopicsDigest;
   private final UUID fenceRequestId;
   private final UUID fenceCommitId;
   private final String fenceInputDigest;
-  private final String fenceResultVectorJson;
+  private final String fenceResultVectorDigest;
   private final String fenceCreatedAt;
   private final String canonicalJson;
   private final byte[] canonicalBytes;
   private final String digest;
 
   private AuthoredDraftPublishSelectionBinding(
-      PublishIntent intent,
-      TargetProof target,
-      DraftCommitBinding selectedCommit,
-      VisibilityFence fence) {
+      PublishIntent intent, TargetProof target, String helpTopicsDigest, StoredFence fence) {
     this.intent = Objects.requireNonNull(intent, "intent");
     this.target = Objects.requireNonNull(target, "target");
-    this.selectedCommit = Objects.requireNonNull(selectedCommit, "selectedCommit");
+    requireDigest(helpTopicsDigest, "helpTopicsDigest");
+    this.helpTopicsDigest = helpTopicsDigest;
     Objects.requireNonNull(fence, "fence");
+    // The intent already names the commit, so the stored selection does not repeat it.
+    selectedCommit =
+        new DraftCommitBinding.Reference(
+            target,
+            intent.selectedCommitRequestId(),
+            intent.selectedCommitId(),
+            intent.selectedCommitDigest());
     if (!intent.canonicalTenantId().equals(target.canonicalTenantId())
         || !intent.canonicalVersionId().equals(target.canonicalVersionId())
-        || !target.equals(selectedCommit.target())
-        || !intent.selectedCommitRequestId().equals(selectedCommit.requestId())
-        || !intent.selectedCommitId().equals(selectedCommit.commitId())
-        || !intent.selectedCommitDigest().equals(selectedCommit.digest())
-        || !target.equals(fence.target())
         || !intent.selectedCommitRequestId().equals(fence.requestId())
         || !intent.selectedCommitId().equals(fence.commitId())
         || !intent.selectedCommitDigest().equals(fence.inputDigest())) {
       throw new IllegalArgumentException(
           "Authored Draft publication selection differs from its exact synchronized commit fence");
     }
-    requireCanonicalArray(fence.resultVectorJson());
     this.fenceRequestId = fence.requestId();
     this.fenceCommitId = fence.commitId();
     this.fenceInputDigest = fence.inputDigest();
-    this.fenceResultVectorJson = fence.resultVectorJson();
-    this.fenceCreatedAt = fence.createdAt().toInstant().toString();
+    this.fenceResultVectorDigest = fence.resultVectorDigest();
+    this.fenceCreatedAt = fence.createdAt();
     try {
       canonicalBytes =
           Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(toJsonObject()));
@@ -88,7 +105,26 @@ public final class AuthoredDraftPublishSelectionBinding {
    */
   public static AuthoredDraftPublishSelectionBinding capture(
       PublishIntent intent, TargetProof target, DraftCommitBinding binding, VisibilityFence fence) {
-    return new AuthoredDraftPublishSelectionBinding(intent, target, binding, fence);
+    if (!target.equals(fence.target())) {
+      throw new IllegalArgumentException("Synchronized commit fence belongs to another target");
+    }
+    requireCanonicalArray(fence.resultVectorJson());
+    var selection =
+        new AuthoredDraftPublishSelectionBinding(
+            intent,
+            target,
+            WorldHelpTopics.of(binding).digest(),
+            new StoredFence(
+                fence.requestId(),
+                fence.commitId(),
+                fence.inputDigest(),
+                sha256(fence.resultVectorJson().getBytes(StandardCharsets.UTF_8)),
+                fence.createdAt().toInstant().toString()));
+    if (!selection.selectedCommit.names(binding)) {
+      throw new IllegalArgumentException(
+          "Authored Draft publication intent names another synchronized commit");
+    }
+    return selection;
   }
 
   /** Reconstructs a retained selection and rejects malformed or noncanonical stored bytes. */
@@ -108,7 +144,7 @@ public final class AuthoredDraftPublishSelectionBinding {
       String storedJson, String storedDigest) {
     try {
       JsonNode root = JSON.readTree(storedJson);
-      if (root == null || !root.isObject() || !"1".equals(requiredText(root, "schemaVersion"))) {
+      if (root == null || !root.isObject() || !SCHEMA_VERSION.equals(requiredText(root, "schemaVersion"))) {
         throw new IllegalArgumentException("Unsupported authored Draft selection schema");
       }
       JsonNode intentNode = requiredObject(root, "intent");
@@ -132,23 +168,17 @@ public final class AuthoredDraftPublishSelectionBinding {
               positiveLong(targetNode, "sourceGameRowId"),
               requiredText(targetNode, "sourceGameTenantKey"),
               requiredText(targetNode, "sourceProvenanceKind"));
-      DraftCommitBinding selectedCommit =
-          DraftCommitBinding.fromStored(
-              requiredText(root, "selectedCommitBindingJson"),
-              requiredText(root, "selectedCommitDigest"));
       JsonNode fenceNode = requiredObject(root, "synchronizedFence");
-      String fenceResultVectorJson = requiredText(fenceNode, "resultVectorJson");
-      requireCanonicalArray(fenceResultVectorJson);
-      VisibilityFence fence =
-          new VisibilityFence(
-              target,
+      var fence =
+          new StoredFence(
               UUID.fromString(requiredText(fenceNode, "requestId")),
               UUID.fromString(requiredText(fenceNode, "commitId")),
               requiredText(fenceNode, "inputDigest"),
-              fenceResultVectorJson,
-              OffsetDateTime.parse(requiredText(fenceNode, "createdAt")));
+              requiredText(fenceNode, "resultVectorDigest"),
+              requiredText(fenceNode, "createdAt"));
       AuthoredDraftPublishSelectionBinding selection =
-          new AuthoredDraftPublishSelectionBinding(intent, target, selectedCommit, fence);
+          new AuthoredDraftPublishSelectionBinding(
+              intent, target, requiredText(root, "helpTopicsDigest"), fence);
       if (!selection.canonicalJson.equals(storedJson)
           || !selection.digest.equals(storedDigest)
           || !Arrays.equals(
@@ -170,8 +200,13 @@ public final class AuthoredDraftPublishSelectionBinding {
     return target;
   }
 
-  public DraftCommitBinding selectedCommit() {
+  public DraftCommitBinding.Reference selectedCommit() {
     return selectedCommit;
+  }
+
+  /** Names the published HELP topics, which are read apart from the publication. */
+  public String helpTopicsDigest() {
+    return helpTopicsDigest;
   }
 
   public UUID fenceRequestId() {
@@ -186,8 +221,8 @@ public final class AuthoredDraftPublishSelectionBinding {
     return fenceInputDigest;
   }
 
-  public String fenceResultVectorJson() {
-    return fenceResultVectorJson;
+  public String fenceResultVectorDigest() {
+    return fenceResultVectorDigest;
   }
 
   public String fenceCreatedAt() {
@@ -221,16 +256,15 @@ public final class AuthoredDraftPublishSelectionBinding {
 
   private Map<String, Object> toJsonObject() {
     Map<String, Object> root = new LinkedHashMap<>();
-    root.put("schemaVersion", "1");
+    root.put("schemaVersion", SCHEMA_VERSION);
     root.put("intent", intentJson(intent));
     root.put("target", targetJson(target));
-    root.put("selectedCommitBindingJson", selectedCommit.canonicalJson());
-    root.put("selectedCommitDigest", selectedCommit.digest());
+    root.put("helpTopicsDigest", helpTopicsDigest);
     Map<String, Object> fence = new LinkedHashMap<>();
     fence.put("requestId", fenceRequestId.toString());
     fence.put("commitId", fenceCommitId.toString());
     fence.put("inputDigest", fenceInputDigest);
-    fence.put("resultVectorJson", fenceResultVectorJson);
+    fence.put("resultVectorDigest", fenceResultVectorDigest);
     fence.put("createdAt", fenceCreatedAt);
     root.put("synchronizedFence", fence);
     return root;

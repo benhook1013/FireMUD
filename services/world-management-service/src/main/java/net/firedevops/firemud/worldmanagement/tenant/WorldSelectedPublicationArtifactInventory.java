@@ -245,10 +245,7 @@ public final class WorldSelectedPublicationArtifactInventory {
             .input()
             .selection()
             .selectedCommit()
-            .equals(captured.application().application().operation().binding())
-        || !Arrays.equals(
-            accountBinding.input().selection().selectedCommit().canonicalBytes(),
-            captured.application().application().operation().binding().canonicalBytes())) {
+            .names(captured.application().application().operation().binding())) {
       throw new ConflictException(
           "World artifact inventory source differs from exact APPLIED selection and freeze checkpoint");
     }
@@ -318,7 +315,7 @@ public final class WorldSelectedPublicationArtifactInventory {
             generationRuleCount,
             familyCount(
                 counts, WorldCanonicalAuthoredGraph.Family.WORLD_ENTITY_SPAWN_BINDING.name()),
-            captured.application().appliedEpochs(),
+            appliedTuplesDigest(captured.application()),
             new WorldSelectedPublicationArtifactInventoryEvidence.InboundSourceClosureDeclaration(
                 inboundClosure.schemaVersion(),
                 inboundClosure.familyCounts().stream()
@@ -527,7 +524,7 @@ public final class WorldSelectedPublicationArtifactInventory {
         spawnBindings,
         model.generationRuleInputCount(),
         model.spawnBindingCount(),
-        model.appliedEpochs(),
+        model.worldAffectedTuplesDigest(),
         model.inboundSourceClosure());
   }
 
@@ -637,7 +634,10 @@ public final class WorldSelectedPublicationArtifactInventory {
         || !isHexDigest(freeze.requestDigest())
         || !isSha256(sourceModel.graphDigest())
         || !isSha256(sourceModel.topologyResultDigest())
-        || !appliedEpochsMatch(selectedCommit, sourceModel.appliedEpochs())
+        || !request
+            .selection()
+            .worldAffectedTuplesDigest()
+            .equals(sourceModel.worldAffectedTuplesDigest())
         || !accountBinding.operationId().equals(account.operationId())) {
       throw new ConflictException(
           "World artifact inventory differs from exact Account order, selected graph, or freeze");
@@ -714,8 +714,7 @@ public final class WorldSelectedPublicationArtifactInventory {
         || envelope.sourceModel().regionGeneratorInputs().size()
             != familyCount(
                 envelope.sourceModel().familyCounts(),
-                WorldCanonicalAuthoredGraph.Family.REGION.name())
-        || envelope.sourceModel().appliedEpochs().isEmpty()) {
+                WorldCanonicalAuthoredGraph.Family.REGION.name())) {
       throw new ConflictException(
           "Stored World artifact inventory claims an unsupported requiredness input");
     }
@@ -857,11 +856,11 @@ public final class WorldSelectedPublicationArtifactInventory {
     return value != null && !value.isBlank();
   }
 
-  private static boolean appliedEpochsMatch(
-      net.firedevops.firemud.common.authoring.DraftCommitBinding selectedCommit,
-      List<AppliedEpoch> actual) {
+  /** The affected set by digest, once World has applied every unit of it exactly once. */
+  private static String appliedTuplesDigest(WorldDraftGraphAppliedResult applied) {
+    var binding = applied.application().operation().binding();
     var expected =
-        selectedCommit.affectedUnits(Owner.WORLD_MANAGEMENT).stream()
+        binding.affectedUnits(Owner.WORLD_MANAGEMENT).stream()
             .map(unit ->
                 new AppliedEpoch(
                     unit.aggregateType(),
@@ -871,7 +870,10 @@ public final class WorldSelectedPublicationArtifactInventory {
                     unit.expectedEpoch(),
                     new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
             .toList();
-    return !expected.isEmpty() && expected.equals(actual);
+    if (expected.isEmpty() || !expected.equals(applied.appliedEpochs())) {
+      throw new ConflictException("World applied epochs differ from the selected Draft commit");
+    }
+    return WorldPublishedStartLocationEvidence.OwnedAffectedTuple.digest(binding);
   }
 
   static byte[] encode(Envelope envelope) {

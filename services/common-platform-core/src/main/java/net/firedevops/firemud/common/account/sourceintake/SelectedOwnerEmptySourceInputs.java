@@ -84,8 +84,7 @@ public final class SelectedOwnerEmptySourceInputs {
         || !selected.target().canonicalVersionId().equals(freeze.canonicalVersionId())
         || !selected.target().canonicalTenantId().equals(publicOwner.canonicalTenantId())
         || !selected.target().canonicalVersionId().equals(publicOwner.canonicalVersionId())
-        || !Arrays.equals(selected.canonicalBytes(), echoedSelected.canonicalBytes())
-        || !selected.digest().equals(echoedSelected.digest())
+        || !echoedSelected.names(selected)
         || !Arrays.equals(
             selected.canonicalBytes(), request.authorizationBinding().selected().canonicalBytes())
         || !selected.digest().equals(request.authorizationBinding().selected().digest())

@@ -123,7 +123,7 @@ public final class WorldSelectedFullPublicationEvidenceFixture {
 
     var target = selection.target();
     DraftCommitBinding binding = selection.selectedCommit();
-    if (!binding.equals(worldGraph.selectedCommit())
+    if (!binding.reference().equals(worldGraph.selectedCommit())
         || !namespace.equals(worldGraph.sourceIntake().targetNamespace())
         || !target.canonicalTenantId().equals(worldGraph.sourceIntake().canonicalTenantId())
         || !target.canonicalVersionId().equals(worldGraph.versionIdentity().canonicalVersionId())

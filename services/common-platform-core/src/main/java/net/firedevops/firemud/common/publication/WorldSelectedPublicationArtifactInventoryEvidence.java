@@ -14,11 +14,11 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
-import net.firedevops.firemud.common.gamedesign.DraftSynchronizedVisibilityEvidence.AppliedEpoch;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.publication.WorldSelectedDraftPublicationFreezeEvidence.Acknowledgement;
 import net.firedevops.firemud.common.publication.WorldSelectedDraftPublicationFreezeEvidence.Request;
+import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.ObjectMapper;
@@ -168,7 +168,7 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
    */
   public static WorldSelectedPublicationArtifactInventoryEvidence fromRetainedSelection(
       AccountPublicationAuthorizationBinding account,
-      net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence world,
+      WorldPublishedStartLocationEvidence world,
       byte[] inventoryBytes,
       String inventoryDigest) {
     GameDesignPublicationOperationBinding.requireAccountWorldCorrelation(account, world);
@@ -199,7 +199,10 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
             inventoryDigest);
     var receipt = world.selectorReceipt();
     var application = result.publicEvidence().selectedApplication();
-    if (!world.appliedResultDigest().equals(application.appliedResultDigest())
+    if (!selector
+            .worldAffectedTuplesDigest()
+            .equals(result.publicEvidence().sourceModel().worldAffectedTuplesDigest())
+        || !world.appliedResultDigest().equals(application.appliedResultDigest())
         || !receipt.operationId().equals(application.applicationOperationId())
         || !receipt
             .graphDigest()
@@ -239,7 +242,6 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
     var accountOrder = evidence.accountOrder();
     var freeze = evidence.freeze();
     var checkpoint = evidence.checkpoint();
-    var sourceModel = evidence.sourceModel();
     String expectedWorkflow =
         PublicationDigestRequestBinding.full(
                 request.canonicalTenantId().toString(),
@@ -268,27 +270,10 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
         || !freeze.publishWorkflowId().equals(expectedWorkflow)
         || !checkpoint.appliedCommitId().equals(acknowledgement.appliedCommitId())
         || !checkpoint.contentDigest().equals(acknowledgement.contentDigest())
-        || checkpoint.digestSchemaVersion() != acknowledgement.digestSchemaVersion()
-        || !appliedEpochsMatch(selectedCommit, sourceModel.appliedEpochs())) {
+        || checkpoint.digestSchemaVersion() != acknowledgement.digestSchemaVersion()) {
       throw new IllegalArgumentException(
           "World public inventory differs from exact selected Account order or freeze checkpoint");
     }
-  }
-
-  private static boolean appliedEpochsMatch(
-      DraftCommitBinding selectedCommit, List<AppliedEpoch> actual) {
-    List<AppliedEpoch> expected =
-        selectedCommit.affectedUnits(DraftCommitBinding.Owner.WORLD_MANAGEMENT).stream()
-            .map(unit ->
-                new AppliedEpoch(
-                    unit.aggregateType(),
-                    unit.aggregateId(),
-                    unit.scopeType(),
-                    unit.scopeId(),
-                    unit.expectedEpoch(),
-                    new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
-            .toList();
-    return !expected.isEmpty() && expected.equals(actual);
   }
 
   private static String sha256(byte[] value) {
@@ -505,7 +490,7 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
           || model.generationRuleInputCount() != generationRuleCount
           || model.spawnBindingCount() != spawnCount
           || model.spawnBindingInputs().size() != spawnCount
-          || model.appliedEpochs().isEmpty()) {
+          || !WorldPublishedStartLocationEvidence.OwnedAffectedTuple.namesAny(model.worldAffectedTuplesDigest())) {
         throw new IllegalArgumentException(
             "World source-model counts do not establish completeness");
       }
@@ -681,7 +666,7 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
       List<SpawnBindingInput> spawnBindingInputs,
       int generationRuleInputCount,
       int spawnBindingCount,
-      List<AppliedEpoch> appliedEpochs,
+      String worldAffectedTuplesDigest,
       @JsonInclude(JsonInclude.Include.NON_NULL)
           InboundSourceClosureDeclaration inboundSourceClosure) {
     public SourceModel(
@@ -700,7 +685,7 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
         List<SpawnBindingInput> spawnBindingInputs,
         int generationRuleInputCount,
         int spawnBindingCount,
-        List<AppliedEpoch> appliedEpochs) {
+        String worldAffectedTuplesDigest) {
       this(
           modelId,
           graphSchemaVersion,
@@ -717,7 +702,7 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
           spawnBindingInputs,
           generationRuleInputCount,
           spawnBindingCount,
-          appliedEpochs,
+          worldAffectedTuplesDigest,
           null);
     }
 
@@ -735,7 +720,7 @@ public final class WorldSelectedPublicationArtifactInventoryEvidence {
           List.copyOf(Objects.requireNonNull(spawnBindingFields, "spawnBindingFields"));
       spawnBindingInputs =
           List.copyOf(Objects.requireNonNull(spawnBindingInputs, "spawnBindingInputs"));
-      appliedEpochs = List.copyOf(Objects.requireNonNull(appliedEpochs, "appliedEpochs"));
+      requireDigest(worldAffectedTuplesDigest, "worldAffectedTuplesDigest");
     }
   }
 

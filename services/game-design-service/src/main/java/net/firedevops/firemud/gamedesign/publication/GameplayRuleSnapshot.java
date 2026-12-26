@@ -75,7 +75,7 @@ public record GameplayRuleSnapshot(
     public Capture {
       Objects.requireNonNull(operation, "operation");
       Objects.requireNonNull(snapshot, "snapshot");
-      if (!operation.account().input().selection().selectedCommit().equals(snapshot.binding()))
+      if (!operation.account().input().selection().selectedCommit().names(snapshot.binding()))
         throw new IllegalArgumentException(
             "Gameplay-rule capture differs from the exact selected synchronized commit");
     }

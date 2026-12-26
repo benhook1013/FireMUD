@@ -148,6 +148,7 @@ public final class EntityEmptySelectedSourceIntakeService {
         || !binding.versionId().equals(freeze.canonicalVersionId())
         || !binding
             .selected()
+            .reference()
             .equals(freeze.accountBinding().input().selection().selectedCommit())) {
       throw new IllegalArgumentException(
           "Entity owner binding differs from the exact selected World freeze");

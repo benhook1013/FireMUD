@@ -63,7 +63,7 @@ public record SelectedOwnerWorldInventoryReadEvidence(
           || !targetNamespace.equals(freeze.targetNamespace())
           || !scope.selected().target().canonicalTenantId().equals(freeze.canonicalTenantId())
           || !scope.selected().target().canonicalVersionId().equals(freeze.canonicalVersionId())
-          || !java.util.Arrays.equals(scope.selected().canonicalBytes(), selected.canonicalBytes())
+          || !selected.names(scope.selected())
           || collides(readRequestId, authorizationBinding, freezeEvidence)
           || readRequestId.equals(publicationBinding.operationId())
           || readRequestId.equals(publicationBinding.fenceId())) {

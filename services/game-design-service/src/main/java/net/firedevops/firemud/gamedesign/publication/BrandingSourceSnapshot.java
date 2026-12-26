@@ -84,7 +84,7 @@ public record BrandingSourceSnapshot(
     public Capture {
       Objects.requireNonNull(operation);
       Objects.requireNonNull(snapshot);
-      if (!operation.account().input().selection().selectedCommit().equals(snapshot.binding()))
+      if (!operation.account().input().selection().selectedCommit().names(snapshot.binding()))
         throw new IllegalArgumentException("Branding asset capture differs from selected commit");
     }
 

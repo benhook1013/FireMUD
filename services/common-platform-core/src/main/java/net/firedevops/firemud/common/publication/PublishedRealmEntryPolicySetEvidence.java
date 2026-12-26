@@ -58,7 +58,8 @@ public record PublishedRealmEntryPolicySetEvidence(
   public static final String SET_DIGEST_SCHEMA = "game-design-published-realm-policy-set/v1";
   public static final String CARRIER_SCHEMA = "game-design-published-realm-policy-evidence/v1";
   public static final String CAPTURE_SCHEMA = "game-design-realm-policy-source-capture/v1";
-  public static final String SNAPSHOT_SCHEMA = "game-design-realm-policy-snapshot/v1";
+  public static final String SNAPSHOT_SCHEMA =
+      net.firedevops.firemud.common.gamedesign.PublishedRealmPolicySource.SCHEMA;
   public static final int MAX_POLICIES = 128;
 
   private static final ObjectMapper JSON =
@@ -475,9 +476,7 @@ public record PublishedRealmEntryPolicySetEvidence(
     }
 
     CapturedSource captured = parseCapture(captureBytes, operationBytes);
-    if (!captured.target().equals(target)
-        || !captured.binding().equals(selection.selectedCommit())
-        || !captured.binding().commitId().equals(sourceCommitId)
+    if (!captured.bindingDigest().equals(selection.selectedCommit().digest())
         || !captured.sourceEpoch().equals(sourceEpoch)
         || !captured.policies().equals(policies.stream().map(PolicySource::from).toList())) {
       throw new IllegalArgumentException(
@@ -519,13 +518,10 @@ public record PublishedRealmEntryPolicySetEvidence(
         throw new IllegalArgumentException("Captured policy snapshot is not canonical JSON");
       }
       JsonNode snapshot = JSON.readTree(snapshotJson);
-      requireFields(snapshot, "schema", "bindingJson", "bindingDigest", "sourceEpoch", "policies");
+      requireFields(snapshot, "schema", "bindingDigest", "sourceEpoch", "policies");
       if (!SNAPSHOT_SCHEMA.equals(requiredText(snapshot, "schema"))) {
         throw new IllegalArgumentException("Unsupported captured policy snapshot schema");
       }
-      DraftCommitBinding binding =
-          DraftCommitBinding.fromStored(
-              requiredText(snapshot, "bindingJson"), requiredText(snapshot, "bindingDigest"));
       String sourceEpoch = requiredText(snapshot, "sourceEpoch");
       JsonNode policyNodes = requiredArray(snapshot, "policies");
       if (policyNodes.size() == 0 || policyNodes.size() > MAX_POLICIES) {
@@ -542,7 +538,8 @@ public record PublishedRealmEntryPolicySetEvidence(
                 RealmEntryPolicy.parseCanonical(canonicalJson(node.get("policy")), JSON)));
       }
       validatePolicySources(policies);
-      return new CapturedSource(binding.target(), binding, sourceEpoch, List.copyOf(policies));
+      return new CapturedSource(
+          requiredText(snapshot, "bindingDigest"), sourceEpoch, List.copyOf(policies));
     } catch (IOException | RuntimeException invalid) {
       if (invalid instanceof IllegalArgumentException argument) throw argument;
       throw new IllegalArgumentException("Captured policy source is invalid", invalid);
@@ -629,7 +626,7 @@ public record PublishedRealmEntryPolicySetEvidence(
     root.put("manifestHash", manifestHash);
     root.put("publicationVersionStateEpoch", Long.toString(publicationVersionStateEpoch));
     // The terminal already holds the operation, and the capture is that operation plus the
-    // snapshot. Both grow with the world, so the carrier sends each of them once.
+    // snapshot, so the carrier sends each of them once.
     root.put(
         "sourceSnapshotBase64",
         Base64.getEncoder()
@@ -820,8 +817,5 @@ public record PublishedRealmEntryPolicySetEvidence(
   }
 
   private record CapturedSource(
-      TargetProof target,
-      DraftCommitBinding binding,
-      String sourceEpoch,
-      List<PolicySource> policies) {}
+      String bindingDigest, String sourceEpoch, List<PolicySource> policies) {}
 }

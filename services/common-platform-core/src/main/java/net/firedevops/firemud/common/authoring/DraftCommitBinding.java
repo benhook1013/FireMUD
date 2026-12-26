@@ -102,6 +102,25 @@ public final class DraftCommitBinding {
     }
   }
 
+  /**
+   * Names one commit without its content, for records that must not grow with the world. The digest
+   * covers every byte of the commit, so an equal reference means the same complete commit.
+   */
+  public record Reference(TargetProof target, UUID requestId, UUID commitId, String digest) {
+    public Reference {
+      Objects.requireNonNull(target, "target");
+      requireNonNil(requestId, "requestId");
+      requireNonNil(commitId, "commitId");
+      if (digest == null || !digest.matches("sha256:[0-9a-f]{64}")) {
+        throw new IllegalArgumentException("Canonical Draft commit digest required");
+      }
+    }
+
+    public boolean names(DraftCommitBinding commit) {
+      return commit != null && equals(commit.reference());
+    }
+  }
+
   private final TargetProof target;
   private final UUID requestId;
   private final UUID commitId;
@@ -247,6 +266,10 @@ public final class DraftCommitBinding {
 
   public String digest() {
     return digest;
+  }
+
+  public Reference reference() {
+    return new Reference(target, requestId, commitId, digest);
   }
 
   public List<AffectedUnit> affectedUnits(Owner owner) {

@@ -195,18 +195,7 @@ public record WorldPublishedStartLocationEvidence(
       throw new IllegalArgumentException(
           "Published World selection differs from original Draft binding");
     }
-    List<OwnedAffectedTuple> boundTuples =
-        draft.affectedUnits(DraftCommitBinding.Owner.WORLD_MANAGEMENT).stream()
-            .map(unit ->
-                new OwnedAffectedTuple(
-                    unit.owner().name(),
-                    unit.aggregateType(),
-                    unit.aggregateId(),
-                    unit.scopeType(),
-                    unit.scopeId(),
-                    unit.expectedEpoch()))
-            .toList();
-    if (!request.worldAffectedTuplesDigest().equals(OwnedAffectedTuple.digest(boundTuples))) {
+    if (!request.worldAffectedTuplesDigest().equals(OwnedAffectedTuple.digest(draft))) {
       throw new IllegalArgumentException(
           "Published World selection changed the complete World affected set");
     }
@@ -496,6 +485,26 @@ public record WorldPublishedStartLocationEvidence(
       if (expectedEpoch == null || !expectedEpoch.matches("0|[1-9][0-9]*")) {
         throw new IllegalArgumentException("expectedEpoch must be canonical non-negative decimal");
       }
+    }
+
+    /** A complete affected set is never empty. */
+    public static boolean namesAny(String digest) {
+      return !digest(List.of()).equals(digest);
+    }
+
+    /** The digest of every World unit that this commit affects. */
+    public static String digest(DraftCommitBinding commit) {
+      return digest(
+          commit.affectedUnits(DraftCommitBinding.Owner.WORLD_MANAGEMENT).stream()
+              .map(unit ->
+                  new OwnedAffectedTuple(
+                      unit.owner().name(),
+                      unit.aggregateType(),
+                      unit.aggregateId(),
+                      unit.scopeType(),
+                      unit.scopeId(),
+                      unit.expectedEpoch()))
+              .toList());
     }
 
     /**

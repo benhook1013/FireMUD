@@ -286,10 +286,6 @@ public final class WorldContent {
               "description", room.description(),
               "exits", exits));
     });
-    var topicObjects = new TreeMap<String, Object>();
-    topics.forEach((key, topic) ->
-        topicObjects.put(
-            key, Map.of("title", topic.title(), "aliases", topic.aliases(), "body", topic.body())));
     try {
       return new String(
           Rfc8785CanonicalJson.canonicalizeStrictUtf8(
@@ -302,7 +298,7 @@ public final class WorldContent {
                       "rooms",
                       roomObjects,
                       "topics",
-                      topicObjects))),
+                      WorldHelpTopics.objects(topics)))),
           StandardCharsets.UTF_8);
     } catch (IOException impossible) {
       throw new IllegalStateException("Checked world content is not canonical JSON", impossible);
@@ -362,7 +358,7 @@ public final class WorldContent {
     }
   }
 
-  private static Map<String, Topic> topics(JsonNode root) {
+  static Map<String, Topic> topics(JsonNode root) {
     var topics = new TreeMap<String, Topic>();
     var words = new HashSet<String>();
     for (var entry : entries(root, "topics", MAX_TOPICS)) {

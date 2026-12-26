@@ -190,7 +190,7 @@ public final class AuthoredInitialActorCoreReadService {
             .templateConfig()
             .orElseThrow(
                 () -> conflict("Exact selected template configuration capture is unavailable"));
-    if (!templateCapture.snapshot().binding().equals(selection.selectedCommit())) {
+    if (!templateCapture.snapshot().binding().reference().equals(selection.selectedCommit())) {
       throw conflict("Selected template capture differs from its publication commit");
     }
     List<TemplateConfigSource.Entry> templateEntries =

@@ -179,7 +179,7 @@ public final class SelectedDraftPublicationOwner {
         || !capture.command().operation().equals(operation)
         || !capture.policy().operation().equals(operation)
         || !Arrays.equals(gameplayCapture.operation().canonicalBytes(), operation.canonicalBytes())
-        || !selection.selectedCommit().equals(gameplayCapture.snapshot().binding())) {
+        || !selection.selectedCommit().names(gameplayCapture.snapshot().binding())) {
       throw new IllegalStateException("SELECTED_PUBLICATION_RESERVATION_READBACK_CONFLICT");
     }
     long attemptId =
