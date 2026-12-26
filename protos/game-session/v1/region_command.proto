@@ -62,11 +62,14 @@ message CommandHolder {
 // region and recipient. Delivery needs no history lookup.
 message TickNoticePayload {
   repeated CommandNoticeEntry entries = 1;
-  repeated ObserverEntry observers = 2;
+  // A line occurs once per server, even when everyone in the room speaks.
+  repeated CommandHolder connections = 2;
+  repeated ObserverEntry observers = 3;
 }
 
 message ObserverEntry {
-  CommandHolder holder = 1;
+  // Zero-based indexes into TickNoticePayload.connections.
+  repeated uint32 recipients = 1;
   int64 tick_id = 2;
   int32 ordinal = 3;
   RegionalLine line = 4;
@@ -84,7 +87,11 @@ message CommandNoticeEntry {
   optional int64 result_version = 5;
   optional int64 broken_path = 6;
   optional int64 room_instance_id = 7;
-  RegionalLine line = 8;
+  // For speech on the same server, reuse the line in observers by index.
+  oneof presentation {
+    RegionalLine line = 8;
+    uint32 line_index = 9;
+  }
 }
 
 // Immutable correlation through pick, planning, and seal. A new pick cannot

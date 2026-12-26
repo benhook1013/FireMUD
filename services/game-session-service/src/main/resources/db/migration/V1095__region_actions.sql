@@ -1,11 +1,16 @@
 -- Only PLAY and a successful step finish install World evidence. An actor
 -- without a placement cannot submit an item action or appear in a room.
 ALTER TABLE gs_command_actor
+    ADD COLUMN place_stale BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN display_name TEXT CHECK (display_name <> ''),
     ADD COLUMN room_instance_id BIGINT CHECK (room_instance_id > 0),
     ADD COLUMN location_version BIGINT CHECK (location_version >= 0),
     ADD COLUMN lifecycle_epoch BIGINT CHECK (lifecycle_epoch > 0),
     ADD CHECK (num_nonnulls(room_instance_id,location_version,lifecycle_epoch) IN (0,3));
+
+-- Reset on every installation. An unresolved Entity subset blocks activation.
+-- Without one, walking and talking may start before Entity answers.
+ALTER TABLE gs_command_region ADD COLUMN entity_ready BOOLEAN NOT NULL DEFAULT FALSE;
 
 ALTER TABLE gs_command_session ADD COLUMN away BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX gs_command_room ON gs_command_actor
@@ -28,13 +33,15 @@ ALTER TABLE gs_command_batch
 
 -- Sealed non-steps retain their typed plan only while the command is live.
 ALTER TABLE gs_region_command
+    ADD COLUMN is_item BOOLEAN NOT NULL DEFAULT FALSE CHECK (NOT is_item OR NOT is_step),
     ADD COLUMN action_plan BYTEA CHECK (octet_length(action_plan) > 0),
     ADD COLUMN speech BOOLEAN NOT NULL DEFAULT FALSE,
     DROP CONSTRAINT gs_region_command_check7,
     DROP CONSTRAINT gs_region_command_check8,
     ADD CHECK ((batch_id IS NOT NULL AND is_step) = (step_delay_ms IS NOT NULL)),
     ADD CHECK ((batch_id IS NOT NULL AND NOT is_step) = (action_plan IS NOT NULL)),
-    ADD CHECK (NOT speech OR (action_plan IS NOT NULL AND effect_id IS NULL)),
+    ADD CHECK (NOT speech OR (action_plan IS NOT NULL AND NOT is_item AND effect_id IS NULL)),
+    ADD CHECK (batch_id IS NULL OR is_step OR is_item OR speech),
     ADD CHECK ((batch_id IS NOT NULL) = (plan_refusal IS NOT NULL OR effect_id IS NOT NULL OR speech));
 
 ALTER TABLE gs_command_history
