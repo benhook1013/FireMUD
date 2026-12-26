@@ -59,6 +59,14 @@ class RegionalPlayConfiguration {
       history.prepare();
     }
 
+    @Scheduled(fixedDelay = 60000, initialDelay = 60000)
+    public void cleanHistory() {
+      // First-walk moves have no external references to history. The drop function guards
+      // open commands and recent completions. Notices carry their own answers. Any new holder
+      // must take the piece lock when recording a reference and participate in this check.
+      history.clean((tx, start, end) -> true);
+    }
+
     @Override
     public void close() {
       pool.close();
