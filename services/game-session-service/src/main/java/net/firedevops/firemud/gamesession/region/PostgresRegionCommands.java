@@ -542,7 +542,9 @@ public final class PostgresRegionCommands
         tx -> {
           lock(tx, owner);
           var row = binding(tx, address);
-          require(row != null && row.get("end_reason") == null);
+          if (row == null || row.get("end_reason") != null) {
+            throw new IllegalStateException("Regional command precondition changed");
+          }
           return close(tx, row);
         });
   }

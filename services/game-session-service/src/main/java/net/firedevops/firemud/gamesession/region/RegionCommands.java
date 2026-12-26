@@ -109,6 +109,10 @@ public interface RegionCommands {
     /** Exact ACTIVE owner, including this server and the live lease correlation. */
     boolean active(RegionOwner owner, String tokenCorrelation, String ownerServer);
 
+    /**
+     * Stop only for contradictory evidence, such as a mismatched batch digest. With no answer, keep
+     * the batch open, alert and retry the exact subset with increasing delays.
+     */
     void stall(RegionOwner owner, String reason);
 
     /** The only source of addressed replies, including after restart. */

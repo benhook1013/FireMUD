@@ -27,9 +27,8 @@ public final class CommandHistory {
   }
 
   /** Local SQL only. Reference creators must take the same piece lock and check existence. */
+  @FunctionalInterface
   public interface Clearance {
-    boolean reconciled(DSLContext tx);
-
     boolean noEffectRecoveryOrHold(DSLContext tx, Instant start, Instant end);
   }
 
@@ -94,13 +93,22 @@ public final class CommandHistory {
         });
   }
 
-  /** Leave cleanup disabled until the installation's recovery owner confirms reconciliation. */
+  private static boolean restorePending(DSLContext tx) {
+    return tx.fetchSingle(
+            "select restore_pending from gs_command_cutoff where singleton for update")
+        .get(0, Boolean.class);
+  }
+
+  /**
+   * Run periodically. An unreconciled restore blocks both cutoff advancement and removal. Each
+   * eligible piece gets its own transaction and a busy piece can wait for the next pass.
+   */
   public List<Instant> clean(Clearance clearance) {
     boolean enabled =
         transaction(
             db,
             tx -> {
-              if (!clearance.reconciled(tx)) return false;
+              if (restorePending(tx)) return false;
               require(
                   tx.execute(
                           """
@@ -113,10 +121,11 @@ public final class CommandHistory {
     if (!enabled) return List.of();
     // A new transaction after committing the cutoff prevents a concurrent admission
     // from entering the range while its last visible row disappears.
-    var candidates =
+    List<Long> candidates =
         transaction(
             db,
             tx -> {
+              if (restorePending(tx)) return List.of();
               long floor = window(tx).floor();
               return pieces(tx).stream().filter(start -> start < floor).toList();
             });
@@ -129,7 +138,7 @@ public final class CommandHistory {
             tx -> {
               if (!tx.fetchSingle("select pg_try_advisory_xact_lock(?::bigint)", ms)
                       .get(0, Boolean.class)
-                  || !clearance.reconciled(tx)
+                  || restorePending(tx)
                   || !clearance.noEffectRecoveryOrHold(tx, start, start.plusMillis(PIECE_MS)))
                 return false;
               if (!pieces(tx).contains(ms)) return false;
