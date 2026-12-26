@@ -2139,6 +2139,8 @@ for required in ('const state = cancelled ? "error" : quick ? "pending" : (passe
         raise SystemExit(f"Full CI status must keep {required}")
 require_equal(status_steps[0], ("env", "ENFORCE_OUTCOME"), "${{ steps.enforce.outcome }}", "ci workflow")
 require_equal(status_steps[0], ("env", "JOB_STATUS"), "${{ job.status }}", "ci workflow")
+require_equal(status_steps[0], ("env", "CANCELLED_PREREQUISITE"), "${{ contains(needs.*.result, 'cancelled') }}", "ci workflow")
+require_equal(status_steps[0], ("env", "FAILED_PREREQUISITE"), "${{ contains(needs.*.result, 'failure') }}", "ci workflow")
 require_equal(
     gate_enforcement_steps[0],
     ("env", "POSTGRES_RUNTIME_PROOF_CHANGED"),
@@ -2652,7 +2654,7 @@ const publish = new AsyncFunction("github", "context", "core", "process", step.w
 const head = "a".repeat(40);
 const url = "https://github.com/example/FireMUD/actions/runs/";
 async function run({runId = 200, attempt = "1", live = {}, statuses = [], pages = [statuses], pullError = false, statusError = false,
-    reads = [], quick = "false", base = "claude/parent", jobStatus = "success"} = {}) {
+    reads = [], quick = "false", base = "claude/parent", jobStatus = "success", enforceOutcome = "success", cancelledPrerequisite = "false", failedPrerequisite = "false"} = {}) {
   const written = [];
   const github = {rest: {
     pulls: {async get() {
@@ -2672,7 +2674,8 @@ async function run({runId = 200, attempt = "1", live = {}, statuses = [], pages 
   const context = {repo: {owner: "example", repo: "FireMUD"}, serverUrl: "https://github.com", runId, sha: "d".repeat(40),
     payload: {repository: {full_name: "example/FireMUD"},
       pull_request: {number: 42, head: {sha: head}, base: {ref: base}}}};
-  const env = {QUICK_CHECKS: quick, ENFORCE_OUTCOME: "success", GITHUB_RUN_ATTEMPT: attempt, JOB_STATUS: jobStatus};
+  const env = {QUICK_CHECKS: quick, ENFORCE_OUTCOME: enforceOutcome, GITHUB_RUN_ATTEMPT: attempt, JOB_STATUS: jobStatus,
+    CANCELLED_PREREQUISITE: cancelledPrerequisite, FAILED_PREREQUISITE: failedPrerequisite};
   await publish(github, context, {notice() {}}, {env});
   return written;
 }
@@ -2731,13 +2734,29 @@ const other = count => Array.from({length: count}, (_, i) => ({context: `check $
   assert.equal(written[0].state, "error", "a pending result is not finished");
   written = await run({jobStatus: "cancelled", statuses: [earlier("success", `merge ${"e".repeat(40)} (#42 into claude/parent)`)]});
   assert.equal(written[0].state, "error", "another merge's result is replaced");
+  // The always-running gate can fail enforcement after a prerequisite was cancelled.
+  // That is incomplete proof, not a full-check failure replacing earlier proof.
+  assert.equal((await run({jobStatus: "failure", enforceOutcome: "failure", cancelledPrerequisite: "true",
+    statuses: [earlier("success", merged)]})).length, 0);
+  assert.equal((await run({jobStatus: "failure", enforceOutcome: "failure", cancelledPrerequisite: "true",
+    statuses: [earlier("failure", merged)]})).length, 0);
+  written = await run({jobStatus: "failure", enforceOutcome: "failure", cancelledPrerequisite: "true",
+    statuses: [earlier("pending", merged)]});
+  assert.equal(written[0].state, "error", "a cancelled prerequisite leaves incomplete proof");
+  written = await run({jobStatus: "failure", enforceOutcome: "failure", cancelledPrerequisite: "true"});
+  assert.equal(written[0].state, "error", "a cancelled prerequisite without earlier proof reports error");
+  assert.equal((await run({jobStatus: "failure", enforceOutcome: "cancelled",
+    statuses: [earlier("success", merged)]})).length, 0);
+  written = await run({jobStatus: "failure", enforceOutcome: "failure", cancelledPrerequisite: "true", failedPrerequisite: "true",
+    statuses: [earlier("success", merged)]});
+  assert.equal(written[0].state, "failure", "a failed prerequisite is real failure despite a cancelled sibling");
   const failed = await (async () => {
     const github = {rest: {pulls: {async get() { return {data: {state: "open", head: {sha: head, repo: {full_name: "example/FireMUD"}}, base: {ref: "claude/parent"}}}; }},
       repos: {async listCommitStatusesForRef() { return {data: [earlier("success", merged)]}; }, async createCommitStatus(o) { failed.push(o); }}}};
     const failed = [];
     const context = {repo: {owner: "example", repo: "FireMUD"}, serverUrl: "https://github.com", runId: 200, sha: "d".repeat(40),
       payload: {repository: {full_name: "example/FireMUD"}, pull_request: {number: 42, head: {sha: head}, base: {ref: "claude/parent"}}}};
-    await publish(github, context, {notice() {}}, {env: {QUICK_CHECKS: "false", ENFORCE_OUTCOME: "failure", GITHUB_RUN_ATTEMPT: "1", JOB_STATUS: "failure"}});
+    await publish(github, context, {notice() {}}, {env: {QUICK_CHECKS: "false", ENFORCE_OUTCOME: "failure", GITHUB_RUN_ATTEMPT: "1", JOB_STATUS: "failure", CANCELLED_PREREQUISITE: "false", FAILED_PREREQUISITE: "true"}});
     return failed;
   })();
   assert.equal(failed.length, 1);
