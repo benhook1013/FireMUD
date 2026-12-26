@@ -41,6 +41,11 @@ final class RegionBatch {
       String effect,
       String refusal) {}
 
+  static void prepareMemberJson() {
+    // Exercise the same record serializer used by the seal, without opening a transaction.
+    json(List.of(new Member("", 0, 0, 0, 0, null, null)));
+  }
+
   static Optional<Sealed> seal(DSLContext tx, PlanMovesRequest pick, PlanMovesResponse plans) {
     var turn = pick.getTurn();
     var writer = turn.getOwner();

@@ -10,6 +10,7 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.firedevops.firemud.common.command.MovePlanChecks;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
@@ -27,6 +28,18 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class MovePlannerTest {
+  @Test
+  void unavailableCodecPreparationDoesNotGateTheFirstRequest() {
+    var attempts = new AtomicInteger();
+    MovePlanChecks.prepareCodecs(() -> {
+      attempts.incrementAndGet();
+      throw new IllegalStateException("unavailable");
+    });
+    MovePlanChecks.prepareCodecs(attempts::incrementAndGet);
+    assertThat(attempts.get()).isEqualTo(2);
+    assertThat(MovePlanChecks.valid(pick(1))).isTrue();
+  }
+
   private static String id() {
     return UUID.randomUUID().toString();
   }
@@ -97,6 +110,7 @@ class MovePlannerTest {
               return facts.build();
             },
             region -> 1250);
+    assertThat(reads.get()).isZero();
     var planned = planner.plan(request);
     assertThat(reads.get()).isOne();
     assertThat(planned.getPlansCount()).isEqualTo(count);

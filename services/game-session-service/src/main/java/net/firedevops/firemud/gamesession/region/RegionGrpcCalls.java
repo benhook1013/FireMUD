@@ -5,6 +5,7 @@ import io.grpc.ManagedChannel;
 import java.util.ArrayList;
 import java.util.List;
 import javax.net.ssl.SSLException;
+import net.firedevops.firemud.common.command.MovePlanChecks;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
@@ -46,6 +47,7 @@ final class RegionGrpcCalls implements RegionCalls, AutoCloseable {
               .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer));
       world = moves(open(factory, tls, endpoints.getWorldManagementService()), prefix);
       recovery = moves(open(factory, tls, endpoints.getWorldManagementService()), prefix);
+      MovePlanChecks.prepareCodecs(RegionBatch::prepareMemberJson);
     } catch (SSLException | RuntimeException failure) {
       close();
       throw failure;

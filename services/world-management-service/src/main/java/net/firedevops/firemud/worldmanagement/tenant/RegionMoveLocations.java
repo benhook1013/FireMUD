@@ -6,6 +6,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.common.command.MoveBatchContract;
+import net.firedevops.firemud.common.command.MovePlanChecks;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.PickedMove;
 import net.firedevops.firemud.worldmanagement.v1.MoveAnswer;
@@ -81,6 +82,7 @@ final class RegionMoveLocations {
 
   RegionMoveLocations(DSLContext dsl) {
     this.dsl = dsl;
+    MovePlanChecks.prepareCodecs(() -> JsonNodeFactory.instance.arrayNode().toString());
   }
 
   static void validate(ReadMoveRoutesRequest request) {
