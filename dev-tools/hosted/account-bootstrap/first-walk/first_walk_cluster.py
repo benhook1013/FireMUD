@@ -129,7 +129,7 @@ class FirstWalkCluster:
         return json.loads(self.read("get", kind, *chosen, "-o", "json"))["items"]
 
     def pod_of(self, deployment):
-        """The one running, ready Pod of a Deployment, proven through its ReplicaSet."""
+        """The one running, ready Pod of a Deployment's present template, proven through its ReplicaSet."""
         live = self.get("deployment", deployment)
         pods = [pod for pod in self.items("pods", f"app={deployment}") if not pod["metadata"].get("deletionTimestamp")]
         require(len(pods) == 1, f"Expected exactly one {deployment} Pod")
@@ -140,6 +140,8 @@ class FirstWalkCluster:
         statuses = pod["status"].get("containerStatuses") or ()
         require(
             owner["uid"] == live["metadata"]["uid"]
+            and live["status"].get("observedGeneration") == live["metadata"]["generation"]
+            and live["status"].get("updatedReplicas") == 1
             and [status["ready"] for status in statuses] == [True]
             and pod["spec"].get("nodeName") == layout.NODE
             and pod["spec"]["containers"][0]["image"] == live["spec"]["template"]["spec"]["containers"][0]["image"],
@@ -227,6 +229,10 @@ class FirstWalkCluster:
     def node_empty(self, *names):
         paths = [f"{layout.NODE_DATA}/{name}" for name in names]
         return not self._run([*self.dock, "find", *paths, "-mindepth", "1", "-print", "-quit"], None).strip()
+
+    def empty_node(self, *names):
+        paths = [f"{layout.NODE_DATA}/{name}" for name in names]
+        self.change_node("find", *paths, "-mindepth", "1", "-delete")
 
     def node_stat(self, *names, style="%d:%i:%u:%g:%a"):
         paths = [f"{layout.NODE_DATA}/{name}" for name in names]
@@ -360,5 +366,5 @@ def wait_until(check, seconds, description, *, pause=2):
 
 
 def require_owner_uid():
-    """Game Session runs as UID 1000 and must own its private observer folder."""
-    require(os.geteuid() == 1000, "Run the install tool as UID 1000, the UID Game Session runs as")
+    """Game Session runs as this user (``pinned_overlay``), because it must own its private observer folder."""
+    require(os.geteuid() != 0, "Run the install tool as an ordinary user, not as root")

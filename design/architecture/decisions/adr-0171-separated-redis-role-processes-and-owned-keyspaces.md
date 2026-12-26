@@ -8,7 +8,7 @@ Extends [ADR 0009](./adr-0009-coordination-redis-ownership-boundary.md).
 
 ## Implementation Status
 
-This decision is partially implemented. Separate Redis role topology exists in current manifests, but role-specific application clients, ACLs, key and script registration, and ownership proof remain gaps. The authoritative implementation and proof status for `REDIS-02` is [`SF-2.2` in the Shared Runtime, Service Contracts, and Persistence tracker](../../project-management/implementation-tracking/shared-runtime-contracts-and-persistence.md#capability-status).
+This decision is partially implemented. Separate Redis role topology exists in current manifests and services use role-specific application clients, but ACLs, key and script registration, and ownership proof remain gaps. The authoritative implementation and proof status for `REDIS-02` is [`SF-2.2` in the Shared Runtime, Service Contracts, and Persistence tracker](../../project-management/implementation-tracking/shared-runtime-contracts-and-persistence.md#capability-status).
 
 ## Decision Record
 
@@ -42,7 +42,7 @@ Only explicitly labelled one-shot test/CI environments may collapse both roles i
 - Cache eviction, rate-limit bursts, and cache persistence choices cannot directly evict or stall correctness-sensitive tick/session coordination through a shared Redis process.
 - A small self-hosted installation operates a second Redis process, though it may remain on the same machine and requires no second infrastructure provider.
 - Supporting a separate cache-free compact runtime profile is avoided for now, so cache, limiter, and automation paths retain one canonical production behavior.
-- Current manifests provision much of the intended topology, but generic application client wiring frequently defeats it. Role-specific client adoption, ACLs, key builders, Lua registration, and ownership enforcement remain implementation work.
+- Current manifests provision separate Redis roles and application services select role-specific clients. This source wiring does not establish complete deployment or isolation proof: role-specific ACLs, key builders, Lua registration, and ownership enforcement remain implementation and proof work.
 
 ## Alternatives Considered
 

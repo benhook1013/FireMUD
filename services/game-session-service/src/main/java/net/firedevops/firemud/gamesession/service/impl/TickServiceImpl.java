@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 import lombok.RequiredArgsConstructor;
 import net.firedevops.firemud.common.LoggingUtil;
 import net.firedevops.firemud.common.conflict.ConflictTracker;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.command.text.GameplayLoggingContext;
 import net.firedevops.firemud.gamesession.entity.RuntimeRegionStatus;
 import net.firedevops.firemud.gamesession.entity.TickBatch;
@@ -40,7 +41,7 @@ public class TickServiceImpl implements TickService {
   private static final long STAGE_MALFORMED_ENTRY = -2L;
   private static final long STAGE_INVALID_ARGUMENT = -3L;
 
-  private final RedisTemplate<String, Object> redisTemplate;
+  @CoordinationRedis private final RedisTemplate<String, Object> redisTemplate;
   private final MeterRegistry meterRegistry;
   private final ConflictTracker conflictTracker;
   private final TickQueueControlService tickQueueControlService;

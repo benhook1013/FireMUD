@@ -11,12 +11,14 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
@@ -45,6 +47,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountResponseEnve
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.CommittedCapacityRequest;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.LineageCheck;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
@@ -59,8 +62,11 @@ import net.firedevops.firemud.common.security.SessionContext;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -75,8 +81,11 @@ import tools.jackson.databind.json.JsonMapper;
  */
 public final class AccountOriginalNewBoundGameplayCredentialOwner {
   private static final long MAX_LINEAGE_READ_MILLIS = 2_000L;
+  private static final long CHECK_ANSWER_MARGIN_MILLIS = 500L;
   private static final String GAME_SESSION_SERVICE = "game-session-service";
   private static final String ENVELOPE_OPERATION = "original-new-bound-gameplay-credential";
+  private static final Logger LOGGER =
+      LoggerFactory.getLogger(AccountOriginalNewBoundGameplayCredentialOwner.class);
   private static final JsonMapper JSON = JsonMapper.builder().build();
 
   private final DataSource dataSource;
@@ -615,6 +624,51 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
         });
     tokenRegistry.requireExactOriginalNewActiveRecord(active);
     requireContinuity(active);
+  }
+
+  /**
+   * Answers many admitted lineages from one lock-free statement, for Game Session's background
+   * recheck. It reads Account's own records only: a missing registry record says nothing about
+   * authority, and a revocation is recorded here before the registry changes.
+   *
+   * <p>A lineage whose event positions moved while its generations did not is read exactly, as long
+   * as the caller still waits. One that stays undecided is left out of the answer.
+   */
+  public LineageCheck checkLineages(List<OriginalNewLineage> lineages) {
+    GrpcPeerIdentity peer = requireGameSessionCaller();
+    requireNoAmbientSql();
+    long nowMillis = clock.millis();
+    if (nowMillis <= 0L) throw unavailable();
+    var result =
+        inReadOnlyTransaction(dsl -> {
+          stopWithCaller(dsl);
+          return new AccountOriginalNewLineageCheckRepository(dsl)
+              .check(lineages, peer.uri(), nowMillis);
+        });
+    Set<OriginalNewLineage> active = new HashSet<>(result.active());
+    Set<OriginalNewLineage> ended = new HashSet<>(result.ended());
+    for (OriginalNewLineage lineage : result.undecided()) {
+      if (!callerStillWaits()) break;
+      try {
+        requireActiveLineage(lineage);
+        active.add(lineage);
+      } catch (LineageNotActiveException notActive) {
+        ended.add(lineage);
+      } catch (RuntimeException unknown) {
+        // Left out: an unreadable owner proves neither answer.
+        LOGGER.debug("Lineage left undecided", unknown);
+      }
+    }
+    return new LineageCheck(active, ended);
+  }
+
+  /** Leaves time to send the answers already found. */
+  private static boolean callerStillWaits() {
+    var context = Context.current();
+    var deadline = context.getDeadline();
+    return !context.isCancelled()
+        && (deadline == null
+            || deadline.timeRemaining(TimeUnit.MILLISECONDS) > CHECK_ANSWER_MARGIN_MILLIS);
   }
 
   private void requireConfirmedLineage(
@@ -1235,6 +1289,17 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
           .withDescription("Original-new credential owner requires no ambient Account transaction")
           .asRuntimeException();
     }
+  }
+
+  private <T> T inReadOnlyTransaction(java.util.function.Function<DSLContext, T> operation) {
+    TransactionTemplate transaction =
+        new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+    transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    transaction.setReadOnly(true);
+    return Objects.requireNonNull(
+        transaction.execute(status ->
+            operation.apply(
+                DSL.using(DataSourceUtils.getConnection(dataSource), SQLDialect.POSTGRES))));
   }
 
   private <T> T inWritableSerializableTransaction(

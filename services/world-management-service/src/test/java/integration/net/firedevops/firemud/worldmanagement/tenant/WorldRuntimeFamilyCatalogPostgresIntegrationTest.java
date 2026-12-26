@@ -133,6 +133,10 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
               catalog.schemaFacts().stream().filter(fact -> fact.kind() == FactKind.TABLE).count());
       assertThat(catalog.families())
           .anySatisfy(family -> {
+            assertThat(family.familyId()).isEqualTo("world_move_region");
+            assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.CONTROL_ONLY);
+          })
+          .anySatisfy(family -> {
             assertThat(family.familyId()).isEqualTo("world_player_movement_receipt");
             assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.AUDIT_ONLY);
           })

@@ -19,8 +19,9 @@ def deployments(objects):
     return {row["metadata"]["name"]: row for row in objects if row["kind"] == "Deployment"}
 
 
-def pinned_overlay(objects, images):
-    """Set each exact image and refuse anything that could run, escape or share a key."""
+def pinned_overlay(objects, images, owner_uid):
+    """Set each exact image and Game Session's user, and refuse anything that could run, escape or share a key."""
+    require(owner_uid != 0, "Game Session must not run as root")
     rows = deployments(objects)
     require(set(rows) == _WORKLOADS, "The overlay must hold exactly the first walk's workloads")
     require({row["kind"] for row in objects} <= _KINDS, "The overlay holds an unexpected kind of object")
@@ -48,6 +49,9 @@ def pinned_overlay(objects, images):
             helper.update(image=images[name], imagePullPolicy="Never")
         container["image"] = images[name]
         container["imagePullPolicy"] = "Never"
+        if name == layout.GAME_SESSION:
+            # It shares the private folder with this tool, and both refuse a folder of anyone else.
+            container["securityContext"]["runAsUser"] = owner_uid
     require_private_custody(rows.values())
     return objects
 

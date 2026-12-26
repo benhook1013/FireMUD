@@ -57,7 +57,7 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
   public StableEvidence readCurrent(RegionScope scope) {
     Objects.requireNonNull(scope, "scope");
     try {
-      requireNoWorkBeforeItsFirstRun(scope);
+      requireNoEarlierWork(scope);
       return evidence(scope, world.apply(Deadline.after(READ_SECONDS, TimeUnit.SECONDS)));
     } catch (IOException | RuntimeException unavailable) {
       throw new IllegalStateException(
@@ -66,29 +66,26 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
   }
 
   /**
-   * A region that never ran must not have a MOVE. One that did run may still have the MOVE of an
-   * earlier process open: its next owner has that ended by World before it runs another.
+   * This process may start serving a region only when no MOVE from an earlier process is still
+   * open. Its own MOVEs come later and do not repeat this check.
    */
-  private void requireNoWorkBeforeItsFirstRun(RegionScope scope) {
+  private void requireNoEarlierWork(RegionScope scope) {
     if (withoutEarlierWork.contains(scope)) return;
-    if (dsl.resultQuery(
-                """
-                SELECT 1 FROM game_session_movement_root root
-                WHERE root.tenant_id = ? AND root.game_instance_id = ? AND root.region_id = ?
-                  AND NOT EXISTS (
-                    SELECT 1 FROM game_session_region_runtime_status status
-                    WHERE status.tenant_id = root.tenant_id
-                      AND status.game_instance_id = root.game_instance_id
-                      AND status.region_id = root.region_id)
-                LIMIT 1
-                """,
-                scope.tenantId(),
-                scope.gameInstanceId(),
-                scope.regionId())
-            .queryTimeout(READ_SECONDS)
-            .fetchOne()
-        != null) {
-      throw new IllegalStateException("Region has a MOVE from before its first run");
+    Object[] region = {scope.tenantId(), scope.gameInstanceId(), scope.regionId()};
+    for (String unfinished :
+        List.of(
+            "game_session_movement_root WHERE applied_at IS NULL",
+            "game_session_canonical_movement_batch WHERE cleared_at IS NULL")) {
+      if (dsl.resultQuery(
+                  "SELECT 1 FROM "
+                      + unfinished
+                      + " AND tenant_id=? AND game_instance_id=? AND region_id=? LIMIT 1",
+                  region)
+              .queryTimeout(READ_SECONDS)
+              .fetchOne()
+          != null) {
+        throw new IllegalStateException("Region has unfinished work from an earlier process");
+      }
     }
     withoutEarlierWork.add(scope);
   }
@@ -151,7 +148,7 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
         // World registers only a roster whose recovery controller does not take part.
         true,
         digest(Map.of("installation", attestation, "recoveryController", "NOT_PARTICIPATING")),
-        // requireNoWorkBeforeItsFirstRun refused any MOVE of a region that never ran.
+        // requireNoEarlierWork refused any open MOVE before this value was built.
         true,
         digest(
             Map.of(
@@ -159,7 +156,7 @@ final class OrdinaryDevRegionIncarnationSource implements CanonicalGameplayRegio
                 attestation,
                 "region",
                 scope.tenantRegionTag(),
-                "movesBeforeFirstRun",
+                "openMovesFromEarlierProcess",
                 0)));
   }
 

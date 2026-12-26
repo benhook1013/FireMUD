@@ -2,7 +2,6 @@ package net.firedevops.firemud.gamesession.service.impl;
 
 import java.io.IOException;
 import java.time.Duration;
-import java.util.List;
 import net.firedevops.firemud.common.authoring.GrpcPreseededAssignmentOperationClient;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkListeners;
@@ -13,7 +12,6 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
-import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.common.world.GrpcFirstWalkInstanceSourceClient;
 import net.firedevops.firemud.gamesession.client.FirstWalkLaunchAuthorizationClient;
 import net.firedevops.firemud.gamesession.client.StartSessionOperatorRedemptionClient;
@@ -22,7 +20,6 @@ import net.firedevops.firemud.gamesession.repository.OrdinaryDevAssignmentOperat
 import net.firedevops.firemud.gamesession.repository.OrdinaryDevAssignmentOperatorRegistration;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkCurrentness;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerBootstrap;
-import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkMovementDispatch;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkPlayerSources;
 import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.gamesession.service.OrdinaryDevLaunchOwnerManualFactory;
@@ -105,7 +102,6 @@ class OrdinaryFirstWalkGameSessionConfiguration {
       OrdinaryFirstWalkCurrentness currentness,
       OrdinaryFirstWalkIssuerBootstrap issuer,
       BlockingGrpcStubCustomizer stubs,
-      OrdinaryFirstWalkMovementDispatch dispatch,
       OrdinaryFirstWalkPlayerSources players,
       GrpcFirstWalkInstanceSourceClient instances)
       throws IOException {
@@ -123,19 +119,6 @@ class OrdinaryFirstWalkGameSessionConfiguration {
               dsl,
               transactions,
               launches.attempts()));
-      listeners.add(
-          OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
-              true,
-              NS,
-              workload.address(FirstWalkPorts.GAME_SESSION_MOVEMENT_DISPATCH),
-              OrdinaryDevAuthoringPrivateServerFactory.Purpose
-                  .GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH,
-              workload.keys(),
-              workload.trust(),
-              workload.logging(),
-              workload.metrics(),
-              workload.tracing(),
-              List.of(dispatch.service())));
       var tls = workload.tls();
       var channels = workload.channels();
       listeners.add(

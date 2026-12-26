@@ -39,8 +39,7 @@ class InstalledCanonicalPlayerMovementConfiguration {
       Set.of(
           CanonicalPlayerMovementServiceGrpc.getReadMovementRouteMethod().getFullMethodName(),
           CanonicalPlayerMovementServiceGrpc.getCommitMovementMethod().getFullMethodName(),
-          CanonicalPlayerMovementServiceGrpc.getReadMovementReceiptMethod().getFullMethodName(),
-          CanonicalPlayerMovementServiceGrpc.getSettleMovementMethod().getFullMethodName());
+          CanonicalPlayerMovementServiceGrpc.getReadMovementReceiptMethod().getFullMethodName());
 
   @Bean
   @GlobalServerInterceptor

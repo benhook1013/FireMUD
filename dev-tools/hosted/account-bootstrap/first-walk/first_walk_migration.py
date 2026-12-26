@@ -72,6 +72,7 @@ SELECT (SELECT count(*) FROM pg_class c JOIN pg_roles r ON r.oid=c.relowner JOIN
      + (SELECT count(*) FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner JOIN pg_namespace n ON n.oid=p.pronamespace
          WHERE r.rolname='{STORAGE_USER}' AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema');
 """
+COMMAND_OPERATOR = "firemud_command_operator"
 _ROSTER = """
 SELECT json_build_object(
   'roles', (SELECT json_agg(rolname ORDER BY rolname) FROM pg_roles WHERE rolcanlogin),
@@ -100,6 +101,24 @@ def roles_sql(password_of):
         lines.append(f"REVOKE ALL ON DATABASE {database} FROM PUBLIC;")
     lines += ["REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;", "REVOKE CONNECT ON DATABASE template1 FROM PUBLIC;"]
     return "\n".join(lines)
+
+
+def command_operator_sql():
+    """Who may let one stuck batch of moves be sent again. Nobody logs in as it; an administrator takes it on."""
+    schema = layout.DATABASES[layout.GAME_SESSION]
+    return "\n".join([
+        f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{COMMAND_OPERATOR}') THEN",
+        f"  CREATE ROLE {COMMAND_OPERATOR} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS; END IF; END $$;",
+        f"GRANT USAGE ON SCHEMA {schema} TO {COMMAND_OPERATOR};",
+        f"GRANT SELECT ON {schema}.gs_command_region, {schema}.gs_command_batch TO {COMMAND_OPERATOR};",
+        f"GRANT UPDATE (state) ON {schema}.gs_command_region TO {COMMAND_OPERATOR};",
+        f"GRANT UPDATE (retry_state) ON {schema}.gs_command_batch TO {COMMAND_OPERATOR};",
+    ])
+
+
+def create_command_operator(cluster):
+    """Its tables exist only once Game Session has started. Repeating this changes nothing."""
+    cluster.admin_sql(layout.DATABASES[layout.GAME_SESSION], command_operator_sql())
 
 
 def transfer_sql():
@@ -228,6 +247,17 @@ def run_migration(cluster, deployments, keys, base_config, driver_image, operati
         cluster.delete_pod(name, pods[name]["uid"])
     cluster.change("delete", "secret", _CREDENTIALS, _REDIS_SECRET)
     return {"disposition": expected, "observations": count, "volumes": volumes}
+
+
+def start_over(cluster):
+    """Remove what a cut-off migration left, so that it can run again on empty storage. No service has started yet."""
+    pods = {pod["metadata"]["name"]: pod["metadata"]["uid"] for pod in cluster.items("pods")}
+    require(set(pods) <= set(_PODS), "Another workload runs, so the migration's storage can't be emptied")
+    for name, uid in pods.items():
+        cluster.delete_pod(name, uid)
+    cluster.change("delete", "secret", _CREDENTIALS, _REDIS_SECRET, "--ignore-not-found")
+    cluster.empty_node(*layout.BACKING)
+    (cluster.scope.root / "migration-driver.stderr").unlink(missing_ok=True)
 
 
 def disposition(system_identifier, database_oid):

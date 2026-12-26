@@ -47,6 +47,8 @@ import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseCl
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.region.RegionCommands;
+import net.firedevops.firemud.gamesession.region.RegionLeases;
 import net.firedevops.firemud.gamesession.security.CanonicalGameplayAdmissionDecisionReadWorkloadGuard;
 import net.firedevops.firemud.gamesession.security.CanonicalGameplayOriginalNewFinalAdmissionReadWorkloadGuard;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayAccountInitialBarrierRedisScriptContribution;
@@ -58,12 +60,17 @@ import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionBinding
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayAdmissionDecisionReadGrpcService;
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcService;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.jooq.impl.DefaultExecuteListener;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -96,6 +103,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private StatefulRedisConnection<byte[], byte[]> administration;
   private RedisClient coordination;
   private RedisURI coordinationUri;
+  private RedisStandaloneConfiguration schedulerRedis;
+  private OrdinaryGameplayRegionCustody restartedCustody;
+  private RegionLeases.Lease schedulerLease;
   private CanonicalGameplayAdmissionAbortCompositionFixture binding;
   private CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources sources;
   private CanonicalGameplayTenantGameplayTagRepository tags;
@@ -148,6 +158,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     administrator = RedisClient.create(RedisURI.create(redis.getHost(), redis.getMappedPort(6379)));
     administration = administrator.connect(ByteArrayCodec.INSTANCE);
     String password = UUID.randomUUID().toString();
+    schedulerRedis = new RedisStandaloneConfiguration(redis.getHost(), redis.getMappedPort(6379));
+    schedulerRedis.setUsername("gamesession_coord_app");
+    schedulerRedis.setPassword(password);
     administration
         .sync()
         .aclSetuser(
@@ -693,6 +706,118 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     return admission;
   }
 
+  /**
+   * Start after the caller retained its intent and disappeared. Only the 5,000 other FINALs are
+   * projections: one indexed PostgreSQL read per unknown outcome and no artificial network delay.
+   * Both orders run the real logout through Redis and terminal commit on the original database.
+   */
+  public long timeRecoveredLogout(boolean bounded) throws Exception {
+    var id = decisionId();
+    var work = new CanonicalGameplayAdmittedTeardownRepository(dsl()).read(id);
+    if (work == null) throw new AssertionError("Expected a retained admission before logout");
+    new CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository(dsl())
+        .prepare(
+            UUID.nameUUIDFromBytes(work.execution().canonicalBytes()),
+            work.candidate(),
+            work.finalSessionSha256(),
+            work.execution(),
+            physicalSession());
+    var released = new java.util.concurrent.atomic.AtomicLong();
+    var owner =
+        teardown(
+            receipt -> {
+              released.set(System.nanoTime());
+              throw new IllegalStateException("Controlled unacknowledged receipt");
+            },
+            CLOCK,
+            true);
+
+    // The selector's connection sees the actual admitted row plus synthetic FINAL coordinates.
+    // Its temporary tables disappear on close. The owners use their own unmodified pool.
+    var db = binding.databaseSettings();
+    try (var connection =
+        new DriverManagerDataSource(db.url(), db.username(), db.password()).getConnection()) {
+      connection.setSchema(dsl().fetchSingle("SELECT current_schema()").get(0, String.class));
+      var selection = DSL.using(connection, SQLDialect.POSTGRES);
+      selection.execute(
+          """
+          CREATE TEMP TABLE game_session_canonical_binding_transition AS
+          SELECT transition_id, created_at, status, admission_lease_kind, candidate_binding_ref,
+                 original_new_capacity_execution_digest, original_new_continuity_expires_at_ms
+          FROM game_session_canonical_binding_transition WHERE transition_id=?
+          UNION ALL
+          SELECT gen_random_uuid(), now(), 'PROVISIONAL', 'NEW_BINDING', NULL, NULL, NULL
+          FROM generate_series(1,5000)
+          """,
+          id);
+      selection.execute(
+          """
+          CREATE TEMP TABLE game_session_original_new_capacity_execution AS
+          SELECT transition_id,'AUTHORIZED' AS status FROM game_session_canonical_binding_transition
+          WHERE status='PROVISIONAL'
+          """);
+      selection.execute(
+          "CREATE UNIQUE INDEX ON game_session_canonical_binding_transition(transition_id)");
+      selection.execute(
+          "CREATE UNIQUE INDEX ON game_session_original_new_capacity_execution(transition_id)");
+      var claims = new CanonicalGameplayAdmittedTeardownRepository(selection);
+      long start = System.nanoTime();
+      if (bounded) {
+        new AdmittedTeardownSweep(
+                duty -> released.get() == 0 ? claims.claim(duty, CLOCK.millis()) : null,
+                (duty, selected) -> {
+                  if (!selected.equals(id))
+                    throw new AssertionError("Expected the admitted logout");
+                  return owner.end(selected) == AdmittedGameplayTeardown.Outcome.ENDED;
+                },
+                Duration.ofSeconds(4))
+            .run();
+      } else {
+        // Previous order: recover every FINAL in pages of 50 before visiting retained intents.
+        UUID after = new UUID(0, 0);
+        int visited = 0;
+        while (true) {
+          var page =
+              selection
+                  .fetch(
+                      """
+                      SELECT t.transition_id FROM game_session_canonical_binding_transition t
+                      JOIN game_session_original_new_capacity_execution e USING (transition_id)
+                      WHERE t.status='PROVISIONAL' AND t.admission_lease_kind='NEW_BINDING'
+                        AND e.status NOT IN ('COMMITTED','CLOSED') AND t.transition_id>?
+                      ORDER BY t.transition_id LIMIT 50
+                      """,
+                      after)
+                  .getValues(0, UUID.class);
+          for (var original : page) {
+            selection.fetchSingle(
+                """
+                SELECT e.status FROM game_session_canonical_binding_transition t
+                JOIN game_session_original_new_capacity_execution e USING (transition_id)
+                WHERE t.transition_id=? AND t.status='PROVISIONAL'
+                """,
+                original);
+            visited++;
+          }
+          if (page.size() < 50) break;
+          after = page.getLast();
+        }
+        if (visited != 5000) throw new AssertionError("Incomplete projection");
+        owner.end(
+            selection
+                .fetchSingle(
+                    """
+                    SELECT i.transition_id FROM game_session_original_new_admitted_logout_intent i
+                    LEFT JOIN game_session_original_new_admitted_teardown d USING (logout_id)
+                    WHERE d.state IS DISTINCT FROM 'RETIRED'
+                    """)
+                .get(0, UUID.class));
+      }
+      if (released.get() == 0) throw new AssertionError("Logout did not release its character");
+      return released.get() - start;
+    }
+  }
+
   /** A separately composed owner stands for a restarted process: it shares no memory. */
   public CanonicalGameplayAdmittedTeardownOwner teardown(
       CanonicalGameplayAdmittedTeardownOwner.ReceiptDelivery account,
@@ -724,12 +849,17 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         tags,
         binding.currentIssuerSource(),
         account,
-        transitionId -> {},
         clock);
   }
 
   /** The region executor outlives a lost PLAY attempt, as ordinary region custody keeps it. */
   public void renewRegion() {
+    // During a simulated restart the prior installation has already lost its grant.
+    if (schedulerLease != null) {
+      if (!schedulerLease.renew())
+        throw new IllegalStateException("Scheduler lease lost during expiry wait");
+      return;
+    }
     regionLeases.renewRegionGrant(regionInstallation);
   }
 
@@ -903,7 +1033,10 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
               binding.dsl(), binding.currentIssuerSource())
           .acknowledge(binding.projectOtherControllerNew(seed));
       secondRegionInstallation =
-          region.installForTransition(regionInstallation, decisionId(), worldRequest);
+          restartedCustody == null
+              ? region.installForTransition(regionInstallation, decisionId(), worldRequest)
+              : restartedCustody.install(
+                  secondDecision.candidate(), decisionId(), worldRequest, CLOCK.millis() + 5000);
       region.bridge(secondRegionInstallation);
     }
 
@@ -1624,6 +1757,82 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
 
   public Candidate candidate() {
     return binding.candidate();
+  }
+
+  /** Runs the readiness check that precedes issuer preparation on a returning PLAY. */
+  public void awaitRestart(long millis) {
+    restartedCustody.awaitRestart(
+        regionInstallation.source,
+        regionInstallation.status.regionEpoch(),
+        io.grpc.Deadline.after(millis, TimeUnit.MILLISECONDS));
+  }
+
+  /** A fresh process has no PLAY installation. Its scheduler can win the lease before PLAY. */
+  public void withSchedulerFirstAfterRestart(
+      java.util.concurrent.Callable<Void> beforeActivation,
+      java.util.concurrent.Callable<Void> play)
+      throws Exception {
+    var prior = regionInstallation;
+    var source = prior.source;
+    var scope =
+        CommandRegion.newBuilder()
+            .setTenantId(source.tenantId().toString())
+            .setGameInstanceId(source.gameInstanceId().toString())
+            .setRegionId(source.regionId().toString())
+            .build();
+    var connections = new LettuceConnectionFactory(schedulerRedis);
+    connections.afterPropertiesSet();
+    var recovery = org.mockito.Mockito.mock(RegionCommands.Recovery.class);
+    try (var scheduler = new RegionalLeaseOwner(new StringRedisTemplate(connections), recovery)) {
+      administration.sync().pexpire(ascii(prior.grant.key()), 0);
+      var lease = scheduler.acquire(scope, prior.status.regionEpoch(), 60000).orElseThrow();
+      var installedOwner =
+          RegionOwner.newBuilder()
+              .setRegion(scope)
+              .setRegionEpoch(prior.status.regionEpoch())
+              .setExecutorFence(UUID.randomUUID().toString())
+              .setOwnerCount(2)
+              .build();
+      org.mockito.Mockito.when(
+              recovery.active(installedOwner, lease.correlation(), "after-restart"))
+          .thenReturn(true);
+      var repository =
+          new CanonicalGameplayRegionOwnerTransferRepository(binding.dsl(), CLOCK, tags);
+      var receiver =
+          new CanonicalGameplayControlledRegionTransferObservationFixture()
+              .receiver(repository, tags);
+      var execution =
+          new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+              binding.dsl(), coordination, scripts, CLOCK, tags);
+      var transfers =
+          new CanonicalGameplayRegionOwnerTransferCoordinator(
+              binding.dsl(), CLOCK, repository, execution, receiver);
+      regionLeases = composeRegionLeaseOwner("after-restart").scheduledBy(scheduler);
+      region = new CanonicalGameplayRegionBindingBridgeOwner(regionLeases, sources.entity);
+      try (var custody = new OrdinaryGameplayRegionCustody(regionLeases, transfers, CLOCK)) {
+        restartedCustody = custody;
+        schedulerLease = lease;
+        beforeActivation.call();
+        lease.activated(installedOwner);
+        play.call();
+        var installed =
+            custody
+                .serving(
+                    new OrdinaryGameplayRegionCustody.Region(
+                        source.tenantId(), source.gameInstanceId(), source.regionId()))
+                .orElseThrow();
+        custody.admitted(installed);
+        if (!lease.current() || !installed.grant.tokenCorrelation().equals(lease.correlation())) {
+          throw new IllegalStateException("PLAY replaced the scheduler lease");
+        }
+      } finally {
+        restartedCustody = null;
+        schedulerLease = null;
+        lease.retire();
+      }
+    } finally {
+      connections.destroy();
+    }
   }
 
   /** Replaces the original executor through the real acquire and transfer protocol. */

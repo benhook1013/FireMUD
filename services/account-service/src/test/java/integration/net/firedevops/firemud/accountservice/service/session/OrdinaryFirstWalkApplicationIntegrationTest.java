@@ -8,6 +8,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.protobuf.Message;
 import io.grpc.ManagedChannel;
+import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.lettuce.core.RedisClient;
@@ -17,6 +18,9 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPairGenerator;
@@ -32,13 +36,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import net.firedevops.firemud.account.v1.AccountBrowserSignInServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountJwtSignerMaterializationServiceGrpc;
 import net.firedevops.firemud.account.v1.EnrollBootstrapRequest;
 import net.firedevops.firemud.account.v1.GetCurrentGenerationRequestRequest;
 import net.firedevops.firemud.account.v1.GetCurrentPromotionRequestRequest;
+import net.firedevops.firemud.account.v1.IssuePlayerBootstrapRequest;
 import net.firedevops.firemud.account.v1.RecordGenerationResultRequest;
 import net.firedevops.firemud.account.v1.RecordPrivatePromotionResultRequest;
 import net.firedevops.firemud.account.v1.RecordSecretObservationRequest;
@@ -47,17 +54,28 @@ import net.firedevops.firemud.accountservice.AccountServiceApplication;
 import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding;
 import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding.ParsedBinding;
 import net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBinding;
+import net.firedevops.firemud.accountservice.dto.CreateAccountRequest;
 import net.firedevops.firemud.accountservice.repository.AccountJwtJwksPublicationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository;
 import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository;
 import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository.TrustFence;
+import net.firedevops.firemud.accountservice.service.AccountService;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseCacheFixture;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.CredentialSourceContext;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Outcome;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Transport;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
+import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import net.firedevops.firemud.accountservice.service.impl.AccountBrowserSignInGrpcService;
 import net.firedevops.firemud.accountservice.service.session.AccountTenantCreationAdmissionCoordinationQualification.Lease;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
+import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.springcloudgateway.config.GatewayHeaderTrustProperties;
+import net.firedevops.firemud.springcloudgateway.config.GatewayTcpProxyListenerProperties;
+import net.firedevops.firemud.springcloudgateway.filter.BrowserSignInFilter;
+import net.firedevops.firemud.springcloudgateway.filter.HeaderTrustFilter;
+import net.firedevops.firemud.springcloudgateway.filter.TcpProxyTrustPolicy;
 import net.firedevops.firemud.test.FiremudAuthTestProperties;
 import net.firedevops.firemud.test.FirstWalkTestInstall;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
@@ -71,10 +89,15 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.context.TypeExcludeFilter;
 import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.boot.health.contributor.Status;
+import org.springframework.cloud.gateway.route.Route;
+import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.core.type.classreading.MetadataReader;
 import org.springframework.core.type.classreading.MetadataReaderFactory;
+import org.springframework.http.MediaType;
+import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
+import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
@@ -101,6 +124,8 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
     FirstWalkPorts.ACCOUNT_OPERATOR_CUSTODY,
     FirstWalkPorts.ACCOUNT_OPERATOR
   };
+  private static final String GATEWAY = "spring-cloud-gateway";
+  private static final String OTHER_WORKLOAD = "game-session-service";
   private static final String MATERIALIZER = "jwt-signer-materializer";
   private static final String NAMESPACE = "playable-dev";
   private static final String API_DIGEST = "c".repeat(64);
@@ -166,7 +191,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
 
   @BeforeEach
   void install() throws Exception {
-    install = AccountFirstWalkTestInstall.create(directory, MATERIALIZER);
+    install = AccountFirstWalkTestInstall.create(directory, MATERIALIZER, GATEWAY, OTHER_WORKLOAD);
     PostgresBackedServiceTestSupport.registerPostgresService(properties::put, postgres, SCHEMA);
     PostgresBackedServiceTestSupport.registerRedisService(properties::put, coordination);
     install.register(properties::put);
@@ -225,7 +250,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
         };
   }
 
-  /** Both tests start on fresh or reused Redis, so neither depends on running second. */
+  /** Tests start on fresh or reused Redis, so neither depends on running second. */
   @BeforeEach
   void redisUsers() {
     users();
@@ -279,16 +304,11 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
 
   @Test
   void signInLimitsAndTenantCreationUseTheRealRedisFacts() throws Exception {
-    properties.put("firemud.first-walk.browser.enabled", () -> "true");
     start();
-    assertThat(running.getBeansOfType(AccountConnectTokenIssuanceOwner.class)).hasSize(1);
-    assertThat(running.getBeansOfType(AccountConnectTokenLoginVerifier.class)).hasSize(1);
+    assertThat(running.getBeansOfType(AccountBrowserSignInGrpcService.class)).isEmpty();
     var limits = running.getBean(AccountCredentialAbuseService.class);
     var source = new CredentialSourceContext("192.0.2.7", Transport.HTTP);
-    // The limits count per window, so the whole sequence must fit in one.
-    long window = AccountFirstWalkCredentialAbuse.POLICY.window().toMillis();
-    long left = window - System.currentTimeMillis() % window;
-    if (left < 30_000) Thread.sleep(left);
+    allowTimeInWindow();
     for (int i = 0; i < 5; i++) {
       var admitted = limits.admit(source, "first@example.test");
       assertThat(admitted.outcome()).isEqualTo(Outcome.ADMITTED);
@@ -297,6 +317,28 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
     }
     assertThat(limits.admit(source, "first@example.test").outcome()).isEqualTo(Outcome.RETRY_LATER);
     assertThat(limits.admit(source, "second@example.test").outcome()).isEqualTo(Outcome.ADMITTED);
+    // Players spend their own counts, never the operator's.
+    var players = running.getBean(AccountPlayerSignInLimits.class);
+    for (int i = 0; i < 6; i++) {
+      String expected = i < 5 ? "AUTH_INVALID_CREDENTIALS" : "AUTH_RETRY_LATER";
+      assertThatThrownBy(() ->
+              players.signIn(
+                  "192.0.2.7",
+                  Transport.TCP_PROXY,
+                  "second@example.test",
+                  () -> {
+                    throw new AuthenticationException("AUTH_INVALID_CREDENTIALS", "Denied");
+                  }))
+          .isInstanceOfSatisfying(
+              AuthenticationException.class,
+              refusal -> assertThat(refusal.getCode()).isEqualTo(expected));
+    }
+    assertThat(
+            players.<String>signIn(
+                "192.0.2.8", Transport.TCP_PROXY, "second@example.test", () -> "signed in"))
+        .isEqualTo("signed in");
+    assertThat(limits.admit(source, "second@example.test").outcome()).isEqualTo(Outcome.ADMITTED);
+    webSignInsShareOneCountPerName(players);
 
     var qualification =
         running.getBean(AccountTenantCreationAdmissionCoordinationQualification.class);
@@ -321,6 +363,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
       assertThat(qualification.acquire(scope, binding)).isEmpty();
       unlock(installer);
     }
+    aLostLeaseStillKeepsTheInstallerOutUntilTheTransactionEnds(scope, binding);
     // Leases never take the whole pool, and every one of them comes back.
     for (int round = 0; round < 2; round++) {
       var leases = new ArrayList<Lease>();
@@ -331,6 +374,254 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
       leases.forEach(Lease::close);
     }
     assertThat(installerCanReset()).isTrue();
+  }
+
+  /** The lease's own connection dies after the last check, before the transaction commits. */
+  private void aLostLeaseStillKeepsTheInstallerOutUntilTheTransactionEnds(
+      String scope, String binding) throws Exception {
+    AccountFirstWalkTestInstall.binding(install, 8, runId());
+    var transaction = new TransactionTemplate(running.getBean(PlatformTransactionManager.class));
+    try (var installer = installerConnection();
+        var held =
+            running
+                .getBean(AccountTenantCreationAdmissionCoordinationQualification.class)
+                .acquire(scope, binding)
+                .orElseThrow()) {
+      int lease = leaseBackend(installer);
+      transaction.executeWithoutResult(ignored -> {
+        held.requireCurrent();
+        terminate(installer, lease);
+        // Before any second check, which would itself join the lock.
+        assertThat(installerCanResetNow()).isFalse();
+        assertThatThrownBy(held::requireCurrent).hasMessageContaining("unavailable");
+      });
+      assertThat(installerCanReset()).isTrue();
+    }
+  }
+
+  private static int leaseBackend(java.sql.Connection installer) throws Exception {
+    try (var statement = installer.createStatement();
+        var result =
+            statement.executeQuery(
+                "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND mode = 'ShareLock'")) {
+      assertThat(result.next()).isTrue();
+      int pid = result.getInt(1);
+      assertThat(result.next()).isFalse();
+      return pid;
+    }
+  }
+
+  private static void terminate(java.sql.Connection installer, int pid) {
+    try (var statement = installer.prepareStatement("SELECT pg_terminate_backend(?, 5000)")) {
+      statement.setInt(1, pid);
+      try (var result = statement.executeQuery()) {
+        assertThat(result.next() && result.getBoolean(1)).isTrue();
+      }
+    } catch (java.sql.SQLException failed) {
+      throw new IllegalStateException(failed);
+    }
+  }
+
+  private static boolean installerCanResetNow() {
+    try {
+      return installerCanReset();
+    } catch (Exception failed) {
+      throw new IllegalStateException(failed);
+    }
+  }
+
+  private static void allowTimeInWindow() throws InterruptedException {
+    // The limits count per window, so the whole sequence must fit in one.
+    long window = AccountFirstWalkCredentialAbuse.POLICY.window().toMillis();
+    long left = window - System.currentTimeMillis() % window;
+    if (left < 30_000) Thread.sleep(left);
+  }
+
+  @Test
+  void browserPasswordsAreCountedByAuthenticatedGatewayOrigin() throws Exception {
+    properties.put("firemud.first-walk.browser.enabled", () -> "true");
+    start();
+    assertThat(running.getBeansOfType(AccountConnectTokenIssuanceOwner.class)).hasSize(1);
+    assertThat(running.getBeansOfType(AccountConnectTokenLoginVerifier.class)).hasSize(1);
+    String name = "browser@example.test";
+    var player =
+        running
+            .getBean(AccountService.class)
+            .createAccount(new CreateAccountRequest("browser", name, PASSWORD));
+    assertThat(webSignIn(true, name)).isEqualTo(403);
+    assertThat(webSignIn(false, name)).isEqualTo(403);
+    var request =
+        IssuePlayerBootstrapRequest.newBuilder().addAccountIdentifier(name).addSecret(PASSWORD);
+    var other = callerChannel(OTHER_WORKLOAD);
+    try {
+      refused(
+          other,
+          request.clone().addCanonicalClientAddress("192.0.2.10").build(),
+          io.grpc.Status.Code.PERMISSION_DENIED);
+    } finally {
+      other.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+    }
+
+    var gateway = callerChannel(GATEWAY);
+    try {
+      for (var bad :
+          List.of(
+              request.build(),
+              request.clone().addCanonicalClientAddress("invalid").build(),
+              request.clone().addCanonicalClientAddress("0.0.0.0").build(),
+              request
+                  .clone()
+                  .addCanonicalClientAddress("192.0.2.10")
+                  .addCanonicalClientAddress("192.0.2.11")
+                  .build())) {
+        refused(gateway, bad, io.grpc.Status.Code.INVALID_ARGUMENT);
+      }
+      var filter = new BrowserSignInFilter(gateway, (exchange, chain) -> chain.filter(exchange));
+      allowTimeInWindow();
+      // Each attempt forges different headers. The socket peer still spends its own five.
+      for (int i = 1; i <= 5; i++) {
+        browserPost(
+            filter,
+            "192.0.2.10",
+            "203.0.113." + i,
+            name,
+            "wrong-password",
+            401,
+            "AUTH_INVALID_CREDENTIALS");
+      }
+      browserPost(filter, "192.0.2.10", "203.0.113.6", name, PASSWORD, 429, "AUTH_RETRY_LATER");
+      browserPost(filter, "192.0.2.11", "192.0.2.10", name, PASSWORD, 200, player.id());
+
+      // Private peers still share the same count per name.
+      for (int i = 1; i <= 5; i++) {
+        browserPost(
+            filter,
+            "10.1.0." + i,
+            "203.0.113.7",
+            name,
+            "wrong-password",
+            401,
+            "AUTH_INVALID_CREDENTIALS");
+      }
+      browserPost(filter, "10.1.0.6", "203.0.113.8", name, PASSWORD, 429, "AUTH_RETRY_LATER");
+    } finally {
+      gateway.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+    }
+  }
+
+  private ManagedChannel callerChannel(String caller) throws Exception {
+    var tls = install.caller(directory.resolve(caller), caller);
+    return new GrpcChannelFactory()
+        .buildChannelWithoutRetries("localhost:" + grpcPort, 6565, tls, false);
+  }
+
+  private static void refused(
+      ManagedChannel channel, IssuePlayerBootstrapRequest request, io.grpc.Status.Code code) {
+    var account =
+        AccountBrowserSignInServiceGrpc.newBlockingStub(channel)
+            .withDeadlineAfter(10, TimeUnit.SECONDS);
+    assertThatThrownBy(() -> account.issuePlayerBootstrap(request))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure -> assertThat(failure.getStatus().getCode()).isEqualTo(code));
+  }
+
+  private static void browserPost(
+      BrowserSignInFilter filter,
+      String peer,
+      String spoofed,
+      String name,
+      String secret,
+      int status,
+      String expected) {
+    var trust = new GatewayHeaderTrustProperties();
+    var headers =
+        new HeaderTrustFilter(
+            trust,
+            new TcpProxyTrustPolicy(
+                new GatewayTcpProxyListenerProperties(),
+                trust,
+                8080,
+                Clock.systemUTC(),
+                Set.of("test")));
+    var mapper = JsonMapper.builder().build();
+    var exchange =
+        MockServerWebExchange.from(
+            MockServerHttpRequest.post("/api/account/auth/player-bootstrap")
+                .remoteAddress(new InetSocketAddress(peer, 5000))
+                .header("X-Client-IP", spoofed)
+                .header("X-Forwarded-For", spoofed)
+                .header("X-Proxy-Client-IP", spoofed)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(
+                    mapper.writeValueAsString(
+                        Map.of("accountIdentifier", name, "secret", secret))));
+    var route =
+        Route.async()
+            .id("account-auth-player-bootstrap")
+            .uri("http://account-service:8080")
+            .predicate(ignored -> true)
+            .build();
+    exchange.getAttributes().put(ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR, route);
+    headers
+        .filter(
+            exchange,
+            verified ->
+                filter.filter(
+                    verified,
+                    ignored -> {
+                      throw new AssertionError("Credentials reached HTTP forwarding");
+                    }))
+        .block(Duration.ofSeconds(10));
+    var response = exchange.getResponse();
+    assertThat(Objects.requireNonNull(response.getStatusCode()).value()).isEqualTo(status);
+    assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
+    var body = mapper.readTree(response.getBodyAsString().block(Duration.ofSeconds(2)));
+    if (status == 200) {
+      assertThat(body.path("status").stringValue()).isEqualTo("SUCCESS");
+      var data = body.path("data");
+      assertThat(data.path("accountId").stringValue()).isEqualTo(expected);
+      assertThat(data.path("bootstrapToken").stringValue()).isNotBlank();
+      assertThat(data.path("issuedAt").stringValue()).isNotBlank();
+      assertThat(data.path("expiresAt").stringValue()).isNotBlank();
+    } else {
+      assertThat(body.path("status").stringValue()).isEqualTo("ERROR");
+      assertThat(body.path("error").path("code").stringValue()).isEqualTo(expected);
+      assertThat(body.path("data").isNull()).isTrue();
+    }
+  }
+
+  /** With browser mode off, the two direct routes still share a count. */
+  private void webSignInsShareOneCountPerName(AccountPlayerSignInLimits players) throws Exception {
+    for (int i = 0; i < 5; i++) {
+      assertThat(webSignIn(i % 2 == 0, "web@example.test")).isEqualTo(401);
+    }
+    assertThat(webSignIn(true, "WEB@example.test ")).isEqualTo(429);
+    assertThat(webSignIn(false, "web@example.test")).isEqualTo(429);
+    assertThat(webSignIn(true, "someone-else@example.test")).isEqualTo(401);
+    assertThat(
+            players.<String>signIn(
+                "192.0.2.9", Transport.TCP_PROXY, "web@example.test", () -> "signed in"))
+        .isEqualTo("signed in");
+  }
+
+  private int webSignIn(boolean bootstrap, String name) throws Exception {
+    String body =
+        bootstrap
+            ? "{\"accountIdentifier\":\"%s\",\"secret\":\"wrong-password\"}"
+            : "{\"username\":\"%s\",\"password\":\"wrong-password\"}";
+    var request =
+        HttpRequest.newBuilder(
+                URI.create(
+                    "http://127.0.0.1:"
+                        + running.getEnvironment().getProperty("local.server.port")
+                        + (bootstrap ? "/auth/player-bootstrap" : "/auth/login")))
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(body.formatted(name)))
+            .build();
+    try (var client = HttpClient.newHttpClient()) {
+      return client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+    }
   }
 
   /** The materializer's and readiness owners' normal steps, with Kubernetes' mounts by hand. */

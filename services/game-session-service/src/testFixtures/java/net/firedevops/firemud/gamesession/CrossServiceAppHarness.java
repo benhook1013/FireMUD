@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -507,6 +508,14 @@ public final class CrossServiceAppHarness {
 
     public <T> T bean(Class<T> type) {
       return context.getBean(type);
+    }
+
+    public <T> T bean(String name, Class<T> type) {
+      return context.getBean(name, type);
+    }
+
+    public <T> Collection<T> beans(Class<T> type) {
+      return context.getBeansOfType(type).values();
     }
 
     public void close() {

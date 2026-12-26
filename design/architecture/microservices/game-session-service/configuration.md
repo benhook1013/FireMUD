@@ -53,7 +53,7 @@ The generated reference carries the current defaults, descriptions, valid values
 `GAME_LOGIC_READINESS_URL` is non-secret deployment configuration, separate from the gRPC `host:port`. Kustomize's `firemud-config` and hosted Helm's shared configuration provide the internal URL. An absent production binding leaves readiness false. Accepted URL shape and the required Ping/HTTP conjunction remain owned by [Operations: Readiness and Liveness](./operations.md#readiness-and-liveness).
 
 - Settings distribution follows [ADR 0113](../../decisions/adr-0113-bounded-pull-settings-distribution-with-freshness-classes.md): Game Session consumes revisioned snapshots through a bounded local cache and must retain revision, age, provenance, and degraded/expired state in its effective-settings diagnostics. The current short TTL plus explicit refresh/evict behavior is a local implementation seam; class-specific freshness outcomes and an authoritative fence for restrictive settings remain gaps. No generalized push channel or concrete TTL is implied.
-- Environment variables configure PostgreSQL and Redis connections via `DatabaseAutoConfiguration` and `RedisProperties`.
+- Environment variables configure PostgreSQL through `DatabaseAutoConfiguration`, and the Coordination and Cache/Rate-Limit Redis connections through the [role clients](../../system-architecture-redis-usage-and-profiles.md#redis-role-clients).
 - `.env.sample` contains example values for local development.
 - [Deployment Environments](../../infrastructure/deployment-environments.md) remains the canonical source for concrete environment examples and deployment-specific binding expectations.
 - The service enforces multi-tenant isolation for protected service-owned tables and Redis keys that carry tenant scope; those Redis keys are prefixed with the tenant value as outlined in [Multi-Tenancy](../../system-architecture-multi-tenancy.md). The current `/actuator/settings/effective` diagnostic read is an explicit authorization exception documented below, not proof of complete cross-tenant isolation.
@@ -90,6 +90,8 @@ The [Security Architecture](../../system-architecture-security.md#authenticated-
 
 The admitted teardown owner is a further default-off opt-in. With both that selector and `firemud.game-session.admitted-teardown.enabled=true`, `AdmittedGameplayTeardownConfiguration` registers the [owner](./runtime-and-data.md) that LOGOUT and connection close use, together with its durable sweep, every `firemud.game-session.admitted-teardown.sweep-ms` milliseconds (default `15000`). The ordinary admission composition must supply its SQL, Coordination, script, tenant-tag, issuer and Account sources; without them startup fails. No deployment enables it.
 
+The `playable-dev` first-walk PLAY composition watches Account for [changes to served admissions](./runtime-and-data.md#served-admissions-and-their-recheck) over the existing admission lease mTLS channel. It needs no extra switch. Notices wake the checker directly. `firemud.game-session.admitted-sessions.recheck-ms` (default `5000`) is the pause between periodic passes. The 25 and 50 second limits are fixed. A longer pause also delays the end of an unconfirmed session, so keep it at five seconds or less.
+
 Ordinary PLAY is another default-off opt-in. With the authenticated runtime selected and `firemud.game-session.ordinary-first-walk-admission.enabled=true`, `OrdinaryFirstWalkAdmissionConfiguration` registers the ordinary admission owner outside the `prod`, `production` and `installed-play-kind` profiles. Startup fails unless the composed `OrdinaryFirstWalkAdmission` is supplied. Only the [ordinary first walk](#ordinary-first-walk) supplies it. That composition accepts only `playable-dev`. It selects the character that Entity already assigned to the player, asks World to place it at the published start room, and takes the issuer, INITIAL barrier and region incarnation from the current first-walk registration. The same composition [settles expired attempts](./runtime-and-data.md#expired-attempts-that-never-reached-final) without a further switch. One instance serves the process, because its region custody holds the only grant of each region.
 
 ### Initial LOGIN protected sources
@@ -119,7 +121,7 @@ The client requires existing non-plaintext workload certificate/key/CA settings,
 
 ## Ordinary First Walk
 
-The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) also needs the mounted `game-session-coordination/` Redis user, `issuer-observer/` and `pod/uid`. It serves the launch and movement-dispatch reads and the install tool's launch call.
+The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) also needs the mounted `game-session-coordination/` Redis user, `issuer-observer/` and `pod/uid`. It serves the launch reads and the install tool's launch call.
 
 It also serves Entity's roster reads, Account's published realm source and, on `127.0.0.1` for the install tool, the one assignment command. These need no extra setting. The operator CA must have the subject `CN=FireMUD playable-dev installation operator CA` and path length zero.
 
@@ -134,7 +136,7 @@ Letting players in needs its own settings, all together; startup refuses and nam
 | `firemud.canonical-gameplay-roster-owner-read.enabled` | `true` |
 | `firemud.canonical-game-instance-launch-association-owner-read.enabled` | `true` |
 | `firemud.first-walk.coordination-binding-id` | The storage digest of the registered Coordination Redis, `sha256:` and 64 hex digits |
-| `firemud.services.account-service`, `firemud.services.game-logic-service` | Their `playable-dev` cluster DNS names on port 6565 |
+| `firemud.services.account-service` | Its `playable-dev` cluster DNS name on port 6565 |
 
 The [browser connection](../spring-cloud-gateway/configuration.md#browser-connection) additionally needs `firemud.first-walk.browser.enabled=true`, `firemud.gameplay.authenticated-listener.enabled=true` with its port and TLS bundle, and Gateway's public key mounted at `connect-context-verification/public.pem`. Game Session trusts only that key for browser connect contexts.
 

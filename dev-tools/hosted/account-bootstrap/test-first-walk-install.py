@@ -39,6 +39,7 @@ import first_walk_operators as owners
 import first_walk_proof as proof
 import first_walk_registration as registrations
 import first_walk_signer as signers
+import first_walk_smoke as smoke
 import first_walk_state as state
 import first_walk_terms as creator_terms
 import first_walk_wire as wire
@@ -258,7 +259,8 @@ class KeysTest(unittest.TestCase):
         token = "session:auth:token:" + "a" * 64
         receipt = f"session:auth:creation-admission:{{{token}}}:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
         for command in (("TIME",), ("EVALSHA", "x", "1", token), ("EVALSHA", "x", "2", token, receipt),
-                        ("SET", receipt, "x"), ("PEXPIRETIME", receipt), ("INFO", "server")):
+                        ("SET", receipt, "x"), ("PEXPIRETIME", receipt), ("INFO", "server"),
+                        ("DEL", "session:auth:account:1:" + "a" * 64)):
             with self.subTest(account=command):
                 self.assertEqual(dry_run(*command, user="account_coord_app"), "OK")
         # Account only reads whether Gateway takes browser tokens; Gateway keeps that record and the spent ones.
@@ -267,7 +269,8 @@ class KeysTest(unittest.TestCase):
         self.assertIn("no permissions", dry_run("HSET", ready, "state", "OPEN", user="account_coord_app"))
         self.assertEqual(dry_run("HSET", ready, "state", "OPEN", user="gateway_coord_app"), "OK")
         self.assertIn("no permissions", dry_run("GET", token, user="gateway_coord_app"))
-        for command in (("DEL", token), ("SET", "session:auth:creation-admission:other", "x")):
+        for command in (("DEL", token), ("DEL", "session:auth:tenant:1:" + "a" * 64),
+                        ("SET", "session:auth:creation-admission:other", "x")):
             with self.subTest(account_refused=command):
                 self.assertIn("no permissions", dry_run(*command, user="account_coord_app"))
 
@@ -330,7 +333,7 @@ class OverlayTest(unittest.TestCase):
         self.images = {name: f"docker.io/library/x@{SHA}" for name in (*layout.SERVICES, *layout.BACKING)}
 
     def test_everything_is_off_pinned_and_keeps_its_own_keys(self):
-        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images))
+        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images, 1001))
         self.assertEqual({row["spec"]["replicas"] for row in rows.values()}, {0})
         used = set().union(*(keyring.secret_references(row) for row in rows.values()))
         self.assertEqual(used, (keyring.SECRET_OWNERS.keys() | keyring.PUBLIC_SECRETS)
@@ -373,10 +376,18 @@ class OverlayTest(unittest.TestCase):
         }
         for message, objects in cases.items():
             with self.subTest(message=message), self.assertRaisesRegex(RuntimeError, message):
-                manifests.pinned_overlay(objects, self.images)
+                manifests.pinned_overlay(objects, self.images, 1001)
+
+    def test_only_game_session_runs_as_the_folder_owner(self):
+        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images, 1001))
+        users = {name: row["spec"]["template"]["spec"]["containers"][0].get("securityContext", {}).get("runAsUser")
+                 for name, row in rows.items() if name in layout.SERVICES}
+        self.assertEqual(users, {**dict.fromkeys(layout.SERVICES, 1000), layout.GAME_SESSION: 1001})
+        with self.assertRaisesRegex(RuntimeError, "root"):
+            manifests.pinned_overlay(self.objects, self.images, 0)
 
     def test_migration_pods_reuse_the_final_volumes_without_a_network_database(self):
-        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images))
+        rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images, 1001))
         _, objects = migration.migration_objects(rows, shared_keys(), base_config(), "driver@" + SHA)
         pods = {row["metadata"]["name"]: row["spec"] for row in objects if row["kind"] == "Pod"}
         self.assertEqual(set(pods), {"postgres", "redis-coord"})
@@ -388,6 +399,23 @@ class OverlayTest(unittest.TestCase):
             self.assertEqual(claims, [f"{name}-data"])
         self.assertIn("redis-coord-migration-tls", json.dumps(pods["redis-coord"]))
         self.assertNotIn('"redis-coord-tls"', json.dumps(pods["redis-coord"]))
+
+    def test_starting_the_migration_over_empties_the_storage_only_while_nothing_else_runs(self):
+        folder, done, running = private_temporary(self), [], ["postgres", "redis-coord"]
+        (folder / "migration-driver.stderr").touch()
+        cluster = SimpleNamespace(
+            items=lambda _kind: [{"metadata": {"name": name, "uid": name + "-uid"}} for name in running],
+            delete_pod=lambda name, uid: done.append(("pod", name, uid)), scope=SimpleNamespace(root=folder),
+            change=lambda *command: done.append(command), empty_node=lambda *names: done.append(("empty", *names)))
+        migration.start_over(cluster)
+        self.assertEqual([row[0] for row in done], ["pod", "pod", "delete", "empty"])
+        self.assertEqual((done[0], done[-1]), (("pod", "postgres", "postgres-uid"), ("empty", *layout.BACKING)))
+        self.assertEqual(list(folder.iterdir()), [])
+        running.append(layout.GAME_SESSION)
+        done.clear()
+        with self.assertRaisesRegex(RuntimeError, "Another workload"):
+            migration.start_over(cluster)
+        self.assertEqual(done, [])
 
 
 class ClusterCommandTest(unittest.TestCase):
@@ -436,7 +464,9 @@ class ClusterCommandTest(unittest.TestCase):
     def test_a_new_pod_without_a_status_is_only_not_ready_yet(self):
         template = {"spec": {"containers": [{"image": "i@" + SHA}]}}
         pod = {"metadata": {"ownerReferences": [{"name": "rs"}]}, "spec": dict(template["spec"]), "status": {}}
-        found = {"deployment": {"metadata": {"uid": A}, "spec": {"template": template}},
+        settled = {"observedGeneration": 2, "updatedReplicas": 1}
+        deployment = {"metadata": {"uid": A, "generation": 2}, "spec": {"template": template}, "status": settled}
+        found = {"deployment": deployment,
                  "replicaset": {"metadata": {"ownerReferences": [{"uid": A}]}}}
         with patch.object(self.cluster, "get", lambda kind, _name: found[kind]), \
                 patch.object(self.cluster, "items", lambda *_: [pod]):
@@ -449,6 +479,10 @@ class ClusterCommandTest(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "not the ready one", self.cluster.pod_of, "tcp-proxy-service")
             pod["status"] = {"containerStatuses": [{"ready": True}]}
             self.assertIs(self.cluster.pod_of("tcp-proxy-service")[1], pod)
+            # A ready Pod of the template before the last change is not the one the Deployment describes.
+            for changed in ({"observedGeneration": 1, "updatedReplicas": 1}, {"observedGeneration": 2}):
+                deployment["status"] = changed
+                self.assertRaisesRegex(RuntimeError, "not the ready one", self.cluster.pod_of, "tcp-proxy-service")
 
     def test_secrets_travel_only_through_standard_input(self):
         keys = shared_keys()
@@ -459,6 +493,17 @@ class ClusterCommandTest(unittest.TestCase):
         secrets = [value for value in json.loads(keys.read("passwords.json")).values()] + ["admin-password"]
         self.assertFalse([value for value in secrets if value in argv])
         self.assertTrue(self.calls[1][1].startswith("admin-password\n"))
+
+    def test_the_command_operator_may_only_let_a_batch_be_sent_again(self):
+        migration.create_command_operator(self.cluster)
+        statement = self.calls[-1][1]
+        self.assertIn("CREATE ROLE firemud_command_operator NOLOGIN NOSUPERUSER", statement)
+        self.assertEqual([line for line in statement.splitlines() if line.startswith("GRANT")], [
+            f"GRANT {right} TO firemud_command_operator;" for right in (
+                "USAGE ON SCHEMA game_session_service",
+                "SELECT ON game_session_service.gs_command_region, game_session_service.gs_command_batch",
+                "UPDATE (state) ON game_session_service.gs_command_region",
+                "UPDATE (retry_state) ON game_session_service.gs_command_batch")])
 
 
 class LockedSessionTest(unittest.TestCase):
@@ -1279,7 +1324,8 @@ FULL_ORDER = [
     f"start {layout.ACCOUNT}", f"start {layout.GAME_DESIGN}", "signer", "creator", "read terms", "accept terms",
     "player", "second-player", "coordination", "tenant", "draft", "apply ConfigMap",
     f"start {layout.WORLD}", f"start {layout.ENTITY}", f"start {layout.AUTOMATION}", f"start {layout.GAME_LOGIC}",
-    "deliver", "prepare", "commit", "publish", f"start {layout.GAME_SESSION}", "coordination", "register",
+    "deliver", "prepare", "commit", "publish", f"start {layout.GAME_SESSION}", "command operator",
+    "coordination", "register",
     "coordination", "claim", "launch", "revoke", f"start {layout.GATEWAY}", f"start {layout.TCP_PROXY}",
     "coordination", "register", "open browser", "coordination", "join player", "join second-player",
     "coordination", "assign player", "assign second-player", "coordination", "walk",
@@ -1323,10 +1369,11 @@ class InstallOrderTest(unittest.TestCase):
             (manifests, "deployments", lambda _objects: {layout.GAME_SESSION: {}}),
             (installer, "SignerLifecycle", lambda *_a, **_k: SimpleNamespace(
                 establish=lambda: events.append("signer") or {"signer": "ACTIVE"})),
-            (manifests, "pinned_overlay", lambda objects, _images: objects),
+            (manifests, "pinned_overlay", lambda objects, _images, _owner: objects),
             (migration, "run_migration", migrate), (migration, "storage_pins", lambda _c: {}),
             (migration, "require_verified", lambda *_: None),
             (migration, "create_databases", create_databases), (migration, "require_databases", require_databases),
+            (migration, "create_command_operator", lambda _cluster: events.append("command operator")),
             (owners, "read_published_release", lambda *_: {
                 "templateId": 3, "publishWorkflowId": "w", "releaseDigest": SHA}),
             (installer, "observe", lambda *_a, installation_id, artifact_id: (
@@ -1506,12 +1553,14 @@ class InstallOrderTest(unittest.TestCase):
                 self.assertEqual({**self.tool.journal._body["operations"], **before, "artifact": None},
                                  {**self.tool.journal._body["operations"], "artifact": None})
 
-    def test_a_cut_off_step_that_cannot_repeat_stops_the_tool(self):
+    def test_a_migration_that_was_cut_off_starts_over(self):
         self.failing = "migrate"
-        for _ in range(3):
-            with self.assertRaises(state.OutcomeUnknown):
-                self.run_tool()
-        self.assertEqual(self.events.count("migrate"), 1)
+        with self.assertRaises(state.OutcomeUnknown):
+            self.run_tool()
+        self.events.clear()
+        with patch.object(migration, "start_over", lambda _cluster: self.events.append("empty storage")):
+            self.run_tool()
+        self.assertEqual(self.events, ["empty storage", *FULL_ORDER[FULL_ORDER.index("migrate"):]])
 
     def test_databases_are_accepted_only_when_exact(self):
         self.failing = "create databases"
@@ -1818,6 +1867,45 @@ class InstallRefusalTest(unittest.TestCase):
             answers["status"] = " M file"
             with self.assertRaisesRegex(RuntimeError, "uncommitted"):
                 tool.step_images()
+
+
+class SmokeTest(unittest.TestCase):
+    def main(self, environment, install):
+        folder, lines = private_temporary(self), []
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(smoke.SmokeInstall, "install", install),
+            patch.object(smoke, "StepClock", lambda: lines.append),
+        ):
+            return smoke.main(["--folder", str(folder), "--kind", "/kind"]), folder, lines
+
+    def test_it_accepts_test_terms_only_in_ci(self):
+        def install(tool):
+            options = tool.options
+            creator_terms.validate(options.creator_terms.read_bytes(), options.creator_terms_document.read_bytes())
+            self.assertTrue(options.accept_creator_terms)
+            tool.journal.finish("walk", {"sessions": []})
+
+        with self.assertRaisesRegex(RuntimeError, "only in CI"):
+            self.main({}, install)
+        self.assertEqual(self.main({"GITHUB_ACTIONS": "true"}, install)[0], 0)
+
+    def test_a_failure_shows_classes_but_no_message(self):
+        log = ("2026-12-26T13:49:48.048Z  WARN 1 --- [game-session-service] [main] n.f.f.g.Driver : secret-1\n"
+               "java.lang.IllegalStateException: secret-2\n\tat x.Y\nCaused by: io.grpc.StatusRuntimeException: secret-3\n")
+
+        def install(tool):
+            tool.cluster = SimpleNamespace(read=lambda *args, **_: log if args[0] == "logs" else json.dumps({"items": [{
+                "metadata": {"name": "pod"}, "status": {"containerStatuses": [
+                    {"ready": False, "restartCount": 1, "state": {"running": {}}}]}}]}))
+            raise RuntimeError("Timed out")
+
+        result, _, lines = self.main({"GITHUB_ACTIONS": "true"}, install)
+        self.assertEqual((result, lines[0]), (1, "Smoke failed: Timed out"))
+        self.assertEqual(len(lines), 1 + len(layout.BACKING) + len(layout.SERVICES))
+        for name in ("n.f.f.g.Driver", "java.lang.IllegalStateException", "io.grpc.StatusRuntimeException"):
+            self.assertIn(name, lines[-1])
+        self.assertNotIn("secret", "".join(lines))
 
 
 class SignerCluster:
@@ -2474,8 +2562,7 @@ class WalkingProofTest(unittest.TestCase):
 
         return proof.walking_proof(None, self.keys, restart, unchecked=unchecked,
                                    checked=lambda person: world.lines.append(f"{person}: CHECKED"),
-                                   telnet=world.telnet, browser=world.browser, websocket=world.websocket, playing=playing,
-                                   sleep=lambda seconds: world.lines.append(f"WAIT {seconds}"))
+                                   telnet=world.telnet, browser=world.browser, websocket=world.websocket, playing=playing)
 
     def test_joining_never_plays(self):
         world = ScriptedWorld()
@@ -2495,7 +2582,9 @@ class WalkingProofTest(unittest.TestCase):
         self.assertEqual(sessions[2]["rooms"], [layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
         self.assertEqual((world.together, world.playing, world.brackets), (2, set(), 5))
         self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 5)
-        self.assertEqual(world.lines[restarts[0]:][:2], ["WAIT 60", "player: LOGIN"])
+        # Where the first player stands: four times itself, after each of the other's three moves, and twice at the end.
+        self.assertEqual(world.lines.count("player: LOOK"), 9)
+        self.assertEqual(world.lines[restarts[0]:][:1], ["player: LOGIN"])
         self.assertEqual(world.lines[:9], [f"player: {line}" for line in (
             "LOGIN", "WORLDS", "REALMS first-walk/school-and-forest", "JOIN first-walk/school-and-forest", "PLAY first-walk/school-and-forest", "LOOK",
             "CHECKED", "MOVE EAST", "LOOK")])
@@ -2504,6 +2593,21 @@ class WalkingProofTest(unittest.TestCase):
         self.assertFalse(any(line.startswith("creator") for line in world.lines))
         self.assertEqual(len(restarts), 1)
         self.assertNotIn("secret", json.dumps(sessions))
+
+    def test_smoke_walks_once_on_each_connection_and_never_restarts(self):
+        world = ScriptedWorld()
+
+        def prove():
+            return proof.smoke_proof(None, self.keys, telnet=world.telnet, browser=world.browser, websocket=world.websocket)
+
+        self.assertEqual([(row["transport"], row.get("rooms")) for row in prove()], [
+            ("telnet", [layout.START_ROOM, layout.FAR_ROOM]), ("websocket", [layout.START_ROOM, layout.FAR_ROOM]),
+            ("websocket", None)])
+        self.assertEqual((world.together, world.playing), (2, set()))
+        for person in layout.PLAYERS:
+            self.assertEqual(world.lines.count(f"{person}: MOVE EAST"), 1)
+        with self.assertRaisesRegex(RuntimeError, "started in Forest"):
+            prove()
 
     def test_a_browser_signs_in_through_gateway_and_never_shows_its_token(self):
         seen = []

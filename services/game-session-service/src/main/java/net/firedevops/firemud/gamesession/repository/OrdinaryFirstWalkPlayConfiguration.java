@@ -26,6 +26,8 @@ import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitleme
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient;
 import net.firedevops.firemud.gamesession.config.CanonicalGameplayAdmissionDecisionReadConfiguration;
+import net.firedevops.firemud.gamesession.region.RegionRoster;
+import net.firedevops.firemud.gamesession.region.RegionalSchedulingConfiguration;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerAdmissionBarrierRedisOwner.BudgetedCurrentIssuerStateSource;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerCurrentness.Current;
 import net.firedevops.firemud.gamesession.security.CanonicalGameplayOriginalNewCapacityExecutionReadWorkloadGuard;
@@ -51,14 +53,14 @@ import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginal
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcService;
 import net.firedevops.firemud.gamesession.v1.OriginalNewCapacityExecutionReadServiceGrpc;
 import org.jooq.DSLContext;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
 
 /**
- * Composes LOGIN, JOIN, PLAY and MOVE for the launched {@code playable-dev} world from the same
+ * Composes LOGIN, JOIN and PLAY for the launched {@code playable-dev} world from the same
  * first-walk owners that launched it. Default off, and only together with every setting that {@link
  * OrdinaryFirstWalkPlaySwitches} names. Nothing here substitutes a missing owner.
  */
@@ -70,11 +72,10 @@ import org.springframework.context.annotation.Configuration;
       OrdinaryFirstWalkPlaySwitches.ADMISSION
     },
     havingValue = "true")
+@Import({RegionalSchedulingConfiguration.class, RegionalPlayConfiguration.class})
 class OrdinaryFirstWalkPlayConfiguration {
   private static final String NS = FirstWalkWorkload.NAMESPACE;
   private static final Duration REGION_LEASE = Duration.ofSeconds(60);
-  // One movement operation is bounded to five seconds; a slower one is reported as pending.
-  private static final Duration MOVE_WAIT = Duration.ofSeconds(5);
   private static final long REGISTRATION_READ_SECONDS = 5L;
 
   /** One local AOF sync and at least one replica, as agreed for playable-dev. */
@@ -110,6 +111,14 @@ class OrdinaryFirstWalkPlayConfiguration {
         account(), workload.tls(), workload.channels(), NS);
   }
 
+  /** Asks Account again about every served admission, in the background and many at a time. */
+  @Bean(destroyMethod = "close")
+  AdmittedSessions firstWalkAdmittedSessions(AccountGameplayAdmissionLeaseClient leases) {
+    var sessions = new AdmittedSessions(leases::checkOriginalNewLineages, Clock.systemUTC());
+    sessions.watch(leases::watchAuthorityChanges);
+    return sessions;
+  }
+
   @Bean(initMethod = "init", destroyMethod = "close")
   AccountTenantCapacityClient firstWalkTenantCapacity(FirstWalkWorkload workload) {
     return new AccountTenantCapacityClient(
@@ -140,6 +149,8 @@ class OrdinaryFirstWalkPlayConfiguration {
   OrdinaryFirstWalkAdmission firstWalkAdmission(
       DSLContext dsl,
       RuntimeIdentity runtime,
+      RegionalLeaseOwner scheduler,
+      RegionRoster roster,
       OrdinaryFirstWalkPlayerSources players,
       AccountPlayerAdmissionEntitlementClient entitlements,
       AccountGameplayAdmissionLeaseClient leases,
@@ -151,8 +162,6 @@ class OrdinaryFirstWalkPlayConfiguration {
       OrdinaryFirstWalkIssuerBootstrap issuers,
       OrdinaryFirstWalkInitialAccountBarrierObservationSource initialBarriers,
       OrdinaryDevRegionIncarnationSource incarnations,
-      OrdinaryFirstWalkRegionExecutors executors,
-      CanonicalMovementReceiptRecoveryOwner firstWalkMovementRecovery,
       ExpiredGameplayAdmissionSettlementOwner firstWalkExpiredAdmissions,
       ReusingPinnedRedisClient firstWalkCoordinationRedis) {
     return new OrdinaryFirstWalkAdmission(
@@ -160,6 +169,8 @@ class OrdinaryFirstWalkPlayConfiguration {
         dsl,
         firstWalkCoordinationRedis.uri(),
         runtime,
+        scheduler,
+        roster,
         REGION_LEASE,
         new OrdinaryFirstWalkAdmission.AccountSources(entitlements, leases, capacity, jwks),
         new OrdinaryFirstWalkAdmission.WorldSources(
@@ -171,20 +182,8 @@ class OrdinaryFirstWalkPlayConfiguration {
                 placements, new CanonicalRegionBootstrapAssignmentResolver(lifecycle))),
         new OrdinaryFirstWalkAdmission.RegistrationSources(
             serving, issuers, initialBarriers, incarnations),
-        executors,
-        firstWalkMovementRecovery,
         firstWalkExpiredAdmissions,
         Clock.systemUTC());
-  }
-
-  /** LOOK stays unavailable until its owner is composed; MOVE needs this process's executor. */
-  @Bean
-  OrdinaryGameplayCommandOwner firstWalkGameplayCommands(
-      GameplayCommandRepository commands,
-      OrdinaryFirstWalkAdmission admission,
-      ObjectProvider<OrdinaryGameplayCommandOwner.Look> look) {
-    return new OrdinaryGameplayCommandOwner(
-        commands, admission::serves, look.getIfAvailable(), MOVE_WAIT, Clock.systemUTC());
   }
 
   @Bean
@@ -235,8 +234,7 @@ class OrdinaryFirstWalkPlayConfiguration {
       PinnedRedisClient firstWalkCoordinationRedis,
       GrpcFirstWalkIssuerCohortSourceClient cohorts,
       OrdinaryFirstWalkIssuerBootstrap issuers,
-      AccountTenantCapacityClient capacity,
-      ObjectProvider<OrdinaryFirstWalkAdmission> admission) {
+      AccountTenantCapacityClient capacity) {
     // A finished admission has no public target any more, so its issuer is World's current one.
     BudgetedCurrentIssuerStateSource current =
         budget ->
@@ -256,8 +254,6 @@ class OrdinaryFirstWalkPlayConfiguration {
         tags(dsl),
         current,
         capacity,
-        // Admission itself needs the teardown owner, so it is looked up when a move is open.
-        transitionId -> admission.getObject().settleMove(transitionId),
         Clock.systemUTC());
   }
 

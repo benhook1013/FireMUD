@@ -62,6 +62,6 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
         .containsExactlyInAnyOrder(
             FirstWalkPorts.ENTITY_PUBLICATION,
             FirstWalkPorts.ENTITY_ASSIGNMENT,
-            FirstWalkPorts.ENTITY_LOOK);
+            FirstWalkPorts.ENTITY_REGION_LOOK);
   }
 }

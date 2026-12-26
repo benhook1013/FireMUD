@@ -18,7 +18,6 @@ _DIRECTION = {layout.START_ROOM: "EAST", layout.FAR_ROOM: "WEST"}
 _OTHER = {layout.START_ROOM: layout.FAR_ROOM, layout.FAR_ROOM: layout.START_ROOM}
 _ORIGIN = "http://localhost:8080"  # One of the overlay's allowed origins.
 _COOKIE = "Firemud-Connect-Token"
-_REGION_LEASE_SECONDS = 60
 _COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 _ROOM_LINE = re.compile(r"^Room: (.+?)(?: \(ID: [^)]*\))?$", re.MULTILINE)
 
@@ -189,11 +188,12 @@ def round_trip(player, person, password, *, expected=None, playing=nullcontext, 
     require(visited[0] == visited[2] and visited[1] == _OTHER[room], "The player did not come back")
     if visited[-1] != layout.FAR_ROOM:
         visited.append(player.walk(visited[-1]))
+        arrived()
     return {"transport": player.transport, "player": person, "rooms": visited}
 
 
 def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_player, browser=browser_player,
-                  websocket=require_public_websocket_closed, sleep=time.sleep, playing=nullcontext):
+                  websocket=require_public_websocket_closed, playing=nullcontext):
     """Two players walk while both are connected, the second also from a browser. A restart moves neither.
 
     ``unchecked`` are the players whose first room nobody has seen yet: each must start in the school.
@@ -220,9 +220,7 @@ def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_p
         stayed()
         player.leave()
     sessions.append(websocket(cluster, keys))
-    restart()
-    # The stopped Game Session's hold on the region is never given back early; PLAY is refused until it ends.
-    sleep(_REGION_LEASE_SECONDS)
+    restart()  # A stopped Game Session gives its hold on the region back, so the first PLAY must work at once.
     for person, connect in zip(layout.PLAYERS, (telnet, browser), strict=True):
         with connect(cluster, keys) as player:
             player.enter(person, keys.password(person), playing)
@@ -230,4 +228,28 @@ def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_p
             require(room == layout.FAR_ROOM, f"The position of the {person} did not survive the restart: {room}")
             player.leave()
             sessions.append({"transport": player.transport, "player": person, "rooms": [room], "afterRestart": True})
+    return sessions
+
+
+def smoke_proof(cluster, keys, *, playing=nullcontext, telnet=telnet_player, browser=browser_player,
+                websocket=require_public_websocket_closed):
+    """The shortest proof of both connections: each player enters, looks, walks and comes to stand in the forest.
+
+    Both are connected at once, so the browser's walk must leave the Telnet player where it is.
+    """
+    def walk(connected, person):
+        connected.enter(person, keys.password(person), playing)
+        room = connected.look()
+        require(room == layout.START_ROOM, f"The {person} started in {room}, expected {layout.START_ROOM}")
+        return {"transport": connected.transport, "player": person, "rooms": [room, connected.walk(room)]}
+
+    first, second = layout.PLAYERS
+    with telnet(cluster, keys) as player:
+        sessions = [walk(player, first)]
+        with browser(cluster, keys) as other:
+            sessions.append(walk(other, second))
+            require(player.look() == layout.FAR_ROOM, "The other player's walk moved the first player")
+            other.leave()
+        player.leave()
+    sessions.append(websocket(cluster, keys))
     return sessions

@@ -260,6 +260,20 @@ components:
         requestId:
           type: string
       required: [connectScopeId, requestId]
+    BrowserLogoutResponse:
+      type: object
+      required: [status, data]
+      properties:
+        status:
+          $ref: '#/components/schemas/ResultStatus'
+        data:
+          type: object
+          required: [ended]
+          properties:
+            ended:
+              type: boolean
+        error:
+          $ref: '#/components/schemas/ErrorDetail'
     ConnectTokenResponse:
       type: object
       properties:
@@ -916,6 +930,10 @@ paths:
                     $ref: '#/components/schemas/ErrorDetail'
         '400':
           description: Invalid credentials
+        '429':
+          description: Too many wrong passwords or simultaneous checks; try again later
+        '503':
+          description: Sign-in is unavailable
         '404':
           description: Direct Account login is not available in isolated checkout receiving mode. Use the canonical Gateway login for that mode.
   /auth/player-bootstrap:
@@ -945,6 +963,10 @@ paths:
                     $ref: '#/components/schemas/ErrorDetail'
         '400':
           description: Invalid credentials
+        '429':
+          description: Too many wrong passwords or simultaneous checks; try again later
+        '503':
+          description: Sign-in is unavailable
   /auth/bootstrap/worlds:
     get:
       summary: List caller-visible worlds for first-party gameplay bootstrap
@@ -1057,6 +1079,42 @@ paths:
           description: Admission routing evidence is invalid or stale; rediscover realms and obtain a fresh connectScopeId before retrying
         '503':
           $ref: '#/components/responses/RetryableAuthenticationUnavailable'
+  /auth/logout:
+    post:
+      summary: Log out the current browser page
+      operationId: browserLogout
+      description: |
+        Available only in the browser first walk. Present this page's player-bootstrap bearer.
+        Retry with the same bearer and request ID until ended is true. Other sign-ins and
+        established gameplay sessions stay active.
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Logout confirmed for this sign-in. The ended flag is true.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowserLogoutResponse'
+        '202':
+          description: New logins are blocked. The ended flag is false while connect tokens expire.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowserLogoutResponse'
+        '400':
+          description: Expected one canonical UUID request ID
+        '401':
+          description: Invalid bearer or no matching sign-in or logout request
+        '503':
+          $ref: '#/components/responses/RetryableAuthenticationUnavailable'
   /auth/connect-token:
     post:
       summary: Mint a short-lived gameplay connect token from a valid player-bootstrap token
@@ -1123,6 +1181,10 @@ paths:
           description: Password updated
         '400':
           description: Invalid token
+        '429':
+          description: Too many simultaneous password checks; try again later
+        '503':
+          description: Password hashing is unavailable
   /auth/request-email-verification:
     post:
       summary: Request email verification
@@ -1197,6 +1259,8 @@ paths:
                 $ref: '#/components/schemas/AccountDto'
         '400':
           description: Invalid account data
+        '403':
+          description: Registration is closed on this server
         '409':
           description: Username or canonical email already exists
           content:
@@ -1211,6 +1275,10 @@ paths:
                     nullable: true
                   error:
                     $ref: '#/components/schemas/ErrorDetail'
+        '429':
+          description: Too many simultaneous password checks; try again later
+        '503':
+          description: Password hashing is unavailable
   /accounts/{accountId}/export:
     get:
       summary: Export Account and profile-local data across tenants

@@ -40,6 +40,29 @@ service AccountGameplayAdmissionLeaseService {
   // Success means ACTIVE at the time of the read; it renews, repairs and admits nothing.
   rpc ReadActiveOriginalNewGameplayLineage(ReadActiveOriginalNewGameplayLineageRequest)
       returns (ReadActiveOriginalNewGameplayLineageResponse);
+  // Background recheck of many admitted lineages from one Account read. Each lineage is answered
+  // at most once: ACTIVE, ENDED, or left out because Account could not tell this time. Like the
+  // single read, it renews, repairs and admits nothing.
+  rpc CheckOriginalNewGameplayLineages(CheckOriginalNewGameplayLineagesRequest)
+      returns (CheckOriginalNewGameplayLineagesResponse);
+  // READY starts a fresh local check, including after Account reconnects to PostgreSQL.
+  // A change is only a hint to ask CheckOriginalNewGameplayLineages.
+  rpc WatchAuthorityChanges(WatchAuthorityChangesRequest)
+      returns (stream WatchAuthorityChangesResponse);
+}
+
+message WatchAuthorityChangesRequest {}
+
+message WatchAuthorityChangesResponse {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_READY = 1;
+    KIND_CHANGE = 2;
+  }
+  Kind kind = 1;
+  // Present only on a change. The sequence is a positive decimal integer.
+  string outbox_stream_key = 2;
+  string outbox_sequence = 3;
 }
 
 // A new operation selector and expected current values only; Account still resolves and checks
@@ -131,6 +154,19 @@ message ReadActiveOriginalNewGameplayLineageRequest {
 message ReadActiveOriginalNewGameplayLineageResponse {
   repeated uint32 schema_version = 1;
   repeated OriginalNewGameplayLineageIdentity lineage = 2;
+}
+
+message CheckOriginalNewGameplayLineagesRequest {
+  repeated uint32 schema_version = 1;
+  // One to 500 distinct lineages.
+  repeated OriginalNewGameplayLineageIdentity lineage = 2;
+}
+
+// Positions refer to the request. A position in neither list is unknown, never ACTIVE.
+message CheckOriginalNewGameplayLineagesResponse {
+  repeated uint32 schema_version = 1;
+  repeated uint32 active_position = 2;
+  repeated uint32 ended_position = 3;
 }
 
 enum AccountGameplayAdmissionLeaseState {

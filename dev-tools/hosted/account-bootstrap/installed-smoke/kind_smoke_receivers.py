@@ -267,7 +267,6 @@ def apply_receivers():
             FIREMUD_POSTGRES_HOST="postgres",
             FIREMUD_POSTGRES_USERNAME=db,
             FIREMUD_POSTGRES_USER=db,
-            FIREMUD_REDIS_HOST="redis-cache",
             FIREMUD_REDIS_CACHE_HOST="redis-cache",
             FIREMUD_REDIS_COORD_HOST=PRIMARY_HOST,
             FIREMUD_REDIS_COORD_PORT=str(REDIS_PORT),

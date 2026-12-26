@@ -17,6 +17,8 @@ import io.grpc.Server;
 import io.grpc.Status;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.opentelemetry.api.OpenTelemetry;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
@@ -581,6 +583,8 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     assertThat(phase.publish(creator, initial, commit, publish).outcome())
         .isEqualTo(PublishOutcome.UNRESOLVED);
     assertThat(gameDesign.count("published_release_bundle")).isZero();
+    // The publication's own order, or a part that an owner has taken in.
+    assertThat(documentedHolds()).isPositive();
 
     entityServer = startOwned(entityListener());
     var result = phase.publish(creator, initial, commit, publish);
@@ -604,7 +608,23 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     assertThat(accountCount("account_selected_publication_authorizations")).isZero();
   }
 
+  /** What the operations page tells an operator to wait for before switching the first walk off. */
+  private long documentedHolds() {
+    try {
+      var page =
+          Files.readString(
+              Path.of("../../design/architecture/microservices/account-service")
+                  .resolve("runtime-and-data.md"));
+      int query = page.indexOf("```sql\nSELECT (SELECT count(*) FROM account_dev_operator");
+      var sql = page.substring(query + "```sql\n".length(), page.indexOf("```", query + 3));
+      return account.receivingSources().dsl.fetchSingle(sql).get(0, Long.class);
+    } catch (IOException unreadable) {
+      throw new UncheckedIOException(unreadable);
+    }
+  }
+
   private void assertPublished() {
+    assertThat(documentedHolds()).isZero();
     assertThat(gameDesign.count("published_release_bundle")).isEqualTo(1);
     assertThat(gameDesign.count("game_design_publication_operation")).isEqualTo(1);
     assertThat(accountCount("account_selected_publication_authorizations")).isEqualTo(1);
@@ -615,11 +635,11 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
                 initial.target().canonicalTenantId(), initial.target().canonicalVersionId())
             .orElseThrow();
     assertThat(version.getVersionState()).isEqualTo(VersionLifecycleState.PUBLISHED);
-    assertOneLaunchableTemplate();
+    assertOneTemplateWithItsBaseReference();
   }
 
   /** A launch names a template, and reads it only once the tenant's references are enforced. */
-  private void assertOneLaunchableTemplate() {
+  private void assertOneTemplateWithItsBaseReference() {
     var tenant = initial.target().canonicalTenantId();
     var references = new TemplateReferenceRepository(gameDesign.dsl());
     var phase = references.requireEnforced(tenant);

@@ -2,8 +2,10 @@ package net.firedevops.firemud.entitymanagement;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.grpc.stub.StreamObserver;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -12,6 +14,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import net.firedevops.firemud.common.security.GameplaySessionAttestationClaims;
+import net.firedevops.firemud.common.security.GameplaySessionAttestationService;
+import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.entitymanagement.entity.Character;
 import net.firedevops.firemud.entitymanagement.entity.Item;
 import net.firedevops.firemud.entitymanagement.entity.ItemStackCompatibilityMode;
@@ -22,17 +28,24 @@ import net.firedevops.firemud.entitymanagement.repository.ItemRepository;
 import net.firedevops.firemud.entitymanagement.repository.ItemStackRepository;
 import net.firedevops.firemud.entitymanagement.service.ContainerService;
 import net.firedevops.firemud.entitymanagement.service.InventoryService;
+import net.firedevops.firemud.entitymanagement.service.impl.EntityManagementGrpcService;
+import net.firedevops.firemud.entitymanagement.v1.DropItemToRoomRequest;
+import net.firedevops.firemud.entitymanagement.v1.DropItemToRoomResponse;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.data.domain.Pageable;
 import org.springframework.grpc.server.lifecycle.GrpcServerLifecycle;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -44,6 +57,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 @Testcontainers(disabledWithoutDocker = true)
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SuppressWarnings("resource")
 @SpringBootTest(
     webEnvironment = WebEnvironment.NONE,
@@ -71,6 +85,8 @@ class ContainerInstanceLocationIntegrationTest {
     PostgresBackedServiceTestSupport.registerRedisService(registry, redis);
   }
 
+  @Autowired private EntityManagementGrpcService grpc;
+  @MockitoBean private GameplaySessionAttestationService attestations;
   @Autowired private InventoryService inventoryService;
   @Autowired private ContainerService containerService;
   @Autowired private CharacterRepository characterRepository;
@@ -283,6 +299,182 @@ class ContainerInstanceLocationIntegrationTest {
     assertThat(secondContents.getContent())
         .singleElement()
         .satisfies(item -> assertThat(item.itemName()).isEqualTo("Ration"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, 2})
+  void concurrentEffectReplaysOnlyTheSameDrop(int quantity) throws Exception {
+    DropItemToRoomRequest request = stackDrop();
+    var retry = request.toBuilder().setQuantity(quantity).build();
+    record Deliveries(DropItemToRoomResponse first, Future<DropItemToRoomResponse> duplicate) {}
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      var deliveries =
+          new TransactionTemplate(transactionManager)
+              .execute(status -> {
+                var first = drop(request);
+                assertThat(first.hasRoomGroundItem()).as(first.toString()).isTrue();
+                var duplicate = executor.submit(() -> drop(retry));
+                // Keep the successful transaction uncommitted until PostgreSQL sees the contender.
+                awaitBlockedEffect();
+                return new Deliveries(first, duplicate);
+              });
+      var result = deliveries.duplicate().get(10, TimeUnit.SECONDS);
+      if (quantity == request.getQuantity()) {
+        assertThat(result).isEqualTo(deliveries.first());
+      } else {
+        assertThat(result.getError().getCode()).isEqualTo("INVALID_ARGUMENT");
+        assertThat(result.hasRoomGroundItem()).isFalse();
+      }
+    }
+    assertSingleDrop();
+  }
+
+  private void awaitBlockedEffect() {
+    long deadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+    while (System.nanoTime() < deadline) {
+      if (Boolean.TRUE.equals(
+          jdbcTemplate.queryForObject(
+              "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted"
+                  + " AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+              Boolean.class))) {
+        return;
+      }
+      java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+    }
+    throw new AssertionError("Duplicate did not wait for the uncommitted effect");
+  }
+
+  @Test
+  void committedEffectReturnsOriginalDropOnRetry() {
+    var request = stackDrop();
+    var first = drop(request);
+    assertThat(first.hasRoomGroundItem()).as(first.toString()).isTrue();
+    assertThat(drop(request)).isEqualTo(first);
+    assertThat(drop(request.toBuilder().setSessionAttestation("renewed").build())).isEqualTo(first);
+    assertSingleDrop();
+  }
+
+  @Test
+  void rolledBackEffectLeavesNoClaimAndCanBeRetried() {
+    var request = stackDrop();
+    new TransactionTemplate(transactionManager)
+        .executeWithoutResult(status -> {
+          assertThat(drop(request).hasRoomGroundItem()).isTrue();
+          assertSingleDrop();
+          status.setRollbackOnly();
+        });
+    assertThat(
+            jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM entity_mutation_effects WHERE tenant_id = ?",
+                Long.class,
+                tenantId))
+        .isZero();
+    assertThat(drop(request).hasRoomGroundItem()).isTrue();
+    assertSingleDrop();
+  }
+
+  @Test
+  void reusedEffectWithChangedQuantityIsRejected() {
+    var request = stackDrop();
+    var first = drop(request);
+    assertThat(first.hasRoomGroundItem()).as(first.toString()).isTrue();
+    var conflict = drop(request.toBuilder().setQuantity(2).build());
+    assertThat(conflict.getError().getCode()).isEqualTo("INVALID_ARGUMENT");
+    assertThat(conflict.hasRoomGroundItem()).isFalse();
+    var otherTarget = drop(request.toBuilder().setItemId("999999").build());
+    assertThat(otherTarget.getError().getCode()).isEqualTo("INVALID_ARGUMENT");
+    assertThat(otherTarget.getError().getMessage()).contains("different mutation");
+    assertThat(drop(request)).isEqualTo(first);
+    assertSingleDrop();
+  }
+
+  private DropItemToRoomRequest stackDrop() {
+    Character actor = characterRepository.save(character("Alice"));
+    Item item = ordinaryItem("Torches");
+    item.setStackable(true);
+    Long itemId = itemRepository.save(item).getId();
+    inventoryService.addItem(
+        tenantId, actor.getId(), GAME_INSTANCE_ID, PLAYABLE_STATE_SCOPE, itemId, 3);
+    Mockito.when(attestations.requireValid(Mockito.anyString()))
+        .thenReturn(
+            new GameplaySessionAttestationClaims(
+                "GAMEPLAY_SESSION",
+                tenantId.toString(),
+                "41",
+                actor.getAccountId().toString(),
+                actor.getId().toString(),
+                GAME_INSTANCE_ID,
+                ROOM_INSTANCE_ID,
+                "demo",
+                "production",
+                "17",
+                "SHARED"));
+    return DropItemToRoomRequest.newBuilder()
+        .setTenantId(tenantId.toString())
+        .setCharacterId(actor.getId().toString())
+        .setGameInstanceId(GAME_INSTANCE_ID)
+        .setPlayableStateScope(PLAYABLE_STATE_SCOPE)
+        .setRoomInstanceId(ROOM_INSTANCE_ID)
+        .setItemId(itemId.toString())
+        .setQuantity(1)
+        .setEffectId(UUID.randomUUID().toString())
+        .setSessionAttestation("attestation")
+        .build();
+  }
+
+  private DropItemToRoomResponse drop(DropItemToRoomRequest request) {
+    SessionContext.setContext(
+        "test-account", List.of(), Map.of(), true, "game-session-service", "test-instance");
+    try {
+      var result = new AtomicReference<DropItemToRoomResponse>();
+      grpc.dropItemToRoom(
+          request,
+          new StreamObserver<>() {
+            @Override
+            public void onNext(DropItemToRoomResponse response) {
+              result.set(response);
+            }
+
+            @Override
+            public void onError(Throwable t) {
+              throw new AssertionError(t);
+            }
+
+            @Override
+            public void onCompleted() {}
+          });
+      return Objects.requireNonNull(result.get());
+    } finally {
+      SessionContext.clear();
+    }
+  }
+
+  private void assertSingleDrop() {
+    assertThat(
+            jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM item_transfer_audits WHERE tenant_id = ? AND verb = 'DROP'",
+                Long.class,
+                tenantId))
+        .isEqualTo(1L);
+    assertThat(
+            jdbcTemplate.queryForObject(
+                "SELECT sum(quantity) FROM item_stacks WHERE tenant_id = ? AND room_instance_id = ?",
+                Long.class,
+                tenantId,
+                ROOM_INSTANCE_ID))
+        .isEqualTo(1L);
+    assertThat(
+            jdbcTemplate.queryForObject(
+                "SELECT sum(quantity) FROM item_stacks WHERE tenant_id = ? AND character_id IS NOT NULL",
+                Long.class,
+                tenantId))
+        .isEqualTo(2L);
+    assertThat(
+            jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM entity_mutation_effects WHERE tenant_id = ? AND status = 'APPLIED'",
+                Long.class,
+                tenantId))
+        .isEqualTo(1L);
   }
 
   @Test

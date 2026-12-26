@@ -1026,13 +1026,11 @@ require_contains(
     [
         "builds pull-request images locally and runs [PR Smoke](../developer-workflows/validation-and-runtime-proof.md#pr-smoke) when required by runtime scope, without a registry-write token",
         "A build-only archive carries no smoke proof.",
-        "Successful smoke proves `LOGIN` -> `PLAY` -> `LOOK` for the run's own fixture player, through the public Telnet edge and through Game Session's fixture WebSocket.",
-        "The full-stack smoke job's terminal guard requires both the smoke step and authenticated cleanup to succeed whenever runtime smoke is required.",
-        "A run that ends without the transport's player receipt does not qualify;",
-        "a failed `PLAY` or any other runtime failure fails the Smoke run, including an optional base refresh.",
+        "Successful smoke proves `LOGIN` -> `PLAY` -> `LOOK` -> `MOVE` for two players of an ordinary first-walk installation, one through the public Telnet edge and one through Gateway's connect token and public WebSocket.",
+        "A failed walk or any other runtime failure fails the Smoke job, including in an optional base refresh; an unknown runtime scope runs Smoke rather than skipping it.",
         "Required checks on `develop` remain Validation, Security, License and CodeQL; Smoke is a merge gate only for `main`.",
-        "Image export and upload require successful runtime smoke and preview-artifact qualification where runtime smoke is required;",
-        "Trusted publication additionally requires the final successful source-workflow verdict, including authenticated cleanup when required.",
+        "Images are exported only after a required Smoke has passed;",
+        "Trusted publication additionally requires the final successful source-workflow verdict.",
         "publish-pr-runtime-images.yml",
         "pr-merge-<merge SHA>",
         "never checks out or executes PR source",
@@ -1754,8 +1752,8 @@ require_absent(
 require_contains(
     "design/architecture/microservices/entity-management-service/operations.md",
     [
-        "a conflict-safe insert or a same-transaction savepoint around marker handling while keeping the marker and mutation atomic, never an isolated marker transaction",
-        "Actual PostgreSQL concurrent proof remains unavailable.",
+        "[Entity replay transaction](./runtime-and-data.md#implementation-status) covers item, equipment, container and actor-condition mutations.",
+        "It compares the local request digest and operation before replay.",
         "retain the admitted command/source identity for source evidence, and use the complete Command-Handoff Identity for automation handoff and deduplication",
         "the handoff identity is not a mandatory input to root `EffectId` allocation or lookup",
         "Root allocation and lookup details are accepted under [ADR 0183]",
@@ -2849,10 +2847,17 @@ require_absent(
 require_contains(
     "design/architecture/microservices/entity-management-service/runtime-and-data.md",
     [
-        "a conflict-safe marker insert or a same-transaction savepoint around marker handling",
-        "preserving marker/mutation atomicity and never isolating marker insertion in a separate transaction",
-        "[Entity Management Operations implementation status](./operations.md#implementation-status)",
-        "Real PostgreSQL concurrent first-apply/replay proof remains unavailable",
+        "`INSERT ... ON CONFLICT (tenant_id, effect_id) DO NOTHING RETURNING`",
+        "The claim, domain writes, audit and serialized protobuf response commit together.",
+        "Under PostgreSQL `READ COMMITTED`, a competing insert waits. After a rollback it can claim the ID.",
+        "After a commit it reads the winner in a separate statement with a fresh snapshot and checks the operation and digest before returning an applied response.",
+    ],
+)
+require_contains(
+    "design/project-management/implementation-tracking/gameplay-rules-entities-and-effects.md",
+    [
+        "`ContainerInstanceLocationIntegrationTest` exercises the Entity gRPC handler with a stubbed attestation validator and real PostgreSQL.",
+        "It checks concurrent identical `DROP` requests, a committed retry, attestation renewal, rollback and retry, and changed quantity or target.",
     ],
 )
 require_absent(

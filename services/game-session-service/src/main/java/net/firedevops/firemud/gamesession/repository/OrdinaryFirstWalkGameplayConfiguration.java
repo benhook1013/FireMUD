@@ -9,16 +9,12 @@ import java.io.IOException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Arrays;
-import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.account.authority.AccountIssuerAuthoritySourceClient;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.world.GrpcFirstWalkInstanceSourceClient;
 import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
-import net.firedevops.firemud.gamesession.client.GameLogicClient;
-import net.firedevops.firemud.gamesession.client.OrdinaryLookClient;
-import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
 import org.jooq.DSLContext;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
@@ -28,9 +24,9 @@ import org.springframework.core.env.Environment;
 import org.springframework.transaction.PlatformTransactionManager;
 
 /**
- * Game Session's issuer, region and movement owners for an ordinary {@code playable-dev} first
- * walk. Default off. Nothing here opens the issuer or starts a region: the launch and login owners
- * do that through these beans.
+ * Game Session's issuer, currentness, region evidence and player-reading owners for an ordinary
+ * {@code playable-dev} first walk. Default off. Nothing here opens the issuer or starts a region:
+ * the launch and login owners do that through these beans.
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = FirstWalkWorkload.ENABLED, havingValue = "true")
@@ -42,7 +38,6 @@ class OrdinaryFirstWalkGameplayConfiguration {
   private static final String REDIS_USER = "gamesession_coord_app";
   private static final String REDIS_MOUNT = "game-session-coordination";
   private static final Duration REDIS_TIMEOUT = Duration.ofSeconds(1);
-  private static final Duration REGION_IDLE_WAIT = Duration.ofMillis(250);
 
   @Bean
   static OrdinaryFirstWalkPlaySwitches firstWalkPlaySwitches(Environment environment) {
@@ -121,92 +116,6 @@ class OrdinaryFirstWalkGameplayConfiguration {
         new CanonicalGameInstanceLaunchAssociationRepository(dsl, NS), firstWalkInstances);
   }
 
-  @Bean
-  OrdinaryDevRegionIncarnationSource firstWalkRegionIncarnations(
-      GrpcFirstWalkIssuerCohortSourceClient firstWalkIssuerCohorts, DSLContext dsl) {
-    return new OrdinaryDevRegionIncarnationSource(firstWalkIssuerCohorts, dsl);
-  }
-
-  @Bean
-  OrdinaryFirstWalkInitialAccountBarrierObservationSource firstWalkInitialAccountBarrier(
-      FirstWalkWorkload workload, DSLContext dsl, OrdinaryFirstWalkIssuerCurrentness currentness) {
-    return new OrdinaryFirstWalkInitialAccountBarrierObservationSource(
-        NS, dsl, currentness, workload.directory("issuer-observer"), Clock.systemUTC());
-  }
-
-  @Bean(initMethod = "init", destroyMethod = "close")
-  CanonicalWorldMovementClient firstWalkWorldMovement(FirstWalkWorkload workload) {
-    return new CanonicalWorldMovementClient(
-        world(FirstWalkPorts.WORLD_PLAYER), workload.tls(), workload.channels(), NS);
-  }
-
-  /** One owner both executes moves and answers World's callback about them. */
-  @Bean
-  CanonicalMovementReceivingOwner firstWalkMovementOwner(
-      DSLContext dsl,
-      PinnedRedisClient firstWalkCoordinationRedis,
-      GameLogicClient planner,
-      CanonicalWorldMovementClient firstWalkWorldMovement) {
-    return new CanonicalMovementReceivingOwner(
-        NS,
-        new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
-            dsl,
-            firstWalkCoordinationRedis,
-            new CanonicalGameplayTenantGameplayTagRepository(dsl, NS, 1),
-            NS,
-            Clock.systemUTC()),
-        new CanonicalMovementExecutor(new CanonicalMovementRootRepository(dsl)),
-        planner,
-        firstWalkWorldMovement);
-  }
-
-  @Bean
-  OrdinaryFirstWalkMovementDispatch firstWalkMovementDispatch(
-      CanonicalMovementReceivingOwner firstWalkMovementOwner) {
-    return new OrdinaryFirstWalkMovementDispatch(
-        CanonicalMovementDispatchReadGrpcService.forOrdinary(NS, firstWalkMovementOwner)
-            .bindService());
-  }
-
-  @Bean
-  CanonicalMovementReceiptRecoveryOwner firstWalkMovementRecovery(
-      DSLContext dsl,
-      CanonicalWorldMovementClient firstWalkWorldMovement,
-      CanonicalMovementReceivingOwner firstWalkMovementOwner) {
-    return new CanonicalMovementReceiptRecoveryOwner(
-        new CanonicalMovementBatchRepository(dsl),
-        firstWalkWorldMovement,
-        firstWalkMovementOwner::forget);
-  }
-
-  @Bean(destroyMethod = "close")
-  OrdinaryFirstWalkRegionExecutors firstWalkRegionExecutors(
-      DSLContext dsl,
-      CanonicalMovementReceivingOwner firstWalkMovementOwner,
-      CanonicalMovementReceiptRecoveryOwner firstWalkMovementRecovery,
-      GameplayCommandRepository commands,
-      TextCommandParser parser,
-      OrdinaryFirstWalkCurrentness currentness,
-      OrdinaryFirstWalkIssuerBootstrap issuer) {
-    var batches = new CanonicalMovementBatchRepository(dsl);
-    return new OrdinaryFirstWalkRegionExecutors(
-        target -> currentness.requireServing(target).identity(),
-        // An exact repeat only reads the installed issuer back and proves it again.
-        issuer::ensureOpen,
-        (installation, requireRegistration) ->
-            new OrdinaryFirstWalkRegionExecutor(
-                NS,
-                installation,
-                firstWalkMovementOwner,
-                firstWalkMovementRecovery,
-                batches,
-                commands,
-                parser,
-                requireRegistration,
-                REGION_IDLE_WAIT,
-                Clock.systemUTC()));
-  }
-
   @Bean(destroyMethod = "close")
   @DependsOnDatabaseInitialization
   OrdinaryFirstWalkPlayerSources firstWalkPlayerSources(
@@ -232,34 +141,17 @@ class OrdinaryFirstWalkGameplayConfiguration {
     return players.pointers();
   }
 
-  /** LOOK for the ordinary command owner; Game Logic answers it from World and Entity. */
-  @Bean(initMethod = "init", destroyMethod = "close")
-  OrdinaryGameplayLook firstWalkLook(
-      FirstWalkWorkload workload, DSLContext dsl, PinnedRedisClient firstWalkCoordinationRedis) {
-    var endpoints = new ServiceEndpointsProperties();
-    endpoints.setGameLogicService(
-        FirstWalkWorkload.endpoint("game-logic-service", FirstWalkPorts.GAME_LOGIC_LOOK));
-    var clock = Clock.systemUTC();
-    var admissions =
-        new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
-            dsl,
-            firstWalkCoordinationRedis,
-            new CanonicalGameplayTenantGameplayTagRepository(dsl, NS, 1),
-            NS,
-            clock);
-    return new OrdinaryGameplayLook(
-        (admission, deadline) ->
-            CanonicalGameplayOriginalNewCapacityExecutionBudget.runWithin(
-                clock,
-                clock.millis() + Math.max(1, deadline.timeRemaining(TimeUnit.MILLISECONDS)),
-                deadline,
-                budget ->
-                    admissions.readMovementBinding(
-                        admission.originalTransitionId(),
-                        NS,
-                        admission.finalSessionSha256(),
-                        budget)),
-        new OrdinaryLookClient(endpoints, workload.tls(), workload.channels()));
+  @Bean
+  OrdinaryDevRegionIncarnationSource firstWalkRegionIncarnations(
+      GrpcFirstWalkIssuerCohortSourceClient firstWalkIssuerCohorts, DSLContext dsl) {
+    return new OrdinaryDevRegionIncarnationSource(firstWalkIssuerCohorts, dsl);
+  }
+
+  @Bean
+  OrdinaryFirstWalkInitialAccountBarrierObservationSource firstWalkInitialAccountBarrier(
+      FirstWalkWorkload workload, DSLContext dsl, OrdinaryFirstWalkIssuerCurrentness currentness) {
+    return new OrdinaryFirstWalkInitialAccountBarrierObservationSource(
+        NS, dsl, currentness, workload.directory("issuer-observer"), Clock.systemUTC());
   }
 
   static ServiceEndpointsProperties world(int port) {

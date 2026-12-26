@@ -210,6 +210,29 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
     if (authenticatedDirectText(session)) {
       TextCommand command = parser.parse(message.getPayload());
       if (command.type() == TextCommandType.NOOP) return;
+      if ((command.type() == TextCommandType.MOVE || command.type() == TextCommandType.LOOK)
+          && authenticatedSessions.receiveRegional(
+              session,
+              command,
+              resolveLocaleTag(session),
+              result -> {
+                try {
+                  sendProtocolMessage(
+                      session,
+                      outputProjector.projectCommandResponse(
+                          session,
+                          command,
+                          result,
+                          result.outputs(),
+                          resolveLocaleTag(session),
+                          settingsResolver.presentation(null),
+                          null));
+                  return true;
+                } catch (IOException gone) {
+                  return false;
+                }
+              },
+              () -> reportMoveWait(session))) return;
       var interpretation = authenticatedReceiver.receive(session, command);
       try {
         sendProtocolMessage(
@@ -480,8 +503,29 @@ public class GameSessionWebSocketHandler extends TextWebSocketHandler {
         .allMatch(output -> output.kind() == PlayerOutputKind.PROMPT);
   }
 
+  private boolean reportMoveWait(WebSocketSession session) {
+    try {
+      sendProtocolMessage(
+          session,
+          outputProjector.projectPlayerOutput(
+              session,
+              PlayerOutput.notice("The world is slow. Your move is still waiting."),
+              resolveLocaleTag(session),
+              settingsResolver.presentation(null)));
+      return true;
+    } catch (IOException gone) {
+      return false;
+    }
+  }
+
   private void sendProtocolMessage(WebSocketSession session, String text) throws IOException {
     if (!StringUtils.hasText(text)) {
+      return;
+    }
+    if (authenticatedDirectText(session)) {
+      synchronized (session) {
+        session.sendMessage(new TextMessage(text));
+      }
       return;
     }
     WebSocketSession deliverySession =

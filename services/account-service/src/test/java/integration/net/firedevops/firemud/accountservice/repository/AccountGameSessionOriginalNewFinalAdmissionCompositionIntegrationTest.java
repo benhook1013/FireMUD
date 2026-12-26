@@ -40,6 +40,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
@@ -66,6 +67,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountGameplayDele
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeCryptography;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeKeyring;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.LineageCheck;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
@@ -89,6 +91,7 @@ import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture;
+import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
 import net.firedevops.firemud.shared.v1.ErrorDetail;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.jooq.DSLContext;
@@ -957,6 +960,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       // Issued but not yet confirmed: there is no admitted lineage to report ACTIVE.
       assertLineageRefused(
           session.client, lineage(session.genesis()), Status.Code.FAILED_PRECONDITION);
+      assertChecked(session, lineage(session.genesis()), false);
 
       assertConfirmed(session.complete(), session.genesis());
       OriginalNewLineage lineage = session.gs.lastLineage();
@@ -966,6 +970,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       String durable = session.durableImage();
       session.client.requireActiveOriginalNewLineage(lineage);
       session.client.requireActiveOriginalNewLineage(lineage);
+      assertChecked(session, lineage, true);
       assertThat(session.durableImage()).isEqualTo(durable);
 
       UUID id = lineage.lineageId();
@@ -988,6 +993,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               new OriginalNewLineage(
                   id, lease, leaseFence, leaseSha, token, generation, fence + 1))) {
         assertLineageRefused(session.client, wrong, Status.Code.FAILED_PRECONDITION);
+        assertChecked(session, wrong, false);
       }
       try (var wrongPeer = session.leaseClient("account-client")) {
         assertLineageRefused(wrongPeer, lineage, Status.Code.PERMISSION_DENIED);
@@ -996,6 +1002,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
       session.revokeLineage();
       assertLineageRefused(session.client, lineage, Status.Code.FAILED_PRECONDITION);
+      assertChecked(session, lineage, false);
       // Game Session's own state cannot show the revocation: its session bytes are unchanged.
       assertThat(MessageDigest.isEqual(session.gs.physicalSession(), retained)).isTrue();
     }
@@ -1011,6 +1018,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       byte[] retained = session.gs.physicalSession();
       AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest.advanceAccountAuthority(
           session.account);
+      // The exact read may not be able to tell; the generation that moved can.
+      assertChecked(session, lineage, false);
       assertThatThrownBy(() -> session.client.requireActiveOriginalNewLineage(lineage))
           .isInstanceOf(IllegalStateException.class)
           .satisfies(failure ->
@@ -1044,8 +1053,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
       session.restartAccount(Clock.fixed(tokenExpiry.minusSeconds(1), ZoneOffset.UTC));
       session.client.requireActiveOriginalNewLineage(lineage);
+      assertChecked(session, lineage, true);
       session.restartAccount(Clock.fixed(tokenExpiry, ZoneOffset.UTC));
       assertLineageRefused(session.client, lineage, Status.Code.FAILED_PRECONDITION);
+      assertChecked(session, lineage, false);
     }
   }
 
@@ -1059,6 +1070,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         holder.setAutoCommit(false);
         var locked = DSL.using(holder, SQLDialect.POSTGRES);
         locked.fetch("SELECT account_uuid FROM accounts FOR UPDATE");
+        // The batched check takes no lock, so a busy account never holds up the others.
+        assertChecked(session, lineage, true);
         int blocker = locked.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
         assertThatThrownBy(() -> session.client.requireActiveOriginalNewLineage(lineage))
             .isInstanceOf(IllegalStateException.class);
@@ -1078,6 +1091,41 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       }
       session.client.requireActiveOriginalNewLineage(lineage);
     }
+  }
+
+  @Test
+  void lineageCheckLeavesOutWhatNeitherReadCanDecide() throws Exception {
+    try (Session session = session()) {
+      assertConfirmed(session.complete(), session.genesis());
+      OriginalNewLineage lineage = session.gs.lastLineage();
+      // A position with no event behind it: neither ACTIVE nor ENDED is proven.
+      moveMembershipPosition(session, 1L);
+      assertThat(session.client.checkOriginalNewLineages(List.of(lineage)))
+          .isEqualTo(new LineageCheck(Set.of(), Set.of()));
+      moveMembershipPosition(session, -1L);
+      assertChecked(session, lineage, true);
+    }
+  }
+
+  /** Account's own guards refuse this, so they are off for this one write. */
+  private static void moveMembershipPosition(Session session, long by) throws SQLException {
+    try (var connection = session.account.dataSource.getConnection()) {
+      var sql = DSL.using(connection, SQLDialect.POSTGRES);
+      sql.execute("SET session_replication_role = replica");
+      assertThat(
+              sql.execute(
+                  "UPDATE account_authority_outbox_streams SET last_sequence = last_sequence + ?"
+                      + " WHERE outbox_stream_key LIKE '%:membership/%'",
+                  by))
+          .isPositive();
+      sql.execute("SET session_replication_role = DEFAULT");
+    }
+  }
+
+  private static void assertChecked(Session session, OriginalNewLineage lineage, boolean active) {
+    var check = session.client.checkOriginalNewLineages(List.of(lineage));
+    assertThat(check.active().contains(lineage)).isEqualTo(active);
+    assertThat(check.ended().contains(lineage)).isEqualTo(!active);
   }
 
   private static OriginalNewLineage lineage(Genesis genesis) {
@@ -1164,6 +1212,107 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void returningPlayUsesTheGrantTheSchedulerAlreadyAcquiredAfterRestart(
+      boolean playBeforeSettlement) throws Exception {
+    try (Session session = playableDevSession()) {
+      var first = session.complete();
+      session.restartCapacityServerWithRetirement();
+      session.gs.teardown(session.accountRetirement(), CLOCK, true).end(first.transitionId());
+      assertThat(session.gs.servingIndexImage()).isEmpty();
+
+      session.gs.withSchedulerFirstAfterRestart(
+          () -> {
+            var transitions = org.jooq.impl.DSL.table("game_session_canonical_binding_transition");
+            int prior = session.gs.dsl().fetchCount(transitions);
+            assertThatThrownBy(() -> session.gs.awaitRestart(100))
+                .isInstanceOf(OrdinaryGameplayAdmissionOwner.RegionStartingException.class);
+            assertThat(session.gs.dsl().fetchCount(transitions)).isEqualTo(prior);
+            if (!playBeforeSettlement) return null;
+            // Also lose readiness after a candidate has already been installed. Its obligations
+            // must be settled before the next PLAY can take this character.
+            var refused = session.gs.prepareReturningAdmission("before-settlement");
+            var pending =
+                session
+                    .client
+                    .acquire(
+                        refused.requestId(),
+                        session.jwt,
+                        refused.candidate(),
+                        session.gs.target(),
+                        refused.generation())
+                    .originalLeaseEvidence();
+            assertThatThrownBy(() -> refused.install(pending))
+                .isInstanceOf(OrdinaryGameplayAdmissionOwner.RegionStartingException.class);
+            assertThatThrownBy(() -> session.gs.prepareReturningAdmission("still-fenced"))
+                .isInstanceOf(RuntimeException.class);
+            session.awaitLeaseExpiry(pending);
+            session.awaitPreparationExpiry(refused.decisionId());
+            var cleanup = session.gs.expiredSettlement(session.client);
+            cleanup.settleExpired(refused.candidate());
+            assertThat(cleanup.isSettled(refused.decisionId())).isTrue();
+            assertThat(session.leaseState(refused.requestId())).isEqualTo("ABORTED");
+            assertThat(session.gs.servingIndexImage()).isEmpty();
+            return null;
+          },
+          () -> {
+            session.gs.awaitRestart(2_000);
+            var next = session.gs.prepareReturningAdmission("after-restart");
+            assertThat(next.candidate().characterId())
+                .isEqualTo(session.gs.candidate().characterId());
+            assertThat(next.candidate().sessionId())
+                .isNotEqualTo(session.gs.candidate().sessionId());
+            var returned =
+                completeSecond(session, next, session.prepareSecondCapacityRequest(next));
+            assertPhysicalSession(next.physicalSession(), returned);
+            return null;
+          });
+    }
+  }
+
+  // Advance only the retry schedule. The lease, serving clocks and owner evidence do not change.
+  private void dueAgain(Session session, UUID transition, String duty) {
+    assertThat(
+            session
+                .gs
+                .dsl()
+                .execute(
+                    "UPDATE game_session_admitted_teardown_retry SET next_try_at=statement_timestamp()"
+                        + " WHERE transition_id=? AND duty=? AND next_try_at>statement_timestamp()",
+                    transition,
+                    duty))
+        .isOne();
+  }
+
+  private void assertNoRetry(Session session, UUID transition) {
+    assertThat(
+            session
+                .gs
+                .dsl()
+                .fetchOne(
+                    "SELECT 1 FROM game_session_admitted_teardown_retry WHERE transition_id=?",
+                    transition))
+        .isNull();
+  }
+
+  @Test
+  void lostLogoutCallerWithFiveThousandOutstandingFinals() throws Exception {
+    for (boolean bounded : List.of(false, true)) {
+      try (Session session = new Session(CLOCK, 2, 4, true)) {
+        var admission = session.complete();
+        long elapsed = session.gs.timeRecoveredLogout(bounded);
+        assertThat(session.teardownState(admission.transitionId())).isEqualTo("TERMINAL");
+        assertThat(session.gs.servingIndexImage()).isEmpty();
+        assertThat(session.gs.prepareReturningAdmission("after-recovery").generation())
+            .isGreaterThan(session.gs.generation());
+        System.out.printf(
+            "Recovered logout intent, 5000 outstanding FINALs (controlled lookup only), %s %.2f ms%n",
+            bounded ? "bounded" : "baseline", elapsed / 1e6);
+      }
+    }
+  }
+
   @Test
   void endedAdmissionLetsTheSameCharacterPlayAgainAndRetiresItsCapacityOnce() throws Exception {
     try (Session session = new Session(CLOCK, 2, 4, true)) {
@@ -1206,6 +1355,9 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       // Players still in the region can be handed over while this ended admission is retained.
       assertThat(session.gs.isRegionTopologyReadable(first.transitionId())).isTrue();
       assertThat(session.gs.servingIndexImage()).isEmpty();
+      assertThat(resumed.resumeUnfinished()).isZero();
+      assertThat(receipts).hasSize(1);
+      dueAgain(session, first.transitionId(), "RECEIPT");
       assertThat(resumed.resumeUnfinished()).isOne();
       assertThat(receipts).hasSize(2);
       assertThat(receipts.get(1)).isEqualTo(receipts.get(0));
@@ -1240,8 +1392,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                       receipt,
                       net.firedevops.firemud.gamesession.OperationDeadline.start(
                           CLOCK, CLOCK.millis() + 10_000L));
+      dueAgain(session, first.transitionId(), "RECEIPT");
       assertThat(session.gs.teardown(account, CLOCK, true).resumeUnfinished()).isZero();
       assertThat(session.teardownState(first.transitionId())).isEqualTo("RETIRED");
+      assertNoRetry(session, first.transitionId());
       assertThat(session.capacityUnits()).containsExactly(1L, 0L);
       // A lost acknowledgement redelivers the same receipt; a different one for it conflicts.
       account.deliver(receipts.getFirst());
@@ -1280,6 +1434,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var later = Clock.offset(CLOCK, Duration.ofHours(1));
       assertThat(session.gs.teardown(account, later, true).resumeUnfinished()).isZero();
       assertThat(session.teardownState(returned.transitionId())).isEqualTo("RETIRED");
+      assertNoRetry(session, returned.transitionId());
       assertThat(session.gs.servingIndexImage()).isEmpty();
       assertThat(session.capacityUnits()).containsExactly(0L, 0L);
       assertThat(session.gs.prepareReturningAdmission("third").generation())
@@ -1309,6 +1464,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var restarted = session.gs.teardown(session.accountRetirement(), CLOCK, true);
       assertThat(restarted.resumeUnfinished()).isZero();
       assertThat(session.transitionStatus()).isEqualTo("COMMITTED");
+      assertNoRetry(session, session.gs.decisionId());
       assertThat(session.gs.physicalSession()).containsExactly(applied);
       // The recovered admission still occupies its character until its continuity is over.
       assertThatThrownBy(() -> session.gs.prepareReturningAdmission("still-admitted"))
@@ -1381,8 +1537,10 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
       var later = Clock.offset(CLOCK, Duration.ofHours(1));
       var afterExpiry = session.gs.teardown(session.accountRetirement(), later, true);
+      dueAgain(session, original, "FINAL");
       assertThat(afterExpiry.resumeUnfinished()).isZero();
       assertThat(session.executionStatus()).isEqualTo("CLOSED");
+      assertNoRetry(session, original);
       assertThat(session.transitionStatus()).isEqualTo("PROVISIONAL");
       assertThat(session.gs.physicalSession()).containsExactly(candidate);
       assertThat(afterExpiry.end(original))

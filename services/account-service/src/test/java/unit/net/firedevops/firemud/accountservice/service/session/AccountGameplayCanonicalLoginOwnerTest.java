@@ -39,6 +39,8 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegatio
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.IdempotencyConflictException;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationResponseEnvelopeRepository.RecoveredCredential;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCanonicalLoginOwner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCredentialRequestDigestKeySource;
@@ -59,6 +61,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountSelectedGame
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -97,6 +100,7 @@ class AccountGameplayCanonicalLoginOwnerTest {
     when(fixture.accounts.findByEmail("player@example.com")).thenReturn(Optional.empty());
     when(fixture.digestKeys.currentKey()).thenReturn(key(NOW.plusSeconds(600L)));
     var verifier = mock(AccountGameplayCanonicalLoginOwner.CredentialVerifier.class);
+    when(verifier.checksPassword()).thenReturn(true);
 
     assertThatThrownBy(() -> fixture.owner.authenticate(request("secret"), WORKLOAD, verifier))
         .isInstanceOf(AuthenticationException.class)
@@ -139,6 +143,134 @@ class AccountGameplayCanonicalLoginOwnerTest {
   }
 
   @Test
+  void signInLimitsRefuseANewAttemptBeforeItsAccountIsRead() {
+    Fixture fixture = new Fixture(closedLimits());
+    when(fixture.issuance.readCurrentGameplayLoginReplay(REQUEST_ID)).thenReturn(Optional.empty());
+
+    assertThatThrownBy(
+            () -> fixture.owner.authenticate(request("secret"), WORKLOAD, unusedVerifier()))
+        .isInstanceOfSatisfying(
+            AuthenticationException.class,
+            refusal ->
+                assertThat(refusal.getCode())
+                    .isEqualTo(AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE));
+
+    verify(fixture.issuance, times(2)).readCurrentGameplayLoginReplay(REQUEST_ID);
+    verifyNoInteractions(fixture.accounts, fixture.commitOwner, fixture.responseOwner);
+  }
+
+  @Test
+  void committedExactLoginAppearingAfterPreliminaryAbsenceReplaysDespiteAdmissionRefusal() {
+    Fixture fixture = new Fixture(closedLimits());
+    CredentialDigestKey key = key(NOW.plusSeconds(86_400L));
+    when(fixture.digestKeys.requireKey(KEY_ID)).thenReturn(key);
+    CanonicalGameplayLoginRequest request = request("original-secret");
+    AccountGameplayCredentialRequestBinding binding =
+        AccountGameplayCredentialRequestDigester.bind(
+            key, request, "player@example.com", WORKLOAD, ACCOUNT_ID);
+    GameplayLoginReplayReadback retained = replay(binding);
+    when(retained.state()).thenReturn(GameplayLoginReplayState.COMMITTED);
+    when(fixture.issuance.readCurrentGameplayLoginReplay(REQUEST_ID))
+        .thenReturn(Optional.empty(), Optional.of(retained));
+    RecoveredCredential response = recoveredCredential();
+    when(fixture.responseOwner.recoverInitialLoginResponse(
+            eq(REQUEST_ID), eq(ACCOUNT_ID), any(CallerIdentity.class)))
+        .thenReturn(response);
+
+    var result = fixture.owner.authenticate(request, WORKLOAD, unusedVerifier());
+
+    assertThat(result.accountId()).isEqualTo(ACCOUNT_ID);
+    assertThat(result.compactJwtBytes()).containsExactly(EXACT_JWT);
+    verify(fixture.issuance, times(2)).readCurrentGameplayLoginReplay(REQUEST_ID);
+    verify(fixture.issuance, never()).beginPendingForAccount(any(), any(), any(), any(), any());
+    verifyNoInteractions(fixture.accounts);
+    verify(fixture.commitOwner).commitPendingCandidate(REQUEST_ID);
+    verify(fixture.responseOwner)
+        .recoverInitialLoginResponse(eq(REQUEST_ID), eq(ACCOUNT_ID), any(CallerIdentity.class));
+  }
+
+  @Test
+  void admissionRefusalRecheckDoesNotRecoverAChangedCredential() {
+    Fixture fixture = new Fixture(closedLimits());
+    CredentialDigestKey key = key(NOW.plusSeconds(86_400L));
+    when(fixture.digestKeys.requireKey(KEY_ID)).thenReturn(key);
+    AccountGameplayCredentialRequestBinding original =
+        AccountGameplayCredentialRequestDigester.bind(
+            key, request("original-secret"), "player@example.com", WORKLOAD, ACCOUNT_ID);
+    GameplayLoginReplayReadback retained = replay(original);
+    when(fixture.issuance.readCurrentGameplayLoginReplay(REQUEST_ID))
+        .thenReturn(Optional.empty(), Optional.of(retained));
+
+    assertThatThrownBy(
+            () -> fixture.owner.authenticate(request("changed-secret"), WORKLOAD, unusedVerifier()))
+        .isInstanceOf(IdempotencyConflictException.class);
+
+    verify(fixture.issuance, times(2)).readCurrentGameplayLoginReplay(REQUEST_ID);
+    verifyNoInteractions(fixture.accounts, fixture.commitOwner, fixture.responseOwner);
+  }
+
+  @Test
+  void aDenialFromInsideTheAdmittedCallbackIsNotRetriedAsAdmissionRefusal() {
+    Fixture fixture = new Fixture();
+    stubNewLoginAccount(fixture);
+    when(fixture.issuance.readCurrentGameplayLoginReplay(REQUEST_ID)).thenReturn(Optional.empty());
+    when(fixture.digestKeys.currentKey()).thenReturn(key(NOW.plusSeconds(600L)));
+    var verifier = mock(AccountGameplayCanonicalLoginOwner.CredentialVerifier.class);
+    when(verifier.checksPassword()).thenReturn(true);
+    var refusal =
+        new AuthenticationException(
+            AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE, "callback is unavailable");
+    when(verifier.verify(any(), eq("secret"))).thenThrow(refusal);
+
+    assertThatThrownBy(() -> fixture.owner.authenticate(request("secret"), WORKLOAD, verifier))
+        .isSameAs(refusal);
+
+    verify(fixture.issuance, times(3)).readCurrentGameplayLoginReplay(REQUEST_ID);
+    verify(fixture.issuance, never()).beginPendingForAccount(any(), any(), any(), any(), any());
+    verifyNoInteractions(fixture.commitOwner, fixture.responseOwner);
+  }
+
+  @Test
+  void aRetainedLoginThatStopsBeingCurrentChecksNoPassword() {
+    Fixture fixture = new Fixture(closedLimits());
+    when(fixture.issuance.readCurrentGameplayLoginReplay(REQUEST_ID))
+        .thenReturn(Optional.of(mock(GameplayLoginReplayReadback.class)), Optional.empty());
+    when(fixture.accounts.findByEmail("player@example.com")).thenReturn(Optional.empty());
+    when(fixture.digestKeys.currentKey()).thenReturn(key(NOW.plusSeconds(600L)));
+
+    assertThatThrownBy(
+            () -> fixture.owner.authenticate(request("secret"), WORKLOAD, unusedVerifier()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Account gameplay LOGIN is unavailable");
+  }
+
+  @Test
+  void aCredentialThatIsNotAPasswordPassesTheSignInLimits() {
+    Fixture fixture = new Fixture(closedLimits());
+    when(fixture.issuance.readCurrentGameplayLoginReplay(REQUEST_ID)).thenReturn(Optional.empty());
+    when(fixture.accounts.findByEmail("player@example.com")).thenReturn(Optional.empty());
+    when(fixture.digestKeys.currentKey()).thenReturn(key(NOW.plusSeconds(600L)));
+    var verifier = mock(AccountGameplayCanonicalLoginOwner.CredentialVerifier.class);
+
+    assertThatThrownBy(() -> fixture.owner.authenticate(request("token"), WORKLOAD, verifier))
+        .isInstanceOfSatisfying(
+            AuthenticationException.class,
+            refusal ->
+                assertThat(refusal.getCode())
+                    .isEqualTo(AuthenticationErrorCodes.INVALID_CREDENTIALS));
+    verify(verifier).verifyAbsentAccountCredential("token");
+  }
+
+  /** Limits whose counters are down, so any use of them refuses. */
+  private static AccountPlayerSignInLimits closedLimits() {
+    var beans = new StaticListableBeanFactory();
+    var closed = new AccountCredentialAbuseService(null, null, Clock.systemUTC());
+    beans.addBean("attempts", new AccountPlayerSignInLimits.Attempts(closed, closed));
+    return new AccountPlayerSignInLimits(
+        beans.getBeanProvider(AccountPlayerSignInLimits.Attempts.class));
+  }
+
+  @Test
   void exactRetryReturnsOriginalCredentialAndConsumesOtpOnlyInItsPendingTransaction() {
     Fixture fixture = new Fixture();
     CredentialDigestKey key = key(NOW.plusSeconds(86_400L));
@@ -156,7 +288,7 @@ class AccountGameplayCanonicalLoginOwnerTest {
     when(newlyPending.created()).thenReturn(true);
     GameplayLoginReplayReadback exactRetry = replay(binding);
     when(fixture.issuance.readCurrentGameplayLoginReplay(REQUEST_ID))
-        .thenReturn(Optional.empty(), Optional.empty(), Optional.of(exactRetry));
+        .thenReturn(Optional.empty(), Optional.empty(), Optional.empty(), Optional.of(exactRetry));
     when(fixture.issuance.beginPendingForAccount(
             eq(REQUEST_ID), eq(ACCOUNT_ID), eq(WORKLOAD), eq(CONTEXT_ID), eq(binding)))
         .thenAnswer(invocation -> {
@@ -422,9 +554,10 @@ class AccountGameplayCanonicalLoginOwnerTest {
     assertThat(observed).hasMessage("Private authentication detail");
     assertThat(observed.getCode()).isEqualTo(errorCode);
 
+    // The first pair only reads whether this request was already answered.
     assertThat(fixture.transactions.events)
-        .containsSubsequence("non-credential-denial", "sql-rollback")
-        .doesNotContain("sql-commit");
+        .containsExactly(
+            "sql-begin", "sql-commit", "sql-begin", "non-credential-denial", "sql-rollback");
     verify(fixture.issuance, never()).beginPendingForAccount(any(), any(), any(), any(), any());
     verifyNoInteractions(fixture.commitOwner, fixture.responseOwner);
   }
@@ -594,15 +727,24 @@ class AccountGameplayCanonicalLoginOwnerTest {
     private final AccountGameplayDelegationResponseRecoveryOwner responseOwner =
         mock(AccountGameplayDelegationResponseRecoveryOwner.class);
     private final RecordingTransactionManager transactions = new RecordingTransactionManager();
-    private final AccountGameplayCanonicalLoginOwner owner =
-        new AccountGameplayCanonicalLoginOwner(
-            accounts,
-            issuance,
-            digestKeys,
-            commitOwner,
-            responseOwner,
-            transactions,
-            Clock.fixed(NOW, ZoneOffset.UTC));
+    private final AccountGameplayCanonicalLoginOwner owner;
+
+    private Fixture() {
+      this(AccountPlayerSignInLimits.concurrencyOnly());
+    }
+
+    private Fixture(AccountPlayerSignInLimits limits) {
+      owner =
+          new AccountGameplayCanonicalLoginOwner(
+              accounts,
+              issuance,
+              digestKeys,
+              commitOwner,
+              responseOwner,
+              transactions,
+              limits,
+              Clock.fixed(NOW, ZoneOffset.UTC));
+    }
   }
 
   private static final class RecordingTransactionManager implements PlatformTransactionManager {

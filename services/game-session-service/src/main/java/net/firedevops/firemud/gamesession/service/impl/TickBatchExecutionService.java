@@ -13,6 +13,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.common.LoggingUtil;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.gamesession.entity.RuntimeRegionStatus;
 import net.firedevops.firemud.gamesession.entity.TickBatch;
@@ -66,7 +67,7 @@ final class TickBatchExecutionService {
   @Autowired
   TickBatchExecutionService(
       MeterRegistry meterRegistry,
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       GameplayCommandRepository gameplayCommandRepository,
       TickBatchRepository tickBatchRepository,
       TickEffectRepository tickEffectRepository,
@@ -92,7 +93,7 @@ final class TickBatchExecutionService {
 
   TickBatchExecutionService(
       MeterRegistry meterRegistry,
-      RedisTemplate<String, Object> redisTemplate,
+      @CoordinationRedis RedisTemplate<String, Object> redisTemplate,
       GameplayCommandRepository gameplayCommandRepository,
       TickBatchRepository tickBatchRepository,
       TickEffectRepository tickEffectRepository,
