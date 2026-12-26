@@ -241,6 +241,25 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
   }
 
   @Test
+  void loginCleanupUpgradeKeepsTheEarlierDisposalAndStartsAFreshRetentionInterval() throws Exception {
+    var fixture = newFixture(null, "1062");
+    var identity = fixture.committedCandidate.identity();
+    var request = new InitialGameplayLoginDisposalRequest(
+        identity.requestId(), identity.callerContextId(), null);
+    var disposal = new AccountInitialGameplayLoginDisposalRepository(fixture.dsl);
+    var intent = fixture.transaction.execute(status -> disposal.begin(request, CALLER_WORKLOAD));
+    var receipt = disposalReceipt(intent);
+    var result = fixture.transaction.execute(status -> disposal.finish(intent, receipt));
+    migrateFixture(fixture.dataSource, fixture.schema, "1063");
+    new AccountLoginCleanupConfiguration().finishedLoginCleanup(fixture.dsl, new SimpleMeterRegistry()).runPage();
+    assertThat(fixture.dsl.fetchSingle("SELECT finished_at >= now() - interval '1 hour' FROM "
+        + "account_gameplay_delegation_response_envelopes WHERE request_id = ?",identity.requestId())
+        .get(0, Boolean.class)).isTrue();
+    var replay = fixture.transaction.execute(status -> disposal.finish(intent, receipt));
+    assertThat(replay).isEqualTo(result);
+  }
+
+  @Test
   void loginCleanupRequiresConfirmedDisposalAndLeavesTheOriginalGuardForRetry() throws Exception {
     var fixture = newFixture();
     var dsl = fixture.dsl;
