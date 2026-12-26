@@ -86,19 +86,22 @@ export class PlaySession {
     let bearer: string | undefined = this.#token;
     const expiresAt = this.#earliestExpiry;
     const cookieDeadline = this.#cookieDeadline;
-    let pending = false;
+    let attempted = false;
     let waitUntil = 0;
     let cleared = false;
     return async () => {
       // Account fences LOGIN immediately. A late cookie may take 30 s plus skew to expire.
       const deadline = AbortSignal.timeout(45_000);
       for (let attempt = 0; attempt < 21; attempt++) {
-        // A pending operation can still be confirmed by its exact retry after expiry.
-        if (bearer && !pending && Date.now() >= expiresAt) {
+        // Expiry is a shortcut only before the first send. Even a lost reply
+        // can leave a recorded logout that requires the exact retry (ADR 0031).
+        if (bearer && !attempted && Date.now() >= expiresAt) {
           bearer = undefined;
           waitUntil = cookieDeadline;
         }
+        let refusal: PlayError | undefined;
         if (bearer) {
+          attempted = true;
           try {
             const reply = await call<{ ended: boolean }>('/logout', {
               method: 'POST',
@@ -108,7 +111,6 @@ export class PlaySession {
             });
             if (typeof reply.ended !== 'boolean')
               throw new PlayError('UNREACHABLE');
-            pending = !reply.ended;
             if (reply.ended) bearer = undefined;
           } catch (error) {
             if (
@@ -116,9 +118,9 @@ export class PlaySession {
               error.code !== 'LOGOUT_REFUSED'
             )
               throw error;
-            // Account can refuse this sign-in before our clock reaches expiry.
-            bearer = undefined;
-            waitUntil = cookieDeadline;
+            // A 401 can precede Account's logout fence. Clear the cookie but
+            // keep the request for retry, even after the last token expires.
+            refusal = error;
           }
         }
         if (!cleared) {
@@ -136,6 +138,7 @@ export class PlaySession {
           if (response.status !== 204) throw new PlayError('UNREACHABLE');
           cleared = true;
         }
+        if (refusal) throw refusal;
         if (!bearer) {
           const remaining = waitUntil - Date.now();
           if (remaining > 0)
