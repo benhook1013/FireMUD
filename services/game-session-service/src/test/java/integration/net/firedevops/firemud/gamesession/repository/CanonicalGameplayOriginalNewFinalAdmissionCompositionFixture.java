@@ -818,13 +818,15 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     var commands = administration.sync();
     Set<String> image = new java.util.TreeSet<>();
     for (byte[] key : commands.keys("session:game:index:account:*")) {
+      String index = new String(key, StandardCharsets.US_ASCII);
       commands
           .smembers(key)
-          .forEach(member -> image.add("account:" + new String(member, StandardCharsets.UTF_8)));
+          .forEach(member -> image.add(index + "=" + new String(member, StandardCharsets.UTF_8)));
     }
     for (byte[] key : commands.keys("tick:*:session-binding:*")) {
       image.add(
-          "region:"
+          new String(key, StandardCharsets.US_ASCII)
+              + "="
               + new String(commands.hget(key, ascii("session_id")), StandardCharsets.US_ASCII));
     }
     return image;
