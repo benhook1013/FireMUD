@@ -45,7 +45,7 @@ FireController is maintained outside this repository. FireMUD's review policy is
 - `observability/` – observability contract and evidence validators.
 - `release/` – release/notice generation utilities.
 - `restores/` – restore, state-reset, and external-credential validation helpers; see `restores/README.md` for the script map.
-- `smoke/` – shared smoke defaults and the run-owned Compose claim/capability helper.
+- `smoke/` – shared smoke defaults, the run-owned Compose claim/capability helper and the Logging and Admin image start check.
 - `seed/` – local and test data seeding helpers.
 - `tests/` – contract tests for repo-owned tooling.
 - `tests/pre-v1-gate-waivers-contract.sh` – fails if production charts, release tooling or prod profiles enable the pre-v1 gate waiver switch (ADR 0185).

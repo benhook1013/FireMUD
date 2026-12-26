@@ -27,7 +27,7 @@ public final class AuthoredDraftPublishSelectionBinding {
 
   private static final int MAX_REMEMBERED_LENGTH = 1024 * 1024;
   private static final RecentlyDecoded<Stored, AuthoredDraftPublishSelectionBinding> RECENT =
-      new RecentlyDecoded<>();
+      new RecentlyDecoded<>((stored, binding) -> stored.json().length());
 
   private record Stored(String json, String digest) {}
 
