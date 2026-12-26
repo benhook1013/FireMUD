@@ -156,6 +156,11 @@ final class CanonicalMovementReceivingOwner {
     return executor.unsent(batch);
   }
 
+  /** Drops what this process remembers of a batch that recovery ended. */
+  void forget(UUID batchId) {
+    executor.forget(batchId);
+  }
+
   private WorldReceipt dispatchOrdinary(
       Batch batch,
       RetainedMove move,
