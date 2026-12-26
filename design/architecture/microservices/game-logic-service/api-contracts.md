@@ -129,6 +129,8 @@ grpcurl -plaintext -d '{"tenant_id":"demo","session_id":"demo","command":"look"}
 
 ## LOOK Aggregation and Formatting
 
+In `playable-dev`, the first-walk private listener on port 17651 accepts `PlanMoves` and `ResolveRegionLook` from Game Session over mutual TLS. Both methods use one registration. Planning asks World for routes in one batch and uses the [game's step delay](../game-session-service/api-contracts.md). Game Session sends the sealed moves to World.
+
 The [regional LOOK contract](../../system-architecture-ticks.md#look-and-contract-checks) has a separate read implementation for the new command path. Game Session supplies the admitted player, last known room, committed tick and both work spans. Within one `ResolveRegionLook`, Game Logic starts World and Entity reads together. A World room correction discards both reads and permits one new pair with the corrected room. The epoch, tick, spans and deadline stay fixed. A second correction, different scope or incomplete proof stops the read.
 
 [World](../world-management-service/api-contracts.md#regional-look) and [Entity](../entity-management-service/api-contracts.md#regional-look) each report their own component version. Game Logic validates both proofs against the common floor and keeps both versions in the composite result, as [ADR 0059](../../decisions/adr-0059-causal-floor-cross-service-presentation-reads.md) requires. The ordinary player view uses the existing room and exit projection. Game Session owns the text. These handlers do not enable a listener by themselves.

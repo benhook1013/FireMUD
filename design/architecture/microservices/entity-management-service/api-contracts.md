@@ -20,6 +20,8 @@ Malformed input uses `INVALID_ARGUMENT`; catalog drift, missing or contradictory
 
 ## Regional LOOK
 
+The private first-walk listener accepts only Game Logic's `ReadLookEntities` on port 17632 over mutual TLS.
+
 Game Logic's `ReadLookEntities` reads the current ordinary player's assignment, runtime projection, character and possible ground sources in one statement. This first walk serves only a current, owner-resolved, unquarantined player on proven empty ground. Any item source in the instance prevents an empty result. The projection identity, generation and fence supply Entity's component version. Until Entity has regional mutations, it can prove only a [work span](../../system-architecture-ticks.md#look-and-contract-checks) with last work tick `-1`. A later last work tick requires a stored applied watermark and the read fails closed without one.
 
 ## Ordinary Account ownership
