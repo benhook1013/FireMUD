@@ -1688,7 +1688,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       CanonicalGameplayOriginalNewCandidate candidate,
       UUID transitionId,
       String sessionSha256,
-      long admittedAtMillis) {
+      long admittedAtMillis)
+      throws Exception {
     var commands = new GameplayCommandRepository(fixture.dsl());
     var identity = candidate.bindingIdentity();
     var target = candidate.targetEvidence();
@@ -1818,7 +1819,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       CanonicalGameplayBindingIdentity identity,
       GameplayCommand command,
       UUID transitionId,
-      String sessionSha256) {
+      String sessionSha256)
+      throws Exception {
     var dsl = fixture.dsl();
     var region =
         dsl.fetchSingle(
@@ -2079,6 +2081,82 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     var nextCommitted = batches.commit(owner, nextStaged, replanned, nextReceipt);
     batches.markCleared(owner, nextCommitted);
     assertThat(batches.read(owner).active()).isNull();
+    assertLogoutCommittedDuringSelectionRefusesTheBatch(identity, owner, next, ref);
+  }
+
+  private void assertLogoutCommittedDuringSelectionRefusesTheBatch(
+      CanonicalGameplayBindingIdentity identity,
+      CanonicalMovementBatchRepository.Owner owner,
+      GameplayCommand template,
+      CanonicalMovementBatchRepository.CommandRef original)
+      throws Exception {
+    var dsl = fixture.dsl();
+    var batches = new CanonicalMovementBatchRepository(dsl);
+    template.setCommandId("move-" + UUID.randomUUID());
+    template.setAcceptedAt(template.getAcceptedAt().plusMillis(1));
+    var command = new GameplayCommandRepository(dsl).save(template);
+    var ref =
+        new CanonicalMovementBatchRepository.CommandRef(
+            command.getId(), original.transitionId(), original.finalSessionSha256());
+    var plan =
+        new CanonicalMovementPlan(
+            owner.tenantId(),
+            owner.gameInstanceId(),
+            identity.playableStateNamespaceId(),
+            identity.playableStateScope(),
+            identity.characterId(),
+            owner.regionId(),
+            owner.regionEpoch(),
+            owner.executorFence(),
+            command.getCommandId(),
+            103,
+            6,
+            104);
+    var planningSnapshot = batches.read(owner);
+    String schema = dsl.fetchSingle("SELECT current_schema()").get(0, String.class);
+    try (var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+        var blocker =
+            java.sql.DriverManager.getConnection(
+                databaseSettings().url(),
+                databaseSettings().username(),
+                databaseSettings().password())) {
+      blocker.setSchema(schema);
+      blocker.setAutoCommit(false);
+      var held = DSL.using(blocker, SQLDialect.POSTGRES);
+      int blockerPid = held.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+      held.fetchSingle("SELECT id FROM gameplay_command WHERE id = ? FOR UPDATE", command.getId());
+      var selection =
+          worker.submit(
+              () -> batches.prepare(owner, planningSnapshot, plan, ref, command.getCommandText()));
+      long waitUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (dsl.fetchOne(
+              "SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid))", blockerPid)
+          == null) {
+        assertThat(selection.isDone()).isFalse();
+        assertThat(System.nanoTime()).isLessThan(waitUntil);
+        Thread.sleep(10);
+      }
+      // The selection statement took its snapshot before this logout committed.
+      assertThat(
+              dsl.execute(
+                  """
+                  INSERT INTO game_session_original_new_admitted_logout_intent
+                      (logout_id, execution_digest, transition_id, binding_generation,
+                       original_final_session_sha256, original_session_sha1)
+                  SELECT ?, original_new_capacity_execution_digest, transition_id,
+                         candidate_binding_generation, original_new_final_session_sha256, ?
+                  FROM game_session_canonical_binding_transition WHERE transition_id = ?
+                  """,
+                  UUID.randomUUID(),
+                  "0".repeat(40),
+                  ref.transitionId()))
+          .isEqualTo(1);
+      blocker.rollback();
+      assertThatThrownBy(() -> selection.get(5, TimeUnit.SECONDS))
+          .hasCauseInstanceOf(IllegalStateException.class);
+    }
+    assertThat(new CanonicalMovementRootRepository(dsl).readRetained(plan)).isEmpty();
+    assertThat(batches.read(owner)).isEqualTo(planningSnapshot);
   }
 
   @Test
