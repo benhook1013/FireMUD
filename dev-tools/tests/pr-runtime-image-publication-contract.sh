@@ -165,6 +165,10 @@ for job in ["pr-smoke-images", "pr-local-smoke", "pr-controller-smoke"]:
 runtime_script, = (step["run"] for step in runtime_definition["jobs"]["publish-runtime-images"]["steps"]
                    if step["name"] == "Promote smoke-tested service digests")
 runtime_path.write_text(runtime_script, encoding="utf-8")
+# Requalifying a superseded commit republishes its service images only.
+for job in ["build-backup-verifier", "publish-backup-verifier", "build-hosted-identity-controller", "publish-hosted-identity-controller"]:
+    if "&& needs.image-meta.outputs.head_current == 'true' &&" not in runtime_definition["jobs"][job]["if"]:
+        raise SystemExit(job + " must not run for a superseded commit")
 PY
 
 node - "$resolver_script" "$dispatch_script" "$RUNTIME_WORKFLOW" "$WORKFLOW" "$fixture_dir/download-inputs.json" "$smoke_scope_script" "$refresh_selector_script" <<'JS'
@@ -717,6 +721,38 @@ try:
             assert f"checkout_ref={merge_sha}" in outputs, (label, outputs)
         else:
             assert not outputs, (label, outputs)
+
+    # A full re-run may requalify a commit its branch has moved past, but only for
+    # that commit's own images. Automatic runs and rewritten commits still stop.
+    for label, attempt, head, live, event, conclusion, current in (
+        ("current head", "1", tip, tip, "workflow_run", "success", "true"),
+        ("first run of a superseded commit", "1", event_base, tip, "workflow_run", "success", None),
+        ("re-run of a superseded commit", "2", event_base, tip, "workflow_run", "success", "false"),
+        ("re-run of a commit outside the branch", "2", sibling, tip, "workflow_run", "success", None),
+        ("re-run of a commit ahead of the branch", "2", tip, event_base, "workflow_run", "success", None),
+        ("re-run without successful CI", "2", event_base, tip, "workflow_run", "failure", None),
+        ("manual dispatch re-run", "2", event_base, tip, "workflow_dispatch", "success", None),
+    ):
+        paths[2].write_text(live + "\n")
+        Path(env["GITHUB_OUTPUT"]).write_text("")
+        branch_script = script_template
+        for expression, value in {
+            "github.event_name": event,
+            "github.event.workflow_run.event": "push",
+            "github.event.workflow_run.conclusion": conclusion,
+            "github.event.workflow_run.head_sha": head,
+        }.items():
+            branch_script = branch_script.replace("${{ " + expression + " }}", value)
+        result = subprocess.run(["bash", "-c", branch_script], text=True, capture_output=True, env={
+            **env, "EVENT_HEAD_SHA": "", "EVENT_HEAD_BRANCH": "develop", "GITHUB_REF_NAME": "develop",
+            "GITHUB_SHA": head, "GITHUB_RUN_ATTEMPT": attempt, "SYNTHETIC_GIT_DIR": str(graph),
+        })
+        outputs = Path(env["GITHUB_OUTPUT"]).read_text().splitlines()
+        assert (result.returncode == 0) == (conclusion == "success"), (label, result.stderr)
+        if current is None:
+            assert not outputs, (label, outputs)
+        else:
+            assert {f"head_current={current}", f"head_sha={head}", f"checkout_ref={head}", f"image_tag={head}"} <= set(outputs), (label, outputs)
 
     merge_tree_supported = subprocess.run(
         ["git", "merge-tree", "--write-tree", earlier, earlier], cwd=graph, capture_output=True
