@@ -2123,6 +2123,12 @@ for required in (':testClasses"', ':integrationTestClasses"', ':crossServiceTest
                  'src/test/java/integration', 'src/test/java/crossservice', ':load-testing:gatlingClasses"'):
     if required not in compile_steps[0]["run"]:
         raise SystemExit(f"Quick compile must compile every test suite: missing {required}")
+# Gates for one PR head take turns, so the Full CI check and write never interleave.
+require_equal(ci["jobs"]["validation-gate"], ("concurrency",), {
+    "group": "${{ github.event_name == 'pull_request' && format('full-ci-status-{0}', github.event.pull_request.head.sha) || format('validation-gate-{0}', github.run_id) }}",
+    "cancel-in-progress": "false",
+    "queue": "max",
+}, "ci workflow")
 status_steps = [step for step in ci["jobs"]["validation-gate"]["steps"] if step.get("name") == "Publish full-checks status"]
 if len(status_steps) != 1 or ci["jobs"]["validation-gate"]["steps"][-1] is not status_steps[0]:
     raise SystemExit("Validation Gate must end by publishing the Full CI status")
@@ -2645,7 +2651,7 @@ const publish = new AsyncFunction("github", "context", "core", "process", step.w
 const head = "a".repeat(40);
 const url = "https://github.com/example/FireMUD/actions/runs/";
 async function run({runId = 200, attempt = "1", live = {}, statuses = [], pages = [statuses], pullError = false, statusError = false,
-    reads = [], afterWrite = null, quick = "false", base = "claude/parent"} = {}) {
+    reads = [], quick = "false", base = "claude/parent"} = {}) {
   const written = [];
   const github = {rest: {
     pulls: {async get() {
@@ -2657,8 +2663,7 @@ async function run({runId = 200, attempt = "1", live = {}, statuses = [], pages 
         reads.push(page);
         assert.equal(per_page, 100);
         if (statusError) throw new Error("refused");
-        const served = written.length && afterWrite ? afterWrite(written) : pages;
-        return {data: page <= served.length ? served[page - 1] : []};
+        return {data: page <= pages.length ? pages[page - 1] : []};
       },
       async createCommitStatus(options) { written.push(options); },
     },
@@ -2695,7 +2700,7 @@ const other = count => Array.from({length: count}, (_, i) => ({context: `check $
   // Statuses are read page by page, stopping at the first Full CI status.
   let reads = [];
   assert.equal((await run({pages: [[status(150), ...other(99)], [status(250)]], reads})).length, 1);
-  assert.deepEqual(reads.slice(0, 2), [1, 1], "the check stops at page 1; the re-read after the write starts again");
+  assert.deepEqual(reads, [1]);
   reads = [];
   assert.equal((await run({pages: [other(100), [status(250, 1)]], reads})).length, 0, "a newer run on page 2 is kept");
   assert.deepEqual(reads, [1, 2]);
@@ -2716,16 +2721,6 @@ const other = count => Array.from({length: count}, (_, i) => ({context: `check $
   assert.equal(written[0].description, `Full checks passed on merge ${"d".repeat(40)} (#42 into claude/parent)`);
   written = await run({base: `claude/${"x".repeat(200)}`});
   assert.ok(written[0].description.length <= 140 && written[0].description.endsWith(")"), written[0].description);
-  // A later run that wrote between the check and the write is put back on top.
-  const later = {...status(250, 1), state: "success", description: "later"};
-  written = await run({statuses: [status(150)], afterWrite: mine => [[mine.at(-1), later, status(150)]]});
-  assert.equal(written.length, 2);
-  assert.deepEqual([written[1].state, written[1].description, written[1].target_url], ["success", "later", later.target_url]);
-  // An older result below, a newer write on top or an unreadable list changes nothing more.
-  assert.equal((await run({afterWrite: mine => [[mine.at(-1), status(150)]]})).length, 1);
-  assert.equal((await run({afterWrite: () => [[later, status(150)]]})).length, 1);
-  assert.equal((await run({afterWrite: () => [null]})).length, 1);
-  assert.equal((await run({afterWrite: mine => [[mine.at(-1), ...other(99)], [status(250)]]})).length, 2, "the later result may be on page 2");
 })().catch(error => { console.error(error); process.exit(1); });
 JS_FULL_CI
 echo "CI lightweight scope contract passed"

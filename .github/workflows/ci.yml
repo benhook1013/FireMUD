@@ -1593,6 +1593,12 @@ jobs:
       WORLD_MODULE_AFFECTED: ${{ contains(fromJSON(needs.changes.outputs.affected_modules || '[]'), 'world-management-service') }}
       GAME_SESSION_COVERAGE_AGGREGATE: ${{ needs.game-session-coverage-aggregate.result }}
       WORLD_COVERAGE_AGGREGATE: ${{ needs.world-coverage-aggregate.result }}
+    # Gates of runs for the same PR head take turns, in arrival order, so the
+    # Full CI status check and write at the end never interleave.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && format('full-ci-status-{0}', github.event.pull_request.head.sha) || format('validation-gate-{0}', github.run_id) }}
+      cancel-in-progress: false
+      queue: max
     needs: [changes, postgres-runtime-upgrade-proof, buf-check, docker-lint, shellcheck, python-script-validation, dev-tool-contract-checks, dev-tool-validation-contracts, dev-tools-readme-contract, yaml-lint, metrics-cardinality-check, flyway-migration-sanity-checks, workflow-lint, helm-render-validation, helm-transaction-proof, docs-check, frontend-checks, build-and-test, build-and-test-account, build-and-test-game-session, build-and-test-world, account-coverage-aggregate, game-session-coverage-aggregate, world-coverage-aggregate, quick-compile]
     if: ${{ always() }}
     steps:
@@ -1863,9 +1869,9 @@ jobs:
             const passed = process.env.ENFORCE_OUTCOME === "success";
             const state = quick ? "pending" : (passed ? "success" : "failure");
             const pr = context.payload.pull_request;
-            // Name the exact test merge and the comparison: a parent push can move
-            // the base without a new head, and PRs that share a head share this
-            // status, so readers check that it names their own PR and base.
+            // Name the exact test merge and the comparison. The status is a summary
+            // shared by every PR with this head; the run attempt it links to is the
+            // proof, and branch names can move, so readers check that run.
             const merge = `merge ${context.sha}`;
             const outcome = quick
               ? `Quick checks only on ${merge}`
@@ -1874,39 +1880,12 @@ jobs:
             const description = `${outcome}${comparison.slice(0, 138 - outcome.length)})`;
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/`;
             const attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
-            const runOf = status => {
-              const match = /\/actions\/runs\/([1-9][0-9]*)(?:\/attempts\/([1-9][0-9]*))?$/.exec(status?.target_url ?? "");
-              return match && [Number(match[1]), Number(match[2] ?? 1)];
-            };
-            const later = ([run, runAttempt], [otherRun, otherAttempt]) =>
-              run > otherRun || (run === otherRun && runAttempt > otherAttempt);
-            const mine = [context.runId, attempt];
-            // The newest Full CI statuses, newest first, read page by page up to a
-            // fixed limit. Only a short last page proves there are no more. Returns
-            // a reason string when the list cannot be read.
-            const fullCiStatuses = async wanted => {
-              const perPage = 100;
-              const maxPages = 10;
-              const found = [];
-              for (let page = 1; found.length < wanted; page++) {
-                if (page > maxPages) return `no ${wanted} Full CI statuses in the first ${maxPages * perPage} statuses`;
-                let statuses;
-                try {
-                  ({ data: statuses } = await github.rest.repos.listCommitStatusesForRef({
-                    ...context.repo, ref: pr.head.sha, per_page: perPage, page }));
-                } catch (error) {
-                  return `status lookup failed: ${error.message}`;
-                }
-                if (!Array.isArray(statuses) || statuses.length > perPage) return "the status list is malformed";
-                found.push(...statuses.filter(status => status?.context === "Full CI"));
-                if (statuses.length < perPage) break;
-              }
-              return found.slice(0, wanted);
-            };
-            // Runs for other bases and reruns use their own concurrency groups,
-            // so an older run can finish last. Write only for the PR's live head
-            // and base branch, and never over a result from a later run or a
-            // later attempt of this run; a run that cannot tell writes nothing.
+            // Runs for other bases and reruns use their own run concurrency groups,
+            // so an older run can finish last. Gates for one head take turns (see
+            // the job's concurrency), so this check and the write cannot interleave
+            // with another run's. Write only for the PR's live head and base branch,
+            // and never over a result from a later run or a later attempt of this
+            // run; a run that cannot tell writes nothing.
             const decision = await (async () => {
               let live;
               try {
@@ -1920,31 +1899,41 @@ jobs:
                 return "the PR's live head or base branch is no longer this run's";
               }
               if (!Number.isSafeInteger(attempt) || attempt < 1) return "run metadata is unknown";
-              const newest = await fullCiStatuses(1);
-              if (typeof newest === "string") return newest;
-              if (!newest.length) return null;
-              const current = runOf(newest[0]);
-              if (!current) return "the current Full CI status has unknown run metadata";
-              if (later(current, mine)) return `a later run (${current[0]} attempt ${current[1]}) already reported`;
+              // The newest Full CI status decides; the API lists newest first. Read page
+              // by page up to a fixed limit: only a short last page proves there is none.
+              const perPage = 100;
+              const maxPages = 10;
+              let current;
+              for (let page = 1; !current; page++) {
+                if (page > maxPages) return `no Full CI status in the first ${maxPages * perPage} statuses`;
+                let statuses;
+                try {
+                  ({ data: statuses } = await github.rest.repos.listCommitStatusesForRef({
+                    ...context.repo, ref: pr.head.sha, per_page: perPage, page }));
+                } catch (error) {
+                  return `status lookup failed: ${error.message}`;
+                }
+                if (!Array.isArray(statuses) || statuses.length > perPage) return "the status list is malformed";
+                current = statuses.find(status => status?.context === "Full CI");
+                if (!current && statuses.length < perPage) return null;
+              }
+              const match = /\/actions\/runs\/([1-9][0-9]*)(?:\/attempts\/([1-9][0-9]*))?$/.exec(current.target_url ?? "");
+              if (!match) return "the current Full CI status has unknown run metadata";
+              const [currentRun, currentAttempt] = [Number(match[1]), Number(match[2] ?? 1)];
+              if (currentRun > context.runId || (currentRun === context.runId && currentAttempt > attempt)) {
+                return `a later run (${currentRun} attempt ${currentAttempt}) already reported`;
+              }
               return null;
             })();
             if (decision) {
               core.notice(`Full CI status left unchanged: ${decision}.`);
               return;
             }
-            const target_url = `${runUrl}${context.runId}/attempts/${attempt}`;
             await github.rest.repos.createCommitStatus({
-              ...context.repo, sha: pr.head.sha, state, context: "Full CI", description, target_url });
-            // A later run can write between that check and this write. If this write
-            // now sits on top of a later run's result, put that result back on top;
-            // each writer does the same, so the newest run's result ends up newest.
-            const [top, below] = await (async () => {
-              const two = await fullCiStatuses(2);
-              return Array.isArray(two) ? two : [];
-            })();
-            if (top?.target_url === target_url && below && runOf(below) && later(runOf(below), mine)) {
-              core.notice(`A later run reported just before this one; restoring its Full CI result.`);
-              await github.rest.repos.createCommitStatus({
-                ...context.repo, sha: pr.head.sha, state: below.state, context: "Full CI",
-                description: below.description, target_url: below.target_url });
-            }
+              ...context.repo,
+              sha: pr.head.sha,
+              state,
+              context: "Full CI",
+              description,
+              target_url: `${runUrl}${context.runId}/attempts/${attempt}`,
+            });
