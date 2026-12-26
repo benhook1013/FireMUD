@@ -21,6 +21,8 @@ import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.security.PrivateMethodAccess;
 import net.firedevops.firemud.entitymanagement.items.RegionItemRepository;
 import net.firedevops.firemud.entitymanagement.items.RegionItemsRpc;
+import net.firedevops.firemud.entitymanagement.items.WorldItemSetup;
+import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.gamelogic.client.RegionLookSources;
 import net.firedevops.firemud.gamelogic.region.MovePlanner;
 import net.firedevops.firemud.gamelogic.region.RegionPlanningRpc;
@@ -182,6 +184,36 @@ public final class RegionalSpeedServices implements AutoCloseable {
               "speed"));
       sql.execute(commandSchema("speed"));
       sql.execute("analyze");
+    }
+  }
+
+  /** Seed each item actor's own room through Entity's private launch seam. */
+  public static void lamps(DataSource pool, int worlds) {
+    var db = DSL.using(new TransactionAwareDataSourceProxy(pool), SQLDialect.POSTGRES);
+    var setup = new WorldItemSetup(db, new DataSourceTransactionManager(pool), 200);
+    for (var row : db.fetch("select tenant,instance,version from worlds")) {
+      var kind = UUID.randomUUID();
+      var version = row.get("version", UUID.class);
+      var lamp =
+          ItemKind.newBuilder()
+              .setKindId(kind.toString())
+              .setGameVersionId(version.toString())
+              .setName("a brass lamp")
+              .setPlural("brass lamps")
+              .addWords("lamp")
+              .setCanCarry(true)
+              .build();
+      var rooms =
+          db.fetch(
+                  "select room from players where instance=? and (player / ?) % 5=4 order by room",
+                  row.get("instance", UUID.class), worlds)
+              .map(r -> new WorldItemSetup.Placement(r.get("room", Long.class), kind, 1));
+      setup.install(
+          row.get("tenant", UUID.class),
+          row.get("instance", UUID.class),
+          version,
+          List.of(lamp),
+          rooms);
     }
   }
 

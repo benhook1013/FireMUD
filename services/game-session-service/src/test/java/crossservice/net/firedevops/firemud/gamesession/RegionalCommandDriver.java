@@ -72,6 +72,11 @@ final class RegionalCommandDriver implements CommandDriver {
   private DSLContext db;
   private DSLContext world;
   private Restart restart;
+  private boolean mixed;
+  private int worldCount;
+  private final ConcurrentLinkedQueue<Long> stepLatency = new ConcurrentLinkedQueue<>();
+  private final LongAdder speech = new LongAdder();
+  private final LongAdder things = new LongAdder();
 
   @FunctionalInterface
   private interface Restart {
@@ -113,7 +118,11 @@ final class RegionalCommandDriver implements CommandDriver {
     new CommandHistory(reserve, Duration.ofSeconds(5)).prepare();
     var worldPool = pool("speed,world_management_service,public", 12);
     world = DSL.using(worldPool, SQLDialect.POSTGRES);
-    var entities = DSL.using(pool("speed", 10), SQLDialect.POSTGRES);
+    var entityPool = pool("speed", 10);
+    worldCount = worlds;
+    mixed = count >= 5 && "items".equals(System.getenv("FIREMUD_SPEED_MIX"));
+    if (mixed) RegionalSpeedServices.lamps(entityPool, worlds);
+    var entities = DSL.using(entityPool, SQLDialect.POSTGRES);
     var scope = new RegionRoster(reserve, SERVER, 250);
     var instances = new ArrayList<UUID>();
     for (var w : db.fetch("select * from worlds order by id")) {
@@ -210,7 +219,9 @@ final class RegionalCommandDriver implements CommandDriver {
               p.getPlayableStateNamespaceId(),
               p.getCharacterId(),
               p.getAccountId(),
-              32);
+              32,
+              new PostgresRegionCommands.Placement(
+                  "Actor" + players.size(), row.get("room", Long.class), 0, 1));
       var context =
           new RegionPlayerCommands.Binding(
               address,
@@ -229,6 +240,7 @@ final class RegionalCommandDriver implements CommandDriver {
               look,
               workers,
               () -> scope.owner(region, 1).orElseThrow());
+      player.observe(ignored -> true, () -> false);
       events.open(player);
       players.add(player);
     }
@@ -238,6 +250,7 @@ final class RegionalCommandDriver implements CommandDriver {
     assertTrue(send(0, Command.SOUTH));
     Thread.sleep(1100);
     work.clear();
+    stepLatency.clear();
   }
 
   private RegionCommands timed(PostgresRegionCommands commands) {
@@ -285,13 +298,24 @@ final class RegionalCommandDriver implements CommandDriver {
 
   @Override
   public boolean send(int player, Command command) throws Exception {
+    return sendAt(player, command, System.nanoTime());
+  }
+
+  boolean sendAt(int player, Command command, long due) throws Exception {
     var result = new CompletableFuture<Boolean>();
     String text = command.name().toLowerCase(java.util.Locale.ROOT);
-    boolean step = command != Command.LOOK;
-    var input =
-        step
-            ? new TextCommand(TextCommandType.MOVE, List.of(text), text)
-            : new TextCommand(TextCommandType.LOOK, List.of(), text);
+    boolean action = command != Command.LOOK;
+    // Use the same fixed arrivals and LOOK share as the walk-only run.
+    // In every world 60% of actors walk, 20% speak and 20% alternate GET and DROP.
+    int group = mixed ? (player / worldCount) % 5 : 0;
+    TextCommand input;
+    if (!action) input = new TextCommand(TextCommandType.LOOK, List.of(), text);
+    else if (group == 3)
+      input = new TextCommand(TextCommandType.SAY, List.of("hello"), "say hello");
+    else if (group == 4) {
+      var kind = command == Command.NORTH ? TextCommandType.GET : TextCommandType.DROP;
+      input = new TextCommand(kind, List.of("lamp"), kind.name() + " lamp");
+    } else input = new TextCommand(TextCommandType.MOVE, List.of(text), text);
     submitted.increment();
     if (!players
         .get(player)
@@ -300,7 +324,11 @@ final class RegionalCommandDriver implements CommandDriver {
             r -> {
               boolean success = r.commandResult().accepted();
               if (!success) refused.increment();
-              else if (step) applied.increment();
+              else if (input.type() == TextCommandType.MOVE) {
+                applied.increment();
+                stepLatency.add(System.nanoTime() - due);
+              } else if (input.type() == TextCommandType.SAY) speech.increment();
+              else if (action) things.increment();
               answers.increment();
               result.complete(success);
               return true;
@@ -372,7 +400,7 @@ final class RegionalCommandDriver implements CommandDriver {
                 """
                 select count(*) from (
                   select tick_id-lag(tick_id) over (partition by tenant_id,game_instance_id,actor_id order by result_version) as gap
-                  from gs_command_history where state='APPLIED'
+                  from gs_command_history where state='APPLIED' and result_version is not null
                 ) steps where gap<4
                 """)
             .get(0, Integer.class));
@@ -396,7 +424,20 @@ final class RegionalCommandDriver implements CommandDriver {
     assertEquals(sent + 3L, submitted.sum());
     assertEquals(submitted.sum(), answers.sum());
     assertEquals(0, refused.sum());
-    assertEquals(moves + 2L, applied.sum());
+    assertEquals(moves + 2L, applied.sum() + speech.sum() + things.sum());
+    if (mixed) {
+      assertEquals(moves / 5, speech.sum());
+      assertEquals(moves / 5, things.sum());
+      assertEquals(things.sum(), db.fetchCount(DSL.table("entity_item_change")));
+      assertEquals(
+          players.size() / 5,
+          db.fetchCount(DSL.table("entity_item"), DSL.condition("room_instance_id is not null")));
+      assertEquals(
+          0, db.fetchCount(DSL.table("entity_item"), DSL.condition("room_instance_id is null")));
+      System.out.printf(
+          "MIXED post-drain steps=%d items=%d speech=%d due-to-answer MOVE-p99=%s%n",
+          applied.sum() - 2, things.sum(), speech.sum(), SteadyLoad.p99(List.copyOf(stepLatency)));
+    }
     assertEquals(applied.sum(), receipts);
     verifyPace();
     assertEquals(

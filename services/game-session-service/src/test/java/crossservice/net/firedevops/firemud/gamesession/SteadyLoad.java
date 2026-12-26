@@ -94,8 +94,14 @@ final class SteadyLoad {
           if (command == Command.LOOK) {
             looks++;
           }
-          replies.submit(
-              () -> new Reply(command, driver.send(player, command), due, System.nanoTime()));
+          replies.submit(() ->
+              new Reply(
+                  command,
+                  driver instanceof RegionalCommandDriver regional
+                      ? regional.sendAt(player, command, due)
+                      : driver.send(player, command),
+                  due,
+                  System.nanoTime()));
           sent++;
         }
         return new Result(
@@ -151,8 +157,9 @@ final class SteadyLoad {
       int answered = stats.samples().size();
       return String.format(
           Locale.ROOT,
-          "%s sent=%d (LOOK=%d MOVE=%d) answered=%d (LOOK=%d MOVE=%d) refused=%d waiting=%d "
-              + "due-to-answer p50=%s p95=%s p99=%s LOOK-p99=%s MOVE-p99=%s moves/s=%.2f waiting-by-second=%s growing=%s%s",
+          "%s sent=%d (LOOK=%d MOVE=%d) answered=%d (LOOK=%d MOVE=%d) refused=%d waiting=%d"
+              + " due-to-answer p50=%s p95=%s p99=%s LOOK-p99=%s MOVE-p99=%s moves/s=%.2f"
+              + " waiting-by-second=%s growing=%s%s",
           stats.jammed() ? "JAMMED" : "finished",
           sent,
           looks,

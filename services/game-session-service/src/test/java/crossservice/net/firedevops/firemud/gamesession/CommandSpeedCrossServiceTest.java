@@ -78,7 +78,9 @@ class CommandSpeedCrossServiceTest {
           scenario,
           seconds,
           arrival,
-          result.report());
+          "items".equals(System.getenv("FIREMUD_SPEED_MIX"))
+              ? result.report().replace("MOVE", "ACTION").replace("moves/s", "actions/s")
+              : result.report());
       assertEquals(players * seconds, result.sent());
       driver.verify(result.sent(), result.sent() - result.looks());
     }
