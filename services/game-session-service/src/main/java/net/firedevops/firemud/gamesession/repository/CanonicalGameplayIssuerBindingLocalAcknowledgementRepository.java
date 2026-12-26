@@ -80,7 +80,7 @@ final class CanonicalGameplayIssuerBindingLocalAcknowledgementRepository {
           }
 
           if (!Arrays.equals(readback.sqlCurrentnessDigest(), work.sqlCurrentnessDigest())) {
-            throw unavailable(
+            throw new CanonicalGameplayIssuerPartitionBusyException(
                 "SQL issuer cohort changed after physical readback; retry the original operation");
           }
           ReadbackProof proof = validateReadback(operation, work, readback, before);
