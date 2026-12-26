@@ -28,8 +28,8 @@ public interface RegionCommands {
   /** Persist only the unchanged subset, or return empty to check eligibility again on this tick. */
   Optional<Sealed> seal(PlanMovesRequest picked, PlanMovesResponse planned);
 
-  /** Repeating this exact finish is read-only. Return only committed, addressed results. */
-  List<Result> finish(RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers);
+  /** Repeating this exact finish is read-only. Read outcomes from history. */
+  List<Outcome> finish(RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers);
 
   /** Separate count and cost reserves. No effect work may borrow the action budget or vice versa. */
   record Budget(
@@ -47,6 +47,14 @@ public interface RegionCommands {
 
   @SuppressFBWarnings(value = "EI_EXPOSE_REP", justification = "Immutable protobuf value")
   record Address(CommandRegion region, String server, CommandHolder holder) {}
+
+  record Outcome(String commandId, State state, String reason, Optional<Long> appliedVersion) {}
+
+  record Notice(String id, List<Result> results) {
+    public Notice {
+      results = List.copyOf(results);
+    }
+  }
 
   record Result(
       Address address,
@@ -71,7 +79,7 @@ public interface RegionCommands {
     /** CAS the exact prior owner, interval and epoch. Return the still-open batch under that lock. */
     Installed install(Target target, RegionOwner installing, String tokenCorrelation);
 
-    List<Result> finish(RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers);
+    List<Outcome> finish(RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers);
 
     /** The current governing generation for each waiting actor. Omit none during transfer. */
     List<Address> waiting(RegionOwner owner);
@@ -80,6 +88,11 @@ public interface RegionCommands {
     boolean activate(RegionOwner owner, Map<Address, Disposition> decisions);
 
     void stall(RegionOwner owner, String reason);
+
+    /** The only source of addressed replies, including after restart. */
+    Collection<Notice> pending(int limit);
+
+    void acknowledgeNotice(String id);
 
     /** Drop waiting work only. Queue teardown durably when this generation has no sealed work. */
     void end(Address address, EndReason reason);
