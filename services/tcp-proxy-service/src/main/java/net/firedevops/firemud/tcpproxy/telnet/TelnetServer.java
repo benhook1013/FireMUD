@@ -7,7 +7,6 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
@@ -43,8 +42,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 import javax.net.ssl.ExtendedSSLSession;
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLException;
@@ -108,8 +107,7 @@ public final class TelnetServer {
   private final String gatewayWsUrl;
   private final TelnetServerHandler.WebSocketConnector webSocketConnector;
   private final RuntimeIdentity runtimeIdentity;
-  private final Map<String, java.util.concurrent.atomic.AtomicInteger> connectionsByIp =
-      new ConcurrentHashMap<>();
+  private final Map<String, Integer> connectionsByIp = new ConcurrentHashMap<>();
   private volatile int boundPort;
   private EventLoopGroup bossGroup;
   private EventLoopGroup workerGroup;
@@ -380,6 +378,8 @@ public final class TelnetServer {
   private ServerSslContexts buildServerSslContexts() throws SSLException {
     Path certificatePath = Path.of(certPath).toAbsolutePath().normalize();
     Path privateKeyPath = Path.of(keyPath).toAbsolutePath().normalize();
+    Path edgeCa =
+        proxyProtocolPort == NO_PORT ? null : Path.of(edgeCaPath).toAbsolutePath().normalize();
     boolean certificateProjected = isProjectedSecretFile(certificatePath);
     boolean privateKeyProjected = isProjectedSecretFile(privateKeyPath);
     Path certificateParent = certificatePath.getParent();
@@ -398,6 +398,7 @@ public final class TelnetServer {
     try {
       Path certificateSnapshot = certificatePath.toRealPath();
       Path privateKeySnapshot = privateKeyPath.toRealPath();
+      Path edgeCaSnapshot = edgeCa == null ? null : edgeCa.toRealPath();
       Path certificateGeneration = certificateSnapshot.getParent();
       if (certificateProjected
           && (certificateGeneration == null
@@ -416,14 +417,15 @@ public final class TelnetServer {
                       proxyProtocolPort == NO_PORT
                           ? null
                           : SslContextBuilder.forServer(key, chain)
-                              .trustManager(new File(edgeCaPath))
+                              .trustManager(edgeCaSnapshot.toFile())
                               .clientAuth(ClientAuth.REQUIRE)
                               .build()));
 
       if (!certificateSnapshot.equals(certificatePath.toRealPath())
-          || !privateKeySnapshot.equals(privateKeyPath.toRealPath())) {
+          || !privateKeySnapshot.equals(privateKeyPath.toRealPath())
+          || (edgeCa != null && !edgeCaSnapshot.equals(edgeCa.toRealPath()))) {
         throw new SSLException(
-            "TCP proxy Telnet TLS projection changed while the certificate and key were loading");
+            "TCP proxy Telnet TLS projection changed while the TLS material was loading");
       }
       return candidate;
     } catch (IOException e) {
@@ -445,11 +447,11 @@ public final class TelnetServer {
     synchronized (tlsReloadMonitor) {
       try {
         loadServerSslContexts();
-        logger.info("TCP proxy Telnet TLS certificate and key reloaded");
+        logger.info("TCP proxy Telnet TLS material reloaded");
       } catch (SSLException | RuntimeException e) {
         tlsMisconfigCounter.increment();
         logger.error(
-            "TCP proxy Telnet TLS reload failed; retaining the last valid certificate and key", e);
+            "TCP proxy Telnet TLS reload failed; retaining the last valid TLS material", e);
         throw new IllegalStateException("TCP proxy Telnet TLS reload failed", e);
       }
     }
@@ -508,7 +510,9 @@ public final class TelnetServer {
       if (tlsEnabled) {
         TlsCertificateWatcher watcher =
             new TlsCertificateWatcher(
-                List.of(Path.of(certPath), Path.of(keyPath)),
+                proxyProtocolPort == NO_PORT
+                    ? List.of(Path.of(certPath), Path.of(keyPath))
+                    : List.of(Path.of(certPath), Path.of(keyPath), Path.of(edgeCaPath)),
                 this::reloadServerSslContextFromWatcher);
         tlsCertificateWatcher = watcher;
         watcher.start();
@@ -554,7 +558,7 @@ public final class TelnetServer {
     }
   }
 
-  private ServerBootstrap listener(Consumer<SocketChannel> accept) {
+  private ServerBootstrap listener(BiConsumer<SocketChannel, ConnectionSlot> accept) {
     return new ServerBootstrap()
         .group(bossGroup, workerGroup)
         .channel(NioServerSocketChannel.class)
@@ -562,12 +566,15 @@ public final class TelnetServer {
             new ChannelInitializer<SocketChannel>() {
               @Override
               protected void initChannel(SocketChannel ch) {
-                accept.accept(ch);
+                // Reserve before any opening protocol. The close future covers
+                // even a refusal or disconnect before Telnet is installed.
+                ConnectionSlot slot = reserveGlobalSlot(ch);
+                if (slot != null) accept.accept(ch, slot);
               }
             });
   }
 
-  private void acceptDirect(SocketChannel ch) {
+  private void acceptDirect(SocketChannel ch, ConnectionSlot slot) {
     InetSocketAddress remoteAddress = ch.remoteAddress();
     String clientIp = extractIp(remoteAddress);
     if (tlsEnabled && !isTlsMaterialHealthy()) {
@@ -577,7 +584,7 @@ public final class TelnetServer {
       ch.close();
       return;
     }
-    if (!acquireSlotOrClose(ch, clientIp)) return;
+    if (!claimClientOrClose(ch, slot, clientIp)) return;
     SslContext activeSslContext = sslContext;
     if (tlsEnabled && activeSslContext != null) {
       ch.pipeline().addLast(activeSslContext.newHandler(ch.alloc()));
@@ -590,7 +597,7 @@ public final class TelnetServer {
    * edge has proved itself with its own certificate and named the same address inside that TLS,
    * where nobody on the way can change it; until then nothing is read as Telnet.
    */
-  private void acceptFromEdge(SocketChannel ch) {
+  private void acceptFromEdge(SocketChannel ch, ConnectionSlot slot) {
     if (!isTlsMaterialHealthy()) {
       logger.warn("Rejecting an edge connection because TLS material is unhealthy");
       ch.close();
@@ -599,16 +606,18 @@ public final class TelnetServer {
     ch.pipeline()
         .addLast(new ReadTimeoutHandler(EDGE_OPENING_TIMEOUT_SECONDS))
         .addLast(new HAProxyMessageDecoder())
-        .addLast(new EdgeOpening(ch));
+        .addLast(new EdgeOpening(ch, slot));
   }
 
   private final class EdgeOpening extends SimpleChannelInboundHandler<HAProxyMessage> {
     private final SocketChannel channel;
+    private final ConnectionSlot slot;
     private String clientIp;
     private boolean settled;
 
-    EdgeOpening(SocketChannel channel) {
+    EdgeOpening(SocketChannel channel, ConnectionSlot slot) {
       this.channel = channel;
+      this.slot = slot;
     }
 
     @Override
@@ -655,7 +664,7 @@ public final class TelnetServer {
       }
       // Capacity rejection is not a PROXY protocol failure once the edge is authenticated.
       settle();
-      if (!acquireSlotOrClose(channel, clientIp)) return;
+      if (!claimClientOrClose(channel, slot, clientIp)) return;
       ctx.pipeline().remove(ReadTimeoutHandler.class);
       openTelnet(channel, clientIp);
       ctx.fireChannelActive();
@@ -721,8 +730,8 @@ public final class TelnetServer {
         && name.getAsciiName().startsWith(address + ".");
   }
 
-  private boolean acquireSlotOrClose(SocketChannel ch, String clientIp) {
-    if (tryAcquireSlot(clientIp)) return true;
+  private boolean claimClientOrClose(SocketChannel ch, ConnectionSlot slot, String clientIp) {
+    if (slot.claimClient(clientIp)) return true;
     logger.warn(
         "Rejecting Telnet connection from {} due to connection limits",
         clientIp != null ? clientIp : ch.remoteAddress());
@@ -732,14 +741,6 @@ public final class TelnetServer {
 
   private void openTelnet(SocketChannel ch, String clientIp) {
     ch.pipeline()
-        .addLast(
-            new ChannelInboundHandlerAdapter() {
-              @Override
-              public void channelInactive(ChannelHandlerContext ctx) throws Exception {
-                releaseSlot(clientIp);
-                super.channelInactive(ctx);
-              }
-            })
         .addLast(new LineBasedFrameDecoder(maxLineBytes, false, true))
         .addLast(new StringDecoder(StandardCharsets.ISO_8859_1))
         .addLast(new StringEncoder(StandardCharsets.ISO_8859_1))
@@ -861,44 +862,60 @@ public final class TelnetServer {
     return connectionCounter.count();
   }
 
-  private boolean tryAcquireSlot(String clientIp) {
-    String ipKey =
-        clientIp == null || clientIp.isBlank() ? "unknown" : clientIp.trim().toLowerCase();
-    int total = activeConnections.incrementAndGet();
-    if (maxConnections > 0 && total > maxConnections) {
-      activeConnections.decrementAndGet();
-      connectionLimitExceededCounter.increment();
-      return false;
-    }
-    if (maxConnectionsPerIp > 0) {
-      java.util.concurrent.atomic.AtomicInteger perIpCount =
-          connectionsByIp.computeIfAbsent(
-              ipKey, key -> new java.util.concurrent.atomic.AtomicInteger());
-      int ipTotal = perIpCount.incrementAndGet();
-      if (ipTotal > maxConnectionsPerIp) {
-        perIpCount.decrementAndGet();
-        if (perIpCount.get() <= 0) {
-          connectionsByIp.remove(ipKey, perIpCount);
-        }
-        activeConnections.decrementAndGet();
+  private ConnectionSlot reserveGlobalSlot(SocketChannel ch) {
+    while (true) {
+      int total = activeConnections.get();
+      if (maxConnections > 0 && total >= maxConnections) {
         connectionLimitExceededCounter.increment();
-        return false;
+        logger.warn("Rejecting Telnet connection due to global connection limit");
+        ch.close();
+        return null;
+      }
+      if (activeConnections.compareAndSet(total, total + 1)) {
+        ConnectionSlot slot = new ConnectionSlot();
+        ch.closeFuture().addListener(ignored -> slot.release());
+        return slot;
       }
     }
-    connectionCounter.increment();
-    return true;
   }
 
-  private void releaseSlot(String clientIp) {
-    String ipKey =
-        clientIp == null || clientIp.isBlank() ? "unknown" : clientIp.trim().toLowerCase();
-    activeConnections.decrementAndGet();
-    java.util.concurrent.atomic.AtomicInteger perIpCount = connectionsByIp.get(ipKey);
-    if (perIpCount != null) {
-      int remaining = perIpCount.decrementAndGet();
-      if (remaining <= 0) {
-        connectionsByIp.remove(ipKey, perIpCount);
+  /** Owns exactly one global reservation and, only after authentication, its client slot. */
+  private final class ConnectionSlot {
+    private String ipKey;
+    private boolean admitted;
+    private boolean released;
+
+    synchronized boolean claimClient(String clientIp) {
+      if (released || admitted) return false;
+      if (maxConnectionsPerIp > 0) {
+        String key =
+            clientIp == null || clientIp.isBlank() ? "unknown" : clientIp.trim().toLowerCase();
+        var claimed = new AtomicBoolean();
+        connectionsByIp.compute(
+            key,
+            (ignored, current) -> {
+              int count = current == null ? 0 : current;
+              if (count >= maxConnectionsPerIp) return current;
+              claimed.set(true);
+              return count + 1;
+            });
+        if (!claimed.get()) {
+          connectionLimitExceededCounter.increment();
+          return false;
+        }
+        ipKey = key;
       }
+      admitted = true;
+      return true;
+    }
+
+    synchronized void release() {
+      if (released) return;
+      released = true;
+      if (ipKey != null) {
+        connectionsByIp.computeIfPresent(ipKey, (ignored, count) -> count <= 1 ? null : count - 1);
+      }
+      activeConnections.decrementAndGet();
     }
   }
 

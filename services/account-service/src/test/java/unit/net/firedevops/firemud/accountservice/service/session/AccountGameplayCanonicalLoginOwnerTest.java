@@ -155,7 +155,79 @@ class AccountGameplayCanonicalLoginOwnerTest {
                 assertThat(refusal.getCode())
                     .isEqualTo(AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE));
 
+    verify(fixture.issuance, times(2)).readCurrentGameplayLoginReplay(REQUEST_ID);
     verifyNoInteractions(fixture.accounts, fixture.commitOwner, fixture.responseOwner);
+  }
+
+  @Test
+  void committedExactLoginAppearingAfterPreliminaryAbsenceReplaysDespiteAdmissionRefusal() {
+    Fixture fixture = new Fixture(closedLimits());
+    CredentialDigestKey key = key(NOW.plusSeconds(86_400L));
+    when(fixture.digestKeys.requireKey(KEY_ID)).thenReturn(key);
+    CanonicalGameplayLoginRequest request = request("original-secret");
+    AccountGameplayCredentialRequestBinding binding =
+        AccountGameplayCredentialRequestDigester.bind(
+            key, request, "player@example.com", WORKLOAD, ACCOUNT_ID);
+    GameplayLoginReplayReadback retained = replay(binding);
+    when(retained.state()).thenReturn(GameplayLoginReplayState.COMMITTED);
+    when(fixture.issuance.readCurrentGameplayLoginReplay(REQUEST_ID))
+        .thenReturn(Optional.empty(), Optional.of(retained));
+    RecoveredCredential response = recoveredCredential();
+    when(fixture.responseOwner.recoverInitialLoginResponse(
+            eq(REQUEST_ID), eq(ACCOUNT_ID), any(CallerIdentity.class)))
+        .thenReturn(response);
+
+    var result = fixture.owner.authenticate(request, WORKLOAD, unusedVerifier());
+
+    assertThat(result.accountId()).isEqualTo(ACCOUNT_ID);
+    assertThat(result.compactJwtBytes()).containsExactly(EXACT_JWT);
+    verify(fixture.issuance, times(2)).readCurrentGameplayLoginReplay(REQUEST_ID);
+    verify(fixture.issuance, never()).beginPendingForAccount(any(), any(), any(), any(), any());
+    verifyNoInteractions(fixture.accounts);
+    verify(fixture.commitOwner).commitPendingCandidate(REQUEST_ID);
+    verify(fixture.responseOwner)
+        .recoverInitialLoginResponse(eq(REQUEST_ID), eq(ACCOUNT_ID), any(CallerIdentity.class));
+  }
+
+  @Test
+  void admissionRefusalRecheckDoesNotRecoverAChangedCredential() {
+    Fixture fixture = new Fixture(closedLimits());
+    CredentialDigestKey key = key(NOW.plusSeconds(86_400L));
+    when(fixture.digestKeys.requireKey(KEY_ID)).thenReturn(key);
+    AccountGameplayCredentialRequestBinding original =
+        AccountGameplayCredentialRequestDigester.bind(
+            key, request("original-secret"), "player@example.com", WORKLOAD, ACCOUNT_ID);
+    GameplayLoginReplayReadback retained = replay(original);
+    when(fixture.issuance.readCurrentGameplayLoginReplay(REQUEST_ID))
+        .thenReturn(Optional.empty(), Optional.of(retained));
+
+    assertThatThrownBy(
+            () -> fixture.owner.authenticate(request("changed-secret"), WORKLOAD, unusedVerifier()))
+        .isInstanceOf(IdempotencyConflictException.class);
+
+    verify(fixture.issuance, times(2)).readCurrentGameplayLoginReplay(REQUEST_ID);
+    verifyNoInteractions(fixture.accounts, fixture.commitOwner, fixture.responseOwner);
+  }
+
+  @Test
+  void aDenialFromInsideTheAdmittedCallbackIsNotRetriedAsAdmissionRefusal() {
+    Fixture fixture = new Fixture();
+    stubNewLoginAccount(fixture);
+    when(fixture.issuance.readCurrentGameplayLoginReplay(REQUEST_ID)).thenReturn(Optional.empty());
+    when(fixture.digestKeys.currentKey()).thenReturn(key(NOW.plusSeconds(600L)));
+    var verifier = mock(AccountGameplayCanonicalLoginOwner.CredentialVerifier.class);
+    when(verifier.checksPassword()).thenReturn(true);
+    var refusal =
+        new AuthenticationException(
+            AuthenticationErrorCodes.ABUSE_CONTROL_UNAVAILABLE, "callback is unavailable");
+    when(verifier.verify(any(), eq("secret"))).thenThrow(refusal);
+
+    assertThatThrownBy(() -> fixture.owner.authenticate(request("secret"), WORKLOAD, verifier))
+        .isSameAs(refusal);
+
+    verify(fixture.issuance, times(3)).readCurrentGameplayLoginReplay(REQUEST_ID);
+    verify(fixture.issuance, never()).beginPendingForAccount(any(), any(), any(), any(), any());
+    verifyNoInteractions(fixture.commitOwner, fixture.responseOwner);
   }
 
   @Test

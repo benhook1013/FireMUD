@@ -55,6 +55,9 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
   /** How long a client may leave its answers unread before the connection is closed. */
   static final Duration UNREAD_OUTPUT_TIMEOUT = Duration.ofSeconds(10);
 
+  /** Bound the final response even if the output queue remains below its watermark. */
+  static final Duration DISCONNECT_WRITE_TIMEOUT = UNREAD_OUTPUT_TIMEOUT;
+
   /** How long a client may stay without sending anything for the game. */
   static final Duration FIRST_COMMAND_TIMEOUT = Duration.ofMinutes(2);
 
@@ -140,6 +143,8 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
   private volatile ScheduledFuture<?> heartbeatFuture;
   private volatile ScheduledFuture<?> idleFuture;
   private ScheduledFuture<?> unreadOutputFuture;
+  private final AtomicReference<ScheduledFuture<?>> disconnectWriteDeadline =
+      new AtomicReference<>();
   private final Set<ScheduledFuture<?>> gatewayWriteDeadlines = ConcurrentHashMap.newKeySet();
   private final AtomicBoolean outputCloseStarted = new AtomicBoolean();
   private ScheduledFuture<?> firstCommandFuture;
@@ -560,7 +565,7 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
       if (!gameplayTrafficReady.getAsBoolean()) {
         closing = true;
         discardedCommandCounter.increment();
-        ctx.writeAndFlush(STARTUP_UNAVAILABLE_MESSAGE).addListener(ChannelFutureListener.CLOSE);
+        writeDisconnectAndClose(ctx, STARTUP_UNAVAILABLE_MESSAGE);
         return;
       }
       ctx.writeAndFlush(INITIAL_GUIDANCE_MESSAGE);
@@ -752,6 +757,7 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
       stopHeartbeat();
       cancelIdleCheck();
       if (unreadOutputFuture != null) unreadOutputFuture.cancel(false);
+      cancelDisconnectWriteDeadline();
       gatewayWriteDeadlines.forEach(deadline -> deadline.cancel(false));
       gatewayWriteDeadlines.clear();
       if (firstCommandFuture != null) firstCommandFuture.cancel(false);
@@ -1001,15 +1007,47 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
     cancelInFlightGatewayConnection();
     closeGatewayWebSocket();
     if (closeContext != null) {
-      ChannelFutureListener closeListener = ChannelFutureListener.CLOSE;
-      io.netty.channel.ChannelFuture writeFuture =
-          closeContext.writeAndFlush("DISCONNECT " + reasonToken + " " + message + "\n");
-      if (writeFuture != null) {
-        writeFuture.addListener(closeListener);
-      } else {
-        closeContext.close();
-      }
+      writeDisconnectAndClose(closeContext, "DISCONNECT " + reasonToken + " " + message + "\n");
     }
+  }
+
+  /** The closing flag disables ordinary idle/writability cleanup, not this final deadline. */
+  private void writeDisconnectAndClose(ChannelHandlerContext ctx, String message) {
+    try {
+      ChannelFuture written = ctx.writeAndFlush(message);
+      if (written == null) {
+        ctx.close();
+        return;
+      }
+      written.addListener(ChannelFutureListener.CLOSE);
+      if (written.isDone()) {
+        return;
+      }
+      ScheduledFuture<?> deadline =
+          ctx.executor()
+              .schedule(
+                  () -> {
+                    ctx.close();
+                  },
+                  DISCONNECT_WRITE_TIMEOUT.toMillis(),
+                  TimeUnit.MILLISECONDS);
+      if (deadline == null || !disconnectWriteDeadline.compareAndSet(null, deadline)) {
+        if (deadline != null) deadline.cancel(false);
+        ctx.close();
+        return;
+      }
+      written.addListener(done -> cancelDisconnectWriteDeadline());
+      // The channel might already have become inactive before the timer was registered.
+      if (ctx.channel() != null && !ctx.channel().isActive()) cancelDisconnectWriteDeadline();
+    } catch (RuntimeException failure) {
+      cancelDisconnectWriteDeadline();
+      ctx.close();
+    }
+  }
+
+  private void cancelDisconnectWriteDeadline() {
+    ScheduledFuture<?> deadline = disconnectWriteDeadline.getAndSet(null);
+    if (deadline != null) deadline.cancel(false);
   }
 
   private GatewayCloseClassification classifyGatewayClose(int statusCode, String reason) {

@@ -2613,6 +2613,111 @@ class TelnetServerHandlerTest {
   }
 
   @ParameterizedTest
+  @ValueSource(strings = {"stalled", "success", "failure"})
+  void aFinalDisconnectBelowTheWatermarkCannotRetainAConnection(String completion) {
+    var stallLocal = new AtomicBoolean();
+    var local = new AtomicReference<ChannelPromise>();
+    var disconnect = new AtomicReference<ChannelPromise>();
+    var closeCalls = new AtomicInteger();
+    var hold =
+        new ChannelOutboundHandlerAdapter() {
+          @Override
+          public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+            if (msg instanceof String text && text.startsWith("DISCONNECT idle_timeout ")) {
+              assertThat(disconnect.compareAndSet(null, promise)).isTrue();
+              return;
+            }
+            if (stallLocal.get()) {
+              assertThat(local.compareAndSet(null, promise)).isTrue();
+              return;
+            }
+            ctx.write(msg, promise);
+          }
+
+          @Override
+          public void close(ChannelHandlerContext ctx, ChannelPromise promise) {
+            closeCalls.incrementAndGet();
+            ctx.close(promise);
+          }
+        };
+    EmbeddedChannel channel =
+        new EmbeddedChannel(hold, undirectedHandler(new CompletableFuture<>()));
+    channel.freezeTime();
+    channel.outboundMessages().clear();
+    stallLocal.set(true);
+    channel.writeInbound("HELP\r\n");
+    assertThat(local.get()).isNotNull();
+    assertTrue(channel.isWritable());
+    channel.advanceTimeBy(TelnetServerHandler.FIRST_COMMAND_TIMEOUT.toMillis(), MILLISECONDS);
+    channel.runScheduledPendingTasks();
+    assertThat(disconnect.get()).isNotNull();
+    assertTrue(channel.isOpen());
+    assertTrue(channel.isWritable());
+
+    if ("stalled".equals(completion)) {
+      channel.advanceTimeBy(
+          TelnetServerHandler.DISCONNECT_WRITE_TIMEOUT.toMillis() - 1, MILLISECONDS);
+      channel.runScheduledPendingTasks();
+      assertTrue(channel.isOpen());
+      channel.advanceTimeBy(1, MILLISECONDS);
+      channel.runScheduledPendingTasks();
+    } else {
+      local.get().setSuccess();
+      if ("success".equals(completion)) {
+        disconnect.get().setSuccess();
+      } else {
+        disconnect.get().setFailure(new java.io.IOException("write failed"));
+      }
+      channel.runPendingTasks();
+    }
+    assertFalse(channel.isOpen());
+    assertEquals(1, closeCalls.get());
+    // A settled or inactive connection must not receive another forced close.
+    channel.advanceTimeBy(TelnetServerHandler.DISCONNECT_WRITE_TIMEOUT.toMillis(), MILLISECONDS);
+    channel.runScheduledPendingTasks();
+    assertEquals(1, closeCalls.get());
+    local.get().tryFailure(new java.io.IOException("closed"));
+    disconnect.get().tryFailure(new java.io.IOException("closed"));
+    channel.runPendingTasks();
+    channel.finishAndReleaseAll();
+  }
+
+  @Test
+  void anUnwrittenStartupRefusalAlsoHasAFinalDeadline() {
+    var disconnect = new AtomicReference<ChannelPromise>();
+    var hold =
+        new ChannelOutboundHandlerAdapter() {
+          @Override
+          public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+            if (msg instanceof String text && text.startsWith("DISCONNECT startup_unavailable ")) {
+              assertThat(disconnect.compareAndSet(null, promise)).isTrue();
+              return;
+            }
+            ctx.write(msg, promise);
+          }
+        };
+    var handler =
+        newHandler(
+            new SimpleMeterRegistry(),
+            false,
+            () -> false,
+            (ip, id, instance, tenant, world, realm, pointer, opened) -> {
+              throw new AssertionError("refused startup must not connect to Gateway");
+            });
+    EmbeddedChannel channel = new EmbeddedChannel(hold, handler);
+    channel.freezeTime();
+    assertThat(disconnect.get()).isNotNull();
+    assertTrue(channel.isOpen());
+    assertTrue(channel.isWritable());
+    channel.advanceTimeBy(TelnetServerHandler.DISCONNECT_WRITE_TIMEOUT.toMillis(), MILLISECONDS);
+    channel.runScheduledPendingTasks();
+    assertFalse(channel.isOpen());
+    disconnect.get().tryFailure(new java.io.IOException("closed"));
+    channel.runPendingTasks();
+    channel.finishAndReleaseAll();
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = {"", "HELP\r\n"})
   void aPreconnectedGatewayDoesNotCountAsPlayerInput(String input) {
     var gateway = new RecordingWebSocket();
