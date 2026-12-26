@@ -86,7 +86,7 @@ A failed step, damage or combat start breaks the affected path. In the same tran
 
 ### Commands without a player session
 
-Every command requires an actor. A working row with `source_kind = 'PLAYER'` requires subject, session ID, binding and front-end generations, session sequence, connection server and path number together. All seven are null for any other source. History allows a null subject. A result version is optional for APPLIED except that finish must verify it for a successful step. Other outcomes carry no version. Pick, seal, idle, finish and cleanup must work without a session. Release a place only when the command has one. This shape leaves room for later sources. Only player intake is defined here.
+Every command requires an actor. A working row with `source_kind = 'PLAYER'` requires subject, session ID, binding and front-end generations, session sequence, connection server and path number together. All seven are null for any other source. History allows a null subject. A result version is optional for APPLIED except that finish must verify it for a successful step. Other outcomes carry no version. Pick, seal, idle, finish and cleanup must work without a session. Release a place only when the command has one. This shape leaves room for later sources. Only player intake is defined here. This change adds no separate selection, seal or finish for non-player commands.
 
 ### Choosing work and advancing idle ticks
 
