@@ -12,12 +12,18 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Server;
+import io.grpc.ServerInterceptors;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.stub.StreamObserver;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.SslOptions;
 import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslHandler;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -41,9 +47,14 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.account.v1.AccountBrowserSignInServiceGrpc;
+import net.firedevops.firemud.account.v1.BrowserSignInRefusal;
+import net.firedevops.firemud.account.v1.IssuePlayerBootstrapRequest;
+import net.firedevops.firemud.account.v1.IssuePlayerBootstrapResponse;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract;
 import net.firedevops.firemud.common.security.GameplayConnectToken;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope;
@@ -73,7 +84,7 @@ import reactor.netty.http.server.HttpServer;
 
 /**
  * A real browser-style socket through the whole running Gateway, its real Redis and its mTLS link.
- * Only the player's commands beyond that link are answered by a stand-in for Game Session.
+ * Stand-ins answer Game Session commands and record the origin Account receives for sign-in.
  */
 @Testcontainers(disabledWithoutDocker = true)
 class BrowserGameplaySocketIntegrationTest {
@@ -88,6 +99,7 @@ class BrowserGameplaySocketIntegrationTest {
       redis(NETWORK, "--replicaof", "browser-primary", "6379").dependsOn(PRIMARY);
   private static final Queue<ContextClaims> PLAYERS = new ConcurrentLinkedQueue<>();
   private static final Queue<String> PEERS = new ConcurrentLinkedQueue<>();
+  private static final Queue<String> SIGN_INS = new ConcurrentLinkedQueue<>();
   private static final Queue<String> COOKIES = new ConcurrentLinkedQueue<>();
 
   @TempDir static Path directory;
@@ -95,6 +107,7 @@ class BrowserGameplaySocketIntegrationTest {
   private static KeyPair accountKeys;
   private static KeyPair gatewayKeys;
   private static DisposableServer gameSession;
+  private static Server account;
   private static ConfigurableApplicationContext gateway;
   private static int port;
   private static long fence;
@@ -116,9 +129,11 @@ class BrowserGameplaySocketIntegrationTest {
     pki =
         LoopbackMtlsTestPki.createInProcess(
             "browser-workload-ca",
+            identity("account", "account-service", true),
             identity("game-session", "game-session-service", true),
             identity("gateway-listener", "spring-cloud-gateway", true),
             identity("gateway-bridge", "spring-cloud-gateway", false));
+    account = startAccount();
     gameSession = startGameSession();
     gateway =
         startGateway(
@@ -139,9 +154,69 @@ class BrowserGameplaySocketIntegrationTest {
   static void stop() {
     if (gateway != null) gateway.close();
     if (gameSession != null) gameSession.disposeNow();
+    if (account != null) account.shutdownNow();
     REPLICA.stop();
     PRIMARY.stop();
     NETWORK.close();
+  }
+
+  @Test
+  void bootstrapUsesTheSocketPeerDespitePublicAddressHeaders() throws Exception {
+    var request =
+        HttpRequest.newBuilder(
+                URI.create("http://127.0.0.1:" + port + "/api/account/auth/player-bootstrap"))
+            .timeout(Duration.ofSeconds(15))
+            .header("Content-Type", "application/json")
+            .header("X-Client-IP", "192.0.2.1")
+            .header("X-Forwarded-For", "192.0.2.2")
+            .header("X-Proxy-Client-IP", "192.0.2.3")
+            .POST(
+                HttpRequest.BodyPublishers.ofString(
+                    """
+                    {"accountIdentifier":"browser@example.test","secret":"temporary-test-secret"}
+                    """))
+            .build();
+    try (var client = HttpClient.newHttpClient()) {
+      var reply = client.send(request, HttpResponse.BodyHandlers.ofString());
+      assertThat(reply.statusCode()).isEqualTo(503);
+      assertThat(reply.body())
+          .contains("AUTH_ABUSE_CONTROL_UNAVAILABLE")
+          .doesNotContain("temporary-test-secret");
+      assertThat(reply.headers().firstValue("Cache-Control")).contains("no-store");
+      assertThat(SIGN_INS).containsExactly(IDENTITY + "spring-cloud-gateway 127.0.0.1");
+    }
+  }
+
+  private static Server startAccount() throws Exception {
+    var listener = pki.identity("account");
+    var tls =
+        GrpcSslContexts.configure(
+                io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder.forServer(
+                    listener.privateKey(), listener.certificate()))
+            .trustManager(pki.caCertificate())
+            .clientAuth(io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth.REQUIRE)
+            .build();
+    var service =
+        new AccountBrowserSignInServiceGrpc.AccountBrowserSignInServiceImplBase() {
+          @Override
+          public void issuePlayerBootstrap(
+              IssuePlayerBootstrapRequest request,
+              StreamObserver<IssuePlayerBootstrapResponse> response) {
+            SIGN_INS.add(
+                GrpcPeerIdentity.current().uri() + " " + request.getCanonicalClientAddress(0));
+            response.onNext(
+                IssuePlayerBootstrapResponse.newBuilder()
+                    .setRefusal(
+                        BrowserSignInRefusal.BROWSER_SIGN_IN_REFUSAL_ABUSE_CONTROL_UNAVAILABLE)
+                    .build());
+            response.onCompleted();
+          }
+        };
+    return NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+        .sslContext(tls)
+        .addService(ServerInterceptors.intercept(service, new GrpcPeerIdentityInterceptor()))
+        .build()
+        .start();
   }
 
   @Test
@@ -364,6 +439,7 @@ class BrowserGameplaySocketIntegrationTest {
         "--firemud.auth.jwt-secret=test-secret-for-first-walk-gateway-only",
         "--firemud.first-walk.enabled=true",
         "--firemud.first-walk.browser.enabled=true",
+        "--firemud.services.account-service=localhost:" + account.getPort(),
         "--firemud.grpc.workload-namespace=playable-dev",
         "--spring.grpc.server.port=0",
         "--FIREMUD_GRPC_CERT_CHAIN_PATH=" + listener.getCertChain(),
@@ -416,6 +492,8 @@ class BrowserGameplaySocketIntegrationTest {
     @Bean
     FirstWalkWorkload firstWalkWorkload() throws Exception {
       var workload = mock(FirstWalkWorkload.class);
+      when(workload.tls())
+          .thenReturn(pki.clientProperties(directory, pki.identity("gateway-bridge")));
       when(workload.setting("browser.origins")).thenReturn(ORIGIN);
       when(workload.file(eq("connect-context-signing"), anyString(), anyInt()))
           .thenReturn(
