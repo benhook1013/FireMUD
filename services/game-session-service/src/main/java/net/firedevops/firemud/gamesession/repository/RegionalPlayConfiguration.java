@@ -90,8 +90,9 @@ class RegionalPlayConfiguration {
   }
 
   @Bean
-  RegionConnections regionConnections(RegionRoster roster, AdmittedGameplayTeardown teardown) {
-    return roster.connections(teardown);
+  RegionConnections regionConnections(
+      RegionRoster roster, AdmittedGameplayTeardown teardown, RegionalLeaseOwner leases) {
+    return roster.connections(teardown, leases);
   }
 
   @Bean(initMethod = "init", destroyMethod = "close")

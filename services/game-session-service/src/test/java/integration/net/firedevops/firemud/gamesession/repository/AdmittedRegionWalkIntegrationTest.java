@@ -93,15 +93,18 @@ class AdmittedRegionWalkIntegrationTest
                 },
                 CLOCK);
         var teardowns = new ConcurrentLinkedQueue<UUID>();
+        var leases = new RegionalLeaseOwner(new StringRedisTemplate(redis), commands);
         var connections =
-            roster.connections(transition -> {
-              teardowns.add(transition);
-              return teardowns.size() == 1
-                  ? AdmittedGameplayTeardown.Outcome.CLOSING
-                  : AdmittedGameplayTeardown.Outcome.ENDED;
-            });
+            roster.connections(
+                transition -> {
+                  teardowns.add(transition);
+                  return teardowns.size() == 1
+                      ? AdmittedGameplayTeardown.Outcome.CLOSING
+                      : AdmittedGameplayTeardown.Outcome.ENDED;
+                },
+                leases);
         var settings = new RegionSettings(250, 80, 60000, 8, 2, 4, 4, 3, 256, 128, 8);
-        try (var leases = new RegionalLeaseOwner(new StringRedisTemplate(redis), commands);
+        try (leases;
             var scheduler =
                 new RegionScheduler(
                     commands, commands, leases, connections, services.calls(), settings);

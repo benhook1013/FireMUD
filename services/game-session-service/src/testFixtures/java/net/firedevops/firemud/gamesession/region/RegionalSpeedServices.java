@@ -1,5 +1,7 @@
 package net.firedevops.firemud.gamesession.region;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
 import io.grpc.ServerServiceDefinition;
 import io.grpc.TlsServerCredentials;
 import java.nio.file.Files;
@@ -35,20 +37,77 @@ import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 
 /** Three private loopback services. All reads, planning, settlement and applies use real mTLS. */
 public final class RegionalSpeedServices implements AutoCloseable {
-  private static final Path WORLD =
+  private static final Path WORLD_MIGRATIONS =
       Path.of("../world-management-service/src/main/resources/db/migration");
 
   public record AdmittedPlayer(CanonicalGameplayBindingIdentity identity, UUID realm) {}
 
-  private static String prefix(Path path, String stop) throws Exception {
+  private static String prefix(Path path, String stop, String schema) throws Exception {
     String sql = Files.readString(path);
-    return sql.substring(0, sql.indexOf(stop)).replace("${serviceSchema}", "speed");
+    return sql.substring(0, sql.indexOf(stop)).replace("${serviceSchema}", schema);
+  }
+
+  public static String commandSchema(String schema) throws Exception {
+    return prefix(
+        Path.of("src/main/resources/db/migration/V1094__region_commands.sql"),
+        "INSERT INTO game_session_runtime_family_classification",
+        schema);
+  }
+
+  public static LettuceConnectionFactory coordination(GenericContainer<?> redis) throws Exception {
+    var role = new RedisStandaloneConfiguration(redis.getHost(), redis.getMappedPort(6379));
+    var password = UUID.randomUUID().toString();
+    role.setUsername("gamesession_coord_app");
+    role.setPassword(password);
+    assertEquals(
+        "OK",
+        redis
+            .execInContainer(
+                "redis-cli",
+                "ACL",
+                "SETUSER",
+                role.getUsername(),
+                "reset",
+                "on",
+                ">" + password,
+                "~tick-executor-lease:*",
+                "+hello",
+                "+ping",
+                "+client|setinfo",
+                "+acl|whoami",
+                "+script|load",
+                "+evalsha",
+                "+get",
+                "+set",
+                "+pttl",
+                "+pexpire")
+            .getStdout()
+            .trim());
+    var connection = new LettuceConnectionFactory(role);
+    connection.afterPropertiesSet();
+    return connection;
+  }
+
+  public static void expireOnlyGrant(GenericContainer<?> redis) throws Exception {
+    var keys =
+        redis
+            .execInContainer("redis-cli", "--scan", "--pattern", "tick-executor-lease:*")
+            .getStdout()
+            .lines()
+            .toList();
+    assertEquals(1, keys.size());
+    assertEquals(
+        "1",
+        redis.execInContainer("redis-cli", "PEXPIRE", keys.getFirst(), "0").getStdout().trim());
   }
 
   public static void populate(
@@ -60,7 +119,7 @@ public final class RegionalSpeedServices implements AutoCloseable {
         .defaultSchema("world_management_service")
         .placeholders(Map.of("serviceSchema", "world_management_service"))
         .locations(
-            "filesystem:" + WORLD.toAbsolutePath().normalize(),
+            "filesystem:" + WORLD_MIGRATIONS.toAbsolutePath().normalize(),
             "filesystem:"
                 + Path.of("../common-saga/src/main/resources/db/migration/saga")
                     .toAbsolutePath()
@@ -99,18 +158,17 @@ public final class RegionalSpeedServices implements AutoCloseable {
       sql.execute(seed.substring(projections));
       sql.execute(
           prefix(
-              WORLD.resolve("V1078__world_player_movement.sql"),
-              "DROP TRIGGER trg_world_guard_initial_character_location"));
+              WORLD_MIGRATIONS.resolve("V1078__world_player_movement.sql"),
+              "DROP TRIGGER trg_world_guard_initial_character_location",
+              "speed"));
       sql.execute(
           prefix(
-              WORLD.resolve("V1081__region_move_answers.sql"),
-              "INSERT INTO world_runtime_family_classification"));
+              WORLD_MIGRATIONS.resolve("V1081__region_move_answers.sql"),
+              "INSERT INTO world_runtime_family_classification",
+              "speed"));
       sql.execute(
           "create trigger guard before update on character_location for each row execute function world_guard_character_movement()");
-      sql.execute(
-          prefix(
-              Path.of("src/main/resources/db/migration/V1094__region_commands.sql"),
-              "INSERT INTO game_session_runtime_family_classification"));
+      sql.execute(commandSchema("speed"));
       sql.execute("analyze");
     }
   }

@@ -11,8 +11,6 @@ import static org.mockito.Mockito.when;
 
 import io.grpc.Deadline;
 import io.grpc.StatusRuntimeException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.sql.Connection;
 import java.util.List;
 import java.util.UUID;
@@ -69,7 +67,7 @@ class RegionPlayerLookIntegrationTest {
         var statement = connection.createStatement()) {
       statement.execute("CREATE SCHEMA " + schema);
       connection.setSchema(schema);
-      statement.execute(Files.readString(Path.of("src/contract/V1094__region_commands.sql")));
+      statement.execute(RegionalSpeedServices.commandSchema(schema));
     }
     source.setSchema(schema);
     db = DSL.using(source, SQLDialect.POSTGRES);

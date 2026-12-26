@@ -19,6 +19,7 @@ import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
 
 /** Opens exactly the admission that completed PLAY. A command never borrows lobby credentials. */
 public final class RegionalPlay {
@@ -54,8 +55,12 @@ public final class RegionalPlay {
     this.stepDelayMs = stepDelayMs;
   }
 
+  @Scheduled(fixedDelay = 1000)
   void recover() {
-    for (var lost : roster.abandoned()) end(lost, EndReason.DISCONNECTED);
+    // A Pod can overlap its terminating predecessor. Discovery alone authorizes nothing.
+    for (var lost : roster.abandoned()) {
+      if (connections.superseded(lost)) end(lost, EndReason.DISCONNECTED);
+    }
   }
 
   public RegionPlayerCommands open(
@@ -93,8 +98,6 @@ public final class RegionalPlay {
             .setGameInstanceId(player.getGameInstanceId())
             .setRegionId(identity.regionId().toString())
             .build();
-    var address =
-        roster.address(region, identity.sessionId(), binding.bindingGeneration().toString());
     var session = UUID.fromString(identity.sessionId());
     BooleanSupplier served =
         () ->
@@ -103,7 +106,9 @@ public final class RegionalPlay {
                 && live.binding().equals(binding);
     long epoch = identity.regionEpoch().longValueExact();
     if (room <= 0) throw new IllegalStateException("PLAY has no room");
-    var owner = awaitOwner(region, epoch, served);
+    var owner = awaitOwner(region, epoch, served, binding);
+    var address =
+        roster.address(owner, identity.sessionId(), binding.bindingGeneration().toString());
     Supplier<RegionOwner> refresh = () -> roster.owner(region, epoch).orElseThrow();
     var resumed =
         commands.open(
@@ -116,17 +121,31 @@ public final class RegionalPlay {
     var context =
         new RegionPlayerCommands.Binding(
             address, player, room, resumed.lastSettledSequence(), resumed.path(), stepDelayMs);
-    var result = new RegionPlayerCommands(context, owner, served, intake, look, workers, refresh);
+    var result =
+        new RegionPlayerCommands(
+            context,
+            owner,
+            () -> connections.current(address) && served.getAsBoolean(),
+            intake,
+            look,
+            workers,
+            refresh);
     connections.open(result);
     return result;
   }
 
   /** Discovery runs once a second. Wait only during PLAY, outside a transaction. */
-  private RegionOwner awaitOwner(CommandRegion region, long epoch, BooleanSupplier served) {
+  private RegionOwner awaitOwner(
+      CommandRegion region, long epoch, BooleanSupplier served, AdmittedSessions.Binding binding) {
     long start = System.nanoTime();
     while (served.getAsBoolean() && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(3)) {
       var owner = roster.owner(region, epoch);
-      if (owner.isPresent()) return owner.orElseThrow();
+      if (owner.isPresent()
+          && connections.current(
+              roster.address(
+                  owner.get(),
+                  binding.identity().sessionId(),
+                  binding.bindingGeneration().toString()))) return owner.get();
       try {
         Thread.sleep(100);
       } catch (InterruptedException interrupted) {

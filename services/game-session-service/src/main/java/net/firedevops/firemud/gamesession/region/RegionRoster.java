@@ -6,22 +6,22 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ThreadLocalRandom;
 import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Target;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
+import net.firedevops.firemud.gamesession.repository.RegionalLeaseOwner;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
 import net.firedevops.firemud.gamesession.v1.CommandRegion;
 import net.firedevops.firemud.gamesession.v1.RegionOwner;
 import org.jooq.DSLContext;
 
-/** A playable-dev server has one front end per boot. Restore its regions before the first PLAY. */
+/** One logical playable-dev front end. Discovery is a request to acquire, never a lease. */
 public final class RegionRoster {
+  public static final String CONNECTION_SERVER = "playable-dev";
   private final Map<CommandRegion, Target> targets = new ConcurrentHashMap<>();
   private final DSLContext db;
   private final String server;
-  private final long generation = ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE);
   private final int intervalMs;
 
   public RegionRoster(DSLContext db, String server, int intervalMs) {
@@ -31,9 +31,8 @@ public final class RegionRoster {
     for (var row :
         db.fetch(
             """
-            select * from gs_command_region where owner_server=? and state in ('ACTIVE','SETTLING')
-            """,
-            server)) {
+            select * from gs_command_region where state in ('ACTIVE','SETTLING')
+            """)) {
       var owner = CommandSql.owner(row);
       targets.put(
           owner.getRegion(),
@@ -58,14 +57,14 @@ public final class RegionRoster {
     return List.copyOf(targets.values());
   }
 
-  public Address address(CommandRegion region, String session, String binding) {
+  public Address address(RegionOwner owner, String session, String binding) {
     return new Address(
-        region,
-        server,
+        owner.getRegion(),
+        CONNECTION_SERVER,
         CommandHolder.newBuilder()
             .setSessionId(session)
             .setBindingGeneration(binding)
-            .setFrontEndGeneration(generation)
+            .setFrontEndGeneration(owner.getOwnerCount())
             .build());
   }
 
@@ -84,9 +83,27 @@ public final class RegionRoster {
     return Optional.ofNullable(row).map(CommandSql::owner);
   }
 
-  public RegionConnections connections(AdmittedGameplayTeardown teardown) {
+  public RegionConnections connections(
+      AdmittedGameplayTeardown teardown, RegionalLeaseOwner leases) {
     return new RegionConnections(
-        server,
+        CONNECTION_SERVER,
+        address ->
+            leases
+                .registered(address.region())
+                .filter(owner -> {
+                  long requested = address.holder().getFrontEndGeneration();
+                  // A later notice is not permission to act for its holder. Recheck our own
+                  // registration, withdrawing immediately if another Pod has replaced it.
+                  if (requested > owner.getOwnerCount()) leases.confirms(owner, server);
+                  return requested == owner.getOwnerCount();
+                })
+                .isPresent(),
+        address ->
+            leases
+                .registered(address.region())
+                .filter(owner -> owner.getOwnerCount() > address.holder().getFrontEndGeneration())
+                .filter(owner -> leases.confirms(owner, server))
+                .isPresent(),
         this::missing,
         address -> {
           var region = address.region();
@@ -115,17 +132,17 @@ public final class RegionRoster {
             """
             select s.*,a.region_id from gs_command_session s join gs_command_actor a
               using(tenant_id,game_instance_id,namespace_id,actor_id)
-             where s.connection_server=? and s.front_end_generation<>? and s.end_reason is null
+              join gs_command_region r using(tenant_id,game_instance_id,region_id)
+             where s.connection_server=? and s.front_end_generation<r.owner_count and s.end_reason is null
+               and r.state='ACTIVE' and r.owner_server=?
                and a.open_binding_generation=s.binding_generation
             """,
-            server,
-            generation)
+            CONNECTION_SERVER,
+            server)
         .map(CommandSql::address);
   }
 
   private HolderEvidence missing(Address address) {
-    if (!server.equals(address.server())) return HolderEvidence.NO_REPLY;
-    if (address.holder().getFrontEndGeneration() != generation) return HolderEvidence.CRASHED;
     // An absent in-memory registration alone cannot end an admission. Check this precise
     // generation against committed replacement or teardown evidence.
     var region = address.region();
@@ -142,8 +159,8 @@ public final class RegionRoster {
             holder.getSessionId());
     if (row == null || row.get("end_reason") != null) return HolderEvidence.GONE;
     if (!holder.getBindingGeneration().equals(CommandSql.text(row, "binding_generation"))
-        || !server.equals(CommandSql.text(row, "connection_server"))
-        || generation != CommandSql.number(row, "front_end_generation"))
+        || !CONNECTION_SERVER.equals(CommandSql.text(row, "connection_server"))
+        || holder.getFrontEndGeneration() != CommandSql.number(row, "front_end_generation"))
       return HolderEvidence.REPLACED;
     return HolderEvidence.NOT_SERVED;
   }

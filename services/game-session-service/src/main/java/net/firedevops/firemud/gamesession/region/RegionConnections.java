@@ -4,6 +4,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
@@ -14,19 +15,39 @@ import net.firedevops.firemud.gamesession.v1.ForwardedCommand;
 public final class RegionConnections implements RegionSessions {
   private final ConcurrentMap<Address, RegionPlayerCommands> live = new ConcurrentHashMap<>();
   private final String server;
+  private final Predicate<Address> registered;
+  private final Predicate<Address> superseded;
   private final Function<Address, HolderEvidence> missing;
   private final Consumer<Address> teardown;
 
   public RegionConnections(
       String server, Function<Address, HolderEvidence> missing, Consumer<Address> teardown) {
+    this(server, ignored -> true, ignored -> false, missing, teardown);
+  }
+
+  RegionConnections(
+      String server,
+      Predicate<Address> registered,
+      Predicate<Address> superseded,
+      Function<Address, HolderEvidence> missing,
+      Consumer<Address> teardown) {
     this.server = server;
+    this.registered = registered;
+    this.superseded = superseded;
     this.missing = missing;
     this.teardown = teardown;
   }
 
+  public boolean current(Address address) {
+    return server.equals(address.server()) && registered.test(address);
+  }
+
+  public boolean superseded(Address address) {
+    return server.equals(address.server()) && superseded.test(address);
+  }
+
   public void open(RegionPlayerCommands player) {
-    if (!server.equals(player.address().server())
-        || live.putIfAbsent(player.address(), player) != null) {
+    if (!current(player.address()) || live.putIfAbsent(player.address(), player) != null) {
       throw new IllegalStateException("Connection already registered or addressed elsewhere");
     }
   }
@@ -39,7 +60,7 @@ public final class RegionConnections implements RegionSessions {
             .setSessionId(command.getPlayer().getSessionId())
             .build();
     var player = live.get(new Address(command.getExpectedOwner().getRegion(), server, holder));
-    return player != null && player.serves(command);
+    return player != null && current(player.address()) && player.serves(command);
   }
 
   @Override
@@ -50,6 +71,8 @@ public final class RegionConnections implements RegionSessions {
 
   @Override
   public HolderEvidence probe(Address address) {
+    if (!current(address))
+      return superseded(address) ? HolderEvidence.CRASHED : HolderEvidence.NO_REPLY;
     var player = live.get(address);
     if (player != null && player.served()) return HolderEvidence.SERVED;
     if (player != null && player.stopped()) return HolderEvidence.GONE;
@@ -65,7 +88,7 @@ public final class RegionConnections implements RegionSessions {
       var address = result.address().orElseThrow();
       var player = live.get(address);
       try {
-        if (player != null && player.served()) {
+        if (player != null && current(address) && player.served()) {
           if (!player.result(result)) confirmed = false;
         } else {
           var status = probe(address);
@@ -82,6 +105,8 @@ public final class RegionConnections implements RegionSessions {
 
   @Override
   public void teardown(Address address) {
+    if (!current(address) && !superseded(address))
+      throw new IllegalStateException("The installation cannot confirm this holder");
     stopOutput(address);
     teardown.accept(address);
     live.remove(address);

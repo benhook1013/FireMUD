@@ -117,6 +117,30 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     return confirmed(held).isPresent();
   }
 
+  /** Never carry a socket past the last proven lifetime, even during a delayed renewal. */
+  public Optional<RegionOwner> registered(CommandRegion region) {
+    var grant = active.get(key(region));
+    if (grant == null || grant.retired || System.nanoTime() - grant.validUntil >= 0)
+      return Optional.empty();
+    return Optional.of(grant.installed);
+  }
+
+  /** Older generations require fresh SQL and Redis evidence before we acknowledge for them. */
+  public boolean confirms(RegionOwner owner, String server) {
+    var grant = active.get(key(owner.getRegion()));
+    if (grant == null || !owner.equals(grant.installed)) return false;
+    if (grant.confirm(server)) return true;
+    grant.retire();
+    return false;
+  }
+
+  private static String key(CommandRegion region) {
+    return CanonicalGameplayRegionRedisKeys.lease(
+        UUID.fromString(region.getTenantId()),
+        UUID.fromString(region.getGameInstanceId()),
+        UUID.fromString(region.getRegionId()));
+  }
+
   long transferTtl(LeaseGrant held) {
     var grant = confirmed(held).orElseThrow(RegionalLeaseOwner::unavailable);
     if (!grant.fresh) throw unavailable();
@@ -139,6 +163,7 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     private final long ttl;
     private final boolean fresh;
     private volatile RegionOwner installed;
+    private volatile long validUntil;
     private volatile boolean retired;
 
     Grant(CommandRegion region, long epoch, long ttlMs, String token, boolean fresh) {
@@ -193,6 +218,7 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     public boolean current() {
       long started = System.nanoTime();
       long remaining = invoke(commands, "READ");
+      validUntil = started + TimeUnit.MILLISECONDS.toNanos(remaining);
       return !retired
           && remaining > 0
           && System.nanoTime() - started < TimeUnit.MILLISECONDS.toNanos(remaining);
@@ -201,9 +227,9 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     @Override
     public boolean renew() {
       long started = System.nanoTime();
-      return !retired
-          && invoke(renewals, "RENEW") == 1
-          && System.nanoTime() - started < TimeUnit.MILLISECONDS.toNanos(ttl);
+      if (retired || invoke(renewals, "RENEW") != 1) return false;
+      validUntil = started + TimeUnit.MILLISECONDS.toNanos(ttl);
+      return !retired && System.nanoTime() - validUntil < 0;
     }
 
     long invoke(StringRedisTemplate client, String action) {

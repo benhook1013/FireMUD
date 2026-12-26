@@ -45,8 +45,6 @@ import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
-import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
-import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -132,37 +130,10 @@ final class RegionalCommandDriver implements CommandDriver {
     var commands = new PostgresRegionCommands(db, SERVER, scope::targets, Duration.ofSeconds(5));
     var recovery =
         new PostgresRegionCommands(reserve, SERVER, scope::targets, Duration.ofSeconds(5));
-    var events = new RegionConnections(SERVER, a -> HolderEvidence.NOT_SERVED, a -> {});
-    var role = new RedisStandaloneConfiguration(redis.getHost(), redis.getMappedPort(6379));
-    var password = UUID.randomUUID().toString();
-    role.setUsername("gamesession_coord_app");
-    role.setPassword(password);
-    assertEquals(
-        "OK",
-        redis
-            .execInContainer(
-                "redis-cli",
-                "ACL",
-                "SETUSER",
-                role.getUsername(),
-                "reset",
-                "on",
-                ">" + password,
-                "~tick-executor-lease:*",
-                "+hello",
-                "+ping",
-                "+client|setinfo",
-                "+acl|whoami",
-                "+script|load",
-                "+evalsha",
-                "+get",
-                "+set",
-                "+pttl",
-                "+pexpire")
-            .getStdout()
-            .trim());
-    var connection = new LettuceConnectionFactory(role);
-    connection.afterPropertiesSet();
+    var events =
+        new RegionConnections(
+            RegionRoster.CONNECTION_SERVER, a -> HolderEvidence.NOT_SERVED, a -> {});
+    var connection = RegionalSpeedServices.coordination(redis);
     cleanup.push(connection::destroy);
     var coordination = new StringRedisTemplate(connection);
     var leases = new RegionalLeaseOwner(coordination, recovery);
@@ -182,19 +153,7 @@ final class RegionalCommandDriver implements CommandDriver {
           cleanup.remove(scheduler);
           leases.close();
           cleanup.remove(leases);
-          var keys =
-              redis
-                  .execInContainer("redis-cli", "--scan", "--pattern", "tick-executor-lease:*")
-                  .getStdout()
-                  .lines()
-                  .toList();
-          assertEquals(1, keys.size());
-          assertEquals(
-              "1",
-              redis
-                  .execInContainer("redis-cli", "PEXPIRE", keys.getFirst(), "0")
-                  .getStdout()
-                  .trim());
+          RegionalSpeedServices.expireOnlyGrant(redis);
           var restored = new RegionRoster(reserve, SERVER, settings.intervalMs());
           var resumed =
               new PostgresRegionCommands(reserve, SERVER, restored::targets, Duration.ofSeconds(5));
@@ -241,7 +200,7 @@ final class RegionalCommandDriver implements CommandDriver {
               .setSessionId(row.get("session", String.class))
               .setRequestId(UUID.randomUUID().toString())
               .build();
-      var address = scope.address(region, p.getSessionId(), "1");
+      var address = scope.address(owner, p.getSessionId(), "1");
       var resume =
           commands.open(
               owner,
