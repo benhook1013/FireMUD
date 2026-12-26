@@ -30,7 +30,7 @@ The scripts here cover three related lanes:
 - `validate-external-credentials.sh`
   - Validates environment external-credential evidence after restore before traffic can reopen.
 
-The three PostgreSQL scripts change nothing while another client is connected to the database (`reset-service-db.sh` checks this only for Account), and `restore-cluster.sh` changes nothing while an Account pod exists. Account must be stopped first, because [it ties some waits to one run of its database](../../design/architecture/system-architecture-jwt-and-token-contracts.md#initial-gameplay-login-disposal). An Account that has lost all its connections isn't seen, so stop it yourself in any case.
+Account [ties some waits to one run of its database server](../../design/architecture/system-architecture-jwt-and-token-contracts.md#initial-gameplay-login-disposal), and one that has lost its connections can't be seen. So the scripts that change Account's data use the Compose PostgreSQL, close it to the network, and restart it before it opens again. If one is interrupted, PostgreSQL stays closed; run it again. On any other server `restore-db.sh` and `restore-latest-db.sh` refuse a dump that holds Account's data. `restore-cluster.sh` changes nothing unless Account is scaled to zero and its pods are gone.
 
 ## Choosing The Right Script
 

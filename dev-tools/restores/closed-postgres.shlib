@@ -1,0 +1,77 @@
+# shellcheck shell=bash
+# Account proves some waits on its own running clock and ties them to one run of its database server.
+# It may be out of sight, without one open connection, and come back later. So its database is only
+# restored while the server takes no network connection, and the server restarts before it does.
+#
+# This needs the Compose PostgreSQL. On any other server the caller must refuse Account's data.
+
+# shellcheck disable=SC2034 # Callers use it too.
+COMPOSE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+COMPOSE_FILES=(-f "$COMPOSE_ROOT/docker/docker-compose.yml" -f "$COMPOSE_ROOT/docker/docker-compose.override.yml")
+
+restores_compose_postgres() {
+  case "${FIREMUD_POSTGRES_HOST:-localhost}" in
+    localhost | 127.0.0.1 | ::1 | postgres) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Usage: refuse_account_data <file with the names or statements of the dump>
+refuse_account_data() {
+  if ! grep -q "account_service" "$1"; then
+    return 0
+  fi
+  echo "This dump holds Account's data, and only the local Compose PostgreSQL can be closed while it is restored. Unset FIREMUD_POSTGRES_HOST to restore there; nothing was changed" >&2
+  return 1
+}
+
+# Runs one PostgreSQL client inside the container, over its local socket.
+compose_postgres() {
+  local client="$1"
+  shift
+  # shellcheck disable=SC2016 # The container expands its own settings.
+  docker compose "${COMPOSE_FILES[@]}" exec -T postgres \
+    sh -ec 'client=$1; shift; exec "$client" -U "$POSTGRES_USER" -d "$POSTGRES_DB" "$@"' sh "$client" "$@"
+}
+
+wait_for_compose_postgres() {
+  local attempt
+  for ((attempt = 0; attempt < 60; attempt++)); do
+    if compose_postgres psql -XAtqc "SELECT 1" </dev/null >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "PostgreSQL did not become ready" >&2
+  return 1
+}
+
+# Restarts the server without network connections. An interrupted restore leaves it like that; run the
+# restore again. A Compose client that starts it meanwhile gets the same closed server.
+close_compose_postgres() {
+  docker compose "${COMPOSE_FILES[@]}" up -d --no-deps postgres >/dev/null
+  wait_for_compose_postgres
+  trap open_compose_postgres EXIT
+  compose_postgres psql -Xqc "ALTER SYSTEM SET listen_addresses = ''" -v ON_ERROR_STOP=1 </dev/null
+  docker compose "${COMPOSE_FILES[@]}" restart postgres >/dev/null
+  wait_for_compose_postgres
+  local addresses
+  addresses="$(compose_postgres psql -XAtqc "SELECT 'closed' WHERE current_setting('listen_addresses') = ''" </dev/null)"
+  if [[ "$addresses" != "closed" ]]; then
+    echo "PostgreSQL still takes network connections, so nothing was restored" >&2
+    return 1
+  fi
+}
+
+# Restarts the server once more, so an Account that comes back sees another run of it.
+open_compose_postgres() {
+  local status=$?
+  trap - EXIT
+  if compose_postgres psql -Xqc "ALTER SYSTEM RESET listen_addresses" -v ON_ERROR_STOP=1 </dev/null \
+    && docker compose "${COMPOSE_FILES[@]}" restart postgres >/dev/null \
+    && wait_for_compose_postgres; then
+    return "$status"
+  fi
+  echo "PostgreSQL is still closed to the network. Run the restore again to open it" >&2
+  return 1
+}

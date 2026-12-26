@@ -13,8 +13,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck disable=SC1090,SC1091 # The helper path is resolved from this script.
-source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/require-stopped-services.shlib"
-COMPOSE_FILES=(-f "$ROOT_DIR/docker/docker-compose.yml" -f "$ROOT_DIR/docker/docker-compose.override.yml")
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/closed-postgres.shlib"
 
 declare -A SERVICE_PROJECT=(
   [account-service]=account-service
@@ -284,8 +283,17 @@ export FLYWAY_SCHEMAS="$SERVICE_SCHEMA_NAME_VALUE"
 export FLYWAY_DEFAULT_SCHEMA="$SERVICE_SCHEMA_NAME_VALUE"
 export FLYWAY_TABLE="$HISTORY_TABLE"
 
+if [[ "$SERVICE" == "account-service" ]] && ! restores_compose_postgres; then
+  echo "Account's data can only be reset in the local Compose PostgreSQL; nothing was changed" >&2
+  exit 1
+fi
+
 WAS_RUNNING=0
-if [[ -n "$(docker compose "${COMPOSE_FILES[@]}" ps -q "$COMPOSE_SERVICE" 2>/dev/null || true)" ]]; then
+if ! COMPOSE_CONTAINER="$(docker compose "${COMPOSE_FILES[@]}" ps -q "$COMPOSE_SERVICE")"; then
+  echo "Can't check whether $COMPOSE_SERVICE is running, so nothing was changed" >&2
+  exit 1
+fi
+if [[ -n "$COMPOSE_CONTAINER" ]]; then
   WAS_RUNNING=1
   docker compose "${COMPOSE_FILES[@]}" stop "$COMPOSE_SERVICE" >/dev/null
 fi
@@ -308,11 +316,8 @@ if ! docker compose "${COMPOSE_FILES[@]}" exec -T postgres pg_isready \
   exit 1
 fi
 
-# The Compose container is stopped above. An Account outside Compose looks like any other client.
 if [[ "$SERVICE" == "account-service" ]]; then
-  require_no_database_clients docker compose "${COMPOSE_FILES[@]}" exec -T postgres psql \
-    -U "$FIREMUD_POSTGRES_USER" \
-    -d "$FIREMUD_POSTGRES_DB"
+  close_compose_postgres
 fi
 
 SQL="CREATE SCHEMA IF NOT EXISTS $(quote_identifier "$SERVICE_SCHEMA_NAME_VALUE");"
@@ -326,6 +331,10 @@ docker compose "${COMPOSE_FILES[@]}" exec -T postgres psql \
   -d "$FIREMUD_POSTGRES_DB" \
   -v ON_ERROR_STOP=1 \
   -c "$SQL" >/dev/null
+
+if [[ "$SERVICE" == "account-service" ]]; then
+  open_compose_postgres
+fi
 
 "$GRADLEW" --no-configuration-cache ":$PROJECT:flywayMigrate"
 

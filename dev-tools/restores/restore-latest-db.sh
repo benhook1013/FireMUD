@@ -6,7 +6,7 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091 # The helper path is resolved from this script.
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../backups/pg-dump-s3-selection.shlib"
 # shellcheck disable=SC1090,SC1091 # The helper path is resolved from this script.
-source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/require-stopped-services.shlib"
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/closed-postgres.shlib"
 
 BUCKET=${PG_DUMP_BUCKET:?PG_DUMP_BUCKET must be set}
 ENDPOINT=${PG_DUMP_ENDPOINT:-}
@@ -39,15 +39,19 @@ esac
 
 aws s3 cp "s3://$BUCKET/$KEY" "$FILE" "${AWS_ENDPOINT_ARGS[@]}"
 
-require_no_database_clients psql -h "${FIREMUD_POSTGRES_HOST:-localhost}" \
-                                 -U "${FIREMUD_POSTGRES_USER:-firemud}" \
-                                 -d "${FIREMUD_POSTGRES_DB:-firemud}"
-
 echo "Restoring $KEY"
 
-gunzip -c "$FILE" | psql -v ON_ERROR_STOP=1 --single-transaction \
-                    -h "${FIREMUD_POSTGRES_HOST:-localhost}" \
-                    -U "${FIREMUD_POSTGRES_USER:-firemud}" \
-                    -d "${FIREMUD_POSTGRES_DB:-firemud}"
+if restores_compose_postgres; then
+  close_compose_postgres
+  gunzip -c "$FILE" | compose_postgres psql -v ON_ERROR_STOP=1 --single-transaction
+  open_compose_postgres
+else
+  gunzip -c "$FILE" >"$TMP_DIR/latest.sql"
+  refuse_account_data "$TMP_DIR/latest.sql"
+  gunzip -c "$FILE" | psql -v ON_ERROR_STOP=1 --single-transaction \
+                      -h "$FIREMUD_POSTGRES_HOST" \
+                      -U "${FIREMUD_POSTGRES_USER:-firemud}" \
+                      -d "${FIREMUD_POSTGRES_DB:-firemud}"
+fi
 
 echo "Database restored from $KEY"
