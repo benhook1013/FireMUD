@@ -139,11 +139,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   @Test
   void subMillisecondObservationWindowFailsBeforeRequestingAttestation() {
     var fixture = new Fixture();
-    fixture.onSourceRead =
-        () -> {
-          fixture.controlledTickerMillis.set(4_999L);
-          fixture.controlledTickerNanosOffset = 500_000L;
-        };
+    fixture.onSourceRead = fixture::leaveHalfMillisecondToObservation;
     assertThatThrownBy(() -> fixture.observe(NOW + 5_000L))
         .isInstanceOf(
             CanonicalGameplayProtectedIncarnationReceiver.ObservationWindowExhausted.class)
@@ -156,11 +152,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
   void retainedFenceReadWithoutFollowupWindowHoldsWithoutRetainingVerification() {
     var fixture = new Fixture();
     var before = fixture.observe(NOW + 5_000L);
-    fixture.onSourceRead =
-        () -> {
-          fixture.controlledTickerMillis.set(4_999L);
-          fixture.controlledTickerNanosOffset = 500_000L;
-        };
+    fixture.onSourceRead = fixture::leaveHalfMillisecondToObservation;
     var exhausted =
         catchThrowableOfType(
             () -> fixture.observe(NOW + 5_000L),
@@ -1086,7 +1078,9 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
     private final AtomicLong admittedCutoffMillis = new AtomicLong();
     private final AtomicReference<io.grpc.Deadline> readDeadline = new AtomicReference<>();
     private AtomicLong controlledTickerMillis = new AtomicLong();
-    private long controlledTickerNanosOffset;
+    // The caller waits in real time for whatever this ticker says is left. Only the observing
+    // thread sees the used-up budget, so a late caller cannot time out before it reports.
+    private final ThreadLocal<Long> observationElapsedNanos = ThreadLocal.withInitial(() -> 0L);
     private Consumer<CanonicalGameplayOriginalNewCapacityExecutionBudget> beforeObservation =
         ignored -> {};
     private final AtomicInteger channelCalls = new AtomicInteger();
@@ -1160,6 +1154,10 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
       when(assignment.allocationVersion()).thenReturn(original.allocationVersion());
     }
 
+    private void leaveHalfMillisecondToObservation() {
+      observationElapsedNanos.set(TimeUnit.MICROSECONDS.toNanos(4_999_500L));
+    }
+
     private CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation observe(
         long deadline) {
       return receiver()
@@ -1185,7 +1183,7 @@ class CanonicalGameplayRegionOwnerTransferObservationReceiverTest {
                       @Override
                       public long nanoTime() {
                         return TimeUnit.MILLISECONDS.toNanos(controlledTickerMillis.get())
-                            + controlledTickerNanosOffset;
+                            + observationElapsedNanos.get();
                       }
                     };
                 var controlledDeadline =
