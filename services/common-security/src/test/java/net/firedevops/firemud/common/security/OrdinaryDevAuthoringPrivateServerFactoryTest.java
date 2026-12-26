@@ -228,6 +228,7 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeMethod(),
               WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeByIdMethod(),
               WorldAuthoredVersionIdentityServiceGrpc.getAssociateAuthoredWorldVersionMethod(),
+              WorldOriginalDraftGraphApplyServiceGrpc.getStageWorldPartMethod(),
               WorldOriginalDraftGraphApplyServiceGrpc.getApplyOriginalDraftGraphMethod(),
               WorldDraftTerminalReadServiceGrpc.getReadWorldDraftTerminalOutcomeMethod(),
               WorldSelectedDraftPublicationFreezeServiceGrpc
@@ -374,6 +375,7 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                   .getGetPublishedRealmAdmissionOwnerReadMethod());
       case GDS_REVIEWED_DRAFT ->
           List.of(
+              DevReviewedDraftProposalServiceGrpc.getStageWorldPartMethod(),
               DevReviewedDraftProposalServiceGrpc.getPrepareReviewedDraftMethod(),
               DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod(),
               DevReviewedDraftPhaseServiceGrpc.getPublishCommittedDraftMethod());

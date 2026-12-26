@@ -243,12 +243,13 @@ public final class RealmPolicyPublicationRepository {
                   .input()
                   .selection();
           var selected = selection.selectedCommit();
+          var commits = new DraftCommitCoordinatorRepository(dsl);
           var topics =
-              new DraftCommitCoordinatorRepository(dsl)
+              commits
                   .read(selected.target(), selected.requestId())
                   .map(DraftCommitCoordinatorRepository.CommitSnapshot::binding)
                   .filter(selected::names)
-                  .map(WorldHelpTopics::of)
+                  .map(commits::readTopics)
                   .orElseThrow(() -> new IllegalStateException("PUBLISHED_COMMIT_UNAVAILABLE"));
           if (!topics.digest().equals(selection.helpTopicsDigest())) {
             throw new IllegalStateException("PUBLISHED_HELP_TOPICS_CHANGED");

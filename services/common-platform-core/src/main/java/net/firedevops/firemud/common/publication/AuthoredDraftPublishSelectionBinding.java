@@ -122,7 +122,7 @@ public final class AuthoredDraftPublishSelectionBinding {
             intent,
             target,
             OwnedAffectedTuple.digest(binding),
-            WorldHelpTopics.of(binding).digest(),
+            WorldHelpTopics.digestOf(binding),
             new StoredFence(
                 fence.requestId(),
                 fence.commitId(),

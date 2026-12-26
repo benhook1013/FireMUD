@@ -24,21 +24,11 @@ import tools.jackson.databind.ObjectMapper;
  * repeats a name, a description or any other text.
  */
 public final class WorldContent {
-  public static final int MAX_FILE_BYTES = 1024 * 1024;
-
-  /**
-   * How much one world may hold, so that its evidence fits every step from publishing to a player's
-   * PLAY. The launch walk test plays a world of this size; a larger one fails there. The text
-   * counts as it grows inside two other JSON documents, where a quotation mark takes eight bytes
-   * and a line break five. Each zone, room and exit adds the evidence that its owners keep about
-   * it.
-   */
-  static final int MAX_SIZE = 320 * 1024;
-
-  private static final int PLACE_SIZE = 500;
-
-  private static final int MAX_ROOMS = MAX_SIZE / PLACE_SIZE;
-  static final int MAX_ZONES = 10;
+  public static final int MAX_FILE_BYTES = 2 * 1024 * 1024;
+  static final int MAX_ROOMS = 2000;
+  static final int MAX_ZONES = 40;
+  static final int MAX_REGIONS = 3;
+  public static final String DEFAULT_REGION = "region";
   static final int MAX_TOPICS = 50;
   static final int MAX_NAME = 100;
   static final int MAX_TEXT = 4000;
@@ -131,7 +121,7 @@ public final class WorldContent {
       };
     }
 
-    private static Optional<Direction> of(String word) {
+    static Optional<Direction> of(String word) {
       return java.util.Arrays.stream(values()).filter(value -> value.word().equals(word)).findAny();
     }
   }
@@ -149,14 +139,26 @@ public final class WorldContent {
     public Room {
       exits = java.util.Collections.unmodifiableMap(new TreeMap<>(exits));
     }
+
+    @Override
+    public String toString() {
+      return "Room[zone=" + zone + "]";
+    }
   }
 
   public record Topic(String title, List<String> aliases, String body) {
     public Topic {
       aliases = List.copyOf(aliases);
     }
+
+    @Override
+    public String toString() {
+      return "Topic";
+    }
   }
 
+  private final Map<String, Region> regions;
+  private final WorldManifest manifest;
   private final String start;
   private final Map<String, String> zones;
   private final Map<String, Room> rooms;
@@ -164,25 +166,75 @@ public final class WorldContent {
   private final String canonicalJson;
 
   private WorldContent(
-      String start, Map<String, String> zones, Map<String, Room> rooms, Map<String, Topic> topics) {
+      String start,
+      Map<String, String> zones,
+      Map<String, Room> rooms,
+      Map<String, Topic> topics,
+      Map<String, Region> regions) {
     this.start = start;
     this.zones = java.util.Collections.unmodifiableMap(zones);
     this.rooms = java.util.Collections.unmodifiableMap(rooms);
     this.topics = java.util.Collections.unmodifiableMap(topics);
+    this.regions = java.util.Collections.unmodifiableMap(regions);
     canonicalJson = canonical();
-    if (size() > MAX_SIZE) {
-      throw invalid(
-          "the world is too large to publish: its size is " + size() + ", at most " + MAX_SIZE);
+    if (canonicalJson.getBytes(StandardCharsets.UTF_8).length > MAX_FILE_BYTES)
+      throw invalid("the canonical file is larger than " + MAX_FILE_BYTES + " bytes");
+    manifest = WorldManifest.describe(this);
+  }
+
+  public record Region(String name, List<String> zones) {
+    public Region {
+      zones = zones.stream().sorted().toList();
+    }
+
+    @Override
+    public String toString() {
+      return "Region[zones=" + zones.size() + "]";
     }
   }
 
-  private int size() {
-    int places = zones.size() + rooms.size();
-    for (var room : rooms.values()) places += room.exits().size();
-    return places * PLACE_SIZE
-        + JSON.writeValueAsString(JSON.writeValueAsString(canonicalJson))
-            .getBytes(StandardCharsets.UTF_8)
-            .length;
+  public Map<String, Region> regions() {
+    return regions;
+  }
+
+  public WorldManifest manifest() {
+    return manifest;
+  }
+
+  private static Map<String, Region> regions(JsonNode root, Set<String> zones) {
+    var regions = new TreeMap<String, Region>();
+    var remaining = new java.util.TreeSet<>(zones);
+    if (root.has("regions")) {
+      for (var entry : entries(root, "regions", MAX_REGIONS)) {
+        String where = "region " + entry.getKey();
+        var node = entry.getValue();
+        object(node, where);
+        onlyFields(node, where, Set.of("name", "zones"));
+        var list = node.get("zones");
+        if (list == null || !list.isArray() || list.isEmpty())
+          throw invalid(where + ": list at least one zone");
+        var keys = new ArrayList<String>();
+        for (var zone : list) {
+          if (!zone.isTextual() || !isKey(zone.asText()))
+            throw invalid(where + ": invalid zone key");
+          String key = zone.asText();
+          if (!zones.contains(key)) throw invalid(where + ": unknown zone " + key);
+          if (!remaining.remove(key)) throw invalid(where + ": zone " + key + " is listed twice");
+          keys.add(key);
+        }
+        regions.put(entry.getKey(), new Region(name(node.get("name"), where), keys));
+      }
+    }
+    if (!remaining.isEmpty()) {
+      var existing = regions.get(DEFAULT_REGION);
+      if (existing != null) remaining.addAll(existing.zones());
+      regions.put(
+          DEFAULT_REGION,
+          new Region(existing == null ? "" : existing.name(), List.copyOf(remaining)));
+    }
+    if (regions.size() > MAX_REGIONS)
+      throw invalid("regions: more than " + MAX_REGIONS + " including the default");
+    return regions;
   }
 
   /** Reads one built content file, or this class's own canonical document. */
@@ -199,6 +251,8 @@ public final class WorldContent {
   }
 
   public static WorldContent parse(String json) {
+    if (json == null || json.getBytes(StandardCharsets.UTF_8).length > MAX_FILE_BYTES)
+      throw invalid("the file is larger than " + MAX_FILE_BYTES + " bytes");
     final JsonNode root;
     try {
       root = JSON.readTree(Rfc8785CanonicalJson.canonicalizeStrictUtf8(json));
@@ -210,7 +264,16 @@ public final class WorldContent {
     onlyFields(
         root,
         "the file",
-        Set.of("step", "start", "zones", "rooms", "topics", "things", "people", "defaults"));
+        Set.of(
+            "step",
+            "start",
+            "regions",
+            "zones",
+            "rooms",
+            "topics",
+            "things",
+            "people",
+            "defaults"));
     for (var later : List.of("things", "people", "defaults")) {
       if (root.has(later) && !(root.get(later).isObject() && root.get(later).isEmpty())) {
         throw invalid(later + ": not supported yet, so it must be empty");
@@ -230,7 +293,8 @@ public final class WorldContent {
       throw invalid("start: must be the key of a room");
     }
     requireConnected(start.asText(), rooms);
-    return new WorldContent(start.asText(), zones, rooms, topics(root));
+    return new WorldContent(
+        start.asText(), zones, rooms, topics(root), regions(root, zones.keySet()));
   }
 
   public String start() {
@@ -286,19 +350,19 @@ public final class WorldContent {
               "description", room.description(),
               "exits", exits));
     });
+    var object = new TreeMap<String, Object>();
+    object.put("start", start);
+    object.put("zones", zones);
+    object.put("rooms", roomObjects);
+    object.put("topics", WorldHelpTopics.objects(topics));
+    var declared = new TreeMap<String, Region>();
+    regions.forEach((key, region) -> {
+      if (!region.name().isEmpty()) declared.put(key, region);
+    });
+    if (!declared.isEmpty()) object.put("regions", declared);
     try {
       return new String(
-          Rfc8785CanonicalJson.canonicalizeStrictUtf8(
-              JSON.writeValueAsString(
-                  Map.of(
-                      "start",
-                      start,
-                      "zones",
-                      zones,
-                      "rooms",
-                      roomObjects,
-                      "topics",
-                      WorldHelpTopics.objects(topics)))),
+          Rfc8785CanonicalJson.canonicalizeStrictUtf8(JSON.writeValueAsString(object)),
           StandardCharsets.UTF_8);
     } catch (IOException impossible) {
       throw new IllegalStateException("Checked world content is not canonical JSON", impossible);
@@ -334,7 +398,7 @@ public final class WorldContent {
         exits);
   }
 
-  private static void requireConnected(String start, Map<String, Room> rooms) {
+  static void requireConnected(String start, Map<String, Room> rooms) {
     for (var entry : rooms.entrySet()) {
       for (var exit : entry.getValue().exits().entrySet()) {
         String where = "room " + entry.getKey() + ": exit " + exit.getKey().word();
@@ -404,16 +468,16 @@ public final class WorldContent {
     return entries;
   }
 
-  private static boolean isKey(String key) {
-    return key.length() <= MAX_KEY && KEY.matcher(key).matches();
+  static boolean isKey(String key) {
+    return key != null && key.length() <= MAX_KEY && KEY.matcher(key).matches();
   }
 
-  private static String name(JsonNode node, String where) {
+  static String name(JsonNode node, String where) {
     return text(node, where + ": name", MAX_NAME, false);
   }
 
   /** Control characters could drive a player's terminal, so only plain line breaks may appear. */
-  private static String text(JsonNode node, String where, int most, boolean lines) {
+  static String text(JsonNode node, String where, int most, boolean lines) {
     if (node == null || !node.isTextual() || node.asText().isBlank()) {
       throw invalid(where + " is missing");
     }
@@ -444,7 +508,7 @@ public final class WorldContent {
     }
   }
 
-  private static InvalidWorldContentException invalid(String rule) {
+  static InvalidWorldContentException invalid(String rule) {
     return new InvalidWorldContentException(rule);
   }
 }

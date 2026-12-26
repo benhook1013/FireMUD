@@ -13,6 +13,7 @@ import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
 import net.firedevops.firemud.worldmanagement.v1.WorldOriginalDraftGraphApplyServiceGrpc;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -72,6 +73,18 @@ public final class WorldOriginalDraftGraphApplyClient
       throw new IllegalStateException(
           "World returned invalid original graph apply evidence", exception);
     }
+  }
+
+  public void stage(StageWorldPartRequest wire, DraftCommitBinding binding) {
+    if (TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isSynchronizationActive())
+      throw new IllegalStateException("Part dispatch requires no ambient transaction");
+    var reply =
+        requireInitializedStub("World graph client is unavailable")
+            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+            .stageWorldPart(wire);
+    if (!reply.equals(DevReviewedDraftGrpcCodec.receipt(binding, wire.getDigest())))
+      throw new IllegalStateException("World part receipt differs");
   }
 
   @Override

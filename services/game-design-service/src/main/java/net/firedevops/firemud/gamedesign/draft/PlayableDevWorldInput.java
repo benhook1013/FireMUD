@@ -6,28 +6,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.function.Consumer;
 import java.util.function.IntFunction;
 import net.firedevops.firemud.common.authoring.DraftBaseReference;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
-import net.firedevops.firemud.common.authoring.WorldContent;
-import net.firedevops.firemud.gamedesign.v1.WorldDesignMutationRevision;
-import net.firedevops.firemud.worldmanagement.v1.RegionDesignMutation;
-import net.firedevops.firemud.worldmanagement.v1.RoomDesignMutation;
-import net.firedevops.firemud.worldmanagement.v1.RoomExitDesignMutation;
-import net.firedevops.firemud.worldmanagement.v1.RoomTemplateRef;
-import net.firedevops.firemud.worldmanagement.v1.WorldDesignAggregateType;
-import net.firedevops.firemud.worldmanagement.v1.WorldDesignMutationOperation;
-import net.firedevops.firemud.worldmanagement.v1.WorldDesignScopeType;
-import net.firedevops.firemud.worldmanagement.v1.WorldFreshGraphDeclaration;
-import net.firedevops.firemud.worldmanagement.v1.WorldFreshGraphFamilyCount;
-import net.firedevops.firemud.worldmanagement.v1.WorldInboundSourceClosureDeclaration;
-import net.firedevops.firemud.worldmanagement.v1.WorldInboundSourceFamily;
-import net.firedevops.firemud.worldmanagement.v1.WorldInboundSourceFamilyCount;
-import net.firedevops.firemud.worldmanagement.v1.ZoneDesignMutation;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 
 /**
  * Pure initial authored input for one playable-dev World from its content file. It creates no owner
@@ -35,7 +20,7 @@ import net.firedevops.firemud.worldmanagement.v1.ZoneDesignMutation;
  */
 public final class PlayableDevWorldInput {
   private static final String AGGREGATE_PREFIX = "WORLD_DESIGN_AGGREGATE_TYPE_";
-  private static final String PLACE_SCHEMA = "playable-dev-authored-place/v1";
+
 
   private PlayableDevWorldInput() {}
 
@@ -45,8 +30,7 @@ public final class PlayableDevWorldInput {
    * character where they stand. Never change this derivation once a kept world exists.
    */
   static UUID placeId(TargetProof target, String kind, String key) {
-    return DevReviewedDraftProposal.derivedId(
-        PLACE_SCHEMA, kind, target.canonicalTenantId().toString(), key);
+    return WorldManifest.placeId(target.canonicalTenantId(),kind,key);
   }
 
   static UUID roomId(TargetProof target, String key) {
@@ -75,7 +59,7 @@ public final class PlayableDevWorldInput {
       int firstRevisionOrder,
       IntFunction<UUID> revisionIds,
       String regionName,
-      WorldContent content) {
+      WorldManifest content) {
     Objects.requireNonNull(target);
     Objects.requireNonNull(reviewedBase);
     Objects.requireNonNull(revisionIds);
@@ -89,54 +73,7 @@ public final class PlayableDevWorldInput {
         || firstRevisionOrder < 0) {
       throw new IllegalArgumentException("Exact initial playable-dev Draft input required");
     }
-    UUID region = placeId(target, "region", "region");
-    var mutations = new ArrayList<WorldDesignMutationRevision>();
-    var elements = new Elements(commitId, region, revisionIds, mutations);
-    elements.add(
-        region,
-        WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_REGION,
-        element ->
-            element
-                .setRegion(RegionDesignMutation.newBuilder().setName(regionName))
-                .setFreshGraphDeclaration(declaration(target, content)));
-    content
-        .zones()
-        .forEach((key, name) ->
-            elements.add(
-                placeId(target, "zone", key),
-                WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ZONE,
-                element ->
-                    element.setZone(
-                        ZoneDesignMutation.newBuilder()
-                            .setRegionId(region.toString())
-                            .setName(name))));
-    content
-        .rooms()
-        .forEach((key, room) ->
-            elements.add(
-                roomId(target, key),
-                WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM,
-                element ->
-                    element.setRoom(
-                        RoomDesignMutation.newBuilder()
-                            .setZoneId(placeId(target, "zone", room.zone()).toString())
-                            .setName(room.name())
-                            .setDescription(room.description()))));
-    content
-        .rooms()
-        .forEach((key, room) ->
-            room.exits()
-                .forEach((direction, destination) ->
-                    elements.add(
-                        placeId(target, "exit", key + "/" + direction.word()),
-                        WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM_EXIT,
-                        element ->
-                            element.setRoomExit(
-                                RoomExitDesignMutation.newBuilder()
-                                    .setFromRoomId(roomId(target, key).toString())
-                                    .setToRoomId(roomId(target, destination).toString())
-                                    .setDirection(direction.name())))));
-
+    var mutations = content.regionHeaders(target,commitId,revisionIds,regionName);
     var revisions = new ArrayList<RevisionPayload>();
     var affected = new ArrayList<AffectedUnit>();
     for (var mutation : mutations) {
@@ -167,74 +104,10 @@ public final class PlayableDevWorldInput {
               family,
               mutation.getAggregateId(),
               "REGION_SUBTREE",
-              region.toString(),
+              mutation.getScopeId(),
               "0"));
     }
     return new Input(revisions, affected);
   }
 
-  private record Elements(
-      UUID commitId,
-      UUID region,
-      IntFunction<UUID> revisionIds,
-      List<WorldDesignMutationRevision> mutations) {
-    void add(
-        UUID aggregate,
-        WorldDesignAggregateType type,
-        Consumer<WorldDesignMutationRevision.Builder> payload) {
-      var element =
-          WorldDesignMutationRevision.newBuilder()
-              .setCommitId(commitId.toString())
-              .setLogicalRevisionId(revisionIds.apply(mutations.size()).toString())
-              .setAggregateId(aggregate.toString())
-              .setAggregateType(type)
-              .setOperation(WorldDesignMutationOperation.WORLD_DESIGN_MUTATION_OPERATION_UPSERT)
-              .setScopeType(WorldDesignScopeType.WORLD_DESIGN_SCOPE_TYPE_REGION_SUBTREE)
-              .setScopeId(region.toString());
-      payload.accept(element);
-      mutations.add(element.build());
-    }
-  }
-
-  private static WorldFreshGraphDeclaration declaration(TargetProof target, WorldContent content) {
-    int exits = content.rooms().values().stream().mapToInt(room -> room.exits().size()).sum();
-    var result =
-        WorldFreshGraphDeclaration.newBuilder()
-            .setTenantId(target.canonicalTenantId().toString())
-            .setVersionId(target.canonicalVersionId().toString())
-            .setStartLocation(
-                RoomTemplateRef.newBuilder()
-                    .setTenantId(target.canonicalTenantId().toString())
-                    .setVersionId(target.canonicalVersionId().toString())
-                    .setRoomTemplateId(roomId(target, content.start()).toString()));
-    count(result, WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_REGION, 1);
-    count(
-        result, WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ZONE, content.zones().size());
-    count(
-        result, WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM, content.rooms().size());
-    count(result, WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM_EXIT, exits);
-    count(result, WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_GENERATION_RULE, 0);
-    count(
-        result, WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_WORLD_ENTITY_SPAWN_BINDING, 0);
-    var inbound = WorldInboundSourceClosureDeclaration.newBuilder().setSchemaVersion(1);
-    for (var family :
-        List.of(
-            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_LOOT_REFERENCE_ROOT,
-            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_LOOT_REFERENCE_ATTACHMENT,
-            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_BEHAVIOR_SELECTION,
-            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_BEHAVIOR_BINDING,
-            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_AUTOMATION_HOOK,
-            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_AUTOMATION_SCRIPT_REFERENCE,
-            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_AUTOMATION_TARGET_BINDING)) {
-      inbound.addFamilyCounts(
-          WorldInboundSourceFamilyCount.newBuilder().setFamily(family).setCount(0));
-    }
-    return result.setInboundSourceClosure(inbound).build();
-  }
-
-  private static void count(
-      WorldFreshGraphDeclaration.Builder result, WorldDesignAggregateType family, int count) {
-    result.addFamilyCounts(
-        WorldFreshGraphFamilyCount.newBuilder().setFamily(family).setCount(count));
-  }
 }

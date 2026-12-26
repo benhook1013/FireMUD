@@ -8,6 +8,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 
 /**
  * Unregistered Account-bound owner component. Production authority is unavailable/default denied.
@@ -66,6 +67,11 @@ public final class WorldDraftGraphApplicationService {
     transaction = new TransactionTemplate(Objects.requireNonNull(manager, "manager"));
     transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+  }
+
+  public void stage(DraftCommitBinding binding,String digest,byte[] bytes) {
+    requireCommittedBoundary();
+    transaction.executeWithoutResult(ignored -> repository.stage(binding,digest,bytes));
   }
 
   public WorldDraftGraphAppliedResult apply(WorldDraftGraphApplication application) {

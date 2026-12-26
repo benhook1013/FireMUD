@@ -33,6 +33,7 @@ import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 
 /**
  * Pure UUID-qualified validation of complete fresh six-family World input: PURE_UNVERIFIED only.
@@ -151,7 +152,22 @@ public final class WorldDraftTopologyCommitPlan {
       throw invalid("Fresh graph requires World input; an empty binding is not topology");
     }
     validateClosure(nodes);
-    if (freshGraphDeclaration != null) {
+    if (binding.world().isPresent()) {
+      var world = binding.world().orElseThrow();
+      require(freshGraphDeclaration != null && freshGraphDeclaration.inboundSourceClosure().isPresent()
+          && nodes.size() == world.regions().size(), "World parts require complete region headers");
+      for (var region : world.regions().entrySet()) {
+        var id = WorldManifest.placeId(target.canonicalTenantId(),"region",region.getKey());
+        var node = nodes.get(new ObjectReference(WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_REGION,id));
+        require(node!=null && (region.getValue().isEmpty() || node.mutation().getRegion().getName().equals(region.getValue())),
+            "World part region differs from header");
+      }
+      require(WorldManifest.placeId(target.canonicalTenantId(),"room",world.start())
+          .equals(freshGraphDeclaration.startLocation().roomTemplateId()),"World part start differs from declaration");
+      for (var count : freshGraphDeclaration.familyCounts())
+        require(world.count(count.family().name().substring(TYPE_PREFIX.length())) == count.count(),
+            "World part family differs from declaration");
+    } else if (freshGraphDeclaration != null) {
       validateDeclaredFamilies(freshGraphDeclaration, nodes);
     }
     List<AffectedUnit> actual = binding.affectedUnits(Owner.WORLD_MANAGEMENT);

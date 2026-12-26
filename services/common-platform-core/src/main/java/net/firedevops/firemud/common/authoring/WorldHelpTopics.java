@@ -7,7 +7,6 @@ import java.util.Map;
 import java.util.TreeMap;
 import net.firedevops.firemud.common.authoring.WorldContent.Topic;
 import net.firedevops.firemud.common.gamedesign.CommandSource;
-import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import tools.jackson.databind.ObjectMapper;
 
@@ -34,10 +33,16 @@ public final class WorldHelpTopics {
     digest = CommandSource.sha256(canonicalBytes);
   }
 
-  /** A commit that authors no world content has no topics. */
-  public static WorldHelpTopics of(DraftCommitBinding commit) {
-    return new WorldHelpTopics(
-        TemplateConfigSourceValues.content(commit).map(WorldContent::topics).orElseGet(Map::of));
+  public static WorldHelpTopics of(WorldContent source) {
+    return new WorldHelpTopics(source.topics());
+  }
+
+  public static WorldHelpTopics empty() {
+    return new WorldHelpTopics(Map.of());
+  }
+
+  public static String digestOf(DraftCommitBinding commit) {
+    return commit.world().map(WorldManifest::topicsDigest).orElseGet(() -> empty().digest());
   }
 
   public static WorldHelpTopics fromStored(byte[] stored) {

@@ -10,7 +10,6 @@ import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Publish
 import net.firedevops.firemud.common.authoring.DraftBaseReference;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityClient;
-import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 import net.firedevops.firemud.gamedesign.draft.DevReviewedDraftProposal;
 import net.firedevops.firemud.gamedesign.draft.DraftCommitCoordinatorRepository;
 import net.firedevops.firemud.gamedesign.draft.GameDesignDraftTerminalOutcome;
@@ -23,6 +22,9 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartResponse;
 
 /**
  * Proposes, commits and publishes one playable-dev World from its content file. Game Design is the
@@ -69,6 +71,18 @@ final class DevReviewedDraftService {
     write.setTimeout(15);
   }
 
+  StageWorldPartResponse stage(
+      StageWorldPartRequest wire) {
+    outsideSql();
+    var binding = DevReviewedDraftGrpcCodec.stagedBinding(wire);
+    if (binding.world().orElseThrow().topicsDigest().equals(wire.getDigest())) {
+      write.executeWithoutResult(ignored -> coordinator.stageTopics(binding,wire.getCanonicalPart().toByteArray()));
+    } else {
+      commits.stage(wire,binding);
+    }
+    return DevReviewedDraftGrpcCodec.receipt(binding,wire.getDigest());
+  }
+
   /** Locks and reads the exact current Draft; retains nothing. */
   DraftCommitBinding propose(ProposalRequest request) {
     outsideSql();
@@ -90,13 +104,14 @@ final class DevReviewedDraftService {
       // A claimed proposal was checked when it was first retained; never re-resolve its base.
       if (reviewedBases.read(binding).isPresent()) return;
       var content =
-          TemplateConfigSourceValues.content(binding)
+          binding.world()
               .orElseThrow(() -> new IllegalArgumentException("Authored world content required"));
       var proposal = new ProposalRequest(request.operationId(), request.initial(), content);
       var base = currentBase(proposal);
       if (!propose(proposal, base).equals(binding)) {
         throw new IllegalArgumentException("Commit differs from the exact reviewed proposal");
       }
+      coordinator.readTopics(binding);
       sources.claimReviewed(binding, base);
     });
     commits.commit(request.original(), creatorCredential);

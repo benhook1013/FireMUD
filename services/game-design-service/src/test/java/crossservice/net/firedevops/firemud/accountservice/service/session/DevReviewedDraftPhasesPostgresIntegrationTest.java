@@ -59,7 +59,6 @@ import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalClient;
-import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
@@ -175,6 +174,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
 
   @TempDir Path temporary;
   private final List<AutoCloseable> resources = new ArrayList<>();
+  private final AtomicInteger losePart = new AtomicInteger();
   private final AtomicBoolean loseReply = new AtomicBoolean();
   private final AtomicReference<Runnable> beforePhase = new AtomicReference<>(() -> {});
   private GenuineWorldSourceProofPki pki;
@@ -513,6 +513,55 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     assertCommitted(reviewed);
   }
 
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(ints={100,500,2000})
+  void aLargeRegionalWorldCommitsAndPublishesAcrossThePrivateListeners(int rooms) throws Exception {
+    deliverSource();
+    var content = WorldContentFixture.regional(rooms);
+    var operation = UUID.randomUUID();
+    var reviewed = phase.prepare(initial,operation,content);
+    assertThat(reviewed.world()).contains(content.manifest());
+    try (var sample = new WorldContentFixture.Sample("rpc-commit",content)) {
+      assertThat(phase.commit(creator,initial,operation,content,reviewed.digest()).outcome()).isEqualTo(Outcome.COMMITTED);
+    }
+    try (var sample = new WorldContentFixture.Sample("rpc-publish",content)) {
+      assertThat(phase.publish(creator,initial,operation,UUID.randomUUID()).outcome()).isEqualTo(PublishOutcome.PUBLISHED);
+    }
+    assertPublished();
+    assertThat(world.count("room")).isEqualTo(rooms);
+    assertThat(world.count("world_draft_part")).isEqualTo(content.manifest().parts().size());
+  }
+
+  @Test
+  void losingTheMiddlePartReplyAndRestartingWorldDoesNotPublishAPrefix() throws Exception {
+    deliverSource();
+    var content = WorldContentFixture.regional(100);
+    var operation = UUID.randomUUID();
+    var reviewed = phase.prepare(initial, operation, content);
+    int half = content.manifest().parts().size()/2;
+    losePart.set(1+half); // HELP goes to Game Design first.
+    assertThat(phase.commit(creator,initial,operation,content,reviewed.digest()).outcome())
+        .isEqualTo(Outcome.UNRESOLVED);
+    var held = retained(operation);
+    assertThat(world.count("world_draft_part")).isEqualTo(half);
+    assertThat(world.count("world_draft_graph_application")).isZero();
+    assertThat(gameDesign.count("game_design_draft_commit")).isZero();
+    assertThat(world.count("room")).isZero();
+    worldServer.shutdownNow().awaitTermination(10,TimeUnit.SECONDS);
+    worldServer = start(worldListener());
+    var result = phase.commit(creator, initial, operation, content, reviewed.digest());
+    for (int retry = 0; retry < 30 && result.outcome() == Outcome.UNRESOLVED; retry++) {
+      TimeUnit.MILLISECONDS.sleep(500);
+      result = phase.commit(creator, initial, operation, content, reviewed.digest());
+    }
+    assertThat(result.outcome()).isEqualTo(Outcome.COMMITTED);
+    assertThat(retained(operation).canonicalBytes()).isEqualTo(held.canonicalBytes());
+    assertThat(world.count("world_draft_part")).isEqualTo(content.manifest().parts().size());
+    assertThat(world.count("world_draft_graph_application")).isEqualTo(1);
+    assertThat(world.count("room")).isEqualTo(100);
+    assertThat(gameDesign.count("game_design_draft_commit")).isEqualTo(1);
+  }
+
   @Test
   void anUnavailableWorldLeavesTheSameOperationToFinishLater() throws Exception {
     deliverSource();
@@ -628,8 +677,8 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     var selected =
         net.firedevops.firemud.gamedesign.draft.IsolatedPublicationOwnerSetup.selectedCommit(
             gameDesign.dsl(), selection.selectedCommit());
-    assertThat(TemplateConfigSourceValues.content(selected)).contains(content);
-    assertThat(selection.helpTopicsDigest()).isEqualTo(WorldHelpTopics.of(selected).digest());
+    assertThat(selected.world()).contains(content.manifest());
+    assertThat(selection.helpTopicsDigest()).isEqualTo(WorldHelpTopics.of(content).digest());
   }
 
   private void commit(UUID operation) {
@@ -894,11 +943,13 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
       public <Q, R> ClientCall<Q, R> interceptCall(
           MethodDescriptor<Q, R> method, CallOptions options, Channel next) {
         var call = next.newCall(method, options);
-        if (!DevReviewedDraftPhaseServiceGrpc.SERVICE_NAME.equals(method.getServiceName())) {
-          return call;
+        if ("StageWorldPart".equals(method.getBareMethodName())) {
+          if (losePart.get()<=0 || losePart.decrementAndGet()!=0) return call;
+        } else {
+          if (!DevReviewedDraftPhaseServiceGrpc.SERVICE_NAME.equals(method.getServiceName())) return call;
+          beforePhase.getAndSet(() -> {}).run();
+          if (!loseReply.compareAndSet(true, false)) return call;
         }
-        beforePhase.getAndSet(() -> {}).run();
-        if (!loseReply.compareAndSet(true, false)) return call;
         return new ForwardingClientCall.SimpleForwardingClientCall<>(call) {
           @Override
           public void start(Listener<R> listener, Metadata headers) {

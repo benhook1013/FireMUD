@@ -1,10 +1,8 @@
 package net.firedevops.firemud.gamedesign.draft;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -21,6 +19,7 @@ import net.firedevops.firemud.common.publication.RealmEntryPolicy;
 import net.firedevops.firemud.gamedesign.publication.RealmPolicySource;
 import net.firedevops.firemud.gamedesign.publication.TemplateConfigSource;
 import tools.jackson.databind.ObjectMapper;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 
 /**
  * The complete first proposal for the playable-dev World: the rooms of its content file, one public
@@ -87,7 +86,7 @@ public final class DevReviewedDraftProposal {
         commitId,
         reviewedBase.reference().canonicalValue(),
         revisions,
-        affected);
+        affected,request.content());
   }
 
   private static String realmPolicy(ProposalRequest request) {
@@ -120,10 +119,7 @@ public final class DevReviewedDraftProposal {
                 RealmEntryPolicy.EntryPolicy.PRESEEDED_ONLY.name())));
   }
 
-  /**
-   * Launch must name a template. This one keeps the authored content itself, so the published
-   * version still knows each place's key and its HELP topics.
-   */
+  /** The template carries wiring. The commit names its world and HELP by digest. */
   private static String gameTemplate(ProposalRequest request) {
     return TemplateConfigSource.createPayload(
         TEMPLATE_NAME,
@@ -143,9 +139,7 @@ public final class DevReviewedDraftProposal {
                     "automation",
                     Map.of("scripts", List.of(), "scriptPatch", Map.of("presence", "ABSENT")),
                     "supportedSettings",
-                    List.of(),
-                    "content",
-                    JSON.readTree(request.content().canonicalJson())))));
+                    List.of()))));
   }
 
   private static RevisionPayload gameDesign(
@@ -178,19 +172,9 @@ public final class DevReviewedDraftProposal {
   }
 
   private static UUID id(ProposalRequest request, String label) {
-    return derivedId(
+    return WorldManifest.derivedId(
         IDENTITY_SCHEMA, label, request.commitOperationId().toString(), request.initial().digest());
   }
 
-  /** A version 8 UUID that depends on nothing but these parts. */
-  static UUID derivedId(String... parts) {
-    byte[] identity = String.join("\n", parts).getBytes(StandardCharsets.US_ASCII);
-    var hash =
-        ByteBuffer.wrap(
-            HexFormat.of()
-                .parseHex(DevOperatorAction.sha256(identity).substring("sha256:".length())));
-    return new UUID(
-        (hash.getLong() & 0xffffffffffff0fffL) | 0x8000L,
-        (hash.getLong() & 0x3fffffffffffffffL) | 0x8000000000000000L);
-  }
+
 }

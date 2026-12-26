@@ -30,7 +30,8 @@ public record WorldDraftGraphApplication(
                           Collectors.counting()));
           for (var family : declaration.familyCounts()) {
             String name = family.family().name().replace("WORLD_DESIGN_AGGREGATE_TYPE_", "");
-            if (actualCounts.getOrDefault(name, 0L) != family.count()) {
+            long count = plan.binding().world().map(world -> (long)world.count(name)).orElseGet(() -> actualCounts.getOrDefault(name,0L));
+            if (count != family.count()) {
               throw new IllegalArgumentException(
                   "Account-bound application differs from its complete family declaration");
             }

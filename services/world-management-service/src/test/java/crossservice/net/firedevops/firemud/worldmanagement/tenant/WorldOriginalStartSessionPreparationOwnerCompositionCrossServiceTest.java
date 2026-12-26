@@ -111,9 +111,9 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
 import net.firedevops.firemud.common.authoring.WorldContent;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.entity.CanonicalPlayerCreatedRuntimeReferenceEvidence;
-import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateEvidence;
@@ -281,6 +281,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 
 /**
  * Current-default owner composition with actual Account StartSession
@@ -5063,20 +5064,48 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var topology = new WorldDraftTopologyCommitRepository(world.dsl(), fence, JSON);
     var applications = new WorldDraftGraphApplicationRepository(world.dsl(), fence, JSON);
     var plan = topologyPlan(owner, further);
-    // The earlier Draft/publication issuer is controlled, not this proof's Account StartSession
-    // authority. World graph application, qualified first freeze, terminal, and selector readback
-    // below use their actual current owners.
+    // Controlled issuer, real part storage, owner CAS, selector and publication.
     var application = application(plan, publicationActorId);
-    var applied =
-        new WorldDraftGraphApplicationService(
+    var service = new WorldDraftGraphApplicationService(
                 applications,
                 world.manager(),
-                operation -> new WorldDraftGraphApplicationService.CommitOrderProof(operation))
-            .apply(application);
+                operation -> new WorldDraftGraphApplicationService.CommitOrderProof(operation));
+    if (further.isPresent() && further.orElseThrow().rooms().size()==100) {
+      var content = further.orElseThrow();
+      var binding = plan.binding();
+      var first = content.manifest().parts().getFirst();
+      WorldManifest.split(content,(ref,bytes) -> {
+        if (!ref.equals(first)) return;
+        assertThatThrownBy(() -> service.stage(binding,content.manifest().sourceDigest(),bytes))
+            .hasMessage("Unlisted zone part");
+        service.stage(binding,ref.digest(),bytes);
+        bytes[0] ^= 1;
+        assertThatThrownBy(() -> service.stage(binding,ref.digest(),bytes))
+            .hasMessageContaining("part digest or size differs").hasNoCause();
+      });
+      assertThatThrownBy(() -> service.apply(application)).hasStackTraceContaining("Incomplete world part set");
+      assertThat(service.readCommitted(application)).isEmpty();
+      assertThat(topology.readCommitted(plan)).isEmpty();
+      assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("room"))).isZero();
+    }
+    WorldDraftGraphAppliedResult applied;
+    try (var sample = further.map(value -> new WorldContentFixture.Sample("commit",value)).orElse(null)) {
+      further.ifPresent(value -> WorldManifest.split(value,
+          (part,bytes) -> service.stage(plan.binding(),part.digest(),bytes)));
+      applied = service.apply(application);
+    }
     assertThat(applications.readCommitted(application).orElseThrow().canonicalBytes())
         .containsExactly(applied.canonicalBytes());
     assertThat(topology.readCommitted(plan).orElseThrow().graphBytes())
         .containsExactly(applied.graphBytes());
+    if (further.isPresent() && further.orElseThrow().rooms().size()==100) {
+      var closure = plan.graph().freshGraphDeclaration().orElseThrow().inboundSourceClosure().orElseThrow();
+      long localTenant = intake.localTenantKey();
+      long localVersion = version.localVersionKey();
+      assertThat(WorldDraftPartDigest.compute(world.dsl(),localTenant,localVersion,closure))
+          .isEqualTo(digestService(world.dsl()).getSelectedDraftDesignDigest(Long.toString(localTenant),Long.toString(localVersion),closure));
+    }
+    try (var sample = further.map(value -> new WorldContentFixture.Sample("publish",value)).orElse(null)) {
     String publicationId = "controlled-publication-" + UUID.randomUUID();
     var selected = selection(plan.binding(), applied.canonicalBytes(), publicationId);
     var originalPublicationBinding =
@@ -5252,7 +5281,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 .canonicalBytes())
         .containsExactly(publicationAccountBinding.canonicalBytes());
     commitControlledPublicationTerminal(world, publishedSet);
+
     return new PublishedWorld(source, intake, version, captured, publishedSet);
+    }
   }
 
   private static WorldCanonicalInstancePreparation.Input preparationInputs(
@@ -5434,30 +5465,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   }
 
   /** The template revision that Game Design writes for a world made from a content file. */
-  private static String gameTemplate(UUID canonicalVersionId, WorldContent content) {
-    return TemplateConfigSourceValues.createPayload(
-        "World content",
-        new TemplateConfigSourceValues.Config(
-            JSON.writeValueAsString(
-                Map.of(
-                    "schemaVersion",
-                    1,
-                    "baseVersionId",
-                    canonicalVersionId.toString(),
-                    "world",
-                    Map.of("regions", List.of(), "rooms", List.of()),
-                    "entity",
-                    Map.of("items", List.of(), "npcs", List.of()),
-                    "gameLogic",
-                    Map.of("inputs", List.of()),
-                    "automation",
-                    Map.of("scripts", List.of(), "scriptPatch", Map.of("presence", "ABSENT")),
-                    "supportedSettings",
-                    List.of(),
-                    "content",
-                    JSON.readTree(content.canonicalJson())))));
-  }
-
   private static AuthoredDraftPublishSelectionBinding selection(
       DraftCommitBinding draft, byte[] appliedBytes, String publicationId) throws Exception {
     var epochs =
@@ -6128,11 +6135,24 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   private static WorldDraftTopologyCommitPlan topologyPlan(
       OwnerFixture owner, Optional<WorldContent> further) throws Exception {
     UUID commitId = UUID.randomUUID();
+    var source = owner.source();
+    var target = new DraftCommitBinding.TargetProof(
+                source.canonicalTenantId(),
+                owner.version().canonicalVersionId(),
+                owner.version().gameDesignVersionId(),
+                source.sourceGameTenantKey(),
+                source.sourceGameRowId(),
+                source.sourceGameTenantKey(),
+                source.provenanceKind());
+    List<WorldDesignMutationRevision> mutations;
+    if (further.isPresent()) {
+      mutations = further.orElseThrow().manifest().regionHeaders(target,commitId,index -> UUID.randomUUID(),source.worldDisplayName());
+    } else {
     UUID regionId = UUID.randomUUID();
     UUID zoneId = UUID.randomUUID();
     UUID firstRoomId = UUID.randomUUID();
     UUID secondRoomId = UUID.randomUUID();
-    var mutations = new ArrayList<WorldDesignMutationRevision>();
+    mutations = new ArrayList<>();
     mutations.add(
         mutation(
                 commitId,
@@ -6175,31 +6195,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                     .setZoneId(zoneId.toString()))
             .build());
     mutations.add(exit(commitId, regionId, firstRoomId, secondRoomId, "EAST"));
-    if (further.isPresent()) {
-      var rooms = further.get().rooms();
-      var ids = new LinkedHashMap<String, UUID>();
-      rooms.keySet().forEach(key -> ids.put(key, UUID.randomUUID()));
-      rooms.forEach((key, room) ->
-          mutations.add(
-              mutation(
-                      commitId,
-                      ids.get(key),
-                      regionId,
-                      WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM)
-                  .setRoom(
-                      RoomDesignMutation.newBuilder()
-                          .setName(room.name())
-                          .setDescription(room.description())
-                          .setZoneId(zoneId.toString()))
-                  .build()));
-      rooms.forEach((key, room) ->
-          room.exits()
-              .forEach((direction, to) ->
-                  mutations.add(
-                      exit(commitId, regionId, ids.get(key), ids.get(to), direction.name()))));
-      var entrance = ids.get(further.get().start());
-      mutations.add(exit(commitId, regionId, secondRoomId, entrance, "NORTH"));
-    }
     // This original preparation proof declares zero generation and spawn intent.
     // Nonempty published intent remains refused by the canonical production owner.
 
@@ -6212,6 +6207,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     mutations.set(
         0, mutations.getFirst().toBuilder().setFreshGraphDeclaration(declaration).build());
 
+    }
     List<DraftCommitBinding.RevisionPayload> revisions = new ArrayList<>();
     List<AffectedUnit> affected = new ArrayList<>();
     UUID canonicalVersionId = owner.version().canonicalVersionId();
@@ -6220,10 +6216,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             "0",
             UUID.randomUUID(),
             Owner.GAME_DESIGN_CONTROL_PLANE,
-            // Game Design's own revision holds the whole content once more.
-            further
-                .map(content -> gameTemplate(canonicalVersionId, content))
-                .orElse("{\"revisionKind\":\"GAMEPLAY_RULE\"}")));
+            "{\"revisionKind\":\"GAMEPLAY_RULE\"}"));
     affected.add(
         new AffectedUnit(
             Owner.GAME_DESIGN_CONTROL_PLANE,
@@ -6256,25 +6249,11 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               family,
               mutation.getAggregateId(),
               "REGION_SUBTREE",
-              regionId.toString(),
+              mutation.getScopeId(),
               "0"));
     }
-    var source = owner.source();
-    var binding =
-        DraftCommitBinding.create(
-            new DraftCommitBinding.TargetProof(
-                source.canonicalTenantId(),
-                owner.version().canonicalVersionId(),
-                owner.version().gameDesignVersionId(),
-                source.sourceGameTenantKey(),
-                source.sourceGameRowId(),
-                source.sourceGameTenantKey(),
-                source.provenanceKind()),
-            UUID.randomUUID(),
-            commitId,
-            "controlled-base-commit",
-            revisions,
-            affected);
+    var binding = DraftCommitBinding.create(target, UUID.randomUUID(), commitId, "controlled-base-commit",
+        revisions,affected,further.map(WorldContent::manifest).orElse(null));
     OwnerBinding ownerBinding =
         new OwnerBinding(
             NAMESPACE,

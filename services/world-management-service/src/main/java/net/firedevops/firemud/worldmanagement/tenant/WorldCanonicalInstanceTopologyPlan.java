@@ -300,6 +300,14 @@ public final class WorldCanonicalInstanceTopologyPlan {
     return source.graph().versionId();
   }
 
+  int count(Family family) {
+    return source.graph().count(family);
+  }
+
+  boolean hasStartRoom(UUID id) {
+    return source.graph().hasStartRoom(id);
+  }
+
   public List<Entry> entries() {
     return entries;
   }

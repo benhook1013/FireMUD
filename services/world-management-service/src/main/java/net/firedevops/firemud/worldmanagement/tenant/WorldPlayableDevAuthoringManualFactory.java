@@ -46,6 +46,8 @@ import net.firedevops.firemud.worldmanagement.v1.ReadWorldPublishedStartLocation
 import org.jooq.DSLContext;
 import org.springframework.transaction.PlatformTransactionManager;
 import tools.jackson.databind.ObjectMapper;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
 
 /**
  * Explicit ordinary-dev authoring owner assembly. No component discovery, caller-created authority,
@@ -237,9 +239,12 @@ public final class WorldPlayableDevAuthoringManualFactory {
             draftGraph,
             Set.of(GAME_DESIGN),
             raw ->
-                raw instanceof ApplyOriginalDraftGraphRequest r
-                    && target.matches(
-                        WorldOriginalDraftGraphApplyGrpcCodec.fromRequest(r).accountBinding())),
+                switch (raw) {
+                  case ApplyOriginalDraftGraphRequest r -> target.matches(WorldOriginalDraftGraphApplyGrpcCodec.fromRequest(r).accountBinding());
+                  case StageWorldPartRequest part ->
+                    target.matches(DevReviewedDraftGrpcCodec.stagedBinding(part).target());
+                  default -> false;
+                }),
         scoped(
             draftTerminal,
             Set.of(ACCOUNT),

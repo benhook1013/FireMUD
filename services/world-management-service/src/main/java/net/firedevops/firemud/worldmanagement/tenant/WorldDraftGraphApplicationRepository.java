@@ -37,6 +37,10 @@ public class WorldDraftGraphApplicationRepository {
     startLocations = new WorldDraftStartLocationReceiptRepository(dsl);
   }
 
+  void stage(DraftCommitBinding binding,String digest,byte[] bytes) {
+    new WorldDraftParts(dsl).stage(binding,digest,bytes);
+  }
+
   public Optional<WorldDraftGraphAppliedResult> readCommitted(
       WorldDraftGraphApplication application) {
     requireCommittedRead();

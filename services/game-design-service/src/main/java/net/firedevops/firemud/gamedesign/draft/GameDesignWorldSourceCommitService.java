@@ -22,6 +22,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
 
 /**
  * Unregistered exact GD+World source composition. Unknown or denied authority/application retains
@@ -64,6 +65,11 @@ public final class GameDesignWorldSourceCommitService {
     read.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     read.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     read.setReadOnly(true);
+  }
+
+  public void stage(StageWorldPartRequest wire, DraftCommitBinding binding) {
+    outsideSql();
+    world.stage(wire,binding);
   }
 
   /** Independent read-only terminal; never acquires original authority or dispatches owner work. */

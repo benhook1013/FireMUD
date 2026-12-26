@@ -1319,22 +1319,8 @@ def example_world():
 
 
 def prepared_draft(content):
-    """The Draft as Game Design answers it: payloads are JSON text inside JSON."""
-    rows = [("region", "region", {"region": {"name": "The world"}, "freshGraphDeclaration": {
-        "startLocation": {"roomTemplateId": "room " + content["start"]}}})]
-    rows += [("zone", key, {"zone": {"name": name}}) for key, name in content["zones"].items()]
-    for key, room in content["rooms"].items():
-        rows.append(("room", key, {"room": {
-            "zoneId": "zone " + room["zone"], "name": room["name"], "description": room["description"]}}))
-        rows += [("exit", f"{key} {direction}", {"roomExit": {
-            "fromRoomId": "room " + key, "toRoomId": "room " + target, "direction": direction.upper()}})
-            for direction, target in room["exits"].items()]
-    template = {"config": json.dumps({"supportedSettings": [], "content": {
-        **content, "rooms": {key: {**room, "description": "{ not JSON"} for key, room in content["rooms"].items()}}})}
-    return wire.canonical({"revisions": [{"owner": "GAME_DESIGN_CONTROL_PLANE", "payload": json.dumps(template)}, *(
-        {"owner": "WORLD_MANAGEMENT", "payload": json.dumps({
-            "aggregateType": kind, "aggregateId": f"{kind} {key}", "logicalRevisionId": A, **row})}
-        for kind, key, row in rows)]})
+    return wire.canonical({"world": {"sourceDigest": world_content.source_digest(content)}})
+
 
 TERMS = {
     "operatorLegalIdentity": "Example Person", "operatorIdentityVersion": 1, "publicationEvidenceReference": "file 1",
@@ -1844,7 +1830,7 @@ class InstallRefusalTest(unittest.TestCase):
         for written, refusal in (
             (b"\xff", "not UTF-8 JSON"), (b"Secret Attic", "not UTF-8 JSON"), (b"[]", "not a built world"),
             (json.dumps(broken).encode(), "can't be read"), (json.dumps(alone).encode(), "walking proof"),
-            (b" " * (1024 * 1024 + 1), "larger than 1 MiB"),
+            (b" " * (2 * 1024 * 1024 + 1), "larger than 2 MiB"),
         ):
             source.write_bytes(written)
             with self.assertRaisesRegex(RuntimeError, refusal) as refused:

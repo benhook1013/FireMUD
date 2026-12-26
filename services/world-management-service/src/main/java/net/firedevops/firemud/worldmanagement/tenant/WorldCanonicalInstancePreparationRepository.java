@@ -785,10 +785,10 @@ public final class WorldCanonicalInstancePreparationRepository {
     int zones = required(row, "zone_count", Integer.class);
     int rooms = required(row, "room_count", Integer.class);
     int exits = required(row, "exit_count", Integer.class);
-    if (regions != input.topologyPlan().regions().size()
-        || zones != input.topologyPlan().zones().size()
-        || rooms != input.topologyPlan().rooms().size()
-        || exits != input.topologyPlan().roomExits().size()) {
+    if (regions != input.topologyPlan().count(WorldCanonicalAuthoredGraph.Family.REGION)
+        || zones != input.topologyPlan().count(WorldCanonicalAuthoredGraph.Family.ZONE)
+        || rooms != input.topologyPlan().count(WorldCanonicalAuthoredGraph.Family.ROOM)
+        || exits != input.topologyPlan().count(WorldCanonicalAuthoredGraph.Family.ROOM_EXIT)) {
       throw new InvalidPreparationEvidenceException(
           "Canonical World preparation readback omitted or added a selected topology family row");
     }
@@ -1221,11 +1221,11 @@ public final class WorldCanonicalInstancePreparationRepository {
                     "publicationFence", freeze.publicationFence().toString(),
                     "publicationRequestDigest", freeze.requestDigest(),
                     "appliedCommitId", freeze.appliedCommitId(),
-                    "planDigest", planDigest(topology.entries()),
-                    "regionCount", topology.regions().size(),
-                    "zoneCount", topology.zones().size(),
-                    "roomCount", topology.rooms().size(),
-                    "exitCount", topology.roomExits().size(),
+                    "planDigest", topologySource.plan().binding().world().isPresent() ? topologySource.plan().binding().digest() : planDigest(topology.entries()),
+                    "regionCount", topology.count(WorldCanonicalAuthoredGraph.Family.REGION),
+                    "zoneCount", topology.count(WorldCanonicalAuthoredGraph.Family.ZONE),
+                    "roomCount", topology.count(WorldCanonicalAuthoredGraph.Family.ROOM),
+                    "exitCount", topology.count(WorldCanonicalAuthoredGraph.Family.ROOM_EXIT),
                     "generationRuleCount", topology.generationRules().size(),
                     "spawnBindingCount", topology.spawnBindings().size()));
     var selector = launch.evidence().releaseAttestation().worldStartLocationEvidence();

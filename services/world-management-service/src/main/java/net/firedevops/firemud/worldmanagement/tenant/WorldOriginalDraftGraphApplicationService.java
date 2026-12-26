@@ -106,6 +106,10 @@ public final class WorldOriginalDraftGraphApplicationService {
     return graphApplications.apply(new WorldDraftGraphApplication(operation, plan));
   }
 
+  void stage(DraftCommitBinding binding,String digest,byte[] bytes) {
+    graphApplications.stage(binding,digest,bytes);
+  }
+
   private static void requireSupportedOwnerVectors(
       DraftAuthorizationFenceBinding accountBinding, DraftCommitBinding binding) {
     if (!DRAFT_OWNERS.equals(binding.requiredOwners())

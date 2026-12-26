@@ -2,12 +2,15 @@ syntax = "proto3";
 
 package gamedesign.v1;
 
+import "world-management/v1/world_original_draft_graph_apply_service.proto";
+
 option java_package = "net.firedevops.firemud.gamedesign.v1";
 option java_multiple_files = true;
 
 // Explicit private playable-dev Account-only receiver that proposes one world from its content file.
-// Read-only: no claim, reservation, creator credential or owner mutation.
+// Preparing is read-only. Staging binds immutable content only and grants no authority.
 service DevReviewedDraftProposalService {
+  rpc StageWorldPart(world_management.v1.StageWorldPartRequest) returns (world_management.v1.StageWorldPartResponse);
   rpc PrepareReviewedDraft(DevReviewedDraftProposalRequest)
       returns (DevReviewedDraftProposalResponse);
 }
@@ -25,7 +28,8 @@ message DevReviewedDraftProposalRequest {
   int32 schema_version = 1;
   string commit_operation_id = 2;
   bytes canonical_initial_receipt = 3;
-  string canonical_world_content = 4;
+  reserved 4;
+  string canonical_world_manifest = 5;
 }
 message DevReviewedDraftProposalResponse {
   int32 schema_version = 1;

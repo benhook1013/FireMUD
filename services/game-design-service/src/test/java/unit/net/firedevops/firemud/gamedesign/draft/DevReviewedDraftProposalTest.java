@@ -10,7 +10,6 @@ import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
 import net.firedevops.firemud.common.authoring.DraftBaseReference;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
-import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 import net.firedevops.firemud.common.testing.DevInitialDraftReceiptFixture;
 import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.gamedesign.publication.TemplateConfigSource;
@@ -18,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import tools.jackson.databind.ObjectMapper;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 
 class DevReviewedDraftProposalTest {
   @Test
@@ -46,11 +46,6 @@ class DevReviewedDraftProposalTest {
             Owner.GAME_DESIGN_CONTROL_PLANE,
             Owner.GAME_DESIGN_CONTROL_PLANE,
             Owner.GAME_DESIGN_CONTROL_PLANE,
-            Owner.WORLD_MANAGEMENT,
-            Owner.WORLD_MANAGEMENT,
-            Owner.WORLD_MANAGEMENT,
-            Owner.WORLD_MANAGEMENT,
-            Owner.WORLD_MANAGEMENT,
             Owner.WORLD_MANAGEMENT);
     assertThat(proposal.revisions())
         .extracting(revision -> revision.revisionId())
@@ -62,7 +57,7 @@ class DevReviewedDraftProposalTest {
           assertThat(template.operation()).isEqualTo(TemplateConfigSource.OperationKind.CREATE);
           template.config().requireAvailableOwnerReads();
         });
-    assertThat(TemplateConfigSourceValues.content(proposal)).contains(content);
+    assertThat(proposal.world()).contains(content.manifest());
     var policy =
         new ObjectMapper().readTree(proposal.revisions().getFirst().payload()).get("policy");
     assertThat(policy.get("worldSlug").asString()).isEqualTo(initial.source().worldSlug());
@@ -70,7 +65,25 @@ class DevReviewedDraftProposalTest {
     assertThat(policy.get("stateScope").asString()).isEqualTo("SHARED");
   }
 
-  /** Owners store, seal and send the proposal whole, so every accepted world must fit. */
+  @Test
+  void aFullWorldTravelsOnlyByPartAndTheHeaderBindsThemAll() {
+    var initial = DevInitialDraftReceiptFixture.create();
+    var content = WorldContentFixture.regional(2000);
+    var request = new ProposalRequest(UUID.randomUUID(),initial,content);
+    var proposal = DevReviewedDraftProposal.build(request,base(initial));
+    assertThat(proposal.canonicalJson()).doesNotContain("Meadows","r-1999");
+    assertThat(proposal.affectedUnits(Owner.WORLD_MANAGEMENT)).hasSize(6);
+    var response = DevReviewedDraftGrpcCodec.toResponse(request,proposal);
+    assertThat(DevReviewedDraftGrpcCodec.fromResponse(request,response)).isEqualTo(proposal);
+    WorldManifest.split(content,(part,bytes) -> {
+      var wire = DevReviewedDraftGrpcCodec.stage(proposal,part.digest(),bytes);
+      assertThat(wire.getSerializedSize()).isLessThanOrEqualTo(DevReviewedDraftGrpcCodec.MAX_PART_WIRE_BYTES);
+      assertThat(DevReviewedDraftGrpcCodec.stagedBinding(wire)).isEqualTo(proposal);
+    });
+    System.out.printf("WORLD_HEADER reviewed=%d%n",proposal.canonicalBytes().length);
+  }
+
+  /** The header still fits independently of the room text. */
   @ParameterizedTest
   @CsvSource({"10,x", "3,x", "8,\\\"", "8,\\n", "8,\u00e9"})
   void theLargestAcceptedWorldFitsInOneProposal(int rooms, String text) {
@@ -81,7 +94,7 @@ class DevReviewedDraftProposalTest {
     var proposal = DevReviewedDraftProposal.build(request, base(initial));
 
     assertThat(proposal.canonicalBytes().length)
-        .isLessThanOrEqualTo(DevReviewedDraftGrpcCodec.MAX_BINDING_BYTES);
+        .isLessThanOrEqualTo(DevReviewedDraftGrpcCodec.MAX_REVIEW_BYTES);
     var response = DevReviewedDraftGrpcCodec.toResponse(request, proposal);
     assertThat(DevReviewedDraftGrpcCodec.fromResponse(request, response)).isEqualTo(proposal);
   }

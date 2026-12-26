@@ -28,6 +28,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
+import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
 
 /** Actual guarded six-family component storage; explicitly unwired, with private keys. */
 public class WorldDraftTopologyCommitRepository {
@@ -92,6 +93,14 @@ public class WorldDraftTopologyCommitRepository {
       throw new ConflictException("World frozen capture has no committed complete topology result");
     }
     return stored;
+  }
+
+  WorldDraftDesignDigestService.WorldDraftDesignDigest selectedDigest(
+      WorldDraftTopologyCommitPlan plan, WorldDraftDesignDigestService service,
+      long tenant, long version, WorldDraftTopologyInputGraph.InboundSourceClosureDeclaration closure) {
+    requireTransaction();
+    if (plan.binding().world().isPresent()) return WorldDraftPartDigest.compute(dsl,tenant,version,closure);
+    return service.getSelectedDraftDesignDigest(Long.toString(tenant),Long.toString(version),closure);
   }
 
   /** Validates historical bytes without consulting current content, epochs or owner phase. */
@@ -330,6 +339,7 @@ public class WorldDraftTopologyCommitRepository {
   }
 
   private byte[] readAndVerifyGraph(WorldDraftTopologyCommitPlan plan, long tenant, long version) {
+    var header = plan.binding().world();
     // Graph/2 and graph/3 retain their original fourteen mapping fields. Private fixture
     // metadata is checked separately through JSON so pre-fixture schemas remain readable.
     List<Record> mappings =
@@ -349,7 +359,7 @@ public class WorldDraftTopologyCommitRepository {
                     + "to_jsonb(m)->>'fixture_world_instance_id' AS fixture_world_instance_id,"
                     + "to_jsonb(m)->>'fixture_operation_id' AS fixture_operation_id "
                     + "FROM world_authored_topology_identity m "
-                    + "WHERE m.request_id=? ORDER BY m.revision_order::numeric",
+                    + "WHERE m.request_id=? " + (header.isPresent() ? "AND m.family='REGION' " : "") + "ORDER BY m.revision_order::numeric",
                 plan.binding().requestId())
             .fetch();
     if (mappings.size() != plan.graph().nodes().size()) {
@@ -363,7 +373,7 @@ public class WorldDraftTopologyCommitRepository {
             "ROOM_EXIT",
             "GENERATION_RULE",
             "WORLD_ENTITY_SPAWN_BINDING")) {
-      long expected = plan.graph().nodes().stream().filter(n -> family(n).equals(type)).count();
+      long expected = header.isPresent() ? header.orElseThrow().count(type) : plan.graph().nodes().stream().filter(n -> family(n).equals(type)).count();
       Long actual =
           dsl.resultQuery(
                   "SELECT count(*) FROM "
@@ -476,7 +486,13 @@ public class WorldDraftTopologyCommitRepository {
                 tenant,
                 version)
             .fetchOne(0, Long.class);
-    if (!Objects.equals(aggregateCount, (long) plan.graph().nodes().size())
+    long expectedEpochs = plan.graph().nodes().size();
+    if (header.isPresent()) {
+      var world = header.orElseThrow();
+      expectedEpochs += world.zones()+world.rooms()+world.exits();
+      new WorldDraftParts(dsl).verify(plan.binding(),tenant,version);
+    }
+    if (!Objects.equals(aggregateCount, expectedEpochs)
         || !Objects.equals(scopeCount, scopeCountExpected)) {
       throw new ConflictException("World topology has extra or missing exact epoch fences");
     }
@@ -510,6 +526,7 @@ public class WorldDraftTopologyCommitRepository {
         .freshGraphDeclaration()
         .flatMap(WorldDraftTopologyInputGraph.FreshGraphDeclaration::inboundSourceClosure)
         .ifPresent(closure -> graph.put("inboundSourceClosure", closure.content()));
+    if (header.isPresent()) graph.put("worldDigest",plan.binding().digest());
     graph.put("rows", rows);
     return STABLE_JSON.writeValueAsBytes(graph);
   }

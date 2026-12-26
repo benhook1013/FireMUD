@@ -60,6 +60,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.ObjectMapper;
+import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
 
 /**
  * Actual current-frontier PostgreSQL component mutation and retained readback, all triggers
@@ -164,7 +165,7 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     for (String frontier :
         List.of(
             "1070.10", "1071", "1072", "1073", "1074", "1076", "1077", "1078", "1079", "1080",
-            "1081", "1082")) {
+            "1081", "1082", "1083")) {
       migration(isolated, schema, frontier).migrate();
       assertThat(
               one(context, "SELECT world_runtime_family_catalog_installed()").get(0, Boolean.class))
@@ -612,7 +613,7 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     // or replacement graph can qualify a permission-unverified component update.
     var digests =
         org.mockito.Mockito.mock(
-            net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService.class);
+            WorldDraftDesignDigestService.class);
     var checkpoint =
         new WorldSelectedDraftPublicationCheckpointRepository(
             fence, applications, topology, digests);

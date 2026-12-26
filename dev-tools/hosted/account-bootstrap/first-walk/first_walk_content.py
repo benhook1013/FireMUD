@@ -14,7 +14,7 @@ from kind_native_backing import require, write_private
 
 EXAMPLE = Path(__file__).parent / "example-world.json"
 _COPY = "world-content.json"
-_FILE_BYTES = 1024 * 1024
+_FILE_BYTES = 2 * 1024 * 1024
 _PARTS = ("start", "zones", "rooms", "topics")
 
 # The walking proof's own way: from the starting room to a room beside it, and back.
@@ -37,7 +37,7 @@ def retain(folder, path):
     require(path or not copy.exists(), "Name the world to publish again with --world-content")
     path = Path(path or EXAMPLE).absolute()
     raw = _file(path)
-    require(len(raw) <= _FILE_BYTES, f"{path} is larger than 1 MiB")
+    require(len(raw) <= _FILE_BYTES, f"{path} is larger than 2 MiB")
     try:
         content = json.loads(raw.decode("utf-8"))
     except ValueError:
@@ -94,55 +94,22 @@ def topics(raw):
     return {key: topic["title"] for key, topic in json.loads(raw)["topics"].items()}
 
 
+def source_digest(content):
+    """Match WorldContent's canonical projection of the file (keys and directions are ASCII)."""
+    selected = {key: content[key] for key in _PARTS}
+    selected["rooms"] = {key: {field: room[field] for field in ("zone", "name", "description", "exits")}
+                         for key, room in content["rooms"].items()}
+    if content.get("regions"):
+        regions = {key: {"name": region["name"], "zones": sorted(region["zones"])}
+                   for key, region in content["regions"].items()}
+        if "region" in regions:
+            remaining = set(content["zones"]).difference(*(region["zones"] for region in regions.values()))
+            regions["region"]["zones"] = sorted([*regions["region"]["zones"], *remaining])
+        selected["regions"] = regions
+    return digest(json.dumps(selected, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
 def require_prepared(draft, raw):
-    """The owner's exact Draft must hold the rooms, ways, start and topics of this file, nothing else."""
-    content = json.loads(raw)
-    rows = list(_revisions(json.loads(draft)))
-    names = {part: {row["aggregateId"]: row[part]["name"] for row in rows if part in row} for part in ("zone", "room")}
-    wanted_rooms = content["rooms"].values()
-    found = {
-        "zones": sorted(names["zone"].values()),
-        "rooms": sorted((names["zone"][row["room"]["zoneId"]], row["room"]["name"], row["room"]["description"])
-                        for row in rows if "room" in row),
-        "exits": sorted((names["room"][row["roomExit"]["fromRoomId"]], row["roomExit"]["direction"],
-                         names["room"][row["roomExit"]["toRoomId"]]) for row in rows if "roomExit" in row),
-        "start": [names["room"][row["freshGraphDeclaration"]["startLocation"]["roomTemplateId"]]
-                  for row in rows if "freshGraphDeclaration" in row],
-        "topics": [value["topics"] for value in _authored(json.loads(draft))],
-        "other": [row for row in rows if not {"region", "zone", "room", "roomExit"} & row.keys()],
-    }
-    require(found == {
-        "zones": sorted(content["zones"].values()),
-        "rooms": sorted((content["zones"][room["zone"]], room["name"], room["description"]) for room in wanted_rooms),
-        "exits": sorted((room["name"], direction.upper(), content["rooms"][target]["name"])
-                        for room in wanted_rooms for direction, target in room["exits"].items()),
-        "start": [content["rooms"][content["start"]]["name"]],
-        "topics": [content["topics"]],
-        "other": [],
-    }, "The prepared Draft is not the world in your content file")
-
-
-def _nested(node):
-    """Every object in the Draft. Payloads are JSON text inside JSON."""
-    if isinstance(node, dict):
-        yield node
-        children = node.values()
-    elif isinstance(node, list):
-        children = node
-    elif isinstance(node, str) and node.startswith("{"):
-        try:
-            children = [json.loads(node)]
-        except ValueError:
-            return  # Text of the game that only looks like an object.
-    else:
-        return
-    for child in children:
-        yield from _nested(child)
-
-
-def _revisions(draft):
-    return (node for node in _nested(draft) if "aggregateType" in node and "logicalRevisionId" in node)
-
-
-def _authored(draft):
-    return (node["content"] for node in _nested(draft) if "supportedSettings" in node and "content" in node)
+    """Account compares the full part list. The operator checks the source fingerprint it covers."""
+    require(json.loads(draft).get("world", {}).get("sourceDigest") == source_digest(json.loads(raw)),
+            "The prepared Draft is not the world in your content file")

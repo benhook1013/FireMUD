@@ -6,13 +6,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
-import net.firedevops.firemud.common.authoring.WorldContent;
 import net.firedevops.firemud.common.automation.AutomationAuthoredSourceInventoryDeclaration;
 import net.firedevops.firemud.common.entity.EntityAuthoredSourceInventoryDeclaration;
 import net.firedevops.firemud.common.gamelogic.GameplayRuleManifest;
@@ -56,7 +54,6 @@ public final class TemplateConfigSourceValues {
                   "gameLogic",
                   "automation",
                   "supportedSettings"));
-      if (root.has("content")) parts.add("content");
       fields(root, parts.toArray(String[]::new));
       if (!root.path("schemaVersion").isInt() || root.path("schemaVersion").intValue() != 1)
         throw new IllegalArgumentException("Unsupported template config schemaVersion");
@@ -113,24 +110,11 @@ public final class TemplateConfigSourceValues {
       if (!array(root, "supportedSettings").isEmpty())
         throw new IllegalArgumentException(
             "No supported non-authoritative settings are registered");
-      if (root.has("content")
-          && !WorldContent.parse(TemplateConfigSourceJson.canonical(root.path("content")))
-              .canonicalJson()
-              .equals(TemplateConfigSourceJson.canonical(root.path("content"))))
-        throw new IllegalArgumentException("Canonical authored world content required");
       canonicalJson = TemplateConfigSourceJson.canonical(root);
     }
 
     public UUID baseVersionId() {
       return uuid(text(TemplateConfigSourceJson.tree(canonicalJson), "baseVersionId"));
-    }
-
-    /** The content file this version was authored from, when it was authored from one. */
-    public Optional<WorldContent> content() {
-      var content = TemplateConfigSourceJson.tree(canonicalJson).path("content");
-      return content.isMissingNode()
-          ? Optional.empty()
-          : Optional.of(WorldContent.parse(TemplateConfigSourceJson.canonical(content)));
     }
 
     public List<GameplayInput> gameplayInputs() {
@@ -406,14 +390,6 @@ public final class TemplateConfigSourceValues {
               operation != OperationKind.DELETE ? new Config(text(root, "configJson")) : null));
     }
     return List.copyOf(result);
-  }
-
-  /** The content file one Draft was authored from, when it was authored from one. */
-  public static Optional<WorldContent> content(DraftCommitBinding binding) {
-    return mutations(binding).stream()
-        .filter(mutation -> mutation.config() != null)
-        .flatMap(mutation -> mutation.config().content().stream())
-        .findFirst();
   }
 
   public static String upsertPayload(String templateId, Config config) {

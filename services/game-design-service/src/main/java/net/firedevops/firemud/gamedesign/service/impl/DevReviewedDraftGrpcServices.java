@@ -28,6 +28,8 @@ import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalResponse;
 import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartResponse;
 
 /** Account-only receivers for the reviewed proposal and its credential-bound commit and publish. */
 final class DevReviewedDraftGrpcServices {
@@ -51,6 +53,12 @@ final class DevReviewedDraftGrpcServices {
 
     private Proposal(DevReviewedDraftService owner) {
       this.owner = owner;
+    }
+
+    @Override
+    public void stageWorldPart(StageWorldPartRequest wire,
+        StreamObserver<StageWorldPartResponse> observer) {
+      respond(observer, () -> owner.stage(wire));
     }
 
     @Override

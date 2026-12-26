@@ -69,10 +69,7 @@ final class WorldSelectedDraftPublicationCheckpointRepository {
                 new ConflictException(
                     "World selected digest requires the exact original inbound source closure"));
     var digest =
-        digestService.getSelectedDraftDesignDigest(
-            Long.toString(owner.localTenantKey()),
-            Long.toString(owner.localVersionKey()),
-            inboundClosure);
+        topology.selectedDigest(selectedPlan,digestService,owner.localTenantKey(),owner.localVersionKey(),inboundClosure);
     if (!Long.toString(owner.localTenantKey()).equals(digest.tenantId())
         || !Long.toString(owner.localVersionKey()).equals(digest.scopeValue())
         || digest.digestSchemaVersion() != REQUIRED_DIGEST_SCHEMA_VERSION) {

@@ -134,6 +134,9 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.json.JsonMapper;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The ordinary launch owner over the real Game Session, World and Account owners, their SQL and
@@ -501,15 +504,33 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    * <p>The character is ordered through Account's real operator listener: the creator signs in, and
    * a separate account that has joined receives it.
    */
-  @Test
-  void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart() throws Exception {
+  @ParameterizedTest
+  @ValueSource(ints={100,500,2000})
+  void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart(int rooms) throws Exception {
+    var content = WorldContentFixture.regional(rooms);
     try (var launch =
         new Composition(
             temporary,
             new LossyChannels(),
             Duration.ofMinutes(5),
-            Optional.of(WorldContentFixture.largest(100, "words ")))) {
-      var launched = launch.owner().launch(launch.claim, launch.request);
+            Optional.of(content))) {
+      var binding = launch.published.captured().request().plan().binding();
+      assertThat(binding.world()).contains(content.manifest());
+      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part"))).isEqualTo(content.manifest().parts().size());
+      verifyRegionRead(launch.world,binding);
+      OrdinaryFirstWalkLaunchResult launched;
+      try (var sample = new WorldContentFixture.Sample("launch",content)) {
+        launched = launch.owner().launch(launch.claim, launch.request);
+      }
+      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("room_instance"))).isEqualTo(rooms);
+      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("room_instance_exit"))).isEqualTo(content.manifest().exits());
+      assertThat(launch.world.dsl().fetchSingle("""
+          SELECT count(*) FROM room_instance a JOIN room_instance_exit x ON x.from_room_instance_record_id=a.id
+          JOIN room_instance b ON x.to_room_instance_record_id=b.id
+          WHERE x.direction='EAST' AND a.zone_instance_id<>b.zone_instance_id AND
+          ((a.name=? AND b.name=? AND a.region_instance_id=b.region_instance_id)
+          OR (a.name=? AND b.name='Room 2' AND a.region_instance_id<>b.region_instance_id))
+          ""","Selected start","Selected destination","Selected destination").get(0,Integer.class)).isEqualTo(2);
       launch.assertCommitted(launched);
       launch.restartGameSession();
       launch.issuer.settleFirstWalkLaunch(launched);
@@ -532,14 +553,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
           assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
           assertThat(player.type("LOOK")).contains(SECOND_ROOM);
-          assertThat(tablesAsLargeAsTheWorld())
-              .containsExactly(
-                  "world_canonical_frozen_topology",
-                  "world_canonical_instance_preparation",
-                  "world_draft_graph_application",
-                  "world_draft_graph_terminal_identity",
-                  "world_draft_start_location_receipt",
-                  "world_topology_draft_commit");
+          if (rooms==2000) assertThat(tablesAsLargeAsTheWorld()).containsExactly("world_draft_part");
           assertThat(cluster.numericTickInstances()).isZero();
           cluster.restartGameSession();
         }
@@ -559,10 +573,30 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     }
   }
 
-  /**
-   * Every table that holds a value as large as this world. Only World's own source and frozen graph
-   * may grow with a world: whatever publishing, launching and playing record names it by digest.
-   */
+  /** Observe the actual SQL result sets, including any unwanted read before filtering. */
+  private static void verifyRegionRead(Database database,DraftCommitBinding binding) {
+    var reads = new ArrayList<String>();
+    var listener = new org.jooq.ExecuteListener() {
+      private static final long serialVersionUID = 1L;
+      @Override public void recordEnd(org.jooq.ExecuteContext ctx) {
+        if (ctx.record()!=null && ctx.record().field("content")!=null)
+          reads.add(DevOperatorAction.sha256(ctx.record().get("content",byte[].class)));
+      }
+    };
+    var dsl = org.jooq.impl.DSL.using(database.dsl().configuration().deriveAppending(listener));
+    var destinations = new ArrayList<String>();
+    new WorldDraftParts(dsl).readRegion(binding,"north",(ref,part) -> {
+      if (part.rooms().containsKey("r-1")) {
+        var destination = part.rooms().get("r-1").exits().get("east");
+        destinations.add(destination.region()+"/"+destination.room());
+      }
+    });
+    assertThat(destinations).containsExactly("south/r-2");
+    assertThat(reads).containsExactlyElementsOf(binding.world().orElseThrow().parts().stream()
+        .filter(p -> p.region().equals("north")).map(p -> p.digest()).toList());
+  }
+
+  /** Retain the original large-value check and independently bound the actual stored byte count. */
   private static List<String> tablesAsLargeAsTheWorld() throws Exception {
     var tables = new ArrayList<String>();
     for (var postgres : List.of(WORLD, GS, ACCOUNT)) {
@@ -574,7 +608,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                   .createStatement()
                   .executeQuery(
                       "SELECT format('%I.%I', table_schema, table_name) AS place, table_name,"
-                          + " quote_ident(column_name) AS value FROM information_schema.columns"
+                          + " quote_ident(column_name) AS value, data_type FROM information_schema.columns"
                           + " JOIN information_schema.tables USING (table_schema, table_name)"
                           + " WHERE table_type = 'BASE TABLE' AND data_type IN"
                           + " ('text', 'bytea', 'json', 'jsonb') AND table_schema NOT IN"
@@ -585,9 +619,11 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
               connection
                   .createStatement()
                   .executeQuery(
-                      "SELECT max(octet_length(%s::text)) FROM %s"
-                          .formatted(columns.getString("value"), columns.getString("place")))) {
+                      "SELECT max(octet_length(%1$s::text)),max(octet_length(%1$s%2$s)) FROM %3$s"
+                          .formatted(columns.getString("value"), "bytea".equals(columns.getString("data_type"))?"":"::text", columns.getString("place")))) {
             largest.next();
+            assertThat(largest.getLong(2)).as("%s.%s", columns.getString("place"),columns.getString("value"))
+                .isLessThanOrEqualTo(262144L+32768L);
             if (largest.getLong(1) > 300_000) tables.add(columns.getString("table_name"));
           }
         }

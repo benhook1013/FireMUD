@@ -17,6 +17,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.TransactionTimedOutException;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartResponse;
 
 /** Unregistered Game Design-only original graph apply/recovery construction adapter. */
 public final class WorldOriginalDraftGraphApplyGrpcService
@@ -36,6 +39,25 @@ public final class WorldOriginalDraftGraphApplyGrpcService
       throw new IllegalArgumentException("Canonical World namespace required");
     }
     this.namespace = namespace;
+  }
+
+  @Override
+  public void stageWorldPart(StageWorldPartRequest wire,
+      StreamObserver<StageWorldPartResponse> observer) {
+    var peer = GrpcPeerIdentity.current();
+    if (peer == null || !peer.isService("game-design-service") || !peer.isInNamespace(namespace)
+        || SessionContext.hasAuthenticatedCallerContext()) {
+      deny(observer,Status.PERMISSION_DENIED,"Verified same-namespace Game Design workload required");
+      return;
+    }
+    try {
+      var binding = DevReviewedDraftGrpcCodec.stagedBinding(wire);
+      applications.stage(binding,wire.getDigest(),wire.getCanonicalPart().toByteArray());
+      observer.onNext(DevReviewedDraftGrpcCodec.receipt(binding,wire.getDigest()));
+      observer.onCompleted();
+    } catch (RuntimeException rejected) {
+      deny(observer,Status.FAILED_PRECONDITION,"World part could not be staged");
+    }
   }
 
   @Override

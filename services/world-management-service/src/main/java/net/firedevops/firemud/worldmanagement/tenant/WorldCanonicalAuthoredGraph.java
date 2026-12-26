@@ -9,6 +9,7 @@ import net.firedevops.firemud.gamedesign.v1.WorldDesignMutationRevision;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDraftTopologyInputGraph.EntityTemplateReference;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDraftTopologyInputGraph.InboundSourceClosureDeclaration;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDraftTopologyInputGraph.Node;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 
 /**
  * Owner-private, validated graph/2 or graph/3 storage view, never synchronized or released content.
@@ -61,6 +62,17 @@ public final class WorldCanonicalAuthoredGraph {
     }
   }
 
+  private final Optional<WorldManifest> world;
+
+  public int count(Family family) {
+    return world.map(header -> header.count(family.name())).orElseGet(() -> family(family).size());
+  }
+
+  boolean hasStartRoom(UUID id) {
+    return world.map(header -> WorldManifest.placeId(tenantId,"room",header.start()).equals(id))
+        .orElseGet(() -> family(Family.ROOM).stream().filter(room -> room.template().templateId().equals(id)).count()==1);
+  }
+
   private final UUID tenantId;
   private final UUID versionId;
   private final long localTenantKey;
@@ -75,6 +87,12 @@ public final class WorldCanonicalAuthoredGraph {
       long localVersionKey,
       List<Row> rows,
       Optional<InboundSourceClosureDeclaration> inboundSourceClosure) {
+    this(tenantId,versionId,localTenantKey,localVersionKey,rows,inboundSourceClosure,Optional.empty());
+  }
+
+  WorldCanonicalAuthoredGraph(UUID tenantId, UUID versionId,long localTenantKey,long localVersionKey,List<Row> rows,
+      Optional<InboundSourceClosureDeclaration> inboundSourceClosure,Optional<WorldManifest> world) {
+    this.world = world;
     this.tenantId = Objects.requireNonNull(tenantId, "tenantId");
     this.versionId = Objects.requireNonNull(versionId, "versionId");
     this.localTenantKey = localTenantKey;

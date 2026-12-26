@@ -192,14 +192,20 @@ Effective command and policy source is reconstructed deterministically from that
 
 ### World content file
 
-In `playable-dev`, a creator authors a first world as one JSON file: `start`, `zones`, `rooms` and HELP `topics`, each entry under its own key. `WorldContent` in `common-platform-core` owns the format, and its canonical encoding is kept whole in the Draft's template configuration. Everything a published version says about itself, HELP topics included, is read back from there. Game Design turns the rooms, zones and exits into World revisions; when the Draft is committed it builds the proposal again from that content and refuses any difference.
+In `playable-dev`, a creator authors a first world in one UTF-8 JSON file. It contains a starting room key in `start`, a map of zone keys to names in `zones`, and keyed `rooms` and HELP `topics`. `WorldContent` in `common-platform-core` checks the file before Account reserves the reviewed commit.
 
-- A world has a size of at most 327,680, and its file at most 1 MiB. The launch walk test plays a world of this size. Each zone, room and exit counts 500. The text counts its bytes, but a quotation mark counts eight and a line break five, because World's evidence holds the text inside two other JSON documents. About 100 rooms with some 1,000 letters of text each fit. The limit comes from the Draft, which is still sent, stored and applied as one piece. It may also hold at most 10 zones and 50 topics.
-- Only the Draft and World's own frozen graph hold the rooms. What publishing, launching and playing record names the commit by its reference and digest, World's affected places by one digest, and the HELP topics by theirs, so those records don't grow with the world. Game Session reads the topics once with `ReadPublishedHelpTopics`, checks them against that digest and keeps them.
+An optional `regions` map groups zones. For example, `"regions": {"north": {"name": "North", "zones": ["ridge", "valley"]}}` puts those two zones in the region keyed `north`. List at least one known zone per region and list a zone only once. Every unlisted zone belongs to the default region with key `region`. A file without this map keeps the original region and its ID. Naming that key explicitly also names the default.
+
+- Both the file and the canonical source may use up to 2 MiB. A world may contain up to 2,000 rooms, 40 zones, three regions including any default region, and 50 topics. These limits apply together.
+- Each zone starts a new part. Its rooms are ordered by key and a large zone splits between rooms at 256 KiB of canonical UTF-8. An exit stays with its source and names the destination region and room. Loading a region reads only its own parts. The current MOVE owner requires both rooms to be in the same region, even when the stored exit crosses a region boundary.
+- All HELP topics together form a separate part of at most 256 KiB after JSON encoding. Game Design retains it once by digest. Game Session reads it through `ReadPublishedHelpTopics` and checks the published digest.
+- The world header may use up to 32 KiB, within a 64 KiB reviewed Draft. It binds the start, region names, counts, canonical source digest, HELP digest and length, and the ordered list of parts grouped by region. Each entry holds a region key, zone key, zero-based part number, digest and byte count. [Draft synchronization](./version-control.md#design-time-synchronization) covers upload, retries and visibility.
 - An exit goes `north`, `south`, `east`, `west`, `up` or `down` and must lead back. Every room must be reachable from the start.
 - A topic's key and other names may not be a command or name another topic.
 - Names hold up to 100 characters and texts up to 4,000. A text may contain line breaks but no other control character.
 - `things`, `people` and `defaults` are planned and must be empty. `step` and a room's `features` are ignored. Any other field is refused.
+
+The generated three-region walk fixture uses 1,865,934 source bytes for 2,000 rooms with 800 characters of description each, 40 zones and 7,898 exits. Its world header uses 6,088 bytes. Its 41 zone parts include a split zone and the largest part uses 261,465 bytes.
 
 **Keys are permanent.** The ID of a region, zone, room or exit is derived only from the game's canonical tenant ID, the kind of place and the key. The same key is therefore the same place in every version of that game, which lets a changed world keep each character where they stand. Never reuse a key for another place, and never change the derivation once a kept world exists.
 

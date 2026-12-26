@@ -49,14 +49,12 @@ public final class WorldCanonicalAuthoredGraphReader {
             .freshGraphDeclaration()
             .flatMap(WorldDraftTopologyInputGraph.FreshGraphDeclaration::inboundSourceClosure);
     if (inboundClosure.isPresent()) {
-      fields(
-          root,
-          Set.of(
-              "schemaVersion",
-              "canonicalTenantId",
-              "canonicalVersionId",
-              "inboundSourceClosure",
-              "rows"));
+      var expectedFields = new HashSet<>(Set.of("schemaVersion","canonicalTenantId","canonicalVersionId","inboundSourceClosure","rows"));
+      if (plan.binding().world().isPresent()) {
+        expectedFields.add("worldDigest");
+        text(root,"worldDigest",plan.binding().digest());
+      }
+      fields(root,expectedFields);
       text(root, "schemaVersion", "3");
       JsonNode retainedClosure = root.get("inboundSourceClosure");
       fields(retainedClosure, Set.of("schemaVersion", "familyCounts"));
@@ -166,7 +164,7 @@ public final class WorldCanonicalAuthoredGraphReader {
         tenant,
         version,
         decoded,
-        inboundClosure);
+        inboundClosure,plan.binding().world());
   }
 
   private static void fields(JsonNode node, Set<String> expected) {
