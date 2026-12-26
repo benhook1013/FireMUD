@@ -682,8 +682,8 @@ final class RegionRunTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"55P03", "40P01", "23514"})
-  void aSealThatPostgresRolledBackRepeatsTheSamePickUnderTheSameOwner(String sqlState) {
+  @ValueSource(strings = {"55P03", "40P01", "23514", "pool", "pool 08001"})
+  void aSealThatCannotHaveCommittedRepeatsTheSamePickUnderTheSameOwner(String sqlState) {
     var failed = new AtomicInteger();
     doAnswer(
             call -> {
@@ -719,6 +719,12 @@ final class RegionRunTest {
   }
 
   private static RuntimeException sql(String state) {
+    // Hikari throws this when no connection is free, with the state of its last failure if any.
+    if (state.startsWith("pool"))
+      return new org.jooq.exception.DataAccessException(
+          "forced",
+          new java.sql.SQLTransientConnectionException(
+              "forced", state.equals("pool") ? null : "08001"));
     return new org.jooq.exception.DataAccessException(
         "forced", new java.sql.SQLException("forced", state));
   }
