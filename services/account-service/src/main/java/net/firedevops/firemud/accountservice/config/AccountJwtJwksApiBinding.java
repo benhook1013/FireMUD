@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.config;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.Context;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -271,7 +272,17 @@ public final class AccountJwtJwksApiBinding {
 
   private ApiResponse send(
       ApiOperation operation, ApiCall call, byte[] requestBody, String protectedInventoryPath) {
+    return send(operation, call, requestBody, protectedInventoryPath, null);
+  }
+
+  private ApiResponse send(
+      ApiOperation operation,
+      ApiCall call,
+      byte[] requestBody,
+      String protectedInventoryPath,
+      Context observationCaller) {
     Objects.requireNonNull(call, "Kubernetes API call is required");
+    if (observationCaller != null) observationTimeout(observationCaller);
     ProtectedState credentialSnapshot = operation.credentialSnapshot;
     if (!enabled || protectedBindingPath.isBlank() || credentialSnapshot == null) {
       throw new BindingRejectedException();
@@ -313,7 +324,6 @@ public final class AccountJwtJwksApiBinding {
                       : protectedInventoryPath);
       HttpRequest.Builder request =
           HttpRequest.newBuilder(uri)
-              .timeout(requestTimeout)
               .header("Accept", "application/json")
               .header("Authorization", "Bearer " + credentialSnapshot.bearerToken());
       if (call == ApiCall.PATCH_JWKS_CONFIG_MAP) {
@@ -333,10 +343,12 @@ public final class AccountJwtJwksApiBinding {
       if (!credentialSnapshot.bearerIdentity().equals(beforeSend.bearerIdentity())) {
         throw new BearerRenewedException();
       }
-      long responseDeadlineNanos = System.nanoTime() + requestTimeout.toNanos();
+      Duration budget =
+          observationCaller == null ? requestTimeout : observationTimeout(observationCaller);
+      long responseDeadlineNanos = System.nanoTime() + budget.toNanos();
       try {
         HttpResponse<java.io.InputStream> response =
-            client.send(request.build(), HttpResponse.BodyHandlers.ofInputStream());
+            client.send(request.timeout(budget).build(), HttpResponse.BodyHandlers.ofInputStream());
         try (java.io.InputStream body = response.body()) {
           ExecutorService bodyReader =
               Executors.newSingleThreadExecutor(task -> {
@@ -372,6 +384,16 @@ public final class AccountJwtJwksApiBinding {
     } finally {
       if (!answered) operation.closeClient();
     }
+  }
+
+  private Duration observationTimeout(Context caller) {
+    if (Thread.currentThread().isInterrupted() || caller.isCancelled()) {
+      throw new ApiTransportException();
+    }
+    if (caller.getDeadline() == null) return requestTimeout;
+    long remainingNanos = caller.getDeadline().timeRemaining(TimeUnit.NANOSECONDS);
+    if (remainingNanos <= 0) throw new ApiTransportException();
+    return Duration.ofNanos(Math.min(requestTimeout.toNanos(), remainingNanos));
   }
 
   private ProtectedState recheckProtectedState() {
@@ -1100,6 +1122,18 @@ public final class AccountJwtJwksApiBinding {
 
     public ApiResponse send(ApiCall call, byte[] requestBody) {
       return AccountJwtJwksApiBinding.this.send(this, call, requestBody, null);
+    }
+
+    /** Read-only ConfigMap observation calls share the original caller's deadline. */
+    public ApiResponse sendObservation(ApiCall call, byte[] requestBody, Context caller) {
+      if (call != ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL
+          && call != ApiCall.READ_KUBE_SYSTEM_NAMESPACE
+          && call != ApiCall.READ_TARGET_NAMESPACE
+          && call != ApiCall.READ_JWKS_CONFIG_MAP) {
+        throw new BindingRejectedException();
+      }
+      return AccountJwtJwksApiBinding.this.send(
+          this, call, requestBody, null, Objects.requireNonNull(caller));
     }
 
     private HttpClient client() throws Exception {

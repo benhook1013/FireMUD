@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.Context;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -11,6 +12,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding;
 import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding.ApiCall;
 import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding.ApiResponse;
@@ -213,6 +216,42 @@ class AccountJwtJwksConfigMapClientTest {
     assertThat(api.calls)
         .containsExactly(
             ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL, ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL);
+  }
+
+  @org.junit.jupiter.api.Test
+  void cancellationAtBearerRenewalDoesNotBeginAnotherObservation() {
+    FakeKubernetesApi api = new FakeKubernetesApi();
+    AccountJwtJwksConfigMapClient client = client(api);
+    api.bearerRotationsAfterSelfReview = 1;
+    try (Context.CancellableContext caller = Context.ROOT.withCancellation()) {
+      api.beforeRenewalFailure = () -> caller.cancel(null);
+      caller.run(
+          () ->
+              assertThatThrownBy(client::observe)
+                  .isInstanceOfSatisfying(
+                      AccountJwtJwksConfigMapClient.ApiFailureException.class,
+                      failure -> assertThat(failure.statusCode()).isZero()));
+    }
+    assertThat(api.operationCount).isEqualTo(1);
+    assertThat(api.calls).containsExactly(ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL);
+  }
+
+  @org.junit.jupiter.api.Test
+  void expiredCallerDoesNotStartAnObservation() {
+    FakeKubernetesApi api = new FakeKubernetesApi();
+    AccountJwtJwksConfigMapClient client = client(api);
+    try (var scheduler = Executors.newSingleThreadScheduledExecutor();
+        Context.CancellableContext caller =
+            Context.ROOT.withDeadlineAfter(0, TimeUnit.NANOSECONDS, scheduler)) {
+      caller.run(
+          () ->
+              assertThatThrownBy(client::observe)
+                  .isInstanceOfSatisfying(
+                      AccountJwtJwksConfigMapClient.ApiFailureException.class,
+                      failure -> assertThat(failure.statusCode()).isZero()));
+    }
+    assertThat(api.operationCount).isZero();
+    assertThat(api.calls).isEmpty();
   }
 
   @org.junit.jupiter.api.Test
@@ -512,6 +551,8 @@ class AccountJwtJwksConfigMapClientTest {
     private boolean conflictNextPatch;
     private boolean loseNextPatchAcknowledgement;
     private int bearerRotationsAfterSelfReview;
+    private Runnable beforeRenewalFailure = () -> {};
+    private int operationCount;
     private String rotatedBearerMode = "0440";
     private int patchCount;
     private String lastPatch;
@@ -520,6 +561,7 @@ class AccountJwtJwksConfigMapClientTest {
     private String acceptedBearerMode;
 
     private ApiSession beginOperation() {
+      operationCount++;
       if (acceptedBearerOwnerUid == null) {
         acceptedBearerOwnerUid = bearerOwnerUid;
         acceptedBearerGroupId = bearerGroupId;
@@ -646,6 +688,7 @@ class AccountJwtJwksConfigMapClientTest {
       }
       if (!bearerTokenSnapshot.equals(api.bearerToken)
           || !bearerFileKeySnapshot.equals(api.bearerFileKey)) {
+        api.beforeRenewalFailure.run();
         throw new AccountJwtJwksApiBinding.BearerRenewedException();
       }
       return api.send(call, body);

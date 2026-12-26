@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.account.v1.AbortGameplayAdmissionLeaseRequest;
@@ -771,6 +772,23 @@ class AccountGameplayAdmissionLeaseClientTest {
       assertThat(peers).containsExactly(GAME_SESSION_PEER);
       assertThat(remaining.getFirst()).isPositive().isLessThanOrEqualTo(2_000_000_000L);
 
+      try (var executor = Executors.newSingleThreadExecutor()) {
+        // TLS reload owns this monitor while constructing its replacement channel.
+        synchronized (client) {
+          var read = executor.submit(() -> client.requireActiveOriginalNewLineage(lineage));
+          read.get(5L, TimeUnit.SECONDS);
+        }
+        // A caller's shorter gRPC context deadline still bounds the selected RPC.
+        try (var scheduler = Executors.newSingleThreadScheduledExecutor()) {
+          try (var context = Context.current().withDeadlineAfter(1L, TimeUnit.SECONDS, scheduler)) {
+            context.run(() -> client.requireActiveOriginalNewLineage(lineage));
+          }
+        }
+      }
+      assertThat(peers).containsExactly(GAME_SESSION_PEER, GAME_SESSION_PEER, GAME_SESSION_PEER);
+      assertThat(remaining.get(1)).isPositive().isLessThanOrEqualTo(2_000_000_000L);
+      assertThat(remaining.get(2)).isPositive().isLessThanOrEqualTo(1_000_000_000L);
+
       mode.set(1);
       assertThatThrownBy(() -> client.requireActiveOriginalNewLineage(lineage))
           .isInstanceOf(IllegalStateException.class)
@@ -794,7 +812,7 @@ class AccountGameplayAdmissionLeaseClientTest {
       } finally {
         TransactionSynchronizationManager.setActualTransactionActive(false);
       }
-      assertThat(peers).hasSize(5);
+      assertThat(peers).hasSize(7);
     } finally {
       stop(server);
     }
