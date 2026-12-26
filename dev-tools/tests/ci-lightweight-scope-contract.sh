@@ -2120,7 +2120,7 @@ compile_steps = [step for step in quick_job["steps"] if step.get("name") == "Com
 if len(compile_steps) != 1:
     raise SystemExit("Quick compile must have one Compile affected modules step")
 for required in (':testClasses"', ':integrationTestClasses"', ':crossServiceTestClasses"',
-                 'src/test/java/integration', 'src/test/java/crossservice'):
+                 'src/test/java/integration', 'src/test/java/crossservice', ':load-testing:gatlingClasses"'):
     if required not in compile_steps[0]["run"]:
         raise SystemExit(f"Quick compile must compile every test suite: missing {required}")
 status_steps = [step for step in ci["jobs"]["validation-gate"]["steps"] if step.get("name") == "Publish full-checks status"]
@@ -2645,26 +2645,27 @@ const publish = new AsyncFunction("github", "context", "core", "process", step.w
 const head = "a".repeat(40);
 const url = "https://github.com/example/FireMUD/actions/runs/";
 async function run({runId = 200, attempt = "1", live = {}, statuses = [], pages = [statuses], pullError = false, statusError = false,
-    reads = [], quick = "false"} = {}) {
+    reads = [], afterWrite = null, quick = "false", base = "claude/parent"} = {}) {
   const written = [];
   const github = {rest: {
     pulls: {async get() {
       if (pullError) throw new Error("refused");
-      return {data: {state: "open", head: {sha: head, repo: {full_name: "example/FireMUD"}}, base: {ref: "claude/parent"}, ...live}};
+      return {data: {state: "open", head: {sha: head, repo: {full_name: "example/FireMUD"}}, base: {ref: base}, ...live}};
     }},
     repos: {
       async listCommitStatusesForRef({page, per_page}) {
         reads.push(page);
         assert.equal(per_page, 100);
         if (statusError) throw new Error("refused");
-        return {data: page <= pages.length ? pages[page - 1] : []};
+        const served = written.length && afterWrite ? afterWrite(written) : pages;
+        return {data: page <= served.length ? served[page - 1] : []};
       },
       async createCommitStatus(options) { written.push(options); },
     },
   }};
   const context = {repo: {owner: "example", repo: "FireMUD"}, serverUrl: "https://github.com", runId, sha: "d".repeat(40),
     payload: {repository: {full_name: "example/FireMUD"},
-      pull_request: {number: 42, head: {sha: head}, base: {ref: "claude/parent"}}}};
+      pull_request: {number: 42, head: {sha: head}, base: {ref: base}}}};
   const env = {QUICK_CHECKS: quick, ENFORCE_OUTCOME: "success", GITHUB_RUN_ATTEMPT: attempt};
   await publish(github, context, {notice() {}}, {env});
   return written;
@@ -2694,7 +2695,7 @@ const other = count => Array.from({length: count}, (_, i) => ({context: `check $
   // Statuses are read page by page, stopping at the first Full CI status.
   let reads = [];
   assert.equal((await run({pages: [[status(150), ...other(99)], [status(250)]], reads})).length, 1);
-  assert.deepEqual(reads, [1]);
+  assert.deepEqual(reads.slice(0, 2), [1, 1], "the check stops at page 1; the re-read after the write starts again");
   reads = [];
   assert.equal((await run({pages: [other(100), [status(250, 1)]], reads})).length, 0, "a newer run on page 2 is kept");
   assert.deepEqual(reads, [1, 2]);
@@ -2710,6 +2711,21 @@ const other = count => Array.from({length: count}, (_, i) => ({context: `check $
   reads = [];
   assert.equal((await run({pages: Array.from({length: 12}, () => other(100)), reads})).length, 0);
   assert.equal(reads.length, 10, "stops at the page limit");
+  // The description names the test merge, the PR and its base, within GitHub's 140 characters.
+  written = await run();
+  assert.equal(written[0].description, `Full checks passed on merge ${"d".repeat(40)} (#42 into claude/parent)`);
+  written = await run({base: `claude/${"x".repeat(200)}`});
+  assert.ok(written[0].description.length <= 140 && written[0].description.endsWith(")"), written[0].description);
+  // A later run that wrote between the check and the write is put back on top.
+  const later = {...status(250, 1), state: "success", description: "later"};
+  written = await run({statuses: [status(150)], afterWrite: mine => [[mine.at(-1), later, status(150)]]});
+  assert.equal(written.length, 2);
+  assert.deepEqual([written[1].state, written[1].description, written[1].target_url], ["success", "later", later.target_url]);
+  // An older result below, a newer write on top or an unreadable list changes nothing more.
+  assert.equal((await run({afterWrite: mine => [[mine.at(-1), status(150)]]})).length, 1);
+  assert.equal((await run({afterWrite: () => [[later, status(150)]]})).length, 1);
+  assert.equal((await run({afterWrite: () => [null]})).length, 1);
+  assert.equal((await run({afterWrite: mine => [[mine.at(-1), ...other(99)], [status(250)]]})).length, 2, "the later result may be on page 2");
 })().catch(error => { console.error(error); process.exit(1); });
 JS_FULL_CI
 echo "CI lightweight scope contract passed"

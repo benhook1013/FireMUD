@@ -1397,8 +1397,21 @@ if scenario == "cancellation-helm-duplicate-marker":
     gate["steps"].append(step("Declare combined Helm validation", "skipped"))
 if scenario == "cancellation-helm-missing":
     jobs = [job for job in jobs if job["name"] != "Helm Chart and Render Validation"]
-if scenario in ("cancellation-sanity-combined", "cancellation-sanity-missing"):
+if scenario in ("cancellation-sanity-combined", "cancellation-sanity-missing") or scenario.startswith("cancellation-sanity-quick-"):
     gate["steps"].append(step("Declare combined Flyway and gRPC validation", "skipped"))
+# Stacked PR quick checks add one compile job, cancelled before it ran or skipped.
+if scenario.startswith("cancellation-sanity-quick-"):
+    quick = {**jobs[-2], "id": 590, "name": "Quick Compile (stacked PR)",
+             "html_url": f"https://github.com/{repo}/actions/runs/100/job/590",
+             "check_run_url": f"https://api.github.com/repos/{repo}/check-runs/690"}
+    jobs.insert(-1, quick)
+    if scenario == "cancellation-sanity-quick-skipped":
+        quick["conclusion"] = "skipped"
+    if scenario == "cancellation-sanity-quick-executed":
+        quick["steps"] = [step("Compile affected modules", "success")]
+    if scenario == "cancellation-sanity-quick-failed":
+        quick["conclusion"] = "failure"
+        quick["steps"] = [step("Compile affected modules", "failure")]
 if scenario == "cancellation-sanity-missing":
     jobs = [job for job in jobs if job["name"] != "Flyway and gRPC Sanity Checks"]
 if scenario == "cancellation-dev-tool-duplicate-marker":
@@ -2303,14 +2316,14 @@ for scenario in job-failure-retry completed-preservation-step-lag completed-pres
 done
 # Cancellation cannot become success: only the exact pre-execution shape is
 # removed from authoritative failures, leaving existing missing/pending proof.
-for scenario in cancellation-only cancellation-dev-tool-only cancellation-helm-combined cancellation-helm-unmarked cancellation-sanity-combined cancellation-sanity-unmarked cancellation-pending cancellation-metadata cancellation-later-attempt; do
+for scenario in cancellation-only cancellation-dev-tool-only cancellation-helm-combined cancellation-helm-unmarked cancellation-sanity-combined cancellation-sanity-unmarked cancellation-sanity-quick-cancelled cancellation-sanity-quick-skipped cancellation-pending cancellation-metadata cancellation-later-attempt; do
   output_file="$tmp_dir/$scenario-output"
   run_action "$tmp_dir/$scenario-count" none "$scenario" "" "$output_file"
   [[ "$(<"$output_file")" == assessment=dependency-deferred ]] || {
     echo "cancellation lost missing-proof behavior: $scenario" >&2; exit 1;
   }
 done
-for scenario in cancellation-sanity-missing cancellation-helm-missing cancellation-helm-duplicate-marker cancellation-dev-tool-missing-sibling cancellation-dev-tool-duplicate-marker cancellation-dev-tool-wrong-name cancellation-dev-tool-duplicate-name cancellation-dev-tool-missing-original cancellation-dev-tool-missing-other cancellation-dev-tool-extra-name cancellation-dev-tool-real-failure cancellation-dev-tool-executed cancellation-dev-tool-skipped cancellation-pre-world-shape cancellation-world-missing-partition cancellation-world-aggregate-executed cancellation-world-aggregate-failed cancellation-old-shape cancellation-partial-new-shape cancellation-later-attempt-failed-source cancellation-real-failure cancellation-hidden-step-failure cancellation-executed-check cancellation-aggregate-executed cancellation-aggregate-failed cancellation-game-session-aggregate-executed cancellation-game-session-aggregate-failed cancellation-gate-other-failure cancellation-unknown-assertion cancellation-timed-out cancellation-action-required cancellation-partial cancellation-wrong-attempt cancellation-wrong-head cancellation-duplicate cancellation-missing-steps cancellation-wrong-app cancellation-check-conflict cancellation-run-conflict; do
+for scenario in cancellation-sanity-missing cancellation-sanity-quick-executed cancellation-sanity-quick-failed cancellation-helm-missing cancellation-helm-duplicate-marker cancellation-dev-tool-missing-sibling cancellation-dev-tool-duplicate-marker cancellation-dev-tool-wrong-name cancellation-dev-tool-duplicate-name cancellation-dev-tool-missing-original cancellation-dev-tool-missing-other cancellation-dev-tool-extra-name cancellation-dev-tool-real-failure cancellation-dev-tool-executed cancellation-dev-tool-skipped cancellation-pre-world-shape cancellation-world-missing-partition cancellation-world-aggregate-executed cancellation-world-aggregate-failed cancellation-old-shape cancellation-partial-new-shape cancellation-later-attempt-failed-source cancellation-real-failure cancellation-hidden-step-failure cancellation-executed-check cancellation-aggregate-executed cancellation-aggregate-failed cancellation-game-session-aggregate-executed cancellation-game-session-aggregate-failed cancellation-gate-other-failure cancellation-unknown-assertion cancellation-timed-out cancellation-action-required cancellation-partial cancellation-wrong-attempt cancellation-wrong-head cancellation-duplicate cancellation-missing-steps cancellation-wrong-app cancellation-check-conflict cancellation-run-conflict; do
   output_file="$tmp_dir/$scenario-output"
   if run_action "$tmp_dir/$scenario-count" none "$scenario" "" "$output_file" >"$tmp_dir/$scenario-log" 2>&1; then
     echo "cancellation suppressed failed or incomplete proof: $scenario" >&2; exit 1
