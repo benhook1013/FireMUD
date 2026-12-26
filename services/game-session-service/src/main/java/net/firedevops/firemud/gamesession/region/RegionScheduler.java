@@ -184,12 +184,11 @@ public final class RegionScheduler implements AutoCloseable {
           eligible,
           slot ->
               switch (slot.run.phase) {
-                case INSTALL, SETTLE, HOLDERS, FINISH, STALL -> true;
+                case INSTALL, SETTLE, HOLDERS, APPLY, FINISH, STALL -> true;
                 default -> false;
               },
           false);
-      actions.dispatch(
-          eligible, slot -> slot.run.phase == Phase.PLAN || slot.run.phase == Phase.APPLY, false);
+      actions.dispatch(eligible, slot -> slot.run.phase == Phase.PLAN, false);
       var due =
           eligible.stream()
               .filter(slot -> !slot.busy && slot.run.phase == Phase.DUE && now - slot.run.due >= 0)

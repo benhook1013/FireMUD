@@ -6,6 +6,7 @@ import static net.firedevops.firemud.common.command.RegionCommandExamples.ROUTE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -146,7 +147,7 @@ class RegionRunTest {
           crash(Stop.SEAL);
           return Optional.of(open);
         });
-    when(calls.apply(any(), any()))
+    when(calls.apply(any(), any(), anyBoolean()))
         .thenAnswer(i -> {
           ApplyMoveBatchRequest request = i.getArgument(0);
           var batch = request.getBatch();
@@ -256,7 +257,7 @@ class RegionRunTest {
     verify(db).seal(any(), any());
     verify(db).finish(any(), any(), any());
     verify(calls).plan(any(), any());
-    verify(calls).apply(any(), any());
+    verify(calls).apply(any(), any(), anyBoolean());
     verify(sessions, never()).deliver(any());
   }
 
@@ -272,6 +273,35 @@ class RegionRunTest {
     RegionRun.select(runs);
     assertThat(runs).allSatisfy(run -> assertThat(run.turn().getTickId()).isOne());
     verify(db).pickOrAdvance(any(), any());
+    verify(calls, never()).plan(any(), any());
+  }
+
+  @Test
+  void ambiguousIdleCommitRetriesEachTurnWithoutRepickingTheWholeGroup() {
+    var first = start(REGION);
+    var second = start(REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build());
+    var turns = List.of(first.turn(), second.turn());
+    var observed = new java.util.ArrayList<List<CommandTurn>>();
+    doAnswer(
+            i -> {
+              List<CommandTurn> due = i.getArgument(0);
+              observed.add(due);
+              if (observed.size() == 1) throw new IllegalStateException("lost idle commit");
+              var turn = due.getFirst();
+              return java.util.Map.of(turn, PlanMovesRequest.newBuilder().setTurn(turn).build());
+            })
+        .when(db)
+        .pickOrAdvance(any(), any());
+    RegionRun.select(List.of(first, second));
+    assertThat(first.isolated && second.isolated).isTrue();
+    time.set(TimeUnit.MILLISECONDS.toNanos(3));
+    RegionRun.select(List.of(first));
+    RegionRun.select(List.of(second));
+    assertThat(observed)
+        .containsExactly(turns, List.of(turns.getFirst()), List.of(turns.getLast()));
+    assertThat(first.turn().getTickId()).isOne();
+    assertThat(second.turn().getTickId()).isOne();
+    assertThat(first.isolated || second.isolated).isFalse();
     verify(calls, never()).plan(any(), any());
   }
 
@@ -300,7 +330,7 @@ class RegionRunTest {
     stop = null;
     start(REGION);
     assertThat(outcome).isEqualTo("refused");
-    verify(calls, never()).apply(any(), any());
+    verify(calls, never()).apply(any(), any(), anyBoolean());
   }
 
   @Test
@@ -323,7 +353,7 @@ class RegionRunTest {
     tick(run);
     assertThat(run.phase).isEqualTo(Phase.DUE);
     assertThat(run.turn().getTickId()).isZero();
-    verify(calls, never()).apply(any(), any());
+    verify(calls, never()).apply(any(), any(), anyBoolean());
     count = 0;
     tick(run);
     assertThat(run.turn().getTickId()).isOne();
@@ -344,7 +374,7 @@ class RegionRunTest {
                   .build();
             })
         .when(calls)
-        .apply(any(), any());
+        .apply(any(), any(), anyBoolean());
     var run = start(REGION);
     tick(run);
     assertThat(run.phase).isEqualTo(Phase.STALL);
@@ -365,9 +395,53 @@ class RegionRunTest {
     assertThat(outcome).isEqualTo("applied");
     assertThat(applications).isOne();
     var sent = ArgumentCaptor.forClass(ApplyMoveBatchRequest.class);
-    verify(calls, times(2)).apply(sent.capture(), any());
+    verify(calls, times(2)).apply(sent.capture(), any(), anyBoolean());
+    verify(calls).apply(any(), any(), eq(false));
+    verify(calls).apply(any(), any(), eq(true));
+    verify(recovery).finish(any(), any(), any());
     assertThat(sent.getAllValues().getFirst()).isEqualTo(sent.getAllValues().getLast());
     verify(db).seal(any(), any());
+  }
+
+  @Test
+  void lostFinishReplyReadsCommittedOutcomeThroughRecoveryWithoutAnotherApply() {
+    doAnswer(
+            i -> {
+              finish(i.getArgument(0), i.getArgument(2));
+              throw new IllegalStateException("lost commit reply");
+            })
+        .when(db)
+        .finish(any(), any(), any());
+    doAnswer(
+            i -> {
+              Sealed sealed = i.getArgument(1);
+              assertThat(sealed.turn().getTickId()).isEqualTo(lastTick);
+              assertThat(sealed.id()).isEqualTo(stored.getBatchId());
+              assertThat(open).isNull();
+              return List.of();
+            })
+        .when(recovery)
+        .finish(any(), any(), any());
+    var run = start(REGION);
+    tick(run);
+    assertThat(run.phase).isEqualTo(Phase.FINISH);
+    run.run();
+    assertThat(run.phase).isEqualTo(Phase.DUE);
+    assertThat(run.turn().getTickId()).isOne();
+    verify(calls).apply(any(), any(), eq(false));
+    verify(recovery).finish(any(), any(), any());
+    verify(db).seal(any(), any());
+  }
+
+  @Test
+  void lossWhileQueuedPreventsEvenThePlanningCall() {
+    var run = start(REGION);
+    RegionRun.select(List.of(run));
+    when(lease.current()).thenReturn(false);
+    run.run();
+    assertThat(run.lost()).isTrue();
+    verify(calls, never()).plan(any(), any());
+    verify(db, never()).seal(any(), any());
   }
 
   @Test
@@ -393,7 +467,7 @@ class RegionRunTest {
     when(lease.current()).thenReturn(false);
     run.run();
     assertThat(run.lost()).isTrue();
-    verify(calls).apply(any(), any());
+    verify(calls).apply(any(), any(), anyBoolean());
     assertThat(start(REGION).lost()).isTrue();
     verify(calls).settle(any(), any());
   }

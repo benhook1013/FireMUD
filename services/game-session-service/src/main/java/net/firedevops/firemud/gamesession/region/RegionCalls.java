@@ -11,7 +11,8 @@ import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
 public interface RegionCalls {
   PlanMovesResponse plan(PlanMovesRequest request, Deadline deadline);
 
-  ApplyMoveBatchResponse apply(ApplyMoveBatchRequest request, Deadline deadline);
+  ApplyMoveBatchResponse apply(
+      ApplyMoveBatchRequest request, Deadline deadline, boolean recovering);
 
   SettleRegionResponse settle(SettleRegionRequest request, Deadline deadline);
 }

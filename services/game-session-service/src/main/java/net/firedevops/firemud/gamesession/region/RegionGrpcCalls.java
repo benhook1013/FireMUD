@@ -80,9 +80,10 @@ final class RegionGrpcCalls implements RegionCalls, AutoCloseable {
   }
 
   @Override
-  public ApplyMoveBatchResponse apply(ApplyMoveBatchRequest request, Deadline deadline) {
+  public ApplyMoveBatchResponse apply(
+      ApplyMoveBatchRequest request, Deadline deadline, boolean recovering) {
     check();
-    return world.withDeadline(deadline).applyMoveBatch(request);
+    return (recovering ? recovery : world).withDeadline(deadline).applyMoveBatch(request);
   }
 
   @Override

@@ -195,8 +195,8 @@ final class RegionRun {
         case SETTLE -> settle();
         case HOLDERS -> holders();
         case PLAN -> plan();
-        case APPLY -> apply(deadline());
-        case FINISH -> finish();
+        case APPLY -> apply(deadline(), true);
+        case FINISH -> finish(true);
         case STALL -> {
           services.recovery.stall(owner, stallReason);
           retire();
@@ -273,7 +273,7 @@ final class RegionRun {
     failures = 0;
     if (batch != null) {
       phase = Phase.FINISH;
-      finish();
+      finish(true);
     } else {
       phase = Phase.HOLDERS;
     }
@@ -317,6 +317,7 @@ final class RegionRun {
   }
 
   private void plan() {
+    if (!current()) return;
     if (deadline.isExpired()) {
       failed("plan deadline");
       return;
@@ -354,18 +355,18 @@ final class RegionRun {
     failures = 0;
     if (batch.world().isEmpty()) {
       phase = Phase.FINISH;
-      finish();
+      finish(false);
     } else {
       phase = Phase.APPLY;
-      if (!deadline.isExpired()) apply(deadline);
+      if (!deadline.isExpired()) apply(deadline, false);
     }
   }
 
-  private void apply(Deadline limit) {
+  private void apply(Deadline limit, boolean recovering) {
     var world = batch.world().orElseThrow();
     var request = ApplyMoveBatchRequest.newBuilder().setBatch(world).build();
     if (!current()) return;
-    var result = services.calls.apply(request, limit);
+    var result = services.calls.apply(request, limit, recovering);
     if (result.hasNotOwner()) {
       retire();
       return;
@@ -377,10 +378,10 @@ final class RegionRun {
     answers = Optional.of(result.getStored());
     failures = 0;
     phase = Phase.FINISH;
-    finish();
+    finish(recovering);
   }
 
-  private void finish() {
+  private void finish(boolean recovering) {
     if (lost || (failures > 0 && !current())) return;
     var progress = new BatchTransitions.Progress(owner, lastTick, Optional.of(batch.id()));
     if (BatchTransitions.finish(progress, owner, batch, false, answers)
@@ -388,7 +389,7 @@ final class RegionRun {
       stall("invalid finish");
       return;
     }
-    if (takeover) services.recovery.finish(owner, batch, answers);
+    if (recovering) services.recovery.finish(owner, batch, answers);
     else services.commands.finish(owner, batch, answers);
     // Hint the reader. The committed notice is the only address authority.
     finished = true;
