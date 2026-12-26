@@ -55,8 +55,9 @@ final class AccountLoginGuardWitnessTest {
     pass(WINDOW);
     for (var other :
         new Guard[] {
-          new Guard(first.requestId(), UUID.randomUUID(), first.digest()),
-          new Guard(first.requestId(), first.operationId(), "other")
+          new Guard(first.requestId(), UUID.randomUUID(), first.digest(), first.observedAt()),
+          new Guard(first.requestId(), first.operationId(), "other", first.observedAt()),
+          new Guard(first.requestId(), first.operationId(), first.digest(), "1.000001")
         }) {
       assertThat(witness.windowElapsed(other, RUN)).isFalse();
       witness.start(other, RUN);
@@ -97,7 +98,7 @@ final class AccountLoginGuardWitnessTest {
   }
 
   private static Guard guard() {
-    return new Guard(UUID.randomUUID(), UUID.randomUUID(), "digest");
+    return new Guard(UUID.randomUUID(), UUID.randomUUID(), "digest", "1.000000");
   }
 
   private void pass(Duration time) {

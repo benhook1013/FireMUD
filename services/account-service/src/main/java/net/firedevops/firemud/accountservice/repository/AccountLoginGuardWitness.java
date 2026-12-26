@@ -66,7 +66,10 @@ final class AccountLoginGuardWitness {
     databaseIncarnation = null;
   }
 
-  record Guard(UUID requestId, UUID operationId, String digest) {}
+  /**
+   * One exact observation. A restored database may hold the same guard observed at another time.
+   */
+  record Guard(UUID requestId, UUID operationId, String digest, String observedAt) {}
 
   private static final class Seen {
     private final Guard guard;
