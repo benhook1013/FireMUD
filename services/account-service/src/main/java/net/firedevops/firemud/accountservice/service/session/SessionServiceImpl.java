@@ -49,6 +49,15 @@ public class SessionServiceImpl implements SessionService {
   }
 
   @Override
+  public void removeAccountSessionByHash(Long accountId, String hash) {
+    net.firedevops.firemud.accountservice.dto.AccountLogoutRequestDigest.validateTokenHash(hash);
+    // A false reply means the key is already absent. A missing Redis reply proves nothing.
+    if (redisTemplate.delete(accountKeyByHash(accountId, hash)) == null) {
+      throw new IllegalStateException("Session removal was not acknowledged");
+    }
+  }
+
+  @Override
   @Timed(value = "session.get")
   public Long getAccountId(Long tenantId, String token) {
     Object value = redisTemplate.opsForValue().get(tenantKey(tenantId, token));
@@ -64,14 +73,18 @@ public class SessionServiceImpl implements SessionService {
   }
 
   private String accountKey(Long accountId, String token) {
-    return "session:auth:account:" + accountId + ":" + tokenHash(token);
+    return accountKeyByHash(accountId, tokenHash(token));
+  }
+
+  private String accountKeyByHash(Long accountId, String hash) {
+    return "session:auth:account:" + accountId + ":" + hash;
   }
 
   private String tenantKey(Long tenantId, String token) {
     return "session:auth:tenant:" + tenantId + ":" + tokenHash(token);
   }
 
-  private String tokenHash(String token) {
+  static String tokenHash(String token) {
     try {
       MessageDigest digest = MessageDigest.getInstance("SHA-256");
       return HexFormat.of().formatHex(digest.digest(token.getBytes(StandardCharsets.UTF_8)));

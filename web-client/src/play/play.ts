@@ -5,6 +5,7 @@ const MESSAGES: Record<string, string> = {
   AUTH_ACCOUNT_LOCKED: 'This account is locked.',
   AUTH_INVALID_CREDENTIALS: 'That email or password is not right.',
   AUTH_RETRY_LATER: 'Too many tries. Wait a while, then try again.',
+  AUTH_UNAVAILABLE: 'The server is unavailable. Try again.',
   ADMISSION_POINTER_UNAVAILABLE: 'That world is not open right now.',
   CONNECT_REPLAY_PROTECTION_UNAVAILABLE:
     'Browser play is closed right now. Try again later.',
@@ -30,6 +31,7 @@ export function startPlayPage(): void {
   const email = byId<HTMLInputElement>('email');
   const password = byId<HTMLInputElement>('password');
   const realms = byId('realms');
+  const retryWorlds = byId<HTMLButtonElement>('retry-worlds');
   const join = byId('join');
   const game = byId('game');
   const reconnect = byId<HTMLButtonElement>('reconnect');
@@ -39,6 +41,7 @@ export function startPlayPage(): void {
   let realm: Realm | null = null;
   let socket: WebSocket | null = null;
   let running: object | null = null;
+  let logout: (() => Promise<void>) | null = null;
 
   const terminal = new Terminal(
     byId('output'),
@@ -52,10 +55,10 @@ export function startPlayPage(): void {
   );
 
   function show(...visible: HTMLElement[]): void {
-    for (const part of [signIn, realms, join, game, reconnect]) {
+    for (const part of [signIn, realms, retryWorlds, join, game, reconnect]) {
       part.hidden = !visible.includes(part);
     }
-    signOut.hidden = session === null;
+    signOut.hidden = session === null && logout === null;
   }
 
   /** The same world again, or another one when there was a choice. */
@@ -81,6 +84,35 @@ export function startPlayPage(): void {
     status.textContent = message;
     show(signIn);
     email.focus();
+  }
+
+  async function logOut(): Promise<void> {
+    if (signOut.disabled) return;
+    if (session) {
+      logout = session.beginLogout();
+      session = null;
+      running = null;
+      realm = null;
+      if (socket?.readyState === WebSocket.OPEN) socket.send('LOGOUT');
+      disconnect();
+      terminal.clear();
+      realms.replaceChildren();
+      show();
+    }
+    if (!logout) return;
+    signOut.disabled = true;
+    signOut.textContent = 'Log out';
+    status.textContent = 'Logging out…';
+    try {
+      await logout();
+      logout = null;
+      leave('Logged out.');
+    } catch {
+      status.textContent = 'Could not confirm logout. Try again.';
+      signOut.textContent = 'Retry logout';
+    } finally {
+      signOut.disabled = false;
+    }
   }
 
   /** One step at a time; an answer that arrives after signing out is dropped. */
@@ -189,25 +221,38 @@ export function startPlayPage(): void {
     show(realms);
   }
 
+  async function loadWorlds(): Promise<void> {
+    const signedIn = session;
+    if (!signedIn || running || realm) return;
+    show();
+    await step(
+      'Loading worlds…',
+      async () => {
+        const choices = await signedIn.realms();
+        if (session === signedIn) choose(choices);
+      },
+      () => show(retryWorlds)
+    );
+    if (session === signedIn && realm) await connect();
+  }
+
   signIn.addEventListener('submit', (event) => {
     event.preventDefault();
-    if (running) return;
+    if (running || session || logout) return;
     const secret = password.value;
     password.value = '';
     void step(
       'Signing in…',
       async () => {
-        const signedIn = await PlaySession.signIn(email.value.trim(), secret);
-        const choices = await signedIn.realms();
-        session = signedIn;
-        choose(choices);
+        session = await PlaySession.signIn(email.value.trim(), secret);
       },
       () => {
         show(signIn);
         password.focus();
       }
-    ).then(() => connect());
+    ).then(loadWorlds);
   });
+  retryWorlds.addEventListener('click', () => void loadWorlds());
   byId('join-yes').addEventListener('click', () => void connect(true));
   byId('join-no').addEventListener('click', () => {
     if (running) return;
@@ -215,7 +260,7 @@ export function startPlayPage(): void {
     offerAgain();
   });
   reconnect.addEventListener('click', () => void connect());
-  signOut.addEventListener('click', () => leave('Signed out.'));
+  signOut.addEventListener('click', () => void logOut());
 
   show(signIn);
 }

@@ -154,9 +154,11 @@ import org.springframework.web.server.ResponseStatusException;
 public class AccountServiceImpl implements AccountService {
   private static final Logger logger = LoggingUtil.getLogger(AccountServiceImpl.class);
   private static final String STALE_CONNECT_SCOPE_MESSAGE =
-      "Selected gameplay target is no longer admissible; rerun bootstrap discovery and request a fresh connect scope";
+      "Selected gameplay target is no longer admissible; rerun bootstrap discovery and request a"
+          + " fresh connect scope";
   private static final String INVALID_CONNECT_SCOPE_MESSAGE =
-      "Connect scope is invalid or expired; rerun bootstrap discovery and request a fresh connect scope";
+      "Connect scope is invalid or expired; rerun bootstrap discovery and request a fresh connect"
+          + " scope";
   private static final String JOIN_REQUIRED_CHARACTERS_MESSAGE =
       "Join the selected world before discovering characters";
   private static final String GAMEPLAY_DELEGATION_AUDIENCE = "account-service";
@@ -1370,7 +1372,7 @@ public class AccountServiceImpl implements AccountService {
     requireBootstrapCharacterAuthority(
         consumers, scope, prepared, observeBootstrapCharacterSource(consumers, prepared));
     requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
-    ConnectTokenResult issued = issuer.issue(scope, request.requestId());
+    ConnectTokenResult issued = issuer.issue(scope, request.requestId(), bootstrapToken);
     // A token whose realm, scope or sign-in ended while it was made is never handed over.
     if (!published
         .currentTarget()
@@ -1834,7 +1836,8 @@ public class AccountServiceImpl implements AccountService {
   @SuppressFBWarnings(
       value = "AT_NONATOMIC_OPERATIONS_ON_SHARED_VARIABLE",
       justification =
-          "Each instance is confined to one synchronous credential-verification call; this counter is not shared")
+          "Each instance is confined to one synchronous credential-verification call; this counter"
+              + " is not shared")
   private final class GameplayCredentialVerificationWork {
     private final String secret;
     private String decoyVerifier;
@@ -1899,12 +1902,15 @@ public class AccountServiceImpl implements AccountService {
 
   private PrimaryAuthentication authenticateAccountIdentity(
       String username, String password, boolean allowEmailLoginOtp) {
-    Optional<Account> accountOpt = findAccountForAuthentication(username);
-    Account account =
-        accountOpt.orElseThrow(() ->
-            new AuthenticationException(
-                AuthenticationErrorCodes.INVALID_CREDENTIALS, "Invalid credentials"));
-    return authenticateAccountIdentity(account, password, allowEmailLoginOtp);
+    var work = new GameplayCredentialVerificationWork(password);
+    try {
+      Account account =
+          findAccountForAuthentication(username).orElseThrow(this::invalidCredentials);
+      return authenticateAccountIdentity(account, password, allowEmailLoginOtp, work);
+    } finally {
+      // An unknown name costs exactly what a wrong password does.
+      work.complete();
+    }
   }
 
   private PrimaryAuthentication authenticateAccountIdentity(
@@ -2244,7 +2250,8 @@ public class AccountServiceImpl implements AccountService {
       Long accountId, UpdateAccountLoginAuthModesRequest request) {
     throw new ResponseStatusException(
         HttpStatus.NOT_IMPLEMENTED,
-        "Recent ordinary reauthentication is required; login-factor changes are unavailable until Account implements its evidence mechanism");
+        "Recent ordinary reauthentication is required; login-factor changes are unavailable until"
+            + " Account implements its evidence mechanism");
   }
 
   @Override

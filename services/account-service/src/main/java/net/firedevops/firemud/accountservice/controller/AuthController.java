@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.controller;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import jakarta.validation.Valid;
 import java.util.List;
+import java.util.function.Supplier;
 import net.firedevops.firemud.accountservice.dto.AuthenticationResult;
 import net.firedevops.firemud.accountservice.dto.BootstrapCharacterDto;
 import net.firedevops.firemud.accountservice.dto.BootstrapRealmDto;
@@ -21,9 +22,13 @@ import net.firedevops.firemud.accountservice.dto.PlayerBootstrapResult;
 import net.firedevops.firemud.accountservice.dto.UsernameRecoveryRequest;
 import net.firedevops.firemud.accountservice.dto.VerifyEmailRequest;
 import net.firedevops.firemud.accountservice.service.AccountService;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.ApiResponse;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseCookie;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -34,23 +39,32 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 
 @RestController
 @RequestMapping("/auth")
 public class AuthController {
   private final AccountService accountService;
+  private final AccountPlayerSignInLimits signInLimits;
+
+  @Value("${firemud.first-walk.browser.enabled:false}")
+  private boolean browserSignIn;
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
-      justification = "AccountService is injected and not exposed")
-  public AuthController(AccountService accountService) {
+      justification = "AccountService and the sign-in limits are injected and not exposed")
+  public AuthController(AccountService accountService, AccountPlayerSignInLimits signInLimits) {
     this.accountService = accountService;
+    this.signInLimits = signInLimits;
   }
 
   @PostMapping("/login")
   public ResponseEntity<ApiResponse<AuthenticationResult>> login(
       @Valid @RequestBody LoginRequest request) {
-    AuthenticationResult auth = accountService.authenticate(request.username(), request.password());
+    AuthenticationResult auth =
+        signIn(
+            request.username(),
+            () -> accountService.authenticate(request.username(), request.password()));
     return ResponseEntity.ok(ApiResponse.success(auth));
   }
 
@@ -58,7 +72,10 @@ public class AuthController {
   public ResponseEntity<ApiResponse<PlayerBootstrapResult>> playerBootstrap(
       @Valid @RequestBody PlayerBootstrapRequest request) {
     PlayerBootstrapResult bootstrap =
-        accountService.issuePlayerBootstrap(request.accountIdentifier(), request.secret());
+        signIn(
+            request.accountIdentifier(),
+            () ->
+                accountService.issuePlayerBootstrap(request.accountIdentifier(), request.secret()));
     return ResponseEntity.ok(ApiResponse.success(bootstrap));
   }
 
@@ -146,7 +163,10 @@ public class AuthController {
   @PostMapping("/complete-password-reset")
   public ResponseEntity<ApiResponse<Void>> completePasswordReset(
       @Valid @RequestBody CompletePasswordResetRequest request) {
-    accountService.completePasswordReset(request);
+    signInLimits.bounded(() -> {
+      accountService.completePasswordReset(request);
+      return null;
+    });
     return ResponseEntity.ok(ApiResponse.success(null));
   }
 
@@ -169,6 +189,14 @@ public class AuthController {
       @Valid @RequestBody UsernameRecoveryRequest request) {
     accountService.sendUsernameReminder(request);
     return ResponseEntity.ok(ApiResponse.success(null));
+  }
+
+  /** This listener authenticates no Gateway, so it takes no client address from a header. */
+  private <T> T signIn(String name, Supplier<T> check) {
+    if (browserSignIn) {
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+    }
+    return signInLimits.signIn(null, AccountCredentialAbuseService.Transport.HTTP, name, check);
   }
 
   private String extractBearerToken(String authorization) {

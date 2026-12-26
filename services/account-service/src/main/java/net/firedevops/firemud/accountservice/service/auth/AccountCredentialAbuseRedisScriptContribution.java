@@ -36,7 +36,7 @@ public final class AccountCredentialAbuseRedisScriptContribution
         descriptor(
             BUCKET_ID,
             "redis/account_credential_abuse_bucket_v1.lua",
-            "e873e02e90a2c08426865c97b1917f4576c3bf3d0c125a9932613f26f65ce948",
+            "a3c9d93aa5ee25676065ec0be46444eb8c7f1ce9e69ee6f92536c20accc8226c",
             "subject"),
         descriptor(
             ADMISSION_ID,

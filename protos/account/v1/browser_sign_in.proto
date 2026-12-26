@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package account.v1;
+
+option java_package = "net.firedevops.firemud.account.v1";
+option java_multiple_files = true;
+
+// One HTTP sign-in attested by the Gateway workload. Never replay a credential check.
+service AccountBrowserSignInService {
+  rpc IssuePlayerBootstrap(IssuePlayerBootstrapRequest) returns (IssuePlayerBootstrapResponse);
+}
+
+// Exactly one decoded value for each field, including the verified HTTP address.
+message IssuePlayerBootstrapRequest {
+  repeated string account_identifier = 1 [debug_redact = true];
+  repeated string secret = 2 [debug_redact = true];
+  repeated string canonical_client_address = 3 [debug_redact = true];
+}
+
+message BrowserBootstrap {
+  string account_id = 1;
+  string bootstrap_token = 2 [debug_redact = true];
+  string issued_at = 3;
+  string expires_at = 4;
+}
+
+enum BrowserSignInRefusal {
+  BROWSER_SIGN_IN_REFUSAL_UNSPECIFIED = 0;
+  BROWSER_SIGN_IN_REFUSAL_INVALID_CREDENTIALS = 1;
+  BROWSER_SIGN_IN_REFUSAL_ACCOUNT_LOCKED = 2;
+  BROWSER_SIGN_IN_REFUSAL_RETRY_LATER = 3;
+  BROWSER_SIGN_IN_REFUSAL_ABUSE_CONTROL_UNAVAILABLE = 4;
+}
+
+message IssuePlayerBootstrapResponse {
+  oneof result {
+    BrowserBootstrap bootstrap = 1;
+    BrowserSignInRefusal refusal = 2;
+  }
+}
