@@ -526,9 +526,13 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           assertThat(cluster.numericTickInstances()).isZero();
           cluster.restartGameSession();
         }
-        var second = cluster.accounts().player(PASSWORD);
-        try (var returning = playing(cluster, first, world, false)) {
+        // A clean restart releases the old grant. A retry loop would hide a leaked lease.
+        try (var returning = cluster.connect()) {
+          signIn(returning, first);
+          assertThat(returning.type("JOIN " + world)).startsWith("OK");
+          assertThat(returning.type("PLAY " + world)).startsWith("OK");
           assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
+          var second = cluster.accounts().player(PASSWORD);
           try (var other = playing(cluster, second, world, true)) {
             assertThat(other.type("LOOK")).contains(FIRST_ROOM);
             assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
