@@ -45,11 +45,13 @@ final class RegionBatch {
     var turn = pick.getTurn();
     var writer = turn.getOwner();
     var scope = writer.getRegion();
-    var region = lock(tx, writer);
+    var region = lockForWork(tx, writer);
     require(
         "ACTIVE".equals(text(region, "state"))
             && region.get("open_batch_id") == null
             && turn.getTickId() == number(region, "last_tick") + 1);
+    // Intake may be replacing or cancelling one of these commands right now.
+    lockActors(tx, scope, pick.getMovesList().stream().map(ActorKey::new).toList());
     var ids = pick.getMovesList().stream().map(PickedMove::getCommandId).toList();
     var waiting = new HashMap<String, PickedMove>();
     var effects = new HashMap<String, String>();
@@ -242,7 +244,7 @@ final class RegionBatch {
 
   static List<Outcome> finish(
       DSLContext tx, RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers) {
-    var region = lock(tx, writer.getRegion());
+    var region = lockForWork(tx, writer.getRegion());
     var scope = writer.getRegion();
     require(batch.turn().getOwner().getRegion().equals(scope));
     var openId = Optional.ofNullable(text(region, "open_batch_id"));
@@ -276,6 +278,9 @@ final class RegionBatch {
         ("ACTIVE".equals(text(region, "state")) || "SETTLING".equals(text(region, "state")))
             && BatchTransitions.finish(progress, writer, batch, false, answers)
                 == BatchTransitions.Finish.COMMIT);
+    // A step saved during this finish must be paced or dropped by it, so wait for its intake first.
+    lockSessionsAndActors(
+        tx, scope, batch.plans().stream().map(p -> new ActorKey(p.getMove())).toList());
     var open = read(tx, region);
     require(open.batch().equals(batch));
     var ends = new ArrayList<End>();

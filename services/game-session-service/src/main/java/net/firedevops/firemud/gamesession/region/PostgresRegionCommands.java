@@ -133,7 +133,7 @@ public final class PostgresRegionCommands
                 correlation,
                 target.intervalMs());
           }
-          var row = lock(tx, scope);
+          var row = lockForOwnerChange(tx, scope);
           var current = owner(row);
           require(!List.of("STALLED", "PAUSED").contains(text(row, "state")));
           boolean newEpoch = current.getRegionEpoch() != target.epoch();
@@ -216,7 +216,7 @@ public final class PostgresRegionCommands
     return transaction(
         db,
         tx -> {
-          lock(tx, owner);
+          lockForOwnerChange(tx, owner);
           var r = owner.getRegion();
           return tx.fetch(WAITING, r.getTenantId(), r.getGameInstanceId(), r.getRegionId())
               .map(CommandSql::address);
@@ -228,7 +228,7 @@ public final class PostgresRegionCommands
     return transaction(
         db,
         tx -> {
-          var row = lock(tx, owner);
+          var row = lockForOwnerChange(tx, owner);
           require(row.get("open_batch_id") == null);
           if ("ACTIVE".equals(text(row, "state"))) return true;
           require("SETTLING".equals(text(row, "state")));
@@ -309,7 +309,7 @@ public final class PostgresRegionCommands
     return transaction(
         db,
         tx -> {
-          var region = lock(tx, owner);
+          var region = lockForWork(tx, owner);
           require(
               List.of("ACTIVE", "SETTLING").contains(text(region, "state"))
                   && batchId.equals(text(region, "open_batch_id")));
@@ -386,7 +386,7 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          var region = lock(tx, owner);
+          var region = lockForWork(tx, owner);
           var open = text(region, "open_batch_id");
           if (open != null) {
             require(
@@ -467,7 +467,7 @@ public final class PostgresRegionCommands
     return transaction(
         db,
         tx -> {
-          var regionState = text(lock(tx, owner), "state");
+          var regionState = text(lockForWork(tx, owner), "state");
           require("ACTIVE".equals(regionState) || "SETTLING".equals(regionState));
           var r = owner.getRegion();
           var h = address.holder();
@@ -593,8 +593,9 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          require("ACTIVE".equals(text(lock(tx, owner), "state")));
+          require("ACTIVE".equals(text(lockForWork(tx, owner), "state")));
           var r = owner.getRegion();
+          lockSessionsAndActors(tx, r, List.of(new ActorKey(namespace, actor)));
           var row =
               tx.fetchSingle(
                   """
@@ -637,7 +638,7 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          lock(tx, owner);
+          lockForWork(tx, owner);
           var row = binding(tx, address);
           if (row == null || row.get("end_reason") != null) {
             throw new IllegalStateException("Regional command precondition changed");
@@ -663,7 +664,7 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          lock(tx, address.region());
+          lockForWork(tx, address.region());
           var s = binding(tx, address);
           if (s == null || s.get("end_reason") != null) return false;
           close(tx, s);
@@ -710,7 +711,7 @@ public final class PostgresRegionCommands
     transaction(
         db,
         tx -> {
-          lock(tx, address.region());
+          lockForWork(tx, address.region());
           var s = binding(tx, address);
           if (s == null) return false;
           require(s.get("end_reason") != null && number(s, "places_used") == 0);

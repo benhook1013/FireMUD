@@ -281,13 +281,15 @@ final class CommandAdmission {
   static List<Optional<Reply>> save(DSLContext tx, List<Input> inputs, Duration allowance) {
     String keys = json(inputs.stream().map(i -> new Key(i.command())).toList());
     var regions = new HashMap<CommandRegion, Record>();
+    // Shut out an owner change but never a tick. The tick may still advance, so last_tick is
+    // only a lower bound here. Seal takes the open tick and never one that already closed.
     for (var r :
         tx.fetch(
             KEYS
                 + """
                 select r.* from gs_command_region r join
                  (select distinct tenant_id,game_instance_id,region_id from keys) k using(tenant_id,game_instance_id,region_id)
-                order by tenant_id,game_instance_id,region_id for share of r skip locked
+                order by tenant_id,game_instance_id,region_id for key share of r skip locked
                 """,
             keys)) regions.put(region(r), r);
     var active =
