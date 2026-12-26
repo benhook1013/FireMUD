@@ -17,8 +17,8 @@ import java.util.Optional;
  * <p>Call it for every tick while they are fighting. A late call never takes time away from the
  * player: a strike lands on the first tick resolved at or after its time, and the next warning is
  * counted in full from there. Outside a fight, a waiting action still needs a call on the player's
- * {@link PlayerState#readyAt()} tick. With no waiting action, calls are only needed when the
- * player does something or their state is read, because recovery is worked out from elapsed ticks.
+ * {@link PlayerState#readyAt()} tick. With no waiting action, calls are only needed when the player
+ * does something or their state is read, because recovery is worked out from elapsed ticks.
  *
  * <p>The caller makes sure that only the player in the fight is resolved against a fighting
  * creature.

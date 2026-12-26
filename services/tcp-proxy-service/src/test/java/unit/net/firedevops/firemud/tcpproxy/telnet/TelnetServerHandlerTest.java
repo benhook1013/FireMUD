@@ -2635,7 +2635,8 @@ class TelnetServerHandlerTest {
     channel.writeInbound("HELP\r\n");
     assertFalse(channel.isOpen());
     assertThat(channel.outboundMessages()).isEmpty();
-    assertEquals(1.0, registry.counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
+    assertEquals(
+        1.0, registry.counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
   }
 
   @Test
@@ -2646,8 +2647,9 @@ class TelnetServerHandlerTest {
     channel.outboundMessages().clear();
     setWritable(channel, false);
     ByteBuf response = Unpooled.buffer(3).writeByte(255).writeByte(251).writeByte(1);
-    var method = TelnetServerHandler.class.getDeclaredMethod(
-        "answer", ChannelHandlerContext.class, Object.class);
+    var method =
+        TelnetServerHandler.class.getDeclaredMethod(
+            "answer", ChannelHandlerContext.class, Object.class);
     method.setAccessible(true);
     var ctx = channel.pipeline().context(handler);
     method.invoke(handler, ctx, response);
@@ -2655,7 +2657,8 @@ class TelnetServerHandlerTest {
     assertFalse(channel.isOpen());
     handler.channelRead0(ctx, "HELP\r\n");
     assertThat(channel.outboundMessages()).isEmpty();
-    assertEquals(1.0, registry.counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
+    assertEquals(
+        1.0, registry.counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
   }
 
   /** Hold exactly one write below the watermark without completing its promise. */
@@ -2672,27 +2675,33 @@ class TelnetServerHandlerTest {
     var listener = new AtomicReference<WebSocket.Listener>();
     WebSocket socket = mock(WebSocket.class);
     AtomicInteger credits = new AtomicInteger();
-    doAnswer(call -> {
-      credits.addAndGet(Math.toIntExact((Long) call.getArgument(0)));
-      return null;
-    }).when(socket).request(anyLong());
+    doAnswer(
+            call -> {
+              credits.addAndGet(Math.toIntExact((Long) call.getArgument(0)));
+              return null;
+            })
+        .when(socket)
+        .request(anyLong());
     var unfinished = new AtomicReference<ChannelPromise>();
-    var hold = new ChannelOutboundHandlerAdapter() {
-      @Override
-      public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
-        if ("a room\n".equals(msg)) {
-          assertThat(unfinished.compareAndSet(null, promise)).isTrue();
-          return;
-        }
-        ctx.write(msg, promise);
-      }
-    };
-    TelnetServerHandler handler = newHandler(
-        registry, false,
-        (ip, id, instance, tenant, world, realm, pointer, opened) -> {
-          listener.set(opened);
-          return new CompletableFuture<>();
-        });
+    var hold =
+        new ChannelOutboundHandlerAdapter() {
+          @Override
+          public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+            if ("a room\n".equals(msg)) {
+              assertThat(unfinished.compareAndSet(null, promise)).isTrue();
+              return;
+            }
+            ctx.write(msg, promise);
+          }
+        };
+    TelnetServerHandler handler =
+        newHandler(
+            registry,
+            false,
+            (ip, id, instance, tenant, world, realm, pointer, opened) -> {
+              listener.set(opened);
+              return new CompletableFuture<>();
+            });
     EmbeddedChannel channel = new EmbeddedChannel(hold, handler);
     channel.freezeTime();
     channel.outboundMessages().clear();
@@ -2722,7 +2731,9 @@ class TelnetServerHandlerTest {
     fixture.unfinished().get().setSuccess();
     fixture.channel().runPendingTasks();
     assertEquals(1, fixture.credits().get());
-    fixture.channel().advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis(), MILLISECONDS);
+    fixture
+        .channel()
+        .advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis(), MILLISECONDS);
     fixture.channel().runScheduledPendingTasks();
     assertTrue(fixture.channel().isOpen());
     fixture.channel().finishAndReleaseAll();
@@ -2735,7 +2746,9 @@ class TelnetServerHandlerTest {
     fixture.listener().onText(fixture.socket(), "a room", true);
     assertThat(fixture.unfinished().get()).isNotNull();
     assertTrue(fixture.channel().isWritable());
-    fixture.channel().advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() - 1, MILLISECONDS);
+    fixture
+        .channel()
+        .advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis() - 1, MILLISECONDS);
     fixture.channel().runScheduledPendingTasks();
     assertTrue(fixture.channel().isOpen());
     assertEquals(0, fixture.credits().get());
@@ -2745,7 +2758,9 @@ class TelnetServerHandlerTest {
     fixture.unfinished().get().trySuccess();
     fixture.channel().runPendingTasks();
     assertEquals(0, fixture.credits().get());
-    assertEquals(1.0, fixture.registry().counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
+    assertEquals(
+        1.0,
+        fixture.registry().counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
     fixture.channel().finishAndReleaseAll();
   }
 
@@ -2759,9 +2774,13 @@ class TelnetServerHandlerTest {
     assertFalse(fixture.channel().isOpen());
     assertEquals(0, fixture.credits().get());
     assertEquals(1.0, fixture.registry().counter("discarded").count());
-    fixture.channel().advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis(), MILLISECONDS);
+    fixture
+        .channel()
+        .advanceTimeBy(TelnetServerHandler.UNREAD_OUTPUT_TIMEOUT.toMillis(), MILLISECONDS);
     fixture.channel().runScheduledPendingTasks();
-    assertEquals(0.0, fixture.registry().counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
+    assertEquals(
+        0.0,
+        fixture.registry().counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
     fixture.channel().finishAndReleaseAll();
   }
 

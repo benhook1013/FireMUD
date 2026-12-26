@@ -886,7 +886,11 @@ class TelnetServerTest {
   }
 
   private static double proxyProtocolDiscards(MeterRegistry registry) {
-    return registry.get("tcpproxy.telnet.discarded").tag("reason", "proxy_protocol").counter().count();
+    return registry
+        .get("tcpproxy.telnet.discarded")
+        .tag("reason", "proxy_protocol")
+        .counter()
+        .count();
   }
 
   private static String serverName(String client) {

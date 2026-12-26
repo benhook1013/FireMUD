@@ -165,7 +165,8 @@ public final class TelnetServer {
     this.maxBufferedLines = maxBufferedLines;
     this.meterRegistry = Objects.requireNonNull(meterRegistry, "meterRegistry");
     this.connectionCounter = meterRegistry.counter("tcpproxy.connections.total");
-    this.discardedCommandCounter = meterRegistry.counter("tcpproxy.telnet.discarded", "reason", "other");
+    this.discardedCommandCounter =
+        meterRegistry.counter("tcpproxy.telnet.discarded", "reason", "other");
     this.proxyProtocolDiscardedCounter =
         meterRegistry.counter("tcpproxy.telnet.discarded", "reason", "proxy_protocol");
     this.tlsMisconfigCounter = meterRegistry.counter("tcpproxy.tls.misconfig");
@@ -604,8 +605,7 @@ public final class TelnetServer {
   private final class EdgeOpening extends SimpleChannelInboundHandler<HAProxyMessage> {
     private final SocketChannel channel;
     private String clientIp;
-    private boolean refused;
-    private boolean authenticated;
+    private boolean settled;
 
     EdgeOpening(SocketChannel channel) {
       this.channel = channel;
@@ -643,7 +643,7 @@ public final class TelnetServer {
         return;
       }
       // Capacity rejection is not a PROXY protocol failure once the edge is authenticated.
-      authenticated = true;
+      settle();
       if (!acquireSlotOrClose(channel, clientIp)) return;
       ctx.pipeline().remove(ReadTimeoutHandler.class);
       openTelnet(channel, clientIp);
@@ -668,10 +668,16 @@ public final class TelnetServer {
       ctx.close();
     }
 
+    /** True the first time only: an edge connection is let in or refused once. */
+    private boolean settle() {
+      if (settled) return false;
+      settled = true;
+      return true;
+    }
+
     private void recordRefusal(String reason) {
       // One failure can arrive as an event, an exception, and an inactive channel.
-      if (refused || authenticated) return;
-      refused = true;
+      if (!settle()) return;
       proxyProtocolDiscardedCounter.increment();
       logger.warn("Closing a connection to the edge listener: {}", reason);
     }
