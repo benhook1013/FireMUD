@@ -50,17 +50,32 @@ public interface RegionCommands {
 
   record Outcome(String commandId, State state, String reason, Optional<Long> appliedVersion) {}
 
-  record Notice(String id, List<Result> results) {
+  enum RecipientKind {
+    CONNECTION,
+    SERVICE
+  }
+
+  record Notice(String id, RecipientKind recipientKind, String recipient, List<Result> results) {
     public Notice {
       results = List.copyOf(results);
+      if (recipientKind == null || recipient.isBlank() || results.isEmpty()) {
+        throw new IllegalArgumentException("Missing notice recipient or results");
+      }
+      for (var result : results) {
+        if (recipientKind == RecipientKind.CONNECTION
+            ? result.address().filter(a -> recipient.equals(a.server())).isEmpty()
+            : result.address().isPresent()) {
+          throw new IllegalArgumentException("Result does not belong to notice recipient");
+        }
+      }
     }
   }
 
   record Result(
-      Address address,
+      Optional<Address> address,
       String commandId,
       State state,
-      long brokenPath,
+      Optional<Long> brokenPath,
       String reason,
       Optional<Long> appliedVersion,
       Optional<Long> room) {}
@@ -81,7 +96,7 @@ public interface RegionCommands {
 
     List<Outcome> finish(RegionOwner writer, Sealed batch, Optional<MoveBatchAnswers> answers);
 
-    /** The current governing generation for each waiting actor. Omit none during transfer. */
+    /** Governing generations of waiting player commands only. Hold transfers until resolved. */
     List<Address> waiting(RegionOwner owner);
 
     /** Recheck all holders under lock. On transfer or any change return false and stay settling. */
