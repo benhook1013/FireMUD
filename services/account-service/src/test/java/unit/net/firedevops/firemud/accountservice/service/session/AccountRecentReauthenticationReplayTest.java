@@ -33,6 +33,8 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerati
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.ScopeState;
 import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinator;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import org.junit.jupiter.api.Test;
@@ -136,6 +138,89 @@ class AccountRecentReauthenticationReplayTest {
     verify(f.crypto, times(2)).recentReauthenticationRequestMac(eq("prior-key"), any());
     verify(f.repository, never()).countReplayFailures(any());
     verify(f.repository, never()).recordReplayFailure(any());
+  }
+
+  @Test
+  void operatorReplayNeedsNoAdmissionOrCredentialCheck() {
+    var f = new Fixture();
+    when(f.crypto.recentReauthenticationRequestMac(eq("prior-key"), any()))
+        .thenReturn("a".repeat(64));
+    assertThat(f.reauthenticateOperator()).isSameAs(f.evidence);
+    verifyNoInteractions(f.primary, f.abuse, f.custody);
+  }
+
+  @Test
+  void operatorDenialCommitsLocallyThenSpendsTheSharedBudget() {
+    var f = new Fixture();
+    var admission = f.freshOperatorAttempt();
+    when(f.primary.authenticateControlUiPrimaryIdentity(
+            eq("person@example.test"), eq("test-only-secret"), any(Runnable.class)))
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          throw new AuthenticationException("AUTH_INVALID_CREDENTIALS", "Invalid credentials");
+        });
+    assertThatThrownBy(f::reauthenticateOperator).isInstanceOf(AuthenticationException.class);
+    var order = inOrder(f.transactions, f.custody, f.accounts, f.primary);
+    order.verify(f.transactions).commit(any());
+    order
+        .verify(f.custody)
+        .admit(
+            new AccountCredentialAbuseService.CredentialSourceContext(
+                DevOperatorInvocationFixture.ADDRESS, AccountCredentialAbuseService.Transport.HTTP),
+            "person@example.test");
+    order.verify(f.custody).lockVerification(admission);
+    order.verify(f.accounts).findByAccountUuidForUpdate(f.account);
+    order.verify(f.primary).authenticateControlUiPrimaryIdentity(any(), any(), any(Runnable.class));
+    order.verify(f.transactions).commit(any());
+    order.verify(f.custody).recordFailure(admission);
+    verify(f.custody, never()).completeVerificationWithoutFailure(any());
+    verify(f.repository, never()).insert(any(), any(), any());
+  }
+
+  @Test
+  void operatorAttemptIsReleasedWhenNoCredentialWasCheckedOrItWasCorrect() {
+    // Policy unavailable before the check, permit expired in the hook, then a verified identity
+    // whose current authority cannot be read.
+    for (int stage = 0; stage < 3; stage++) {
+      var f = new Fixture();
+      var admission = f.freshOperatorAttempt();
+      if (stage == 0) {
+        when(f.policies.resolveCurrentForPurpose(any()))
+            .thenThrow(new IllegalStateException("policy unavailable"));
+      } else {
+        if (stage == 1) when(f.abuse.isUsable(any())).thenReturn(false);
+        var identity = mock(AccountServiceImpl.ControlUiPrimaryIdentity.class);
+        when(identity.accountId()).thenReturn(f.account);
+        when(f.primary.authenticateControlUiPrimaryIdentity(any(), any(), any(Runnable.class)))
+            .thenAnswer(call -> {
+              call.getArgument(2, Runnable.class).run();
+              return identity;
+            });
+        when(f.generations.read(any())).thenThrow(new IllegalStateException("authority busy"));
+      }
+      assertThatThrownBy(f::reauthenticateOperator).isNotInstanceOf(AuthenticationException.class);
+      // An expired permit must stop the check before the account's authority is read.
+      verify(f.generations, times(stage == 2 ? 1 : 0)).read(any());
+      var order = inOrder(f.transactions, f.custody);
+      order.verify(f.custody).lockVerification(admission);
+      order.verify(f.transactions).rollback(any());
+      order.verify(f.custody).completeVerificationWithoutFailure(admission);
+      verify(f.custody, never()).recordFailure(any());
+    }
+  }
+
+  @Test
+  void operatorAttemptWithAnUnknownCredentialResultStaysReserved() {
+    var f = new Fixture();
+    f.freshOperatorAttempt();
+    when(f.primary.authenticateControlUiPrimaryIdentity(any(), any(), any(Runnable.class)))
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          throw new IllegalStateException("database lost during the check");
+        });
+    assertThatThrownBy(f::reauthenticateOperator).hasMessageContaining("database lost");
+    verify(f.custody, never()).completeVerificationWithoutFailure(any());
+    verify(f.custody, never()).recordFailure(any());
   }
 
   @Test
@@ -678,6 +763,9 @@ class AccountRecentReauthenticationReplayTest {
         mock(AccountRecentReauthenticationEvidence.class);
     final AccountRecentReauthenticationRepository.ReplayProof proof =
         new AccountRecentReauthenticationRepository.ReplayProof("prior-key", "a".repeat(64));
+    final AccountCredentialAbuseService abuse = mock(AccountCredentialAbuseService.class);
+    final AccountCredentialAdmissionCoordinator custody =
+        mock(AccountCredentialAdmissionCoordinator.class);
     final AccountRecentReauthenticationService service;
     final String purpose;
 
@@ -710,7 +798,31 @@ class AccountRecentReauthenticationReplayTest {
               policies,
               transactions,
               Clock.systemUTC(),
-              crypto);
+              crypto,
+              abuse,
+              custody);
+    }
+
+    AccountCredentialAdmissionCoordinator.Admission freshOperatorAttempt() {
+      when(repository.findByRequest(requestId)).thenReturn(Optional.empty());
+      var row = new Account();
+      row.setId(1L);
+      row.setAccountUuid(account);
+      row.setAccountUuidSourceNumericId(row.getId());
+      row.setAccountUuidProvenance(AccountIdentityProvenance.ACCOUNT_REPOSITORY_INSERT);
+      row.setEmail("person@example.test");
+      when(accounts.findByAccountUuidForUpdate(account)).thenReturn(Optional.of(row));
+      var admission = mock(AccountCredentialAdmissionCoordinator.Admission.class);
+      var permit = mock(AccountCredentialAbuseService.Permit.class);
+      when(admission.permit()).thenReturn(permit);
+      when(abuse.isUsable(permit)).thenReturn(true);
+      when(custody.admit(any(), any())).thenReturn(admission);
+      return admission;
+    }
+
+    AccountRecentReauthenticationEvidence reauthenticateOperator() {
+      return DevOperatorInvocationFixture.asOperator(
+          () -> service.reauthenticateDevOperator(request(operation)));
     }
 
     AccountRecentReauthenticationService.Request request(UUID creationOperation) {

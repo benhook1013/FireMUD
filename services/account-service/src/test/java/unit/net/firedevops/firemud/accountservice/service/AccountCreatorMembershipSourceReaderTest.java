@@ -16,6 +16,7 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEv
 import net.firedevops.firemud.accountservice.repository.AccountJoinOperationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantCreationBootstrapOperationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRoleSnapshotRepository;
@@ -42,6 +43,7 @@ class AccountCreatorMembershipSourceReaderTest {
   @Mock private AccountAuthorityOutboxRepository outbox;
   @Mock private AccountAuthoritySourceEvidenceRepository sources;
   @Mock private AccountTenantCreationBootstrapOperationRepository operations;
+  @Mock private AccountTenantAuthorityEventRepository tenantEvents;
   @Mock private CompositeSnapshot upstream;
   @InjectMocks private AccountCreatorMembershipSourceReader reader;
 

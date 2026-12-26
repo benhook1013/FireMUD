@@ -1816,7 +1816,13 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
             generations,
             authorityOutbox,
             authoritySources,
-            bootstrapOperations);
+            bootstrapOperations,
+            new AccountTenantAuthorityEventRepository(
+                dsl,
+                authorityOutbox,
+                new AccountTenantEntitlementOutboxRepository(dsl),
+                identities,
+                generations));
     var bootstraps =
         new AccountTenantCreationBootstrapService(
             c.accounts,

@@ -7,7 +7,9 @@ import java.util.List;
 import java.util.UUID;
 import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorRequest;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
+import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentOutcome;
 import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentReceipt;
+import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentRefusal;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePayload;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
@@ -51,6 +53,62 @@ class OrdinaryDevPreseededAssignmentWireTest {
     assertThat(
             OrdinaryDevPreseededAssignmentWire.committedReceipt(grant, canonical, request, receipt))
         .isEqualTo(receipt.toByteArray());
+    var held =
+        PreseededAssignmentOperationCodec.fromStored(
+            action,
+            request.toByteArray(),
+            grant.digest(),
+            grant.validBeforeEpochMillis(),
+            DevOperatorCustody.Outcome.HELD,
+            null,
+            null);
+    var requestWire = PreseededAssignmentOperationCodec.request(action.operatorOperationId());
+    assertThat(PreseededAssignmentOperationCodec.fromRequest(requestWire))
+        .isEqualTo(action.operatorOperationId());
+    assertThatThrownBy(() ->
+            PreseededAssignmentOperationCodec.fromRequest(
+                requestWire.toBuilder()
+                    .addOperatorOperationId(action.operatorOperationId().toString())
+                    .build()))
+        .isInstanceOf(IllegalArgumentException.class);
+    var heldWire = PreseededAssignmentOperationCodec.toResponse(held);
+    assertThat(
+            PreseededAssignmentOperationCodec.fromResponse(action.operatorOperationId(), heldWire))
+        .isEqualTo(held);
+    var settled =
+        PreseededAssignmentOperationCodec.fromStored(
+            action,
+            request.toByteArray(),
+            grant.digest(),
+            grant.validBeforeEpochMillis(),
+            DevOperatorCustody.Outcome.COMMITTED,
+            receipt.toByteArray(),
+            DevOperatorAction.sha256(receipt.toByteArray()));
+    var settledWire = PreseededAssignmentOperationCodec.toResponse(settled);
+    assertThat(
+            PreseededAssignmentOperationCodec.fromResponse(
+                action.operatorOperationId(), settledWire))
+        .isEqualTo(settled);
+    assertThatThrownBy(() -> PreseededAssignmentOperationCodec.fromResponse(id(99), settledWire))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+            PreseededAssignmentOperationCodec.fromResponse(
+                action.operatorOperationId(),
+                settledWire.toBuilder()
+                    .setCommittedReceiptDigest("sha256:" + "f".repeat(64))
+                    .build()))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+            PreseededAssignmentOperationCodec.fromResponse(
+                action.operatorOperationId(),
+                settledWire.toBuilder().setOriginalGrantDigest("sha256:" + "f".repeat(64)).build()))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+            PreseededAssignmentOperationCodec.fromResponse(
+                action.operatorOperationId(),
+                heldWire.toBuilder().setCommittedReceipt(receipt.toByteString()).build()))
+        .isInstanceOf(IllegalArgumentException.class);
+
     assertThatThrownBy(() ->
             OrdinaryDevPreseededAssignmentWire.requireAction(
                 action, request.toByteArray(), request))
@@ -71,6 +129,85 @@ class OrdinaryDevPreseededAssignmentWireTest {
             OrdinaryDevPreseededAssignmentWire.committedReceipt(
                 grant, canonical, request, receipt.toBuilder().clearOriginalGrantDigest().build()))
         .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void onlyTheExactRecordedOutcomeSettlesTheOriginalOrder() {
+    var request = request();
+    byte[] canonical = OrdinaryDevPreseededAssignmentWire.canonicalIntent(request);
+    var action =
+        new DevOperatorAction(
+            DevOperatorAction.Kind.ASSIGN_PRESEEDED,
+            id(8),
+            id(1),
+            id(9),
+            id(3),
+            id(10),
+            id(2),
+            id(6),
+            "sha256:" + "a".repeat(64),
+            "sha256:" + DIGEST);
+    var grant = new DevOperatorGrant(action, id(12), "sha256:" + "a".repeat(64), 12345L);
+    var receipt =
+        OrdinaryDevPreseededActorAssignmentReceipt.newBuilder()
+            .setSchemaVersion(1)
+            .setIntent(request)
+            .setCharacterUuid(id(11).toString())
+            .setMembershipAuthorityGeneration(2)
+            .setPublishedOwnerProofDigest("c".repeat(64))
+            .setAccountStagingEvidenceDigest("d".repeat(64))
+            .setAccountAuthoritySnapshotDigest("e".repeat(64))
+            .setOriginalGrantDigest(grant.digest())
+            .build();
+    var refusal =
+        OrdinaryDevPreseededActorAssignmentRefusal.newBuilder()
+            .setSchemaVersion(1)
+            .setIntent(request)
+            .setOriginalGrantDigest(grant.digest())
+            .setExpiredGrantEpochMillis(12345L)
+            .build();
+    var empty = OrdinaryDevPreseededActorAssignmentOutcome.newBuilder().setSchemaVersion(1).build();
+
+    var committed =
+        OrdinaryDevPreseededAssignmentWire.terminal(
+            grant, canonical, request, empty.toBuilder().setCommitted(receipt).build());
+    assertThat(committed.action()).isEqualTo(action);
+    assertThat(committed.outcome()).isEqualTo(DevOperatorCustody.Outcome.COMMITTED);
+    assertThat(committed.receiptBytes()).isEqualTo(receipt.toByteArray());
+    var refused =
+        OrdinaryDevPreseededAssignmentWire.terminal(
+            grant, canonical, request, empty.toBuilder().setRefused(refusal).build());
+    assertThat(refused.action()).isEqualTo(action);
+    assertThat(refused.outcome()).isEqualTo(DevOperatorCustody.Outcome.NOT_APPLIED);
+    assertThat(refused.receiptBytes()).isEqualTo(refusal.toByteArray());
+
+    var otherIntent =
+        OrdinaryDevPreseededAssignmentWire.bindIntent(
+            request.toBuilder()
+                .clearMutationIntentDigest()
+                .setCorePayload(request.getCorePayload().toBuilder().setDisplayName("West"))
+                .build());
+    String otherDigest = "sha256:" + "f".repeat(64);
+    for (var wrong :
+        List.of(
+            empty,
+            empty.toBuilder().setSchemaVersion(2).setRefused(refusal).build(),
+            empty.toBuilder().setCommitted(receipt.toBuilder().setIntent(otherIntent)).build(),
+            empty.toBuilder()
+                .setCommitted(receipt.toBuilder().setOriginalGrantDigest(otherDigest))
+                .build(),
+            empty.toBuilder().setRefused(refusal.toBuilder().setIntent(otherIntent)).build(),
+            empty.toBuilder().setRefused(refusal.toBuilder().clearIntent()).build(),
+            empty.toBuilder()
+                .setRefused(refusal.toBuilder().setOriginalGrantDigest(otherDigest))
+                .build(),
+            empty.toBuilder()
+                .setRefused(refusal.toBuilder().setExpiredGrantEpochMillis(12346L))
+                .build())) {
+      assertThatThrownBy(
+              () -> OrdinaryDevPreseededAssignmentWire.terminal(grant, canonical, request, wrong))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
   }
 
   @Test
@@ -187,6 +324,12 @@ class OrdinaryDevPreseededAssignmentWireTest {
   @Test
   void changedPayloadFixtureOrScopeCannotReuseOriginalDigest() {
     var request = request();
+    assertThat(
+            OrdinaryDevPreseededAssignmentWire.bindIntent(
+                request.toBuilder().clearMutationIntentDigest().build()))
+        .isEqualTo(request);
+    assertThatThrownBy(() -> OrdinaryDevPreseededAssignmentWire.bindIntent(request))
+        .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
             OrdinaryDevPreseededAssignmentWire.canonicalIntent(
                 request.toBuilder()
