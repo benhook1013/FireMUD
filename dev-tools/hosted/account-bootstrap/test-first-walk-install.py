@@ -247,7 +247,7 @@ class KeysTest(unittest.TestCase):
         def redis(*command, last=None):
             """``last`` is a last argument with bytes that no command line can hold."""
             return subprocess.run(["redis-cli", "-s", endpoint, *(["-x"] if last else []), *command], input=last,
-                                  capture_output=True, timeout=10, check=False).stdout.decode().strip()
+                                  capture_output=True, timeout=10, check=False).stdout.decode(errors="replace").strip()
 
         for _ in range(100):
             if redis("PING") == "PONG":
