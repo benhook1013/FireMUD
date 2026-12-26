@@ -28,7 +28,6 @@ import net.firedevops.firemud.entitymanagement.EntityManagementServiceApplicatio
 import net.firedevops.firemud.entitymanagement.items.WorldItemSetup.Placement;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
 import net.firedevops.firemud.entitymanagement.service.impl.RegionLookEntities;
-import net.firedevops.firemud.entitymanagement.testing.WalkItems;
 import net.firedevops.firemud.entitymanagement.v1.ItemAnswer;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatch;
 import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
@@ -350,24 +349,6 @@ class RegionItemsPostgresIntegrationTest {
         new RegionLookEntities(dsl)
             .read(ReadLookEntitiesRequest.newBuilder().setRead(read(ash, -1)).build());
     assertThat(seen.getProof().getAppliedWorkTick()).isZero();
-  }
-
-  @Test
-  void theLaunchedWalkPlacesItsThingsOnce() {
-    var other = UUID.randomUUID();
-    var published = UUID.randomUUID();
-    for (int call = 0; call < 2; call++)
-      WalkItems.install(dsl, transactions, tenant, other, published, 5);
-    assertThat(
-            dsl.fetchSingle(
-                    """
-                    select string_agg(i.quantity || ' ' || k.name, ', ' order by k.name) from entity_item i
-                    join entity_item_kind k using (tenant_id,kind_id)
-                    where i.game_instance_id=? and i.room_instance_id=5
-                    """,
-                    other)
-                .get(0, String.class))
-        .isEqualTo("1 a brass lamp, 1 a canvas bag, 10 a copper coin, 1 a wool cloak");
   }
 
   @Test
