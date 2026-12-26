@@ -331,10 +331,10 @@ class Server:
         self.save(certificate=digest)
 
     def check_internal_certificate(self):
-        """The install tool's certificates last a year and nothing renews them by itself."""
-        lasts = run(["openssl", "x509", "-in", self.folder / "telnet-edge/client.pem", "-noout", "-checkend", "2592000"],
+        """The install tool makes them all at once for a year, this one included, and nothing renews them yet."""
+        lasts = run(["openssl", "x509", "-in", self.folder / "telnet-edge/ca.crt", "-noout", "-checkend", "5184000"],
                     check=False, stdout=subprocess.DEVNULL)
-        require(lasts.returncode == 0, "The game's internal certificates run out within 30 days")
+        require(lasts.returncode == 0, "The game's internal certificates run out within 60 days")
 
     @staticmethod
     def check_certificate(path, pem):
