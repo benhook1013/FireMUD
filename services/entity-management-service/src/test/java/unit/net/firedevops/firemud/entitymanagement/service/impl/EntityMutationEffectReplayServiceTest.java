@@ -18,6 +18,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 class EntityMutationEffectReplayServiceTest {
+  private static final String DIGEST = "a".repeat(64);
   private final EntityMutationEffectRepository repository =
       Mockito.mock(EntityMutationEffectRepository.class);
   private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
@@ -39,6 +40,7 @@ class EntityMutationEffectReplayServiceTest {
                   1L,
                   effectId,
                   "PickupItemFromRoom",
+                  DIGEST,
                   mutation,
                   PickupItemFromRoomResponse::parseFrom))
           .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
@@ -55,6 +57,7 @@ class EntityMutationEffectReplayServiceTest {
     effect.setTenantId(1L);
     effect.setEffectId("effect-1");
     effect.setOperationName("PickupItemFromRoom");
+    effect.setRequestDigest(DIGEST);
     effect.setStatus("APPLIED");
     effect.setResponsePayload(pickupResponse("Torch").toByteArray());
     when(repository.findByTenantIdAndEffectId(1L, "effect-1")).thenReturn(Optional.of(effect));
@@ -67,7 +70,12 @@ class EntityMutationEffectReplayServiceTest {
 
     PickupItemFromRoomResponse response =
         service.execute(
-            1L, "effect-1", "PickupItemFromRoom", mutation, PickupItemFromRoomResponse::parseFrom);
+            1L,
+            "effect-1",
+            "PickupItemFromRoom",
+            DIGEST,
+            mutation,
+            PickupItemFromRoomResponse::parseFrom);
 
     assertThat(response.getInventoryItem().getItemName()).isEqualTo("Torch");
     assertThat(mutationCalled).isFalse();
@@ -87,12 +95,10 @@ class EntityMutationEffectReplayServiceTest {
     effect.setTenantId(1L);
     effect.setEffectId("effect-1");
     effect.setOperationName("PickupItemFromRoom");
+    effect.setRequestDigest(DIGEST);
     effect.setStatus("IN_PROGRESS");
-    when(repository.findByTenantIdAndEffectId(1L, "effect-1"))
-        .thenReturn(Optional.empty())
+    when(repository.tryClaim(1L, "effect-1", "PickupItemFromRoom", DIGEST))
         .thenReturn(Optional.of(effect));
-    when(repository.saveAndFlush(Mockito.any(EntityMutationEffect.class)))
-        .thenAnswer(invocation -> invocation.getArgument(0));
     PickupItemFromRoomResponse expected = pickupResponse("Lantern");
 
     PickupItemFromRoomResponse response =
@@ -100,13 +106,14 @@ class EntityMutationEffectReplayServiceTest {
             1L,
             "effect-1",
             "PickupItemFromRoom",
+            DIGEST,
             () -> expected,
             PickupItemFromRoomResponse::parseFrom);
 
     assertThat(response).isSameAs(expected);
     ArgumentCaptor<EntityMutationEffect> captor =
         ArgumentCaptor.forClass(EntityMutationEffect.class);
-    verify(repository).save(captor.capture());
+    verify(repository).complete(captor.capture());
     assertThat(captor.getValue().getStatus()).isEqualTo("APPLIED");
     assertThat(captor.getValue().getResponsePayload()).isEqualTo(expected.toByteArray());
     assertThat(
@@ -117,6 +124,29 @@ class EntityMutationEffectReplayServiceTest {
                 .counter()
                 .count())
         .isEqualTo(1.0);
+  }
+
+  @Test
+  void changedOperationCannotReuseEvenAnIdenticalDigest() {
+    var effect = new EntityMutationEffect();
+    effect.setOperationName("DropItemToRoom");
+    effect.setRequestDigest(DIGEST);
+    effect.setStatus("APPLIED");
+    effect.setResponsePayload(pickupResponse("Torch").toByteArray());
+    when(repository.findByTenantIdAndEffectId(1L, "effect-1")).thenReturn(Optional.of(effect));
+
+    assertThatThrownBy(() ->
+            service.execute(
+                1L,
+                "effect-1",
+                "PickupItemFromRoom",
+                DIGEST,
+                () -> {
+                  throw new AssertionError("must not apply");
+                },
+                PickupItemFromRoomResponse::parseFrom))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("different mutation");
   }
 
   private PickupItemFromRoomResponse pickupResponse(String itemName) {

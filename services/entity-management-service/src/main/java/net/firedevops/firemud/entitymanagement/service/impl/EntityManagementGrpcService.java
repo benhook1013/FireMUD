@@ -1,10 +1,19 @@
 package net.firedevops.firemud.entitymanagement.service.impl;
 
+import com.google.protobuf.CodedOutputStream;
+import com.google.protobuf.MessageLite;
 import io.grpc.stub.StreamObserver;
 import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.MeterRegistry;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.security.DigestOutputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
+import java.util.HexFormat;
+import java.util.Objects;
 import java.util.stream.Collectors;
 import net.firedevops.firemud.common.grpc.GrpcAppErrors;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -966,6 +975,7 @@ public class EntityManagementGrpcService
               actorScope.tenantId(),
               sourceId,
               "ApplyActorCondition",
+              mutationDigest(request.toBuilder().clearSessionAttestation().build(), claims),
               () -> {
                 ActorConditionStateDto activeCondition =
                     actorConditionMutationService.applyCondition(
@@ -1106,6 +1116,7 @@ public class EntityManagementGrpcService
               actorScope.tenantId(),
               request.getEffectId(),
               "WearEquipment",
+              mutationDigest(request.toBuilder().clearSessionAttestation().build(), claims),
               () -> {
                 CharacterEquipmentEntryDto dto =
                     equipmentService.wearItem(
@@ -1191,6 +1202,7 @@ public class EntityManagementGrpcService
               actorScope.tenantId(),
               request.getEffectId(),
               "RemoveEquipment",
+              mutationDigest(request.toBuilder().clearSessionAttestation().build(), claims),
               () -> {
                 CharacterEquipmentEntryDto dto =
                     equipmentService.removeWornItem(
@@ -1349,6 +1361,7 @@ public class EntityManagementGrpcService
               actorScope.tenantId(),
               request.getEffectId(),
               "PutItemIntoContainer",
+              mutationDigest(request.toBuilder().clearSessionAttestation().build(), claims),
               () -> {
                 var dto =
                     containerService.putItemIntoContainer(
@@ -1439,6 +1452,7 @@ public class EntityManagementGrpcService
               actorScope.tenantId(),
               request.getEffectId(),
               "TakeItemFromContainer",
+              mutationDigest(request.toBuilder().clearSessionAttestation().build(), claims),
               () -> {
                 var dto =
                     containerService.takeItemFromContainer(
@@ -1606,6 +1620,7 @@ public class EntityManagementGrpcService
               actorScope.tenantId(),
               request.getEffectId(),
               "PickupItemFromRoom",
+              mutationDigest(request.toBuilder().clearSessionAttestation().build(), claims),
               () -> {
                 var dto =
                     inventoryService.pickupItemFromRoom(
@@ -1698,6 +1713,7 @@ public class EntityManagementGrpcService
               actorScope.tenantId(),
               request.getEffectId(),
               "DropItemToRoom",
+              mutationDigest(request.toBuilder().clearSessionAttestation().build(), claims),
               () -> {
                 var dto =
                     inventoryService.dropItemToRoom(
@@ -2161,6 +2177,33 @@ public class EntityManagementGrpcService
         .setVisible(dto.visible())
         .setVisibleRef(dto.visibleRef() == null ? "" : dto.visibleRef())
         .build();
+  }
+
+  // Hash the typed request and validated context, never the renewable attestation token.
+  // The operation is compared separately. Length framing keeps field boundaries unambiguous.
+  private static String mutationDigest(
+      MessageLite request, GameplaySessionAttestationClaims claims) {
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      var out =
+          CodedOutputStream.newInstance(
+              new DigestOutputStream(OutputStream.nullOutputStream(), digest));
+      out.useDeterministicSerialization();
+      out.writeStringNoTag("entity-mutation/v1");
+      out.writeMessageNoTag(request);
+      out.writeStringNoTag(Objects.toString(claims.gameInstanceId(), ""));
+      out.writeStringNoTag(Objects.toString(claims.playableStateScope(), ""));
+      out.writeStringNoTag(Objects.toString(claims.sessionId(), ""));
+      out.writeStringNoTag(Objects.toString(claims.accountId(), ""));
+      if (request instanceof PutItemIntoContainerRequest
+          || request instanceof TakeItemFromContainerRequest) {
+        out.writeStringNoTag(Objects.toString(claims.roomInstanceId(), ""));
+      }
+      out.flush();
+      return HexFormat.of().formatHex(digest.digest());
+    } catch (NoSuchAlgorithmException | IOException ex) {
+      throw new IllegalStateException("Cannot bind mutation request", ex);
+    }
   }
 
   private GameplaySessionAttestationClaims requireGameplaySessionAttestation(

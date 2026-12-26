@@ -196,7 +196,7 @@ def migrate_observer_owners(repo, root):
         {
             "automation-scripting-service": ("automation_scripting_service", "1008"),
             "social-groups-service": ("social_groups_service", "1007"),
-            "entity-management-service": ("entity_management_service", "1028"),
+            "entity-management-service": ("entity_management_service", "1029"),
         },
         "observer-migrations-receipt.json",
     )
