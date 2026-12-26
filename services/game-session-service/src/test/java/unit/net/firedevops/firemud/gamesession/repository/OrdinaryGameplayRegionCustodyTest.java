@@ -12,6 +12,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.time.Clock;
@@ -83,6 +84,20 @@ class OrdinaryGameplayRegionCustodyTest {
 
     held.release(Region.of(identity));
     assertThat(held.serving(Region.of(identity))).isEmpty();
+  }
+
+  @Test
+  void latePlayReleaseOnlyDropsItsOwnReferenceAfterSchedulerHandoff() throws Exception {
+    var held = custody(null, Duration.ofHours(1));
+    var grant = grant();
+    var recipient = mock(RegionalLeaseOwner.class);
+    var installed = installation(first, grant, true);
+    when(owner.installForTransition(null, first, request, null, deadline)).thenReturn(installed);
+    held.install(identity, first, request, deadline).grant.handoffTo(recipient);
+    org.mockito.Mockito.clearInvocations(grant, recipient);
+    held.release(Region.of(identity));
+    assertThat(held.serving(Region.of(identity))).isEmpty();
+    verifyNoInteractions(grant, recipient);
   }
 
   @Test

@@ -1,0 +1,45 @@
+package net.firedevops.firemud.gamesession.region;
+
+import java.io.IOException;
+import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
+import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
+import net.firedevops.firemud.gamesession.repository.RegionalLeaseOwner;
+import net.firedevops.firemud.gamesession.service.impl.TickScheduler;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.data.redis.core.StringRedisTemplate;
+
+/** Import only from the first-walk cutover, after removing the numeric scheduler. */
+@EnableConfigurationProperties(RegionSettings.class)
+public class RegionalSchedulingConfiguration {
+  @Bean
+  static BeanFactoryPostProcessor rejectConcurrentEngines() {
+    return factory -> {
+      if (factory.getBeanNamesForType(TickScheduler.class,false,false).length != 0) {
+        throw new IllegalStateException("Cannot start both the numeric and regional tick schedulers");
+      }
+    };
+  }
+
+  @Bean
+  RegionalLeaseOwner regionalLeaseOwner(@CoordinationRedis StringRedisTemplate redis) throws IOException {
+    return new RegionalLeaseOwner(redis);
+  }
+
+  @Bean
+  RegionGrpcCalls regionCalls(FirstWalkWorkload workload) throws IOException {
+    var endpoints = new ServiceEndpointsProperties();
+    endpoints.setGameLogicService(FirstWalkWorkload.endpoint("game-logic-service",17651));
+    endpoints.setWorldManagementService(FirstWalkWorkload.endpoint("world-management-service",17614));
+    return new RegionGrpcCalls(endpoints,workload.tls(),workload.channels(),FirstWalkWorkload.NAMESPACE);
+  }
+
+  @Bean(initMethod="start", destroyMethod="close")
+  RegionScheduler regionScheduler(@Qualifier("regionCommands") RegionCommands commands, @Qualifier("regionRecovery") RegionCommands.Recovery recovery,
+      RegionLeases leases, RegionSessions sessions, RegionCalls calls, RegionSettings settings) {
+    return new RegionScheduler(commands,recovery,leases,sessions,calls,settings);
+  }
+}

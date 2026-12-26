@@ -1,0 +1,441 @@
+package net.firedevops.firemud.gamesession.region;
+
+import static net.firedevops.firemud.common.command.RegionCommandExamples.NORTH;
+import static net.firedevops.firemud.common.command.RegionCommandExamples.REGION;
+import static net.firedevops.firemud.common.command.RegionCommandExamples.ROUTE;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.google.protobuf.Empty;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import net.firedevops.firemud.common.command.BatchTransitions.Sealed;
+import net.firedevops.firemud.common.command.CommandTransitions.Disposition;
+import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
+import net.firedevops.firemud.common.command.MoveBatchContract;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
+import net.firedevops.firemud.gamelogic.v1.PlanMovesResponse;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Installed;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Target;
+import net.firedevops.firemud.gamesession.region.RegionRun.Phase;
+import net.firedevops.firemud.gamesession.v1.CommandHolder;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import net.firedevops.firemud.gamesession.v1.CommandTurn;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchRequest;
+import net.firedevops.firemud.worldmanagement.v1.ApplyMoveBatchResponse;
+import net.firedevops.firemud.worldmanagement.v1.MoveAnswer;
+import net.firedevops.firemud.worldmanagement.v1.MoveBatch;
+import net.firedevops.firemud.worldmanagement.v1.MoveBatchAnswers;
+import net.firedevops.firemud.worldmanagement.v1.SealedMove;
+import net.firedevops.firemud.worldmanagement.v1.SettleRegionRequest;
+import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
+
+class RegionRunTest {
+  private final RegionCommands db = mock(RegionCommands.class);
+  private final RegionCommands.Recovery recovery = mock(RegionCommands.Recovery.class);
+  private final RegionSessions sessions = mock(RegionSessions.class);
+  private final RegionLeases leases = mock(RegionLeases.class);
+  private final RegionLeases.Lease lease = mock(RegionLeases.Lease.class);
+  private final RegionCalls calls = mock(RegionCalls.class);
+  private final AtomicLong time = new AtomicLong();
+  private final RegionRun.Services services =
+      new RegionRun.Services(
+          db,
+          recovery,
+          leases,
+          sessions,
+          calls,
+          new RegionSettings(250, 5000, 60000, 4, 1, 2, 2, 3, 256, 64, 4),
+          time::get);
+
+  private enum Stop {
+    PICK,
+    PLAN,
+    SEAL,
+    APPLY,
+    FINISH
+  }
+
+  private static final class Crash extends Error {}
+
+  private Stop stop;
+  private int count = 1;
+  private boolean refuse;
+  private boolean loseReply;
+  private int applications;
+  private RegionOwner installed;
+  private Sealed open;
+  private MoveBatchAnswers stored;
+  private long lastTick = -1;
+  private String outcome;
+
+  RegionRunTest() {
+    when(leases.acquire(any(), anyLong(), anyLong())).thenReturn(Optional.of(lease));
+    when(lease.current()).thenReturn(true);
+    when(lease.correlation()).thenReturn("correlation");
+    when(recovery.install(any(), any(), anyString()))
+        .thenAnswer(i -> {
+          installed = i.getArgument(1);
+          return new Installed(lastTick, Optional.ofNullable(open));
+        });
+    when(recovery.activate(any(), any())).thenReturn(true);
+    when(calls.settle(any(), any()))
+        .thenAnswer(i -> {
+          SettleRegionRequest request = i.getArgument(0);
+          var reply = SettleRegionResponse.newBuilder();
+          if (request.hasNothingForWorld())
+            return reply.setInstalledWithoutMoves(Empty.getDefaultInstance()).build();
+          assertThat(request.getOpenBatch()).isEqualTo(open.world().orElseThrow());
+          if (stored == null) stored = answers(request.getOpenBatch(), true);
+          return reply.setSettled(stored).build();
+        });
+    when(db.pickOrAdvance(any(), any()))
+        .thenAnswer(i -> {
+          List<CommandTurn> due = i.getArgument(0);
+          var picks = new HashMap<CommandTurn, PlanMovesRequest>();
+          for (var turn : due) {
+            var pick = PlanMovesRequest.newBuilder().setTurn(turn);
+            for (int n = 0; n < count; n++) {
+              pick.addMoves(
+                  NORTH.toBuilder()
+                      .setCommandId("019d22d0-7000-7123-b212-%012d".formatted(n))
+                      .setPlayer(
+                          NORTH.getPlayer().toBuilder()
+                              .setTenantId(turn.getOwner().getRegion().getTenantId())
+                              .setGameInstanceId(turn.getOwner().getRegion().getGameInstanceId())
+                              .setCharacterId(UUID.randomUUID().toString())));
+            }
+            picks.put(turn, pick.build());
+          }
+          crash(Stop.PICK);
+          return picks;
+        });
+    when(calls.plan(any(), any()))
+        .thenAnswer(i -> {
+          var response = plan(i.getArgument(0), refuse);
+          crash(Stop.PLAN);
+          return response;
+        });
+    when(db.seal(any(), any()))
+        .thenAnswer(i -> {
+          PlanMovesRequest picked = i.getArgument(0);
+          if (!picked.getTurn().getOwner().equals(installed))
+            throw new IllegalStateException("stale");
+          open = seal(i.getArgument(1));
+          crash(Stop.SEAL);
+          return Optional.of(open);
+        });
+    when(calls.apply(any(), any()))
+        .thenAnswer(i -> {
+          ApplyMoveBatchRequest request = i.getArgument(0);
+          var batch = request.getBatch();
+          assertThat(batch).isEqualTo(open.world().orElseThrow());
+          if (stored == null) {
+            applications++;
+            stored = answers(batch, false);
+          }
+          crash(Stop.APPLY);
+          if (loseReply) throw new IllegalStateException("reply lost");
+          return ApplyMoveBatchResponse.newBuilder().setStored(stored).build();
+        });
+    when(db.finish(any(), any(), any()))
+        .thenAnswer(i -> finish(i.getArgument(0), i.getArgument(2)));
+    when(recovery.finish(any(), any(), any()))
+        .thenAnswer(i -> finish(i.getArgument(0), i.getArgument(2)));
+  }
+
+  private void crash(Stop at) {
+    if (stop == at) throw new Crash();
+  }
+
+  private List<RegionCommands.Outcome> finish(
+      RegionOwner writer, Optional<MoveBatchAnswers> results) {
+    assertThat(writer).isEqualTo(installed);
+    assertThat(results).isEqualTo(Optional.ofNullable(stored));
+    outcome =
+        results.isEmpty()
+            ? "refused"
+            : results.get().getAnswers(0).hasNever() ? "never" : "applied";
+    lastTick = open.turn().getTickId();
+    open = null;
+    crash(Stop.FINISH);
+    return List.of();
+  }
+
+  static PlanMovesResponse plan(PlanMovesRequest request, boolean refuse) {
+    var planned = PlanMovesResponse.newBuilder().setTurn(request.getTurn());
+    for (var move : request.getMovesList()) {
+      var plan = ROUTE.toBuilder().setMove(move);
+      if (refuse) plan.setRefusalReason("WALL").setStepDelayMs(0);
+      planned.addPlans(plan);
+    }
+    return planned.build();
+  }
+
+  static Sealed seal(PlanMovesResponse planned) {
+    var id = UUID.randomUUID().toString();
+    var world = MoveBatch.newBuilder().setTurn(planned.getTurn()).setBatchId(id);
+    for (int i = 0; i < planned.getPlansCount(); i++) {
+      var plan = planned.getPlans(i);
+      if (plan.hasRoute())
+        world.addMembers(
+            SealedMove.newBuilder()
+                .setOrdinal(i)
+                .setMove(plan.getMove())
+                .setRoute(plan.getRoute())
+                .setEffectId("019d22d0-7000-7123-a211-%012d".formatted(i)));
+    }
+    world.setDigest(MoveBatchContract.digest(world.build()));
+    return new Sealed(
+        id,
+        planned.getTurn(),
+        planned.getPlansList(),
+        world.getMembersCount() == 0 ? Optional.empty() : Optional.of(world.build()));
+  }
+
+  static MoveBatchAnswers answers(MoveBatch batch, boolean never) {
+    var result =
+        MoveBatchAnswers.newBuilder().setBatchId(batch.getBatchId()).setDigest(batch.getDigest());
+    for (var member : batch.getMembersList()) {
+      var answer =
+          MoveAnswer.newBuilder()
+              .setOrdinal(member.getOrdinal())
+              .setCommandId(member.getMove().getCommandId())
+              .setEffectId(member.getEffectId());
+      if (never) answer.setNever(Empty.getDefaultInstance());
+      else answer.setAppliedVersion(member.getRoute().getFromLocationVersion() + 1);
+      result.addAnswers(answer);
+    }
+    return result.build();
+  }
+
+  private RegionRun start(CommandRegion region) {
+    var prior = Optional.ofNullable(installed).filter(o -> o.getRegion().equals(region));
+    var run = new RegionRun(new Target(region, 1, prior, 250), services, time.get());
+    run.run();
+    run.run();
+    return run;
+  }
+
+  private static void tick(RegionRun region) {
+    RegionRun.select(List.of(region));
+    if (region.phase == Phase.PLAN) region.run();
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, 50})
+  void oneReadTwoSavesAndOneCallEachForWorkingTick(int moves) {
+    count = moves;
+    var run = start(REGION);
+    tick(run);
+    assertThat(outcome).isEqualTo("applied");
+    assertThat(stored.getAnswersCount()).isEqualTo(moves);
+    assertThat(run.turn().getTickId()).isOne();
+    verify(db).pickOrAdvance(any(), eq(services.settings().budget()));
+    verify(db).seal(any(), any());
+    verify(db).finish(any(), any(), any());
+    verify(calls).plan(any(), any());
+    verify(calls).apply(any(), any());
+    verify(sessions, never()).deliver(any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, 100})
+  void oneIdleTransactionWithoutPlanning(int regions) {
+    count = 0;
+    var runs =
+        java.util.stream.IntStream.range(0, regions)
+            .mapToObj(
+                i -> start(REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build()))
+            .toList();
+    RegionRun.select(runs);
+    assertThat(runs).allSatisfy(run -> assertThat(run.turn().getTickId()).isOne());
+    verify(db).pickOrAdvance(any(), any());
+    verify(calls, never()).plan(any(), any());
+  }
+
+  @ParameterizedTest
+  @EnumSource(Stop.class)
+  void restartAtEachBoundaryConvergesUnderNextOwner(Stop at) {
+    stop = at;
+    var before = start(REGION);
+    assertThatThrownBy(() -> tick(before)).isInstanceOf(Crash.class);
+    stop = null;
+    var after = start(REGION);
+    if (lastTick == -1) tick(after);
+    assertThat(lastTick).isZero();
+    assertThat(installed.getOwnerCount()).isEqualTo(2);
+    assertThat(outcome).isEqualTo(at == Stop.SEAL ? "never" : "applied");
+    assertThat(applications).isEqualTo(at == Stop.SEAL ? 0 : 1);
+    assertThat(open).isNull();
+  }
+
+  @Test
+  void settleAndFinishLocalRefusalsWithoutAnyApply() {
+    refuse = true;
+    stop = Stop.SEAL;
+    var before = start(REGION);
+    assertThatThrownBy(() -> tick(before)).isInstanceOf(Crash.class);
+    stop = null;
+    start(REGION);
+    assertThat(outcome).isEqualTo("refused");
+    verify(calls, never()).apply(any(), any());
+  }
+
+  @Test
+  void pausedWriterCannotSealAfterAnotherOwnerInstalls() {
+    var before = start(REGION);
+    RegionRun.select(List.of(before));
+    var successor = start(REGION);
+    before.run();
+    assertThat(before.lost()).isTrue();
+    assertThat(open).isNull();
+    tick(successor);
+    assertThat(applications).isOne();
+    assertThat(outcome).isEqualTo("applied");
+  }
+
+  @Test
+  void retryTheSameTickAfterEveryPickedCommandWasCancelled() {
+    doAnswer(i -> Optional.empty()).when(db).seal(any(), any());
+    var run = start(REGION);
+    tick(run);
+    assertThat(run.phase).isEqualTo(Phase.DUE);
+    assertThat(run.turn().getTickId()).isZero();
+    verify(calls, never()).apply(any(), any());
+    count = 0;
+    tick(run);
+    assertThat(run.turn().getTickId()).isOne();
+  }
+
+  @Test
+  void swappedWorldAnswersLeaveTheBatchOpen() {
+    count = 2;
+    doAnswer(
+            i -> {
+              ApplyMoveBatchRequest request = i.getArgument(0);
+              var evidence = answers(request.getBatch(), false);
+              return ApplyMoveBatchResponse.newBuilder()
+                  .setStored(
+                      evidence.toBuilder()
+                          .clearAnswers()
+                          .addAllAnswers(evidence.getAnswersList().reversed()))
+                  .build();
+            })
+        .when(calls)
+        .apply(any(), any());
+    var run = start(REGION);
+    tick(run);
+    assertThat(run.phase).isEqualTo(Phase.STALL);
+    assertThat(open).isNotNull();
+    assertThat(outcome).isNull();
+  }
+
+  @Test
+  void retryLostApplyWithSameDigestAndNoNewSeal() {
+    loseReply = true;
+    var run = start(REGION);
+    tick(run);
+    assertThat(run.phase).isEqualTo(Phase.APPLY);
+    assertThat(run.retryAt).isEqualTo(TimeUnit.MILLISECONDS.toNanos(250));
+    loseReply = false;
+    time.set(run.retryAt);
+    run.run();
+    assertThat(outcome).isEqualTo("applied");
+    assertThat(applications).isOne();
+    var sent = ArgumentCaptor.forClass(ApplyMoveBatchRequest.class);
+    verify(calls, times(2)).apply(sent.capture(), any());
+    assertThat(sent.getAllValues().getFirst()).isEqualTo(sent.getAllValues().getLast());
+    verify(db).seal(any(), any());
+  }
+
+  @Test
+  void exhaustionLeavesOpenBatchAndNoInventedResult() {
+    loseReply = true;
+    var run = start(REGION);
+    tick(run);
+    run.run();
+    run.run();
+    assertThat(run.phase).isEqualTo(Phase.STALL);
+    run.run();
+    verify(recovery).stall(installed, "APPLY");
+    assertThat(open).isNotNull();
+    assertThat(outcome).isNull();
+    verify(db, never()).finish(any(), any(), any());
+  }
+
+  @Test
+  void expiredLeasePreventsRetryAndClaimLosingLeaseBeforeRevalidationCannotSettle() {
+    loseReply = true;
+    var run = start(REGION);
+    tick(run);
+    when(lease.current()).thenReturn(false);
+    run.run();
+    assertThat(run.lost()).isTrue();
+    verify(calls).apply(any(), any());
+    assertThat(start(REGION).lost()).isTrue();
+    verify(calls).settle(any(), any());
+  }
+
+  @Test
+  void retryInstallationAfterLostCommitUsesExactFenceAndCorrelation() {
+    var attempts = new java.util.ArrayList<RegionOwner>();
+    doAnswer(
+            i -> {
+              attempts.add(i.getArgument(1));
+              if (attempts.size() == 1) throw new IllegalStateException();
+              return new Installed(-1, Optional.empty());
+            })
+        .when(recovery)
+        .install(any(), any(), eq("correlation"));
+    var run = start(REGION);
+    assertThat(run.phase).isEqualTo(Phase.HOLDERS);
+    assertThat(attempts).hasSize(2);
+    assertThat(attempts.getFirst()).isEqualTo(attempts.getLast());
+    verify(leases).acquire(any(), anyLong(), anyLong());
+  }
+
+  @Test
+  void holdForFiftySecondsFromFirstQueryAndNeverTreatLocalMissAsDisconnect() {
+    var holder =
+        new Address(
+            REGION,
+            "connection",
+            CommandHolder.newBuilder()
+                .setSessionId(NORTH.getPlayer().getSessionId())
+                .setBindingGeneration("1")
+                .setFrontEndGeneration(3)
+                .build());
+    when(recovery.waiting(any())).thenReturn(List.of(holder));
+    when(sessions.probe(holder)).thenReturn(HolderEvidence.NOT_SERVED, HolderEvidence.NO_REPLY);
+    var run = start(REGION);
+    time.set(TimeUnit.SECONDS.toNanos(49));
+    run.run();
+    verify(recovery, never()).activate(any(), any());
+    time.set(TimeUnit.SECONDS.toNanos(50));
+    run.run();
+    verify(recovery).activate(installed, java.util.Map.of(holder, Disposition.DROP));
+    assertThat(run.phase).isEqualTo(Phase.DUE);
+  }
+}

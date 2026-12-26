@@ -1,0 +1,284 @@
+package net.firedevops.firemud.gamesession.region;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
+import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
+import net.firedevops.firemud.gamesession.region.RegionCommands.Target;
+import net.firedevops.firemud.gamesession.region.RegionRun.Phase;
+import net.firedevops.firemud.gamesession.region.RegionRun.Services;
+import net.firedevops.firemud.gamesession.v1.CommandRegion;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/** One server clock. The monitor protects admission to the pools, never a database or remote call. */
+public final class RegionScheduler implements AutoCloseable {
+  private static final Logger LOG = LoggerFactory.getLogger(RegionScheduler.class);
+  private static final int GROUP_SIZE = 128;
+  private final Services services;
+  private final Map<CommandRegion,Slot> regions = new LinkedHashMap<>();
+  private final ScheduledExecutorService clock = Executors.newSingleThreadScheduledExecutor(
+      Thread.ofPlatform().daemon().name("region-clock").factory());
+  private final ScheduledExecutorService discovery = Executors.newSingleThreadScheduledExecutor(
+      Thread.ofPlatform().daemon().name("region-discovery").factory());
+  private final ScheduledExecutorService teardown = Executors.newSingleThreadScheduledExecutor(
+      Thread.ofPlatform().daemon().name("region-teardown").factory());
+  private final ScheduledExecutorService delivery = Executors.newSingleThreadScheduledExecutor(
+      Thread.ofPlatform().daemon().name("region-delivery").factory());
+  private final Pool actions;
+  private final Pool recovery;
+  private final Pool renewals;
+  private final Pool selection = new Pool("selection", 2, 1);
+  private boolean closed;
+  private boolean started;
+  private boolean deliveryQueued;
+
+  public RegionScheduler(RegionCommands commands, RegionCommands.Recovery recover,
+      RegionLeases leases, RegionSessions sessions, RegionCalls calls, RegionSettings settings) {
+    this(new Services(commands, recover, leases, sessions, calls, settings, System::nanoTime));
+  }
+
+  RegionScheduler(Services services) {
+    this.services = services;
+    var settings = services.settings();
+    actions = new Pool("action",settings.workers(),settings.perWorld());
+    recovery = new Pool("recovery",settings.recoveryWorkers(),Math.min(settings.perWorld(),settings.recoveryWorkers()-1));
+    renewals = new Pool("renewal",settings.renewalWorkers(),settings.renewalWorkers()-1);
+  }
+
+  public synchronized void start() {
+    if (closed || started) throw new IllegalStateException("Region clock already started or closed");
+    started = true;
+    discovery.scheduleWithFixedDelay(this::discover,0,1,TimeUnit.SECONDS);
+    delivery.scheduleWithFixedDelay(this::deliver,0,1,TimeUnit.SECONDS);
+    teardown.scheduleWithFixedDelay(this::drain,0,1,TimeUnit.SECONDS);
+    clock.scheduleWithFixedDelay(this::pulse,0,2,TimeUnit.MILLISECONDS);
+  }
+
+  public void sessionEnded(Address address, EndReason reason) {
+    services.sessions().stopOutput(address);
+    services.recovery().end(address, reason);
+    resultsAvailable();
+  }
+
+  /** A hint after terminal work. Periodic recovery covers a missed hint or process restart. */
+  public synchronized void resultsAvailable() {
+    if (!started || closed || deliveryQueued) return;
+    deliveryQueued = true;
+    delivery.execute(() -> {
+      synchronized (RegionScheduler.this) {
+        deliveryQueued = false;
+      }
+      deliver();
+    });
+  }
+
+  void deliver() {
+    try {
+      for (var notice : services.recovery().pending(GROUP_SIZE)) {
+        try {
+          if (services.sessions().deliver(notice)) services.recovery().acknowledgeNotice(notice.id());
+        } catch (RuntimeException unavailable) {
+          LOG.warn("Will retry delivery of committed results");
+        }
+      }
+    } catch (RuntimeException unavailable) {
+      LOG.warn("Will retry pending notice lookup");
+    }
+  }
+
+  void drain() {
+    try {
+      for (var address : services.recovery().drained()) {
+        try {
+          services.sessions().teardown(address);
+          services.recovery().acknowledgeTeardown(address);
+        } catch (RuntimeException unavailable) {
+          LOG.warn("Will retry session teardown");
+        }
+      }
+    } catch (RuntimeException unavailable) {
+      LOG.warn("Will retry drained-session lookup");
+    }
+  }
+
+  private void discover() {
+    try {
+      reconcile(services.recovery().targets());
+    } catch (RuntimeException unavailable) {
+      LOG.warn("Will retry region discovery");
+    }
+  }
+
+  synchronized void reconcile(Collection<Target> targets) {
+    if (closed) return;
+    var assigned = new HashMap<CommandRegion,Target>();
+    for (var target : targets) assigned.put(target.region(),target);
+    regions.entrySet().removeIf(entry -> {
+      var slot = entry.getValue();
+      var target = assigned.get(entry.getKey());
+      if (target == null || target.epoch() != slot.run.target.epoch()
+          || target.intervalMs() != slot.run.target.intervalMs()) slot.run.retire();
+      return slot.run.lost() && !slot.busy && !slot.renewing;
+    });
+    var worlds = new java.util.HashSet<World>();
+    for (var region : assigned.keySet()) worlds.add(new World(region.getTenantId(), region.getGameInstanceId()));
+    for (var pool : List.of(actions,recovery,renewals)) pool.lastServed.keySet().retainAll(worlds);
+    long now = services.time().getAsLong();
+    for (var target : targets) {
+      try {
+        regions.computeIfAbsent(target.region(), key -> new Slot(new RegionRun(target, services, now)));
+      } catch (IllegalArgumentException | ArithmeticException invalid) {
+        LOG.error("Rejected invalid region assignment");
+      }
+    }
+  }
+
+  synchronized void pulse() {
+    if (closed) return;
+    long now = services.time().getAsLong();
+    try {
+      var eligible = new ArrayList<Slot>();
+      var renew = new ArrayList<Slot>();
+      for (var slot : regions.values()) {
+        if (slot.run.lost()) continue;
+        if (!slot.renewing && slot.run.renewalDue(now)) renew.add(slot);
+        if (!slot.busy && now - slot.run.retryAt >= 0) eligible.add(slot);
+      }
+      renewals.dispatch(renew, slot -> true, true);
+      eligible.sort(Comparator.comparingLong(slot -> slot.run.due - now));
+      recovery.dispatch(eligible, slot -> switch(slot.run.phase) {
+        case INSTALL, SETTLE, HOLDERS, FINISH, STALL -> true;
+        default -> false;
+      },false);
+      actions.dispatch(eligible, slot -> slot.run.phase == Phase.PLAN || slot.run.phase == Phase.APPLY,false);
+      var due = eligible.stream().filter(slot -> !slot.busy && slot.run.phase == Phase.DUE
+          && now - slot.run.due >= 0).toList();
+      var group = due.stream().filter(slot -> !slot.run.isolated).limit(GROUP_SIZE).toList();
+      if (!group.isEmpty()) selection.pick(group);
+      for (var slot : due) {
+        if (slot.run.isolated && selection.available()) selection.pick(List.of(slot));
+      }
+    } catch (RuntimeException failure) {
+      LOG.error("Failed to schedule region work",failure);
+    }
+  }
+
+  @Override
+  public synchronized void close() {
+    closed = true;
+    regions.values().forEach(slot -> slot.run.retire());
+    clock.shutdownNow();
+    discovery.shutdownNow();
+    teardown.shutdownNow();
+    delivery.shutdownNow();
+    for (var pool : List.of(actions, recovery, renewals, selection)) pool.workers.shutdownNow();
+  }
+
+  private record World(String tenant, String instance) {}
+
+  private static final class Slot {
+    final RegionRun run;
+    final World world;
+    boolean busy;
+    boolean renewing;
+
+    Slot(RegionRun run) {
+      this.run = run;
+      var region = run.target.region();
+      world = new World(region.getTenantId(),region.getGameInstanceId());
+    }
+  }
+
+  /** Never queue behind a saturated world. Rotate worlds and take their oldest due region first. */
+  private final class Pool {
+    private final ExecutorService workers;
+    private final int capacity;
+    private final int limit;
+    private final Map<World,Integer> running = new HashMap<>();
+    private final Map<World,Long> lastServed = new HashMap<>();
+    private long sequence;
+    private int active;
+
+    Pool(String name,int capacity,int limit) {
+      this.capacity = capacity;
+      this.limit = limit;
+      workers = Executors.newFixedThreadPool(capacity,
+          Thread.ofPlatform().daemon().name("region-"+name+"-",0).factory());
+    }
+
+    boolean available() {
+      return active < capacity;
+    }
+
+    void dispatch(List<Slot> candidates, Predicate<Slot> accepts, boolean renewal) {
+      while (available()) {
+        Slot next = null;
+        long oldest = Long.MAX_VALUE;
+        for (var slot : candidates) {
+          if ((renewal ? slot.renewing : slot.busy) || !accepts.test(slot)
+              || running.getOrDefault(slot.world,0) >= limit) continue;
+          long served = lastServed.getOrDefault(slot.world,0L);
+          if (served < oldest) {
+            next = slot;
+            oldest = served;
+          }
+        }
+        if (next == null) return;
+        submit(List.of(next),renewal,false);
+      }
+    }
+
+    void pick(List<Slot> group) {
+      if (available()) submit(group,false,true);
+    }
+
+    private void submit(List<Slot> slots,boolean renewal,boolean picking) {
+      var first = slots.getFirst();
+      active++;
+      if (!picking) {
+        lastServed.put(first.world,++sequence);
+        running.merge(first.world,1,Integer::sum);
+      }
+      for (var slot : slots) {
+        if (renewal) slot.renewing = true;
+        else slot.busy = true;
+      }
+      workers.execute(() -> {
+        try {
+          if (picking) RegionRun.select(slots.stream().map(s -> s.run).toList());
+          else if (renewal) first.run.renew();
+          else first.run.run();
+        } catch (RuntimeException failure) {
+          slots.forEach(s -> s.run.retire());
+          LOG.error("Unexpected region worker failure",failure);
+        } finally {
+          synchronized (RegionScheduler.this) {
+            active--;
+            if (!picking) running.compute(first.world,(world,count) -> count == 1 ? null : count-1);
+            for (var slot : slots) {
+              if (renewal) slot.renewing = false;
+              else {
+                slot.busy = false;
+                if (slot.run.finished) {
+                  slot.run.finished = false;
+                  resultsAvailable();
+                }
+              }
+            }
+          }
+        }
+      });
+    }
+  }
+}
