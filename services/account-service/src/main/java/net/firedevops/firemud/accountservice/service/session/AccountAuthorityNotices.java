@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.service.session;
 
 import static net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository.NOTICE_CHANNEL;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Status;
 import io.grpc.stub.ServerCallStreamObserver;
 import java.sql.SQLException;
@@ -29,12 +30,16 @@ public final class AccountAuthorityNotices implements AutoCloseable {
       WatchAuthorityChangesResponse.newBuilder().setKind(Kind.KIND_READY).build();
 
   private final DataSource unpooled;
+  private final Object lock = new Object();
   private final Set<Watcher> watchers = new HashSet<>();
   private final Thread listener =
       Thread.ofVirtual().name("account-authority-listener").unstarted(this::listen);
   private boolean listening;
   private volatile boolean closed;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The injected data source is dedicated to this listener and never exposed.")
   public AccountAuthorityNotices(DataSource unpooled) {
     this.unpooled = unpooled;
   }
@@ -44,7 +49,7 @@ public final class AccountAuthorityNotices implements AutoCloseable {
   }
 
   void watch(ServerCallStreamObserver<WatchAuthorityChangesResponse> stream) {
-    synchronized (this) {
+    synchronized (lock) {
       if (!closed && watchers.size() < MAX_WATCHERS) {
         var watcher = new Watcher(stream);
         stream.setOnCancelHandler(() -> watcher.finish(Status.CANCELLED));
@@ -58,8 +63,10 @@ public final class AccountAuthorityNotices implements AutoCloseable {
     stream.onError((closed ? Status.UNAVAILABLE : Status.RESOURCE_EXHAUSTED).asRuntimeException());
   }
 
-  synchronized int watcherCount() {
-    return watchers.size();
+  int watcherCount() {
+    synchronized (lock) {
+      return watchers.size();
+    }
   }
 
   private void listen() {
@@ -87,7 +94,7 @@ public final class AccountAuthorityNotices implements AutoCloseable {
           LOG.warn(
               "Reconnecting the Account authority listener, SQL state {}", failure.getSQLState());
       } finally {
-        synchronized (this) {
+        synchronized (lock) {
           listening = false;
         }
       }
@@ -112,10 +119,12 @@ public final class AccountAuthorityNotices implements AutoCloseable {
   }
 
   /** Registration, LISTEN and publication share an order, including across reconnects. */
-  private synchronized void publish(WatchAuthorityChangesResponse notice) {
-    if (closed) return;
-    if (notice.getKind() == Kind.KIND_READY) listening = true;
-    for (var watcher : watchers) watcher.offer(notice);
+  private void publish(WatchAuthorityChangesResponse notice) {
+    synchronized (lock) {
+      if (closed) return;
+      if (notice.getKind() == Kind.KIND_READY) listening = true;
+      for (var watcher : watchers) watcher.offer(notice);
+    }
   }
 
   /** End long-lived calls before the gRPC server waits for graceful shutdown. */
@@ -123,7 +132,7 @@ public final class AccountAuthorityNotices implements AutoCloseable {
   @Override
   public void close() {
     List<Watcher> stopping;
-    synchronized (this) {
+    synchronized (lock) {
       if (closed) return;
       closed = true;
       stopping = List.copyOf(watchers);
@@ -161,8 +170,10 @@ public final class AccountAuthorityNotices implements AutoCloseable {
       else finish(Status.RESOURCE_EXHAUSTED);
     }
 
-    private synchronized void finish(Status status) {
-      if (terminal == null) terminal = status;
+    private void finish(Status status) {
+      synchronized (lock) {
+        if (terminal == null) terminal = status;
+      }
       wake();
     }
 
@@ -179,7 +190,7 @@ public final class AccountAuthorityNotices implements AutoCloseable {
           else stream.onError(status.asRuntimeException());
         }
       } finally {
-        synchronized (AccountAuthorityNotices.this) {
+        synchronized (lock) {
           watchers.remove(this);
         }
       }
