@@ -36,6 +36,8 @@ final class RegionGrpcCalls implements RegionCalls, AutoCloseable {
     if (tls.isPlaintext()) throw new IllegalArgumentException("Regional RPCs require mTLS");
     String prefix = "spiffe://firemud/ns/" + namespace + "/sa/";
     try {
+      RegionPlanningServiceGrpc.getPlanMovesMethod();
+      RegionMovesServiceGrpc.getApplyMoveBatchMethod();
       var peer = prefix + "game-logic-service";
       logic =
           RegionPlanningServiceGrpc.newBlockingStub(
@@ -55,6 +57,7 @@ final class RegionGrpcCalls implements RegionCalls, AutoCloseable {
       throws SSLException {
     var channel = factory.buildNonRetryingChannel(target, 6565, tls, false);
     channels.add(channel);
+    channel.getState(true); // Start mTLS without sending a synthetic turn.
     return channel;
   }
 

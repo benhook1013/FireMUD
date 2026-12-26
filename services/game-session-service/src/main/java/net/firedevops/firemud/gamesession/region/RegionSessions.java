@@ -3,9 +3,12 @@ package net.firedevops.firemud.gamesession.region;
 import net.firedevops.firemud.common.command.CommandTransitions.HolderEvidence;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Address;
 import net.firedevops.firemud.gamesession.region.RegionCommands.Notice;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
 
 /** The connection holder owns the output gate and rechecks generation at the actual write. */
 public interface RegionSessions {
+  default void installed(RegionCommands.Target target, RegionOwner owner) {}
+
   void stopOutput(Address address);
 
   /** Ask the governing server, with a bounded wait. A local miss does not prove disconnect. */

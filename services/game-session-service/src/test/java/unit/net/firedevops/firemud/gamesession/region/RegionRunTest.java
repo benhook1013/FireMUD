@@ -10,7 +10,10 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -18,6 +21,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.protobuf.Empty;
+import io.grpc.Deadline;
+import io.grpc.Status;
+import io.micrometer.core.instrument.Metrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
@@ -84,6 +91,8 @@ final class RegionRunTest {
   private int count = 1;
   private boolean refuse;
   private boolean loseReply;
+  private Phase unavailable;
+  private long resumeAt;
   private int applications;
   private RegionOwner installed;
   private Sealed open;
@@ -111,6 +120,8 @@ final class RegionRunTest {
     when(recovery.activate(any(), any())).thenReturn(true);
     when(calls.settle(any(), any()))
         .thenAnswer(i -> {
+          checkRecoveryDeadline(i.getArgument(1));
+          checkOutage(Phase.SETTLE);
           SettleRegionRequest request = i.getArgument(0);
           var reply = SettleRegionResponse.newBuilder();
           if (request.hasNothingForWorld())
@@ -121,6 +132,7 @@ final class RegionRunTest {
         });
     when(db.pickOrAdvance(any(), any()))
         .thenAnswer(i -> {
+          checkOutage(Phase.DUE);
           List<CommandTurn> due = i.getArgument(0);
           var picks = new HashMap<CommandTurn, PlanMovesRequest>();
           for (var turn : due) {
@@ -142,6 +154,7 @@ final class RegionRunTest {
         });
     when(calls.plan(any(), any()))
         .thenAnswer(i -> {
+          checkOutage(Phase.PLAN);
           var response = plan(i.getArgument(0), refuse);
           crash(Stop.PLAN);
           return response;
@@ -164,7 +177,9 @@ final class RegionRunTest {
             applications++;
             stored = answers(batch, false);
           }
+          if ((boolean) i.getArgument(2)) checkRecoveryDeadline(i.getArgument(1));
           crash(Stop.APPLY);
+          checkOutage(Phase.APPLY);
           if (loseReply) throw new IllegalStateException("reply lost");
           return ApplyMoveBatchResponse.newBuilder().setStored(stored).build();
         });
@@ -172,6 +187,17 @@ final class RegionRunTest {
         .thenAnswer(i -> finish(i.getArgument(0), i.getArgument(2)));
     when(recovery.finish(any(), any(), any()))
         .thenAnswer(i -> finish(i.getArgument(0), i.getArgument(2)));
+  }
+
+  private static void checkRecoveryDeadline(Deadline limit) {
+    assertThat(limit.timeRemaining(TimeUnit.MILLISECONDS)).isBetween(1000L, 2000L);
+  }
+
+  private void checkOutage(Phase at) {
+    if (at == unavailable && time.get() < resumeAt) {
+      if (at == Phase.PLAN) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+      throw Status.UNAVAILABLE.asRuntimeException();
+    }
   }
 
   private void crash(Stop at) {
@@ -278,7 +304,9 @@ final class RegionRunTest {
             .mapToObj(
                 i -> start(REGION.toBuilder().setRegionId(UUID.randomUUID().toString()).build()))
             .toList();
+    clearInvocations(lease);
     RegionRun.select(runs);
+    verify(lease, never()).current();
     assertThat(runs).allSatisfy(run -> assertThat(run.turn().getTickId()).isOne());
     verify(db).pickOrAdvance(any(), any());
     verify(calls, never()).plan(any(), any());
@@ -529,19 +557,172 @@ final class RegionRunTest {
     verify(db, never()).seal(any(), any());
   }
 
-  @Test
-  void exhaustionLeavesOpenBatchAndNoInventedResult() {
-    loseReply = true;
+  @ParameterizedTest
+  @ValueSource(longs = {1750, 30000})
+  void latePlanUsesTheSamePickAndFreshDeadline(long outageMs) {
+    unavailable = Phase.PLAN;
+    resumeAt = TimeUnit.MILLISECONDS.toNanos(outageMs);
     var run = start(REGION);
     tick(run);
+    int failures = retryUntilResponsive(run);
+    if (outageMs == 1750) assertThat(failures).isEqualTo(3);
+    var planned = ArgumentCaptor.forClass(PlanMovesRequest.class);
+    var limits = ArgumentCaptor.forClass(Deadline.class);
+    verify(calls, times(failures + 1)).plan(planned.capture(), limits.capture());
+    assertThat(planned.getAllValues()).containsOnly(planned.getValue());
+    assertThat(limits.getAllValues()).doesNotHaveDuplicates();
+    verify(db).pickOrAdvance(any(), any());
+    assertRecovered(run);
+  }
+
+  @Test
+  void settlementResumesWithoutReinstallingAndBeforeServingMoves() {
+    unavailable = Phase.SETTLE;
+    resumeAt = TimeUnit.SECONDS.toNanos(30);
+    var run = new RegionRun(new Target(REGION, 1, Optional.empty(), 250), services, 0);
     run.run();
+    var order = inOrder(recovery, sessions, calls);
+    order.verify(recovery).install(run.target, installed, "correlation");
+    order.verify(sessions).installed(run.target, installed);
+    order.verify(calls).settle(any(), any());
+    verify(lease, never()).activated(any());
+    int failures = retryUntilResponsive(run);
+    var requests = ArgumentCaptor.forClass(SettleRegionRequest.class);
+    verify(calls, times(failures + 1)).settle(requests.capture(), any());
+    assertThat(requests.getAllValues()).containsOnly(requests.getValue());
+    verify(recovery).install(any(), any(), anyString());
+    assertThat(run.phase).isEqualTo(Phase.HOLDERS);
     run.run();
+    tick(run);
+    assertRecovered(run);
+  }
+
+  @Test
+  void lostWorldRepliesForThirtySecondsKeepOneDigestOneResultAndOneAlert() {
+    unavailable = Phase.APPLY;
+    resumeAt = TimeUnit.SECONDS.toNanos(30);
+    try (var registry = new SimpleMeterRegistry()) {
+      Metrics.addRegistry(registry);
+      try {
+        var run = start(REGION);
+        tick(run);
+        int failures = retryUntilResponsive(run);
+        var sent = ArgumentCaptor.forClass(ApplyMoveBatchRequest.class);
+        verify(calls, times(failures + 1)).apply(sent.capture(), any(), anyBoolean());
+        assertThat(sent.getAllValues()).containsOnly(sent.getValue());
+        verify(recovery).finish(any(), any(), any());
+        verify(db, never()).finish(any(), any(), any());
+        for (String event : List.of("waiting", "recovered")) {
+          assertThat(
+                  registry
+                      .get("firemud.regions.retry")
+                      .tags("phase", "APPLY", "event", event)
+                      .counter()
+                      .count())
+              .isEqualTo(1.0);
+        }
+        assertRecovered(run);
+      } finally {
+        Metrics.removeRegistry(registry);
+      }
+    }
+  }
+
+  private int retryUntilResponsive(RegionRun run) {
+    int failures = 0;
+    while (time.get() < resumeAt) {
+      assertThat(run.waiting()).isTrue();
+      assertThat(run.lost()).isFalse();
+      assertThat(run.phase).isEqualTo(unavailable);
+      assertThat(outcome).isNull();
+      long pause = Math.min(5000L, 250L << Math.min(5, failures));
+      assertThat(run.retryAt - time.get()).isEqualTo(TimeUnit.MILLISECONDS.toNanos(pause));
+      time.set(run.retryAt);
+      if (run.phase == Phase.DUE) RegionRun.select(List.of(run));
+      else run.run();
+      failures++;
+    }
+    assertThat(run.waiting()).isFalse();
+    return failures;
+  }
+
+  private void assertRecovered(RegionRun run) {
+    assertThat(outcome).isEqualTo("applied");
+    assertThat(applications).isOne();
+    assertThat(open).isNull();
+    assertThat(run.phase).isEqualTo(Phase.DUE);
+    assertThat(run.turn().getTickId()).isOne();
+    assertThat(run.due).isEqualTo(time.get() + TimeUnit.MILLISECONDS.toNanos(250));
+    verify(leases).acquire(any(), anyLong(), anyLong());
+    verify(db).seal(any(), any());
+    verify(recovery, never()).stall(any(), anyString());
+    verify(lease, never()).retire();
+  }
+
+  @Test
+  void idleEligibilityFailureResumesWithOneTickAndNoCatchUpBurst() {
+    count = 0;
+    unavailable = Phase.DUE;
+    resumeAt = TimeUnit.SECONDS.toNanos(30);
+    var run = start(REGION);
+    tick(run);
+    retryUntilResponsive(run);
+    assertThat(run.turn().getTickId()).isOne();
+    assertThat(run.due).isEqualTo(time.get() + TimeUnit.MILLISECONDS.toNanos(250));
+    verify(lease, never()).retire();
+    verify(calls, never()).plan(any(), any());
+  }
+
+  @Test
+  void redisReadAndRenewalOutageSuspendsWorkUntilSameGrantIsConfirmed() {
+    var run = start(REGION);
+    RegionRun.select(List.of(run));
+    when(lease.current()).thenThrow(new IllegalStateException("socket")).thenReturn(true);
+    when(lease.renew())
+        .thenAnswer(i -> {
+          if (time.get() < TimeUnit.SECONDS.toNanos(30)) throw new IllegalStateException("timeout");
+          return true;
+        });
+    run.run();
+    for (long delay : List.of(250L, 500L, 1000L, 2000L, 4000L, 5000L, 5000L, 5000L, 5000L, 5000L)) {
+      assertThat(run.waiting()).isTrue();
+      assertThat(run.lost()).isFalse();
+      run.run();
+      verify(calls, never()).plan(any(), any());
+      time.addAndGet(TimeUnit.MILLISECONDS.toNanos(delay));
+      assertThat(run.renewalDue(time.get() - 1)).isFalse();
+      assertThat(run.renewalDue(time.get())).isTrue();
+      run.renew();
+    }
+    assertThat(run.waiting()).isFalse();
+    run.run();
+    assertRecovered(run);
+  }
+
+  @Test
+  void unprovenRenewalStopsIdleAdvancementAndRetiresAtLastKnownExpiry() {
+    var run = start(REGION);
+    when(lease.renew()).thenThrow(new IllegalStateException("timeout"));
+    run.renew();
+    RegionRun.select(List.of(run));
+    assertThat(run.lost()).isFalse();
+    when(lease.expired()).thenReturn(true);
+    RegionRun.select(List.of(run));
+    assertThat(run.lost()).isTrue();
+    verify(lease).retire();
+    verify(db, never()).pickOrAdvance(any(), any());
+  }
+
+  @Test
+  void contradictoryEvidenceStillStallsImmediately() {
+    doThrow(Status.DATA_LOSS.asRuntimeException()).when(calls).plan(any(), any());
+    var run = start(REGION);
+    tick(run);
     assertThat(run.phase).isEqualTo(Phase.STALL);
     run.run();
-    verify(recovery).stall(installed, "APPLY");
-    assertThat(open).isNotNull();
-    assertThat(outcome).isNull();
-    verify(db, never()).finish(any(), any(), any());
+    verify(recovery).stall(installed, "PLAN DATA_LOSS");
+    verify(db, never()).seal(any(), any());
+    verify(lease).retire();
   }
 
   @Test
