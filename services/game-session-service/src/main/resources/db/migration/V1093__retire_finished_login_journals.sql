@@ -7,7 +7,8 @@ CREATE TABLE game_session_login_attempt_fence (
     UNIQUE (caller_context_id, expected_attempt_fence)
 );
 
-ALTER TABLE game_session_initial_gameplay_login_journal ADD COLUMN finished_at TIMESTAMPTZ;
+ALTER TABLE game_session_initial_gameplay_login_journal ADD COLUMN finished_at TIMESTAMPTZ,
+    ADD COLUMN next_try_at TIMESTAMPTZ;
 
 CREATE TABLE game_session_login_retention_policy (
     singleton BOOLEAN PRIMARY KEY CHECK (singleton),
@@ -17,6 +18,25 @@ CREATE TABLE game_session_login_retention_policy (
 INSERT INTO game_session_login_retention_policy (singleton) VALUES (TRUE);
 
 -- [jooq ignore start]
+-- Expiry is a separate closed pair. Preserve the V1012 receipt checks and terminal immutability.
+ALTER TABLE game_session_initial_gameplay_login_journal
+    DROP CONSTRAINT chk_gs_login_disposal_receipt,
+    ADD CONSTRAINT chk_gs_login_disposal_receipt CHECK (((
+        disposal_operation_id IS NULL AND disposal_disposition IS NULL AND disposal_proof_kind IS NULL)
+        OR (abandoned AND retirement_request_bytes IS NOT NULL
+            AND disposal_operation_id IS NOT NULL
+            AND disposal_operation_id::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+            AND disposal_disposition IS NOT NULL AND disposal_proof_kind IS NOT NULL
+            AND ((disposal_disposition = 'PENDING' AND disposal_proof_kind = 'NONE')
+                OR (disposal_disposition = 'RETIRED' AND disposal_proof_kind = 'PHYSICAL_TOKEN_DENIAL')
+                OR (disposal_disposition = 'NO_TOKEN' AND disposal_proof_kind = 'NO_ISSUANCE_BINDING')
+                OR (disposal_disposition = 'EXPIRED' AND disposal_proof_kind = 'GUARD_WINDOW_ELAPSED')))) IS TRUE);
+
+UPDATE game_session_initial_gameplay_login_journal SET next_try_at = statement_timestamp()
+ WHERE abandoned AND (disposal_disposition IS NULL OR disposal_disposition = 'PENDING');
+CREATE INDEX gs_login_due ON game_session_initial_gameplay_login_journal(next_try_at, request_id)
+    WHERE next_try_at IS NOT NULL;
+
 -- The live journal's unique indexes serialize with a concurrent delete. Check the
 -- fence after winning the insert, in the reservation owner's fresh READ COMMITTED snapshot.
 -- A same-request ON CONFLICT replay of a retained original never reaches this trigger.
@@ -44,7 +64,7 @@ CREATE TRIGGER gs_login_keep_fences BEFORE UPDATE OR DELETE OR TRUNCATE ON game_
 
 -- No terminal time existed before this migration. Give old receipts a full new interval.
 UPDATE game_session_initial_gameplay_login_journal SET finished_at = clock_timestamp()
- WHERE abandoned AND disposal_disposition IN ('RETIRED', 'NO_TOKEN');
+ WHERE abandoned AND disposal_disposition IN ('RETIRED', 'NO_TOKEN', 'EXPIRED');
 
 CREATE INDEX gs_login_finished ON game_session_initial_gameplay_login_journal (finished_at, request_id)
     WHERE finished_at IS NOT NULL;
@@ -79,7 +99,7 @@ CREATE FUNCTION gs_login_retention_guard() RETURNS TRIGGER LANGUAGE plpgsql
 SET search_path = "${serviceSchema}", pg_catalog, pg_temp AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
-        IF (OLD.abandoned AND OLD.disposal_disposition IN ('RETIRED', 'NO_TOKEN')
+        IF (OLD.abandoned AND OLD.disposal_disposition IN ('RETIRED', 'NO_TOKEN', 'EXPIRED')
             AND OLD.finished_at < gs_login_retention_cutoff()
             AND gs_login_unreferenced(OLD.request_id)) IS NOT TRUE THEN
             RAISE EXCEPTION 'LOGIN journal is still required' USING ERRCODE = '23514';
@@ -90,11 +110,25 @@ BEGIN
     END IF;
     IF TG_OP = 'INSERT' THEN
         NEW.finished_at := NULL;
+        NEW.next_try_at := NULL;
+    ELSIF OLD.disposal_disposition = 'EXPIRED'
+        AND ROW(NEW.disposal_disposition,NEW.disposal_proof_kind)
+             IS DISTINCT FROM ROW(OLD.disposal_disposition,OLD.disposal_proof_kind) THEN
+        RAISE EXCEPTION 'Expired LOGIN receipt is final' USING ERRCODE = '23514';
     ELSIF NEW.finished_at IS DISTINCT FROM OLD.finished_at THEN
         RAISE EXCEPTION 'LOGIN completion time is server-owned' USING ERRCODE = '23514';
-    ELSIF NEW.disposal_disposition IN ('RETIRED', 'NO_TOKEN')
+    ELSIF NEW.disposal_disposition IN ('RETIRED', 'NO_TOKEN', 'EXPIRED')
         AND (OLD.finished_at IS NULL OR OLD.verified_token_jti IS DISTINCT FROM NEW.verified_token_jti) THEN
         NEW.finished_at := clock_timestamp();
+    END IF;
+    IF NOT NEW.abandoned OR NEW.finished_at IS NOT NULL THEN
+        NEW.next_try_at := NULL;
+    ELSIF NEW.disposal_disposition = 'PENDING' AND OLD.disposal_disposition IS NULL THEN
+        NEW.next_try_at := clock_timestamp() + interval '360 seconds';
+    ELSIF NOT OLD.abandoned THEN
+        NEW.next_try_at := clock_timestamp() + interval '60 seconds';
+    ELSIF NEW.next_try_at IS NULL THEN
+        RAISE EXCEPTION 'Unfinished LOGIN needs a retry' USING ERRCODE = '23514';
     END IF;
     RETURN NEW;
 END;

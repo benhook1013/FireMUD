@@ -2471,6 +2471,7 @@ FIRST_PARTY_WEB remains bootstrap-backed and cannot present credentials here.
 | INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_PENDING | 1 |  |
 | INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_RETIRED | 2 |  |
 | INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_NO_TOKEN | 3 | No registry-bound/exposed usable issuance exists or can later be created for this attempt. This does not claim that transient token bytes were never signed. |
+| INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_EXPIRED | 4 | The guarded lifetime has elapsed. This makes no claim about prior issuance. |
 
 
 
@@ -2484,6 +2485,7 @@ FIRST_PARTY_WEB remains bootstrap-backed and cannot present credentials here.
 | INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_UNSPECIFIED | 0 |  |
 | INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_PHYSICAL_TOKEN_DENIAL | 1 |  |
 | INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_NO_ISSUANCE_BINDING | 2 |  |
+| INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_GUARD_WINDOW_ELAPSED | 3 |  |
 
 
 
