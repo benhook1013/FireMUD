@@ -540,6 +540,7 @@ SELECT json_build_object(
     def restart_services(self):
         """Stop and start every service on the same volumes, then register the new processes."""
         self.bind()
+        self._finish_update()
         self.journal.attempt("restart")  # Written first: any later command finishes a restart that was cut off.
         self.stop_services()
         self._apply_address()

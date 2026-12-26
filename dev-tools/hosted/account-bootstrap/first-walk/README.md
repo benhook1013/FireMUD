@@ -98,14 +98,14 @@ Use `get pods` in place of `logs ...` for an overview. Only read this way; don't
 
 1. Stop `play`. One command at a time holds the folder.
 2. Keep the installed version's checkout, and put another checkout on the new commit, with no uncommitted changes.
-3. Build the new version's images as in [Run it](#run-it), or pull them and describe them in a release file:
+3. Pull the new version's images and describe them in a release file:
 
    ```json
    {"schema": "firemud-playable-release/v1", "commit": "<40 hex digits>",
     "images": {"account-service": "registry/name@sha256:...", "...": "..."}}
    ```
 
-   The file names the nine services, `account-jwt-materializer` and `firemud-game-session-migration-driver`, each by digest. Every image must carry the label `net.firedevops.firemud.play.source` with that commit. `install` takes the same `--release FILE`.
+   The file names the nine services, `account-jwt-materializer` and `firemud-game-session-migration-driver`, each by digest. Every image must carry the label `net.firedevops.firemud.play.source` with that commit. `install` takes the same `--release FILE`. For images that you built yourself as in [Run it](#run-it), take the digests from `docker image ls --digests`; Docker shows them only when it keeps its images in the containerd store.
 4. From the new checkout:
 
    ```bash

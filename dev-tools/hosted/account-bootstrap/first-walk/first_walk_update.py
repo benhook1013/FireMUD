@@ -85,12 +85,7 @@ def update(tool, release):
         put_back(tool)
         raise PutBack(f"The new version did not work: {text}. The old version runs again on its old data") from None
     tool.journal.finish_together({"images": images, STEP: {"from": before["head"], "to": images["head"]}})
-    try:
-        tool.cluster.forget_copy()
-        (tool.folder / _BEFORE).unlink(missing_ok=True)
-        tool.cluster.forget_images({*_references(before), *_references(images)})
-    except Exception:  # noqa: BLE001 -- the update is done, and no cleanup may say otherwise
-        tool.out("update: the old copy or old images are still in the node; the next update removes them")
+    _clean_up(tool, lambda: tool.cluster.forget_images({*_references(before), *_references(images)}))
     tool.out(f"update: {images['head']} is installed; both players and their positions are kept")
     return True
 
@@ -209,8 +204,18 @@ def put_back(tool):
             tool.journal.registration = None
         tool.cluster.start(*layout.BACKING)
         tool.start_services()
-    forget_before(tool, {"putBack": True})
-    tool.cluster.forget_copy()
+    tool.journal.finish(STEP, {"putBack": True})
+    _clean_up(tool)
+
+
+def _clean_up(tool, more=lambda: None):
+    """The journal already says how the update ended, and no cleanup may say otherwise."""
+    try:
+        tool.cluster.forget_copy()
+        (tool.folder / _BEFORE).unlink(missing_ok=True)
+        more()
+    except Exception:  # noqa: BLE001 -- what is left takes only space
+        tool.out("update: the old copy or old images are still in the node; the next update removes them")
 
 
 def forget_before(tool, receipt):

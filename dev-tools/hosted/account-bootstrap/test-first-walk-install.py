@@ -1744,6 +1744,20 @@ class InstallOrderTest(unittest.TestCase):
                          [layout.ACCOUNT, layout.GAME_DESIGN, layout.WORLD, layout.ENTITY, layout.AUTOMATION,
                           layout.GAME_LOGIC, layout.GAME_SESSION, *layout.INGRESS])
 
+    def test_a_restart_first_undoes_an_update_that_was_cut_off(self):
+        self.run_tool()
+        self.tool.journal.attempt("update")
+        self.events.clear()
+
+        def undone(tool):
+            self.assertNotEqual(tool.journal.state("restart"), "ATTEMPTED")
+            self.events.append("put back")
+            tool.journal.finish("update", {"putBack": True})
+
+        with patch.object(installer.updates, "put_back", undone):
+            self.tool.restart_services()
+        self.assertEqual((self.events[0], self.events[-1]), ("put back", "register"))
+
     def test_a_restart_that_was_cut_off_is_finished_by_the_next_command(self):
         self.run_tool()
         start = self.cluster.start
