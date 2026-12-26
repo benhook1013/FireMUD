@@ -536,6 +536,17 @@ class ClusterCommandTest(unittest.TestCase):
         self.assertFalse([value for value in secrets if value in argv])
         self.assertTrue(self.calls[1][1].startswith("admin-password\n"))
 
+    def test_the_command_operator_may_only_let_a_batch_be_sent_again(self):
+        migration.create_command_operator(self.cluster)
+        statement = self.calls[-1][1]
+        self.assertIn("CREATE ROLE firemud_command_operator NOLOGIN NOSUPERUSER", statement)
+        self.assertEqual([line for line in statement.splitlines() if line.startswith("GRANT")], [
+            f"GRANT {right} TO firemud_command_operator;" for right in (
+                "USAGE ON SCHEMA game_session_service",
+                "SELECT ON game_session_service.gs_command_region, game_session_service.gs_command_batch",
+                "UPDATE (state) ON game_session_service.gs_command_region",
+                "UPDATE (retry_state) ON game_session_service.gs_command_batch")])
+
 
 class LockedSessionTest(unittest.TestCase):
     """The advisory lock's session stays open for the whole change. The program stands in for kubectl and psql."""
@@ -1357,7 +1368,8 @@ FULL_ORDER = [
     f"start {layout.ACCOUNT}", f"start {layout.GAME_DESIGN}", "signer", "creator", "read terms", "accept terms",
     "player", "second-player", "coordination", "tenant", "draft", "apply ConfigMap",
     f"start {layout.WORLD}", f"start {layout.ENTITY}", f"start {layout.AUTOMATION}", f"start {layout.GAME_LOGIC}",
-    "deliver", "prepare", "commit", "publish", f"start {layout.GAME_SESSION}", "coordination", "register",
+    "deliver", "prepare", "commit", "publish", f"start {layout.GAME_SESSION}", "command operator",
+    "coordination", "register",
     "coordination", "claim", "launch", "revoke", f"start {layout.GATEWAY}", f"start {layout.TCP_PROXY}",
     "coordination", "register", "open browser", "coordination", "join player", "join second-player",
     "coordination", "assign player", "assign second-player", "coordination", "walk",
@@ -1405,6 +1417,7 @@ class InstallOrderTest(unittest.TestCase):
             (migration, "run_migration", migrate), (migration, "storage_pins", lambda _c: {}),
             (migration, "require_verified", lambda *_: None),
             (migration, "create_databases", create_databases), (migration, "require_databases", require_databases),
+            (migration, "create_command_operator", lambda _cluster: events.append("command operator")),
             (owners, "read_published_release", lambda *_: {
                 "templateId": 3, "publishWorkflowId": "w", "releaseDigest": SHA}),
             (installer, "observe", lambda *_a, installation_id, artifact_id: (
@@ -2577,8 +2590,7 @@ class WalkingProofTest(unittest.TestCase):
 
         return proof.walking_proof(None, self.keys, restart, unchecked=unchecked,
                                    checked=lambda person: world.lines.append(f"{person}: CHECKED"),
-                                   telnet=world.telnet, browser=world.browser, websocket=world.websocket, playing=playing,
-                                   sleep=lambda seconds: world.lines.append(f"WAIT {seconds}"))
+                                   telnet=world.telnet, browser=world.browser, websocket=world.websocket, playing=playing)
 
     def test_joining_never_plays(self):
         world = ScriptedWorld()
@@ -2600,7 +2612,7 @@ class WalkingProofTest(unittest.TestCase):
         self.assertEqual(sum(line.endswith("LOGIN") for line in world.lines), 5)
         # Where the first player stands: four times itself, after each of the other's three moves, and twice at the end.
         self.assertEqual(world.lines.count("player: LOOK"), 9)
-        self.assertEqual(world.lines[restarts[0]:][:2], ["WAIT 60", "player: LOGIN"])
+        self.assertEqual(world.lines[restarts[0]:][:1], ["player: LOGIN"])
         self.assertEqual(world.lines[:9], [f"player: {line}" for line in (
             "LOGIN", "WORLDS", "REALMS first-walk/school-and-forest", "JOIN first-walk/school-and-forest", "PLAY first-walk/school-and-forest", "LOOK",
             "CHECKED", "MOVE EAST", "LOOK")])

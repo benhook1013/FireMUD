@@ -132,7 +132,11 @@ class FakeCluster:
         return json.dumps(self.where)
 
     def admin_sql(self, database, statement):
-        assert self.running and database == "game_session_service" and "restore_pending = true" in statement
+        assert self.running and database == "game_session_service"
+        if "CREATE ROLE firemud_command_operator" in statement:
+            self.events.append("command operator")
+            return
+        assert "restore_pending = true" in statement
         self.events.append("mark restored")
 
     def exec(self, *_args):
@@ -291,6 +295,7 @@ class UpdateTest(unittest.TestCase):
     def test_a_newer_version_runs_on_the_kept_world(self):
         self.packaged[(2,)] = ROW[(1,)]
         self.assertTrue(updates.update(self.tool, release()))
+        self.assertEqual(self.tool.events.count("command operator"), 1)
         cluster = self.tool.cluster
         self.assertEqual((self.head(), cluster.version, cluster.data, cluster.copy), (NEW, NEW, "new data", None))
         self.assertEqual(self.tool.journal.state("update"), "DONE")
