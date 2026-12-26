@@ -238,6 +238,7 @@ class TelnetServerTest {
       try (Socket same = connectEdge(client, "edge")) {
         assertClosed(same);
       }
+      awaitActiveConnections(1);
       try (Socket other = connectEdge("203.0.113.8", "edge")) {
         assertGuidance(other.getInputStream());
         assertEquals(2, server.getActiveConnectionCount());
@@ -245,6 +246,91 @@ class TelnetServerTest {
         assertEquals(0.0, proxyProtocolDiscards(registry));
       }
     }
+  }
+
+  @Test
+  void pendingEdgeOpeningUsesGlobalCapacityBeforeHeaderAndTls() throws Exception {
+    var registry = new SimpleMeterRegistry();
+    server = newServerWithEdgeListener(gatewayClient(), registry, 1);
+    server.start();
+
+    try (Socket pending = connectEdgePort()) {
+      awaitActiveConnections(1);
+      // No opening bytes have been sent. Both listeners must already be full.
+      try (Socket excess = connectEdgePort()) {
+        assertClosed(excess);
+      }
+      try (Socket direct = new Socket(InetAddress.getLoopbackAddress(), server.getPort())) {
+        direct.setSoTimeout(TLS_READ_TIMEOUT_MILLIS);
+        assertClosed(direct);
+      }
+
+      send(pending, proxyHeader("203.0.113.7"));
+      // A plain header alone cannot convert the reservation to a client slot.
+      try (Socket excess = connectEdgePort()) {
+        assertClosed(excess);
+      }
+      assertEquals(1, server.getActiveConnectionCount());
+      assertEquals(3.0, registry.get("tcpproxy.connections.limit.exceeded").counter().count());
+      assertEquals(0.0, proxyProtocolDiscards(registry));
+    }
+    awaitActiveConnections(0);
+    try (Socket admitted = connectEdge("203.0.113.7", "edge")) {
+      assertGuidance(admitted.getInputStream());
+      assertEquals(1, server.getActiveConnectionCount());
+    }
+    awaitActiveConnections(0);
+  }
+
+  @Test
+  void pendingDirectTlsUsesTheSameGlobalCapacityAsEdge() throws Exception {
+    var registry = new SimpleMeterRegistry();
+    server = newServerWithEdgeListener(gatewayClient(), registry, 1);
+    server.start();
+
+    try (Socket direct = new Socket(InetAddress.getLoopbackAddress(), server.getPort())) {
+      direct.setSoTimeout(TLS_READ_TIMEOUT_MILLIS);
+      awaitActiveConnections(1);
+      try (Socket excess = connectEdgePort()) {
+        assertClosed(excess);
+      }
+      assertEquals(1.0, registry.get("tcpproxy.connections.limit.exceeded").counter().count());
+      assertEquals(0.0, proxyProtocolDiscards(registry));
+    }
+    awaitActiveConnections(0);
+    try (Socket admitted = connectEdge("203.0.113.7", "edge")) {
+      assertGuidance(admitted.getInputStream());
+    }
+    awaitActiveConnections(0);
+  }
+
+  @Test
+  void onlyAuthenticatedEdgeSourceUsesPerIpCapacity() throws Exception {
+    var registry = new SimpleMeterRegistry();
+    server = newServerWithEdgeListener(gatewayClient(), registry, 3);
+    server.start();
+    String address = "203.0.113.7";
+
+    try (Socket first = connectEdgePort(); Socket second = connectEdgePort()) {
+      awaitActiveConnections(2);
+      send(first, proxyHeader(address));
+      send(second, proxyHeader(address));
+      // Same claimed address, neither authenticated. Both may open TLS.
+      try (Socket authenticated = overTls(first, "edge", serverName(address))) {
+        assertGuidance(authenticated.getInputStream());
+        try (Socket same = overTls(second, "edge", serverName(address))) {
+          assertClosed(same);
+        }
+        awaitActiveConnections(1);
+        assertEquals(1.0, registry.get("tcpproxy.connections.limit.exceeded").counter().count());
+        assertEquals(0.0, proxyProtocolDiscards(registry));
+      }
+    }
+    awaitActiveConnections(0);
+    try (Socket admitted = connectEdge(address, "edge")) {
+      assertGuidance(admitted.getInputStream());
+    }
+    awaitActiveConnections(0);
   }
 
   static Stream<Arguments> directEdgeAddressPairs() {
@@ -273,6 +359,7 @@ class TelnetServerTest {
         try (Socket edge = connectEdge(edgeAddress, "edge")) {
           assertClosed(edge);
         }
+        awaitActiveConnections(1);
         assertEquals(1, server.getActiveConnectionCount());
       }
     }
@@ -287,6 +374,7 @@ class TelnetServerTest {
       try (Socket same = connectEdge(sameAddress, "edge")) {
         assertClosed(same);
       }
+      awaitActiveConnections(1);
       assertEquals(1, server.getActiveConnectionCount());
     }
     TestAsyncAssertions.assertEventually(
@@ -832,6 +920,69 @@ class TelnetServerTest {
     assertEquals(activeWatchersBefore, activeWatcherCount(TlsCertificateWatcher.health()));
   }
 
+  @Test
+  void separateProjectedEdgeCaRotationReloadsTrustAndReadiness(@TempDir Path tempDir)
+      throws Exception {
+    var files = EDGE_PKI.clientProperties(edgeFiles, EDGE_PKI.identity("telnet"));
+    var strangerFiles =
+        STRANGER_PKI.clientProperties(tempDir, STRANGER_PKI.identity("stranger"));
+    Path caMount = Files.createDirectory(tempDir.resolve("edge-ca"));
+    Path first = Files.createDirectory(caMount.resolve("..first"));
+    Files.copy(Path.of(files.getCaCert()), first.resolve("ca.crt"));
+    Files.createSymbolicLink(caMount.resolve("..data"), Path.of("..first"));
+    Files.createSymbolicLink(caMount.resolve("ca.crt"), Path.of("..data/ca.crt"));
+    files.setCaCert(caMount.resolve("ca.crt").toString());
+
+    var registry = new SimpleMeterRegistry();
+    server = newServerWithEdgeListener(gatewayClient(), registry, files, EDGE_ID);
+    server.start();
+    assertTrue(server.isTlsMaterialHealthy());
+    try (Socket old = connectEdge("203.0.113.7", "edge")) {
+      assertGuidance(old.getInputStream());
+    }
+
+    Field contextField = TelnetServer.class.getDeclaredField("edgeSslContext");
+    contextField.setAccessible(true);
+    Object initialContext = contextField.get(server);
+    assertNotNull(initialContext);
+
+    Path rotated = Files.createDirectory(caMount.resolve("..rotated"));
+    Files.copy(Path.of(strangerFiles.getCaCert()), rotated.resolve("ca.crt"));
+    // Only the edge CA changes, in a separate Secret from the server cert/key.
+    // The real filesystem watcher must replace the context.
+    activateProjectedGeneration(caMount, "..rotated");
+    awaitObservedContextReplacement(server, contextField, initialContext);
+    TestAsyncAssertions.assertEventually(
+        "the rotated CA is healthy", Duration.ofSeconds(5), server::isTlsMaterialHealthy);
+    assertThrows(
+        IOException.class,
+        () -> {
+          try (Socket old = connectEdge("203.0.113.8", "edge")) {
+            send(old, "WORLDS\r\n");
+            if (old.getInputStream().read() == -1) throw new IOException("closed");
+          }
+        });
+    try (Socket replacement = connectEdge("203.0.113.9", "stranger")) {
+      assertGuidance(replacement.getInputStream());
+    }
+
+    Path invalid = Files.createDirectory(caMount.resolve("..invalid"));
+    Files.writeString(invalid.resolve("ca.crt"), "not a CA certificate");
+    activateProjectedGeneration(caMount, "..invalid");
+    TestAsyncAssertions.assertEventually(
+        "the invalid CA makes the listener unhealthy",
+        Duration.ofSeconds(5),
+        () -> !server.isTlsMaterialHealthy());
+    assertThrows(IOException.class, () -> connectEdge("203.0.113.10", "stranger"));
+
+    activateProjectedGeneration(caMount, "..first");
+    TestAsyncAssertions.assertEventually(
+        "the recovered CA is healthy", Duration.ofSeconds(5), server::isTlsMaterialHealthy);
+    try (Socket recovered = connectEdge("203.0.113.11", "edge")) {
+      assertGuidance(recovered.getInputStream());
+    }
+  }
+
   private GatewayGameplayReadinessProbe readyProbe() {
     GatewayGameplayReadinessProbe probe = Mockito.mock(GatewayGameplayReadinessProbe.class);
     Mockito.when(probe.isReady()).thenReturn(true);
@@ -875,11 +1026,17 @@ class TelnetServerTest {
 
   private TelnetServer newServerWithEdgeListener(
       GatewayWebSocketClient gateway, MeterRegistry registry) throws Exception {
+    return newServerWithEdgeListener(gateway, registry, 0);
+  }
+
+  private TelnetServer newServerWithEdgeListener(
+      GatewayWebSocketClient gateway, MeterRegistry registry, int maxConnections) throws Exception {
     return newServerWithEdgeListener(
         gateway,
         registry,
         EDGE_PKI.clientProperties(edgeFiles, EDGE_PKI.identity("telnet")),
-        EDGE_ID);
+        EDGE_ID,
+        maxConnections);
   }
 
   private TelnetServer newServerWithEdgeListener(
@@ -887,6 +1044,15 @@ class TelnetServerTest {
       MeterRegistry registry,
       CommonGrpcClientProperties files,
       String edgeIdentity) {
+    return newServerWithEdgeListener(gateway, registry, files, edgeIdentity, 0);
+  }
+
+  private TelnetServer newServerWithEdgeListener(
+      GatewayWebSocketClient gateway,
+      MeterRegistry registry,
+      CommonGrpcClientProperties files,
+      String edgeIdentity,
+      int maxConnections) {
     Mockito.when(
             gateway.connect(
                 Mockito.any(),
@@ -907,7 +1073,7 @@ class TelnetServerTest {
         files.getCertChain(),
         files.getPrivateKey(),
         false,
-        0,
+        maxConnections,
         1,
         4096,
         64,
@@ -968,7 +1134,7 @@ class TelnetServerTest {
     TestAsyncAssertions.assertEventually(
         "the closed connection is counted",
         Duration.ofSeconds(5),
-        () -> proxyProtocolDiscards(registry) == 1.0);
+        () -> proxyProtocolDiscards(registry) == 1.0 && server.getActiveConnectionCount() == 0);
     assertEquals(
         1.0,
         registry.find("tcpproxy.telnet.discarded").counters().stream()
@@ -978,6 +1144,13 @@ class TelnetServerTest {
         registry.find("tcpproxy.telnet.discarded").counters().stream()
             .allMatch(counter -> counter.getId().getTag("reason") != null));
     assertEquals(0, server.getActiveConnectionCount());
+  }
+
+  private void awaitActiveConnections(int expected) throws Exception {
+    TestAsyncAssertions.assertEventually(
+        "active connection reservations settle",
+        Duration.ofSeconds(5),
+        () -> server.getActiveConnectionCount() == expected);
   }
 
   private static double proxyProtocolDiscards(MeterRegistry registry) {

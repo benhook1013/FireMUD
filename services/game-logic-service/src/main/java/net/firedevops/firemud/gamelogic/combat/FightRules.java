@@ -5,9 +5,11 @@ import java.time.Duration;
 /**
  * The numbers of one fight. They are game data, so callers supply them and nothing here defaults.
  *
- * <p>Games give times as real durations, and the engine adds its own tick length. So a fight takes
- * as long for the player whatever the tick length is. Every duration must be a whole number of
- * ticks, because rounding would quietly change the balance of a fight.
+ * <p>Games give times as real durations, which the engine converts to ticks using its tick length.
+ * Every duration must be a whole number of ticks, because rounding would quietly change the
+ * balance of a fight. Tick-phase ordering still affects eligibility: a sting dulls for its
+ * configured duration after the tick it lands, so the earliest next hit or charm plant without a
+ * cure is one tick plus that duration after the sting.
  *
  * @param playerMaxHealth the player's full health
  * @param creatureMaxHealth the creature's full health
