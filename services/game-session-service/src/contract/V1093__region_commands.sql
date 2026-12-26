@@ -38,7 +38,6 @@ CREATE TABLE gs_command_session (
     binding_generation NUMERIC NOT NULL CHECK (binding_generation > 0 AND binding_generation = trunc(binding_generation) AND binding_generation < 'Infinity'),
     connection_server TEXT NOT NULL CHECK (connection_server <> ''),
     front_end_generation BIGINT NOT NULL CHECK (front_end_generation > 0),
-    served_until TIMESTAMPTZ NOT NULL,
     end_reason TEXT CHECK (end_reason IN
         ('ENDED_BY_ACCOUNT', 'UNCONFIRMED', 'CONTINUITY_OVER', 'LOGOUT', 'DISCONNECTED')),
     capacity INTEGER NOT NULL CHECK (capacity > 0),
@@ -46,7 +45,10 @@ CREATE TABLE gs_command_session (
     UNIQUE (tenant_id, game_instance_id, session_id)
 );
 
--- Survives an empty queue and connection replacement.
+-- Survives an empty queue and connection replacement. When region_epoch
+-- changes, reset last_served_tick to -1 and last_step_tick to NULL.
+-- Every break writes broken_path = GREATEST(broken_path, new_broken_path)
+-- under this actor lock, which also serializes allocation of actor_order.
 CREATE TABLE gs_command_actor (
     tenant_id UUID NOT NULL,
     game_instance_id UUID NOT NULL,
@@ -67,8 +69,8 @@ CREATE TABLE gs_command_actor (
     broken_path BIGINT NOT NULL DEFAULT 0 CHECK (broken_path BETWEEN 0 AND last_path)
 );
 
--- The header and member fields freeze at seal. Only recovery bookkeeping
--- and finished_at can change. A finish also writes the tick notice.
+-- Freeze the sole World manifest at seal. Finish may discard the bytes
+-- with the normalized requests, retaining the digest and all outcomes.
 CREATE TABLE gs_command_batch (
     tenant_id UUID NOT NULL,
     game_instance_id UUID NOT NULL,
@@ -84,13 +86,14 @@ CREATE TABLE gs_command_batch (
     member_count INTEGER NOT NULL CHECK (member_count > 0),
     world_count INTEGER NOT NULL CHECK (world_count BETWEEN 0 AND member_count),
     world_manifest BYTEA CHECK (octet_length(world_manifest) > 0),
-    world_digest BYTEA CHECK (world_digest = sha256(world_manifest)),
-    CHECK ((world_count > 0) = (world_manifest IS NOT NULL)),
+    world_digest BYTEA CHECK (octet_length(world_digest) = 32),
     CHECK ((world_count > 0) = (world_digest IS NOT NULL)),
     sealed_at TIMESTAMPTZ NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     last_attempt_at TIMESTAMPTZ,
-    finished_at TIMESTAMPTZ
+    finished_at TIMESTAMPTZ,
+    CHECK (world_count = 0 OR world_manifest IS NOT NULL OR finished_at IS NOT NULL),
+    CHECK (world_manifest IS NULL OR (world_count > 0 AND world_digest = sha256(world_manifest)))
 );
 CREATE UNIQUE INDEX gs_one_open_batch ON gs_command_batch (tenant_id, game_instance_id, region_id)
     WHERE finished_at IS NULL;
@@ -99,8 +102,9 @@ ALTER TABLE gs_command_region ADD FOREIGN KEY
     (tenant_id, game_instance_id, region_id, region_epoch, open_batch_id)
     REFERENCES gs_command_batch (tenant_id, game_instance_id, region_id, region_epoch, batch_id);
 
--- This is both the waiting queue and the ordered manifest. No independent
--- queue pointer or second status record. A local refusal allocates no effect.
+-- The waiting queue becomes the ordered member list. World enforces effect
+-- uniqueness. A local refusal allocates no effect. Keep fixed-width values
+-- together to avoid padding each command between variable-width fields.
 CREATE TABLE gs_region_command (
     tenant_id UUID NOT NULL,
     game_instance_id UUID NOT NULL,
@@ -109,50 +113,45 @@ CREATE TABLE gs_region_command (
     region_id UUID NOT NULL,
     region_epoch BIGINT NOT NULL CHECK (region_epoch > 0),
     namespace_id UUID NOT NULL,
-    playable_state_scope TEXT NOT NULL CHECK (playable_state_scope IN ('SHARED', 'ISOLATED')),
     subject_id UUID NOT NULL,
     actor_id UUID NOT NULL,
     session_id UUID NOT NULL,
-    binding_generation NUMERIC NOT NULL CHECK (binding_generation > 0 AND binding_generation = trunc(binding_generation) AND binding_generation < 'Infinity'),
     front_end_generation BIGINT NOT NULL CHECK (front_end_generation > 0),
     session_sequence BIGINT NOT NULL CHECK (session_sequence > 0),
-    content_fingerprint TEXT NOT NULL CHECK (content_fingerprint <> ''),
-    normalized_request BYTEA NOT NULL CHECK (octet_length(normalized_request) > 0),
     command_revision BIGINT NOT NULL CHECK (command_revision > 0),
     actor_order BIGINT NOT NULL CHECK (actor_order > 0),
-    UNIQUE (tenant_id, game_instance_id, namespace_id, actor_id, actor_order),
-    priority INTEGER NOT NULL,
     due_tick_id BIGINT NOT NULL CHECK (due_tick_id >= 0),
-    source_kind TEXT NOT NULL CHECK (source_kind <> ''),
-    lane TEXT NOT NULL CHECK (lane IN ('ACTION', 'EFFECT')),
-    cost INTEGER NOT NULL CHECK (cost > 0),
     first_tick BIGINT NOT NULL CHECK (first_tick >= due_tick_id),
+    path_number BIGINT NOT NULL CHECK (path_number > 0),
+    accepted_at TIMESTAMPTZ NOT NULL,
+    batch_id UUID,
+    step_delay_ms BIGINT CHECK (step_delay_ms >= 0),
+    effect_id UUID CHECK (effect_id IS NULL OR uuid_extract_version(effect_id) IS NOT DISTINCT FROM 7),
+    result_version BIGINT CHECK (result_version > 0),
+    finished_at TIMESTAMPTZ,
+    priority INTEGER NOT NULL,
+    cost INTEGER NOT NULL CHECK (cost > 0),
+    ordinal INTEGER CHECK (ordinal >= 0),
+    plan_cost INTEGER CHECK (plan_cost > 0),
+    plan_ordinal INTEGER CHECK (plan_ordinal = 0),
     depends_on_place BOOLEAN NOT NULL,
     is_step BOOLEAN NOT NULL CHECK (NOT is_step OR depends_on_place),
-    path_number BIGINT NOT NULL CHECK (path_number > 0),
+    playable_state_scope TEXT NOT NULL CHECK (playable_state_scope IN ('SHARED', 'ISOLATED')),
+    binding_generation NUMERIC NOT NULL CHECK (binding_generation > 0 AND binding_generation = trunc(binding_generation) AND binding_generation < 'Infinity'),
+    content_fingerprint BYTEA NOT NULL CHECK (octet_length(content_fingerprint) = 32),
+    normalized_request BYTEA CHECK (octet_length(normalized_request) > 0),
+    source_kind TEXT NOT NULL CHECK (source_kind <> ''),
+    lane TEXT NOT NULL CHECK (lane IN ('ACTION', 'EFFECT')),
     group_key TEXT,
-    accepted_at TIMESTAMPTZ NOT NULL,
     state TEXT NOT NULL CHECK (state IN
         ('WAITING', 'IN_BATCH', 'APPLIED', 'REFUSED', 'NEVER', 'NOT_APPLIED', 'LOST_BEFORE_STAGING')),
-    batch_id UUID,
+    plan_refusal TEXT CHECK (plan_refusal <> ''),
+    reason TEXT CHECK (reason <> ''),
     FOREIGN KEY (tenant_id, game_instance_id, region_id) REFERENCES gs_command_region,
     FOREIGN KEY (tenant_id, game_instance_id, region_id, region_epoch, batch_id)
         REFERENCES gs_command_batch (tenant_id, game_instance_id, region_id, region_epoch, batch_id),
-    ordinal INTEGER CHECK (ordinal >= 0),
-    UNIQUE (batch_id, ordinal),
-    plan_cost INTEGER CHECK (plan_cost > 0),
-    step_delay_ms BIGINT CHECK (step_delay_ms >= 0),
-    plan_refusal TEXT CHECK (plan_refusal <> ''),
-    -- One root per MOVE. The member ordinal in the batch is independent of plan_ordinal.
-    plan_ordinal INTEGER CHECK (plan_ordinal = 0),
-    effect_id UUID UNIQUE CHECK (effect_id IS NULL OR uuid_extract_version(effect_id) IS NOT DISTINCT FROM 7),
-    manifest_version INTEGER CHECK (manifest_version = 1),
-    serializer TEXT CHECK (serializer = 'firemud/move-member/be-v1'),
-    manifest_bytes BYTEA CHECK (octet_length(manifest_bytes) > 0),
-    request_digest BYTEA CHECK (request_digest = sha256(manifest_bytes)),
-    result_version BIGINT CHECK (result_version > 0),
-    reason TEXT CHECK (reason <> ''),
-    finished_at TIMESTAMPTZ,
+    CHECK (finished_at IS NOT NULL OR normalized_request IS NOT NULL),
+    CHECK (normalized_request IS NULL OR content_fingerprint = sha256(normalized_request)),
     CHECK ((state IN ('IN_BATCH', 'APPLIED', 'REFUSED', 'NEVER')) = (batch_id IS NOT NULL)),
     CHECK ((batch_id IS NOT NULL) = (ordinal IS NOT NULL)),
     CHECK ((batch_id IS NOT NULL) = (plan_cost IS NOT NULL)),
@@ -161,17 +160,19 @@ CREATE TABLE gs_region_command (
     CHECK (plan_refusal IS NULL OR (effect_id IS NULL AND
         (state = 'IN_BATCH' OR (state = 'REFUSED' AND reason = plan_refusal)))),
     CHECK ((effect_id IS NOT NULL) = (plan_ordinal IS NOT NULL)),
-    CHECK ((effect_id IS NOT NULL) = (manifest_version IS NOT NULL)),
-    CHECK ((effect_id IS NOT NULL) = (serializer IS NOT NULL)),
-    CHECK ((effect_id IS NOT NULL) = (manifest_bytes IS NOT NULL)),
-    CHECK ((effect_id IS NOT NULL) = (request_digest IS NOT NULL)),
     CHECK ((state = 'APPLIED') = (result_version IS NOT NULL)),
     CHECK ((state IN ('REFUSED', 'NOT_APPLIED', 'LOST_BEFORE_STAGING')) = (reason IS NOT NULL)),
     CHECK ((state IN ('WAITING', 'IN_BATCH')) = (finished_at IS NULL))
 );
+CREATE UNIQUE INDEX gs_batch_members ON gs_region_command (batch_id, ordinal) WHERE batch_id IS NOT NULL;
+-- Select the typed head before testing first_tick. Priority cannot bypass it.
 CREATE INDEX gs_waiting_heads ON gs_region_command
-    (tenant_id, game_instance_id, region_id, region_epoch, actor_id, lane, depends_on_place,
-     priority, due_tick_id, actor_order, source_kind, command_id) WHERE state = 'WAITING';
+    (tenant_id, game_instance_id, region_id, region_epoch, namespace_id, actor_id, actor_order)
+    WHERE state = 'WAITING' AND depends_on_place;
+CREATE INDEX gs_waiting_independent ON gs_region_command
+    (tenant_id, game_instance_id, region_id, region_epoch, namespace_id, actor_id, lane,
+     priority, due_tick_id, actor_order, source_kind, command_id)
+    WHERE state = 'WAITING' AND NOT depends_on_place;
 CREATE INDEX gs_waiting_due ON gs_region_command
     (tenant_id, game_instance_id, region_id, region_epoch, first_tick) WHERE state = 'WAITING';
 CREATE INDEX gs_unfinished_binding ON gs_region_command

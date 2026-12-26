@@ -1,5 +1,6 @@
 package net.firedevops.firemud.common.command;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -75,6 +76,9 @@ public final class BatchTransitions {
     return current.equals(batch.turn()) && exactSubset(batch) ? Seal.SEAL : Seal.REJECT;
   }
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Generated protobuf messages are immutable values.")
   public record Sealed(
       String id, CommandTurn turn, List<MovePlan> plans, Optional<MoveBatch> world) {
     public Sealed {
@@ -82,6 +86,9 @@ public final class BatchTransitions {
     }
   }
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Generated protobuf messages are immutable values.")
   public record Progress(RegionOwner owner, long lastTick, Optional<String> openId) {}
 
   public enum Finish {
@@ -194,6 +201,14 @@ public final class BatchTransitions {
     CONFLICT
   }
 
+  /** On a successful installation reset the watermark before recording any new answers. */
+  public static long installedLastTick(
+      Optional<RegionOwner> prior, RegionOwner next, long lastTick) {
+    return prior.filter(owner -> owner.getRegionEpoch() == next.getRegionEpoch()).isPresent()
+        ? lastTick
+        : -1;
+  }
+
   /** World keeps the last installed request. Counts may skip owners that never reached World. */
   public static Settle settle(
       Optional<SettleRegionRequest> installed,
@@ -213,17 +228,26 @@ public final class BatchTransitions {
         return Settle.STALE;
       }
       if (next.getOwnerCount() == prior.getOwnerCount()) {
-        if (!installed.get().equals(request)) {
+        // Trace request IDs may change on retry. The stored batch ID and digest
+        // bind every semantic field of the original World subset.
+        var previous = installed.get();
+        if (!prior.equals(next)
+            || previous.hasOpenBatch() != request.hasOpenBatch()
+            || !previous.getOpenBatch().getBatchId().equals(request.getOpenBatch().getBatchId())
+            || !previous.getOpenBatch().getDigest().equals(request.getOpenBatch().getDigest())) {
           return Settle.CONFLICT;
         }
         if (request.hasOpenBatch()
-            && (stored.isEmpty()
+            && (request.getOpenBatch().getTurn().getOwner().getRegionEpoch()
+                    != next.getRegionEpoch()
+                || stored.isEmpty()
                 || !MoveBatchContract.answersMatch(request.getOpenBatch(), stored.get()))) {
           return Settle.CONFLICT;
         }
         return Settle.REPLAY;
       }
       if (next.getRegionEpoch() < prior.getRegionEpoch()
+          || (next.getRegionEpoch() != prior.getRegionEpoch() && request.hasOpenBatch())
           || next.getExecutorFence().equals(prior.getExecutorFence())) {
         return Settle.CONFLICT;
       }
@@ -236,7 +260,7 @@ public final class BatchTransitions {
     if (!MoveBatchContract.valid(batch)
         || !old.getRegion().equals(next.getRegion())
         || old.getOwnerCount() >= next.getOwnerCount()
-        || old.getRegionEpoch() > next.getRegionEpoch()
+        || old.getRegionEpoch() != next.getRegionEpoch()
         || old.getExecutorFence().equals(next.getExecutorFence())) {
       return Settle.CONFLICT;
     }

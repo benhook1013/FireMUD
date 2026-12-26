@@ -1,5 +1,6 @@
 package net.firedevops.firemud.common.command;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import net.firedevops.firemud.gamesession.v1.CommandHolder;
@@ -56,12 +57,14 @@ public final class CommandTransitions {
     LOST
   }
 
-  /** Read the governing holder under the actor lock, after receiving the answer. */
+  private static final Duration HOLDER_TIMEOUT = Duration.ofSeconds(50);
+
+  /** Elapsed time is local to the new owner, from its first query to this holder. */
   public static Disposition waitingAfterHandoff(
       CommandHolder asked,
       Optional<CommandHolder> governing,
       HolderEvidence evidence,
-      boolean expired) {
+      Duration elapsed) {
     if (governing.isEmpty()) {
       return Disposition.WAIT;
     }
@@ -70,10 +73,9 @@ public final class CommandTransitions {
     }
     return switch (evidence) {
       case NOT_SERVED -> Disposition.ASK_HOLDER;
-      case NO_REPLY -> expired ? Disposition.DROP : Disposition.WAIT;
-      case SERVED -> expired ? Disposition.DROP : Disposition.KEEP;
+      case NO_REPLY -> elapsed.compareTo(HOLDER_TIMEOUT) >= 0 ? Disposition.DROP : Disposition.WAIT;
       case GONE -> Disposition.DROP;
-      case REPLACED -> Disposition.KEEP;
+      case SERVED, REPLACED -> Disposition.KEEP;
       case CRASHED -> Disposition.LOST;
     };
   }
@@ -83,20 +85,41 @@ public final class CommandTransitions {
     return state == State.WAITING && savedGeneration == lostGeneration && !transferred;
   }
 
+  public static long recordBreak(long stored, long failedPath) {
+    return Math.max(stored, failedPath);
+  }
+
   public static long resumedPath(long lastPath, long brokenPath) {
     return lastPath > brokenPath ? lastPath : Math.incrementExact(brokenPath);
   }
 
-  public static boolean installsSuccessor(RegionOwner prior, RegionOwner next) {
+  public static boolean installsSuccessor(RegionOwner prior, RegionOwner next, boolean openBatch) {
     return MoveBatchContract.validOwner(prior)
         && MoveBatchContract.validOwner(next)
         && prior.getRegion().equals(next.getRegion())
         && next.getRegionEpoch() >= prior.getRegionEpoch()
+        && (!openBatch || next.getRegionEpoch() == prior.getRegionEpoch())
         && !next.getExecutorFence().isBlank()
         && !prior.getExecutorFence().equals(next.getExecutorFence())
         && prior.getOwnerCount() > 0
         && prior.getOwnerCount() < Long.MAX_VALUE
         && next.getOwnerCount() == prior.getOwnerCount() + 1;
+  }
+
+  /** Apply only after validating the successor and finishing any open batch. */
+  public record ActorPace(long lastServedTick, Optional<Long> lastStepTick) {
+    public ActorPace forEpoch(long previous, long next) {
+      return previous == next ? this : new ActorPace(-1, Optional.empty());
+    }
+  }
+
+  public static State onEpochChange(State current) {
+    return switch (current) {
+      case IN_BATCH ->
+          throw new IllegalStateException("Finish the open batch before changing epoch");
+      case WAITING -> State.LOST_BEFORE_STAGING;
+      default -> current;
+    };
   }
 
   /** The immediate next tick is the only legal idle advance. Test after acquiring the lock. */
