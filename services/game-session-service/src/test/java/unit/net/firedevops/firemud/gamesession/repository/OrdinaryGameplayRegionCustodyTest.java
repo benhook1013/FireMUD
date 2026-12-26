@@ -121,12 +121,13 @@ class OrdinaryGameplayRegionCustodyTest {
     verify(owner, timeout(5_000).atLeast(2)).renewRegionGrant(installed);
 
     // An unreachable owner is not loss: the region stays held and renewal continues.
-    when(owner.isRegionGrantLive(installed)).thenThrow(new IllegalStateException("Redis"));
+    when(owner.isRegionGrantLive(eq(installed), anyLong()))
+        .thenThrow(new IllegalStateException("Redis"));
     doThrow(new IllegalStateException("Renewal")).when(owner).renewRegionGrant(installed);
-    verify(owner, timeout(5_000).atLeast(2)).isRegionGrantLive(installed);
+    verify(owner, timeout(5_000).atLeast(2)).isRegionGrantLive(eq(installed), anyLong());
     assertThat(held.serving(Region.of(identity))).containsSame(installed);
 
-    org.mockito.Mockito.doReturn(false).when(owner).isRegionGrantLive(installed);
+    org.mockito.Mockito.doReturn(false).when(owner).isRegionGrantLive(eq(installed), anyLong());
     org.awaitility.Awaitility.await()
         .atMost(Duration.ofSeconds(5))
         .until(() -> held.serving(Region.of(identity)).isEmpty());
@@ -193,7 +194,7 @@ class OrdinaryGameplayRegionCustodyTest {
     when(owner.installForTransition(null, first, request, transfers, deadline))
         .thenReturn(installed);
     when(owner.installForTransition(installed, second, request, null, deadline)).thenThrow(refused);
-    when(owner.isRegionGrantLive(installed)).thenReturn(true);
+    when(owner.isRegionGrantLive(eq(installed), anyLong())).thenReturn(true);
     held.install(identity, first, request, deadline);
     assertThatThrownBy(() -> held.install(identity, second, request, deadline)).isSameAs(refused);
     assertThat(held.serving(Region.of(identity))).containsSame(installed);

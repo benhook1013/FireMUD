@@ -324,6 +324,8 @@ public final class OrdinaryGameplayAdmissionOwner {
         inTurn(
             completionWaitMillis(attempt),
             () -> {
+              // The connection may have closed while this waited for its turn.
+              requireBound(attempt, scope, joinRequestId, login, current);
               finishUnresolvedFinal(attempt, login);
               return null;
             });

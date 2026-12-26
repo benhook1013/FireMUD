@@ -52,6 +52,18 @@ class OrdinaryFirstWalkPlaySwitchesTest {
     }
   }
 
+  @Test
+  void aCacheAgeThatTheKeyReaderWouldRefuseIsNamed() {
+    var name = OrdinaryFirstWalkPlaySwitches.CACHE_AGE;
+    for (var age : List.of("1999", "300001", "a minute")) {
+      refuses(
+          name,
+          Arrays.stream(complete())
+              .map(setting -> setting.startsWith(name) ? name + "=" + age : setting)
+              .toArray(String[]::new));
+    }
+  }
+
   private void refuses(String named, String... settings) {
     runner
         .withPropertyValues(settings)
@@ -63,6 +75,7 @@ class OrdinaryFirstWalkPlaySwitchesTest {
             OrdinaryFirstWalkPlaySwitches.SWITCHES.stream().map(name -> name + "=true"),
             Stream.of(
                 BINDING,
+                OrdinaryFirstWalkPlaySwitches.CACHE_AGE + "=60000",
                 "firemud.services.account-service="
                     + FirstWalkWorkload.endpoint("account-service", 6565)))
         .toArray(String[]::new);
