@@ -83,7 +83,9 @@ beforeEach(() => {
       refuse?: string;
       ended?: boolean;
       status?: number;
+      lostReply?: boolean;
     };
+    if (answer.lostReply) throw new TypeError('Failed to fetch');
     if (path === '/ws/game/connect-token/revoke' && !answer.refuse)
       return new Response(null, { status: 204 });
     return answer.refuse
@@ -223,6 +225,62 @@ it('connects only after JOIN has succeeded', async () => {
   );
   expect(connectCalls()).toHaveLength(1);
   expect(FakeSocket.all).toHaveLength(0);
+});
+
+it('retries world discovery after a 503 without sending credentials again', async () => {
+  answers['/bootstrap/worlds'] = { refuse: 'AUTH_UNAVAILABLE', status: 503 };
+  signIn();
+  const retry = find('retry-worlds');
+  await vi.waitFor(() => expect(retry.hidden).toBe(false));
+  expect(find('sign-in').hidden).toBe(true);
+  expect(find('sign-out').hidden).toBe(false);
+  expect(find<HTMLInputElement>('password').value).toBe('');
+
+  answers['/bootstrap/worlds'] = [WORLD];
+  retry.click();
+  retry.click();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+  expect(retry.hidden).toBe(true);
+  expect(calls.filter((c) => c.path === '/player-bootstrap')).toHaveLength(1);
+  const worlds = calls.filter((c) => c.path === '/bootstrap/worlds');
+  expect(worlds).toHaveLength(2);
+  for (const { init } of worlds) {
+    expect(new Headers(init.headers).get('Authorization')).toBe(
+      'Bearer signed-in'
+    );
+    expect(init.body).toBeUndefined();
+  }
+});
+
+it('returns to sign-in when world discovery reports an expired session', async () => {
+  answers['/bootstrap/worlds'] = {
+    refuse: 'CONNECT_CONTEXT_INVALID',
+    status: 401,
+  };
+  signIn();
+  await vi.waitFor(() =>
+    expect(status()).toBe('Your sign-in has ended. Sign in again.')
+  );
+  expect(find('sign-in').hidden).toBe(false);
+  expect(find('retry-worlds').hidden).toBe(true);
+  expect(find('sign-out').hidden).toBe(true);
+});
+
+it('drops a late world retry when the player logs out', async () => {
+  answers['/bootstrap/worlds'] = { refuse: 'AUTH_UNAVAILABLE', status: 503 };
+  signIn();
+  await vi.waitFor(() => expect(find('retry-worlds').hidden).toBe(false));
+  const release = hold('/bootstrap/worlds');
+  answers['/bootstrap/worlds'] = [WORLD];
+  find('retry-worlds').click();
+  const retry = calls.at(-1)!;
+  expect(retry.path).toBe('/bootstrap/worlds');
+  find('sign-out').click();
+  expect(retry.init.signal!.aborted).toBe(true);
+  release();
+  await vi.waitFor(() => expect(status()).toBe('Logged out.'));
+  expect(find('retry-worlds').hidden).toBe(true);
+  expect(connectCalls()).toHaveLength(0);
 });
 
 it('offers several worlds and leaves out one that is closed', async () => {
@@ -531,26 +589,45 @@ it('waits for a late cookie after a recent expiry, including the clock skew', as
   }
 });
 
-it('handles a 401 when the sign-in expires during logout', async () => {
-  await play();
-  const release = hold('/logout');
-  answers['/logout'] = { refuse: 'CONNECT_CONTEXT_INVALID', status: 401 };
-  vi.useFakeTimers();
-  try {
-    await vi.advanceTimersByTimeAsync(295_000);
-    find('sign-out').click();
-    expect(calls.at(-1)!.path).toBe('/logout');
-    await vi.advanceTimersByTimeAsync(6000);
-    release();
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(calls.at(-1)!.path).toBe('/ws/game/connect-token/revoke');
-    expect(status()).toBe('Logging out…');
-    await vi.advanceTimersByTimeAsync(4100);
-    expect(status()).toBe('Logged out.');
-  } finally {
-    vi.useRealTimers();
+it.each([
+  ['503', { refuse: 'AUTH_UNAVAILABLE', status: 503 }],
+  ['lost reply', { lostReply: true }],
+])(
+  'retries the exact logout after a %s, expiry and a 401',
+  async (_, failure) => {
+    await play();
+    answers['/logout'] = failure;
+    vi.useFakeTimers();
+    try {
+      find('sign-out').click();
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(status()).toBe('Could not confirm logout. Try again.');
+
+      answers['/logout'] = { refuse: 'CONNECT_CONTEXT_INVALID', status: 401 };
+      find('sign-out').click();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls.at(-1)!.path).toBe('/ws/game/connect-token/revoke');
+      expect(status()).toBe('Could not confirm logout. Try again.');
+      expect(find('sign-out').textContent).toBe('Retry logout');
+
+      answers['/logout'] = { ended: true };
+      find('sign-out').click();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(status()).toBe('Logged out.');
+      const attempts = calls.filter((c) => c.path === '/logout');
+      expect(attempts).toHaveLength(3);
+      const id = new Headers(attempts[0].init.headers).get('Idempotency-Key');
+      expect(id).toBeTruthy();
+      for (const { init } of attempts) {
+        const headers = new Headers(init.headers);
+        expect(headers.get('Idempotency-Key')).toBe(id);
+        expect(headers.get('Authorization')).toBe('Bearer signed-in');
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   }
-});
+);
 
 it('counts sign-in from send but waits out a cookie even with a delayed reply', async () => {
   vi.useFakeTimers();
@@ -574,20 +651,27 @@ it('counts sign-in from send but waits out a cookie even with a delayed reply', 
   }
 });
 
-it('revokes the cookie and waits out a 401 before local expiry', async () => {
-  await play();
-  answers['/logout'] = { refuse: 'CONNECT_CONTEXT_INVALID', status: 401 };
-  vi.useFakeTimers();
-  try {
-    find('sign-out').click();
-    await vi.advanceTimersByTimeAsync(100);
-    expect(calls.at(-1)!.path).toBe('/ws/game/connect-token/revoke');
-    await vi.advanceTimersByTimeAsync(333_000);
-    expect(status()).toBe('Logging out…');
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(status()).toBe('Logged out.');
-    expect(calls.filter((c) => c.path === '/logout')).toHaveLength(1);
-  } finally {
-    vi.useRealTimers();
+it.each([0, 295_000])(
+  'keeps a first logout at %d ms unconfirmed after a 401',
+  async (elapsed) => {
+    await play();
+    const release = hold('/logout');
+    answers['/logout'] = { refuse: 'CONNECT_CONTEXT_INVALID', status: 401 };
+    vi.useFakeTimers();
+    try {
+      await vi.advanceTimersByTimeAsync(elapsed);
+      find('sign-out').click();
+      expect(calls.at(-1)!.path).toBe('/logout');
+      await vi.advanceTimersByTimeAsync(6000);
+      release();
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(calls.at(-1)!.path).toBe('/ws/game/connect-token/revoke');
+      expect(status()).toBe('Could not confirm logout. Try again.');
+      expect(find('sign-in').hidden).toBe(true);
+      expect(find('sign-out').textContent).toBe('Retry logout');
+      expect(calls.filter((c) => c.path === '/logout')).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   }
-});
+);
