@@ -38,9 +38,11 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
@@ -493,7 +495,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    *       completed tenant creation and initial Draft, which are fixtures.
    * </ul>
    *
-   * <p>The world is as large as a content file may make it, because every step carries its content.
+   * <p>The world is as large as a content file may make it, and a record that repeated it would
+   * be too large to send.
    *
    * <p>The character is ordered through Account's real operator listener: the creator signs in, and
    * a separate account that has joined receives it.
@@ -505,7 +508,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
             temporary,
             new LossyChannels(),
             Duration.ofMinutes(5),
-            Optional.of(WorldContentFixture.largest(150, "words ")))) {
+            Optional.of(WorldContentFixture.largest(100, "words ")))) {
       var launched = launch.owner().launch(launch.claim, launch.request);
       launch.assertCommitted(launched);
       launch.restartGameSession();
@@ -529,6 +532,14 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
           assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
           assertThat(player.type("LOOK")).contains(SECOND_ROOM);
+          assertThat(tablesAsLargeAsTheWorld())
+              .containsExactly(
+                  "world_canonical_frozen_topology",
+                  "world_canonical_instance_preparation",
+                  "world_draft_graph_application",
+                  "world_draft_graph_terminal_identity",
+                  "world_draft_start_location_receipt",
+                  "world_topology_draft_commit");
           assertThat(cluster.numericTickInstances()).isZero();
           cluster.restartGameSession();
         }
@@ -546,6 +557,43 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         }
       }
     }
+  }
+
+  /**
+   * Every table that holds a value as large as this world. Only World's own source and frozen graph
+   * may grow with a world: whatever publishing, launching and playing record names it by digest.
+   */
+  private static List<String> tablesAsLargeAsTheWorld() throws Exception {
+    var tables = new ArrayList<String>();
+    for (var postgres : List.of(WORLD, GS, ACCOUNT)) {
+      try (var connection =
+              DriverManager.getConnection(
+                  postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+          var columns =
+              connection
+                  .createStatement()
+                  .executeQuery(
+                      "SELECT format('%I.%I', table_schema, table_name) AS place, table_name,"
+                          + " quote_ident(column_name) AS value FROM information_schema.columns"
+                          + " JOIN information_schema.tables USING (table_schema, table_name)"
+                          + " WHERE table_type = 'BASE TABLE' AND data_type IN"
+                          + " ('text', 'bytea', 'json', 'jsonb') AND table_schema NOT IN"
+                          + " ('pg_catalog', 'information_schema')"
+                          + " AND table_name NOT LIKE '%_runtime_family_catalog_epoch'")) {
+        while (columns.next()) {
+          try (var largest =
+              connection
+                  .createStatement()
+                  .executeQuery(
+                      "SELECT max(octet_length(%s::text)) FROM %s"
+                          .formatted(columns.getString("value"), columns.getString("place")))) {
+            largest.next();
+            if (largest.getLong(1) > 300_000) tables.add(columns.getString("table_name"));
+          }
+        }
+      }
+    }
+    return tables.stream().distinct().sorted().toList();
   }
 
   /**

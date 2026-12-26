@@ -113,6 +113,7 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
 import net.firedevops.firemud.common.authoring.WorldContent;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.entity.CanonicalPlayerCreatedRuntimeReferenceEvidence;
+import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateEvidence;
@@ -5432,6 +5433,31 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         new WorldEntitySpawnBindingRepository(dsl));
   }
 
+  /** The template revision that Game Design writes for a world made from a content file. */
+  private static String gameTemplate(UUID canonicalVersionId, WorldContent content) {
+    return TemplateConfigSourceValues.createPayload(
+        "World content",
+        new TemplateConfigSourceValues.Config(
+            JSON.writeValueAsString(
+                Map.of(
+                    "schemaVersion",
+                    1,
+                    "baseVersionId",
+                    canonicalVersionId.toString(),
+                    "world",
+                    Map.of("regions", List.of(), "rooms", List.of()),
+                    "entity",
+                    Map.of("items", List.of(), "npcs", List.of()),
+                    "gameLogic",
+                    Map.of("inputs", List.of()),
+                    "automation",
+                    Map.of("scripts", List.of(), "scriptPatch", Map.of("presence", "ABSENT")),
+                    "supportedSettings",
+                    List.of(),
+                    "content",
+                    JSON.readTree(content.canonicalJson())))));
+  }
+
   private static AuthoredDraftPublishSelectionBinding selection(
       DraftCommitBinding draft, byte[] appliedBytes, String publicationId) throws Exception {
     var epochs =
@@ -6196,8 +6222,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             Owner.GAME_DESIGN_CONTROL_PLANE,
             // Game Design's own revision holds the whole content once more.
             further
-                .map(WorldContent::canonicalJson)
-                .orElse("controlled selected Game Design Version original-order evidence")));
+                .map(content -> gameTemplate(canonicalVersionId, content))
+                .orElse("{\"revisionKind\":\"GAMEPLAY_RULE\"}")));
     affected.add(
         new AffectedUnit(
             Owner.GAME_DESIGN_CONTROL_PLANE,
@@ -6593,7 +6619,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       var frame = new ByteArrayOutputStream();
       DraftAuthorizationFenceBinding.frame(frame, "game-design-realm-policy-source-capture/v1");
       DraftAuthorizationFenceBinding.frame(frame, operation.canonicalBytes());
-      DraftAuthorizationFenceBinding.frame(frame, capture.canonicalBytes());
+      DraftAuthorizationFenceBinding.frame(frame, capture.published().canonicalBytes());
       var policies = List.of(policy);
       String digest =
           RealmPolicyPublishedEvidence.computePolicySetDigest(
