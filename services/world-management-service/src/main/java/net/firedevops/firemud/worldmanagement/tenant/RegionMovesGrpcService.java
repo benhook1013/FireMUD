@@ -21,7 +21,8 @@ import net.firedevops.firemud.worldmanagement.v1.SettleRegionRequest;
 import net.firedevops.firemud.worldmanagement.v1.SettleRegionResponse;
 
 /** Bound only on the private World listener, never as a public Spring service. */
-public final class RegionMovesGrpcService extends RegionMovesServiceGrpc.RegionMovesServiceImplBase {
+public final class RegionMovesGrpcService
+    extends RegionMovesServiceGrpc.RegionMovesServiceImplBase {
   @FunctionalInterface
   public interface LookRoomHandler {
     ReadLookRoomResponse read(ReadLookRoomRequest request);
@@ -31,46 +32,61 @@ public final class RegionMovesGrpcService extends RegionMovesServiceGrpc.RegionM
   private final RegionMoveRepository moves;
   private final Optional<LookRoomHandler> look;
 
-  private RegionMovesGrpcService(PrivateMethodAccess access, RegionMoveRepository moves,
-      Optional<LookRoomHandler> look) {
+  private RegionMovesGrpcService(
+      PrivateMethodAccess access, RegionMoveRepository moves, Optional<LookRoomHandler> look) {
     this.access = access;
     this.moves = moves;
     this.look = look;
   }
 
-  static ServerServiceDefinition bind(String namespace, RegionMoveRepository moves, Optional<LookRoomHandler> look) {
-    var access = new PrivateMethodAccess(Map.of(
-        PrivateMethodAccess.workload(namespace,"game-logic-service"),
-        Set.of(RegionMovesServiceGrpc.getReadMoveRoutesMethod().getFullMethodName(),
-            RegionMovesServiceGrpc.getReadLookRoomMethod().getFullMethodName()),
-        PrivateMethodAccess.workload(namespace,"game-session-service"),
-        Set.of(RegionMovesServiceGrpc.getApplyMoveBatchMethod().getFullMethodName(),
-            RegionMovesServiceGrpc.getSettleRegionMethod().getFullMethodName())));
-    return access.bind(new RegionMovesGrpcService(access,moves,look).bindService());
+  static ServerServiceDefinition bind(
+      String namespace, RegionMoveRepository moves, Optional<LookRoomHandler> look) {
+    var access =
+        new PrivateMethodAccess(
+            Map.of(
+                PrivateMethodAccess.workload(namespace, "game-logic-service"),
+                Set.of(
+                    RegionMovesServiceGrpc.getReadMoveRoutesMethod().getFullMethodName(),
+                    RegionMovesServiceGrpc.getReadLookRoomMethod().getFullMethodName()),
+                PrivateMethodAccess.workload(namespace, "game-session-service"),
+                Set.of(
+                    RegionMovesServiceGrpc.getApplyMoveBatchMethod().getFullMethodName(),
+                    RegionMovesServiceGrpc.getSettleRegionMethod().getFullMethodName())));
+    return access.bind(new RegionMovesGrpcService(access, moves, look).bindService());
   }
 
   @Override
-  public void readMoveRoutes(ReadMoveRoutesRequest request, StreamObserver<ReadMoveRoutesResponse> response) {
+  public void readMoveRoutes(
+      ReadMoveRoutesRequest request, StreamObserver<ReadMoveRoutesResponse> response) {
     handle(RegionMovesServiceGrpc.getReadMoveRoutesMethod(), response, () -> moves.routes(request));
   }
 
   @Override
-  public void applyMoveBatch(ApplyMoveBatchRequest request, StreamObserver<ApplyMoveBatchResponse> response) {
-    handle(RegionMovesServiceGrpc.getApplyMoveBatchMethod(), response, () -> moves.apply(request.getBatch()));
+  public void applyMoveBatch(
+      ApplyMoveBatchRequest request, StreamObserver<ApplyMoveBatchResponse> response) {
+    handle(
+        RegionMovesServiceGrpc.getApplyMoveBatchMethod(),
+        response,
+        () -> moves.apply(request.getBatch()));
   }
 
   @Override
-  public void settleRegion(SettleRegionRequest request, StreamObserver<SettleRegionResponse> response) {
+  public void settleRegion(
+      SettleRegionRequest request, StreamObserver<SettleRegionResponse> response) {
     handle(RegionMovesServiceGrpc.getSettleRegionMethod(), response, () -> moves.settle(request));
   }
 
   @Override
-  public void readLookRoom(ReadLookRoomRequest request, StreamObserver<ReadLookRoomResponse> response) {
-    handle(RegionMovesServiceGrpc.getReadLookRoomMethod(), response,
+  public void readLookRoom(
+      ReadLookRoomRequest request, StreamObserver<ReadLookRoomResponse> response) {
+    handle(
+        RegionMovesServiceGrpc.getReadLookRoomMethod(),
+        response,
         () -> look.orElseThrow(Status.UNIMPLEMENTED::asRuntimeException).read(request));
   }
 
-  private <T> void handle(MethodDescriptor<?, T> method, StreamObserver<T> response, Supplier<T> work) {
+  private <T> void handle(
+      MethodDescriptor<?, T> method, StreamObserver<T> response, Supplier<T> work) {
     T value;
     try {
       access.requireCaller(method.getFullMethodName());

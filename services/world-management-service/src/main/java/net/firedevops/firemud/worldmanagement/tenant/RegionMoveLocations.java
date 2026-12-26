@@ -22,7 +22,8 @@ import tools.jackson.databind.node.ObjectNode;
 
 /** The same route projection plans and rechecks a whole subset. No queries inside member loops. */
 final class RegionMoveLocations {
-  private static final String PICKS = """
+  private static final String PICKS =
+      """
       FROM jsonb_to_recordset(?::jsonb) AS p(
         ordinal int, actor uuid, account uuid, namespace uuid, scope text, realm uuid, direction text)
       JOIN character_location l ON l.canonical_tenant_id=? AND l.canonical_game_instance_id=?
@@ -30,45 +31,49 @@ final class RegionMoveLocations {
         AND l.character_id=p.actor AND l.canonical_account_id=p.account
         AND (p.realm IS NULL OR l.realm_id=p.realm)
       """;
-  private static final String ROUTES = """
+  private static final String ROUTES =
+      """
       SELECT p.ordinal, l.runtime_room_instance_id, l.row_version, l.active_lifecycle_epoch,
              e.id AS exit_id, dst.room_instance_row_id AS destination
-      """ + PICKS + """
-      JOIN world_instance w ON w.id=l.world_instance_id AND w.status='ACTIVE'
-        AND w.lifecycle_epoch=l.active_lifecycle_epoch
-        AND w.canonical_game_instance_id=l.canonical_game_instance_id
-        AND w.canonical_tenant_id=l.canonical_tenant_id
-      JOIN world_canonical_instance_association a ON a.world_instance_id=w.id
-        AND a.canonical_tenant_id=l.canonical_tenant_id
-        AND a.canonical_game_instance_id=l.canonical_game_instance_id
-        AND a.playable_state_namespace_id=l.playable_state_namespace_id
-        AND a.playable_state_scope=l.playable_state_scope AND a.canonical_version_id=l.canonical_version_id
-      JOIN world_canonical_instance_topology_identity src_map ON src_map.world_instance_id=w.id
-        AND src_map.family='ROOM' AND src_map.canonical_game_instance_id=l.canonical_game_instance_id
-        AND src_map.runtime_room_instance_id=l.runtime_room_instance_id
-      JOIN room_instance src ON src.id=src_map.runtime_row_id
-        AND src.room_instance_row_id=l.runtime_room_instance_id
-        AND src.tenant_id=w.tenant_id AND src.game_instance_id=w.game_instance_id
-      JOIN region_instance r ON r.id=src.region_instance_id AND r.world_instance_id=w.id
-        AND r.tenant_id=w.tenant_id AND r.game_instance_id=w.game_instance_id AND r.operational_region_id=?
-      JOIN world_canonical_instance_topology_identity region_map ON region_map.world_instance_id=w.id
-        AND region_map.family='REGION' AND region_map.canonical_game_instance_id=l.canonical_game_instance_id
-        AND region_map.runtime_row_id=r.id AND region_map.runtime_identity=r.canonical_region_instance_id
-      JOIN room_instance_exit e ON e.from_room_instance_record_id=src.id
-        AND e.tenant_id=w.tenant_id AND e.game_instance_id=w.game_instance_id
-        AND upper(e.direction COLLATE "C")=p.direction
-      JOIN world_canonical_instance_topology_identity edge ON edge.world_instance_id=w.id
-        AND edge.family='ROOM_EXIT' AND edge.canonical_game_instance_id=l.canonical_game_instance_id
-        AND edge.runtime_row_id=e.id
-      JOIN room_instance dst ON dst.id=e.to_room_instance_record_id AND dst.region_instance_id=r.id
-        AND dst.tenant_id=w.tenant_id AND dst.game_instance_id=w.game_instance_id
-        AND dst.room_instance_row_id<>src.room_instance_row_id
-      JOIN world_canonical_instance_topology_identity dst_map ON dst_map.world_instance_id=w.id
-        AND dst_map.family='ROOM' AND dst_map.canonical_game_instance_id=l.canonical_game_instance_id
-        AND dst_map.runtime_row_id=dst.id AND dst_map.runtime_room_instance_id=dst.room_instance_row_id
-      WHERE l.row_version < 9223372036854775807
-      """;
-  private static final String STEPS = """
+      """
+          + PICKS
+          + """
+          JOIN world_instance w ON w.id=l.world_instance_id AND w.status='ACTIVE'
+            AND w.lifecycle_epoch=l.active_lifecycle_epoch
+            AND w.canonical_game_instance_id=l.canonical_game_instance_id
+            AND w.canonical_tenant_id=l.canonical_tenant_id
+          JOIN world_canonical_instance_association a ON a.world_instance_id=w.id
+            AND a.canonical_tenant_id=l.canonical_tenant_id
+            AND a.canonical_game_instance_id=l.canonical_game_instance_id
+            AND a.playable_state_namespace_id=l.playable_state_namespace_id
+            AND a.playable_state_scope=l.playable_state_scope AND a.canonical_version_id=l.canonical_version_id
+          JOIN world_canonical_instance_topology_identity src_map ON src_map.world_instance_id=w.id
+            AND src_map.family='ROOM' AND src_map.canonical_game_instance_id=l.canonical_game_instance_id
+            AND src_map.runtime_room_instance_id=l.runtime_room_instance_id
+          JOIN room_instance src ON src.id=src_map.runtime_row_id
+            AND src.room_instance_row_id=l.runtime_room_instance_id
+            AND src.tenant_id=w.tenant_id AND src.game_instance_id=w.game_instance_id
+          JOIN region_instance r ON r.id=src.region_instance_id AND r.world_instance_id=w.id
+            AND r.tenant_id=w.tenant_id AND r.game_instance_id=w.game_instance_id AND r.operational_region_id=?
+          JOIN world_canonical_instance_topology_identity region_map ON region_map.world_instance_id=w.id
+            AND region_map.family='REGION' AND region_map.canonical_game_instance_id=l.canonical_game_instance_id
+            AND region_map.runtime_row_id=r.id AND region_map.runtime_identity=r.canonical_region_instance_id
+          JOIN room_instance_exit e ON e.from_room_instance_record_id=src.id
+            AND e.tenant_id=w.tenant_id AND e.game_instance_id=w.game_instance_id
+            AND upper(e.direction COLLATE "C")=p.direction
+          JOIN world_canonical_instance_topology_identity edge ON edge.world_instance_id=w.id
+            AND edge.family='ROOM_EXIT' AND edge.canonical_game_instance_id=l.canonical_game_instance_id
+            AND edge.runtime_row_id=e.id
+          JOIN room_instance dst ON dst.id=e.to_room_instance_record_id AND dst.region_instance_id=r.id
+            AND dst.tenant_id=w.tenant_id AND dst.game_instance_id=w.game_instance_id
+            AND dst.room_instance_row_id<>src.room_instance_row_id
+          JOIN world_canonical_instance_topology_identity dst_map ON dst_map.world_instance_id=w.id
+            AND dst_map.family='ROOM' AND dst_map.canonical_game_instance_id=l.canonical_game_instance_id
+            AND dst_map.runtime_row_id=dst.id AND dst_map.runtime_room_instance_id=dst.room_instance_row_id
+          WHERE l.row_version < 9223372036854775807
+          """;
+  private static final String STEPS =
+      """
       FROM jsonb_to_recordset(?::jsonb) AS s(
         actor uuid, namespace uuid, effect uuid, source bigint, destination bigint, version bigint)
       """;
@@ -80,16 +85,20 @@ final class RegionMoveLocations {
 
   static void validate(ReadMoveRoutesRequest request) {
     var turn = request.getTurn();
-    if (!request.getUnknownFields().asMap().isEmpty() || !turn.getUnknownFields().asMap().isEmpty()
-        || !MoveBatchContract.validOwner(turn.getOwner()) || !turn.hasTickId()
-        || turn.getTickId() < 0 || request.getMovesCount() == 0) {
+    if (!request.getUnknownFields().asMap().isEmpty()
+        || !turn.getUnknownFields().asMap().isEmpty()
+        || !MoveBatchContract.validOwner(turn.getOwner())
+        || !turn.hasTickId()
+        || turn.getTickId() < 0
+        || request.getMovesCount() == 0) {
       throw new IllegalArgumentException("Invalid turn");
     }
     var actors = new HashSet<String>();
     var commands = new HashSet<String>();
     for (var move : request.getMovesList()) {
       if (!MoveBatchContract.validPick(turn.getOwner(), move)
-          || !actors.add(move.getPlayer().getCharacterId()) || !commands.add(move.getCommandId())) {
+          || !actors.add(move.getPlayer().getCharacterId())
+          || !commands.add(move.getCommandId())) {
         throw new IllegalArgumentException("Invalid pick");
       }
     }
@@ -97,9 +106,14 @@ final class RegionMoveLocations {
 
   private static ObjectNode pick(ArrayNode picks, int ordinal, PickedMove move) {
     var player = move.getPlayer();
-    var row = picks.addObject().put("ordinal", ordinal).put("actor", player.getCharacterId())
-        .put("account", player.getAccountId()).put("namespace", player.getPlayableStateNamespaceId())
-        .put("scope", player.getPlayableStateScope());
+    var row =
+        picks
+            .addObject()
+            .put("ordinal", ordinal)
+            .put("actor", player.getCharacterId())
+            .put("account", player.getAccountId())
+            .put("namespace", player.getPlayableStateNamespaceId())
+            .put("scope", player.getPlayableStateScope());
     if (!player.getRealmId().isEmpty()) row.put("realm", player.getRealmId());
     String direction = move.getDirection().strip().toUpperCase(Locale.ROOT);
     if (direction.length() <= 32 && direction.indexOf(0) < 0) row.put("direction", direction);
@@ -126,26 +140,40 @@ final class RegionMoveLocations {
     var instance = UUID.fromString(region.getGameInstanceId());
     if (lock) {
       // As in placement and V1078: freeze the lifecycle before taking any actor locks.
-      dsl.fetch("SELECT id FROM world_instance WHERE canonical_tenant_id=? AND canonical_game_instance_id=? FOR SHARE",
-          tenant, instance);
-      dsl.fetch("SELECT l.character_id " + PICKS + " ORDER BY l.character_id FOR UPDATE OF l",
-          picks, tenant, instance);
+      dsl.fetch(
+          "SELECT id FROM world_instance WHERE canonical_tenant_id=? AND"
+              + " canonical_game_instance_id=? FOR SHARE",
+          tenant,
+          instance);
+      dsl.fetch(
+          "SELECT l.character_id " + PICKS + " ORDER BY l.character_id FOR UPDATE OF l",
+          picks,
+          tenant,
+          instance);
     }
     var routes = new HashMap<Integer, MoveRoute>();
-    for (var row : dsl.fetch(ROUTES + (lock ? " FOR SHARE OF src, dst, r, e" : ""),
-        picks, tenant, instance, UUID.fromString(region.getRegionId()))) {
+    for (var row :
+        dsl.fetch(
+            ROUTES + (lock ? " FOR SHARE OF src, dst, r, e" : ""),
+            picks,
+            tenant,
+            instance,
+            UUID.fromString(region.getRegionId()))) {
       int ordinal = row.get("ordinal", Integer.class);
       // An ambiguous direction cannot authorize either edge.
       if (routes.containsKey(ordinal)) {
         routes.put(ordinal, null);
         continue;
       }
-      routes.put(ordinal, MoveRoute.newBuilder()
-          .setFromRoomInstanceId(row.get("runtime_room_instance_id", Long.class))
-          .setFromLocationVersion(row.get("row_version", Long.class))
-          .setExitId(row.get("exit_id", Long.class))
-          .setToRoomInstanceId(row.get("destination", Long.class))
-          .setLifecycleEpoch(row.get("active_lifecycle_epoch", Long.class)).build());
+      routes.put(
+          ordinal,
+          MoveRoute.newBuilder()
+              .setFromRoomInstanceId(row.get("runtime_room_instance_id", Long.class))
+              .setFromLocationVersion(row.get("row_version", Long.class))
+              .setExitId(row.get("exit_id", Long.class))
+              .setToRoomInstanceId(row.get("destination", Long.class))
+              .setLifecycleEpoch(row.get("active_lifecycle_epoch", Long.class))
+              .build());
     }
     return routes;
   }
@@ -156,18 +184,27 @@ final class RegionMoveLocations {
     var owner = batch.getTurn().getOwner();
     var region = owner.getRegion();
     var routes = find(region, picks.toString(), true);
-    var answers = MoveBatchAnswers.newBuilder().setBatchId(batch.getBatchId()).setDigest(batch.getDigest());
+    var answers =
+        MoveBatchAnswers.newBuilder().setBatchId(batch.getBatchId()).setDigest(batch.getDigest());
     var steps = JsonNodeFactory.instance.arrayNode();
     for (var member : batch.getMembersList()) {
-      var answer = MoveAnswer.newBuilder().setOrdinal(member.getOrdinal())
-          .setCommandId(member.getMove().getCommandId()).setEffectId(member.getEffectId());
+      var answer =
+          MoveAnswer.newBuilder()
+              .setOrdinal(member.getOrdinal())
+              .setCommandId(member.getMove().getCommandId())
+              .setEffectId(member.getEffectId());
       var route = member.getRoute();
       if (route.equals(routes.get(member.getOrdinal()))) {
         var player = member.getMove().getPlayer();
-        steps.addObject().put("actor",player.getCharacterId()).put("namespace",player.getPlayableStateNamespaceId())
-            .put("effect",member.getEffectId()).put("source",route.getFromRoomInstanceId())
-            .put("destination",route.getToRoomInstanceId()).put("version",route.getFromLocationVersion());
-        answer.setAppliedVersion(route.getFromLocationVersion()+1);
+        steps
+            .addObject()
+            .put("actor", player.getCharacterId())
+            .put("namespace", player.getPlayableStateNamespaceId())
+            .put("effect", member.getEffectId())
+            .put("source", route.getFromRoomInstanceId())
+            .put("destination", route.getToRoomInstanceId())
+            .put("version", route.getFromLocationVersion());
+        answer.setAppliedVersion(route.getFromLocationVersion() + 1);
       } else {
         answer.setRefusedReason("STALE_ROUTE");
       }
@@ -179,22 +216,38 @@ final class RegionMoveLocations {
       String rows = steps.toString();
       // V1078's numeric executor_fence holds the owner count on batch receipts.
       // The sealed digest binds the exact opaque fence kept in world_move_region.
-      int inserted = dsl.execute("""
-          INSERT INTO world_player_movement_receipt
-            (canonical_tenant_id, canonical_game_instance_id, effect_id, playable_state_namespace_id,
-             character_id, request_digest, operational_region_id, region_epoch, executor_fence,
-             from_room_instance_id, to_room_instance_id, from_location_version, to_location_version)
-          SELECT ?, ?, s.effect, s.namespace, s.actor, ?, ?, ?, ?,
-                 s.source, s.destination, s.version, s.version+1
-          """ + STEPS, tenant, instance, batch.getDigest(), UUID.fromString(region.getRegionId()),
-          owner.getRegionEpoch(), owner.getOwnerCount(), rows);
-      int updated = dsl.execute("""
-          UPDATE character_location l SET runtime_room_instance_id=s.destination, row_version=s.version+1
-          """ + STEPS + """
-          WHERE l.canonical_tenant_id=? AND l.canonical_game_instance_id=?
-            AND l.playable_state_namespace_id=s.namespace AND l.character_id=s.actor
-            AND l.runtime_room_instance_id=s.source AND l.row_version=s.version
-          """,rows,tenant,instance);
+      int inserted =
+          dsl.execute(
+              """
+              INSERT INTO world_player_movement_receipt
+                (canonical_tenant_id, canonical_game_instance_id, effect_id, playable_state_namespace_id,
+                 character_id, request_digest, operational_region_id, region_epoch, executor_fence,
+                 from_room_instance_id, to_room_instance_id, from_location_version, to_location_version)
+              SELECT ?, ?, s.effect, s.namespace, s.actor, ?, ?, ?, ?,
+                     s.source, s.destination, s.version, s.version+1
+              """
+                  + STEPS,
+              tenant,
+              instance,
+              batch.getDigest(),
+              UUID.fromString(region.getRegionId()),
+              owner.getRegionEpoch(),
+              owner.getOwnerCount(),
+              rows);
+      int updated =
+          dsl.execute(
+              """
+              UPDATE character_location l SET runtime_room_instance_id=s.destination, row_version=s.version+1
+              """
+                  + STEPS
+                  + """
+                  WHERE l.canonical_tenant_id=? AND l.canonical_game_instance_id=?
+                    AND l.playable_state_namespace_id=s.namespace AND l.character_id=s.actor
+                    AND l.runtime_room_instance_id=s.source AND l.row_version=s.version
+                  """,
+              rows,
+              tenant,
+              instance);
       if (inserted != steps.size() || updated != steps.size()) {
         throw new IllegalStateException("Incomplete World location write");
       }

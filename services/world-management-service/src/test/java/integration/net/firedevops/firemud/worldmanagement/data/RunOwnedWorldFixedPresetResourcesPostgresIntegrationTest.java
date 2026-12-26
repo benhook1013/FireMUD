@@ -2249,8 +2249,10 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(activation.get("result_row_version", Long.class));
   }
 
-  private record PlacedFixture(WorldCanonicalInitialAdmissionHold.HoldIdentity hold,
-      GameSessionCanonicalInitialAdmissionOwnerProof terminal, FixturePlacement placement) {}
+  private record PlacedFixture(
+      WorldCanonicalInitialAdmissionHold.HoldIdentity hold,
+      GameSessionCanonicalInitialAdmissionOwnerProof terminal,
+      FixturePlacement placement) {}
 
   private PlacedFixture settleAndPlace(PreparedFixtureHold fixture) throws Exception {
     var request = fixture.holdRequest();
@@ -2279,8 +2281,11 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     var placement = settleAndPlace(fixture).placement();
     String schema = "world_batches_" + UUID.randomUUID().toString().replace("-", "");
     net.firedevops.firemud.worldmanagement.tenant.RegionMovePostgresProof.run(
-        dataSource(schema), schema, request.canonicalGameInstanceId(),
-        fixture.association().worldInstanceId(), placement.request().operationId());
+        dataSource(schema),
+        schema,
+        request.canonicalGameInstanceId(),
+        fixture.association().worldInstanceId(),
+        placement.request().operationId());
   }
 
   @Test
