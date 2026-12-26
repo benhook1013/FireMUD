@@ -12,7 +12,8 @@ import net.firedevops.firemud.gamesession.v1.GetPreseededActorAssignmentOwnerRea
 /** Closed wire mapping for published and separately typed fixture assignment source reads. */
 public final class PreseededActorAssignmentOwnerReadGrpcCodec {
   public static final int MAX_REQUEST_BYTES = 2 * 1024;
-  public static final int MAX_RESPONSE_BYTES = 2 * 1024 * 1024 + 64 * 1024;
+  public static final int MAX_RESPONSE_BYTES =
+      CanonicalGameplayRosterOwnerReadEvidence.MAX_POLICY_SET_BYTES + 64 * 1024;
 
   private static final int SCHEMA_VERSION = 1;
   public static final int FIXTURE_SCHEMA_VERSION = 2;

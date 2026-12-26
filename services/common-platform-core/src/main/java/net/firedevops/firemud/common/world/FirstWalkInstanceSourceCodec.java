@@ -17,7 +17,7 @@ import net.firedevops.firemud.worldmanagement.v1.ReadCurrentFirstWalkInstanceRes
 public final class FirstWalkInstanceSourceCodec {
   public static final String NAMESPACE = "playable-dev";
   public static final int MAX_REQUEST_WIRE_BYTES = 8 * 1024;
-  public static final int MAX_RESPONSE_WIRE_BYTES = 1024 * 1024;
+  public static final int MAX_RESPONSE_WIRE_BYTES = 4 * 1024 * 1024;
   private static final Pattern DIGEST = Pattern.compile("sha256:[0-9a-f]{64}");
   private static final Pattern GENERATION = Pattern.compile("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?");
 

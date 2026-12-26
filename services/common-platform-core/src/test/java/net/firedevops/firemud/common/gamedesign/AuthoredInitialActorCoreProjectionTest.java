@@ -236,8 +236,8 @@ class AuthoredInitialActorCoreProjectionTest {
         .doesNotContain("selected release evidence")
         .doesNotContain("gameplay-rule-source-snapshot")
         .doesNotContain("sourceBindingJson")
-        .doesNotContain("operationBytesBase64")
-        .doesNotContain("captureBytesBase64");
+        .doesNotContain("terminalEvidenceBytesBase64")
+        .doesNotContain("sourceSnapshotBase64");
     assertThat(publicJson).contains(source.digest());
   }
 

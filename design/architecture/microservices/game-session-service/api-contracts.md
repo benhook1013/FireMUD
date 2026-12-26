@@ -16,7 +16,7 @@ The separately qualified, manually composed controlled region-owner handoff can 
 
 ## Ordinary LOOK and MOVE
 
-After an ordinary `PLAY`, the authenticated direct-text receiver borrows a freshly verified admission for every `LOOK` and `MOVE`, and hands it to an `OrdinaryGameplayCommandOwner`. Only the default-off `playable-dev` [first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) registers that owner, and without it both commands return `FEATURE_UNAVAILABLE`.
+After an ordinary `PLAY`, the authenticated direct-text receiver borrows a freshly verified admission for every `LOOK` and `MOVE`, and hands it to an `OrdinaryGameplayCommandOwner`. Only the default-off `playable-dev` [first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) registers that owner, and without it both commands return `FEATURE_UNAVAILABLE`. The receiver answers `HELP` itself, as [Protocols](protocols.md) describes.
 
 - `MOVE` retains one command row bound to the original transition and final session digest. PostgreSQL refuses the row unless that admission is still the active one. Only the region's canonical movement executor selects and runs it. The receiver waits a bounded time for the durable outcome, with two seconds at most for each database statement, and never sends a move twice: one admission has at most one unsettled move, and `MOVE` is refused without a row while no executor serves the region here.
 - `LOOK` asks Game Logic for the [ordinary room view](../game-logic-service/api-contracts.md) with the binding of that admission. The admission is verified again after the read, so a room is never shown for an admission that ended meanwhile.

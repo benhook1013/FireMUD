@@ -134,6 +134,7 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
   private final AtomicInteger reconnectAttempts = new AtomicInteger();
   private volatile ChannelHandlerContext context;
   private volatile boolean closing;
+  private volatile boolean commandForwarded;
   private volatile boolean reconnecting;
   private volatile ScheduledFuture<?> heartbeatFuture;
   private volatile ScheduledFuture<?> idleFuture;
@@ -632,8 +633,10 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
         if (sanitized == null) {
           return;
         }
+        // Until the player's first other command, HELP is this service's own guidance. After that
+        // Game Session answers it, because only that service knows where the player is.
         // The line decoder retains the terminator for forwarded commands.
-        if ("HELP".equals(extractCommandName(sanitized.stripTrailing()))) {
+        if (!commandForwarded && "HELP".equals(extractCommandName(sanitized.stripTrailing()))) {
           touchActivity();
           answer(ctx, INITIAL_GUIDANCE_MESSAGE);
           return;
@@ -656,6 +659,7 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
           bufferOverflow = !canBufferMore();
           if (!bufferOverflow) {
             buffer.add(sanitized);
+            commandForwarded = true;
           }
         }
         if (bufferOverflow) {

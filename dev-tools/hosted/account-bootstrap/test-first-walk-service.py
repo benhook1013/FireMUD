@@ -250,6 +250,7 @@ class BackupTest(unittest.TestCase):
             load_copy=lambda path: setattr(self, "copy", path.read_bytes()))
         (self.folder / "keys").mkdir()
         (self.folder / "keys/passwords.json").write_text("{}", encoding="ascii")
+        (self.folder / "world-content.json").write_text("{}", encoding="ascii")
         journal = state.Journal(self.folder)
         journal.finish("cluster", {"clusterUid": "c"})
         journal.finish("images", {"head": "a", "local": dict.fromkeys(layout.SERVICES, "image")})
@@ -280,7 +281,8 @@ class BackupTest(unittest.TestCase):
         self.assertEqual((self.copy, self.tool.journal.state("update")), (None, "DONE"))
         self.assertEqual({path.stat().st_mode & 0o077 for path in target.iterdir() if path.name != "data.tar.gz"}, {0})
         with tarfile.open(target / "installation.tar.gz") as archive:
-            self.assertEqual(archive.extractfile("keys/passwords.json").read(), b"{}")
+            for name in ("keys/passwords.json", "world-content.json"):
+                self.assertEqual(archive.extractfile(name).read(), b"{}")
             self.assertNotIn("update", json.load(archive.extractfile("journal.json"))["steps"])
             self.assertEqual([row["metadata"]["name"] for row in json.load(archive.extractfile("signer.json"))],
                              ["jwt-signing-keys", "jwt-jwks"])

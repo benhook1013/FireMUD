@@ -5,7 +5,7 @@ package gamedesign.v1;
 option java_package = "net.firedevops.firemud.gamedesign.v1";
 option java_multiple_files = true;
 
-// Explicit private playable-dev Account-only receiver for the fixed small World proposal.
+// Explicit private playable-dev Account-only receiver that proposes one world from its content file.
 // Read-only: no claim, reservation, creator credential or owner mutation.
 service DevReviewedDraftProposalService {
   rpc PrepareReviewedDraft(DevReviewedDraftProposalRequest)
@@ -25,6 +25,7 @@ message DevReviewedDraftProposalRequest {
   int32 schema_version = 1;
   string commit_operation_id = 2;
   bytes canonical_initial_receipt = 3;
+  string canonical_world_content = 4;
 }
 message DevReviewedDraftProposalResponse {
   int32 schema_version = 1;

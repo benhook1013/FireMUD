@@ -4,12 +4,14 @@ import io.grpc.Deadline;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
+import net.firedevops.firemud.common.authoring.WorldContent.Topic;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
@@ -33,6 +35,12 @@ public final class OrdinaryGameplayCommandOwner {
     PlayerOutput look(VerifiedAdmission admission, Deadline deadline);
   }
 
+  /** Reads the HELP topics published with the version this target runs, by key. */
+  @FunctionalInterface
+  public interface HelpTopics {
+    Map<String, Topic> read(CanonicalPlayableTarget target);
+  }
+
   public enum MoveOutcome {
     APPLIED,
     NOT_APPLIED,
@@ -48,6 +56,7 @@ public final class OrdinaryGameplayCommandOwner {
   private final GameplayCommandRepository commands;
   private final Predicate<UUID> regionServing;
   private final @Nullable Look look;
+  private final HelpTopics helpTopics;
   private final Duration moveWait;
   private final Clock clock;
 
@@ -60,12 +69,14 @@ public final class OrdinaryGameplayCommandOwner {
       GameplayCommandRepository commands,
       Predicate<UUID> regionServing,
       @Nullable Look look,
+      HelpTopics helpTopics,
       Duration moveWait,
       Clock clock) {
     // A connection runs one command at a time, so a stalled database must not hold it for long.
     this.commands = commands.withStatementTimeout(STATEMENT_SECONDS);
     this.regionServing = Objects.requireNonNull(regionServing);
     this.look = look;
+    this.helpTopics = Objects.requireNonNull(helpTopics);
     this.moveWait = Objects.requireNonNull(moveWait);
     this.clock = Objects.requireNonNull(clock);
     if (moveWait.isNegative()) throw new IllegalArgumentException("A MOVE wait is required");
@@ -77,6 +88,11 @@ public final class OrdinaryGameplayCommandOwner {
     return look == null
         ? Optional.empty()
         : Optional.of(look.look(admission, Deadline.after(LOOK_SECONDS, TimeUnit.SECONDS)));
+  }
+
+  /** A failed or unanswered read is thrown. */
+  public Map<String, Topic> helpTopics(CanonicalPlayableTarget target) {
+    return helpTopics.read(Objects.requireNonNull(target));
   }
 
   /**

@@ -31,8 +31,8 @@ public final class RealmPolicyPublishedEvidenceCodec {
 
   /**
    * Bounds this complete framed carrier. Existing constituents retain their own limits, including
-   * the 4 MiB publication operation and at most 128 policies of at most 4 KiB each; original
-   * capture and terminal bytes remain opaque and exact. Larger assembled envelopes fail closed.
+   * the 4 MiB publication operation and at most 128 policies of at most 4 KiB each; the snapshot
+   * and terminal bytes remain opaque and exact. Larger assembled envelopes fail closed.
    */
   public static final int MAX_ENVELOPE_BYTES = 32 * 1024 * 1024;
 
@@ -54,8 +54,7 @@ public final class RealmPolicyPublishedEvidenceCodec {
   public static byte[] encode(RealmPolicyPublishedEvidence.PublishedSet evidence) {
     Objects.requireNonNull(evidence, "evidence");
     long binaryBytes =
-        (long) evidence.operationBytes().length
-            + evidence.captureBytes().length
+        (long) RealmPolicyPublishedEvidence.snapshotBytes(evidence.captureBytes()).length
             + evidence.terminalEvidenceBytes().length;
     if (binaryBytes > MAX_ENVELOPE_BYTES) {
       throw new IllegalArgumentException("Published realm-policy carrier exceeds 32 MiB");
@@ -103,8 +102,7 @@ public final class RealmPolicyPublishedEvidenceCodec {
           "publishWorkflowId",
           "manifestHash",
           "publicationVersionStateEpoch",
-          "operationBytesBase64",
-          "captureBytesBase64",
+          "sourceSnapshotBase64",
           "terminalEvidenceBytesBase64",
           "policyCount",
           "policySetDigest",
@@ -125,9 +123,12 @@ public final class RealmPolicyPublishedEvidenceCodec {
       String publishWorkflowId = RealmPolicySource.text(root, "publishWorkflowId");
       String manifestHash = RealmPolicySource.text(root, "manifestHash");
       long publicationVersionStateEpoch = positiveLong(root, "publicationVersionStateEpoch");
-      byte[] operationBytes = base64(root, "operationBytesBase64");
-      byte[] captureBytes = base64(root, "captureBytesBase64");
       byte[] terminalEvidenceBytes = base64(root, "terminalEvidenceBytesBase64");
+      byte[] operationBytes =
+          GameDesignPublicationTerminalEvidence.fromStored(terminalEvidenceBytes).operationBytes();
+      byte[] captureBytes =
+          RealmPolicyPublishedEvidence.captureBytes(
+              operationBytes, base64(root, "sourceSnapshotBase64"));
       int policyCount = positiveInt(root, "policyCount");
       if (policyCount > RealmPolicySource.MAX_POLICIES) {
         throw new IllegalArgumentException("Published policy count exceeds the source limit");
@@ -201,8 +202,11 @@ public final class RealmPolicyPublishedEvidenceCodec {
             "publishWorkflowId", evidence.publishWorkflowId(),
             "manifestHash", evidence.manifestHash(),
             "publicationVersionStateEpoch", Long.toString(evidence.publicationVersionStateEpoch()),
-            "operationBytesBase64", BASE64_ENCODER.encodeToString(evidence.operationBytes()),
-            "captureBytesBase64", BASE64_ENCODER.encodeToString(evidence.captureBytes()),
+            // The terminal already holds the operation, and the capture is that operation plus the
+            // snapshot. Both grow with the world, so the carrier sends each of them once.
+            "sourceSnapshotBase64",
+                BASE64_ENCODER.encodeToString(
+                    RealmPolicyPublishedEvidence.snapshotBytes(evidence.captureBytes())),
             "terminalEvidenceBytesBase64",
                 BASE64_ENCODER.encodeToString(evidence.terminalEvidenceBytes()),
             "policyCount", Integer.toString(evidence.policyCount()),

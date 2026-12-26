@@ -16,6 +16,7 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.PreseededAssignmentOperationCodec;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityEvidence;
+import net.firedevops.firemud.common.authoring.WorldContent;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 
 /**
@@ -242,22 +243,25 @@ final class AccountDevHumanAuthoringPhaseRunner {
   DraftCommitBinding prepareReviewedDraft(
       AccountControlUiIssuanceService.Request selectedSignIn,
       DevInitialDraftCreationReceipt initial,
-      UUID commitOperationId) {
+      UUID commitOperationId,
+      WorldContent content) {
     return selectedInitial(
         selectedSignIn,
         initial,
-        token -> phases.prepareReviewedDraft(token, initial, commitOperationId));
+        token -> phases.prepareReviewedDraft(token, initial, commitOperationId, content));
   }
 
   AccountDevReviewedDraftPhase.Result commitReviewedDraft(
       AccountControlUiIssuanceService.Request selectedSignIn,
       DevInitialDraftCreationReceipt initial,
       UUID commitOperationId,
+      WorldContent content,
       String reviewedDigest) {
     return selectedInitial(
         selectedSignIn,
         initial,
-        token -> phases.commitReviewedDraft(token, initial, commitOperationId, reviewedDigest));
+        token ->
+            phases.commitReviewedDraft(token, initial, commitOperationId, content, reviewedDigest));
   }
 
   AccountDevReviewedDraftPhase.PublishResult publishCommittedDraft(

@@ -11,6 +11,7 @@ import static org.mockito.Mockito.when;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
@@ -66,7 +67,8 @@ class OrdinaryGameplayCommandOwnerTest {
   }
 
   private MoveOutcome move(Duration wait) {
-    return new OrdinaryGameplayCommandOwner(commands, region -> true, null, wait, Clock.systemUTC())
+    return new OrdinaryGameplayCommandOwner(
+            commands, region -> true, null, target -> Map.of(), wait, Clock.systemUTC())
         .move(
             admission,
             mock(CanonicalPlayableTarget.class),

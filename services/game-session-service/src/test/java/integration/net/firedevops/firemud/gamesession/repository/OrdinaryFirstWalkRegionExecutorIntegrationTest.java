@@ -764,7 +764,8 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
 
   private OrdinaryGameplayCommandOwner commandOwner(
       java.util.function.Predicate<UUID> serving, Duration wait) {
-    return new OrdinaryGameplayCommandOwner(commands, serving, null, wait, CLOCK);
+    return new OrdinaryGameplayCommandOwner(
+        commands, serving, null, target -> Map.of(), wait, CLOCK);
   }
 
   private static net.firedevops.firemud.gamesession.command.text.TextCommand move(

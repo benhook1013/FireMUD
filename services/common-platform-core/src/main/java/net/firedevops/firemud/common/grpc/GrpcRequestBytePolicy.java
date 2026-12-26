@@ -131,6 +131,9 @@ public final class GrpcRequestBytePolicy {
   // text fields. Freeze/inventory include at most a 1MiB Account binding and acknowledgement.
   private static final int AUTHORING_SELECTOR_BYTES = 16 * 1024;
 
+  // A published start names every zone, room and exit that its World publication changed.
+  private static final int PUBLISHED_START_REQUEST_BYTES = 256 * 1024;
+
   /** Every World authoring method is enumerated; no unrelated ordinary descriptor is registered. */
   public static GrpcRequestBytePolicy ordinaryDevWorldAuthoring() {
     return new GrpcRequestBytePolicy(
@@ -173,7 +176,7 @@ public final class GrpcRequestBytePolicy {
             new MethodBound(
                 WorldPublishedStartLocationReadServiceGrpc
                     .getReadWorldPublishedStartLocationMethod(),
-                AUTHORING_SELECTOR_BYTES),
+                PUBLISHED_START_REQUEST_BYTES),
             new MethodBound(
                 WorldPublicationTerminalCompletionServiceGrpc.getCompleteVersionPublicationMethod(),
                 WorldPublicationTerminalCompletionGrpcCodec.MAX_MESSAGE_BYTES),

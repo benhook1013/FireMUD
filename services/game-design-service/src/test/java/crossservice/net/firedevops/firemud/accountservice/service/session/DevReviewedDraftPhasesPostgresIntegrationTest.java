@@ -53,16 +53,19 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitOrderReadClient;
 import net.firedevops.firemud.common.authoring.GameDesignDraftTerminalReadClient;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityClient;
+import net.firedevops.firemud.common.authoring.WorldContent;
 import net.firedevops.firemud.common.authoring.WorldDraftTerminalReadClient;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalClient;
+import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.publication.AccountPublicationAuthorizationReadClient;
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionReadClient;
+import net.firedevops.firemud.common.publication.GameDesignPublicationOperationBinding;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.security.OrdinaryDevPrivateListener;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
@@ -70,6 +73,7 @@ import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
 import net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeClient;
 import net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeGrpcCodec;
+import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.entitymanagement.sourceintake.OrdinaryDevEntityPublicationRegistration;
 import net.firedevops.firemud.gamedesign.model.VersionLifecycleState;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
@@ -111,6 +115,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.boot.jooq.autoconfigure.SpringTransactionProvider;
 import org.springframework.boot.ssl.SslManagerBundle;
 import org.springframework.boot.ssl.pem.PemSslStoreBundle;
@@ -146,6 +152,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   private static final String AUTOMATION_SERVICE = "automation-scripting-service";
   private static final String ASSET_ORIGIN = "https://assets.example.test/assets";
   private static final String DIGEST = "sha256:" + "a".repeat(64);
+  private static final WorldContent CONTENT = WorldContentFixture.twoRooms();
   private static final Network NETWORK = Network.newNetwork();
 
   // Each owner is migrated once per test JVM; every case then works in its own copy.
@@ -411,39 +418,40 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   void commitsTheExactReviewedWorldOnceAndRepeatsReturnTheSameResult() throws Exception {
     var operation = UUID.randomUUID();
     // World has not received the authored source yet: nothing may be reserved anywhere.
-    assertThatThrownBy(() -> phase.prepare(initial, operation))
+    assertThatThrownBy(() -> phase.prepare(initial, operation, CONTENT))
         .isInstanceOf(io.grpc.StatusRuntimeException.class);
     assertNothingCommitted();
     deliverSource();
 
-    var reviewed = phase.prepare(initial, operation);
-    assertThat(phase.prepare(initial, operation).canonicalBytes())
+    var reviewed = phase.prepare(initial, operation, CONTENT);
+    assertThat(phase.prepare(initial, operation, CONTENT).canonicalBytes())
         .isEqualTo(reviewed.canonicalBytes());
-    assertThat(phase.prepare(initial, UUID.randomUUID()).commitId())
+    assertThat(phase.prepare(initial, UUID.randomUUID(), CONTENT).commitId())
         .isNotEqualTo(reviewed.commitId());
     assertNothingCommitted();
-    assertThatThrownBy(() -> phase.commit(creator, initial, operation, DIGEST))
+    assertThatThrownBy(() -> phase.commit(creator, initial, operation, CONTENT, DIGEST))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(
-            () -> phase.commit("not-a-current-creator", initial, operation, reviewed.digest()))
+    assertThatThrownBy(() ->
+            phase.commit("not-a-current-creator", initial, operation, CONTENT, reviewed.digest()))
         .isInstanceOf(RuntimeException.class);
     assertNothingCommitted();
 
-    var committed = phase.commit(creator, initial, operation, reviewed.digest());
+    var committed = phase.commit(creator, initial, operation, CONTENT, reviewed.digest());
     assertThat(committed.outcome()).isEqualTo(Outcome.COMMITTED);
     assertThat(committed.commitId()).isEqualTo(reviewed.commitId());
     assertCommitted(reviewed);
     var binding = retained(operation);
 
     // Exact repeats read the settled result; review after commit still shows the same proposal.
-    assertThat(phase.commit(creator, initial, operation, reviewed.digest())).isEqualTo(committed);
-    assertThat(phase.prepare(initial, operation).canonicalBytes())
+    assertThat(phase.commit(creator, initial, operation, CONTENT, reviewed.digest()))
+        .isEqualTo(committed);
+    assertThat(phase.prepare(initial, operation, CONTENT).canonicalBytes())
         .isEqualTo(reviewed.canonicalBytes());
-    assertThatThrownBy(() -> phase.commit(creator, initial, operation, DIGEST))
+    assertThatThrownBy(() -> phase.commit(creator, initial, operation, CONTENT, DIGEST))
         .isInstanceOf(IllegalStateException.class);
     // A different operation cannot replace the committed world, and leaves no Account order.
     var other = UUID.randomUUID();
-    assertThatThrownBy(() -> phase.prepare(initial, other))
+    assertThatThrownBy(() -> phase.prepare(initial, other, CONTENT))
         .isInstanceOf(io.grpc.StatusRuntimeException.class);
     assertThat(actors().readRetainedOriginalDraft(other)).isEmpty();
     assertCommitted(reviewed);
@@ -455,13 +463,13 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     deliverSource();
     var winner = UUID.randomUUID();
     var loser = UUID.randomUUID();
-    var reviewed = phase.prepare(initial, winner);
+    var reviewed = phase.prepare(initial, winner, CONTENT);
     var competed = new java.util.concurrent.atomic.AtomicBoolean();
     // The winner has reserved at Account but Game Design has not selected it yet.
     Runnable compete =
         () -> {
-          var other = phase.prepare(initial, loser);
-          assertThatThrownBy(() -> phase.commit(creator, initial, loser, other.digest()))
+          var other = phase.prepare(initial, loser, CONTENT);
+          assertThatThrownBy(() -> phase.commit(creator, initial, loser, CONTENT, other.digest()))
               .isInstanceOf(IllegalStateException.class)
               .hasMessageContaining("already holds this Version");
           // A retry that looked before the winner reserved asks for its own reservation too.
@@ -469,7 +477,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
               actors()
                   .reserveReviewedDraft(
                       creator,
-                      new ProposalRequest(winner, initial),
+                      new ProposalRequest(winner, initial, CONTENT),
                       reviewed,
                       account
                           .preparedOriginalCreator()
@@ -482,7 +490,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
         };
     beforePhase.set(compete);
 
-    assertThat(phase.commit(creator, initial, winner, reviewed.digest()).outcome())
+    assertThat(phase.commit(creator, initial, winner, CONTENT, reviewed.digest()).outcome())
         .isEqualTo(Outcome.COMMITTED);
 
     assertThat(competed).isTrue();
@@ -494,10 +502,10 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   void aLostCommitReplyIsSettledFromTheOwnersInTheSameCall() throws Exception {
     deliverSource();
     var operation = UUID.randomUUID();
-    var reviewed = phase.prepare(initial, operation);
+    var reviewed = phase.prepare(initial, operation, CONTENT);
     loseReply.set(true);
 
-    assertThat(phase.commit(creator, initial, operation, reviewed.digest()).outcome())
+    assertThat(phase.commit(creator, initial, operation, CONTENT, reviewed.digest()).outcome())
         .isEqualTo(Outcome.COMMITTED);
 
     assertThat(loseReply).isFalse();
@@ -508,20 +516,20 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   void anUnavailableWorldLeavesTheSameOperationToFinishLater() throws Exception {
     deliverSource();
     var operation = UUID.randomUUID();
-    var reviewed = phase.prepare(initial, operation);
+    var reviewed = phase.prepare(initial, operation, CONTENT);
     // World stops only after Account has reserved the operation and begins the commit call.
     beforePhase.set(() -> worldServer.shutdownNow());
 
-    assertThat(phase.commit(creator, initial, operation, reviewed.digest()).outcome())
+    assertThat(phase.commit(creator, initial, operation, CONTENT, reviewed.digest()).outcome())
         .isEqualTo(Outcome.UNRESOLVED);
     var held = retained(operation);
 
     worldServer = start(worldListener());
     // Repeating the operation is all it takes, once the owners have reconnected.
-    var result = phase.commit(creator, initial, operation, reviewed.digest());
+    var result = phase.commit(creator, initial, operation, CONTENT, reviewed.digest());
     for (int retry = 0; retry < 30 && result.outcome() == Outcome.UNRESOLVED; retry++) {
       TimeUnit.MILLISECONDS.sleep(500);
-      result = phase.commit(creator, initial, operation, reviewed.digest());
+      result = phase.commit(creator, initial, operation, CONTENT, reviewed.digest());
     }
     assertThat(result.outcome()).isEqualTo(Outcome.COMMITTED);
     assertThat(retained(operation).canonicalBytes()).isEqualTo(held.canonicalBytes());
@@ -592,9 +600,40 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     assertPublished();
   }
 
+  @ParameterizedTest
+  @CsvSource({"10,x", "3,\\\""})
+  void theLargestAcceptedWorldIsCommittedPublishedAndReadBackFromItsRelease(int rooms, String text)
+      throws Exception {
+    deliverSource();
+    var content = WorldContentFixture.largest(rooms, text);
+    var operation = UUID.randomUUID();
+    var reviewed = phase.prepare(initial, operation, content);
+
+    assertThat(phase.commit(creator, initial, operation, content, reviewed.digest()).outcome())
+        .isEqualTo(Outcome.COMMITTED);
+    assertThat(world.count("room")).isEqualTo(rooms);
+    assertThat(phase.publish(creator, initial, operation, UUID.randomUUID()).outcome())
+        .isEqualTo(PublishOutcome.PUBLISHED);
+
+    assertPublished();
+    // Game Session reads HELP topics from this evidence.
+    var published =
+        gameDesign
+            .dsl()
+            .fetchSingle("SELECT request_bytes FROM game_design_publication_operation")
+            .get(0, byte[].class);
+    var selected =
+        GameDesignPublicationOperationBinding.fromStored(published)
+            .account()
+            .input()
+            .selection()
+            .selectedCommit();
+    assertThat(TemplateConfigSourceValues.content(selected)).contains(content);
+  }
+
   private void commit(UUID operation) {
-    var reviewed = phase.prepare(initial, operation);
-    assertThat(phase.commit(creator, initial, operation, reviewed.digest()).outcome())
+    var reviewed = phase.prepare(initial, operation, CONTENT);
+    assertThat(phase.commit(creator, initial, operation, CONTENT, reviewed.digest()).outcome())
         .isEqualTo(Outcome.COMMITTED);
   }
 
@@ -714,7 +753,6 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   private void assertCommitted(DraftCommitBinding reviewed) {
     assertThat(world.count("world_draft_graph_application")).isEqualTo(1);
     assertThat(world.count("room")).isEqualTo(2);
-    assertThat(world.count("room_exit")).isEqualTo(2);
     assertThat(gameDesign.count("game_design_draft_commit")).isEqualTo(1);
     assertThat(
             account

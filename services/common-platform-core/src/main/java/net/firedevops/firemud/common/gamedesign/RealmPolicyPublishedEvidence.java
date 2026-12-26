@@ -1,5 +1,6 @@
 package net.firedevops.firemud.common.gamedesign;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -17,6 +18,7 @@ import net.firedevops.firemud.common.publication.GameDesignPublicationOperationB
 public final class RealmPolicyPublishedEvidence {
   public static final String SET_DIGEST_SCHEMA = "game-design-published-realm-policy-set/v1";
   public static final String POLICY_DIGEST_SCHEMA = "game-design-published-realm-policy/v1";
+  public static final String CAPTURE_SCHEMA = "game-design-realm-policy-source-capture/v1";
 
   private RealmPolicyPublishedEvidence() {}
 
@@ -83,7 +85,7 @@ public final class RealmPolicyPublishedEvidence {
         throw new IllegalArgumentException("Publication evidence differs from exact TargetProof");
       }
       var capture = new DraftAuthorizationFenceBinding.FrameReader(captureBytes);
-      capture.expect("game-design-realm-policy-source-capture/v1");
+      capture.expect(CAPTURE_SCHEMA);
       byte[] capturedOperationBytes = capture.bytes();
       String snapshotJson = capture.text();
       capture.requireEnd();
@@ -169,6 +171,25 @@ public final class RealmPolicyPublishedEvidence {
     public List<Policy> policies() {
       return List.copyOf(policies);
     }
+  }
+
+  /** The exact captured source: the publication operation and the policy snapshot taken with it. */
+  public static byte[] captureBytes(byte[] operationBytes, byte[] snapshotBytes) {
+    var out = new ByteArrayOutputStream();
+    DraftAuthorizationFenceBinding.frame(out, CAPTURE_SCHEMA);
+    DraftAuthorizationFenceBinding.frame(out, operationBytes);
+    DraftAuthorizationFenceBinding.frame(out, snapshotBytes);
+    return out.toByteArray();
+  }
+
+  /** Returns the policy snapshot from an exact captured source. */
+  public static byte[] snapshotBytes(byte[] captureBytes) {
+    var capture = new DraftAuthorizationFenceBinding.FrameReader(captureBytes);
+    capture.expect(CAPTURE_SCHEMA);
+    capture.bytes();
+    byte[] snapshot = capture.bytes();
+    capture.requireEnd();
+    return snapshot;
   }
 
   public static String targetProofJson(DraftCommitBinding.TargetProof target) {

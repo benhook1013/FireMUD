@@ -2553,7 +2553,7 @@ class VersionPublishCommandServiceImplTest {
             seedSelection.fenceRequestId(),
             seedSelection.fenceCommitId(),
             typedCommit.digest(),
-            seedSelection.fenceResultVectorJson(),
+            "[]",
             OffsetDateTime.parse(seedSelection.fenceCreatedAt()));
     SelectionSnapshot reservation =
         new SelectionSnapshot(
