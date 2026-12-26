@@ -7,13 +7,10 @@ import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.CONTAIN
 import static net.firedevops.firemud.entitymanagement.v1.ItemFact.Holder.GROUND;
 
 import io.grpc.Status;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.TreeMap;
 import java.util.function.Predicate;
+import net.firedevops.firemud.common.command.RegionalWords.ItemNames;
 import net.firedevops.firemud.entitymanagement.v1.ItemFact;
 import net.firedevops.firemud.entitymanagement.v1.ItemKind;
 import net.firedevops.firemud.entitymanagement.v1.ItemMutation;
@@ -22,7 +19,7 @@ import net.firedevops.firemud.gamesession.v1.PlayerAction.Kind;
 
 /** Select concrete instances before sealing. Entity rechecks the versions and capacity in order. */
 final class ItemPlanner {
-  private final Map<ItemKind, Set<String>> vocabulary = new HashMap<>();
+  private final ItemNames names = new ItemNames();
 
   static void checkFacts(List<ItemFact> facts) {
     var ids = new HashSet<String>();
@@ -130,13 +127,6 @@ final class ItemPlanner {
     return "";
   }
 
-  private static Set<String> vocabulary(ItemKind kind) {
-    var result = new HashSet<>(words(kind.getName()));
-    result.addAll(words(kind.getPlural()));
-    result.addAll(words(String.join(" ", kind.getWordsList())));
-    return result;
-  }
-
   private static boolean plural(ItemKind kind, List<String> query) {
     var singular = words(kind.getName());
     return words(kind.getPlural()).stream()
@@ -149,16 +139,7 @@ final class ItemPlanner {
       String reference,
       String missing,
       Predicate<ItemFact> accessible) {
-    var query = words(reference);
-    var matches = new TreeMap<String, ItemFact>();
-    for (var item : facts) {
-      if (!accessible.test(item) || query.isEmpty()) continue;
-      var type = item.getKind();
-      if (!vocabulary.computeIfAbsent(type, ItemPlanner::vocabulary).containsAll(query)) continue;
-      // Canonical UUIDv7 in lexical order, with a deterministic tie break in the same millisecond.
-      matches.merge(
-          type.getKindId(), item, (a, b) -> a.getItemId().compareTo(b.getItemId()) < 0 ? a : b);
-    }
+    var matches = names.matches(facts, reference, accessible);
     if (matches.isEmpty()) {
       plan.setRefusalReason(missing);
       return null;
