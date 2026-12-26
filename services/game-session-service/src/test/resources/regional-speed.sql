@@ -19,10 +19,18 @@ CREATE TABLE region_instance AS
 SELECT id,id world_instance_id,id tenant_id,id game_instance_id,region operational_region_id,
        topology canonical_region_instance_id FROM worlds;
 CREATE TABLE room_instance AS
-SELECT key id,key room_instance_row_id,w.id tenant_id,w.id game_instance_id,w.id region_instance_id,key template_room_id,
-       1 AS version,'Room '||key AS name,'Fixture '||key AS description,
-       '{}'::text name_localized_variants_json,'{}'::text description_localized_variants_json
-FROM worlds w CROSS JOIN LATERAL generate_series(w.id*10000+1,w.id*10000+3000) AS key;
+WITH rooms AS (
+  SELECT key id,key room_instance_row_id,w.id tenant_id,w.id game_instance_id,w.id region_instance_id,key template_room_id,
+         1 AS version,'Room '||key AS name,'Fixture '||key AS description
+  FROM worlds w CROSS JOIN LATERAL generate_series(w.id*10000+1,w.id*10000+3000) AS key
+)
+-- Exercise normal source-text resolution on every LOOK, including exit destinations.
+SELECT rooms.*,
+       json_build_object('sourceLocaleTag','en-NZ','sourceText',name,
+                         'localizedVariants',json_build_object())::text name_localized_variants_json,
+       json_build_object('sourceLocaleTag','en-NZ','sourceText',description,
+                         'localizedVariants',json_build_object())::text description_localized_variants_json
+FROM rooms;
 -- Match the World lookup keys from V12, V14, V22 and V1008. The source room joins on
 -- its tenant, game instance and runtime room number, independently of its private row ID.
 ALTER TABLE world_instance ADD PRIMARY KEY (id), ADD UNIQUE (tenant_id,game_instance_id),

@@ -16,8 +16,9 @@ import java.util.Optional;
  *
  * <p>Call it for every tick while they are fighting. A late call never takes time away from the
  * player: a strike lands on the first tick resolved at or after its time, and the next warning is
- * counted in full from there. Outside a fight, calls are only needed when the player does something
- * or their state is read, because recovery is worked out from the ticks that have passed.
+ * counted in full from there. Outside a fight, a waiting action still needs a call on the player's
+ * {@link PlayerState#readyAt()} tick. With no waiting action, calls are only needed when the player
+ * does something or their state is read, because recovery is worked out from elapsed ticks.
  *
  * <p>The caller makes sure that only the player in the fight is resolved against a fighting
  * creature.
@@ -117,13 +118,13 @@ public final class FightResolver {
     }
 
     void recoverHealth() {
-      if (restedAt.isEmpty()) {
-        return;
+      if (restedAt.isPresent()) {
+        long since = restedAt.get();
+        long regained = Math.max(0, tick - since) / rules.restTicksPerHealth();
+        health = (int) Math.min(rules.playerMaxHealth(), health + regained);
+        restedAt = Optional.of(since + regained * rules.restTicksPerHealth());
       }
-      long since = restedAt.get();
-      long regained = Math.max(0, tick - since) / rules.restTicksPerHealth();
-      health = (int) Math.min(rules.playerMaxHealth(), health + regained);
-      restedAt = Optional.of(since + regained * rules.restTicksPerHealth());
+      // Resting regains health; the configured health threshold itself decides eligibility.
       if (down && health >= rules.fightAgainHealth()) {
         down = false;
         outcomes.add(new FightOutcome.CanFightAgain());

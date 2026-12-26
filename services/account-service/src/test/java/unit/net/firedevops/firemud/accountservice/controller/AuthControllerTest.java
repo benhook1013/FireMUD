@@ -194,6 +194,17 @@ class AuthControllerTest {
   }
 
   @Test
+  void bootstrapDiagnosticsOmitTheCredentialAndToken() {
+    var request = new PlayerBootstrapRequest("demo", "test-secret");
+    var result =
+        new PlayerBootstrapResult(
+            "4cae05e8-7a6b-4b14-9d44-665e3eec450b", "test-token",
+            "2026-03-30T00:00:00Z", "2026-03-30T00:05:00Z");
+    assertFalse(request.toString().contains(request.secret()));
+    assertFalse(result.toString().contains(result.bootstrapToken()));
+  }
+
+  @Test
   void playerBootstrapReturnsShortLivedToken() throws Exception {
     PlayerBootstrapRequest request = new PlayerBootstrapRequest("demo", "password");
     when(accountService.issuePlayerBootstrap("demo", "password"))
