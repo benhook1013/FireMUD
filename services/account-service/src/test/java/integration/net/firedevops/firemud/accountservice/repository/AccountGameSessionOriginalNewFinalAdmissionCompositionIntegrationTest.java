@@ -1225,6 +1225,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         assertThat(next.candidate().sessionId()).isNotEqualTo(session.gs.candidate().sessionId());
         var returned = completeSecond(session, next, session.prepareSecondCapacityRequest(next));
         assertPhysicalSession(next.physicalSession(), returned);
+        return null;
       });
     }
   }

@@ -1640,7 +1640,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   }
 
   /** A fresh process has no PLAY installation. Its scheduler can win the lease before PLAY. */
-  public void withSchedulerFirstAfterRestart(Runnable play) throws Exception {
+  public void withSchedulerFirstAfterRestart(java.util.concurrent.Callable<Void> play)
+      throws Exception {
     var prior = regionInstallation;
     var source = prior.source;
     var scope =
@@ -1681,7 +1682,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       region = new CanonicalGameplayRegionBindingBridgeOwner(regionLeases, sources.entity);
       try (var custody = new OrdinaryGameplayRegionCustody(regionLeases, transfers, CLOCK)) {
         restartedCustody = custody;
-        play.run();
+        play.call();
         var installed =
             custody
                 .serving(
