@@ -18,7 +18,7 @@ _DATA, _FACTS = "data.tar.gz", "backup.json"
 # The rest of an installation: its keys, passwords, terms and record, and the two objects that only the cluster has,
 # Account's signing key and its public half. ``restore`` needs none of it, because it stays
 # where that is still there. Without it the data of a lost machine could never be used again.
-_INSTALLATION, _FILES = "installation.tar.gz", ("keys", "terms", "journal.json", "public.json")
+_INSTALLATION, _FILES = "installation.tar.gz", ("keys", "terms", "journal.json", "public.json", "world-content.json")
 # Kubernetes' store and keys. Many records name this cluster's IDs, and no other cluster can be given them by hand.
 _IDENTITY = "cluster.tar.gz"
 _DIGESTS = {_DATA: "sha256", _INSTALLATION: "installationSha256", _IDENTITY: "clusterSha256"}
