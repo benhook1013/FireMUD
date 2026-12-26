@@ -42,7 +42,7 @@ Current live substrate to keep in mind while reading:
 
 ## Proposed regional command contract
 
-The regional command design was approved on 26 December 2026. The existing player path remains in use until cutover. Removing the Redis waiting and pending copies affects ADRs 0009, 0052, 0058, 0065 and 0071. A place-dependent command is eligible only once the ones typed before it are done. ADR 0065 still orders eligible commands. Having Game Session dispatch MOVE directly to World affects ADR 0056.
+The regional command design was approved on 26 December 2026. The authenticated playable-dev first walk uses this contract for LOOK and MOVE. Removing the Redis waiting and pending copies affects ADRs 0009, 0052, 0058, 0065 and 0071. A place-dependent command is eligible only once the ones typed before it are done. ADR 0065 still orders eligible commands. Having Game Session dispatch MOVE directly to World affects ADR 0056.
 
 | Owner | Contract |
 | --- | --- |
@@ -51,9 +51,9 @@ The regional command design was approved on 26 December 2026. The existing playe
 | World | [Route facts, sealed moves, answers, settlement and room reads](../../protos/world-management/v1/region_moves.proto). [Region owner and retained answer sets](../../services/world-management-service/src/main/resources/db/migration/V1081__region_move_answers.sql). |
 | Entity | [Room entity and ground reads](../../protos/entity-management/v1/region_look.proto). |
 
-The SQL lives outside automatic migration. Integrators assign final numbers, register both runtime catalogs and update the migration inventory. Both services seal the inventory of tables. The Game Session catalog (V1063) must name the history parent and validate each attached piece's parent, fixed shape and exact bounds when pieces are added and dropped. An unexpected table, detached piece or changed shape must still fail validation. World (V1070) registers its region table. Leave existing movement receipts (V1078), their uniqueness and recovery readers intact. [Shared examples](../../services/common-platform-core/src/testFixtures/java/net/firedevops/firemud/common/command/RegionCommandExamples.java) exercise the same inputs and outcomes for each owner. The predicates below describe permitted transitions on validated, scoped inputs. Each service must authenticate its caller, enforce the exact method allowlist, validate the complete player and domain context, and apply the transitions atomically under its own locks.
+The Flyway migrations above register the tables in both services' runtime catalogs. Both services seal the inventory of tables. The Game Session catalog (V1063) must name the history parent and validate each attached piece's parent, fixed shape and exact bounds when pieces are added and dropped. An unexpected table, detached piece or changed shape must still fail validation. World (V1070) registers its region table. Leave existing movement receipts (V1078), their uniqueness and recovery readers intact. [Shared examples](../../services/common-platform-core/src/testFixtures/java/net/firedevops/firemud/common/command/RegionCommandExamples.java) exercise the same inputs and outcomes for each owner. The predicates below describe permitted transitions on validated, scoped inputs. Each service must authenticate its caller, enforce the exact method allowlist, validate the complete player and domain context, and apply the transitions atomically under its own locks.
 
-Until cutover, only tests wire the new private listeners. Cutover replaces the old LOOK and MOVE executors together under the existing playable-dev first-walk setting. It adds no runtime switch.
+The existing [playable-dev first-walk settings](microservices/game-session-service/api-contracts.md) select the private listeners and the regional scheduler together. Other profiles retain their existing command paths.
 
 ### Saving a group
 
@@ -150,7 +150,7 @@ From the repository root, run the [SQL examples](../../dev-tools/validation/test
 
 ### Regional scheduler and move planner
 
-The playable-dev composition imports Game Session's `RegionalSchedulingConfiguration` and Game Logic's `RegionalPlanningConfiguration` together at cutover. These components have no independent activation switch. Startup rejects a second tick scheduler. Game Session supplies the command store, a separately connected recovery store, the assigned regions and connection-holder callbacks. Game Logic binds both methods of the private planning service on one mutual TLS listener. Only Game Session in that namespace can call it.
+The playable-dev composition imports Game Session's `RegionalSchedulingConfiguration` and Game Logic's `RegionalPlanningConfiguration` together. These components have no independent activation switch. Startup rejects a second tick scheduler. Game Session supplies the command store, a separately connected recovery store, the assigned regions and connection-holder callbacks. Game Logic binds both methods of the private planning service on one mutual TLS listener. Only Game Session in that namespace can call it.
 
 One [server clock](../../services/game-session-service/src/main/java/net/firedevops/firemud/gamesession/region/RegionScheduler.java) discovers assignments on startup and periodically thereafter. It groups up to 128 due regions for selection and idle advancement, retries a skipped lock in milliseconds and isolates a failed group on retry. It rotates among worlds, taking the oldest due region in each and limiting parallel work for each world. A late tick advances by one interval. No player command starts a tick. The default `firemud.regions.interval-ms` is 250. A different interval is valid only to finish an open batch at its original cadence. The scheduler checks the assignment again after finishing that batch and admits no new work in an outdated epoch. Follow [ADR 0073](decisions/adr-0073-evidence-calibrated-tick-budgets-and-lock-ttls.md) to change cadence at an epoch boundary.
 
