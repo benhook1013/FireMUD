@@ -34,7 +34,8 @@ message ForwardedCommand {
   int64 session_sequence = 5;
   string command_id = 6;
   bytes normalized_request = 7;
-  string content_fingerprint = 8;
+  // 32 raw SHA-256 bytes over the versioned normalized command.
+  bytes content_fingerprint = 8;
   int64 path_number = 9;
 }
 
@@ -68,7 +69,8 @@ message PickedMove {
   shared.v1.PlayerExecutionContext player = 1;
   string command_id = 2;
   int64 command_revision = 3;
-  string content_fingerprint = 4;
+  // 32 raw SHA-256 bytes over the versioned normalized command.
+  bytes content_fingerprint = 4;
   string binding_generation = 5;
   int64 actor_order = 6;
   string direction = 7;

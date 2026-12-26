@@ -1,8 +1,10 @@
 package net.firedevops.firemud.common.command;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.Empty;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -64,7 +66,11 @@ public final class RegionCommandExamples {
                   .setRequestId("request-a"))
           .setCommandId("019d22d0-7000-7123-b212-ba52a08d9b04")
           .setCommandRevision(1)
-          .setContentFingerprint("v1:north")
+          .setContentFingerprint(
+              ByteString.copyFrom(
+                  HexFormat.of()
+                      .parseHex(
+                          "d9a923e063dc1c883821f7d54f4558c05b0ede95838c25110c5240fd51c2e458")))
           .setBindingGeneration("1")
           .setActorOrder(1)
           .setDirection("NORTH")
@@ -74,7 +80,11 @@ public final class RegionCommandExamples {
           .setCommandId("019d22d0-7001-7123-b212-ba52a08d9b05")
           .setActorOrder(2)
           .setPlayer(NORTH.getPlayer().toBuilder().setRequestId("request-b"))
-          .setContentFingerprint("v1:east")
+          .setContentFingerprint(
+              ByteString.copyFrom(
+                  HexFormat.of()
+                      .parseHex(
+                          "741823e88084e8dd3eb18b0c659390c54590aa58343931ea88b0210c92a2695e")))
           .setDirection("EAST")
           .build();
   public static final MovePlan ROUTE =
@@ -151,7 +161,7 @@ public final class RegionCommandExamples {
         .setPlayer(move.getPlayer())
         .setCommandId(move.getCommandId())
         .setContentFingerprint(move.getContentFingerprint())
-        .setNormalizedRequest(com.google.protobuf.ByteString.copyFromUtf8(move.getDirection()))
+        .setNormalizedRequest(ByteString.copyFromUtf8("v1:" + move.getDirection()))
         .setBindingGeneration("1")
         .setFrontEndGeneration(1)
         .setSessionSequence(sequence)
@@ -184,7 +194,7 @@ public final class RegionCommandExamples {
                   .setEffectId("019d22d0-70ce-7483-8cf3-d62830f582a8")
                   .setMove(NORTH)
                   .setRoute(ROUTE.getRoute()))
-          .setDigest("sha256:9f7979be8e082a5beefadd2b7a0e78b9ead118fb56a0cb427c0a6bda5c7d6078")
+          .setDigest("sha256:d9f8083422be4517e901652ba4ddcdb153601c74ee173f23b422d3f1ae69c0e7")
           .build();
   public static final SettleRegionRequest INSTALL =
       SettleRegionRequest.newBuilder()
