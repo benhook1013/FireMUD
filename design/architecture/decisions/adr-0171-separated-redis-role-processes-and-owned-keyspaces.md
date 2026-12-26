@@ -42,7 +42,7 @@ Only explicitly labelled one-shot test/CI environments may collapse both roles i
 - Cache eviction, rate-limit bursts, and cache persistence choices cannot directly evict or stall correctness-sensitive tick/session coordination through a shared Redis process.
 - A small self-hosted installation operates a second Redis process, though it may remain on the same machine and requires no second infrastructure provider.
 - Supporting a separate cache-free compact runtime profile is avoided for now, so cache, limiter, and automation paths retain one canonical production behavior.
-- Current manifests provision much of the intended topology, but generic application client wiring frequently defeats it. Role-specific client adoption, ACLs, key builders, Lua registration, and ownership enforcement remain implementation work.
+- Current manifests provision separate Redis roles and application services select role-specific clients. This source wiring does not establish complete deployment or isolation proof: role-specific ACLs, key builders, Lua registration, and ownership enforcement remain implementation and proof work.
 
 ## Alternatives Considered
 

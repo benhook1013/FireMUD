@@ -10,6 +10,11 @@ import static org.mockito.Mockito.when;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -93,22 +98,63 @@ class RedisRoleSeparationIntegrationTest {
   }
 
   @Test
-  void oneServerUnderTwoAddressesStopsStartup() {
-    // The published port and the container's own address reach the same process.
-    var address =
-        COORDINATION.getContainerInfo().getNetworkSettings().getNetworks().values().stream()
-            .findFirst()
-            .orElseThrow()
-            .getIpAddress();
-    gameSession
-        .withPropertyValues(endpoint("coord", COORDINATION))
-        .withPropertyValues(
-            "firemud.redis.cache.host=" + address, "firemud.redis.cache.port=" + REDIS_PORT)
-        .run(context ->
-            assertThat(context)
-                .getFailure()
-                .rootCause()
-                .hasMessageContaining("reach the same Redis process"));
+  void oneServerUnderTwoAddressesStopsStartup() throws IOException {
+    // Bridge IPs need not be reachable from the host (Docker Desktop). Forward a distinct
+    // host-loopback port to the same published Redis endpoint, without changing the Redis process.
+    try (var listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        var forwarding = Executors.newVirtualThreadPerTaskExecutor()) {
+      try {
+        forwarding.submit(() -> {
+          while (!listener.isClosed()) {
+            Socket incoming = listener.accept();
+            try {
+              forwarding.submit(() -> {
+                try (incoming; var upstream = new Socket()) {
+                  upstream.connect(
+                      new InetSocketAddress(
+                          COORDINATION.getHost(), COORDINATION.getMappedPort(REDIS_PORT)),
+                      5000);
+                  forwarding.submit(() -> forwardRedis(upstream, incoming));
+                  forwardRedis(incoming, upstream);
+                } catch (IOException ignored) {
+                  // A closed Redis connection or teardown ends both relay directions.
+                }
+              });
+            } catch (RuntimeException rejected) {
+              incoming.close();
+              throw rejected;
+            }
+          }
+          return null;
+        });
+        String host = listener.getInetAddress().getHostAddress();
+        int port = listener.getLocalPort();
+        assertThat(
+                host.equals(COORDINATION.getHost())
+                    && port == COORDINATION.getMappedPort(REDIS_PORT))
+            .isFalse();
+        gameSession
+            .withPropertyValues(endpoint("coord", COORDINATION))
+            .withPropertyValues(
+                "firemud.redis.cache.host=" + host, "firemud.redis.cache.port=" + port)
+            .run(context ->
+                assertThat(context)
+                    .getFailure()
+                    .rootCause()
+                    .hasMessageContaining("reach the same Redis process"));
+      } finally {
+        listener.close();
+        forwarding.shutdownNow();
+      }
+    }
+  }
+
+  private static void forwardRedis(Socket source, Socket target) {
+    try (source; target) {
+      source.getInputStream().transferTo(target.getOutputStream());
+    } catch (IOException ignored) {
+      // Closing either endpoint interrupts the peer's copying thread.
+    }
   }
 
   @Test
