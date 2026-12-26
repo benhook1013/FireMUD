@@ -50,7 +50,7 @@ public final class ItemReads {
           AND name=a.display_name AND playable_state_namespace_id=a.playable_state_namespace_id
           AND playable_state_scope=a.playable_state_scope
           AND actor_identity_status='OWNER_RESOLVED' AND actor_identity_quarantine_reason IS NULL
-        LIMIT 1%s
+        LIMIT 1 /*lock*/
       ) c
       """;
   private static final String ACTORS =
@@ -60,16 +60,12 @@ public final class ItemReads {
       """
           + ACTOR_QUERY
           + ") a ";
-  static final String PLAYERS = ACTORS.formatted("");
-  static final String LOCK_PLAYERS = ACTORS.formatted(" FOR SHARE");
+  static final String PLAYERS = ACTORS.replace("/*lock*/", "");
+  static final String LOCK_PLAYERS = ACTORS.replace("/*lock*/", "FOR SHARE");
   static final String DETAILS =
       """
       SELECT i.*, k.name, k.plural, k.words, k.can_carry, k.holds, k.worn_where AS slot,
-             k.game_version_id,
-             CASE WHEN k.holds>0 THEN
-                (SELECT count(*) FROM (SELECT 1 FROM entity_item child
-                  WHERE child.tenant_id=i.tenant_id AND child.container_id=i.item_id LIMIT 201) children)
-                ELSE 0 END AS contents
+             k.game_version_id
       FROM (
       """;
   static final String KIND =
@@ -209,7 +205,6 @@ public final class ItemReads {
         .setContainerId(Objects.toString(row.get("container_id"), ""))
         .setWornWhere(Objects.toString(row.get("worn_where"), ""))
         .setKind(kind(row))
-        .setContentsCount(row.get("contents", Integer.class))
         .build();
   }
 }
