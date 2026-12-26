@@ -42,7 +42,6 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
 import net.firedevops.firemud.account.v1.DevHumanAssignPreseededRequest;
-import net.firedevops.firemud.account.v1.DevHumanAssignPreseededResponse;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
 import net.firedevops.firemud.account.v1.DevHumanReadPreseededReceiptRequest;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseCacheFixture;
@@ -677,7 +676,8 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
   /** What Account answered when the creator asked for a player's character. */
   enum Ordered {
     ASSIGNED,
-    PLAYER_NOT_ELIGIBLE
+    PLAYER_NOT_ELIGIBLE,
+    NAME_TAKEN
   }
 
   /**
@@ -685,7 +685,7 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
    * separate player, Game Session carries the order out through Entity, and Account's settled
    * receipt is read back. Every owner and every hop between them is real.
    */
-  Ordered assign(UUID operation, UUID player) throws Exception {
+  Ordered assign(UUID operation, UUID player, String name) throws Exception {
     var channels = new GrpcChannelFactory();
     var toAccount =
         channels.buildChannel(
@@ -712,18 +712,17 @@ final class OrdinaryFirstWalkCluster implements AutoCloseable {
               DevHumanAssignPreseededRequest.newBuilder()
                   .addSchemaVersion(1)
                   .addOperatorOperationId(operation.toString())
-                  .addCharacterChoice("FIRST_WALK_ACTOR")
+                  .addCharacterName(name)
                   .addPrimaryEmail(accounts.creator().email())
                   .addPrimarySecret(creatorCode)
                   .addPlayerAccountId(player.toString())
                   .build());
       assertThat(ordered.getOperatorOperationIdList()).containsExactly(operation.toString());
       if (ordered.getRefusalCount() > 0) {
-        assertThat(ordered.getRefusalList())
-            .containsExactly(DevHumanAssignPreseededResponse.Refusal.PLAYER_NOT_ELIGIBLE);
+        assertThat(ordered.getRefusalCount()).isOne();
         assertThat(ordered.getOutcomeCount()).isZero();
         // Nobody signed in, so the code stays usable.
-        return Ordered.PLAYER_NOT_ELIGIBLE;
+        return Ordered.valueOf(ordered.getRefusal(0).name());
       }
       assertThat(ordered.getOutcomeList()).containsExactly("HELD");
       creatorCode = null;

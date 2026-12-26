@@ -52,8 +52,11 @@ Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root:
    ```bash
    python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py install \
        --folder ~/.local/state/firemud-first-walk --kind ~/.local/state/firemud-gameplay/installed-smoke/bin/kind-0.33.0 \
-       --creator-terms ~/creator-terms.json --creator-terms-document ~/creator-terms.txt
+       --creator-terms ~/creator-terms.json --creator-terms-document ~/creator-terms.txt \
+       --characters Ash Bryn
    ```
+
+   `--characters` names the first and the second player's character. A name is one word of 2 to 20 letters A to Z, and other players see it and type it. It stays for good, so choose it now.
 
    It stops at `creator-terms` and shows the terms as Account installed them. If you accept them, run it again with `--accept-creator-terms`; the other options are no longer needed:
 
@@ -73,6 +76,7 @@ Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root:
 | `status` | Shows each step and World's registration. |
 | `walk` | Repeats the walking proof. |
 | `play` | Keeps the game open so that you can log in and walk by hand; see below. |
+| `update` | Moves the installation to another version and keeps the world; see [Update](#update). |
 | `restart-services` | Stops and starts all services on the same data. |
 | `reregister` | Run it after a machine, WSL or Docker restart. Every process is new then, so World and Account refuse until they are observed again. If Docker didn't start the node, first run `docker start firemud-playable-dev-control-plane`. |
 | `discard --kind ...` | Gives up an installation that has no tenant yet. |
@@ -88,9 +92,46 @@ kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind
 
 Use `get pods` in place of `logs ...` for an overview. Only read this way; don't change anything by hand, except for [stuck moves](#stuck-moves).
 
+## Update
+
+`update` moves an installation to the version of the current checkout. It keeps the world, the accounts, the characters and where they stand.
+
+1. Stop `play`. One command at a time holds the folder.
+2. Keep the installed version's checkout, and put another checkout on the new commit, with no uncommitted changes.
+3. Pull the new version's images and describe them in a release file:
+
+   ```json
+   {"schema": "firemud-playable-release/v1", "commit": "<40 hex digits>",
+    "images": {"account-service": "registry/name@sha256:...", "...": "..."}}
+   ```
+
+   The file names the nine services, `account-jwt-materializer` and `firemud-game-session-migration-driver`, each by digest. Every image must carry the label `net.firedevops.firemud.play.source` with that commit. `install` takes the same `--release FILE`. For images that you built yourself as in [Run it](#run-it), take the digests from `docker image ls --digests`; Docker shows them only when it keeps its images in the containerd store.
+4. From the new checkout:
+
+   ```bash
+   python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py update \
+       --folder ~/.local/state/firemud-first-walk --release ~/release.json
+   ```
+
+First it checks everything that can be known beforehand and changes nothing. Then it stops all services, PostgreSQL and Redis, copies their data inside the node, starts the new version and logs both players in without moving them. If that fails, or a character is in another room, it puts the old version and the old data back. Whoever plays during an update is disconnected.
+
+Data that was put back is marked before Game Session starts, so that it keeps every old command record ([retention and recovery](../../../../design/architecture/system-architecture-ticks.md#command-retention-and-recovery)). The next registration removes the mark once no command from that data is open.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The new version runs, or it was already installed. |
+| 1 | It stopped before it changed anything, for a reason that can be fixed: a missing image, a wrong checkout, too little disk space. |
+| 10 | This version can't keep the installed world. Nothing was changed and the old version still runs. |
+| 20 | The new version failed. The old version is back on its old data. |
+| 30 | Putting the old version back failed too. Run `update` again; if that doesn't help, look at the logs. The copy of the old data stays in the node until the old version is back. |
+
+**Exit 10** has one of these causes: the installation was made before characters had names, which also means before the services kept coordination records and caches in separate Redis servers, a migration that was already applied has changed or disappeared, a new migration would run before one that was applied, Game Session's Redis scripts changed, Coordination Redis has other settings, Coordination Redis or PostgreSQL has another version, the version needs a key that is only made at installation, or Kubernetes refuses to change an installed object that way. Before v1 those changes are allowed and need a new world ([ADR 0185](../../../../design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)). A version that only adds migrations keeps the world; [ADR 0188](../../../../design/architecture/decisions/adr-0188-one-kept-playtest-world-before-v1.md) proposes that for the playtest server.
+
+**Which checkout.** `play`, `walk`, `restart-services`, `reregister` and `install` run only from the installed version's checkout, because they describe that version to Account and World. `status` shows which one that is. After exit 0 it is the new checkout, otherwise still the old one. After exit 20, the old checkout's next `play`, `walk` or `reregister` registers the old version again; until then nobody can log in.
+
 ## Steps
 
-`keys`, `terms`, `cluster`, `images`, `manifests`, `backing`, `migration`, `databases`, `coordination`, `account-and-design`, `signer`, `creator`, `creator-terms`, `players`, `tenant`, `draft`, `target`, `owners`, `deliver`, `commit`, `publish`, `game-session`, `register`, `launch`, `issuer`, `ingress`, `browser`, `join`, `assignment`, `walk`.
+`keys`, `terms`, `characters`, `cluster`, `images`, `manifests`, `backing`, `migration`, `databases`, `coordination`, `account-and-design`, `signer`, `creator`, `creator-terms`, `players`, `tenant`, `draft`, `target`, `owners`, `deliver`, `commit`, `publish`, `game-session`, `register`, `launch`, `issuer`, `ingress`, `browser`, `join`, `assignment`, `walk`.
 
 - **Signer.** Account orders its own signing key and [the materializer](../../../../k8s/account-jwt-materializer/README.md) writes it; this tool never has it. Game Session runs once in a mode that only proves it knows the public key, then stops until its own turn. The order is that of [ADR 0014](../../../../design/architecture/decisions/adr-0014-phased-jwt-signing-key-rotation-and-readiness.md).
 - **People.** The tool registers three accounts through Account's own registration code: the world's creator and two players. Each has its own password in the private folder. Their email addresses stay unverified and the tool claims nothing else: only sign-in by emailed code needs a verified address, and this walk signs in with a password. Account allows eight accounts in one installation and refuses more.
@@ -98,7 +139,7 @@ Use `get pods` in place of `logs ...` for an overview. Only read this way; don't
 - **Coordination binding.** Account trusts one exact Redis process while it creates a tenant. After a Redis restart the tool writes a higher fence, under the database lock that Account holds during such a creation.
 - **Browser.** A browser connects with a single-use token ([ADR 0029](../../../../design/architecture/decisions/adr-0029-single-use-gameplay-connect-token-carriage.md)). A new Coordination Redis can't say which tokens were already spent, so Gateway refuses all browsers until every older token has expired. The tool waits for that and then opens it, here and after `restart-services` and `reregister`. The same wait starts when Gateway loses an answer from Redis while it spends a token, or finds Redis above 90% of its memory limit. If browsers are refused for more than a minute while Telnet works, run `reregister`. Telnet doesn't depend on any of this.
 - **Join.** Gateway and TCP Proxy start first. Then each player joins over Telnet as anyone would: LOGIN, WORLDS, REALMS, JOIN, LOGOUT. Joining needs no INITIAL signer; only PLAY does.
-- **Character.** You choose nothing. The creator signs in and orders one preseeded character for each player, Account records the order and Game Session carries it out. If Account answers that a player hasn't joined or may not play, nothing was ordered: the tool stops, and the next run lets the players join first.
+- **Character.** You choose only the name. The creator signs in and orders one preseeded character with that name for each player, Account records the order and Game Session carries it out. If Account answers that a player hasn't joined or may not play, nothing was ordered: the tool stops, and the next run lets the players join first. Account also refuses a name that another character of the world has, in any letter case.
 - **Walk.** Telnet over TLS for the first player: LOGIN, WORLDS, REALMS, JOIN, PLAY, LOOK, MOVE EAST, LOOK, MOVE WEST, LOOK, once more to the forest. While the first is still connected, the second player does the same, and the first must still be in the forest. LOOK never lists other players. The second player then comes back as a browser does and walks on from there. Then all services restart and both players must still be in the forest at their first PLAY, the first over Telnet and the second from the browser connection. A public WebSocket without a connect token must be refused.
 - **Only changer.** One lock per folder. Don't change the namespace by hand while an installation exists.
 - **Revoke first.** Every cluster change first revokes World's current registration and reads that back. If World still serves the old one, nothing is changed. After a registration that was cut off before World answered, the tool first waits 70 seconds: World writes none after its call's 60-second deadline, so its answer is final then. Only a new observation, registered as a new artifact, restores it. Starting Gateway and TCP Proxy counts as a change too.
@@ -134,9 +175,11 @@ kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind
 
 ## Proof
 
-Run the tests with `python3 dev-tools/hosted/account-bootstrap/test-first-walk-install.py`. They cover the exact order, resume, refusals, key custody, the signer's order and its lost or expired plan, terms, assignment, the rendered overlay and its settings, mounts and ports against the Java sources (needs `kubectl`), real mutual TLS on loopback (needs `grpcio`) and the INITIAL signer's socket. The trust files that the tool writes are also read by the real Java parsers in `AccountFirstWalkSignerTrustFilesTest` and `FirstWalkBindingTest`.
+Run the tests with `python3 dev-tools/hosted/account-bootstrap/test-first-walk-install.py` and `test-first-walk-update.py` beside it. They cover the exact order, resume, refusals, key custody, the signer's order and its lost or expired plan, terms, assignment, the rendered overlay and its settings, mounts and ports against the Java sources (needs `kubectl`), real mutual TLS on loopback (needs `grpcio`) and the INITIAL signer's socket. The trust files that the tool writes are also read by the real Java parsers in `AccountFirstWalkSignerTrustFilesTest` and `FirstWalkBindingTest`.
 
 On a cloud machine, an installation went through every step without help in about 20 minutes, with the images already built. The whole walk passed on Telnet and from a browser connection, with all services restarted in the middle. After a restart of the machine `reregister` brought it back in about three minutes. When Game Session was killed in the middle of a MOVE, the move was finished once and the player could go on after about 90 seconds. The same held for two players, both when both were moving and when one was moving while the other was in PLAY. `play` was used by hand over Telnet and on the `/play` page in Chromium.
+
+`update` was tried on such an installation with prebuilt images. A version with a new migration in Account, Game Session and World was installed in about five minutes, and both players stood where they had stopped. A version that had changed an applied migration was refused with exit 10 while the game kept running. A version whose migration failed was undone with exit 20 after about ten minutes, most of it waiting for the new services, and both players could go on in the old version.
 
 CI repeats an installation and a walk on both connections with `first_walk_smoke.py`; see [PR Smoke](../../../../design/developer-workflows/validation-and-runtime-proof.md#pr-smoke).
 

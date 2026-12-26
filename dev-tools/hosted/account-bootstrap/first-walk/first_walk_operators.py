@@ -31,7 +31,7 @@ _TERMS = {2: ("accountId", str), 3: ("creatorPartyId", str), 4: ("termsVersionId
 _SAME_SIGN_IN_SECONDS = 90
 _DRAFT_NOT_APPLIED = 1
 REGISTER_SECONDS = 60  # The deadline World itself enforces before it writes a registration.
-_PLAYER_NOT_ELIGIBLE = 1
+_PLAYER_NOT_ELIGIBLE, _NAME_TAKEN = 1, 2
 
 
 class NotApplied(OutcomeUnknown):
@@ -279,7 +279,7 @@ class Operators:
 
     # The preseeded character: Account holds the creator's order for a player, Game Session carries it out
 
-    def assign_character(self, person, player_account_id):
+    def assign_character(self, person, player_account_id, name):
         """The creator signs in and orders; the named player, who has joined, receives."""
         retained = f"assignment-{person}"
         operation = self.journal.operation(retained)
@@ -288,7 +288,7 @@ class Operators:
         except OutcomeUnknown:
             # Nothing is settled yet. Repeating the order never renews or duplicates it.
             found = self._assignment(retained, "AssignPreseeded", message(
-                (1, 1), (2, operation), (3, layout.CHARACTER_CHOICE), (4, layout.PEOPLE["creator"][1]),
+                (1, 1), (2, operation), (3, name), (4, layout.PEOPLE["creator"][1]),
                 (5, self.keys.password("creator")), (6, exact_uuid(player_account_id))))
         if found["outcome"] != "COMMITTED":
             require(found["outcome"] == "HELD", f"Account ended the assignment as {found['outcome']}")
@@ -314,9 +314,11 @@ class Operators:
                                "Run the same command again: it uses a new operation") from None
         require(answer.get("schemaVersion") == 1 and answer.get("operation") == self.journal.operation(retained),
                 "Account answered another assignment")
-        if method == "AssignPreseeded" and answer.get("refusal") == _PLAYER_NOT_ELIGIBLE and set(answer) == {
-                "schemaVersion", "operation", "refusal"}:
-            raise PlayerNotEligible("The player has not joined the world or may not play in it")
+        if method == "AssignPreseeded" and set(answer) == {"schemaVersion", "operation", "refusal"}:
+            if answer["refusal"] == _PLAYER_NOT_ELIGIBLE:
+                raise PlayerNotEligible("The player has not joined the world or may not play in it")
+            require(answer["refusal"] != _NAME_TAKEN, "Another character of this world already has that name. "
+                    "Nothing was ordered")
         # A reply with neither an outcome nor that refusal, or with both, proves nothing about the order.
         if "refusal" in answer or "outcome" not in answer:
             raise OutcomeUnknown("Account did not say what became of the assignment; run the same command again")

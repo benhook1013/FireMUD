@@ -90,7 +90,7 @@ def main(argv=None):
         clock = StepClock()
         tool = SmokeInstall(folder, argparse.Namespace(
             kind=options.kind, creator_terms=facts, creator_terms_document=document,
-            accept_creator_terms=True, new_launch=False), out=clock)
+            characters=("Ash", "Bryn"), accept_creator_terms=True, new_launch=False, release=None), out=clock)
         try:
             tool.install()
         except Exception as failure:  # noqa: BLE001 -- every failure is reported by its class

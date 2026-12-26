@@ -192,6 +192,27 @@ def round_trip(player, person, password, *, expected=None, playing=nullcontext, 
     return {"transport": player.transport, "player": person, "rooms": visited}
 
 
+def still_there(cluster, keys, answering, *, out=print, telnet=telnet_player, tries=4, sleep=time.sleep):
+    """Every player can log in, play and look around. Nobody moves.
+
+    A refused PLAY ends its check window for good, so each try gets an INITIAL signer of its own.
+    """
+    for person in layout.PLAYERS:
+        for left in reversed(range(tries)):
+            try:
+                with answering() as attestor, telnet(cluster, keys) as player:
+                    player.enter(person, keys.password(person), attestor.play)
+                    player.look()
+                    player.leave()
+                break
+            except (RuntimeError, OSError) as failure:
+                out(f"The {person} could not play yet: {failure}")
+                # Had Game Session been cut off, its hold on the region would end by itself within a minute.
+                if not left:
+                    raise
+                sleep(30)
+
+
 def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_player, browser=browser_player,
                   websocket=require_public_websocket_closed, playing=nullcontext):
     """Two players walk while both are connected, the second also from a browser. A restart moves neither.
