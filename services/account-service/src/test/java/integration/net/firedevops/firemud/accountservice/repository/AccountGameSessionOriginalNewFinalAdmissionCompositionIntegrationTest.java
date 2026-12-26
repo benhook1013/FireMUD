@@ -1322,6 +1322,48 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
+  void anAbortWhoseReplyWasLostIsSettledAndKeepsItsOwnCleanupIdentity() throws Exception {
+    try (Session session = playableDevSession()) {
+      session.awaitLeaseExpiry(session.lease);
+      session.gs.expiredSettlement(session.client).settleExpired(session.gs.candidate());
+
+      var attempt = session.gs.prepareReturningAdmission("aborted");
+      var lease =
+          session
+              .client
+              .acquire(
+                  attempt.requestId(),
+                  session.jwt,
+                  attempt.candidate(),
+                  session.gs.target(),
+                  attempt.generation())
+              .originalLeaseEvidence();
+      attempt.install(lease);
+      // Account commits the abort, but Game Session never sees the answer.
+      byte[] exact = lease.canonicalJson().getBytes(StandardCharsets.UTF_8);
+      var aborted = session.client.abort(session.jwt, exact, attempt.decisionId());
+      assertThat(aborted.orphanCleanupId()).isNotNull();
+      assertThat(session.expirySettlements()).isOne();
+
+      session.awaitLeaseExpiry(lease);
+      var owner = session.gs.expiredSettlement(session.client);
+      owner.sweep();
+      assertThat(owner.isSettled(attempt.decisionId())).isTrue();
+      // The first settlement stands; another one for the same attempt is refused.
+      assertAccountRefuses(
+          session.client, lease, attempt.decisionId(), UUID.randomUUID(), Status.Code.UNAVAILABLE);
+      assertThat(session.expirySettlements()).isEqualTo(2);
+      assertThat(session.gs.servingIndexImage()).isEmpty();
+      assertThat(session.client.abort(session.jwt, exact, attempt.decisionId()).orphanCleanupId())
+          .isEqualTo(aborted.orphanCleanupId());
+
+      var last = session.gs.prepareReturningAdmission("last");
+      var admitted = completeSecond(session, last, session.prepareSecondCapacityRequest(last));
+      assertPhysicalSession(last.physicalSession(), admitted);
+    }
+  }
+
+  @Test
   void attemptsLostBeforeAccountCommittedTheirLeaseAreSettledToo() throws Exception {
     try (Session session = playableDevSession()) {
       session.awaitLeaseExpiry(session.lease);
