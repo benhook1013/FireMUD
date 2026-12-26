@@ -889,20 +889,24 @@ class AuthenticatedDirectTextSessionsTest {
     connection.ordinaryAttempt = attempt;
     connection.serve(admitted);
     var pending = new AtomicReference<RegionPlayerCommands.Answer>();
-    when(commands.receive(any(), org.mockito.ArgumentMatchers.eq("en-NZ"), any()))
+    var pendingWait = new AtomicReference<Runnable>();
+    var progress = mock(java.util.function.BooleanSupplier.class);
+    when(commands.receive(any(), org.mockito.ArgumentMatchers.eq("en-NZ"), any(), any()))
         .thenAnswer(call -> {
           pending.set(call.getArgument(2));
+          pendingWait.set(call.getArgument(3));
           return true;
         });
     var look = new TextCommand(TextCommandType.LOOK, List.of(), "look");
     var output = mock(RegionPlayerCommands.Answer.class);
-    assertThat(sessions.receiveRegional(socket, look, "en-NZ", output)).isTrue();
+    assertThat(sessions.receiveRegional(socket, look, "en-NZ", output, progress)).isTrue();
     var replacement = socket();
     sessions.open(replacement);
-    assertThat(sessions.receiveRegional(replacement, look, "en-NZ", output)).isFalse();
+    assertThat(sessions.receiveRegional(replacement, look, "en-NZ", output, progress)).isFalse();
     assertThat(pending.get().write(mock(TextCommandInterpretationResult.class))).isFalse();
     verify(regional).end(address, EndReason.DISCONNECTED);
-    verifyNoInteractions(output, teardown);
+    pendingWait.get().run();
+    verifyNoInteractions(output, progress, teardown);
     sessions.closeAll();
   }
 

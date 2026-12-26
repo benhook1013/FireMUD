@@ -285,6 +285,34 @@ class RegionPlayerCommandsTest {
   }
 
   @Test
+  void aSlowMoveGivesOneProgressNoticeAndOnlyTheTickAnswersIt() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    var progress = new LinkedBlockingQueue<String>();
+    player.receive(step("north"), "en", replies::add, () -> progress.add("fast"));
+    assertThat(connections.deliver(notice(applied(take(), 102)))).isTrue();
+    assertThat(replies.remove().commandResult().accepted()).isTrue();
+
+    player.receive(step("north"), "en", replies::add, () -> progress.add("north"));
+    player.receive(step("east"), "en", replies::add, () -> progress.add("east"));
+    var north = take();
+    var east = take();
+    var other = open(SECOND_SOCKET, this::save);
+    other.receive(step("south"), "en", replies::add, () -> progress.add("gone"));
+    take();
+    connections.stopOutput(SECOND_SOCKET);
+
+    assertThat(progress.poll(6, TimeUnit.SECONDS)).isEqualTo("north");
+    assertThat(replies).isEmpty();
+    assertThat(progress.poll(200, TimeUnit.MILLISECONDS)).isNull();
+    assertThat(saved).isEmpty();
+    var late = notice(applied(north, 103), applied(east, 104));
+    assertThat(connections.deliver(late)).isTrue();
+    assertThat(connections.deliver(late)).isTrue();
+    assertThat(replies).hasSize(2).allMatch(r -> r.commandResult().accepted());
+    assertThat(progress).isEmpty();
+  }
+
+  @Test
   void aStoppedSocketNeedsProofThatTheSessionEnded() throws Exception {
     var player = open(FIRST_SOCKET, this::save);
     player.receive(step("north"), replies::add);

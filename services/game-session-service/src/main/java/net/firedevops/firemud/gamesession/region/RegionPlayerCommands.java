@@ -4,8 +4,8 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
 import java.math.BigDecimal;
 import java.util.ArrayDeque;
-import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -63,9 +63,15 @@ public final class RegionPlayerCommands {
     }
   }
 
-  private record Step(ForwardedCommand command, String direction, Answer reply) {}
+  private record Step(
+      ForwardedCommand command,
+      String direction,
+      Answer reply,
+      Runnable reportWait,
+      Deadline slowAt) {}
 
   private static final int MAX_OUTSTANDING = 32;
+  private static final int SLOW_SECONDS = 3;
   private final Binding binding;
   private final BooleanSupplier served;
   private final BooleanSupplier waiting;
@@ -76,7 +82,8 @@ public final class RegionPlayerCommands {
   private final Supplier<RegionOwner> refresh;
   private final ArrayDeque<Step> unsaved = new ArrayDeque<>();
   // The only command IDs eligible for a reply. Remove on acknowledged write, never on timeout.
-  private final Map<String, Step> unanswered = new HashMap<>();
+  private final LinkedHashMap<String, Step> unanswered = new LinkedHashMap<>();
+  private boolean checkingWait;
   private final Set<Read> reads = new HashSet<>();
   private final Object inputLock = new Object();
   private final Object delivery = new Object();
@@ -138,10 +145,10 @@ public final class RegionPlayerCommands {
 
   /** The ordinary parser has already canonicalized direction aliases. */
   public boolean receive(TextCommand command, Answer reply) {
-    return receive(command, "", reply);
+    return receive(command, "", reply, () -> {});
   }
 
-  public boolean receive(TextCommand command, String locale, Answer reply) {
+  public boolean receive(TextCommand command, String locale, Answer reply, Runnable reportWait) {
     if (!served()) return false;
     synchronized (inputLock) {
       if (stopped) return false;
@@ -161,10 +168,15 @@ public final class RegionPlayerCommands {
               step(
                   payload.orElseThrow().direction(),
                   reply,
+                  reportWait,
                   owner,
                   path,
                   Math.incrementExact(sequence));
           sequence = step.command().getSessionSequence();
+          if (unanswered.isEmpty() && !checkingWait) {
+            checkingWait = true;
+            workers.schedule(this::checkWait, SLOW_SECONDS, TimeUnit.SECONDS);
+          }
           unanswered.put(step.command().getCommandId(), step);
           unsaved.addLast(step);
           if (!saving) {
@@ -190,6 +202,26 @@ public final class RegionPlayerCommands {
     return true;
   }
 
+  /** One timer per connection. No more reminders until all outstanding moves are answered. */
+  private void checkWait() {
+    synchronized (delivery) {
+      Step oldest;
+      synchronized (inputLock) {
+        checkingWait = false;
+        if (stopped || unanswered.isEmpty()) return;
+        oldest = unanswered.firstEntry().getValue();
+        // A fast answer may have left a younger step at the front while the timer slept.
+        long remaining = oldest.slowAt().timeRemaining(TimeUnit.NANOSECONDS);
+        if (remaining > 0) {
+          checkingWait = true;
+          workers.schedule(this::checkWait, remaining, TimeUnit.NANOSECONDS);
+          return;
+        }
+      }
+      if (served()) oldest.reportWait().run();
+    }
+  }
+
   private boolean immediate(Answer reply, TextCommandInterpretationResult result) {
     workers.execute(() -> {
       if (served()) reply.write(result);
@@ -198,7 +230,12 @@ public final class RegionPlayerCommands {
   }
 
   private Step step(
-      String direction, Answer reply, RegionOwner destination, long typedPath, long number) {
+      String direction,
+      Answer reply,
+      Runnable reportWait,
+      RegionOwner destination,
+      long typedPath,
+      long number) {
     var holder = address().holder();
     var normalized = RegionIntake.normalize(direction);
     var id = commandId();
@@ -214,7 +251,8 @@ public final class RegionPlayerCommands {
             .setNormalizedRequest(normalized)
             .setContentFingerprint(CommandIntake.fingerprint(normalized))
             .build();
-    return new Step(command, direction, reply);
+    return new Step(
+        command, direction, reply, reportWait, Deadline.after(SLOW_SECONDS, TimeUnit.SECONDS));
   }
 
   private static String commandId() {
@@ -307,22 +345,25 @@ public final class RegionPlayerCommands {
   }
 
   private void settled(List<Step> group, List<Reply> replies) {
-    synchronized (inputLock) {
-      if (stopped) return;
-      retryMs = 25;
-      for (int i = 0; i < group.size(); i++) {
-        Step step = unsaved.removeFirst();
-        Reply reply = replies.get(i);
-        path = CommandTransitions.resumedPath(path, reply.brokenPath());
-        // Stored commands answer exclusively via the transactional notice, even when a retry
-        // returned a terminal record. A definite pre-admission refusal has no notice.
-        if (reply.stored().isEmpty()
-            && reply.decision() != Admission.ACCEPT
-            && unanswered.remove(step.command().getCommandId()) != null) {
-          immediate(step.reply(), refusal(reply.reason()));
+    // A definite refusal can remove an unanswered move just like a terminal notice.
+    synchronized (delivery) {
+      synchronized (inputLock) {
+        if (stopped) return;
+        retryMs = 25;
+        for (int i = 0; i < group.size(); i++) {
+          Step step = unsaved.removeFirst();
+          Reply reply = replies.get(i);
+          path = CommandTransitions.resumedPath(path, reply.brokenPath());
+          // Stored commands answer exclusively via the transactional notice, even when a retry
+          // returned a terminal record. A definite pre-admission refusal has no notice.
+          if (reply.stored().isEmpty()
+              && reply.decision() != Admission.ACCEPT
+              && unanswered.remove(step.command().getCommandId()) != null) {
+            immediate(step.reply(), refusal(reply.reason()));
+          }
         }
+        changed();
       }
-      changed();
     }
     workers.execute(this::nextGroup);
   }
