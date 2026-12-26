@@ -2,6 +2,10 @@ package net.firedevops.firemud.accountservice.service.session;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import io.grpc.Context;
 import io.grpc.stub.StreamObserver;
@@ -33,6 +37,8 @@ import net.firedevops.firemud.account.v1.FirstPartyConnectLogin;
 import net.firedevops.firemud.account.v1.GameplayLoginSourceContext;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.accountservice.config.AccountTokenProperties;
+import net.firedevops.firemud.accountservice.controller.AuthenticationExceptionHandler;
+import net.firedevops.firemud.accountservice.controller.BrowserLogoutController;
 import net.firedevops.firemud.accountservice.dto.CanonicalJoinScopeV2;
 import net.firedevops.firemud.accountservice.dto.ConnectTokenResult;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
@@ -63,6 +69,7 @@ import net.firedevops.firemud.accountservice.repository.LegacyTenantSourceEviden
 import net.firedevops.firemud.accountservice.service.AccountCanonicalFirstJoinTerminalCoordinator;
 import net.firedevops.firemud.accountservice.service.AccountMembershipAuthorityEventProducer;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import net.firedevops.firemud.common.GlobalExceptionHandler;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.redis.contracts.GatewayConnectTokenReplayContract;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
@@ -73,6 +80,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -199,12 +207,69 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
   }
 
   @Test
+  void aClosedPageFinishesLogoutAfterTheLastCookieWindow() throws Exception {
+    try (var stack = new Stack(Clock.systemUTC())) {
+      stack.readiness("OPEN", FENCE);
+      var web =
+          MockMvcBuilders.standaloneSetup(new BrowserLogoutController(stack.logout))
+              .setControllerAdvice(
+                  new AuthenticationExceptionHandler(), new GlobalExceptionHandler())
+              .build();
+      String request = UUID.randomUUID().toString();
+      var logout =
+          post("/auth/logout")
+              .header("Idempotency-Key", request)
+              .header("Authorization", "Bearer " + stack.bearer);
+      web.perform(post("/auth/logout").header("Idempotency-Key", request))
+          .andExpect(status().isUnauthorized());
+      web.perform(post("/auth/logout").header("Authorization", "Bearer " + stack.bearer))
+          .andExpect(status().isBadRequest());
+      String absent = stack.signIn();
+      stack.sessions.removeAccountSessionByHash(
+          stack.account.getId(), SessionServiceImpl.tokenHash(absent));
+      web.perform(
+              post("/auth/logout")
+                  .header("Idempotency-Key", request)
+                  .header("Authorization", "Bearer " + absent))
+          .andExpect(status().isUnauthorized());
+
+      var issued =
+          stack.issuer(Clock.systemUTC(), 1000L).issue(stack.scope, "closing", stack.bearer);
+      web.perform(logout)
+          .andExpect(status().isAccepted())
+          .andExpect(header().string("Cache-Control", "no-store"))
+          .andExpect(jsonPath("$.data.ended").value(false));
+      // No page retries while the last acceptance window elapses.
+      var deadline =
+          Instant.parse(issued.expiresAt()).plusMillis(GameplayConnectToken.MAX_CLOCK_SKEW_MILLIS);
+      Thread.sleep(Math.max(0L, Duration.between(Instant.now(), deadline).toMillis() + 100L));
+      stack.logout.reconcile();
+      assertThat(
+              stack
+                  .sources
+                  .dsl
+                  .fetchSingle(
+                      "SELECT committed_at IS NOT NULL AND confirmed_fence IS NOT NULL AS proved"
+                          + " FROM browser_bootstrap_logout WHERE request_id=?",
+                      UUID.fromString(request))
+                  .get("proved", Boolean.class))
+          .isTrue();
+      web.perform(
+              post("/auth/logout")
+                  .header("Idempotency-Key", request)
+                  .header("Authorization", "Bearer " + stack.bearer))
+          .andExpect(status().isOk())
+          .andExpect(jsonPath("$.data.ended").value(true));
+    }
+  }
+
+  @Test
   void logoutBeforeCommitStopsAnIssuanceAlreadySigning() throws Exception {
     try (var stack = new Stack(Clock.systemUTC());
         var threads = Executors.newSingleThreadExecutor()) {
       stack.readiness("OPEN", FENCE);
       var pause = new Pause();
-      var issuer = stack.issuer(pause.duringIssuance(2));
+      var issuer = stack.issuer(pause.duringIssuance(2, stack.sources));
       var issuance = threads.submit(() -> issuer.issue(stack.scope, "late-cookie", stack.bearer));
       UUID request = UUID.randomUUID();
       try {
@@ -248,18 +313,33 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
       String other = stack.signIn();
       var untouched = stack.issuer.issue(stack.scope, "other-page", other);
       var pause = new Pause();
-      var issuer = stack.issuer(pause.duringIssuance(3));
+      var issuer = stack.issuer(pause.duringIssuance(3, stack.sources));
       var issuance = threads.submit(() -> issuer.issue(stack.scope, "racing-cookie", stack.bearer));
       UUID request = UUID.randomUUID();
       pause.await();
-      var starting = new CountDownLatch(1);
+
       var ending =
           threads.submit(() -> {
-            starting.countDown();
             return stack.logout.logout(stack.bearer, request);
           });
       try {
-        assertThat(starting.await(10, TimeUnit.SECONDS)).isTrue();
+        // Observe the competing database lock request before letting the issuer commit.
+        long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        boolean waiting;
+        do {
+          waiting =
+              Boolean.TRUE.equals(
+                  stack
+                      .sources
+                      .dsl
+                      .fetchSingle(
+                          "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE"
+                              + " ?=ANY(pg_blocking_pids(pid)))",
+                          pause.issuerPid)
+                      .get(0, Boolean.class));
+          if (!waiting) Thread.sleep(20);
+        } while (!waiting && System.nanoTime() < limit);
+        assertThat(waiting).isTrue();
         assertThat(ending.isDone()).isFalse();
       } finally {
         pause.resume.countDown();
@@ -289,12 +369,17 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
     private final CountDownLatch reached = new CountDownLatch(1);
     private final CountDownLatch resume = new CountDownLatch(1);
 
-    Clock duringIssuance(int read) {
+    private int issuerPid;
+
+    Clock duringIssuance(int read, AccountControlUiOwnerSourcesFixture sources) {
       Clock clock = org.mockito.Mockito.mock(Clock.class);
       var calls = new AtomicInteger();
       org.mockito.Mockito.when(clock.millis())
           .thenAnswer(invocation -> {
             if (calls.incrementAndGet() == read) {
+              if (read == 3)
+                issuerPid =
+                    sources.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
               reached.countDown();
               if (!resume.await(30, TimeUnit.SECONDS))
                 throw new AssertionError("Issuance did not resume");
