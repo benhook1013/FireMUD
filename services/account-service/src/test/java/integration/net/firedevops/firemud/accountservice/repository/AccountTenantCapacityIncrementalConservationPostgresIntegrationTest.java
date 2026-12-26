@@ -10,6 +10,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import integration.net.firedevops.firemud.accountservice.repository.AccountTenantCapacityMigrationPostgresIntegrationTest.CapacityFixture;
+import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -20,6 +21,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.awaitility.Awaitility;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
@@ -312,7 +314,7 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
       DSLContext dsl = database.dsl();
       CapacityFixture capacity = populateCapacity(dsl, database.transaction());
       addFinalizedHistory(database, capacity, 4096);
-      dsl.execute("VACUUM (ANALYZE) account_tenant_capacity_reservations");
+      vacuumUntilAllVisible(dsl);
       assertIndexOnlyHistoryDetected(database, capacity);
       assertBoundedFunctions(dsl);
       database
@@ -646,6 +648,21 @@ class AccountTenantCapacityIncrementalConservationPostgresIntegrationTest {
     return Objects.requireNonNull(
         dsl.fetchSingle("SELECT pg_get_functiondef(?::regprocedure)", name + "()")
             .get(0, String.class));
+  }
+
+  /** A VACUUM leaves rows unmarked while another session, such as autoanalyze, has a snapshot. */
+  private static void vacuumUntilAllVisible(DSLContext dsl) {
+    Awaitility.await()
+        .atMost(Duration.ofMinutes(1))
+        .untilAsserted(() -> {
+          dsl.execute("VACUUM (ANALYZE) account_tenant_capacity_reservations");
+          assertThat(
+                  dsl.fetchSingle(
+                          "SELECT relallvisible >= relpages FROM pg_class "
+                              + "WHERE oid = 'account_tenant_capacity_reservations'::regclass")
+                      .get(0, Boolean.class))
+              .isTrue();
+        });
   }
 
   private static void assertIndexOnlyHistoryDetected(Database database, CapacityFixture capacity) {
