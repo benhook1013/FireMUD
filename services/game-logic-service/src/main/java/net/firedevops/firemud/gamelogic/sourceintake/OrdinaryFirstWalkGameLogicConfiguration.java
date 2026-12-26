@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamelogic.sourceintake;
 
+import io.grpc.Server;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
@@ -15,6 +16,7 @@ import net.firedevops.firemud.gamelogic.region.RegionPlanningRpc;
 import net.firedevops.firemud.gamelogic.region.RegionalPlanningConfiguration;
 import net.firedevops.firemud.gamelogic.service.LookAggregationService;
 import org.jooq.DSLContext;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.health.contributor.Health;
 import org.springframework.boot.health.contributor.HealthIndicator;
@@ -64,11 +66,13 @@ class OrdinaryFirstWalkGameLogicConfiguration {
   @DependsOnDatabaseInitialization
   FirstWalkListeners firstWalkListeners(
       FirstWalkWorkload workload,
+      @Qualifier("planningListener") Server planningListener,
       DSLContext dsl,
       PlatformTransactionManager transactions,
       MeterRegistry meters)
       throws IOException {
     return FirstWalkListeners.start(listeners -> {
+      listeners.add(planningListener);
       listeners.add(
           OrdinaryDevGameLogicPublicationRegistration.createUnstarted(
               true,

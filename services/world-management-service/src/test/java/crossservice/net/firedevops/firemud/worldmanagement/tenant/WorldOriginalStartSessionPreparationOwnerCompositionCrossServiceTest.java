@@ -3999,22 +3999,19 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         LookRead.newBuilder()
             .setPlayer(player)
             .setFloor(floor)
-            .setWork(LookWorkSpan.newBuilder().setLastWorkTick(8).setNoLaterWorkThroughTick(9))
+            .setWork(LookWorkSpan.newBuilder().setLastWorkTick(-1).setNoLaterWorkThroughTick(9))
             .build();
     var request = ReadLookRoomRequest.newBuilder().setRead(read).build();
     world
         .dsl()
         .transaction(configuration -> {
           var db = DSL.using(configuration);
-          // Only the not-yet-installed batch watermark is supplied by the test. The player, live
-          // lifecycle, instance, region, current location, topology and exits come from the owners.
+          // The new owner has not applied any World work. A later first tick needs a receipt.
           db.execute(
               """
-              CREATE TEMP TABLE world_move_region (tenant_id uuid, game_instance_id uuid,
-                  region_id uuid, region_epoch bigint, last_batch_tick bigint) ON COMMIT DROP
-              """);
-          db.execute(
-              "INSERT INTO world_move_region VALUES (?, ?, ?, ?, 8)",
+              INSERT INTO world_move_region (tenant_id, game_instance_id, region_id, region_epoch, executor_fence, owner_count)
+              VALUES (?, ?, ?, ?, 'fixture', 1)
+              """,
               UUID.fromString(player.getTenantId()),
               UUID.fromString(player.getGameInstanceId()),
               regionId,
@@ -4034,7 +4031,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           assertThat(response.getProof().getFloor()).isEqualTo(floor);
           assertThat(response.getProof().getComponentVersion())
               .isEqualTo(response.getSnapshot().getWorldSnapshotId());
-          assertThat(response.getProof().getAppliedWorkTick()).isEqualTo(8);
+          assertThat(response.getProof().getAppliedWorkTick()).isEqualTo(-1);
           assertThat(response.getProof().getServedThroughTick()).isEqualTo(9);
           var stale = read.toBuilder().setFloor(floor.toBuilder().setRoomInstanceId(destination));
           var corrected = reader.read(request.toBuilder().setRead(stale).build());

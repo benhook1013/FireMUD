@@ -65,6 +65,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
             FirstWalkPorts.WORLD_AUTHORING,
             FirstWalkPorts.WORLD_LAUNCH,
             FirstWalkPorts.WORLD_PLAYER,
+            FirstWalkPorts.WORLD_REGION_MOVES,
             FirstWalkPorts.WORLD_READ,
             FirstWalkPorts.WORLD_OPERATOR);
   }

@@ -71,12 +71,6 @@ public class RegionalPlanningConfiguration {
             workload.tracing(),
             workload.logging(),
             workload.metrics()));
-    var server = factory.createServer();
-    try {
-      return server.start();
-    } catch (IOException | RuntimeException failure) {
-      server.shutdownNow();
-      throw failure;
-    }
+    return factory.createServer();
   }
 }

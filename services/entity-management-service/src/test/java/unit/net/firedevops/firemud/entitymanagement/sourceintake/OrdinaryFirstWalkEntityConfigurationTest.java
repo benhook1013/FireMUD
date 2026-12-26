@@ -16,7 +16,9 @@ import org.springframework.transaction.PlatformTransactionManager;
 
 class OrdinaryFirstWalkEntityConfigurationTest {
   private static final int[] PORTS = {
-    FirstWalkPorts.ENTITY_PUBLICATION, FirstWalkPorts.ENTITY_ASSIGNMENT
+    FirstWalkPorts.ENTITY_PUBLICATION,
+    FirstWalkPorts.ENTITY_ASSIGNMENT,
+    FirstWalkPorts.ENTITY_REGION_LOOK
   };
   @TempDir Path directory;
   private FirstWalkTestInstall install;

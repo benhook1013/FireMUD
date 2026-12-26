@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.firstwalk.FirstWalkPorts;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.gamelogic.service.LookAggregationService;
 import net.firedevops.firemud.gamelogic.v1.GameLogicServiceGrpc;
 import net.firedevops.firemud.gamelogic.v1.GetDraftDesignDigestRequest;
 import net.firedevops.firemud.test.FirstWalkStartupContract;
@@ -26,6 +27,7 @@ class OrdinaryFirstWalkGameLogicConfigurationTest {
   private FirstWalkTestInstall install;
   private final ApplicationContextRunner runner =
       FirstWalkStartupContract.runner()
+          .withBean(LookAggregationService.class, () -> mock(LookAggregationService.class))
           .withBean(DSLContext.class, () -> mock(DSLContext.class))
           .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
           .withUserConfiguration(OrdinaryFirstWalkGameLogicConfiguration.class);
@@ -47,12 +49,14 @@ class OrdinaryFirstWalkGameLogicConfigurationTest {
 
   @Test
   void bindsItsPrivateListenerAndReleasesIt() {
-    FirstWalkStartupContract.exactWhenOn(runner, install, PORT);
+    FirstWalkStartupContract.exactWhenOn(
+        runner, install, PORT, FirstWalkPorts.GAME_LOGIC_REGION_PLANNING);
   }
 
   @Test
   void refusesEveryOtherEnvironment() {
-    FirstWalkStartupContract.refusals(runner, install, PORT);
+    FirstWalkStartupContract.refusals(
+        runner, install, PORT, FirstWalkPorts.GAME_LOGIC_REGION_PLANNING);
     FirstWalkStartupContract.refusesWithout(runner, install, "pod-ip", "mount-root");
   }
 
