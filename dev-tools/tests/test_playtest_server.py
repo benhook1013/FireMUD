@@ -27,6 +27,17 @@ DIGEST = "sha256:" + "a" * 64
 WEB = f"{playtest.REGISTRY}/firemud-web-client@{DIGEST}"
 
 
+def needs(*programs):
+    """CI installs them, and a missing one fails there instead of skipping the test."""
+    return unittest.skipUnless(os.environ.get("CI") or all(map(shutil.which, programs)), f"needs {programs}")
+
+
+def self_signed(name, certificate, key, days=1):
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                    "-days", str(days), "-subj", f"/CN={name}", "-addext", f"subjectAltName=DNS:{name}",
+                    "-keyout", str(key), "-out", str(certificate)], check=True, capture_output=True)
+
+
 def release_text(commit, **images):
     names = {name: f"{playtest.REGISTRY}/{name}@{DIGEST}" for name in playtest.IMAGES}
     return json.dumps({"schema": playtest.SCHEMA, "commit": commit, "images": {**names, **images}})
@@ -62,7 +73,7 @@ class Tick(unittest.TestCase):
         self.clock = 1_800_000_000
         self.players, self.codes, self.calls = 0, {}, []
         self.remote, self.upload_works = {}, True
-        self.secret = "first"
+        self.secret = self.make_certificate()
         self.signed, self.built_from = True, None
         # As in firemud-playtest-tick.service.
         self.addCleanup(os.umask, os.umask(0o077))
@@ -77,6 +88,7 @@ class Tick(unittest.TestCase):
         self.publish(self.commits[0])
         self.server.prepare(*self.server.fetch_release())
         self.server.adopt(self.commits[0])
+        (self.root / "entrance.pem").write_text("".join(self.secret), encoding="ascii")
         self.server.save(certificate=self.certificate_digest(), backup="20250101T000000Z", takenTime=self.clock)
         self.calls.clear()
 
@@ -94,7 +106,15 @@ class Tick(unittest.TestCase):
         self.published = {"release.json": release_text(commit), "web-client": WEB + "\n"}
 
     def certificate_digest(self):
-        return hashlib.sha256(f"{self.secret}\n{self.secret}\n".encode()).hexdigest()
+        return hashlib.sha256("".join(self.secret).encode()).hexdigest()
+
+    @staticmethod
+    def make_certificate(name=playtest.HOST, days=30):
+        """The certificate and its key."""
+        with tempfile.TemporaryDirectory() as folder:
+            files = Path(folder) / "crt", Path(folder) / "key"
+            self_signed(name, *files, days=days)
+            return tuple(file.read_text(encoding="ascii") for file in files)
 
     def program(self, real, command, options):
         name, text = str(command[0]), ""
@@ -114,8 +134,10 @@ class Tick(unittest.TestCase):
             playtest.require(self.signed and f"oci://{playtest.REGISTRY}/firemud-playable-release@{DIGEST}" in command,
                              "gh failed (1)")
         elif name == "k3s":
-            encoded = base64.b64encode(self.secret.encode()).decode()
-            text = json.dumps({"data": {"tls.crt": encoded, "tls.key": encoded}})
+            crt, key = (base64.b64encode(part.encode()).decode() for part in self.secret)
+            text = json.dumps({"data": {"tls.crt": crt, "tls.key": key}})
+        elif name == "openssl":
+            return real(command, **options)
         elif name == "rclone":
             if command[1] == "copyto":
                 playtest.require(self.upload_works, "rclone failed (1)")
@@ -271,16 +293,32 @@ class Tick(unittest.TestCase):
             opened.assert_called_once()
 
     def test_hands_over_a_renewed_certificate_once_even_while_somebody_plays(self):
-        self.secret, self.players = "second", 1
+        self.secret, self.players = self.make_certificate(), 1
         self.server.tick()
         self.assertEqual(["systemctl try-reload-or-restart haproxy.service"], self.calls)
-        self.assertEqual("second\nsecond\n", (self.root / "entrance.pem").read_text(encoding="utf-8"))
+        self.assertEqual("".join(self.secret), (self.root / "entrance.pem").read_text(encoding="utf-8"))
         self.assertEqual(0o600, (self.root / "entrance.pem").stat().st_mode & 0o777)
         self.calls.clear()
         self.server.tick()
         self.assertEqual([], self.calls)
 
-    @unittest.skipUnless(shutil.which("age") and shutil.which("zstd"), "needs age and zstd")
+    def test_keeps_the_old_certificate_when_the_new_one_is_unusable(self):
+        first, other = self.secret, self.make_certificate()
+        for secret in ((first[0], other[1]), self.make_certificate("elsewhere.test"), self.make_certificate(days=1)):
+            self.secret = secret
+            with self.assertRaises(playtest.Stopped):
+                self.server.tick()
+        self.assertEqual("".join(first), (self.root / "entrance.pem").read_text(encoding="ascii"))
+        self.assertEqual([], self.calls)
+
+    def test_renews_the_certificate_while_updates_wait_for_a_person(self):
+        self.server.save(blocked="needs-a-person")
+        self.secret = self.make_certificate()
+        with self.assertRaises(playtest.Stopped):
+            self.server.tick()
+        self.assertEqual(["systemctl try-reload-or-restart haproxy.service"], self.calls)
+
+    @needs("age", "zstd")
     def test_a_backup_is_encrypted_and_a_failed_upload_does_not_close_the_game_again(self):
         with tempfile.TemporaryDirectory() as folder:
             key = Path(folder) / "key"
@@ -358,7 +396,7 @@ def free_port():
         return probe.getsockname()[1]
 
 
-@unittest.skipUnless(shutil.which("haproxy"), "needs haproxy")
+@needs("haproxy")
 class Entrance(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
@@ -375,9 +413,7 @@ class Entrance(unittest.TestCase):
         self.addCleanup(self.telnet_backend.close)
         self.web, self.telnet = free_port(), free_port()
         certificate = Path(self.folder.name) / "entrance.pem"
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-                        "-days", "1", "-subj", "/CN=play.test", "-addext", "subjectAltName=DNS:play.test",
-                        "-keyout", str(certificate), "-out", str(certificate)], check=True, capture_output=True)
+        self_signed("play.test", certificate, certificate)
         self.tls = ssl.create_default_context(cafile=certificate)
         self.page_tls = ssl.create_default_context(cafile=certificate)
         self.page_tls.check_hostname = False

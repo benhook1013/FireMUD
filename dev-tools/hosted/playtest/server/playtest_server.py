@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ POINTER = f"{REGISTRY}/firemud-playable-release:develop"
 REPOSITORY = "https://github.com/benhook1013/FireMUD.git"
 SCHEMA = "firemud-playable-release/v1"
 SOURCE_LABEL = "net.firedevops.firemud.play.source"
+HOST = "dev.preview.firedevops.net"
 PUBLISHER = "github.com/benhook1013/FireMUD/.github/workflows/runtime-images.yml"
 TOOL = "dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py"
 NODE = "firemud-playable-dev-control-plane"
@@ -113,7 +115,7 @@ class Server:
         self.source = self.root / "source.git"
         self.current = self.root / "current"
         self.backups = self.root / "backups"
-        self.telnet_certificate = self.root / "entrance.pem"
+        self.entrance_certificate = self.root / "entrance.pem"
         self.public = self.root / "public"
         self.state_file = self.root / "state.json"
         self.now = now
@@ -316,12 +318,28 @@ class Server:
         pem = "".join(base64.b64decode(secret[item], validate=True).decode("ascii").strip() + "\n"
                       for item in ("tls.crt", "tls.key"))
         digest = hashlib.sha256(pem.encode()).hexdigest()
-        if digest == self.state.get("certificate"):
+        installed = self.entrance_certificate
+        if digest == self.state.get("certificate") and installed.exists() and installed.read_text(encoding="ascii") == pem:
             return
-        write_atomic(self.telnet_certificate, pem)
+        with tempfile.TemporaryDirectory(dir=self.root) as work:
+            self.check_certificate(Path(work) / "new.pem", pem)
+        write_atomic(installed, pem)
         # Does nothing while HAProxy is stopped: opening the entrance is a person's decision.
         run(["systemctl", "try-reload-or-restart", ENTRANCE_UNIT])
         self.save(certificate=digest)
+
+    @staticmethod
+    def check_certificate(path, pem):
+        """The old one stays in use unless the new one fits its key and this server and lasts two more days."""
+        write_atomic(path, pem)
+        try:
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(path)
+        except ssl.SSLError:
+            raise Stopped("The new certificate doesn't fit its key") from None
+        lasts = run(["openssl", "x509", "-in", path, "-noout", "-checkend", "172800"], check=False, stdout=subprocess.DEVNULL)
+        require(lasts.returncode == 0, "The new certificate has expired or is about to")
+        named = output(["openssl", "x509", "-in", path, "-noout", "-checkhost", HOST])
+        require(named.endswith("does match certificate"), "The new certificate is for another name")
 
     # Backups
 
@@ -390,21 +408,27 @@ class Server:
     # Commands
 
     def tick(self):
+        failures = []
+        # Also while everything else waits for a person: a reload of HAProxy can't harm the game.
+        self.attempt(self.renew_certificate, failures)
         if self.state.get("changing"):
             self.save(blocked=self.state.get("blocked") or "needs-a-person")
         if self.state.get("blocked"):
             raise Stopped(f"Stopped for a person ({self.state['blocked']}); see README.md, then run `retry`")
         require(self.state.get("commit"), "The game isn't installed yet")
-        failures = []
-        for step in (self.back_up, self.renew_certificate, self.update):
-            try:
-                step()
-            except (Stopped, OSError, ValueError, KeyError) as failure:
-                failures.append(str(failure) if isinstance(failure, Stopped) else type(failure).__name__)
-                if self.state.get("changing") or self.state.get("blocked"):
-                    break
+        for step in (self.back_up, self.update):
+            self.attempt(step, failures)
+            if self.state.get("changing") or self.state.get("blocked"):
+                break
         self.publish_status()
         require(not failures, "; ".join(failures))
+
+    @staticmethod
+    def attempt(step, failures):
+        try:
+            step()
+        except (Stopped, OSError, ValueError, KeyError) as failure:
+            failures.append(str(failure) if isinstance(failure, Stopped) else type(failure).__name__)
 
     def adopt(self, commit):
         """After the first installation by hand: this is the version that is installed."""

@@ -7,7 +7,7 @@ One server that always runs current `develop`, for playing. It keeps its world, 
 ## How it works
 
 1. GitHub: after a `develop` commit's images pass Smoke, [`publish-release.sh`](publish-release.sh) publishes `firemud-playable-release:develop`, which names the exact image digests for that commit. The workflow signs it.
-2. Server: every ten minutes a timer runs [`playtest_server.py tick`](server/playtest_server.py). It takes the daily backup and installs a newer release. Both close the game for some minutes, so both wait until nobody is connected, for at most a day: a connection needs no sign-in, so a stranger could otherwise hold one open for ever. It also gives HAProxy a renewed certificate, which disturbs nobody.
+2. Server: every ten minutes a timer runs [`playtest_server.py tick`](server/playtest_server.py). It takes the daily backup and installs a newer release. Both close the game for some minutes, so both wait until nobody is connected, for at most a day: a connection needs no sign-in, so a stranger could otherwise hold one open for ever. It also gives HAProxy a renewed certificate, which disturbs nobody and goes on while updates wait for a person.
 3. Entrance: [HAProxy](server/haproxy.cfg) is the only way in, and ends the TLS. Players reach it directly, not through k3s, so it sees their addresses and limits each one.
    - Telnet, port 32016: it passes the player's address on to TCP Proxy's [PROXY listener](../../../design/architecture/microservices/tcp-proxy-service/configuration.md) ([ADR 0033](../../../design/architecture/decisions/adr-0033-public-player-facing-telnet-requires-tls.md), edge mode).
    - Browsers, `https://dev.preview.firedevops.net:8443/play`: it lets in only that page and the few paths it uses. Registration, password reset, every other API path and everything private are refused.
@@ -56,7 +56,7 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
    git clone --bare https://github.com/benhook1013/FireMUD.git $root/source.git
    ```
 
-4. Copy `playtest_server.py` to `/opt/firemud-playtest`, the units to `/etc/systemd/system` and `haproxy.cfg` to `/etc/haproxy`. They are copies on purpose: an update of the game never changes them.
+4. Copy `playtest_server.py` to `/opt/firemud-playtest`, the units to `/etc/systemd/system` and `haproxy.cfg` to `/etc/haproxy`. They are copies on purpose: an update of the game never changes them. Copy `firemud-playtest.nft` to `/etc/firemud-playtest/firewall.nft` and run `systemctl enable --now firemud-playtest-firewall`. It keeps the entrance closed from outside until step 9, and other users of this server away from the game's own ports.
 5. Put a read-only registry login in `/etc/firemud-playtest/docker/config.json`, `GH_TOKEN=` with a GitHub token that has no permissions in `/etc/firemud-playtest/github.env`, the OneDrive login in `/etc/firemud-playtest/rclone.conf` (all mode 600), and this in `/etc/firemud-playtest/server.json`:
 
    ```json
@@ -67,6 +67,10 @@ As root, on Ubuntu 24.04 with Docker and k3s. Do the last step only once every f
 
    `dockerGid` is the number from `getent group docker`. Make the backup key with `age-keygen` on another computer and keep it in two places.
 6. Run `playtest_server.py prepare` with the variables from `firemud-playtest-tick.service`. It prints the release's folder. As `firemud`, install the game from its `checkout` with that `release.json`, the creator terms and the folder `/var/lib/firemud-playtest/world`. Then run its `public --origin https://dev.preview.firedevops.net:8443`, which also switches on the PROXY listener.
-7. Run `playtest_server.py adopt <commit>`, then `systemctl enable --now firemud-playtest firemud-playtest-web`. Sign in and walk through an SSH tunnel.
-8. Check that `sshd -T` shows `passwordauthentication no`, that Gateway's allowed origins hold only the public one, that nothing else uses ports 8443 and 32016, and from another machine that only ports 22, 80 and 443 answer.
-9. **Opens it to the internet:** `kubectl apply -f certificate.yaml`, wait for the certificate, then `systemctl enable --now firemud-playtest-tick.timer`. When its first run has written `/var/lib/firemud-playtest/entrance.pem`, run `systemctl enable --now haproxy`. Check that ports 8443 and 32016 are now the only new ones.
+7. Run `playtest_server.py adopt <commit>`, then `systemctl enable --now firemud-playtest firemud-playtest-web`.
+8. Try the entrance while it is closed: `kubectl apply -f certificate.yaml`, wait for the certificate, then `systemctl enable --now firemud-playtest-tick.timer`. When its first run has written `/var/lib/firemud-playtest/entrance.pem`, run `systemctl enable --now haproxy`. Forward ports 8443 and 32016 through SSH, point `dev.preview.firedevops.net` at `127.0.0.1` in your own `hosts` file, and play in the browser and over Telnet. Then check:
+   - `sshd -T` shows `passwordauthentication no`.
+   - Gateway's allowed origins hold only the public one.
+   - From another machine only ports 22, 80 and 443 answer.
+   - A backup can be restored.
+9. **Opens it to the internet:** delete the marked line from `/etc/firemud-playtest/firewall.nft` and run `systemctl reload firemud-playtest-firewall`. Ports 8443 and 32016 should now be the only new ones that answer. Undo the line in your `hosts` file.
