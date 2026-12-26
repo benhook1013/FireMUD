@@ -293,6 +293,40 @@ class UpdateTest(unittest.TestCase):
         self.assertFalse(updates.update(self.tool, release()))
         self.assertEqual(self.tool.events, [])
 
+    def test_a_move_before_the_services_stopped_counts(self):
+        stop = self.tool.stop_services
+
+        def moving():
+            self.tool.cluster.where = {"c1": 2}
+            stop()
+
+        self.tool.stop_services = moving
+        self.assertTrue(updates.update(self.tool, release()))
+
+    def test_a_copy_left_by_an_earlier_command_is_never_put_back(self):
+        self.tool.cluster.copy = "older data"
+        self.tool.cluster.data = "old data"
+
+        def cut_off():
+            raise KeyboardInterrupt
+
+        self.tool.stop_services, stop = cut_off, self.tool.stop_services
+        with self.assertRaises(KeyboardInterrupt):
+            updates.update(self.tool, release())
+        self.tool.stop_services = stop
+        with self.assertRaises(updates.PutBack):
+            updates.update(self.tool, release())
+        self.assertEqual(self.tool.cluster.data, "old data")
+
+    def test_old_images_that_stay_do_not_make_an_update_fail(self):
+        def busy(_kept):
+            raise RuntimeError("in use")
+
+        self.tool.cluster.forget_images = busy
+        self.assertTrue(updates.update(self.tool, release()))
+        self.assertEqual(self.head(), NEW)
+        self.assertFalse((self.tool.folder / "update-before.json").exists())
+
     def test_what_needs_a_new_world_is_found_before_any_change(self):
         def scripts():
             self.enterContext(patch.object(updates, "installed_scripts", lambda: {"installedScript": {"scriptSha256": "2"}}))

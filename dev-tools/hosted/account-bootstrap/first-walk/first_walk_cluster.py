@@ -300,8 +300,8 @@ class FirstWalkCluster:
                 f'[ -d "{_COPY}/{name}/$part" ] || rmdir "$part"; done; sync'), timeout=600)
 
     def forget_copy(self):
-        """No revocation first: the copy is not part of what World registered."""
-        self._run([*self.dock, "rm", "-rf", _COPY, _COPY + ".pending"], None, timeout=120)
+        """No revocation first: the copy is not part of what World registered. A power cut can't bring it back."""
+        self._run([*self.dock, "sh", "-ceu", f"rm -rf {_COPY} {_COPY}.pending; sync"], None, timeout=300)
 
     def forget_images(self, kept):
         """Remove this installation's images that neither the running nor the previous version uses."""
