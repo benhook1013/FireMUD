@@ -20,9 +20,17 @@ Malformed input uses `INVALID_ARGUMENT`; catalog drift, missing or contradictory
 
 ## Regional LOOK
 
-The private first-walk listener accepts only Game Logic's `ReadLookEntities` on port 17632 over mutual TLS.
+The private first-walk listener on port 17632 requires mutual TLS. Only Game Logic can call [`ReadLookEntities`](../../../../protos/entity-management/v1/region_look.proto), `ReadCarried` and `ReadItemFacts`. Only Game Session can call `ApplyItemBatch` and `SettleRegion`. The [regional item contract](../../../../protos/entity-management/v1/region_items.proto) defines the requests, facts, ordered changes and answers. The [regional command design](../../system-architecture-ticks.md#planning-sealing-and-finishing) records the pending decision on dispatch under ADR 0056.
 
-Game Logic's `ReadLookEntities` reads the current ordinary player's assignment, runtime projection, character and possible ground sources in one statement. This first walk serves only a current, owner-resolved, unquarantined player on proven empty ground. Any item source in the instance prevents an empty result. The projection identity, generation and fence supply Entity's component version. Until Entity has regional mutations, it can prove only a [work span](../../system-architecture-ticks.md#look-and-contract-checks) with last work tick `-1`. A later last work tick requires a stored applied watermark and the read fails closed without one.
+LOOK and INVENTORY each read the current ordinary player's assignment, projection, owner-resolved character, region progress and the requested holder in one PostgreSQL statement. LOOK returns the room's top-level items in `items`. INVENTORY returns carried items including their worn places. A holder in the older inventory tables for this instance prevents a regional read. Entity's proof includes its own projection identity, generation, fence, region epoch and last batch tick. With no Entity work the applied tick is `-1`. A [work span](../../system-architecture-ticks.md#look-and-contract-checks) requiring a later tick needs the stored watermark.
+
+### Regional item changes
+
+`ReadItemFacts` uses one snapshot for a turn. Each answer names its command and lists accessible items in UUIDv7 order within each holder. Only TAKE includes the contents of accessible containers. The player and World place in each pick bind the inventory and ground keys. Game Logic selects the item and quantity. Game Session seals that selection, its place and the effect ID.
+
+Apply checks the sealed manifest and both retained answer sets before consulting live items. It evaluates members in order. An individual item needs the same holder and version. A stack needs the specified quantity left in that holder. PUT and TAKE also require the same accessible container and version. A refused member leaves other changes intact. CREATE awards the specified kind and quantity to the actor and has no player command.
+
+[Settlement and retention](../../system-architecture-ticks.md#ownership-settlement-and-retention) govern ownership, replay and NEVER. A transport failure leaves the outcome unknown. See [regional item storage](./runtime-and-data.md#regional-item-storage) for setup, limits and cleanup.
 
 ## Ordinary Account ownership
 

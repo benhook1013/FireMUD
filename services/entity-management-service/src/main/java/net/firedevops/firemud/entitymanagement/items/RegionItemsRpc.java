@@ -1,0 +1,110 @@
+package net.firedevops.firemud.entitymanagement.items;
+
+import io.grpc.MethodDescriptor;
+import io.grpc.ServerServiceDefinition;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.stub.StreamObserver;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Supplier;
+import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
+import net.firedevops.firemud.common.security.PrivateMethodAccess;
+import net.firedevops.firemud.entitymanagement.service.impl.RegionLookEntities;
+import net.firedevops.firemud.entitymanagement.service.impl.RegionLookRpc;
+import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchRequest;
+import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchResponse;
+import net.firedevops.firemud.entitymanagement.v1.ReadCarriedRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadCarriedResponse;
+import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsResponse;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.RegionLookServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
+import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionResponse;
+import org.jooq.DSLContext;
+
+/** Bound only on the private regional listener. The caller grant covers the exact handler. */
+public final class RegionItemsRpc extends RegionItemsServiceGrpc.RegionItemsServiceImplBase {
+  private final PrivateMethodAccess access;
+  private final RegionItemRepository items;
+  private final DSLContext dsl;
+
+  private RegionItemsRpc(PrivateMethodAccess access, RegionItemRepository items, DSLContext dsl) {
+    this.access = access;
+    this.items = items;
+    this.dsl = dsl;
+  }
+
+  public static List<ServerServiceDefinition> bind(DSLContext dsl, RegionItemRepository items) {
+    var access =
+        new PrivateMethodAccess(
+            Map.of(
+                PrivateMethodAccess.workload(FirstWalkWorkload.NAMESPACE, "game-logic-service"),
+                    Set.of(
+                        RegionLookServiceGrpc.getReadLookEntitiesMethod().getFullMethodName(),
+                        RegionItemsServiceGrpc.getReadItemFactsMethod().getFullMethodName(),
+                        RegionItemsServiceGrpc.getReadCarriedMethod().getFullMethodName()),
+                PrivateMethodAccess.workload(FirstWalkWorkload.NAMESPACE, "game-session-service"),
+                    Set.of(
+                        RegionItemsServiceGrpc.getApplyItemBatchMethod().getFullMethodName(),
+                        RegionItemsServiceGrpc.getSettleRegionMethod().getFullMethodName())));
+    var look = new RegionLookRpc(access::requireCaller, new RegionLookEntities(dsl));
+    return access.bind(
+        List.of(look.bindService(), new RegionItemsRpc(access, items, dsl).bindService()));
+  }
+
+  @Override
+  public void readItemFacts(
+      ReadItemFactsRequest request, StreamObserver<ReadItemFactsResponse> reply) {
+    handle(RegionItemsServiceGrpc.getReadItemFactsMethod(), reply, () -> items.facts(request));
+  }
+
+  @Override
+  public void readCarried(ReadCarriedRequest request, StreamObserver<ReadCarriedResponse> reply) {
+    handle(
+        RegionItemsServiceGrpc.getReadCarriedMethod(),
+        reply,
+        () -> ItemReads.carried(dsl, request));
+  }
+
+  @Override
+  public void applyItemBatch(
+      ApplyItemBatchRequest request, StreamObserver<ApplyItemBatchResponse> reply) {
+    handle(
+        RegionItemsServiceGrpc.getApplyItemBatchMethod(),
+        reply,
+        () -> {
+          if (!request.getUnknownFields().asMap().isEmpty())
+            throw Status.INVALID_ARGUMENT.asRuntimeException();
+          return items.apply(request.getBatch());
+        });
+  }
+
+  @Override
+  public void settleRegion(
+      SettleItemRegionRequest request, StreamObserver<SettleItemRegionResponse> reply) {
+    handle(RegionItemsServiceGrpc.getSettleRegionMethod(), reply, () -> items.settle(request));
+  }
+
+  private <T> void handle(
+      MethodDescriptor<?, T> method, StreamObserver<T> reply, Supplier<T> work) {
+    T value;
+    try {
+      access.requireCaller(method.getFullMethodName());
+      value = work.get();
+    } catch (StatusRuntimeException refused) {
+      reply.onError(Status.fromCode(refused.getStatus().getCode()).asRuntimeException());
+      return;
+    } catch (IllegalArgumentException invalid) {
+      reply.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+      return;
+    } catch (RuntimeException unknown) {
+      reply.onError(Status.UNAVAILABLE.asRuntimeException());
+      return;
+    }
+    reply.onNext(value);
+    reply.onCompleted();
+  }
+}

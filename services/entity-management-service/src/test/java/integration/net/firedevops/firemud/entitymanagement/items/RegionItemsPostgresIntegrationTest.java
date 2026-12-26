@@ -1,0 +1,647 @@
+package net.firedevops.firemud.entitymanagement.items;
+
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.CREATE;
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.DROP;
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.GET;
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.PUT;
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.REMOVE;
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.TAKE;
+import static net.firedevops.firemud.gamesession.v1.PlayerAction.Kind.WEAR;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.google.protobuf.ByteString;
+import com.google.protobuf.Empty;
+import io.grpc.StatusRuntimeException;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import net.firedevops.firemud.common.command.ItemBatchContract;
+import net.firedevops.firemud.common.command.RegionCommandExamples;
+import net.firedevops.firemud.entitymanagement.EntityManagementServiceApplication;
+import net.firedevops.firemud.entitymanagement.items.WorldItemSetup.Placement;
+import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
+import net.firedevops.firemud.entitymanagement.service.impl.RegionLookEntities;
+import net.firedevops.firemud.entitymanagement.v1.ItemAnswer;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatch;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
+import net.firedevops.firemud.entitymanagement.v1.ItemFact;
+import net.firedevops.firemud.entitymanagement.v1.ItemKind;
+import net.firedevops.firemud.entitymanagement.v1.ItemMutation;
+import net.firedevops.firemud.entitymanagement.v1.ReadCarriedRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadLookEntitiesRequest;
+import net.firedevops.firemud.entitymanagement.v1.SealedItem;
+import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
+import net.firedevops.firemud.gamesession.v1.ActorPlace;
+import net.firedevops.firemud.gamesession.v1.CommandTurn;
+import net.firedevops.firemud.gamesession.v1.LookRead;
+import net.firedevops.firemud.gamesession.v1.PickedMove;
+import net.firedevops.firemud.gamesession.v1.PlayerAction;
+import net.firedevops.firemud.gamesession.v1.PlayerAction.Kind;
+import net.firedevops.firemud.gamesession.v1.RegionOwner;
+import net.firedevops.firemud.shared.v1.PlayerExecutionContext;
+import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
+import net.firedevops.firemud.test.TestContainerImages;
+import org.jooq.DSLContext;
+import org.jooq.ExecuteListener;
+import org.jooq.impl.DSL;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
+import org.springframework.grpc.server.lifecycle.GrpcServerLifecycle;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+@Testcontainers(disabledWithoutDocker = false)
+@SuppressWarnings("resource")
+@SpringBootTest(
+    webEnvironment = WebEnvironment.NONE,
+    classes = EntityManagementServiceApplication.class,
+    properties = "spring.grpc.server.port=0")
+class RegionItemsPostgresIntegrationTest {
+  @Container
+  static final PostgreSQLContainer<?> postgres =
+      new PostgreSQLContainer<>(TestContainerImages.postgres());
+
+  @Container
+  static final GenericContainer<?> redis =
+      new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(6379);
+
+  @DynamicPropertySource
+  static void configure(DynamicPropertyRegistry registry) {
+    PostgresBackedServiceTestSupport.registerPostgresService(
+        registry, postgres, "entity_management_service");
+    PostgresBackedServiceTestSupport.registerRedisService(registry, redis);
+  }
+
+  @Autowired private DSLContext dsl;
+  @Autowired private PlatformTransactionManager transactions;
+  @Autowired private CharacterRepository characters;
+  @MockitoBean private GrpcServerLifecycle grpcServerLifecycle;
+  private final UUID tenant = UUID.randomUUID();
+  private final UUID realm = UUID.randomUUID();
+  private final UUID instance = UUID.randomUUID();
+  private final UUID version = UUID.randomUUID();
+  private final UUID namespace = UUID.randomUUID();
+  private final ItemKind lamp = kind("a brass lamp", "brass lamps", "lamp").build();
+  private final ItemKind coins =
+      kind("a copper coin", "copper coins", "coin").setStacks(true).build();
+  private final ItemKind bag = kind("a canvas bag", "canvas bags", "bag").setHolds(1).build();
+  private final ItemKind cloak =
+      kind("a wool cloak", "wool cloaks", "cloak").setWornWhere("back").build();
+  private final ItemKind fixed =
+      kind("a fixed lamp", "fixed lamps", "lamp").setCanCarry(false).build();
+  private final List<ItemKind> kinds = List.of(lamp, coins, bag, cloak, fixed);
+  private final List<Placement> ground =
+      List.of(put(lamp, 1), put(coins, 10), put(bag, 1), put(fixed, 1));
+  private RegionItemRepository items;
+  private WorldItemSetup setup;
+  private PlayerExecutionContext ash;
+  private PlayerExecutionContext bryn;
+  private RegionOwner owner;
+  private long tick;
+
+  private ItemKind.Builder kind(String name, String plural, String word) {
+    return ItemKind.newBuilder()
+        .setKindId(UUID.randomUUID().toString())
+        .setName(name)
+        .setPlural(plural)
+        .addWords(word)
+        .setCanCarry(true)
+        .setGameVersionId(version.toString());
+  }
+
+  private static Placement put(ItemKind kind, int quantity) {
+    return new Placement(9, UUID.fromString(kind.getKindId()), quantity);
+  }
+
+  private PlayerExecutionContext player(int n) {
+    return ItemPlayers.assign(characters, tenant, instance, version, realm, namespace, n);
+  }
+
+  private RegionOwner nextRegion() {
+    return RegionCommandExamples.TURN.getOwner().toBuilder()
+        .setRegion(
+            RegionCommandExamples.REGION.toBuilder()
+                .setTenantId(tenant.toString())
+                .setGameInstanceId(instance.toString())
+                .setRegionId(UUID.randomUUID().toString()))
+        .build();
+  }
+
+  private static RegionOwner successor(RegionOwner prior) {
+    return prior.toBuilder()
+        .setOwnerCount(prior.getOwnerCount() + 1)
+        .setExecutorFence(UUID.randomUUID().toString())
+        .build();
+  }
+
+  private void install(RegionOwner next) {
+    var request =
+        SettleItemRegionRequest.newBuilder()
+            .setInstalling(next)
+            .setNothingForEntity(Empty.getDefaultInstance())
+            .build();
+    assertThat(items.settle(request).hasInstalledWithoutItems()).isTrue();
+    owner = next;
+  }
+
+  @BeforeEach
+  void start() {
+    setup = new WorldItemSetup(dsl, transactions, 200);
+    setup.install(tenant, instance, version, kinds, ground);
+    items = new RegionItemRepository(dsl, transactions, 100, 200);
+    ash = player(1);
+    bryn = player(2);
+    install(nextRegion());
+  }
+
+  private LookRead read(PlayerExecutionContext player, long work) {
+    var example = RegionCommandExamples.LOOK;
+    return LookRead.newBuilder()
+        .setFloor(
+            example.getFloor().toBuilder()
+                .setRegion(owner.getRegion())
+                .setRegionEpoch(owner.getRegionEpoch())
+                .setRoomInstanceId(9)
+                .setCommittedTick(work))
+        .setWork(
+            example.getEntity().toBuilder().setLastWorkTick(work).setNoLaterWorkThroughTick(work))
+        .setPlayer(player)
+        .build();
+  }
+
+  private List<ItemFact> ground() {
+    return new RegionLookEntities(dsl)
+        .read(ReadLookEntitiesRequest.newBuilder().setRead(read(ash, tick - 1)).build())
+        .getItemsList();
+  }
+
+  private List<ItemFact> carried(PlayerExecutionContext player) {
+    return ItemReads.carried(
+            dsl, ReadCarriedRequest.newBuilder().setRead(read(player, tick - 1)).build())
+        .getItemsList();
+  }
+
+  private static ItemFact find(List<ItemFact> all, ItemKind kind) {
+    return all.stream().filter(i -> i.getKind().equals(kind)).findFirst().orElseThrow();
+  }
+
+  private static String id() {
+    var random = UUID.randomUUID();
+    return new UUID(
+            (System.currentTimeMillis() << 16)
+                | 0x7000L
+                | (random.getMostSignificantBits() & 0xfffL),
+            random.getLeastSignificantBits())
+        .toString();
+  }
+
+  private static SealedItem create(PlayerExecutionContext player, ItemKind kind, int amount) {
+    return action(player, CREATE, kind, amount, null, null);
+  }
+
+  private static SealedItem move(
+      PlayerExecutionContext player, Kind action, ItemFact item, int amount) {
+    return action(player, action, item.getKind(), amount, item, null);
+  }
+
+  private static SealedItem action(
+      PlayerExecutionContext player,
+      Kind kind,
+      ItemKind definition,
+      int amount,
+      ItemFact item,
+      ItemFact container) {
+    var mutation = ItemMutation.newBuilder().setKindId(definition.getKindId()).setQuantity(amount);
+    var action = PlayerAction.newBuilder().setKind(kind).setItem(definition.getWords(0));
+    if (kind != WEAR && kind != REMOVE) action.setQuantity(amount);
+    if (item != null)
+      mutation
+          .setItemId(item.getItemId())
+          .setExpectedHolder(item.getHolder())
+          .setExpectedVersion(item.getVersion());
+    if (container != null) {
+      action.setContainer(container.getKind().getWords(0));
+      mutation
+          .setContainerId(container.getItemId())
+          .setContainerVersion(container.getVersion())
+          .setContainerHolder(container.getHolder());
+    }
+    return SealedItem.newBuilder()
+        .setEffectId(id())
+        .setMutation(mutation)
+        .setMove(
+            PickedMove.newBuilder()
+                .setPlayer(player)
+                .setAction(action)
+                .setCommandId(id())
+                .setBindingGeneration("1")
+                .setCommandRevision(1)
+                .setContentFingerprint(ByteString.copyFrom(new byte[32]))
+                .setActorOrder(1)
+                .setPlace(
+                    ActorPlace.newBuilder()
+                        .setRoomInstanceId(9)
+                        .setLocationVersion(1)
+                        .setLifecycleEpoch(1)))
+        .build();
+  }
+
+  private ItemBatch batch(SealedItem... members) {
+    var batch =
+        ItemBatch.newBuilder()
+            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick++))
+            .setBatchId(id());
+    for (var member : members)
+      batch.addMembers(member.toBuilder().setOrdinal(batch.getMembersCount()));
+    return seal(batch);
+  }
+
+  private static ItemBatch seal(ItemBatch.Builder batch) {
+    var sealed = batch.setDigest(ItemBatchContract.digest(batch.build())).build();
+    assertThat(ItemBatchContract.valid(sealed)).isTrue();
+    return sealed;
+  }
+
+  private List<ItemAnswer> apply(SealedItem... members) {
+    var batch = batch(members);
+    var answers = items.apply(batch).getStored();
+    assertThat(ItemBatchContract.answersMatch(batch, answers)).isTrue();
+    assertThat(items.apply(batch).getStored()).isEqualTo(answers);
+    return answers.getAnswersList();
+  }
+
+  private void ok(SealedItem... members) {
+    assertThat(apply(members)).allMatch(ItemAnswer::hasApplied);
+  }
+
+  private void refused(SealedItem member, String reason) {
+    assertThat(apply(member).getFirst().getRefusedReason()).isEqualTo(reason);
+  }
+
+  private long total(ItemKind kind) {
+    return dsl.fetchSingle(
+            "SELECT coalesce(sum(quantity),0) FROM entity_item WHERE tenant_id=? AND kind_id=?",
+            tenant,
+            UUID.fromString(kind.getKindId()))
+        .get(0, Long.class);
+  }
+
+  @Test
+  void groundAndCarriedUseOneSnapshotAndSetupNeverReplacesMovedItems() {
+    var first = find(ground(), lamp);
+    assertThat(UUID.fromString(first.getItemId()).version()).isEqualTo(7);
+    var get = move(ash, GET, first, 1);
+    var query =
+        ReadItemFactsRequest.newBuilder()
+            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(0))
+            .addMoves(get.getMove())
+            .build();
+    var facts = items.facts(query);
+    assertThat(facts.getFacts(0).getCommandId()).isEqualTo(get.getMove().getCommandId());
+    assertThat(facts.getFacts(0).getItemsList()).contains(first);
+    assertThatThrownBy(() -> items.facts(query.toBuilder().addMoves(get.getMove()).build()))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+            items.facts(
+                query.toBuilder()
+                    .setMoves(
+                        0,
+                        get.getMove().toBuilder()
+                            .setPlayer(ash.toBuilder().setAccountId(bryn.getAccountId())))
+                    .build()))
+        .isInstanceOf(StatusRuntimeException.class);
+    ok(get);
+    setup.install(tenant, instance, version, kinds, ground);
+    assertThatThrownBy(
+            () -> setup.install(tenant, instance, version, kinds, List.of(put(coins, 1))))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThat(find(carried(ash), lamp).getItemId()).isEqualTo(first.getItemId());
+    assertThat(carried(bryn)).isEmpty();
+    assertThat(ground()).noneMatch(i -> i.getKind().equals(lamp));
+    assertThat(total(lamp)).isOne();
+    assertThatThrownBy(() ->
+            ItemReads.carried(dsl, ReadCarriedRequest.newBuilder().setRead(read(ash, 1)).build()))
+        .isInstanceOf(StatusRuntimeException.class);
+    assertThatThrownBy(() -> items.facts(query)).isInstanceOf(StatusRuntimeException.class);
+    var seen =
+        new RegionLookEntities(dsl)
+            .read(ReadLookEntitiesRequest.newBuilder().setRead(read(ash, -1)).build());
+    assertThat(seen.getProof().getAppliedWorkTick()).isZero();
+  }
+
+  @Test
+  void sealOrderChoosesOneLampAndChargesOnlyTheCoinsLeft() {
+    var brass = find(ground(), lamp);
+    var money = find(ground(), coins);
+    var race = apply(move(ash, GET, brass, 1), move(bryn, GET, brass, 1));
+    assertThat(race.getFirst().hasApplied()).isTrue();
+    assertThat(race.getLast().getRefusedReason()).isEqualTo("ITEM_CHANGED");
+    assertThat(total(lamp)).isOne();
+    ok(move(ash, GET, money, 3), move(bryn, GET, money, 3));
+    assertThat(find(carried(ash), coins).getQuantity()).isEqualTo(3);
+    assertThat(find(carried(bryn), coins).getQuantity()).isEqualTo(3);
+    assertThat(find(ground(), coins).getQuantity()).isEqualTo(4);
+    var shortage = apply(move(ash, GET, money, 3), move(bryn, GET, money, 3));
+    assertThat(shortage.getFirst().hasApplied()).isTrue();
+    assertThat(shortage.getLast().getRefusedReason()).isEqualTo("NOT_ENOUGH");
+    assertThat(total(coins)).isEqualTo(10);
+    ok(
+        move(ash, DROP, find(carried(ash), coins), 6),
+        move(bryn, DROP, find(carried(bryn), coins), 3));
+    assertThat(find(ground(), coins).getQuantity()).isEqualTo(10);
+    assertThat(total(coins)).isEqualTo(10);
+    ok(move(ash, DROP, find(carried(ash), lamp), 1));
+    refused(move(bryn, GET, brass, 1), "ITEM_CHANGED");
+    ok(move(bryn, GET, find(ground(), lamp), 1));
+    assertThat(total(lamp)).isOne();
+    ok(create(bryn, coins, 2));
+    assertThat(total(coins)).isEqualTo(12);
+  }
+
+  @Test
+  void bagFollowsItsHolderAndContentsAreOnlyReadForTake() {
+    var canvas = find(ground(), bag);
+    ok(move(ash, GET, find(ground(), lamp), 1));
+    var brass = find(carried(ash), lamp);
+    ok(action(ash, PUT, lamp, 1, brass, canvas));
+    assertThat(find(ground(), bag).getContentsCount()).isOne();
+    ok(move(ash, GET, find(ground(), coins), 3));
+    refused(action(ash, PUT, coins, 1, find(carried(ash), coins), canvas), "CONTAINER_FULL");
+    ok(move(bryn, GET, canvas, 1));
+    var owned = find(carried(bryn), bag);
+    var take =
+        action(
+            bryn,
+            TAKE,
+            lamp,
+            1,
+            brass.toBuilder().setHolder(ItemFact.Holder.CONTAINER).build(),
+            owned);
+    var request =
+        ReadItemFactsRequest.newBuilder()
+            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick))
+            .addMoves(take.getMove())
+            .addMoves(move(ash, DROP, find(carried(ash), coins), 1).getMove())
+            .build();
+    var facts = items.facts(request);
+    var inside = find(facts.getFacts(0).getItemsList(), lamp);
+    assertThat(inside.getContainerId()).isEqualTo(owned.getItemId());
+    assertThat(facts.getFacts(1).getItemsList()).noneMatch(i -> i.getKind().equals(lamp));
+    refused(action(ash, TAKE, lamp, 1, inside, canvas), "ITEM_CHANGED");
+    ok(action(bryn, TAKE, lamp, 1, inside, owned));
+    var lampAgain = find(carried(bryn), lamp);
+    refused(action(bryn, PUT, bag, 1, owned, lampAgain), "NOT_CONTAINER");
+    ok(create(bryn, bag, 1));
+    var second =
+        carried(bryn).stream()
+            .filter(i -> i.getKind().equals(bag) && !i.getItemId().equals(owned.getItemId()))
+            .findFirst()
+            .orElseThrow();
+    refused(action(bryn, PUT, bag, 1, owned, second), "NOT_CONTAINER");
+    assertThat(total(lamp)).isOne();
+    assertThat(total(coins)).isEqualTo(10);
+  }
+
+  @Test
+  void fixedItemsWornItemsAndOccupiedSlotsDoNotMove() {
+    refused(move(ash, GET, find(ground(), fixed), 1), "NOT_PORTABLE");
+    ok(move(ash, GET, find(ground(), lamp), 1));
+    refused(move(ash, WEAR, find(carried(ash), lamp), 1), "NOT_WEARABLE");
+    ok(create(ash, cloak, 2));
+    var first = find(carried(ash), cloak);
+    ok(move(ash, WEAR, first, 1));
+    var worn = find(carried(ash), cloak);
+    assertThat(worn.getWornWhere()).isEqualTo("back");
+    var second =
+        carried(ash).stream()
+            .filter(i -> i.getKind().equals(cloak) && i.getWornWhere().isEmpty())
+            .findFirst()
+            .orElseThrow();
+    refused(move(ash, WEAR, second, 1), "SLOT_TAKEN");
+    refused(move(ash, DROP, worn, 1), "WORN");
+    refused(action(ash, PUT, cloak, 1, worn, find(ground(), bag)), "WORN");
+    ok(move(ash, REMOVE, worn, 1));
+    ok(move(ash, DROP, find(carried(ash), cloak), 1));
+    assertThat(total(cloak)).isEqualTo(2);
+  }
+
+  @Test
+  void fullHoldersStillAllowAMergeAndNeverLoseAnItem() {
+    items = new RegionItemRepository(dsl, transactions, 1, 4);
+    ok(move(ash, GET, find(ground(), coins), 1));
+    refused(move(ash, GET, find(ground(), lamp), 1), "CARRY_FULL");
+    ok(move(ash, GET, find(ground(), coins), 1));
+    ok(create(bryn, lamp, 1));
+    refused(move(bryn, DROP, find(carried(bryn), lamp), 1), "GROUND_FULL");
+    ok(move(ash, DROP, find(carried(ash), coins), 2));
+    assertThat(total(coins)).isEqualTo(10);
+    assertThat(total(lamp)).isEqualTo(2);
+  }
+
+  private static SettleItemRegionRequest settle(RegionOwner next, ItemBatch batch) {
+    return SettleItemRegionRequest.newBuilder().setInstalling(next).setOpenBatch(batch).build();
+  }
+
+  @Test
+  void twoSendsTakeoverAndLateSendAlwaysReturnTheSameAnswer() {
+    long expected = 10;
+    // Both sends are identical, so these are all distinct orders through the region lock.
+    for (String order : List.of("AAS", "ASA", "SAA")) {
+      install(nextRegion());
+      var batch = batch(create(ash, coins, 2));
+      var next = successor(owner);
+      var request = settle(next, batch);
+      ItemBatchAnswers first = null;
+      for (char operation : order.toCharArray()) {
+        items = new RegionItemRepository(dsl, transactions, 100, 200);
+        var result =
+            operation == 'A' ? items.apply(batch).getStored() : items.settle(request).getSettled();
+        assertThat(ItemBatchContract.answersMatch(batch, result)).isTrue();
+        if (first == null) first = result;
+        assertThat(result).isEqualTo(first);
+      }
+      assertThat(items.apply(batch).getStored()).isEqualTo(first);
+      assertThat(items.settle(request).getSettled()).isEqualTo(first);
+      if (order.startsWith("S")) {
+        assertThat(first.getAnswers(0).hasNever()).isTrue();
+      } else {
+        assertThat(first.getAnswers(0).hasApplied()).isTrue();
+        expected += 2;
+      }
+      assertThat(total(coins)).isEqualTo(expected);
+      owner = next;
+      ok(create(ash, coins, 1));
+      ok(create(bryn, coins, 1));
+      expected += 2;
+      assertThat(items.settle(request).getSettled()).isEqualTo(first);
+      assertThat(items.apply(batch).getStored()).isEqualTo(first);
+      assertThat(total(coins)).isEqualTo(expected);
+    }
+  }
+
+  @Test
+  void oldEpochWrongOwnerContradictoryDigestAndDisplacedAnswersChangeNothing() {
+    owner = nextRegion();
+    var unknown = batch(create(ash, coins, 1));
+    assertThat(items.apply(unknown).hasNotOwner()).isTrue();
+    var next = successor(owner);
+    var never = items.settle(settle(next, unknown));
+    assertThat(never.getSettled().getAnswers(0).hasNever()).isTrue();
+    assertThat(items.apply(unknown).getStored()).isEqualTo(never.getSettled());
+    assertThat(items.settle(settle(owner, unknown)).hasStaleOwner()).isTrue();
+    owner = next;
+    var saved = batch(create(ash, coins, 3));
+    var answer = items.apply(saved);
+    assertThat(answer.getStored().getAnswers(0).hasApplied()).isTrue();
+    var other =
+        seal(saved.toBuilder().setMembers(0, create(ash, coins, 5).toBuilder().setOrdinal(0)));
+    assertThat(items.apply(other).hasDigestConflict()).isTrue();
+    assertThat(items.apply(saved.toBuilder().setDigest("changed").build()).hasDigestConflict())
+        .isTrue();
+    assertThat(items.settle(settle(successor(owner), other)).hasConflictingRequest()).isTrue();
+    var later = successor(owner).toBuilder().setRegionEpoch(owner.getRegionEpoch() + 1).build();
+    assertThat(items.settle(settle(later, saved)).hasConflictingRequest()).isTrue();
+    assertThat(items.apply(saved)).isEqualTo(answer);
+    ok(create(ash, coins, 1));
+    assertThat(items.apply(saved).hasStaleTick()).isTrue();
+    assertThat(items.settle(settle(successor(owner), saved)).hasConflictingRequest()).isTrue();
+    install(later);
+    assertThat(items.apply(saved).hasNotOwner()).isTrue();
+    tick = 0;
+    ok(create(ash, coins, 1));
+    assertThat(total(coins)).isEqualTo(15);
+  }
+
+  @Test
+  void concurrentSendsCommitOnceAndARolledBackAnswerLeavesNoChanges() throws Exception {
+    var batch = batch(create(ash, coins, 4));
+    new TransactionTemplate(transactions)
+        .executeWithoutResult(status -> {
+          assertThat(items.apply(batch).getStored().getAnswers(0).hasApplied()).isTrue();
+          status.setRollbackOnly();
+        });
+    assertThat(total(coins)).isEqualTo(10);
+    var start = new CountDownLatch(1);
+    try (var workers = Executors.newFixedThreadPool(2)) {
+      var first =
+          workers.submit(() -> {
+            start.await();
+            return items.apply(batch);
+          });
+      var second =
+          workers.submit(() -> {
+            start.await();
+            return items.apply(batch);
+          });
+      start.countDown();
+      var result = first.get(10, TimeUnit.SECONDS);
+      assertThat(result.getStored().getAnswers(0).hasApplied()).isTrue();
+      assertThat(second.get(10, TimeUnit.SECONDS)).isEqualTo(result);
+    }
+    assertThat(total(coins)).isEqualTo(14);
+    assertThat(
+            dsl.fetchSingle("SELECT count(*) FROM entity_item_change WHERE tenant_id=?", tenant)
+                .get(0, Integer.class))
+        .isOne();
+    dsl.execute(
+        "UPDATE entity_item_change SET changed_at=now()-interval '31 days' WHERE tenant_id=?",
+        tenant);
+    new ItemHistory(dsl, transactions, 30).clean();
+    assertThat(
+            dsl.fetchSingle("SELECT count(*) FROM entity_item_change WHERE tenant_id=?", tenant)
+                .get(0, Integer.class))
+        .isZero();
+    assertThat(items.apply(batch).getStored().getAnswers(0).hasApplied()).isTrue();
+    assertThat(total(coins)).isEqualTo(14);
+  }
+
+  @Test
+  void oneAndTwoHundredMembersUseTheSameStatementsAndReadOnlyTheirOwnRows() {
+    var people = new ArrayList<PlayerExecutionContext>();
+    people.add(ash);
+    people.add(bryn);
+    new TransactionTemplate(transactions)
+        .executeWithoutResult(status -> {
+          for (int n = 3; n <= 200; n++) people.add(player(n));
+        });
+    var count = new AtomicInteger();
+    items =
+        new RegionItemRepository(
+            DSL.using(
+                dsl.configuration()
+                    .deriveAppending(
+                        ExecuteListener.onExecuteStart(ctx -> count.incrementAndGet()))),
+            transactions,
+            100,
+            200);
+    int one = measure(count, List.of(ash));
+    // No ANALYZE. These worlds and items do not belong to any requested holder.
+    dsl.execute(
+        """
+        INSERT INTO entity_item(tenant_id,item_id,kind_id,stacks,quantity,version,game_instance_id,room_instance_id)
+        SELECT ?,uuidv7(),?,false,1,1,gen_random_uuid(),9 FROM generate_series(1,20000)
+        """,
+        tenant,
+        UUID.fromString(lamp.getKindId()));
+    dsl.execute(
+        """
+        INSERT INTO entity_item_region(tenant_id,game_instance_id,region_id,region_epoch,executor_fence,owner_count)
+        SELECT ?,gen_random_uuid(),gen_random_uuid(),1,'first',1 FROM generate_series(1,20000)
+        """,
+        tenant);
+    assertThat(measure(count, List.of(bryn))).isEqualTo(one);
+    assertThat(measure(count, people)).isEqualTo(one);
+    assertThat(total(coins)).isEqualTo(212);
+  }
+
+  private int measure(AtomicInteger count, List<PlayerExecutionContext> people) {
+    var award = batch(people.stream().map(p -> create(p, coins, 1)).toArray(SealedItem[]::new));
+    count.set(0);
+    long then = System.nanoTime();
+    var rows =
+        new TransactionTemplate(transactions)
+            .execute(status -> {
+              var result = items.apply(award);
+              assertThat(result.getStored().getAnswersList())
+                  .hasSize(people.size())
+                  .allMatch(ItemAnswer::hasApplied);
+              return dsl.fetchSingle(
+                      """
+                      SELECT coalesce(sum(seq_tup_read+idx_tup_fetch),0) FROM pg_stat_xact_user_tables
+                      WHERE schemaname=current_schema() AND relname IN ('entity_item_region','entity_item','entity_item_kind',
+                        'characters','entity_preseeded_actor_assignment_operations','entity_preseeded_actor_runtime_projections')
+                      """)
+                  .get(0, Long.class);
+            });
+    long elapsed = Duration.ofNanos(System.nanoTime() - then).toMillis();
+    System.out.println(
+        "Entity items for "
+            + people.size()
+            + " members, "
+            + count.get()
+            + " statements, "
+            + rows
+            + " rows read, "
+            + elapsed
+            + " ms");
+    assertThat(rows).isPositive().isLessThan(500L + people.size() * 30L);
+    return count.get();
+  }
+}

@@ -1,0 +1,109 @@
+package net.firedevops.firemud.entitymanagement.items;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
+import java.net.InetSocketAddress;
+import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchRequest;
+import net.firedevops.firemud.entitymanagement.v1.ApplyItemBatchResponse;
+import net.firedevops.firemud.entitymanagement.v1.ReadCarriedRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsResponse;
+import net.firedevops.firemud.entitymanagement.v1.RegionItemsServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionRequest;
+import net.firedevops.firemud.entitymanagement.v1.SettleItemRegionResponse;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
+import org.jooq.DSLContext;
+import org.junit.jupiter.api.Test;
+
+class RegionItemsRpcTest {
+  private static final String NS = "spiffe://firemud/ns/playable-dev/sa/";
+
+  @Test
+  void methodGrantsDistinguishSessionFromLogicAndCheckTheNamespace() throws Exception {
+    var pki =
+        LoopbackMtlsTestPki.createInProcess(
+            "item-test-ca",
+            new IdentitySpec("entity", NS + "entity-management-service", true),
+            new IdentitySpec("session", NS + "game-session-service", false),
+            new IdentitySpec("logic", NS + "game-logic-service", false),
+            new IdentitySpec("other", "spiffe://firemud/ns/dev/sa/game-session-service", false));
+    var repository = mock(RegionItemRepository.class);
+    var sql = mock(DSLContext.class);
+    var facts = ReadItemFactsRequest.getDefaultInstance();
+    var carried = ReadCarriedRequest.getDefaultInstance();
+    var apply = ApplyItemBatchRequest.getDefaultInstance();
+    var settle = SettleItemRegionRequest.getDefaultInstance();
+    when(repository.apply(apply.getBatch()))
+        .thenReturn(ApplyItemBatchResponse.getDefaultInstance());
+    when(repository.settle(settle)).thenReturn(SettleItemRegionResponse.getDefaultInstance());
+    when(repository.facts(facts)).thenReturn(ReadItemFactsResponse.getDefaultInstance());
+    var entity = pki.identity("entity");
+    var builder =
+        NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+            .sslContext(
+                GrpcSslContexts.configure(
+                        SslContextBuilder.forServer(entity.privateKey(), entity.certificate()))
+                    .trustManager(pki.caCertificate())
+                    .clientAuth(ClientAuth.REQUIRE)
+                    .build());
+    RegionItemsRpc.bind(sql, repository).forEach(builder::addService);
+    var server = builder.build().start();
+    try {
+      for (var alias : new String[] {"other", "logic", "session"}) {
+        var identity = pki.identity(alias);
+        var channel =
+            NettyChannelBuilder.forAddress("localhost", server.getPort())
+                .sslContext(
+                    GrpcSslContexts.forClient()
+                        .trustManager(pki.caCertificate())
+                        .keyManager(identity.privateKey(), identity.certificate())
+                        .build())
+                .build();
+        try {
+          var stub =
+              RegionItemsServiceGrpc.newBlockingStub(channel)
+                  .withDeadlineAfter(10, TimeUnit.SECONDS);
+          if ("session".equals(alias)) {
+            stub.applyItemBatch(apply);
+            stub.settleRegion(settle);
+          } else {
+            refused(() -> stub.applyItemBatch(apply), Status.Code.PERMISSION_DENIED);
+            refused(() -> stub.settleRegion(settle), Status.Code.PERMISSION_DENIED);
+          }
+          if ("logic".equals(alias)) {
+            stub.readItemFacts(facts);
+            refused(() -> stub.readCarried(carried), Status.Code.INVALID_ARGUMENT);
+          } else {
+            refused(() -> stub.readItemFacts(facts), Status.Code.PERMISSION_DENIED);
+            refused(() -> stub.readCarried(carried), Status.Code.PERMISSION_DENIED);
+          }
+        } finally {
+          channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+      }
+      verifyNoInteractions(sql);
+    } finally {
+      server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+    }
+  }
+
+  private static void refused(Runnable call, Status.Code expected) {
+    assertThatThrownBy(call::run)
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure -> assertThat(failure.getStatus().getCode()).isEqualTo(expected));
+  }
+}

@@ -1,0 +1,272 @@
+package net.firedevops.firemud.entitymanagement.items;
+
+import static net.firedevops.firemud.entitymanagement.items.ItemHolder.carried;
+import static net.firedevops.firemud.entitymanagement.items.ItemHolder.ground;
+import static net.firedevops.firemud.entitymanagement.items.ItemHolder.inside;
+
+import io.grpc.Status;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import net.firedevops.firemud.common.command.ItemBatchContract;
+import net.firedevops.firemud.common.command.MoveBatchContract;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatch;
+import net.firedevops.firemud.entitymanagement.v1.ItemBatchAnswers;
+import net.firedevops.firemud.entitymanagement.v1.ItemFact;
+import net.firedevops.firemud.entitymanagement.v1.ItemFacts;
+import net.firedevops.firemud.entitymanagement.v1.ItemKind;
+import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadItemFactsResponse;
+import net.firedevops.firemud.entitymanagement.v1.SealedItem;
+import net.firedevops.firemud.gamesession.v1.PickedMove;
+import net.firedevops.firemud.gamesession.v1.PlayerAction.Kind;
+import org.jooq.DSLContext;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.JsonNodeFactory;
+
+/** Bounded holder lookups. SQL statement count is independent of the number of commands. */
+final class ItemStore {
+  private static final String HOLDERS =
+      """
+      SELECT h.n, f.*
+      FROM jsonb_to_recordset(?::jsonb) h(n integer,tenant uuid,ns uuid,actor uuid,world uuid,room bigint,container uuid)
+      CROSS JOIN LATERAL (
+      """
+          + ItemReads.DETAILS
+          + "("
+          + ItemReads.CARRIED
+          + ") UNION ALL ("
+          + ItemReads.GROUND
+          + ") UNION ALL ("
+          + ItemReads.CONTENTS
+          + ")"
+          + ItemReads.KIND
+          + ") f ORDER BY h.n, f.item_id";
+  private final DSLContext dsl;
+  private final int carryLimit;
+  private final int groundLimit;
+
+  ItemStore(DSLContext dsl, int carryLimit, int groundLimit) {
+    if (carryLimit < 1 || carryLimit > 200 || groundLimit < 1 || groundLimit > 200)
+      throw new IllegalArgumentException("Invalid item capacity");
+    this.dsl = dsl;
+    this.carryLimit = carryLimit;
+    this.groundLimit = groundLimit;
+  }
+
+  ReadItemFactsResponse facts(ReadItemFactsRequest request) {
+    var turn = request.getTurn();
+    var owner = turn.getOwner();
+    var moves = request.getMovesList();
+    if (!request.getUnknownFields().asMap().isEmpty()
+        || !turn.getUnknownFields().asMap().isEmpty()
+        || !MoveBatchContract.validOwner(owner)
+        || !turn.hasTickId()
+        || turn.getTickId() < 0
+        || moves.isEmpty()) throw new IllegalArgumentException("Invalid item turn");
+    var actors = new HashSet<String>();
+    var commands = new HashSet<String>();
+    for (var move : moves) {
+      if (!ItemBatchContract.validPick(owner, move)
+          || !actors.add(move.getPlayer().getCharacterId())
+          || !commands.add(move.getCommandId()))
+        throw new IllegalArgumentException("Invalid item pick");
+    }
+    var region = owner.getRegion();
+    if (dsl.fetchOptional(
+            """
+            SELECT 1 FROM entity_item_region WHERE tenant_id=? AND game_instance_id=? AND region_id=?
+              AND region_epoch=? AND executor_fence=? AND owner_count=? AND last_batch_tick<?
+            """,
+            UUID.fromString(region.getTenantId()),
+            UUID.fromString(region.getGameInstanceId()),
+            UUID.fromString(region.getRegionId()),
+            owner.getRegionEpoch(),
+            owner.getExecutorFence(),
+            owner.getOwnerCount(),
+            turn.getTickId())
+        .isEmpty()) throw Status.FAILED_PRECONDITION.asRuntimeException();
+    var version = version(moves, false);
+    var roots = load(region.getTenantId(), roots(moves), version);
+    var containers = new LinkedHashSet<ItemHolder>();
+    for (var move : moves) {
+      if (move.getAction().getKind() == Kind.TAKE) {
+        for (var key : List.of(carried(move), ground(move))) {
+          for (var item : roots.get(key).values()) {
+            if (item.getKind().getHolds() > 0) containers.add(inside(item.getItemId()));
+          }
+        }
+      }
+    }
+    var contents = load(region.getTenantId(), containers, version);
+    var response = ReadItemFactsResponse.newBuilder().setTurn(turn);
+    for (var move : moves) {
+      var facts = ItemFacts.newBuilder().setCommandId(move.getCommandId());
+      for (var key : List.of(carried(move), ground(move))) {
+        for (var item : roots.get(key).values()) {
+          facts.addItems(item);
+          if (move.getAction().getKind() == Kind.TAKE && item.getKind().getHolds() > 0)
+            facts.addAllItems(contents.get(inside(item.getItemId())).values());
+        }
+      }
+      response.addFacts(facts);
+    }
+    return response.build();
+  }
+
+  private static Set<ItemHolder> roots(List<PickedMove> moves) {
+    var keys = new LinkedHashSet<ItemHolder>();
+    for (var move : moves) {
+      keys.add(carried(move));
+      keys.add(ground(move));
+    }
+    return keys;
+  }
+
+  /** Even an empty inventory needs exclusion. Lock in a single order across regions. */
+  private void lock(String tenant, Set<ItemHolder> keys) {
+    var names = JsonNodeFactory.instance.arrayNode();
+    for (var key : keys)
+      names.add("entity-item/" + tenant + "/" + key.type() + "/" + key.scope() + "/" + key.id());
+    dsl.fetch(
+        """
+        SELECT pg_advisory_xact_lock(k) FROM (
+          SELECT DISTINCT hashtextextended(value,0) AS k FROM jsonb_array_elements_text(?::jsonb)
+          ORDER BY k
+        ) ordered
+        """,
+        names.toString());
+  }
+
+  private String version(List<PickedMove> moves, boolean write) {
+    var players = JsonNodeFactory.instance.arrayNode();
+    for (var move : moves) ItemReads.player(players.addObject(), move.getPlayer());
+    var rows =
+        dsl.fetch(
+            "SELECT a.canonical_version_uuid "
+                + (write ? ItemReads.LOCK_PLAYERS : ItemReads.PLAYERS),
+            players.toString());
+    if (rows.size() != moves.size()) throw Status.FAILED_PRECONDITION.asRuntimeException();
+    var version = rows.getFirst().get(0, String.class);
+    for (var row : rows) {
+      if (!version.equals(row.get(0, String.class)))
+        throw Status.FAILED_PRECONDITION.asRuntimeException();
+    }
+    return version;
+  }
+
+  private Map<ItemHolder, Map<String, ItemFact>> load(
+      String tenant, Set<ItemHolder> holders, String version) {
+    var keys = List.copyOf(holders);
+    var request = JsonNodeFactory.instance.arrayNode();
+    var result = new HashMap<ItemHolder, Map<String, ItemFact>>();
+    for (var key : keys) {
+      int n = request.size();
+      key.put(request.addObject().put("n", n).put("tenant", tenant));
+      result.put(key, new LinkedHashMap<>());
+    }
+    if (!keys.isEmpty()) {
+      for (var row : dsl.fetch(HOLDERS, request.toString())) {
+        var key = keys.get(row.get("n", Integer.class));
+        var item = ItemReads.fact(row, key.type());
+        var current = result.get(key);
+        if (!version.equals(item.getKind().getGameVersionId())
+            || current.size() >= 200
+            || current.put(item.getItemId(), item) != null)
+          throw Status.FAILED_PRECONDITION.asRuntimeException();
+      }
+    }
+    return result;
+  }
+
+  ItemBatchAnswers apply(ItemBatch batch) {
+    var tenant = batch.getTurn().getOwner().getRegion().getTenantId();
+    var moves = batch.getMembersList().stream().map(SealedItem::getMove).toList();
+    var keys = roots(moves);
+    var awards = new HashSet<String>();
+    for (var member : batch.getMembersList()) {
+      var plan = member.getMutation();
+      if (!plan.getContainerId().isEmpty()) keys.add(inside(plan.getContainerId()));
+      if (member.getMove().getAction().getKind() == Kind.CREATE) awards.add(plan.getKindId());
+    }
+    lock(tenant, keys);
+    var version = version(moves, true);
+    var items = load(tenant, keys, version);
+    var changes =
+        new ItemChanges(items, kinds(dsl, tenant, version, awards), carryLimit, groundLimit);
+    var result = changes.apply(batch);
+    changes.persist(this, batch);
+    return result;
+  }
+
+  static Map<String, ItemKind> kinds(
+      DSLContext dsl, String tenant, String version, Set<String> ids) {
+    var result = new HashMap<String, ItemKind>();
+    if (ids.isEmpty()) return result;
+    var kinds = JsonNodeFactory.instance.arrayNode();
+    ids.forEach(kinds::add);
+    for (var row :
+        dsl.fetch(
+            """
+            SELECT k.*,k.worn_where AS slot FROM jsonb_array_elements_text(?::jsonb) id
+            CROSS JOIN LATERAL (SELECT * FROM entity_item_kind
+              WHERE tenant_id=? AND kind_id=id.value::uuid AND game_version_id=? LIMIT 1) k
+            """,
+            kinds.toString(),
+            UUID.fromString(tenant),
+            UUID.fromString(version))) {
+      var kind = ItemReads.kind(row);
+      result.put(kind.getKindId(), kind);
+    }
+    return result;
+  }
+
+  void save(ItemBatch batch, ArrayNode deleted, ArrayNode writes, ArrayNode audit) {
+    var turn = batch.getTurn();
+    var region = turn.getOwner().getRegion();
+    var tenant = UUID.fromString(region.getTenantId());
+    int removed =
+        dsl.execute(
+            """
+            DELETE FROM entity_item WHERE tenant_id=? AND item_id=ANY(
+                ARRAY(SELECT value::uuid FROM jsonb_array_elements_text(?::jsonb)))
+            """,
+            tenant,
+            deleted.toString());
+    int changed =
+        dsl.execute(
+            """
+            INSERT INTO entity_item (tenant_id,item_id,kind_id,stacks,quantity,version,
+              namespace_id,character_id,game_instance_id,room_instance_id,container_id,worn_where)
+            SELECT ?,id,kind,stacks,qty,version,ns,actor,world,room,container,slot
+            FROM jsonb_to_recordset(?::jsonb) AS w(id uuid,kind uuid,stacks boolean,qty int,version bigint,
+              ns uuid,actor uuid,world uuid,room bigint,container uuid,slot text)
+            ON CONFLICT (tenant_id,item_id) DO UPDATE SET quantity=excluded.quantity,version=excluded.version,
+              namespace_id=excluded.namespace_id,character_id=excluded.character_id,
+              game_instance_id=excluded.game_instance_id,room_instance_id=excluded.room_instance_id,
+              container_id=excluded.container_id,worn_where=excluded.worn_where
+            WHERE entity_item.version<excluded.version AND entity_item.kind_id=excluded.kind_id
+            """,
+            tenant,
+            writes.toString());
+    int recorded =
+        dsl.execute(
+            """
+            INSERT INTO entity_item_change (tenant_id,game_instance_id,effect_id,character_id,
+                room_instance_id,action,kind_id,item_id,container_id,quantity)
+            SELECT ?,?,effect,actor,room,action,kind,item,container,quantity
+            FROM jsonb_to_recordset(?::jsonb) AS a(effect uuid,actor uuid,room bigint,action text,
+               kind uuid,item uuid,container uuid,quantity int)
+            """,
+            tenant,
+            UUID.fromString(region.getGameInstanceId()),
+            audit.toString());
+    if (removed != deleted.size() || changed != writes.size() || recorded != audit.size())
+      throw new IllegalStateException("Incomplete item change");
+  }
+}
