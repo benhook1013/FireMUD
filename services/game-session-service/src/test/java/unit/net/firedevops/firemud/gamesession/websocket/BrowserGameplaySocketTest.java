@@ -142,7 +142,8 @@ class BrowserGameplaySocketTest {
 
     assertThat(player.connection.selectedScope).isSameAs(player.scope);
     assertThat(player.connection.joinedOrdinary.scope()).isSameAs(player.scope);
-    verify(player.lobbies).join(any(), any(), eq(player.connection));
+    var selected = player.scope.recordId();
+    verify(player.lobbies).join(any(), any(), eq(player.connection), eq(selected));
   }
 
   @Test
@@ -152,7 +153,7 @@ class BrowserGameplaySocketTest {
 
     assertThat(player.type("PLAY world").errorCode()).isEqualTo("CONNECT_SCOPE_MISMATCH");
     assertThat(player.connection.selectedScope).isNull();
-    verify(player.lobbies, never()).join(any(), any(), any());
+    verify(player.lobbies, never()).join(any(), any(), any(), any());
 
     player.connection.menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
     assertThat(player.type("REALMS world").errorCode()).isEqualTo("CONNECT_SCOPE_MISMATCH");
@@ -231,8 +232,16 @@ class BrowserGameplaySocketTest {
       when(scope.recordId()).thenReturn(record);
       when(selections.browse())
           .thenReturn(Optional.of(mock(DirectTextWorldSelectionService.SelectionSnapshot.class)));
-      when(lobbies.realms(any(), any(), eq(connection), any(), eq("world"))).thenReturn(scope);
-      when(lobbies.join(any(), any(), eq(connection)))
+      when(connection.permits(any())).thenCallRealMethod();
+      when(lobbies.realms(any(), any(), eq(connection), any(), eq("world")))
+          .thenAnswer(invocation -> {
+            // As the owner does, before anything is issued or retained.
+            if (!connection.permits(target)) {
+              throw new DirectTextAuthenticatedLobbyOwner.TargetNotPermittedException();
+            }
+            return scope;
+          });
+      when(lobbies.join(any(), any(), eq(connection), eq(record)))
           .thenReturn(
               new DirectTextAuthenticatedLobbyOwner.Observation(
                   record,

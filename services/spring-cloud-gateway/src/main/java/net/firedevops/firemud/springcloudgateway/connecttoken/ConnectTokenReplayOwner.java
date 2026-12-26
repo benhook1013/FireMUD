@@ -263,6 +263,14 @@ public final class ConnectTokenReplayOwner {
       connection = connections.open();
       var redis = new Pinned(connection);
       settleOwedQuarantine(redis);
+      if (redis.overCapacity) {
+        // Close the shared record too, so the next free kilobyte does not reopen admission.
+        var current = redis.readiness();
+        if (current.isPresent() && current.get().state() == State.OPEN) {
+          redis.quarantine(current.map(Readiness::replayAdmissionFence), "redis_capacity");
+        }
+        throw new ReplayUnavailableException("redis_capacity");
+      }
       return redis;
     } catch (RuntimeException failure) {
       if (connection != null) connection.close();
@@ -276,6 +284,7 @@ public final class ConnectTokenReplayOwner {
     private final StatefulRedisConnection<String, String> connection;
     private final RedisCommands<String, String> commands;
     private final String runId;
+    private final boolean overCapacity;
 
     private Pinned(StatefulRedisConnection<String, String> connection) {
       this.connection = connection;
@@ -288,7 +297,11 @@ public final class ConnectTokenReplayOwner {
       if (!GatewayConnectTokenReplayContract.PRINCIPAL.equals(commands.aclWhoami())) {
         throw new ReplayUnavailableException("redis_principal");
       }
-      runId = requireSupported(commands.info());
+      Map<String, String> info = parse(commands.info());
+      runId = requireSupported(info);
+      long maximum = number(info.get("maxmemory"));
+      // Early, while marker writes still succeed.
+      overCapacity = maximum > 0L && number(info.get("used_memory")) > maximum / 10L * 9L;
     }
 
     long run(RedisScriptDescriptor script, List<String> keys, String... arguments) {
@@ -377,18 +390,20 @@ public final class ConnectTokenReplayOwner {
     }
   }
 
-  /** Refuses a Redis that could drop or evict a marker, and returns its process identity. */
-  private static String requireSupported(String info) {
+  private static Map<String, String> parse(String info) {
     Map<String, String> values = new HashMap<>();
     for (String line : String.valueOf(info).split("\r?\n")) {
       int separator = line.indexOf(':');
       if (separator > 0) values.put(line.substring(0, separator), line.substring(separator + 1));
     }
+    return values;
+  }
+
+  /** Refuses a Redis that could drop or evict a marker, and returns its process identity. */
+  private static String requireSupported(Map<String, String> values) {
     String[] version = values.getOrDefault("redis_version", "0").split("\\.");
     int major = integer(version[0]);
     int minor = version.length > 1 ? integer(version[1]) : 0;
-    long maximum = number(values.get("maxmemory"));
-    long used = number(values.get("used_memory"));
     if (major < 7
         || (major == 7 && minor < 2)
         || !"1".equals(values.get("aof_enabled"))
@@ -396,10 +411,6 @@ public final class ConnectTokenReplayOwner {
         || !"noeviction".equals(values.get("maxmemory_policy"))
         || !"master".equals(values.get("role"))) {
       throw new ReplayUnavailableException("redis_unsupported");
-    }
-    // Refuse early, while marker writes still succeed.
-    if (maximum > 0L && used > maximum / 10L * 9L) {
-      throw new ReplayUnavailableException("redis_capacity");
     }
     return values.getOrDefault("run_id", "");
   }

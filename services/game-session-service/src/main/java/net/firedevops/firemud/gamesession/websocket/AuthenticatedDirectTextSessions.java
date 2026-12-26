@@ -24,12 +24,14 @@ import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnv
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
+import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.ConnectedAdmissions;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
+import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextService;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCredentialPresentation;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyCustody;
@@ -475,6 +477,14 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle, Co
       return ingress.loginTransport()
               == GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_TRUSTED_TCP_PROXY
           || connectContext().isPresent();
+    }
+
+    /** A browser socket reaches only the realm its connect token was issued for. */
+    @Override
+    public boolean permits(CanonicalPlayableTarget target) {
+      return connectContext()
+          .map(context -> FirstPartyConnectContextService.matches(context, target))
+          .orElse(true);
     }
 
     /** What a browser socket's connect token was issued for; empty on every other transport. */

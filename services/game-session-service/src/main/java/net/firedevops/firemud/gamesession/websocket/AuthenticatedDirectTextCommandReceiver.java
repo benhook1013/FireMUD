@@ -33,11 +33,9 @@ import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAcco
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayCommandOwner;
-import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextService;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.InstalledFixtureActorPlacement;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
-import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -261,7 +259,6 @@ public final class AuthenticatedDirectTextCommandReceiver {
                   required(lobbies)
                       .realms(
                           original, result, connection, connection.menu, request.worldSelector());
-              if (!permitsTarget(connection, replacement)) return scopeMismatch();
               connection.joinedFixture = null;
               connection.admittedFixture = null;
               connection.joinedOrdinary = null;
@@ -370,6 +367,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
       return failure("LOGOUT_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
     } catch (AuthenticatedDirectTextSessions.LoginRequiredException missingLogin) {
       return failure("LOGIN_REQUIRED", "Use LOGIN <email> <password> before REALMS or JOIN");
+    } catch (DirectTextAuthenticatedLobbyOwner.TargetNotPermittedException otherRealm) {
+      return scopeMismatch();
     } catch (ExpiredWorldSelectionException expiredSelection) {
       return failure(
           "INVALID_ARGUMENT", "World menu expired. Run WORLDS and choose a listed selector again.");
@@ -535,7 +534,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
     connection.joinedFixture = null;
     connection.admittedFixture = null;
     connection.joinedOrdinary = null;
-    var observation = required(lobbies).join(original, result, connection);
+    var observation =
+        required(lobbies).join(original, result, connection, connection.selectedScope.recordId());
     if (observation.status()
             != DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING
         || observation.currentReply().isEmpty()) throw new IllegalStateException();
@@ -586,21 +586,10 @@ public final class AuthenticatedDirectTextCommandReceiver {
       connection.menu = required(selections).browse().orElseThrow();
       var selected =
           required(lobbies).realms(original, result, connection, connection.menu, worldSelector);
-      if (!permitsTarget(connection, selected)) return Optional.of(scopeMismatch());
       connection.selectedScope = selected;
       joinSelected(connection, owner, original, result);
       return Optional.empty();
     });
-  }
-
-  /** A browser socket reaches only the realm its connect token was issued for. */
-  private static boolean permitsTarget(
-      AuthenticatedDirectTextSessions.Connection connection,
-      DirectTextAuthenticatedLobbyScope selected) {
-    return connection
-        .connectContext()
-        .map(context -> FirstPartyConnectContextService.matches(context, selected.publicTarget()))
-        .orElse(true);
   }
 
   private static TextCommandInterpretationResult scopeMismatch() {
