@@ -93,7 +93,7 @@ def main(argv=None):
             characters=("Ash", "Bryn"), accept_creator_terms=True, new_launch=False, release=None), out=clock)
         try:
             tool.install()
-        except Exception as failure:
+        except Exception as failure:  # noqa: BLE001 -- every failure is reported by its class
             clock(f"Smoke failed: {failure if isinstance(failure, (RuntimeError, ValueError)) else type(failure).__name__}")
             if tool.cluster is not None:
                 report_failure(tool.cluster, clock)
