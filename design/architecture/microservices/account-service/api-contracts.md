@@ -373,7 +373,7 @@ For an already COMMITTED Game Session replay, `ConfirmOriginalNewGameplayAdmissi
 
 ### Current lineage of a confirmed original admission
 
-`ReadActiveOriginalNewGameplayLineage` tells Game Session whether one confirmed original lineage is ACTIVE now. Game Session asks before every ordinary live use of an admission, because its own retained session and binding state cannot show an Account revocation. Success reflects Account state at the time of the read. It confirms, renews, repairs and admits nothing, and it must not be cached.
+`ReadActiveOriginalNewGameplayLineage` tells Game Session whether one confirmed original lineage is ACTIVE now. Game Session asks when a player enters the game and when it rechecks admitted players in the background, because its own retained session and binding state cannot show an Account revocation. It does not ask on routine commands: [post-admission checks](../../system-architecture-authentication.md#in-band-play-admission-boundary) use the admitted binding, and pushed revocations and the bounded recheck decide whether it stays usable. Success reflects Account state at the time of the read. It confirms, renews, repairs and admits nothing.
 
 The caller is the exact same-namespace Game Session workload certificate, which must also be the workload that obtained the lineage. The request carries no LOGIN JWT, because the initial LOGIN may expire before the admitted session does. It carries only the lineage UUID, original lease UUID, fence and evidence digest, token digest, token generation and issuance fence. These select and are compared with Account's own confirmed issuance row; they are not authority.
 
@@ -385,7 +385,7 @@ Account answers ACTIVE only when all of the following hold:
 - the durable token-identity fence is ACTIVE
 - Coordination Redis holds the exact ACTIVE registry record
 
-A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds and refuses the live use on any failure; each of Account's SQL statements for the read stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
+A definite mismatch, revocation, supersession or expiry returns `FAILED_PRECONDITION`. Unreadable or contradictory owner state, including a missing registry record, returns `UNAVAILABLE`. Game Session waits at most two seconds, and any failure refuses the entry or fails the recheck; each of Account's SQL statements for the read stops waiting within the same limit. Because the billing cutoff is part of the compared tuple, a tenant billing change also ends the lineage. The read does not re-observe the paid-hosting provider.
 
 ### Authority change notices
 

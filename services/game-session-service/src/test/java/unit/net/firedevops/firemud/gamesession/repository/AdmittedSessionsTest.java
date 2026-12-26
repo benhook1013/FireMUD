@@ -31,7 +31,7 @@ import net.firedevops.firemud.gamesession.repository.AdmittedSessions.Ended;
 import net.firedevops.firemud.gamesession.repository.AdmittedSessions.Served;
 import org.junit.jupiter.api.Test;
 
-class AdmittedSessionsTest {
+final class AdmittedSessionsTest {
   private static final Instant NOW = Instant.parse("2026-12-26T00:00:00Z");
   private static final long CONTINUITY = NOW.plus(Duration.ofHours(1)).toEpochMilli();
 

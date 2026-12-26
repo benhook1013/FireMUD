@@ -395,6 +395,16 @@ Packet 2 historical-alias rule: `MS-AA-TOKEN-REVOCATION` is a superseded service
 
 - [x] `REDIS-07` — `accepted` on 2026-12-06; the human product and architecture owner approved Redis `TIME` only to refuse late writes before any mutation, with no authorization to change what is written or to activate a feature; [ADR 0187](../../architecture/decisions/adr-0187-redis-time-for-late-write-refusal-only.md)
 
+### Post-Archive Revisions Of Existing Decisions
+
+On 2026-12-26 the human product and architecture owner chose "Approve all five" on a decision card in the project (`cmsg_01DK8C8kdN5bSS6hoTTbxeHXEHFprqgCSUR9khfw9Fcyb2`). The card named these nine records. The review dates and dispositions of the original decisions stay as recorded above; each record states the change in its section "Revision of 26 December 2026".
+
+- Waiting commands live only in PostgreSQL: [ADR 0009](../../architecture/decisions/adr-0009-coordination-redis-ownership-boundary.md), [ADR 0052](../../architecture/decisions/adr-0052-redis-liveness-lease-with-durable-executor-fence.md), [ADR 0058](../../architecture/decisions/adr-0058-class-specific-redis-loss-outcomes.md), [ADR 0065](../../architecture/decisions/adr-0065-deterministic-fair-entity-tick-scheduling.md) and [ADR 0071](../../architecture/decisions/adr-0071-durable-tick-commit-before-fenced-coordination-cleanup.md).
+- Game Session sends moves to World and owns the time limit, while Game Logic still decides each move: [ADR 0056](../../architecture/decisions/adr-0056-one-hot-path-fan-out-owner.md).
+- A ban or logout notice makes Game Session check with Account at once, and the 60-second limit stays: [ADR 0022](../../architecture/decisions/adr-0022-account-authority-and-gameplay-session-ownership.md), [ADR 0030](../../architecture/decisions/adr-0030-risk-based-active-session-revocation.md) and [ADR 0037](../../architecture/decisions/adr-0037-fail-closed-token-authority-outages-with-bounded-active-gameplay.md).
+
+The same answer approved two game choices that change no decision record: four ticks a second to start, and a `LOOK` that does not use the player's turn.
+
 ### Allocation Notes
 
 - `EDGE-06` and `MS-GW-DYNAMIC-ROUTES` describe the same dynamic-route boundary but remain separate authoritative keys and must be reviewed together.

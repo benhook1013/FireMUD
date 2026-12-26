@@ -105,6 +105,7 @@ class OrdinaryFirstWalkAccountConfigurationTest {
               && System.nanoTime() < deadline) {
             Thread.sleep(100);
           }
+          assertThat(Objects.requireNonNull(health.health()).getStatus()).isEqualTo(Status.UP);
           assertThat(listening()).containsExactlyInAnyOrder(boxed());
 
           active.set(false);
