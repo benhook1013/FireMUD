@@ -23,9 +23,9 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
+import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
-import net.firedevops.firemud.common.authoring.WorldHelpTopics;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.springframework.stereotype.Repository;
@@ -58,22 +58,29 @@ public class DraftCommitCoordinatorRepository {
 
   public void stageTopics(DraftCommitBinding binding, byte[] canonical) {
     var world = binding.world().orElseThrow();
-    if (world.topicsBytes()!=canonical.length || !WorldHelpTopics.fromStored(canonical).digest().equals(world.topicsDigest()))
+    if (world.topicsBytes() != canonical.length
+        || !WorldHelpTopics.fromStored(canonical).digest().equals(world.topicsDigest()))
       throw new IllegalArgumentException("HELP part differs from reviewed digest");
-    dsl.execute("INSERT INTO game_design_help_part(digest,content) VALUES (?,?) ON CONFLICT DO NOTHING",
-        world.topicsDigest(),canonical);
+    dsl.execute(
+        "INSERT INTO game_design_help_part(digest,content) VALUES (?,?) ON CONFLICT DO NOTHING",
+        world.topicsDigest(),
+        canonical);
     readTopics(binding);
   }
 
   public WorldHelpTopics readTopics(DraftCommitBinding binding) {
     if (binding.world().isEmpty()) return WorldHelpTopics.empty();
     var world = binding.world().orElseThrow();
-    byte[] bytes = dsl.fetchSingle("SELECT content FROM game_design_help_part WHERE digest=?",world.topicsDigest()).get(0,byte[].class);
+    byte[] bytes =
+        dsl.fetchSingle(
+                "SELECT content FROM game_design_help_part WHERE digest=?", world.topicsDigest())
+            .get(0, byte[].class);
     var result = WorldHelpTopics.fromStored(bytes);
-    if (!result.digest().equals(world.topicsDigest()) || bytes.length!=world.topicsBytes())
+    if (!result.digest().equals(world.topicsDigest()) || bytes.length != world.topicsBytes())
       throw new IllegalStateException("HELP part differs from reviewed digest");
     return result;
   }
+
   private final GameDesignDraftTerminalOutcomeRepository terminalOutcomes;
 
   @SuppressFBWarnings(

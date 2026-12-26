@@ -10,6 +10,7 @@ import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
 import net.firedevops.firemud.common.authoring.DraftBaseReference;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 import net.firedevops.firemud.common.testing.DevInitialDraftReceiptFixture;
 import net.firedevops.firemud.common.testing.WorldContentFixture;
 import net.firedevops.firemud.gamedesign.publication.TemplateConfigSource;
@@ -17,7 +18,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import tools.jackson.databind.ObjectMapper;
-import net.firedevops.firemud.common.authoring.WorldManifest;
 
 class DevReviewedDraftProposalTest {
   @Test
@@ -69,18 +69,21 @@ class DevReviewedDraftProposalTest {
   void aFullWorldTravelsOnlyByPartAndTheHeaderBindsThemAll() {
     var initial = DevInitialDraftReceiptFixture.create();
     var content = WorldContentFixture.regional(2000);
-    var request = new ProposalRequest(UUID.randomUUID(),initial,content);
-    var proposal = DevReviewedDraftProposal.build(request,base(initial));
-    assertThat(proposal.canonicalJson()).doesNotContain("Meadows","r-1999");
+    var request = new ProposalRequest(UUID.randomUUID(), initial, content);
+    var proposal = DevReviewedDraftProposal.build(request, base(initial));
+    assertThat(proposal.canonicalJson()).doesNotContain("Meadows", "r-1999");
     assertThat(proposal.affectedUnits(Owner.WORLD_MANAGEMENT)).hasSize(6);
-    var response = DevReviewedDraftGrpcCodec.toResponse(request,proposal);
-    assertThat(DevReviewedDraftGrpcCodec.fromResponse(request,response)).isEqualTo(proposal);
-    WorldManifest.split(content,(part,bytes) -> {
-      var wire = DevReviewedDraftGrpcCodec.stage(proposal,part.digest(),bytes);
-      assertThat(wire.getSerializedSize()).isLessThanOrEqualTo(DevReviewedDraftGrpcCodec.MAX_PART_WIRE_BYTES);
-      assertThat(DevReviewedDraftGrpcCodec.stagedBinding(wire)).isEqualTo(proposal);
-    });
-    System.out.printf("WORLD_HEADER reviewed=%d%n",proposal.canonicalBytes().length);
+    var response = DevReviewedDraftGrpcCodec.toResponse(request, proposal);
+    assertThat(DevReviewedDraftGrpcCodec.fromResponse(request, response)).isEqualTo(proposal);
+    WorldManifest.split(
+        content,
+        (part, bytes) -> {
+          var wire = DevReviewedDraftGrpcCodec.stage(proposal, part.digest(), bytes);
+          assertThat(wire.getSerializedSize())
+              .isLessThanOrEqualTo(DevReviewedDraftGrpcCodec.MAX_PART_WIRE_BYTES);
+          assertThat(DevReviewedDraftGrpcCodec.stagedBinding(wire)).isEqualTo(proposal);
+        });
+    System.out.printf("WORLD_HEADER reviewed=%d%n", proposal.canonicalBytes().length);
   }
 
   /** The header still fits independently of the room text. */

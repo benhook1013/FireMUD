@@ -65,6 +65,8 @@ import net.firedevops.firemud.common.account.startsession.GrpcAccountInitialAdmi
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionSettlementClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionWorldParticipationSettlementClient;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.common.authoring.WorldContent;
@@ -128,15 +130,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.json.JsonMapper;
-import net.firedevops.firemud.common.authoring.DevOperatorAction;
-import net.firedevops.firemud.common.authoring.DraftCommitBinding;
-import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The ordinary launch owner over the real Game Session, World and Account owners, their SQL and
@@ -498,39 +498,49 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
    *       completed tenant creation and initial Draft, which are fixtures.
    * </ul>
    *
-   * <p>The world is as large as a content file may make it, and a record that repeated it would
-   * be too large to send.
+   * <p>The world is as large as a content file may make it, and a record that repeated it would be
+   * too large to send.
    *
    * <p>The character is ordered through Account's real operator listener: the creator signs in, and
    * a separate account that has joined receives it.
    */
   @ParameterizedTest
-  @ValueSource(ints={100,500,2000})
+  @ValueSource(ints = {100, 500, 2000})
   void aCharacterWalksToTheNextRoomAndIsStillThereAfterARestart(int rooms) throws Exception {
     var content = WorldContentFixture.regional(rooms);
     try (var launch =
         new Composition(
-            temporary,
-            new LossyChannels(),
-            Duration.ofMinutes(5),
-            Optional.of(content))) {
+            temporary, new LossyChannels(), Duration.ofMinutes(5), Optional.of(content))) {
       var binding = launch.published.captured().request().plan().binding();
       assertThat(binding.world()).contains(content.manifest());
-      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part"))).isEqualTo(content.manifest().parts().size());
-      verifyRegionRead(launch.world,binding);
+      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part")))
+          .isEqualTo(content.manifest().parts().size());
+      verifyRegionRead(launch.world, binding);
       OrdinaryFirstWalkLaunchResult launched;
-      try (var sample = new WorldContentFixture.Sample("launch",content)) {
+      try (var sample = new WorldContentFixture.Sample("launch", content)) {
         launched = launch.owner().launch(launch.claim, launch.request);
       }
-      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("room_instance"))).isEqualTo(rooms);
-      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("room_instance_exit"))).isEqualTo(content.manifest().exits());
-      assertThat(launch.world.dsl().fetchSingle("""
-          SELECT count(*) FROM room_instance a JOIN room_instance_exit x ON x.from_room_instance_record_id=a.id
-          JOIN room_instance b ON x.to_room_instance_record_id=b.id
-          WHERE x.direction='EAST' AND a.zone_instance_id<>b.zone_instance_id AND
-          ((a.name=? AND b.name=? AND a.region_instance_id=b.region_instance_id)
-          OR (a.name=? AND b.name='Room 2' AND a.region_instance_id<>b.region_instance_id))
-          ""","Selected start","Selected destination","Selected destination").get(0,Integer.class)).isEqualTo(2);
+      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("room_instance")))
+          .isEqualTo(rooms);
+      assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("room_instance_exit")))
+          .isEqualTo(content.manifest().exits());
+      assertThat(
+              launch
+                  .world
+                  .dsl()
+                  .fetchSingle(
+                      """
+                      SELECT count(*) FROM room_instance a JOIN room_instance_exit x ON x.from_room_instance_record_id=a.id
+                      JOIN room_instance b ON x.to_room_instance_record_id=b.id
+                      WHERE x.direction='EAST' AND a.zone_instance_id<>b.zone_instance_id AND
+                      ((a.name=? AND b.name=? AND a.region_instance_id=b.region_instance_id)
+                      OR (a.name=? AND b.name='Room 2' AND a.region_instance_id<>b.region_instance_id))
+                      """,
+                      "Selected start",
+                      "Selected destination",
+                      "Selected destination")
+                  .get(0, Integer.class))
+          .isEqualTo(2);
       launch.assertCommitted(launched);
       launch.restartGameSession();
       launch.issuer.settleFirstWalkLaunch(launched);
@@ -553,7 +563,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           assertThat(player.type("LOOK")).contains(FIRST_ROOM, "EAST");
           assertThat(player.type("MOVE EAST")).startsWith("OK").contains("You move east.");
           assertThat(player.type("LOOK")).contains(SECOND_ROOM);
-          if (rooms==2000) assertThat(tablesAsLargeAsTheWorld()).containsExactly("world_draft_part");
+          if (rooms == 2000)
+            assertThat(tablesAsLargeAsTheWorld()).containsExactly("world_draft_part");
           assertThat(cluster.numericTickInstances()).isZero();
           cluster.restartGameSession();
         }
@@ -574,26 +585,37 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
   }
 
   /** Observe the actual SQL result sets, including any unwanted read before filtering. */
-  private static void verifyRegionRead(Database database,DraftCommitBinding binding) {
+  private static void verifyRegionRead(Database database, DraftCommitBinding binding) {
     var reads = new ArrayList<String>();
-    var listener = new org.jooq.ExecuteListener() {
-      private static final long serialVersionUID = 1L;
-      @Override public void recordEnd(org.jooq.ExecuteContext ctx) {
-        if (ctx.record()!=null && ctx.record().field("content")!=null)
-          reads.add(DevOperatorAction.sha256(ctx.record().get("content",byte[].class)));
-      }
-    };
+    var listener =
+        new org.jooq.ExecuteListener() {
+          private static final long serialVersionUID = 1L;
+
+          @Override
+          public void recordEnd(org.jooq.ExecuteContext ctx) {
+            if (ctx.record() != null && ctx.record().field("content") != null)
+              reads.add(DevOperatorAction.sha256(ctx.record().get("content", byte[].class)));
+          }
+        };
     var dsl = org.jooq.impl.DSL.using(database.dsl().configuration().deriveAppending(listener));
     var destinations = new ArrayList<String>();
-    new WorldDraftParts(dsl).readRegion(binding,"north",(ref,part) -> {
-      if (part.rooms().containsKey("r-1")) {
-        var destination = part.rooms().get("r-1").exits().get("east");
-        destinations.add(destination.region()+"/"+destination.room());
-      }
-    });
+    new WorldDraftParts(dsl)
+        .readRegion(
+            binding,
+            "north",
+            (ref, part) -> {
+              if (part.rooms().containsKey("r-1")) {
+                var destination = part.rooms().get("r-1").exits().get("east");
+                destinations.add(destination.region() + "/" + destination.room());
+              }
+            });
     assertThat(destinations).containsExactly("south/r-2");
-    assertThat(reads).containsExactlyElementsOf(binding.world().orElseThrow().parts().stream()
-        .filter(p -> p.region().equals("north")).map(p -> p.digest()).toList());
+    assertThat(reads)
+        .containsExactlyElementsOf(
+            binding.world().orElseThrow().parts().stream()
+                .filter(p -> p.region().equals("north"))
+                .map(p -> p.digest())
+                .toList());
   }
 
   /** Retain the original large-value check and independently bound the actual stored byte count. */
@@ -620,10 +642,14 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                   .createStatement()
                   .executeQuery(
                       "SELECT max(octet_length(%1$s::text)),max(octet_length(%1$s%2$s)) FROM %3$s"
-                          .formatted(columns.getString("value"), "bytea".equals(columns.getString("data_type"))?"":"::text", columns.getString("place")))) {
+                          .formatted(
+                              columns.getString("value"),
+                              "bytea".equals(columns.getString("data_type")) ? "" : "::text",
+                              columns.getString("place")))) {
             largest.next();
-            assertThat(largest.getLong(2)).as("%s.%s", columns.getString("place"),columns.getString("value"))
-                .isLessThanOrEqualTo(262144L+32768L);
+            assertThat(largest.getLong(2))
+                .as("%s.%s", columns.getString("place"), columns.getString("value"))
+                .isLessThanOrEqualTo(262144L + 32768L);
             if (largest.getLong(1) > 300_000) tables.add(columns.getString("table_name"));
           }
         }

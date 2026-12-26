@@ -55,10 +55,12 @@ class PlayableDevWorldInputTest {
           .allMatch(unit -> unit.expectedEpoch().equals("0"));
     }
     String hall = PlayableDevWorldInput.roomId(target, "hall").toString();
-    assertThat(content.manifest().parts()).singleElement().satisfies(part -> {
-      assertThat(part.zone()).isEqualTo("house");
-      assertThat(part.region()).isEqualTo("region");
-    });
+    assertThat(content.manifest().parts())
+        .singleElement()
+        .satisfies(part -> {
+          assertThat(part.zone()).isEqualTo("house");
+          assertThat(part.region()).isEqualTo("region");
+        });
 
     assertThat(mutations.stream().filter(WorldDesignMutationRevision::hasFreshGraphDeclaration))
         .hasSize(1);

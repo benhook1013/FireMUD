@@ -263,7 +263,8 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           .containsExactly(
               "1046", "1047", "1048", "1049", "1050", "1070", "1070.1", "1070.2", "1070.3",
               "1070.4", "1070.5", "1070.6", "1070.7", "1070.8", "1070.9", "1070.10", "1071", "1072",
-              "1073", "1074", "1075", "1076", "1077", "1078", "1079", "1080", "1081", "1082", "1083");
+              "1073", "1074", "1075", "1076", "1077", "1078", "1079", "1080", "1081", "1082",
+              "1083");
       f.owner().read(request());
       assertThat(f.jsonRows("region")).isEqualTo(regionBefore);
       assertThat(f.count("world_instance")).isZero();
@@ -474,7 +475,8 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           List.of(
               "1046", "1047", "1048", "1049", "1050", "1070", "1070.1", "1070.2", "1070.3",
               "1070.4", "1070.5", "1070.6", "1070.7", "1070.8", "1070.9", "1070.10", "1071", "1072",
-              "1073", "1074", "1075", "1076", "1077", "1078", "1079", "1080", "1081", "1082", "1083")) {
+              "1073", "1074", "1075", "1076", "1077", "1078", "1079", "1080", "1081", "1082",
+              "1083")) {
         for (String column : List.of("success", "script")) {
           Request read = request();
           var evidence = new Evidence(read, UUID.randomUUID(), catalog);

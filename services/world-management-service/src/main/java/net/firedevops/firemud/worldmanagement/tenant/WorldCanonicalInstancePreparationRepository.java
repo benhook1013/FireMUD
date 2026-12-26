@@ -1221,7 +1221,10 @@ public final class WorldCanonicalInstancePreparationRepository {
                     "publicationFence", freeze.publicationFence().toString(),
                     "publicationRequestDigest", freeze.requestDigest(),
                     "appliedCommitId", freeze.appliedCommitId(),
-                    "planDigest", topologySource.plan().binding().world().isPresent() ? topologySource.plan().binding().digest() : planDigest(topology.entries()),
+                    "planDigest",
+                        topologySource.plan().binding().world().isPresent()
+                            ? topologySource.plan().binding().digest()
+                            : planDigest(topology.entries()),
                     "regionCount", topology.count(WorldCanonicalAuthoredGraph.Family.REGION),
                     "zoneCount", topology.count(WorldCanonicalAuthoredGraph.Family.ZONE),
                     "roomCount", topology.count(WorldCanonicalAuthoredGraph.Family.ROOM),

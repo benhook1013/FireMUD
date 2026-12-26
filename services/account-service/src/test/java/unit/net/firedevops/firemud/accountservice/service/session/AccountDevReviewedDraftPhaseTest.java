@@ -65,7 +65,8 @@ class AccountDevReviewedDraftPhaseTest {
                   "region",
                   "AGGREGATE",
                   "region",
-                  "0")),content.manifest());
+                  "0")),
+          content.manifest());
   private final CommitRequest original = original();
 
   @Test

@@ -32,6 +32,7 @@ import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.gamedesign.v1.WorldDesignMutationRevision;
 import net.firedevops.firemud.test.TestContainerImages;
+import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDraftReviewedBaseStaging.StagedDelta;
 import net.firedevops.firemud.worldmanagement.tenant.WorldSelectedFullPublicationEvidenceFixture.AppliedGraph;
 import net.firedevops.firemud.worldmanagement.v1.RegionDesignMutation;
@@ -60,7 +61,6 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.ObjectMapper;
-import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
 
 /**
  * Actual current-frontier PostgreSQL component mutation and retained readback, all triggers
@@ -611,9 +611,7 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     var topology = new WorldDraftTopologyCommitRepository(dsl, fence, JSON);
     // The genuine checkpoint must refuse before any digest projection; no synthetic digest
     // or replacement graph can qualify a permission-unverified component update.
-    var digests =
-        org.mockito.Mockito.mock(
-            WorldDraftDesignDigestService.class);
+    var digests = org.mockito.Mockito.mock(WorldDraftDesignDigestService.class);
     var checkpoint =
         new WorldSelectedDraftPublicationCheckpointRepository(
             fence, applications, topology, digests);

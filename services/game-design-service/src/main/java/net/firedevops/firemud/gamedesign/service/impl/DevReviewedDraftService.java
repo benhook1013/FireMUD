@@ -4,6 +4,7 @@ import java.util.Objects;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.CommitRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.ProposalRequest;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.PublishRequest;
@@ -18,13 +19,12 @@ import net.firedevops.firemud.gamedesign.draft.GameDesignReviewedBaseRepository;
 import net.firedevops.firemud.gamedesign.draft.GameDesignWorldSourceCommitService;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
 import net.firedevops.firemud.gamedesign.publication.TemplateReferenceRepository;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartResponse;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
-import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
-import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
-import net.firedevops.firemud.worldmanagement.v1.StageWorldPartResponse;
 
 /**
  * Proposes, commits and publishes one playable-dev World from its content file. Game Design is the
@@ -71,16 +71,16 @@ final class DevReviewedDraftService {
     write.setTimeout(15);
   }
 
-  StageWorldPartResponse stage(
-      StageWorldPartRequest wire) {
+  StageWorldPartResponse stage(StageWorldPartRequest wire) {
     outsideSql();
     var binding = DevReviewedDraftGrpcCodec.stagedBinding(wire);
     if (binding.world().orElseThrow().topicsDigest().equals(wire.getDigest())) {
-      write.executeWithoutResult(ignored -> coordinator.stageTopics(binding,wire.getCanonicalPart().toByteArray()));
+      write.executeWithoutResult(
+          ignored -> coordinator.stageTopics(binding, wire.getCanonicalPart().toByteArray()));
     } else {
-      commits.stage(wire,binding);
+      commits.stage(wire, binding);
     }
-    return DevReviewedDraftGrpcCodec.receipt(binding,wire.getDigest());
+    return DevReviewedDraftGrpcCodec.receipt(binding, wire.getDigest());
   }
 
   /** Locks and reads the exact current Draft; retains nothing. */
@@ -104,7 +104,8 @@ final class DevReviewedDraftService {
       // A claimed proposal was checked when it was first retained; never re-resolve its base.
       if (reviewedBases.read(binding).isPresent()) return;
       var content =
-          binding.world()
+          binding
+              .world()
               .orElseThrow(() -> new IllegalArgumentException("Authored world content required"));
       var proposal = new ProposalRequest(request.operationId(), request.initial(), content);
       var base = currentBase(proposal);

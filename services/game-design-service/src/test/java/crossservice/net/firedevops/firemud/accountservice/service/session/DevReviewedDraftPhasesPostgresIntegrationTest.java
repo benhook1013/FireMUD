@@ -514,18 +514,20 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   }
 
   @ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(ints={100,500,2000})
+  @org.junit.jupiter.params.provider.ValueSource(ints = {100, 500, 2000})
   void aLargeRegionalWorldCommitsAndPublishesAcrossThePrivateListeners(int rooms) throws Exception {
     deliverSource();
     var content = WorldContentFixture.regional(rooms);
     var operation = UUID.randomUUID();
-    var reviewed = phase.prepare(initial,operation,content);
+    var reviewed = phase.prepare(initial, operation, content);
     assertThat(reviewed.world()).contains(content.manifest());
-    try (var sample = new WorldContentFixture.Sample("rpc-commit",content)) {
-      assertThat(phase.commit(creator,initial,operation,content,reviewed.digest()).outcome()).isEqualTo(Outcome.COMMITTED);
+    try (var sample = new WorldContentFixture.Sample("rpc-commit", content)) {
+      assertThat(phase.commit(creator, initial, operation, content, reviewed.digest()).outcome())
+          .isEqualTo(Outcome.COMMITTED);
     }
-    try (var sample = new WorldContentFixture.Sample("rpc-publish",content)) {
-      assertThat(phase.publish(creator,initial,operation,UUID.randomUUID()).outcome()).isEqualTo(PublishOutcome.PUBLISHED);
+    try (var sample = new WorldContentFixture.Sample("rpc-publish", content)) {
+      assertThat(phase.publish(creator, initial, operation, UUID.randomUUID()).outcome())
+          .isEqualTo(PublishOutcome.PUBLISHED);
     }
     assertPublished();
     assertThat(world.count("room")).isEqualTo(rooms);
@@ -538,16 +540,16 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     var content = WorldContentFixture.regional(100);
     var operation = UUID.randomUUID();
     var reviewed = phase.prepare(initial, operation, content);
-    int half = content.manifest().parts().size()/2;
-    losePart.set(1+half); // HELP goes to Game Design first.
-    assertThat(phase.commit(creator,initial,operation,content,reviewed.digest()).outcome())
+    int half = content.manifest().parts().size() / 2;
+    losePart.set(1 + half); // HELP goes to Game Design first.
+    assertThat(phase.commit(creator, initial, operation, content, reviewed.digest()).outcome())
         .isEqualTo(Outcome.UNRESOLVED);
     var held = retained(operation);
     assertThat(world.count("world_draft_part")).isEqualTo(half);
     assertThat(world.count("world_draft_graph_application")).isZero();
     assertThat(gameDesign.count("game_design_draft_commit")).isZero();
     assertThat(world.count("room")).isZero();
-    worldServer.shutdownNow().awaitTermination(10,TimeUnit.SECONDS);
+    worldServer.shutdownNow().awaitTermination(10, TimeUnit.SECONDS);
     worldServer = start(worldListener());
     var result = phase.commit(creator, initial, operation, content, reviewed.digest());
     for (int retry = 0; retry < 30 && result.outcome() == Outcome.UNRESOLVED; retry++) {
@@ -944,9 +946,10 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
           MethodDescriptor<Q, R> method, CallOptions options, Channel next) {
         var call = next.newCall(method, options);
         if ("StageWorldPart".equals(method.getBareMethodName())) {
-          if (losePart.get()<=0 || losePart.decrementAndGet()!=0) return call;
+          if (losePart.get() <= 0 || losePart.decrementAndGet() != 0) return call;
         } else {
-          if (!DevReviewedDraftPhaseServiceGrpc.SERVICE_NAME.equals(method.getServiceName())) return call;
+          if (!DevReviewedDraftPhaseServiceGrpc.SERVICE_NAME.equals(method.getServiceName()))
+            return call;
           beforePhase.getAndSet(() -> {}).run();
           if (!loseReply.compareAndSet(true, false)) return call;
         }

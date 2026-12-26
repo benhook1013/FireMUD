@@ -15,6 +15,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
 import net.firedevops.firemud.common.account.sourceintake.AccountSelectedOwnerIntakeWorldClosureAuthorizationGrpcClient;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitOrderReadClient;
@@ -43,11 +44,10 @@ import net.firedevops.firemud.worldmanagement.v1.ReadSelectedOwnerWorldInventory
 import net.firedevops.firemud.worldmanagement.v1.ReadSelectedPublicationArtifactInventoryRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldDraftTerminalOutcomeRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldPublishedStartLocationRequest;
+import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
 import org.jooq.DSLContext;
 import org.springframework.transaction.PlatformTransactionManager;
 import tools.jackson.databind.ObjectMapper;
-import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
-import net.firedevops.firemud.worldmanagement.v1.StageWorldPartRequest;
 
 /**
  * Explicit ordinary-dev authoring owner assembly. No component discovery, caller-created authority,
@@ -240,9 +240,11 @@ public final class WorldPlayableDevAuthoringManualFactory {
             Set.of(GAME_DESIGN),
             raw ->
                 switch (raw) {
-                  case ApplyOriginalDraftGraphRequest r -> target.matches(WorldOriginalDraftGraphApplyGrpcCodec.fromRequest(r).accountBinding());
+                  case ApplyOriginalDraftGraphRequest r ->
+                      target.matches(
+                          WorldOriginalDraftGraphApplyGrpcCodec.fromRequest(r).accountBinding());
                   case StageWorldPartRequest part ->
-                    target.matches(DevReviewedDraftGrpcCodec.stagedBinding(part).target());
+                      target.matches(DevReviewedDraftGrpcCodec.stagedBinding(part).target());
                   default -> false;
                 }),
         scoped(

@@ -72,10 +72,11 @@ final class AccountDevReviewedDraftPhase {
   DraftCommitBinding prepare(
       DevInitialDraftCreationReceipt initial, UUID commitOperationId, WorldContent content) {
     var request = new ProposalRequest(commitOperationId, initial, content);
-    var reviewed = retained(commitOperationId, initial)
-        .map(CommitRequest::reviewed)
-        .orElseGet(() -> gameDesign.propose(request));
-    requireContent(reviewed,content);
+    var reviewed =
+        retained(commitOperationId, initial)
+            .map(CommitRequest::reviewed)
+            .orElseGet(() -> gameDesign.propose(request));
+    requireContent(reviewed, content);
     return reviewed;
   }
 
@@ -89,7 +90,7 @@ final class AccountDevReviewedDraftPhase {
     var retained = retained(commitOperationId, initial);
     var reviewed =
         retained.map(CommitRequest::reviewed).orElseGet(() -> gameDesign.propose(proposal));
-    requireContent(reviewed,content);
+    requireContent(reviewed, content);
     if (!reviewed.digest().equals(reviewedDigest)) throw unavailable();
     if (retained.isPresent()) {
       // The first reply may only have been lost, so read the owners before dispatching again.
@@ -101,7 +102,7 @@ final class AccountDevReviewedDraftPhase {
             actors.reserveReviewedDraft(
                 creatorJwt, proposal, reviewed, terms.captureCurrentEnvironmentBoundary()));
     try {
-      gameDesign.stage(reviewed,content);
+      gameDesign.stage(reviewed, content);
       gameDesign.commit(original, creatorJwt);
     } catch (StatusRuntimeException unknown) {
       LOG.warn(
@@ -173,7 +174,7 @@ final class AccountDevReviewedDraftPhase {
         });
   }
 
-  private static void requireContent(DraftCommitBinding binding,WorldContent content) {
+  private static void requireContent(DraftCommitBinding binding, WorldContent content) {
     if (binding.world().filter(content.manifest()::equals).isEmpty()) throw unavailable();
   }
 

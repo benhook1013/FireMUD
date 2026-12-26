@@ -12,6 +12,7 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 import net.firedevops.firemud.common.automation.AutomationAuthoredSourceInventoryDeclaration;
 import net.firedevops.firemud.common.entity.EntityAuthoredSourceInventoryDeclaration;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
@@ -19,7 +20,6 @@ import net.firedevops.firemud.common.publication.RealmEntryPolicy;
 import net.firedevops.firemud.gamedesign.publication.RealmPolicySource;
 import net.firedevops.firemud.gamedesign.publication.TemplateConfigSource;
 import tools.jackson.databind.ObjectMapper;
-import net.firedevops.firemud.common.authoring.WorldManifest;
 
 /**
  * The complete first proposal for the playable-dev World: the rooms of its content file, one public
@@ -86,7 +86,8 @@ public final class DevReviewedDraftProposal {
         commitId,
         reviewedBase.reference().canonicalValue(),
         revisions,
-        affected,request.content());
+        affected,
+        request.content());
   }
 
   private static String realmPolicy(ProposalRequest request) {
@@ -175,6 +176,4 @@ public final class DevReviewedDraftProposal {
     return WorldManifest.derivedId(
         IDENTITY_SCHEMA, label, request.commitOperationId().toString(), request.initial().digest());
   }
-
-
 }

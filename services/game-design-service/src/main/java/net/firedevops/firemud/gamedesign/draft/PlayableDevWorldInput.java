@@ -21,7 +21,6 @@ import net.firedevops.firemud.common.authoring.WorldManifest;
 public final class PlayableDevWorldInput {
   private static final String AGGREGATE_PREFIX = "WORLD_DESIGN_AGGREGATE_TYPE_";
 
-
   private PlayableDevWorldInput() {}
 
   /**
@@ -30,7 +29,7 @@ public final class PlayableDevWorldInput {
    * character where they stand. Never change this derivation once a kept world exists.
    */
   static UUID placeId(TargetProof target, String kind, String key) {
-    return WorldManifest.placeId(target.canonicalTenantId(),kind,key);
+    return WorldManifest.placeId(target.canonicalTenantId(), kind, key);
   }
 
   static UUID roomId(TargetProof target, String key) {
@@ -73,7 +72,7 @@ public final class PlayableDevWorldInput {
         || firstRevisionOrder < 0) {
       throw new IllegalArgumentException("Exact initial playable-dev Draft input required");
     }
-    var mutations = content.regionHeaders(target,commitId,revisionIds,regionName);
+    var mutations = content.regionHeaders(target, commitId, revisionIds, regionName);
     var revisions = new ArrayList<RevisionPayload>();
     var affected = new ArrayList<AffectedUnit>();
     for (var mutation : mutations) {
@@ -109,5 +108,4 @@ public final class PlayableDevWorldInput {
     }
     return new Input(revisions, affected);
   }
-
 }

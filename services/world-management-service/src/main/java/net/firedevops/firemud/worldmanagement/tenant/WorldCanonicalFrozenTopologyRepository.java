@@ -208,7 +208,11 @@ public class WorldCanonicalFrozenTopologyRepository {
     }
     var digest =
         request.freeze().digestSchemaVersion() == 4
-            ? topology.selectedDigest(request.plan(),digestService,provenance.localTenantKey(),provenance.localVersionKey(),
+            ? topology.selectedDigest(
+                request.plan(),
+                digestService,
+                provenance.localTenantKey(),
+                provenance.localVersionKey(),
                 graph
                     .inboundSourceClosure()
                     .orElseThrow(() ->
