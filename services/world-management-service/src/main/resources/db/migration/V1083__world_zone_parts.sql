@@ -1,19 +1,18 @@
 -- Staging has no Draft visibility. A claim cannot acquire a second header, even across restarts.
 CREATE TABLE world_draft_part (
-    digest TEXT PRIMARY KEY,
-    content BYTEA NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 262144),
-    CHECK (digest = 'sha256:' || encode(sha256(content),'hex'))
+    digest VARCHAR(71) PRIMARY KEY,
+    content BYTEA NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 262144)
 );
 CREATE TABLE world_draft_upload (
     commit_id UUID PRIMARY KEY,
-    binding_digest TEXT NOT NULL CHECK (binding_digest ~ '^sha256:[0-9a-f]{64}$')
+    binding_digest VARCHAR(71) NOT NULL CHECK (binding_digest ~ '^sha256:[0-9a-f]{64}$')
 );
 CREATE TABLE world_draft_part_pin (
     commit_id UUID NOT NULL REFERENCES world_draft_upload(commit_id),
-    region_key TEXT NOT NULL,
-    zone_key TEXT NOT NULL,
+    region_key VARCHAR(64) NOT NULL,
+    zone_key VARCHAR(64) NOT NULL,
     part_number INTEGER NOT NULL CHECK (part_number >= 0),
-    digest TEXT NOT NULL REFERENCES world_draft_part(digest),
+    digest VARCHAR(71) NOT NULL REFERENCES world_draft_part(digest),
     PRIMARY KEY (commit_id,region_key,zone_key,part_number),
     UNIQUE (commit_id,digest)
 );
@@ -22,6 +21,10 @@ CREATE INDEX world_part_templates ON world_authored_topology_identity(commit_id,
 CREATE INDEX world_part_runtime_parent ON world_canonical_instance_topology_identity(world_instance_id,family,template_private_row_key);
 
 -- [jooq ignore start]
+-- PostgreSQL computes the digest over the exact bytes, including on a direct database insert.
+ALTER TABLE world_draft_part ADD CONSTRAINT ck_world_draft_part_digest
+    CHECK (digest = 'sha256:' || encode(sha256(content),'hex'));
+
 CREATE TRIGGER immutable_world_part BEFORE UPDATE OR DELETE OR TRUNCATE ON world_draft_part
     FOR EACH STATEMENT EXECUTE FUNCTION world_reject_authored_source_history_mutation();
 CREATE TRIGGER immutable_world_upload BEFORE UPDATE OR DELETE OR TRUNCATE ON world_draft_upload
