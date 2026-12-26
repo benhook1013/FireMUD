@@ -4,8 +4,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.matches;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -44,6 +42,9 @@ class AccountPlayerBootstrapCallerVerifierTest {
   private static final UUID OTHER_UUID = UUID.fromString("e16c4af2-c203-4f1a-a0a8-ab1163234e46");
   private static final long ACCOUNT_ID = 41L;
   private static final String TOKEN = "exact-bootstrap-token";
+  // Independently computed SHA-256 of TOKEN encoded as UTF-8.
+  private static final String TOKEN_HASH =
+      "860798dccb1ea8b8c3845a6ea4126e0f0461b3f7b0f6098f57f96c1df26ebad4";
 
   @Mock private JwtUtil jwtUtil;
   @Mock private AccountRepository accountRepository;
@@ -66,6 +67,7 @@ class AccountPlayerBootstrapCallerVerifierTest {
     account.setAccountUuidProvenance(provenance);
     when(accountRepository.findByAccountUuid(ACCOUNT_UUID)).thenReturn(Optional.of(account));
     when(sessionService.isAccountSessionActive(ACCOUNT_ID, TOKEN)).thenReturn(true);
+    when(accountRepository.browserLogoutStarted(ACCOUNT_UUID, TOKEN_HASH)).thenReturn(false);
 
     var caller = verifier.requireCaller(TOKEN);
 
@@ -74,7 +76,7 @@ class AccountPlayerBootstrapCallerVerifierTest {
     verify(jwtUtil).parseToken(TOKEN);
     verify(accountRepository).findByAccountUuid(ACCOUNT_UUID);
     verify(sessionService).isAccountSessionActive(ACCOUNT_ID, TOKEN);
-    verify(accountRepository).browserLogoutStarted(eq(ACCOUNT_UUID), matches("[0-9a-f]{64}"));
+    verify(accountRepository).browserLogoutStarted(ACCOUNT_UUID, TOKEN_HASH);
     verifyNoMoreInteractions(accountRepository, sessionService);
   }
 
@@ -242,6 +244,22 @@ class AccountPlayerBootstrapCallerVerifierTest {
 
     assertEquals("Bootstrap token expired", failure.getMessage());
     verify(sessionService).isAccountSessionActive(ACCOUNT_ID, TOKEN);
+  }
+
+  @Test
+  void exactBootstrapTokenWithStartedBrowserLogoutIsInvalidEvenWhenSessionIsActive() {
+    stubIdentityClaims(ACCOUNT_UUID.toString(), ACCOUNT_UUID.toString());
+    when(accountRepository.findByAccountUuid(ACCOUNT_UUID)).thenReturn(Optional.of(account()));
+    when(sessionService.isAccountSessionActive(ACCOUNT_ID, TOKEN)).thenReturn(true);
+    when(accountRepository.browserLogoutStarted(ACCOUNT_UUID, TOKEN_HASH)).thenReturn(true);
+
+    AuthenticationException failure = requireInvalidCaller();
+
+    assertEquals("Bootstrap token expired", failure.getMessage());
+    verify(accountRepository).findByAccountUuid(ACCOUNT_UUID);
+    verify(sessionService).isAccountSessionActive(ACCOUNT_ID, TOKEN);
+    verify(accountRepository).browserLogoutStarted(ACCOUNT_UUID, TOKEN_HASH);
+    verifyNoMoreInteractions(accountRepository, sessionService);
   }
 
   @Test
