@@ -72,8 +72,8 @@ final class RegionalCommandDriver implements CommandDriver {
   private DSLContext db;
   private DSLContext world;
   private Restart restart;
-  private boolean mixed;
-  private int worldCount;
+  // Publish the whole workload choice to senders at once. Zero means steps only.
+  private volatile int mixedWorlds;
   private final ConcurrentLinkedQueue<Long> stepLatency = new ConcurrentLinkedQueue<>();
   private final LongAdder speech = new LongAdder();
   private final LongAdder things = new LongAdder();
@@ -119,9 +119,10 @@ final class RegionalCommandDriver implements CommandDriver {
     var worldPool = pool("speed,world_management_service,public", 12);
     world = DSL.using(worldPool, SQLDialect.POSTGRES);
     var entityPool = pool("speed", 10);
-    worldCount = worlds;
-    mixed = count >= 5 && "items".equals(System.getenv("FIREMUD_SPEED_MIX"));
-    if (mixed) RegionalSpeedServices.lamps(entityPool, worlds);
+    if (count >= 5 && "items".equals(System.getenv("FIREMUD_SPEED_MIX"))) {
+      RegionalSpeedServices.lamps(entityPool, worlds);
+      mixedWorlds = worlds;
+    }
     var entities = DSL.using(entityPool, SQLDialect.POSTGRES);
     var scope = new RegionRoster(reserve, SERVER, 250);
     var instances = new ArrayList<UUID>();
@@ -307,7 +308,8 @@ final class RegionalCommandDriver implements CommandDriver {
     boolean action = command != Command.LOOK;
     // Use the same fixed arrivals and LOOK share as the walk-only run.
     // In every world 60% of actors walk, 20% speak and 20% alternate GET and DROP.
-    int group = mixed ? (player / worldCount) % 5 : 0;
+    int worlds = mixedWorlds;
+    int group = worlds > 0 ? (player / worlds) % 5 : 0;
     TextCommand input;
     if (!action) input = new TextCommand(TextCommandType.LOOK, List.of(), text);
     else if (group == 3)
@@ -425,7 +427,7 @@ final class RegionalCommandDriver implements CommandDriver {
     assertEquals(submitted.sum(), answers.sum());
     assertEquals(0, refused.sum());
     assertEquals(moves + 2L, applied.sum() + speech.sum() + things.sum());
-    if (mixed) {
+    if (mixedWorlds > 0) {
       assertEquals(moves / 5, speech.sum());
       assertEquals(moves / 5, things.sum());
       assertEquals(things.sum(), db.fetchCount(DSL.table("entity_item_change")));

@@ -42,7 +42,7 @@ Current live substrate to keep in mind while reading:
 
 ## Proposed regional command contract
 
-The regional command design was approved on 26 December 2026. The authenticated playable-dev first walk uses this contract for LOOK and MOVE. Removing the Redis waiting and pending copies affects ADRs 0009, 0052, 0058, 0065 and 0071. A place-dependent command is eligible only once the ones typed before it are done. ADR 0065 still orders eligible commands. Having Game Session dispatch MOVE directly to World affects ADR 0056.
+The regional command design was approved on 26 December 2026. The authenticated playable-dev path uses this contract for movement, speech, items, LOOK and INVENTORY. Removing the Redis waiting and pending copies affects ADRs 0009, 0052, 0058, 0065 and 0071. A place-dependent command is eligible only once the ones typed before it are done. ADR 0065 still orders eligible commands. Having Game Session dispatch MOVE directly to World affects ADR 0056.
 
 | Owner | Contract |
 | --- | --- |
@@ -115,7 +115,7 @@ Pick once in a short read. Record the owner, tick and ordered immutable commands
 
 PLAY records the room, location version and lifecycle epoch issued by World. PLAY and a successful step finish replace the actor's place only for a higher (lifecycle epoch, location version) pair. STALE_ROUTE invalidates it for item commands until World confirms the place again. Keep the old movement engine off for that world. All subsequent moves, including future staff actions, must go through the region. Include the place with each item command. Supply Game Logic with the visible connected actors in the relevant rooms and the exact same-world name match for TELL. Never give it connection addresses.
 
-With no database connection held, Game Logic plans the whole tick from the state before it. Read route facts from World for steps and item facts from Entity for item actions at most once each, in parallel under one deadline. Return one bound plan per pick with cost and a route, an item change, speech listeners or a refusal. The proposed direct dispatch of item changes by Game Session awaits approval of the corresponding change to ADR 0056. A step also carries its delay. Speech needs no participant call.
+With no database connection held, Game Logic plans the whole tick from the state before it. Read route facts from World for steps and item facts from Entity for item actions at most once each, in parallel under one deadline. Return one bound plan per pick with cost and a route, an item change, speech listeners or a refusal. Game Session dispatches sealed item changes to Entity under [ADR 0056](decisions/adr-0056-one-hot-path-fan-out-owner.md#revision-of-27-december-2026). A step also carries its delay. Speech needs no participant call.
 
 [Seal](../../services/common-platform-core/src/main/java/net/firedevops/firemud/common/command/BatchTransitions.java) under the region update lock for the same owner and tick with no open batch. Keep only unchanged WAITING picks in order. Never substitute a later command. Omission is safe only for independent plans. Replan dependent operations. An empty seal consumes no tick. Recheck eligibility and pick again on this tick if needed. Otherwise persist fairness for actual members, original zero-based batch ordinals, local refusals, one root effect UUIDv7 per step or item change and the exact ordered subsets for World and Entity. Local refusals and speech occupy ordinals without effects or participant members. A batch of only these finishes locally.
 

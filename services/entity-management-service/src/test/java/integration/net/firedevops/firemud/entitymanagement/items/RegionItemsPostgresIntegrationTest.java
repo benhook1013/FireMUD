@@ -22,6 +22,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.command.ItemBatchContract;
 import net.firedevops.firemud.common.command.RegionCommandExamples;
 import net.firedevops.firemud.entitymanagement.EntityManagementServiceApplication;
@@ -117,7 +118,7 @@ class RegionItemsPostgresIntegrationTest {
   private PlayerExecutionContext ash;
   private PlayerExecutionContext bryn;
   private RegionOwner owner;
-  private long tick;
+  private final AtomicLong tick = new AtomicLong();
 
   private ItemKind.Builder kind(String name, String plural, String word) {
     return ItemKind.newBuilder()
@@ -191,13 +192,13 @@ class RegionItemsPostgresIntegrationTest {
 
   private List<ItemFact> ground() {
     return new RegionLookEntities(dsl)
-        .read(ReadLookEntitiesRequest.newBuilder().setRead(read(ash, tick - 1)).build())
+        .read(ReadLookEntitiesRequest.newBuilder().setRead(read(ash, tick.get() - 1)).build())
         .getItemsList();
   }
 
   private List<ItemFact> carried(PlayerExecutionContext player) {
     return ItemReads.carried(
-            dsl, ReadCarriedRequest.newBuilder().setRead(read(player, tick - 1)).build())
+            dsl, ReadCarriedRequest.newBuilder().setRead(read(player, tick.get() - 1)).build())
         .getItemsList();
   }
 
@@ -269,7 +270,7 @@ class RegionItemsPostgresIntegrationTest {
   private ItemBatch batch(SealedItem... members) {
     var batch =
         ItemBatch.newBuilder()
-            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick++))
+            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.getAndIncrement()))
             .setBatchId(id());
     for (var member : members)
       batch.addMembers(member.toBuilder().setOrdinal(batch.getMembersCount()));
@@ -401,7 +402,7 @@ class RegionItemsPostgresIntegrationTest {
             owned);
     var request =
         ReadItemFactsRequest.newBuilder()
-            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick))
+            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.get()))
             .addMoves(take.getMove())
             .addMoves(move(ash, DROP, find(carried(ash), coins), 1).getMove())
             .build();
@@ -482,7 +483,7 @@ class RegionItemsPostgresIntegrationTest {
     var count = countStatements();
     var request =
         ReadItemFactsRequest.newBuilder()
-            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick))
+            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.get()))
             .addMoves(takeFrom(ash, "the BAG"));
     var first = items.facts(request.build()).getFacts(0);
     int one = count.getAndSet(0);
@@ -517,7 +518,7 @@ class RegionItemsPostgresIntegrationTest {
 
     // Only Ash now has a second kind of bag. Neither command should see the other's contents.
     ok(create(ash, bag, 1));
-    request.getTurnBuilder().setTickId(tick);
+    request.getTurnBuilder().setTickId(tick.get());
     var mixed = items.facts(request.build());
     assertThat(mixed.getFacts(0).getItemsList())
         .hasSize(101)
@@ -620,7 +621,8 @@ class RegionItemsPostgresIntegrationTest {
     new TransactionTemplate(transactions)
         .executeWithoutResult(status -> {
           dsl.fetchSingle(
-              "SELECT 1 FROM entity_item_region WHERE tenant_id=? AND game_instance_id=? AND region_id=? FOR UPDATE",
+              "SELECT 1 FROM entity_item_region WHERE tenant_id=? AND game_instance_id=? AND"
+                  + " region_id=? FOR UPDATE",
               tenant,
               instance,
               UUID.fromString(owner.getRegion().getRegionId()));
@@ -671,7 +673,7 @@ class RegionItemsPostgresIntegrationTest {
     assertThat(items.settle(settle(successor(owner), saved)).hasConflictingRequest()).isTrue();
     install(later);
     assertThat(items.apply(saved).hasNotOwner()).isTrue();
-    tick = 0;
+    tick.set(0);
     ok(create(ash, coins, 1));
     assertThat(total(coins)).isEqualTo(15);
   }
@@ -803,7 +805,7 @@ class RegionItemsPostgresIntegrationTest {
     brynCarriesAnItemFromTheNextVersion();
     var request =
         ReadItemFactsRequest.newBuilder()
-            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick))
+            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.get()))
             .addMoves(move(ash, GET, find(ground(), lamp), 1).getMove())
             .addMoves(move(bryn, GET, find(ground(), coins), 1).getMove())
             .build();
@@ -847,7 +849,7 @@ class RegionItemsPostgresIntegrationTest {
             .setRegion(owner.getRegion().toBuilder().setGameInstanceId(world.toString()))
             .build();
     install(owner);
-    tick = 0;
+    tick.set(0);
     var before = carried(ash);
     assertThat(before).hasSize(2);
     var old = find(before, renamed);
@@ -866,7 +868,7 @@ class RegionItemsPostgresIntegrationTest {
     var stranger = bryn.toBuilder().setCharacterId(UUID.randomUUID().toString()).build();
     var request =
         ReadItemFactsRequest.newBuilder()
-            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick))
+            .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.get()))
             .addMoves(move(stranger, GET, find(ground(), lamp), 1).getMove())
             .addMoves(move(ash, GET, find(ground(), lamp), 1).getMove())
             .build();
@@ -902,7 +904,7 @@ class RegionItemsPostgresIntegrationTest {
       var facts =
           items.facts(
               ReadItemFactsRequest.newBuilder()
-                  .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick))
+                  .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.get()))
                   .addMoves(move(bad, GET, find(ground(), lamp), 1).getMove())
                   .addMoves(move(ash, GET, find(ground(), lamp), 1).getMove())
                   .build());
@@ -928,7 +930,7 @@ class RegionItemsPostgresIntegrationTest {
     var facts =
         items.facts(
             ReadItemFactsRequest.newBuilder()
-                .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick))
+                .setTurn(CommandTurn.newBuilder().setOwner(owner).setTickId(tick.get()))
                 .addMoves(move(bryn, GET, find(ground(), lamp), 1).getMove())
                 .addMoves(move(ash, GET, find(ground(), lamp), 1).getMove())
                 .build());
