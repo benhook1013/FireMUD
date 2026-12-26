@@ -35,9 +35,12 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
+import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
@@ -336,6 +339,27 @@ class TelnetServerTest {
         .connect(any(), any(), any(), any(), any(), any(), any(), any());
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"cb007108.edge.test", "cb00710.edge.test", "cb007107a.edge.test", ""})
+  void anAddressTheEdgesTlsDoesNotNameIsClosed(String serverName) throws Exception {
+    var registry = new SimpleMeterRegistry();
+    var gateway = gatewayClient();
+    server = newServerWithEdgeListener(gateway, registry);
+    server.start();
+
+    assertThrows(
+        IOException.class,
+        () -> {
+          try (Socket socket = connectEdge("203.0.113.7", "edge", serverName)) {
+            send(socket, "WORLDS\r\n");
+            if (socket.getInputStream().read() == -1) throw new IOException("closed");
+          }
+        });
+    assertRefusedOnce(registry);
+    Mockito.verify(gateway, Mockito.never())
+        .connect(any(), any(), any(), any(), any(), any(), any(), any());
+  }
+
   @Test
   void anEdgeListenerThatCannotCheckItsCallerDoesNotStart() throws Exception {
     var registry = new SimpleMeterRegistry();
@@ -357,7 +381,7 @@ class TelnetServerTest {
 
     try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), server.getPort())) {
       send(socket, proxyHeader("203.0.113.7"));
-      assertThrows(IOException.class, () -> overTls(socket, "edge"));
+      assertThrows(IOException.class, () -> overTls(socket, "edge", serverName("203.0.113.7")));
     }
   }
 
@@ -811,19 +835,23 @@ class TelnetServerTest {
     return socket;
   }
 
-  /** What the edge does: the plain header, then TLS on the same connection. */
   private Socket connectEdge(String client, String caller) throws Exception {
+    return connectEdge(client, caller, serverName(client));
+  }
+
+  /** What the edge does: the plain header, then TLS on the same connection. */
+  private Socket connectEdge(String client, String caller, String serverName) throws Exception {
     Socket socket = connectEdgePort();
     try {
       send(socket, proxyHeader(client));
-      return overTls(socket, caller);
+      return overTls(socket, caller, serverName);
     } catch (Exception failure) {
       socket.close();
       throw failure;
     }
   }
 
-  private static Socket overTls(Socket socket, String caller) throws Exception {
+  private static Socket overTls(Socket socket, String caller, String serverName) throws Exception {
     var context = SSLContext.getInstance("TLS");
     var signer = "stranger".equals(caller) ? STRANGER_PKI : EDGE_PKI;
     context.init(
@@ -833,6 +861,10 @@ class TelnetServerTest {
         EDGE_PKI.trustManagerFactory().getTrustManagers(),
         null);
     var tls = (SSLSocket) context.getSocketFactory().createSocket(socket, "localhost", 0, true);
+    SSLParameters parameters = tls.getSSLParameters();
+    parameters.setServerNames(
+        serverName.isEmpty() ? List.of() : List.of(new SNIHostName(serverName)));
+    tls.setSSLParameters(parameters);
     tls.startHandshake();
     return tls;
   }
@@ -855,6 +887,10 @@ class TelnetServerTest {
 
   private static double proxyProtocolDiscards(MeterRegistry registry) {
     return registry.get("tcpproxy.telnet.discarded").tag("reason", "proxy_protocol").counter().count();
+  }
+
+  private static String serverName(String client) {
+    return HexFormat.of().formatHex(InetAddress.ofLiteral(client).getAddress()) + ".edge.test";
   }
 
   private static String proxyHeader(String client) {

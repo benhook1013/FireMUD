@@ -37,6 +37,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.cert.CertificateParsingException;
 import java.security.cert.X509Certificate;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -44,6 +45,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import javax.net.ssl.ExtendedSSLSession;
+import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
@@ -583,7 +586,8 @@ public final class TelnetServer {
 
   /**
    * The edge's plain header comes first, then its TLS. The address it names counts only once the
-   * edge has proved itself with its own certificate; until then nothing is read as Telnet.
+   * edge has proved itself with its own certificate and named the same address inside that TLS,
+   * where nobody on the way can change it; until then nothing is read as Telnet.
    */
   private void acceptFromEdge(SocketChannel ch) {
     if (!isTlsMaterialHealthy()) {
@@ -629,8 +633,13 @@ public final class TelnetServer {
         refuse(ctx, handshake.cause().getClass().getSimpleName());
         return;
       }
-      if (!isEdge(ctx.pipeline().get(SslHandler.class).engine().getSession())) {
+      var session = ctx.pipeline().get(SslHandler.class).engine().getSession();
+      if (!isEdge(session)) {
         refuse(ctx, "not the edge's certificate");
+        return;
+      }
+      if (!namesClient(session, clientIp)) {
+        refuse(ctx, "its TLS names another client address");
         return;
       }
       // Capacity rejection is not a PROXY protocol failure once the edge is authenticated.
@@ -681,6 +690,18 @@ public final class TelnetServer {
     } catch (CertificateParsingException unreadable) {
       return false;
     }
+  }
+
+  /** The server name the edge asks for starts with the client's address in hexadecimal. */
+  private static boolean namesClient(SSLSession session, String clientIp) {
+    var asked =
+        session instanceof ExtendedSSLSession extended
+            ? extended.getRequestedServerNames()
+            : List.of();
+    String address = HexFormat.of().formatHex(InetAddress.ofLiteral(clientIp).getAddress());
+    return asked.size() == 1
+        && asked.getFirst() instanceof SNIHostName name
+        && name.getAsciiName().startsWith(address + ".");
   }
 
   private boolean acquireSlotOrClose(SocketChannel ch, String clientIp) {
