@@ -25,6 +25,7 @@ import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
+import net.firedevops.firemud.gamesession.repository.AdmittedSessions;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
@@ -52,23 +53,32 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
   private static final String ATTRIBUTE = AuthenticatedDirectTextSessions.class.getName();
   private static final CloseStatus GENERATION_CLOSED =
       new CloseStatus(1012, "backend_generation_closed");
+
+  /** Account ended this player's authority, or could not confirm it for too long. */
+  private static final CloseStatus ADMISSION_ENDED =
+      new CloseStatus(1000, "logout;subreason=admin_termination");
+
   // An orderly stop waits this long for its players' admissions to end.
   private static final Duration TEARDOWN_WAIT = Duration.ofSeconds(15);
   private final Map<String, Connection> current = new ConcurrentHashMap<>();
   private final Set<Thread> ending = ConcurrentHashMap.newKeySet();
   private final Object lifecycleMonitor = new Object();
   private final ObjectProvider<AdmittedGameplayTeardown> teardowns;
+  private final ObjectProvider<AdmittedSessions> admissions;
   private boolean shuttingDown;
   private volatile boolean running;
 
   /** Without a durable teardown owner, a LOGOUT of an ordinary admission stays refused. */
   AuthenticatedDirectTextSessions() {
-    this(null);
+    this(null, null);
   }
 
   @Autowired
-  public AuthenticatedDirectTextSessions(ObjectProvider<AdmittedGameplayTeardown> teardowns) {
+  public AuthenticatedDirectTextSessions(
+      ObjectProvider<AdmittedGameplayTeardown> teardowns,
+      ObjectProvider<AdmittedSessions> admissions) {
     this.teardowns = teardowns;
+    this.admissions = admissions;
   }
 
   private AdmittedGameplayTeardown teardown() {
@@ -203,6 +213,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     JoinedOrdinary joinedOrdinary;
     OrdinaryGameplayAdmissionOwner.Attempt ordinaryAttempt;
     OrdinaryGameplayAdmissionOwner.Admitted admittedOrdinary;
+    private AdmittedSessions.Session served;
     String ordinaryPlaySelector;
 
     private Connection(
@@ -439,6 +450,26 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
     }
 
     /**
+     * Plays under this admission from now on. When Account ends it, the connection closes and its
+     * durable admission is torn down, whether or not the player types anything.
+     */
+    void serve(OrdinaryGameplayAdmissionOwner.Admitted admitted) {
+      var owner = admissions == null ? null : admissions.getIfAvailable();
+      if (owner != null) {
+        served =
+            owner.serve(
+                admitted,
+                reason -> AuthenticatedDirectTextSessions.this.close(socket, ADMISSION_ENDED));
+      }
+      admittedOrdinary = admitted;
+    }
+
+    private void stopServing() {
+      if (served != null) served.close();
+      served = null;
+    }
+
+    /**
      * Ends the durable admission before LOGOUT releases this connection's local state. Returns
      * false when no owner can prove that the admission was closed, and then changes nothing.
      */
@@ -450,6 +481,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           || transition.isEmpty()
           || owner.end(transition.orElseThrow()) == AdmittedGameplayTeardown.Outcome.NOT_ADMITTED)
         return false;
+      stopServing();
       ordinaryAttempt = null;
       admittedOrdinary = null;
       ordinaryPlaySelector = null;
@@ -560,6 +592,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
           // Closing revokes this connection's authority at once. The durable owner then ends the
           // committed admission; an unresolved attempt stays with its own recovery.
           admitted = possiblyAdmittedTransition();
+          stopServing();
           joinedOrdinary = null;
           admittedOrdinary = null;
           ordinaryAttempt = null;

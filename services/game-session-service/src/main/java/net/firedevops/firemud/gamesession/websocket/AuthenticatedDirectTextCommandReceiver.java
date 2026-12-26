@@ -456,7 +456,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
             owner.recoverAdmitted(pending, joined.scope(), joined.joinRequestId(), login, current);
         if (recovered.isPresent()) {
           if (!current.getAsBoolean()) throw new IllegalStateException();
-          connection.admittedOrdinary = recovered.orElseThrow();
+          connection.serve(recovered.orElseThrow());
           return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
         }
       }
@@ -482,7 +482,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
                     return owner.admit(connection.ordinaryAttempt, currentJoin, login, current);
                   });
       if (!current.getAsBoolean()) throw new IllegalStateException();
-      connection.admittedOrdinary = admitted;
+      connection.serve(admitted);
       return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
     });
   }

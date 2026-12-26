@@ -11,6 +11,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence.LeaseKind;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OperationEvidence;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.State;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
@@ -626,6 +627,19 @@ public final class OrdinaryGameplayAdmissionOwner {
         CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result) {
       this.attempt = attempt;
       this.result = result;
+    }
+
+    AdmittedSessions.Binding binding() {
+      var decision = attempt.prepared.decision();
+      return new AdmittedSessions.Binding(decision.candidate(), decision.bindingGeneration());
+    }
+
+    OriginalNewLineage lineage() {
+      return result.lineage();
+    }
+
+    long continuityExpiresAtMillis() {
+      return result.continuityExpiresAtMillis();
     }
   }
 

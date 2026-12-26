@@ -40,6 +40,11 @@ service AccountGameplayAdmissionLeaseService {
   // Success means ACTIVE at the time of the read; it renews, repairs and admits nothing.
   rpc ReadActiveOriginalNewGameplayLineage(ReadActiveOriginalNewGameplayLineageRequest)
       returns (ReadActiveOriginalNewGameplayLineageResponse);
+  // Background recheck of many admitted lineages from one Account read. Each lineage is answered
+  // at most once: ACTIVE, ENDED, or left out because Account could not tell this time. Like the
+  // single read, it renews, repairs and admits nothing.
+  rpc CheckOriginalNewGameplayLineages(CheckOriginalNewGameplayLineagesRequest)
+      returns (CheckOriginalNewGameplayLineagesResponse);
 }
 
 // A new operation selector and expected current values only; Account still resolves and checks
@@ -131,6 +136,19 @@ message ReadActiveOriginalNewGameplayLineageRequest {
 message ReadActiveOriginalNewGameplayLineageResponse {
   repeated uint32 schema_version = 1;
   repeated OriginalNewGameplayLineageIdentity lineage = 2;
+}
+
+message CheckOriginalNewGameplayLineagesRequest {
+  repeated uint32 schema_version = 1;
+  // One to 500 distinct lineages.
+  repeated OriginalNewGameplayLineageIdentity lineage = 2;
+}
+
+// Positions refer to the request. A position in neither list is unknown, never ACTIVE.
+message CheckOriginalNewGameplayLineagesResponse {
+  repeated uint32 schema_version = 1;
+  repeated uint32 active_position = 2;
+  repeated uint32 ended_position = 3;
 }
 
 enum AccountGameplayAdmissionLeaseState {
