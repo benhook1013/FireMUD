@@ -28,9 +28,12 @@ final class CommandSql {
     return db.transactionResult(configuration -> {
       var tx = configuration.dsl();
       tx.execute("set transaction isolation level read committed");
+      // Everything here is found by key. Without this, a batch can look large enough next to one
+      // world's players for PostgreSQL to read the whole table instead.
       tx.fetch(
           "select set_config('lock_timeout','500ms',true),"
-              + " set_config('statement_timeout','2s',true)");
+              + " set_config('statement_timeout','2s',true),"
+              + " set_config('enable_seqscan','off',true)");
       return work.apply(tx);
     });
   }
@@ -196,14 +199,18 @@ final class CommandSql {
 
   private static void lockRows(
       DSLContext tx, String table, CommandRegion scope, Collection<ActorKey> actors) {
+    // One lookup for each actor. Joined to the whole world instead, PostgreSQL can expect a few
+    // actors there and read them all.
     tx.fetch(
-        "select 1 from "
+        """
+        select 1 from (select distinct * from jsonb_to_recordset(?::jsonb) as k(namespace_id uuid,actor_id uuid)
+          order by namespace_id,actor_id) k
+        cross join lateral (select 1 from
+        """
             + table
             + """
-             t join (select distinct * from jsonb_to_recordset(?::jsonb) as k(namespace_id uuid,actor_id uuid)) k
-              using(namespace_id,actor_id)
-            where (t.tenant_id,t.game_instance_id)=(?::uuid,?::uuid)
-            order by namespace_id,actor_id for update of t
+               t where (t.tenant_id,t.game_instance_id,t.namespace_id,t.actor_id)
+                =(?::uuid,?::uuid,k.namespace_id,k.actor_id) offset 0 for update) locked
             """,
         json(actors),
         scope.getTenantId(),

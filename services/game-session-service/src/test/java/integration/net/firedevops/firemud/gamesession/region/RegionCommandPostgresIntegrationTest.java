@@ -67,6 +67,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.postgresql.PGConnection;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -1254,7 +1255,7 @@ class RegionCommandPostgresIntegrationTest {
     assertThat(regionState()).isEqualTo("CLOSING");
     assertThat(save(next(c, 2)).decision()).isEqualTo(Admission.NOT_OWNER);
     // If that successor died, a restarted server still finds the region and any later one opens it.
-    var found = new RegionRoster(db, "commands", 250).targets().iterator().next();
+    var found = connect().targets().iterator().next();
     assertThat(found.prior()).contains(OWNER);
     assertThat(connect().targets()).singleElement().matches(Target::closing);
     var third = NEXT.toBuilder().setExecutorFence("third").build();
@@ -1773,5 +1774,105 @@ class RegionCommandPostgresIntegrationTest {
     assertThat(pick(OWNER, 1).getMovesList())
         .extracting(PickedMove::getCommandId)
         .containsExactly(other.getCommandId());
+  }
+
+  private static final String CROWDED =
+      "gs_command_actor,gs_command_session,gs_region_command,gs_command_region";
+
+  /**
+   * Fifty players join and move among 20,000 in one world. PostgreSQL's estimates are poor when
+   * many worlds share the tables, or when the statistics are older than the crowd.
+   */
+  @ParameterizedTest
+  @CsvSource({"0,true", "199,true", "0,false"})
+  void joiningAndMovingInACrowdedWorldReadOnlyTheirOwnRows(int otherWorlds, boolean fresh)
+      throws Exception {
+    // Row counts of one connection can be flushed and read exactly.
+    try (var one = new HikariDataSource()) {
+      one.setJdbcUrl(POOL.getJdbcUrl());
+      one.setUsername(POOL.getUsername());
+      one.setPassword(POOL.getPassword());
+      one.setMaximumPoolSize(1);
+      var single = DSL.using(one, SQLDialect.POSTGRES);
+      store =
+          new PostgresRegionCommands(
+              single, "commands", () -> List.of(target(OWNER)), Duration.ofSeconds(5));
+      autovacuum(false);
+      player(OWNER, 1);
+      if (!fresh) db.execute("analyze " + CROWDED);
+      crowd(single, otherWorlds);
+      if (fresh) db.execute("analyze " + CROWDED);
+      rowsRead(single);
+      // The driver keeps a statement prepared after five uses. PostgreSQL can then reuse its plan.
+      for (int tick = 0; tick < 12; tick++) {
+        var read = new java.util.LinkedHashMap<String, Long>();
+        var inputs = IntStream.range(0, 50).mapToObj(i -> step(player(OWNER, 4))).toList();
+        read.put("play", rowsRead(single));
+        assertThat(store.save(inputs)).hasSize(50);
+        read.put("save", rowsRead(single));
+        var request = pick(OWNER, tick);
+        assertThat(request.getMovesCount()).isEqualTo(50);
+        read.put("pick", rowsRead(single));
+        var batch = seal(request, false);
+        read.put("seal", rowsRead(single));
+        assertThat(store.finish(OWNER, batch, answers(batch))).hasSize(50);
+        read.put("finish", rowsRead(single));
+        if (tick == 0 || tick == 11)
+          System.out.printf(
+              "Rows read by 50 steps among 20000, %d other worlds, fresh=%s, tick %d: %s%n",
+              otherWorlds, fresh, tick, read);
+        assertThat(read).allSatisfy((phase, rows) -> assertThat(rows).as(phase).isLessThan(2000));
+      }
+    } finally {
+      autovacuum(true);
+    }
+  }
+
+  private static void autovacuum(boolean enabled) {
+    for (var table : CROWDED.split(","))
+      db.execute(
+          "alter table "
+              + table
+              + (enabled ? " reset (autovacuum_enabled)" : " set (autovacuum_enabled=false)"));
+  }
+
+  /** Copies the only player into this world 20,000 times and into each other world 100 times. */
+  private static void crowd(DSLContext single, int otherWorlds) {
+    single.execute(
+        """
+        with worlds as materialized (
+          select tenant_id t,game_instance_id i,region_id r,namespace_id ns,20000 people from gs_command_actor
+          union all select gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),100
+          from generate_series(1,?)
+        ), regions as (
+          insert into gs_command_region select (jsonb_populate_record(g,
+            jsonb_build_object('tenant_id',t,'game_instance_id',i,'region_id',r))).*
+          from gs_command_region g cross join worlds where g.region_id<>r
+        ), people as materialized (
+          select w.*,gen_random_uuid() a,gen_random_uuid() s from worlds w cross join generate_series(1,people)
+        ), sessions as (
+          insert into gs_command_session(tenant_id,game_instance_id,namespace_id,actor_id,session_id,subject_id,
+            binding_generation,connection_server,front_end_generation,capacity)
+          select t,i,ns,a,s,gen_random_uuid(),1,'holder',1,4 from people
+        )
+        insert into gs_command_actor(tenant_id,game_instance_id,region_id,region_epoch,namespace_id,actor_id,
+          open_binding_generation) select t,i,r,1,ns,a,1 from people
+        """,
+        otherWorlds);
+  }
+
+  private long lastRowsRead;
+
+  private long rowsRead(DSLContext single) {
+    single.execute("select pg_stat_force_next_flush()");
+    long now =
+        db.fetchSingle(
+                "select sum(seq_tup_read+idx_tup_fetch) from pg_stat_user_tables"
+                    + " where schemaname=current_schema() and relname=any(string_to_array(?,','))",
+                CROWDED)
+            .get(0, Long.class);
+    long read = now - lastRowsRead;
+    lastRowsRead = now;
+    return read;
   }
 }

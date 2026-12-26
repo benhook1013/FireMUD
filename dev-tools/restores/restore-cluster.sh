@@ -9,12 +9,14 @@ set -euo pipefail
 BACKUP_NAME=${1:?"Usage: restore-cluster.sh <backup-name>"}
 NAMESPACE=${FIREMUD_K8S_NAMESPACE:-firemud}
 
-# Account may not live through a restore of its database.
-if ! ACCOUNT_PODS=$(kubectl get pods -n "$NAMESPACE" -l app=account-service -o name); then
+# Account may not live through a restore of its database. Its pods must be gone, and nothing may ask
+# for new ones.
+if ! ACCOUNT_WANTED=$(kubectl get deployment account-service -n "$NAMESPACE" --ignore-not-found -o 'jsonpath={.spec.replicas}') \
+  || ! ACCOUNT_PODS=$(kubectl get pods -n "$NAMESPACE" -l app=account-service -o name); then
   echo "Can't check whether Account is stopped, so nothing was changed" >&2
   exit 1
 fi
-if [ -n "$ACCOUNT_PODS" ]; then
+if [ "${ACCOUNT_WANTED:-0}" != "0" ] || [ -n "$ACCOUNT_PODS" ]; then
   echo "Account is still running in $NAMESPACE. Scale it to zero and wait until its pods are gone; nothing was changed" >&2
   exit 1
 fi
