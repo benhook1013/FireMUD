@@ -31,10 +31,15 @@ final class RegionMoveLocations {
         AND l.character_id=p.actor AND l.canonical_account_id=p.account
         AND (p.realm IS NULL OR l.realm_id=p.realm)
       """;
+  // Bound PostgreSQL's join search even on the first use of a connection. Each materialized
+  // result contains only this batch's matching rows. Placement already binds the immutable
+  // launch identity. Read live rooms and exits by the active world's own tenant and game keys.
   private static final String ROUTES =
       """
-      SELECT p.ordinal, l.runtime_room_instance_id, l.row_version, l.active_lifecycle_epoch,
-             e.id AS exit_id, dst.room_instance_row_id AS destination
+      WITH actors AS MATERIALIZED (
+        SELECT p.ordinal, p.direction, l.runtime_room_instance_id, l.row_version,
+               l.active_lifecycle_epoch, w.id AS world_id,
+               w.tenant_id, w.game_instance_id
       """
           + PICKS
           + """
@@ -42,35 +47,26 @@ final class RegionMoveLocations {
             AND w.lifecycle_epoch=l.active_lifecycle_epoch
             AND w.canonical_game_instance_id=l.canonical_game_instance_id
             AND w.canonical_tenant_id=l.canonical_tenant_id
-          JOIN world_canonical_instance_association a ON a.world_instance_id=w.id
-            AND a.canonical_tenant_id=l.canonical_tenant_id
-            AND a.canonical_game_instance_id=l.canonical_game_instance_id
-            AND a.playable_state_namespace_id=l.playable_state_namespace_id
-            AND a.playable_state_scope=l.playable_state_scope AND a.canonical_version_id=l.canonical_version_id
-          JOIN world_canonical_instance_topology_identity src_map ON src_map.world_instance_id=w.id
-            AND src_map.family='ROOM' AND src_map.canonical_game_instance_id=l.canonical_game_instance_id
-            AND src_map.runtime_room_instance_id=l.runtime_room_instance_id
-          JOIN room_instance src ON src.id=src_map.runtime_row_id
-            AND src.room_instance_row_id=l.runtime_room_instance_id
-            AND src.tenant_id=w.tenant_id AND src.game_instance_id=w.game_instance_id
-          JOIN region_instance r ON r.id=src.region_instance_id AND r.world_instance_id=w.id
-            AND r.tenant_id=w.tenant_id AND r.game_instance_id=w.game_instance_id AND r.operational_region_id=?
-          JOIN world_canonical_instance_topology_identity region_map ON region_map.world_instance_id=w.id
-            AND region_map.family='REGION' AND region_map.canonical_game_instance_id=l.canonical_game_instance_id
-            AND region_map.runtime_row_id=r.id AND region_map.runtime_identity=r.canonical_region_instance_id
-          JOIN room_instance_exit e ON e.from_room_instance_record_id=src.id
-            AND e.tenant_id=w.tenant_id AND e.game_instance_id=w.game_instance_id
-            AND upper(e.direction COLLATE "C")=p.direction
-          JOIN world_canonical_instance_topology_identity edge ON edge.world_instance_id=w.id
-            AND edge.family='ROOM_EXIT' AND edge.canonical_game_instance_id=l.canonical_game_instance_id
-            AND edge.runtime_row_id=e.id
-          JOIN room_instance dst ON dst.id=e.to_room_instance_record_id AND dst.region_instance_id=r.id
-            AND dst.tenant_id=w.tenant_id AND dst.game_instance_id=w.game_instance_id
-            AND dst.room_instance_row_id<>src.room_instance_row_id
-          JOIN world_canonical_instance_topology_identity dst_map ON dst_map.world_instance_id=w.id
-            AND dst_map.family='ROOM' AND dst_map.canonical_game_instance_id=l.canonical_game_instance_id
-            AND dst_map.runtime_row_id=dst.id AND dst_map.runtime_room_instance_id=dst.room_instance_row_id
           WHERE l.row_version < 9223372036854775807
+          ), sources AS MATERIALIZED (
+            SELECT a.*, src.id AS source_id, r.id AS region_id
+            FROM actors a
+            JOIN room_instance src ON src.room_instance_row_id=a.runtime_room_instance_id
+              AND src.tenant_id=a.tenant_id AND src.game_instance_id=a.game_instance_id
+            JOIN region_instance r ON r.id=src.region_instance_id AND r.world_instance_id=a.world_id
+              AND r.tenant_id=a.tenant_id AND r.game_instance_id=a.game_instance_id AND r.operational_region_id=?
+            %s
+          )
+          SELECT s.ordinal, s.runtime_room_instance_id, s.row_version, s.active_lifecycle_epoch,
+                 e.id AS exit_id, dst.room_instance_row_id AS destination
+          FROM sources s
+          JOIN room_instance_exit e ON e.from_room_instance_record_id=s.source_id
+            AND e.tenant_id=s.tenant_id AND e.game_instance_id=s.game_instance_id
+            AND upper(e.direction COLLATE "C")=s.direction
+          JOIN room_instance dst ON dst.id=e.to_room_instance_record_id AND dst.region_instance_id=s.region_id
+            AND dst.tenant_id=s.tenant_id AND dst.game_instance_id=s.game_instance_id
+            AND dst.room_instance_row_id<>s.runtime_room_instance_id
+          %s
           """;
   private static final String STEPS =
       """
@@ -135,6 +131,10 @@ final class RegionMoveLocations {
     return response.build();
   }
 
+  static String routeQuery(boolean lock) {
+    return ROUTES.formatted(lock ? "FOR SHARE OF src, r" : "", lock ? "FOR SHARE OF e, dst" : "");
+  }
+
   private Map<Integer, MoveRoute> find(CommandRegion region, String picks, boolean lock) {
     var tenant = UUID.fromString(region.getTenantId());
     var instance = UUID.fromString(region.getGameInstanceId());
@@ -154,11 +154,7 @@ final class RegionMoveLocations {
     var routes = new HashMap<Integer, MoveRoute>();
     for (var row :
         dsl.fetch(
-            ROUTES + (lock ? " FOR SHARE OF src, dst, r, e" : ""),
-            picks,
-            tenant,
-            instance,
-            UUID.fromString(region.getRegionId()))) {
+            routeQuery(lock), picks, tenant, instance, UUID.fromString(region.getRegionId()))) {
       int ordinal = row.get("ordinal", Integer.class);
       // An ambiguous direction cannot authorize either edge.
       if (routes.containsKey(ordinal)) {
