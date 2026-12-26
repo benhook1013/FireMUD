@@ -48,17 +48,27 @@ class OrdinaryFirstWalkBrowserConfiguration {
   }
 
   @Bean
-  AccountPublicBootstrapWorldsOwner firstWalkBootstrapWorlds(
-      @Qualifier("jwtUtil") JwtUtil jwt,
+  AccountPlayerBootstrapCallerVerifier firstWalkBrowserCaller(
+      @Qualifier("jwtUtil") JwtUtil jwt, AccountRepository accounts, SessionService sessions) {
+    return new AccountPlayerBootstrapCallerVerifier(jwt, accounts, sessions);
+  }
+
+  @Bean
+  AccountBrowserLogout firstWalkBrowserLogout(
       AccountRepository accounts,
+      AccountPlayerBootstrapCallerVerifier callers,
       SessionService sessions,
+      DSLContext dsl,
+      @Qualifier("transactionManager") PlatformTransactionManager transactions) {
+    return new AccountBrowserLogout(accounts, callers, sessions, dsl, transactions);
+  }
+
+  @Bean
+  AccountPublicBootstrapWorldsOwner firstWalkBootstrapWorlds(
+      AccountPlayerBootstrapCallerVerifier callers,
       CanonicalGameplayAdmissionDecisionReadClient targets,
       AccountPublicBootstrapEntitlementOwner entitlements) {
-    return new AccountPublicBootstrapWorldsOwner(
-        new AccountPlayerBootstrapCallerVerifier(jwt, accounts, sessions),
-        targets,
-        entitlements,
-        Clock.systemUTC());
+    return new AccountPublicBootstrapWorldsOwner(callers, targets, entitlements, Clock.systemUTC());
   }
 
   @Bean
@@ -68,6 +78,7 @@ class OrdinaryFirstWalkBrowserConfiguration {
 
   @Bean
   AccountConnectTokenIssuanceOwner firstWalkConnectTokenIssuer(
+      AccountPlayerBootstrapCallerVerifier callers,
       AccountServiceImpl primary,
       AccountRepository accounts,
       AccountConnectTokenIssuanceRepository operations,
@@ -82,6 +93,7 @@ class OrdinaryFirstWalkBrowserConfiguration {
       @Qualifier("transactionManager") PlatformTransactionManager transactions) {
     var issuer =
         new AccountConnectTokenIssuanceOwner(
+            callers,
             accounts,
             operations,
             new AccountConnectIssuanceFenceCaptureRepository(dsl),

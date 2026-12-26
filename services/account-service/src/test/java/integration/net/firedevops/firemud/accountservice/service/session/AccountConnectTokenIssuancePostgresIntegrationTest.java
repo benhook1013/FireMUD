@@ -22,14 +22,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
 import net.firedevops.firemud.account.v1.AuthenticateResponse;
 import net.firedevops.firemud.account.v1.FirstPartyConnectLogin;
 import net.firedevops.firemud.account.v1.GameplayLoginSourceContext;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
+import net.firedevops.firemud.accountservice.config.AccountTokenProperties;
 import net.firedevops.firemud.accountservice.dto.CanonicalJoinScopeV2;
 import net.firedevops.firemud.accountservice.dto.ConnectTokenResult;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
@@ -68,6 +71,8 @@ import net.firedevops.firemud.common.security.JwtUtil;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.RedisTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -98,18 +103,18 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
   @Test
   void issuesOneTokenThatLogsInExactlyOnce() throws Exception {
     try (var stack = new Stack(Clock.systemUTC())) {
-      assertThatThrownBy(() -> stack.issuer.issue(stack.scope, "too-early"))
+      assertThatThrownBy(() -> stack.issuer.issue(stack.scope, "too-early", stack.bearer))
           .isInstanceOfSatisfying(
               AuthenticationException.class,
               failure ->
                   assertThat(failure.getCode()).isEqualTo("CONNECT_REPLAY_PROTECTION_UNAVAILABLE"));
       stack.readiness("QUARANTINED", FENCE);
-      assertThatThrownBy(() -> stack.issuer.issue(stack.scope, "too-early"))
+      assertThatThrownBy(() -> stack.issuer.issue(stack.scope, "too-early", stack.bearer))
           .hasMessageContaining("not open yet");
       assertThat(stack.operations()).isZero();
 
       stack.readiness("OPEN", FENCE);
-      ConnectTokenResult issued = stack.issuer.issue(stack.scope, "browser-1");
+      ConnectTokenResult issued = stack.issuer.issue(stack.scope, "browser-1", stack.bearer);
       assertThat(issued.replayed()).isFalse();
       assertThat(issued.accountId()).isEqualTo(stack.account.getAccountUuid());
       assertThat(issued.connectToken().length())
@@ -125,7 +130,7 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
           .isEqualTo(GameplayConnectToken.MAX_LIFETIME_SECONDS);
 
       // A lost answer is fetched again; a second token for the same request never exists.
-      var again = stack.issuer.issue(stack.scope, "browser-1");
+      var again = stack.issuer.issue(stack.scope, "browser-1", stack.bearer);
       assertThat(again.replayed()).isTrue();
       assertThat(again.connectToken()).isEqualTo(issued.connectToken());
       assertThat(stack.operations()).isEqualTo(1);
@@ -166,7 +171,7 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
         var threads = Executors.newFixedThreadPool(2)) {
       stack.readiness("OPEN", FENCE);
       UUID player = stack.account.getAccountUuid();
-      var token = stack.issuer.issue(stack.scope, "two-logins").connectToken();
+      var token = stack.issuer.issue(stack.scope, "two-logins", stack.bearer).connectToken();
       UUID jti = UUID.fromString(stack.verify(token).source().connectTokenJti());
       var requests = List.of(UUID.randomUUID(), UUID.randomUUID());
       var contexts = List.of(UUID.randomUUID(), UUID.randomUUID());
@@ -194,11 +199,123 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
   }
 
   @Test
+  void logoutBeforeCommitStopsAnIssuanceAlreadySigning() throws Exception {
+    try (var stack = new Stack(Clock.systemUTC());
+        var threads = Executors.newSingleThreadExecutor()) {
+      stack.readiness("OPEN", FENCE);
+      var pause = new Pause();
+      var issuer = stack.issuer(pause.duringIssuance(2));
+      var issuance = threads.submit(() -> issuer.issue(stack.scope, "late-cookie", stack.bearer));
+      UUID request = UUID.randomUUID();
+      try {
+        pause.await();
+        assertThat(stack.logout.logout(stack.bearer, request)).isTrue();
+        assertThat(stack.logout.logout(stack.bearer, request)).isTrue();
+        assertThat(stack.sessions.isAccountSessionActive(stack.account.getId(), stack.bearer))
+            .isFalse();
+      } finally {
+        pause.resume.countDown();
+      }
+      assertThatThrownBy(() -> issuance.get(30, TimeUnit.SECONDS))
+          .hasCauseInstanceOf(AuthenticationException.class);
+      assertRefused(stack, "late-cookie", "CONNECT_CONTEXT_INVALID");
+      assertRefused(stack, "new-request", "CONNECT_CONTEXT_INVALID");
+      assertThat(
+              stack
+                  .sources
+                  .dsl
+                  .fetchSingle(
+                      "SELECT count(*)::int FROM connect_token_issuance_operation WHERE"
+                          + " account_uuid=? AND status='COMMITTED'",
+                      stack.account.getAccountUuid())
+                  .get(0, Integer.class))
+          .isZero();
+    }
+  }
+
+  @Test
+  void logoutBehindIssuanceBlocksOnlyTheUnspentLoginsForThatSignIn() throws Exception {
+    try (var stack = new Stack(Clock.systemUTC());
+        var threads = Executors.newFixedThreadPool(2)) {
+      stack.readiness("OPEN", FENCE);
+      UUID account = stack.account.getAccountUuid();
+      UUID login = UUID.randomUUID();
+      UUID context = UUID.randomUUID();
+      UUID spent = stack.jti(stack.issuer.issue(stack.scope, "used", stack.bearer));
+      var playing = stack.login(login, context, account, spent);
+      assertThat(playing.getAuthToken()).isNotEmpty();
+      var unspent = stack.issuer.issue(stack.scope, "previous-cookie", stack.bearer);
+      String other = stack.signIn();
+      var untouched = stack.issuer.issue(stack.scope, "other-page", other);
+      var pause = new Pause();
+      var issuer = stack.issuer(pause.duringIssuance(3));
+      var issuance = threads.submit(() -> issuer.issue(stack.scope, "racing-cookie", stack.bearer));
+      UUID request = UUID.randomUUID();
+      pause.await();
+      var starting = new CountDownLatch(1);
+      var ending =
+          threads.submit(() -> {
+            starting.countDown();
+            return stack.logout.logout(stack.bearer, request);
+          });
+      try {
+        assertThat(starting.await(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(ending.isDone()).isFalse();
+      } finally {
+        pause.resume.countDown();
+      }
+      var late = issuance.get(30, TimeUnit.SECONDS);
+      assertThat(ending.get(30, TimeUnit.SECONDS)).isFalse();
+      for (var cookie : List.of(unspent, late)) {
+        assertThat(stack.login(UUID.randomUUID(), account, stack.jti(cookie)).getError().getCode())
+            .isEqualTo("AUTH_INVALID_CREDENTIALS");
+      }
+      assertThat(stack.login(login, context, account, spent).getAuthToken())
+          .isEqualTo(playing.getAuthToken());
+      assertThat(stack.sessions.isAccountSessionActive(stack.account.getId(), other)).isTrue();
+      assertThat(stack.login(UUID.randomUUID(), account, stack.jti(untouched)).getError().getCode())
+          .isEmpty();
+      assertThatThrownBy(() -> stack.issuer.issue(stack.scope, "racing-cookie", other))
+          .isInstanceOf(AuthenticationException.class);
+      stack.issuer.issue(stack.scope, "another", other);
+      assertThatThrownBy(() -> stack.logout.logout(stack.bearer, UUID.randomUUID()))
+          .isInstanceOf(AuthenticationException.class);
+      assertThat(stack.logout.logout(stack.bearer, request)).isFalse();
+    }
+  }
+
+  /** The issuer checks time while claiming, while signing and again under the commit lock. */
+  private static final class Pause {
+    private final CountDownLatch reached = new CountDownLatch(1);
+    private final CountDownLatch resume = new CountDownLatch(1);
+
+    Clock duringIssuance(int read) {
+      Clock clock = org.mockito.Mockito.mock(Clock.class);
+      var calls = new AtomicInteger();
+      org.mockito.Mockito.when(clock.millis())
+          .thenAnswer(invocation -> {
+            if (calls.incrementAndGet() == read) {
+              reached.countDown();
+              if (!resume.await(30, TimeUnit.SECONDS))
+                throw new AssertionError("Issuance did not resume");
+            }
+            return System.currentTimeMillis();
+          });
+      return clock;
+    }
+
+    void await() throws InterruptedException {
+      assertThat(reached.await(30, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test
   void simultaneousRequestsShareOneToken() throws Exception {
     try (var stack = new Stack(Clock.systemUTC());
         var threads = Executors.newFixedThreadPool(4)) {
       stack.readiness("OPEN", FENCE);
-      Callable<ConnectTokenResult> issue = () -> stack.issuer.issue(stack.scope, "double-click");
+      Callable<ConnectTokenResult> issue =
+          () -> stack.issuer.issue(stack.scope, "double-click", stack.bearer);
       var tokens =
           threads.invokeAll(List.of(issue, issue, issue, issue)).stream()
               .map(result -> {
@@ -219,11 +336,11 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
   void endedSignInOrReopenedGatewayRefusesTheEarlierToken() throws Exception {
     try (var stack = new Stack(Clock.systemUTC())) {
       stack.readiness("OPEN", FENCE);
-      var before = stack.issuer.issue(stack.scope, "before");
+      var before = stack.issuer.issue(stack.scope, "before", stack.bearer);
       stack.readiness("OPEN", FENCE + 1);
       assertRefused(stack, "before", "RESPONSE_RECOVERY_EXPIRED");
 
-      var current = stack.issuer.issue(stack.scope, "current");
+      var current = stack.issuer.issue(stack.scope, "current", stack.bearer);
       stack.sources.tx(() -> {
         var account =
             stack
@@ -252,10 +369,10 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
   void answerEndsWithTheToken() throws Exception {
     try (var stack = new Stack(Clock.systemUTC())) {
       stack.readiness("OPEN", FENCE);
-      stack.issuer.issue(stack.scope, "slow");
+      stack.issuer.issue(stack.scope, "slow", stack.bearer);
       var later =
           stack.issuer(Clock.fixed(Instant.now().plus(Duration.ofSeconds(31)), ZoneOffset.UTC));
-      assertThatThrownBy(() -> later.issue(stack.scope, "slow"))
+      assertThatThrownBy(() -> later.issue(stack.scope, "slow", stack.bearer))
           .isInstanceOfSatisfying(
               AuthenticationException.class,
               failure -> assertThat(failure.getCode()).isEqualTo("RESPONSE_RECOVERY_EXPIRED"));
@@ -273,10 +390,14 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
               stack.scope.tenantId(),
               stack.scope.connectScopeId(),
               "late");
-      Instant deadline = stack.sources.tx(() -> stack.tokens.claim(request)).recoveryExpiresAt();
+      Instant deadline =
+          stack
+              .sources
+              .tx(() -> stack.tokens.claim(request, SessionServiceImpl.tokenHash(stack.bearer)))
+              .recoveryExpiresAt();
       var late = stack.issuer(Clock.fixed(deadline.minusSeconds(10), ZoneOffset.UTC));
 
-      var token = late.issue(stack.scope, "late");
+      var token = late.issue(stack.scope, "late", stack.bearer);
 
       assertThat(Instant.parse(token.expiresAt()))
           .isEqualTo(deadline.truncatedTo(ChronoUnit.SECONDS));
@@ -289,7 +410,8 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
     try (var stack = new Stack(Clock.systemUTC())) {
       stack.readiness("OPEN", FENCE);
 
-      var token = stack.issuer(Clock.systemUTC(), 10_000L).issue(stack.scope, "short");
+      var token =
+          stack.issuer(Clock.systemUTC(), 10_000L).issue(stack.scope, "short", stack.bearer);
 
       assertThat(
               Duration.between(Instant.parse(token.issuedAt()), Instant.parse(token.expiresAt())))
@@ -310,7 +432,7 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
   }
 
   private static void assertRefused(Stack stack, String requestId, String code) {
-    assertThatThrownBy(() -> stack.issuer.issue(stack.scope, requestId))
+    assertThatThrownBy(() -> stack.issuer.issue(stack.scope, requestId, stack.bearer))
         .isInstanceOfSatisfying(
             AuthenticationException.class,
             failure -> assertThat(failure.getCode()).isEqualTo(code));
@@ -344,6 +466,13 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
     private final Account account;
     private final String namespace;
     private final RedisClient client;
+    private final LettuceConnectionFactory connections;
+    private final SessionService sessions;
+    private final AccountPlayerBootstrapCallerVerifier callers;
+    private final AccountBrowserLogout logout;
+    private final String bearer;
+    private final JwtUtil jwt =
+        new JwtUtil(Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]), 120_000);
     private final AccountAuthoritySourceEvidenceRepository evidence;
     private final AccountCanonicalRuntimeMembershipSnapshotRepository memberships;
     private final AccountConnectTokenIssuanceRepository tokens;
@@ -367,6 +496,17 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
           AccountPlayerAdmissionSharedOwnerFixture.freshGlobalPlayer(original, temporary, clock);
       account =
           sources.tx(() -> sources.accounts.findByAccountUuid(login.accountId()).orElseThrow());
+      connections = new LettuceConnectionFactory(redis.getHost(), redis.getMappedPort(6379));
+      connections.afterPropertiesSet();
+      RedisTemplate<String, Object> template = new RedisTemplate<>();
+      template.setConnectionFactory(connections);
+      template.afterPropertiesSet();
+      sessions = new SessionServiceImpl(template, new AccountTokenProperties());
+      callers = new AccountPlayerBootstrapCallerVerifier(jwt, sources.accounts, sessions);
+      logout =
+          new AccountBrowserLogout(
+              sources.accounts, callers, sessions, sources.dsl, sources.manager);
+      bearer = signIn();
       client = RedisClient.create(RedisURI.create(redis.getHost(), redis.getMappedPort(6379)));
       try (var connection = client.connect()) {
         connection.sync().del(GatewayConnectTokenReplayContract.READINESS_KEY);
@@ -408,12 +548,28 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
                   sources.accounts, tokens, sources.primary, sources.manager));
     }
 
+    private String signIn() {
+      String id = account.getAccountUuid().toString();
+      String token =
+          jwt.generateToken(
+              id,
+              Map.of(
+                  "aud", "player-bootstrap", "accountId", id, "jti", UUID.randomUUID().toString()));
+      sessions.storeAccountSession(account.getId(), token, 120_000);
+      return token;
+    }
+
+    private UUID jti(ConnectTokenResult issued) {
+      return UUID.fromString(verify(issued.connectToken()).source().connectTokenJti());
+    }
+
     private AccountConnectTokenIssuanceOwner issuer(Clock clock) {
       return issuer(clock, 30_000L);
     }
 
     private AccountConnectTokenIssuanceOwner issuer(Clock clock, long lifetimeMs) {
       return new AccountConnectTokenIssuanceOwner(
+          callers,
           sources.accounts,
           tokens,
           new AccountConnectIssuanceFenceCaptureRepository(sources.dsl),
@@ -668,6 +824,7 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
 
     @Override
     public void close() {
+      connections.destroy();
       client.shutdown();
       original.close();
     }

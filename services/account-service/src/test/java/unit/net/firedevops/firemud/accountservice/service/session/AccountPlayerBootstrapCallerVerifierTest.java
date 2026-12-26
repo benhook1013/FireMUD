@@ -72,6 +72,8 @@ class AccountPlayerBootstrapCallerVerifierTest {
     verify(jwtUtil).parseToken(TOKEN);
     verify(accountRepository).findByAccountUuid(ACCOUNT_UUID);
     verify(sessionService).isAccountSessionActive(ACCOUNT_ID, TOKEN);
+    verify(accountRepository)
+        .browserLogoutStarted(ACCOUNT_UUID, SessionServiceImpl.tokenHash(TOKEN));
     verifyNoMoreInteractions(accountRepository, sessionService);
   }
 
