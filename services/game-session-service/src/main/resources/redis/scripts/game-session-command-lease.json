@@ -1,7 +1,7 @@
 {
   "scriptId": "game-session.command-lease.v2",
   "resourcePath": "redis/lua/game-session-command-lease.lua",
-  "sha256": "3c6654de1bfa9dcae133b6cdc5f152f3a6e00501cc9e31efa565038d1b39114c",
+  "sha256": "cd6b0af71a33daffcb34f7fca66dc540ec0fa77242b42b08481da39021d38745",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",
