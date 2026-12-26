@@ -11,7 +11,7 @@ from threading import Event
 
 import first_walk_layout as layout
 from first_walk_proof import TELNET_PORT, WEBSOCKET_PORT
-from first_walk_public import PublicAddress
+from first_walk_public import PROXY_PORT
 from kind_native_backing import require, write_private
 
 PAGE_PORT = 5173  # One of the overlay's allowed browser origins.
@@ -110,9 +110,8 @@ def write_sign_ins(folder, keys):
     return path
 
 
-def instructions(keys, sign_ins, page, public=None):
-    host = public or layout.service_dns(layout.TCP_PROXY)
-    trust = "" if public else " \\\n      -CAfile " + shlex.quote(str(keys.root / "workload-ca/ca.crt"))
+def instructions(keys, sign_ins, page):
+    host = layout.service_dns(layout.TCP_PROXY)
     browser = (
         f"Browser: open http://localhost:{PAGE_PORT}/play, sign in with an email address and password from that\n"
         f"file and choose the world. Then type PLAY {layout.WORLD_CHOICE}, LOOK, MOVE EAST." if page else
@@ -126,7 +125,8 @@ The two players' LOGIN lines, with their passwords:
 
 Telnet, in a second terminal on this machine:
   openssl s_client -quiet -crlf -connect localhost:{TELNET_PORT} -servername {host} \\
-      -verify_hostname {host} -verify_return_error{trust}
+      -verify_hostname {host} -verify_return_error \\
+      -CAfile {shlex.quote(str(keys.root / "workload-ca/ca.crt"))}
 Then type, one line at a time:
   one LOGIN line from that file
   WORLDS
@@ -164,8 +164,8 @@ def _tell_systemd(state):
             sender.sendto(state.encode("ascii"), "\0" + address[1:] if address[0] == "@" else address)
 
 
-def serve(cluster, attestor, *, telnet_port, gateway_port, processes, out=print, signals=stop_signals,
-          clock=time.monotonic):
+def serve(cluster, attestor, *, telnet_port, gateway_port, proxy_port=None, processes, out=print,
+          signals=stop_signals, clock=time.monotonic):
     """The same as ``keep_open`` for a service manager: no page, no passwords and nothing to read.
 
     It ends with an error once a covered service runs as another process, because World and Account refuse until
@@ -173,6 +173,8 @@ def serve(cluster, attestor, *, telnet_port, gateway_port, processes, out=print,
     """
     ports = [pod_port(cluster, layout.TCP_PROXY, "Telnet", TELNET_PORT, telnet_port),
              pod_port(cluster, layout.GATEWAY, "The Gateway", WEBSOCKET_PORT, gateway_port)]
+    if proxy_port:
+        ports.append(pod_port(cluster, layout.TCP_PROXY, "Telnet for the proxy", PROXY_PORT, proxy_port))
     registered, looked, missed = processes(), clock(), 0
 
     with signals() as stop:
@@ -222,7 +224,7 @@ def keep_open(cluster, keys, attestor, *, out=print, signals=stop_signals, page=
         try:
             for port in ports:
                 port.start()
-            out(instructions(keys, write_sign_ins(cluster.folder, keys), web, PublicAddress(cluster.folder).host))
+            out(instructions(keys, write_sign_ins(cluster.folder, keys), web))
             # Every answer writes a line, which would soon push the instructions off the screen. Refusals still show.
             log = os.open(cluster.folder / "play.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with open(log, "w", encoding="utf-8") as answers, redirect_stdout(answers):

@@ -327,7 +327,7 @@ The [first-walk install tool](../../../dev-tools/hosted/account-bootstrap/first-
 
 An installation moves to another version with that tool's `update`, which keeps the world. Within one world, Flyway migrations may only be added after the last applied one; Game Session's Redis scripts, Coordination Redis's version and configuration and PostgreSQL's major version stay as they are. A version that breaks one of these is refused before anything changes, and needs a new world. The update copies the stopped data first and restores it, with the old version, if the new version can't let the same players in at the same places. That copy protects one update; it is not a backup.
 
-`play --service` keeps an installation open under a service manager, on loopback only. A proxy on the same machine may publish it: Telnet in the direct TLS mode of [ADR 0033](../decisions/adr-0033-public-player-facing-telnet-requires-tls.md), and the browser paths over HTTPS. The tool's `backup` holds PostgreSQL and both kinds of Redis from one moment and returns only to the same cluster, because World's launch names the cluster and namespace.
+`play --service` keeps an installation open under a service manager, on loopback only. A proxy on the same machine may publish it: Telnet in the edge-terminated mode of [ADR 0033](../decisions/adr-0033-public-player-facing-telnet-requires-tls.md), and the browser paths over HTTPS. The tool's `backup` holds PostgreSQL and both kinds of Redis from one moment and returns only to the same cluster, because World's launch names the cluster and namespace.
 
 ## PR Preview Environment
 

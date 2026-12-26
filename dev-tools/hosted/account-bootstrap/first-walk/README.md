@@ -75,7 +75,7 @@ Use WSL (or Linux) with at least 10 GB of memory, as the user with UID 1000: Gam
 | `play` | Keeps the game open so that you can log in and walk by hand; see below. |
 | `update` | Moves the installation to another version and keeps the world; see [Update](#update). |
 | `play --service` | Keeps the game open for a service manager; see [Always on](#always-on). |
-| `public` | Gives the game a public name and certificate. |
+| `public` | Gives the game a public name; see [Always on](#always-on). |
 | `backup`, `restore` | Saves the world to a folder and puts it back; see [Backup](#backup). |
 | `restart-services` | Stops and starts all services on the same data. |
 | `reregister` | Run it after a machine, WSL or Docker restart. Every process is new then, so World and Account refuse until they are observed again. If Docker didn't start the node, first run `docker start firemud-playable-dev-control-plane`. |
@@ -148,17 +148,17 @@ RestartSec=10
 
 Stop the unit before any other command except `status`: only one command at a time holds the folder.
 
-**Public name.** By default the game accepts only a page on this machine, and Telnet shows a certificate of the installation's own CA. To let a proxy on this machine publish the game:
+**Public name.** By default the game accepts only a page on this machine. To let a proxy on this machine publish it:
 
 ```bash
 python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py public --folder ~/.local/state/firemud-first-walk \
-    --origin https://play.example.org --telnet-certificate fullchain.pem --telnet-key privkey.pem
+    --origin https://play.example.org
 ```
 
-The certificate must cover the name in `--origin` and be one that players' programs trust, because the tool's own check then trusts exactly the same ones. All services restart once. Later versions keep both settings; run it again when the certificate is renewed. This tool opens nothing to the outside. What the proxy must do:
+All services restart once, and later versions keep the name. This tool opens nothing to the outside. The proxy owns the public certificate and ends TLS for both ways in:
 
-- Telnet: pass the TCP connection on without ending TLS. TCP Proxy ends TLS itself ([ADR 0033](../../../../design/architecture/decisions/adr-0033-public-player-facing-telnet-requires-tls.md), direct mode) and sees every player under the address 127.0.0.1, so limits for each address belong in the proxy.
-- Browsers: end TLS, send only `/ws/game` and the `/api/account/auth` paths that `/play` uses to Gateway, and replace `X-Forwarded-For` with the real address. Gateway believes that header from 127.0.0.1.
+- Telnet: `play --service` now also listens on 127.0.0.1:2325 (`--telnet-proxy-port`), which leads to TCP Proxy's listener for an edge that already ended TLS ([ADR 0033](../../../../design/architecture/decisions/adr-0033-public-player-facing-telnet-requires-tls.md)). Every connection there must start with a PROXY protocol header that names the player's address. Never publish port 2323.
+- Browsers: send only `/ws/game` and the `/api/account/auth` paths that `/play` uses to Gateway, and replace `X-Forwarded-For` with the real address. Gateway believes that header from 127.0.0.1.
 
 **Certificates between the services** are valid for one year, and nothing renews them. `status` shows until when. An installation that should live longer needs that work first.
 

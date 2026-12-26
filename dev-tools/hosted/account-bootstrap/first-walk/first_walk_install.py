@@ -31,7 +31,7 @@ from first_walk_cluster import (
 from first_walk_keys import InstallKeys, lifecycle_objects
 from first_walk_open import keep_open, serve
 from first_walk_proof import TELNET_PORT, WEBSOCKET_PORT, join_world, walking_proof
-from first_walk_public import TELNET_SECRET, PublicAddress
+from first_walk_public import PROXY_PORT, PublicAddress
 from first_walk_registration import Registration, observe, processes
 from first_walk_release import DRIVER, read_release
 from first_walk_signer import SignerLifecycle, trust_config
@@ -497,25 +497,23 @@ SELECT json_build_object(
         self.reregister()
         with self.answering() as attestor:
             serve(self.cluster, attestor, telnet_port=self.options.telnet_port, gateway_port=self.options.gateway_port,
+                  proxy_port=self.options.telnet_proxy_port if self.address.origin else None,
                   processes=lambda: processes(self.cluster), out=self.out)
 
     def public(self):
-        """Give the installation its public name and certificate, now and for every later version."""
+        """Give the installation its public name, now and for every later version."""
         self.bind()
         self._finish_update()
-        until = self.address.keep(self.options.origin, self.options.telnet_certificate.read_bytes(),
-                                  self.options.telnet_key.read_bytes())
-        self.out(f"public: {self.options.origin}, with a certificate until {until:%Y-%m-%d}; restarting the services")
+        self.address.keep(self.options.origin)
+        self.out(f"public: {self.options.origin}; restarting the services")
         self.restart_services()
 
     def _apply_address(self):
         """While the services are stopped. The next restart does it again if this one is cut off."""
-        if self.address.host is None:
+        if self.address.origin is None:
             return
-        chosen = [row for row in self.objects(self.journal.receipt("images"))
-                  if (row["kind"], row["metadata"]["name"]) in (("Secret", TELNET_SECRET), ("Deployment", layout.GATEWAY))]
-        updates.delete(self.cluster, updates.replaced_by(self.cluster, chosen))
-        self.cluster.apply(chosen, force=True)
+        rows = self.objects(self.journal.receipt("images"))
+        self.cluster.apply([row for row in rows if self.address.changes(row)], force=True)
 
     def backup(self):
         self.bind()
@@ -625,8 +623,8 @@ SELECT json_build_object(
             self.out(f"{name}: {self.journal.state(name) or 'NOT STARTED'}")
         if self.journal.state("images") == "DONE":
             self.out(f"version: {self.journal.receipt('images')['head']}")
-        if self.address.host:
-            self.out(f"public name: {self.address.host}")
+        if self.address.origin:
+            self.out(f"public name: {self.address.origin}")
         if self.keys.complete:
             self.out(f"certificates between the services are valid until {self.keys.valid_until():%Y-%m-%d}")
         if self.journal.state(updates.STEP) == "ATTEMPTED":
@@ -701,9 +699,9 @@ def arguments(argv):
     parser.add_argument("--service", action="store_true", help="play: for a service manager instead of a person")
     parser.add_argument("--telnet-port", type=int, default=TELNET_PORT, help="play --service: Telnet port on 127.0.0.1")
     parser.add_argument("--gateway-port", type=int, default=WEBSOCKET_PORT, help="play --service: Gateway's port")
+    parser.add_argument("--telnet-proxy-port", type=int, default=PROXY_PORT,
+                        help="play --service: port on 127.0.0.1 for the public name's Telnet proxy")
     parser.add_argument("--origin", help="public: the page's address, for example https://play.example.org")
-    parser.add_argument("--telnet-certificate", type=Path, help="public: the certificate chain for that name, PEM")
-    parser.add_argument("--telnet-key", type=Path, help="public: its private key, PEM")
     parser.add_argument("--to", type=Path, help="backup: a new or empty private folder")
     parser.add_argument("--from", type=Path, dest="source", help="restore: a folder that backup wrote")
     return parser.parse_args(argv)
@@ -737,8 +735,7 @@ def main(argv=None):
                 require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
                 tool.update()
             elif options.command == "public":
-                require(options.origin and options.telnet_certificate and options.telnet_key,
-                        "Give --origin, --telnet-certificate and --telnet-key")
+                require(options.origin, "Give --origin")
                 require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
                 tool.public()
             elif options.command == "backup":

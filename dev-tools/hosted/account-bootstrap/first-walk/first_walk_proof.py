@@ -9,7 +9,6 @@ from urllib.parse import quote
 from uuid import uuid4
 
 import first_walk_layout as layout
-from first_walk_public import PublicAddress
 from kind_native_backing import require
 from smoke_common import open_telnet_socket, send_telnet_command_and_expect, send_websocket_command_and_expect
 
@@ -74,13 +73,10 @@ class Player:
 
 @contextmanager
 def telnet_player(cluster, keys):
-    # With a public certificate this checks what a player's own client checks.
-    name, trust = PublicAddress(cluster.folder).host, None
-    if name is None:
-        name, trust = layout.service_dns(layout.TCP_PROXY), keys.root / "workload-ca/ca.crt"
     with cluster.forward(layout.TCP_PROXY, TELNET_PORT) as forward:
         connection = open_telnet_socket(
-            "127.0.0.1", forward.port, 20, tls_enabled=True, tls_server_hostname=name, tls_ca_file=trust)
+            "127.0.0.1", forward.port, 20, tls_enabled=True,
+            tls_server_hostname=layout.service_dns(layout.TCP_PROXY), tls_ca_file=keys.root / "workload-ca/ca.crt")
         responses = []
         try:
             yield Player("telnet", lambda line, expected, label, timeout: send_telnet_command_and_expect(
