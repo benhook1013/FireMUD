@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import io.grpc.Context;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
@@ -65,7 +66,8 @@ public final class WorldFirstWalkInstallationRegistry {
   /**
    * Registers exact observed bytes and reads them back independently. The same unrevoked bytes
    * return the original row. Revoked bytes never become current again, and another unrevoked
-   * registration must be revoked first.
+   * registration must be revoked first. After its caller's deadline nothing is registered, so a
+   * revocation that is answered later can say for good that these bytes never were.
    */
   public Registration register(byte[] exactArtifactBytes) {
     independent();
@@ -76,6 +78,7 @@ public final class WorldFirstWalkInstallationRegistry {
             Objects.requireNonNull(
                 write.execute(status -> {
                   serialize();
+                  requireCallerStillWaits();
                   var retained = byDigest(artifact.digest());
                   if (retained.isPresent()) {
                     if (retained.orElseThrow().revoked()) {
@@ -295,6 +298,14 @@ public final class WorldFirstWalkInstallationRegistry {
   private static void requireInstance(UUID gameInstanceId) {
     if (gameInstanceId == null || gameInstanceId.equals(new UUID(0, 0))) {
       throw new IllegalArgumentException("Non-nil canonical game instance required");
+    }
+  }
+
+  private static void requireCallerStillWaits() {
+    var call = Context.current();
+    var deadline = call.getDeadline();
+    if (call.isCancelled() || (deadline != null && deadline.isExpired())) {
+      throw unavailable("The caller of this first-walk registration no longer waits for it");
     }
   }
 

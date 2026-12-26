@@ -2938,13 +2938,17 @@ jobs:
 
       - name: Publish the release
         id: publish
-        run: bash ./dev-tools/hosted/playtest/publish-release.sh
+        run: bash ./dev-tools/hosted/playtest/publish-release.sh images
 
       - name: Attest the release
-        if: ${{ steps.publish.outputs.digest != '' }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ghcr.io/benhook1013/firemud-playable-release
           subject-digest: ${{ steps.publish.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
+
+      - name: Make it the current release
+        env:
+          RELEASE_DIGEST: ${{ steps.publish.outputs.digest }}
+        run: bash ./dev-tools/hosted/playtest/publish-release.sh current

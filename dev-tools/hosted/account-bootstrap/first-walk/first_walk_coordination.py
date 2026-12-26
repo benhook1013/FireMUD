@@ -50,12 +50,17 @@ def refresh(cluster, keys, wait):
     require(held["bindingId"] == binding_id == found["data"]["bindingId"],
             "Coordination Redis has other volumes, scripts or another version than this installation started with. "
             "Nothing was changed; Account's earlier evidence does not cover it")
-    if held["primaryRunId"] == run_id:
-        return {"bindingId": binding_id, "fence": held["fence"]}
-    wanted = _config(binding_id, held["fence"] + 1, run_id)
+    fence = held["fence"] + (held["primaryRunId"] != run_id)
+    wanted = _config(binding_id, fence, run_id)
+
+    def seen():
+        return cluster.exec(layout.ACCOUNT, "cat", _MOUNTED).strip() == wanted["data"]["binding.json"]
+
+    # An earlier run may have been cut off after it wrote the binding and before Account's file showed it.
+    if fence == held["fence"] and (not cluster.running(layout.ACCOUNT) or seen()):
+        return {"bindingId": binding_id, "fence": fence}
     with cluster.locked_session(layout.DATABASES[layout.ACCOUNT], _LOCK + binding_id):
         cluster.apply([wanted])
         if cluster.running(layout.ACCOUNT):
-            wait(lambda: cluster.exec(layout.ACCOUNT, "cat", _MOUNTED).strip() == wanted["data"]["binding.json"],
-                 180, "Account to see the new Coordination binding")
-    return {"bindingId": binding_id, "fence": held["fence"] + 1}
+            wait(seen, 180, "Account to see the new Coordination binding")
+    return {"bindingId": binding_id, "fence": fence}
