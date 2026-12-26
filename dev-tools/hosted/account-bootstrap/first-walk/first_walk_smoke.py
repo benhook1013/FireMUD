@@ -48,7 +48,7 @@ class StepClock:
 class SmokeInstall(FirstWalkInstall):
     def step_walk(self):
         self.ensure_registered()
-        with self._answering() as attestor:
+        with self.answering() as attestor:
             return {"sessions": smoke_proof(self.cluster, self.keys, playing=attestor.play)}
 
 
