@@ -259,7 +259,8 @@ class KeysTest(unittest.TestCase):
         token = "session:auth:token:" + "a" * 64
         receipt = f"session:auth:creation-admission:{{{token}}}:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
         for command in (("TIME",), ("EVALSHA", "x", "1", token), ("EVALSHA", "x", "2", token, receipt),
-                        ("SET", receipt, "x"), ("PEXPIRETIME", receipt), ("INFO", "server")):
+                        ("SET", receipt, "x"), ("PEXPIRETIME", receipt), ("INFO", "server"),
+                        ("DEL", "session:auth:account:1:" + "a" * 64)):
             with self.subTest(account=command):
                 self.assertEqual(dry_run(*command, user="account_coord_app"), "OK")
         # Account only reads whether Gateway takes browser tokens; Gateway keeps that record and the spent ones.
@@ -268,7 +269,8 @@ class KeysTest(unittest.TestCase):
         self.assertIn("no permissions", dry_run("HSET", ready, "state", "OPEN", user="account_coord_app"))
         self.assertEqual(dry_run("HSET", ready, "state", "OPEN", user="gateway_coord_app"), "OK")
         self.assertIn("no permissions", dry_run("GET", token, user="gateway_coord_app"))
-        for command in (("DEL", token), ("SET", "session:auth:creation-admission:other", "x")):
+        for command in (("DEL", token), ("DEL", "session:auth:tenant:1:" + "a" * 64),
+                        ("SET", "session:auth:creation-admission:other", "x")):
             with self.subTest(account_refused=command):
                 self.assertIn("no permissions", dry_run(*command, user="account_coord_app"))
 

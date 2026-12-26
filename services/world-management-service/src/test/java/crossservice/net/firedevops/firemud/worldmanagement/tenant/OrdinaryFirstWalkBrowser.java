@@ -78,6 +78,14 @@ final class OrdinaryFirstWalkBrowser implements AutoCloseable {
     return value;
   }
 
+  /** Logs out on the page. The cookies it was given can stay usable for a moment longer. */
+  void logOut() throws Exception {
+    var response =
+        send(signedIn("/logout").header("Idempotency-Key", UUID.randomUUID().toString()), body());
+    assertThat(response.statusCode()).as(response.body()).isIn(200, 202);
+    assertThat(send(signedIn("/bootstrap/worlds"), null).statusCode()).isEqualTo(401);
+  }
+
   OrdinaryFirstWalkCluster.Connection open(String cookie) {
     return new OrdinaryFirstWalkCluster.Connection(
         HttpClient.newHttpClient(),
