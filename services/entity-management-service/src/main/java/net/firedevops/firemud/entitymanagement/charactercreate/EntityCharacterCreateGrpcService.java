@@ -1,6 +1,7 @@
 package net.firedevops.firemud.entitymanagement.charactercreate;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
@@ -32,6 +33,11 @@ public final class EntityCharacterCreateGrpcService
       EntityCharacterCreateService owner, MeterRegistry meterRegistry) {
     this.owner = Objects.requireNonNull(owner);
     this.meterRegistry = Objects.requireNonNull(meterRegistry);
+  }
+
+  /** Register only this guarded definition on the caller-owned mTLS server. */
+  public ServerServiceDefinition bindPrivate() {
+    return owner.callerAccess().bind(bindService());
   }
 
   @Override

@@ -2,14 +2,17 @@ package net.firedevops.firemud.entitymanagement.charactercreate;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Status;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import net.firedevops.firemud.account.v1.ReadOriginalCharacterCreateProtectionRequest;
-import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.security.PrivateMethodAccess;
 import net.firedevops.firemud.entitymanagement.client.AccountCharacterCreateSourceClient;
 import net.firedevops.firemud.entitymanagement.client.WorldCharacterCreateLifecycleClient;
 import net.firedevops.firemud.entitymanagement.v1.AbortProtectedCharacterCreateRequest;
 import net.firedevops.firemud.entitymanagement.v1.CommitProtectedCharacterCreateRequest;
 import net.firedevops.firemud.entitymanagement.v1.EntityCharacterCreateOutcome;
+import net.firedevops.firemud.entitymanagement.v1.EntityCharacterCreateServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.EntityCharacterCreateTerminal;
 import net.firedevops.firemud.entitymanagement.v1.ReadEntityCharacterCreateTerminalRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadOriginalCharacterCreateLifecycleProtectionRequest;
@@ -19,6 +22,16 @@ import net.firedevops.firemud.worldmanagement.v1.ReadOriginalCharacterCreateLife
  * zero-roster/actor/association/terminal transaction; no protection is released here.
  */
 public final class EntityCharacterCreateService {
+  private static final String COMMIT =
+      EntityCharacterCreateServiceGrpc.getCommitProtectedCharacterCreateMethod()
+          .getFullMethodName();
+  private static final String ABORT =
+      EntityCharacterCreateServiceGrpc.getAbortProtectedCharacterCreateMethod().getFullMethodName();
+  private static final String READ =
+      EntityCharacterCreateServiceGrpc.getReadEntityCharacterCreateTerminalMethod()
+          .getFullMethodName();
+
+  private final PrivateMethodAccess access;
   private final String namespace;
   private final AccountCharacterCreateSourceClient account;
   private final GameSessionCharacterCreateProtectionReader gameSession;
@@ -36,8 +49,13 @@ public final class EntityCharacterCreateService {
       WorldCharacterCreateLifecycleClient world,
       EntityCharacterCreateSource source,
       EntityCharacterCreateRepository repository) {
-    if (!GrpcPeerIdentity.isValidNamespace(namespace))
-      throw new IllegalArgumentException("Canonical namespace required");
+    this.access =
+        new PrivateMethodAccess(
+            Map.of(
+                PrivateMethodAccess.workload(namespace, "account-service"),
+                    Set.of(COMMIT, ABORT, READ),
+                PrivateMethodAccess.workload(namespace, "game-session-service"), Set.of(READ),
+                PrivateMethodAccess.workload(namespace, "world-management-service"), Set.of(READ)));
     this.namespace = namespace;
     this.account = Objects.requireNonNull(account);
     this.gameSession = Objects.requireNonNull(gameSession);
@@ -46,7 +64,12 @@ public final class EntityCharacterCreateService {
     this.repository = Objects.requireNonNull(repository);
   }
 
+  PrivateMethodAccess callerAccess() {
+    return access;
+  }
+
   public EntityCharacterCreateTerminal commit(CommitProtectedCharacterCreateRequest request) {
+    access.requireCaller(COMMIT);
     requireMutation(request);
     var existing = repository.replay(request);
     if (existing.isPresent()) return existing.orElseThrow();
@@ -54,7 +77,7 @@ public final class EntityCharacterCreateService {
   }
 
   public EntityCharacterCreateTerminal abort(AbortProtectedCharacterCreateRequest request) {
-    EntityCharacterCreatePeerInterceptor.requirePeer(namespace, true);
+    access.requireCaller(ABORT);
     EntityCharacterCreateBindings.exact(request);
     if (!request.hasCreation()) throw EntityCharacterCreateBindings.invalid();
     EntityCharacterCreateBindings.id(request.getAbortRequestId());
@@ -72,7 +95,7 @@ public final class EntityCharacterCreateService {
   }
 
   public EntityCharacterCreateTerminal read(ReadEntityCharacterCreateTerminalRequest request) {
-    EntityCharacterCreatePeerInterceptor.requirePeer(namespace, false);
+    access.requireCaller(READ);
     EntityCharacterCreateRepository.outsideTransaction();
     EntityCharacterCreateBindings.exact(request);
     if (!request.hasOriginal()) throw EntityCharacterCreateBindings.invalid();
@@ -88,7 +111,6 @@ public final class EntityCharacterCreateService {
   }
 
   private void requireMutation(CommitProtectedCharacterCreateRequest request) {
-    EntityCharacterCreatePeerInterceptor.requirePeer(namespace, true);
     EntityCharacterCreateRepository.outsideTransaction();
     EntityCharacterCreateBindings.requireRequest(request);
     if (!namespace.equals(request.getOriginal().getTargetNamespace()))
