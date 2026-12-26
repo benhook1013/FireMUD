@@ -102,10 +102,10 @@ import net.firedevops.firemud.common.account.startsession.GrpcAccountInitialAdmi
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionSettlementClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionWorldParticipationSettlementClient;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Upload;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
-import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Upload;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
@@ -122,7 +122,6 @@ import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvi
 import net.firedevops.firemud.common.gamedesign.RealmPolicyPublishedEvidence;
 import net.firedevops.firemud.common.gamedesign.RealmPolicySnapshot;
 import net.firedevops.firemud.common.gamedesign.RealmPolicySource;
-import net.firedevops.firemud.common.gamedesign.TemplateConfigSourceValues;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationClient;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationReadEvidence;
 import net.firedevops.firemud.common.gamesession.GrpcOriginalStartSessionCurrentAttemptClient;
@@ -5100,7 +5099,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 .hasMessage("Unlisted zone part");
             service.stage(Upload.forPart(binding, ref.digest()), ref.digest(), bytes);
             bytes[0] ^= 1;
-            assertThatThrownBy(() -> service.stage(Upload.forPart(binding, ref.digest()), ref.digest(), bytes))
+            assertThatThrownBy(
+                    () -> service.stage(Upload.forPart(binding, ref.digest()), ref.digest(), bytes))
                 .hasMessageContaining("part digest or size differs")
                 .hasNoCause();
           });
@@ -5108,13 +5108,21 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           .isEqualTo(content.manifest().parts().size());
       assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part_pin"))).isOne();
       var prepared =
-          world.dsl().fetch("SELECT template_id,private_row_key FROM world_draft_part_place ORDER BY template_id");
+          world
+              .dsl()
+              .fetch(
+                  "SELECT template_id,private_row_key FROM world_draft_part_place ORDER BY template_id");
       assertThat(prepared).isNotEmpty();
       assertThatThrownBy(() -> service.apply(application))
           .hasStackTraceContaining("Incomplete world part set");
-      assertThat(world.dsl().fetch("SELECT template_id,private_row_key FROM world_draft_part_place ORDER BY template_id"))
+      assertThat(
+              world
+                  .dsl()
+                  .fetch(
+                      "SELECT template_id,private_row_key FROM world_draft_part_place ORDER BY template_id"))
           .isEqualTo(prepared);
-      assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("world_design_aggregate_epoch"))).isZero();
+      assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("world_design_aggregate_epoch")))
+          .isZero();
       assertThat(service.readCommitted(application)).isEmpty();
       assertThat(topology.readCommitted(plan)).isEmpty();
       assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("room"))).isZero();
@@ -5124,7 +5132,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         further.map(value -> new WorldContentFixture.Sample("commit", value)).orElse(null)) {
       further.ifPresent(value ->
           WorldManifest.split(
-              value, (part, bytes) -> service.stage(Upload.forPart(plan.binding(), part.digest()), part.digest(), bytes)));
+              value,
+              (part, bytes) ->
+                  service.stage(
+                      Upload.forPart(plan.binding(), part.digest()), part.digest(), bytes)));
       try (var activation =
           further.map(value -> new WorldContentFixture.Sample("activate", value)).orElse(null)) {
         applied = service.apply(application);

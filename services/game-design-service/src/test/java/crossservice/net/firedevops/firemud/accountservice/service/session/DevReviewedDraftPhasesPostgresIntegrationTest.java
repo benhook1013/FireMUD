@@ -547,7 +547,10 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     var held = retained(operation);
     assertThat(world.count("world_draft_part")).isEqualTo(half);
     var prepared =
-        world.dsl().fetch("SELECT template_id,private_row_key FROM world_draft_part_place ORDER BY template_id");
+        world
+            .dsl()
+            .fetch(
+                "SELECT template_id,private_row_key FROM world_draft_part_place ORDER BY template_id");
     assertThat(prepared).isNotEmpty();
     assertThat(world.count("world_design_aggregate_epoch")).isZero();
     assertThat(world.count("world_draft_part_activation")).isZero();
@@ -571,8 +574,10 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     assertThat(world.count("world_draft_part_transition")).isZero();
     assertThat(world.count("world_draft_part_place")).isZero();
     assertThat(
-            world.dsl().fetch(
-                "SELECT template_id,private_row_key FROM world_authored_topology_identity ORDER BY template_id"))
+            world
+                .dsl()
+                .fetch(
+                    "SELECT template_id,private_row_key FROM world_authored_topology_identity ORDER BY template_id"))
         .containsAll(prepared);
     assertThat(gameDesign.count("game_design_draft_commit")).isEqualTo(1);
   }
