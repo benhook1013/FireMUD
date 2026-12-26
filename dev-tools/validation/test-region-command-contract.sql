@@ -1,0 +1,120 @@
+-- Run with psql -X -v ON_ERROR_STOP=1 -f against an isolated PostgreSQL database.
+-- All objects and examples are rolled back. Keep the owners' schemas separate.
+BEGIN;
+SET LOCAL lock_timeout = '500ms';
+CREATE SCHEMA contract_session;
+SET LOCAL search_path = contract_session;
+CREATE TABLE existing_data AS SELECT 42 AS value;
+\ir ../../services/game-session-service/src/contract/V1093__region_commands.sql
+
+DO $test$
+DECLARE
+    tenant UUID := gen_random_uuid();
+    instance UUID := gen_random_uuid();
+    region UUID := gen_random_uuid();
+    actor UUID := gen_random_uuid();
+    namespace UUID := gen_random_uuid();
+    connection UUID := gen_random_uuid();
+    subject UUID := gen_random_uuid();
+    batch UUID := gen_random_uuid();
+BEGIN
+    INSERT INTO gs_command_region (tenant_id,game_instance_id,region_id,region_epoch,
+        executor_fence,owner_count,tick_interval_ms,state)
+    VALUES (tenant,instance,region,1,'opaque',7,250,'ACTIVE');
+    INSERT INTO gs_command_session (tenant_id,game_instance_id,namespace_id,actor_id,session_id,
+        subject_id,binding_generation,connection_server,front_end_generation,served_until,capacity)
+    VALUES (tenant,instance,namespace,actor,connection,subject,1,'holder',1,now(),1);
+    BEGIN
+        UPDATE gs_command_session SET end_reason = 'NOT_SERVED';
+        RAISE EXCEPTION 'absence on this server cannot end a session';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        UPDATE gs_command_session SET places_used = 2;
+        RAISE EXCEPTION 'capacity exceeded';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    INSERT INTO gs_region_command (tenant_id,game_instance_id,command_id,region_id,region_epoch,
+        namespace_id,playable_state_scope,subject_id,actor_id,session_id,binding_generation,
+        front_end_generation,session_sequence,content_fingerprint,normalized_request,command_revision,
+        actor_order,priority,due_tick_id,source_kind,lane,cost,first_tick,depends_on_place,is_step,path_number,
+        accepted_at,state)
+    VALUES (tenant,instance,uuidv7(),region,1,namespace,'SHARED',subject,actor,connection,1,
+        1,1,'v1:a','north',1,1,0,0,'command','ACTION',1,0,true,true,1,now(),'WAITING');
+    INSERT INTO gs_command_batch (tenant_id,game_instance_id,region_id,region_epoch,tick_id,
+        batch_id,executor_fence,owner_count,member_count,world_count,sealed_at)
+    VALUES (tenant,instance,region,1,0,batch,'opaque',7,1,0,now());
+    BEGIN
+        INSERT INTO gs_command_batch (tenant_id,game_instance_id,region_id,region_epoch,tick_id,
+            batch_id,executor_fence,owner_count,member_count,world_count,sealed_at)
+        VALUES (tenant,instance,region,2,1,gen_random_uuid(),'other',8,1,0,now());
+        RAISE EXCEPTION 'second open batch';
+    EXCEPTION WHEN unique_violation THEN NULL;
+    END;
+    UPDATE gs_region_command SET state='IN_BATCH',batch_id=batch,ordinal=0,
+        plan_cost=1,step_delay_ms=0,plan_refusal='WALL';
+    BEGIN
+        UPDATE gs_region_command SET state='APPLIED',result_version=1,finished_at=now();
+        RAISE EXCEPTION 'changed local refusal';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    UPDATE gs_region_command SET state='REFUSED',reason='WALL',finished_at=now();
+    UPDATE gs_command_batch SET finished_at=now();
+    INSERT INTO gs_tick_notice VALUES (tenant,instance,region,1,0);
+    IF (SELECT value FROM existing_data) IS DISTINCT FROM 42 THEN
+        RAISE EXCEPTION 'changed existing data';
+    END IF;
+END;
+$test$;
+
+CREATE SCHEMA contract_world;
+SET LOCAL search_path = contract_world;
+CREATE TABLE existing_data AS SELECT 42 AS value;
+\ir ../../services/world-management-service/src/contract/V1081__region_move_answers.sql
+
+DO $test$
+DECLARE
+    tenant UUID := gen_random_uuid();
+    instance UUID := gen_random_uuid();
+    region UUID := gen_random_uuid();
+    batch UUID := gen_random_uuid();
+BEGIN
+    INSERT INTO world_move_region VALUES (tenant,instance,region,1,'opaque',7,-1,NULL,NULL);
+    INSERT INTO world_move_batch VALUES (tenant,instance,batch,region,1,0,'opaque',7,now(),sha256('batch'),3);
+    INSERT INTO world_move_answer VALUES
+        (tenant,instance,batch,0,uuidv7(),gen_random_uuid(),uuidv7(),'APPLIED',1,NULL),
+        (tenant,instance,batch,1,uuidv7(),gen_random_uuid(),uuidv7(),'REFUSED',NULL,'WALL'),
+        (tenant,instance,batch,3,uuidv7(),gen_random_uuid(),uuidv7(),'NEVER',NULL,NULL);
+    BEGIN
+        INSERT INTO world_move_answer VALUES
+            (tenant,instance,batch,1,uuidv7(),gen_random_uuid(),uuidv7(),'NEVER',NULL,NULL);
+        RAISE EXCEPTION 'duplicate ordinal';
+    EXCEPTION WHEN unique_violation THEN NULL;
+    END;
+    BEGIN
+        UPDATE world_move_answer SET new_version=2 WHERE result='NEVER';
+        RAISE EXCEPTION 'version on NEVER';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        UPDATE world_move_region SET settled_batch_id=batch;
+        RAISE EXCEPTION 'settlement missing digest';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    UPDATE world_move_region SET settled_batch_id=batch,settled_digest=sha256('batch'),
+        executor_fence='successor',owner_count=9,last_batch_tick=0;
+    BEGIN
+        DELETE FROM world_move_answer;
+        DELETE FROM world_move_batch;
+        RAISE EXCEPTION 'deleted the current settlement';
+    EXCEPTION WHEN foreign_key_violation THEN NULL;
+    END;
+    IF (SELECT count(*) FROM world_move_answer) <> 3 THEN
+        RAISE EXCEPTION 'lost settlement answers';
+    END IF;
+    IF (SELECT value FROM existing_data) IS DISTINCT FROM 42 THEN
+        RAISE EXCEPTION 'changed existing data';
+    END IF;
+END;
+$test$;
+ROLLBACK;
