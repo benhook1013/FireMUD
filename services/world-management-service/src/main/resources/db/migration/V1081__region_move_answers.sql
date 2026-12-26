@@ -1,3 +1,7 @@
+-- The unique (tenant, game, room) key also covers its two-column prefix.
+-- With stale statistics the shorter index can scan the world for each move.
+DROP INDEX idx_room_instance_tenant_game;
+
 -- Only Settle installs an owner. Preserve its exact request even after an
 -- Apply by that owner, so a lost Settle response can still be recovered.
 CREATE TABLE world_move_region (
