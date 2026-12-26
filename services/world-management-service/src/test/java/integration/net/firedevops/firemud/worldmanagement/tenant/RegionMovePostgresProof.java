@@ -87,15 +87,20 @@ public final class RegionMovePostgresProof {
     }
   }
 
+  /** The same two statements for the separate many-world plan test. */
+  public static List<String> routeQueries() {
+    return List.of(RegionMoveLocations.routeQuery(false), RegionMoveLocations.routeQuery(true));
+  }
+
   // The planner can flatten ordinary CTEs. Bound the search between materialization points
   // instead of asserting a time that varies with database load and connection history.
   private static void checkRouteJoinBudget() {
-    for (boolean locked : List.of(false, true)) {
-      var query = RegionMoveLocations.routeQuery(locked).toUpperCase(java.util.Locale.ROOT);
-      assertThat(query.split("\\bAS\\s+MATERIALIZED\\s*\\(").length - 1).isEqualTo(3);
+    for (String route : routeQueries()) {
+      String query = route.toUpperCase(java.util.Locale.ROOT);
+      assertThat(query.split("\\bAS\\s+MATERIALIZED\\s*\\(").length - 1).isEqualTo(4);
       // Each CTE body and the outer SELECT has its own join search.
       String[] selects = query.split("\\bSELECT\\b");
-      assertThat(selects).hasSize(5); // WITH prefix, world, actors, sources and exits.
+      assertThat(selects).hasSize(6); // WITH prefix, picks, world, actors, sources and exits.
       for (int i = 1; i < selects.length; i++) {
         String group = selects[i];
         assertThat(group.split("\\bJOIN\\b").length - 1).as(group).isLessThanOrEqualTo(2);
