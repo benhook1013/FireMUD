@@ -29,7 +29,11 @@ import net.firedevops.firemud.worldmanagement.v1.SettleRegionRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** One serial execution per owned region. All durable state comes back from install on takeover. */
+/**
+ * One serial execution per region. Scheduler admission transfers exclusive tick state to a single
+ * worker until completion, including during grouped selection. A renewal or retirement may run
+ * concurrently but touches only the lease control and immutable inputs.
+ */
 final class RegionRun {
   private static final Logger LOG = LoggerFactory.getLogger(RegionRun.class);
 
@@ -67,9 +71,7 @@ final class RegionRun {
   boolean finished;
   private int failures;
   private String stallReason;
-  private volatile RegionLeases.Lease lease;
-  private volatile boolean lost;
-  private volatile long renewAt;
+  private final LeaseControl control = new LeaseControl();
   Phase phase = Phase.INSTALL;
   long due;
   long retryAt;
@@ -107,18 +109,50 @@ final class RegionRun {
     return Deadline.after(services.settings.callBudgetMs(), TimeUnit.MILLISECONDS);
   }
 
-  private void scheduleRenewal(long started) {
-    renewAt = started + TimeUnit.MILLISECONDS.toNanos(services.settings.leaseMs()) / 3;
+  /**
+   * Publication, activation and withdrawal serialize only local state changes. A late acquisition
+   * after shutdown is withdrawn immediately. Network operations never take the monitor.
+   */
+  private static final class LeaseControl {
+    private volatile RegionLeases.Lease lease;
+    private volatile boolean lost;
+    private volatile long renewAt;
+
+    synchronized boolean publish(RegionLeases.Lease acquired, long nextRenewal) {
+      if (lost) {
+        acquired.retire();
+        return false;
+      }
+      renewAt = nextRenewal;
+      lease = acquired;
+      return true;
+    }
+
+    synchronized boolean activate(RegionOwner owner) {
+      if (lost) return false;
+      lease.activated(owner);
+      return true;
+    }
+
+    synchronized void retire() {
+      if (lost) return;
+      lost = true;
+      if (lease != null) lease.retire();
+    }
+  }
+
+  private long nextRenewal(long started) {
+    return started + TimeUnit.MILLISECONDS.toNanos(services.settings.leaseMs()) / 3;
   }
 
   boolean renewalDue(long now) {
-    return !lost && lease != null && now - renewAt >= 0;
+    return !lost() && control.lease != null && now - control.renewAt >= 0;
   }
 
   void renew() {
     long start = now();
     try {
-      if (!lost && lease.renew()) scheduleRenewal(start);
+      if (!lost() && control.lease.renew()) control.renewAt = nextRenewal(start);
       else retire();
     } catch (RuntimeException unavailable) {
       retire();
@@ -126,18 +160,16 @@ final class RegionRun {
   }
 
   void retire() {
-    lost = true;
-    var held = lease;
-    if (held != null) held.retire();
+    control.retire();
   }
 
   boolean lost() {
-    return lost;
+    return control.lost;
   }
 
   private boolean current() {
     try {
-      if (!lost && lease.current() && !lost) return true;
+      if (!lost() && control.lease.current() && !lost()) return true;
     } catch (RuntimeException unavailable) {
       LOG.warn("Could not confirm region lease");
     }
@@ -193,7 +225,7 @@ final class RegionRun {
 
   /** Never loop on an error. Only a later dispatch can use a retry slot. */
   void run() {
-    if (lost) return;
+    if (lost()) return;
     try {
       switch (phase) {
         case INSTALL -> install();
@@ -214,7 +246,7 @@ final class RegionRun {
   }
 
   private void install() {
-    if (lease == null) {
+    if (control.lease == null) {
       long start = now();
       var grant =
           services.leases.acquire(target.region(), target.epoch(), services.settings.leaseMs());
@@ -222,17 +254,12 @@ final class RegionRun {
         retire();
         return;
       }
-      scheduleRenewal(start);
-      lease = grant.get();
-      if (lost) {
-        lease.retire();
-        return;
-      }
+      if (!control.publish(grant.get(), nextRenewal(start))) return;
     } else if (!current()) {
       return;
     }
     // Repeat the identical fence and correlation if the installation commit reply was lost.
-    var installed = services.recovery.install(target, owner, lease.correlation());
+    var installed = services.recovery.install(target, owner, control.lease.correlation());
     if (!current()) return;
     failures = 0;
     lastTick = installed.lastTick();
@@ -334,8 +361,7 @@ final class RegionRun {
       retryAt = now() + TimeUnit.MILLISECONDS.toNanos(50);
       return;
     }
-    if (lost) return;
-    lease.activated(owner);
+    if (!control.activate(owner)) return;
     firstProbe.clear();
     failures = 0;
     takeover = false;
@@ -358,7 +384,7 @@ final class RegionRun {
       stall("plan mismatch");
       return;
     }
-    if (deadline.isExpired() || lost) {
+    if (deadline.isExpired() || lost()) {
       failed("plan deadline");
       return;
     }
@@ -413,7 +439,7 @@ final class RegionRun {
   }
 
   private void finish(boolean recovering) {
-    if (lost || (failures > 0 && !current())) return;
+    if (lost() || (failures > 0 && !current())) return;
     var progress = new BatchTransitions.Progress(owner, lastTick, Optional.of(batch.id()));
     if (BatchTransitions.finish(progress, owner, batch, false, answers)
         != BatchTransitions.Finish.COMMIT) {
@@ -441,7 +467,7 @@ final class RegionRun {
   private void failed(String reason) {
     if (phase == Phase.STALL
         || (phase == Phase.INSTALL
-            && (lease == null || failures + 1 >= services.settings.attempts()))) {
+            && (control.lease == null || failures + 1 >= services.settings.attempts()))) {
       retire();
       LOG.error("Region could not install or record stall");
       return;

@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -40,6 +41,10 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
   private final RegionCommands.Recovery recovery;
   private final Script script;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification =
+          "The injected template must retain the guarded coordination connection factory.")
   public RegionalLeaseOwner(
       @CoordinationRedis StringRedisTemplate commands, RegionCommands.Recovery recovery)
       throws IOException {
@@ -152,6 +157,9 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     }
 
     @Override
+    @SuppressFBWarnings(
+        value = "EI_EXPOSE_REP2",
+        justification = "RegionOwner is an immutable protobuf message.")
     public synchronized void activated(RegionOwner owner) {
       if (retired
           || !region.equals(owner.getRegion())
