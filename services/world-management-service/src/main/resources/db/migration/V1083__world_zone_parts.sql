@@ -5,7 +5,21 @@ CREATE TABLE world_draft_part (
 );
 CREATE TABLE world_draft_upload (
     commit_id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL,
+    version_id UUID NOT NULL,
+    game_design_version_row_id BIGINT NOT NULL CHECK (game_design_version_row_id>0),
     binding_digest VARCHAR(71) NOT NULL CHECK (binding_digest ~ '^sha256:[0-9a-f]{64}$')
+);
+-- Expected digests and received pins are separate. Knowing a digest, even one used by
+-- another commit, is not evidence that this upload delivered that part.
+CREATE TABLE world_draft_part_slot (
+    commit_id UUID NOT NULL REFERENCES world_draft_upload(commit_id),
+    digest VARCHAR(71) NOT NULL,
+    region_key VARCHAR(64) NOT NULL,
+    zone_key VARCHAR(64) NOT NULL,
+    part_number INTEGER NOT NULL,
+    part_bytes INTEGER NOT NULL CHECK (part_bytes BETWEEN 1 AND 262144),
+    PRIMARY KEY (commit_id,digest)
 );
 CREATE TABLE world_draft_part_pin (
     commit_id UUID NOT NULL REFERENCES world_draft_upload(commit_id),
@@ -14,7 +28,8 @@ CREATE TABLE world_draft_part_pin (
     part_number INTEGER NOT NULL CHECK (part_number >= 0),
     digest VARCHAR(71) NOT NULL REFERENCES world_draft_part(digest),
     PRIMARY KEY (commit_id,region_key,zone_key,part_number),
-    UNIQUE (commit_id,digest)
+    UNIQUE (commit_id,digest),
+    FOREIGN KEY (commit_id,digest) REFERENCES world_draft_part_slot(commit_id,digest)
 );
 -- Lead each index with the selective key. A freshly allocated version has no column statistics:
 -- competing (commit_id, family, ...) prefixes can turn exact probes into whole-family scans.
@@ -26,6 +41,7 @@ INSERT INTO world_runtime_family_classification
     (family_id, relation_name, family_role, state_class, fresh_disposition)
 VALUES ('world_draft_part', 'world_draft_part', 'SOURCE', 'NOT_PAYLOAD', 'SOURCE_ONLY'),
     ('world_draft_upload', 'world_draft_upload', 'SOURCE', 'NOT_PAYLOAD', 'SOURCE_ONLY'),
+    ('world_draft_part_slot', 'world_draft_part_slot', 'SOURCE', 'NOT_PAYLOAD', 'SOURCE_ONLY'),
     ('world_draft_part_pin', 'world_draft_part_pin', 'SOURCE', 'NOT_PAYLOAD', 'SOURCE_ONLY');
 
 -- [jooq ignore start]
@@ -36,6 +52,8 @@ ALTER TABLE world_draft_part ADD CONSTRAINT ck_world_draft_part_digest
 CREATE TRIGGER immutable_world_part BEFORE UPDATE OR DELETE OR TRUNCATE ON world_draft_part
     FOR EACH STATEMENT EXECUTE FUNCTION world_reject_authored_source_history_mutation();
 CREATE TRIGGER immutable_world_upload BEFORE UPDATE OR DELETE OR TRUNCATE ON world_draft_upload
+    FOR EACH STATEMENT EXECUTE FUNCTION world_reject_authored_source_history_mutation();
+CREATE TRIGGER immutable_world_slot BEFORE UPDATE OR DELETE OR TRUNCATE ON world_draft_part_slot
     FOR EACH STATEMENT EXECUTE FUNCTION world_reject_authored_source_history_mutation();
 CREATE TRIGGER immutable_world_pin BEFORE UPDATE OR DELETE OR TRUNCATE ON world_draft_part_pin
     FOR EACH STATEMENT EXECUTE FUNCTION world_reject_authored_source_history_mutation();

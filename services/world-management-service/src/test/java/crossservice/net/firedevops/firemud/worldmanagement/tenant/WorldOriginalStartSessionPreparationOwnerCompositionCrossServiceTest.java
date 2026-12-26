@@ -105,6 +105,7 @@ import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessio
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Upload;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
@@ -5078,16 +5079,34 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       WorldManifest.split(
           content,
           (ref, bytes) -> {
-            if (!ref.equals(first)) return;
+            if (!ref.equals(first)) {
+              if (ref.equals(content.manifest().parts().get(1))) {
+                var wrong =
+                    new Upload(
+                        binding.commitId(),
+                        content.manifest().sourceDigest(),
+                        binding.target().canonicalTenantId(),
+                        binding.target().canonicalVersionId(),
+                        binding.target().gameDesignVersionRowId(),
+                        Optional.empty());
+                assertThatThrownBy(() -> service.stage(wrong, ref.digest(), bytes))
+                    .hasMessage("Unlisted zone part");
+              }
+              return;
+            }
+            var unlisted = content.manifest().sourceDigest();
             assertThatThrownBy(
-                    () -> service.stage(binding, content.manifest().sourceDigest(), bytes))
+                    () -> service.stage(Upload.forPart(binding, unlisted), unlisted, bytes))
                 .hasMessage("Unlisted zone part");
-            service.stage(binding, ref.digest(), bytes);
+            service.stage(Upload.forPart(binding, ref.digest()), ref.digest(), bytes);
             bytes[0] ^= 1;
-            assertThatThrownBy(() -> service.stage(binding, ref.digest(), bytes))
+            assertThatThrownBy(() -> service.stage(Upload.forPart(binding, ref.digest()), ref.digest(), bytes))
                 .hasMessageContaining("part digest or size differs")
                 .hasNoCause();
           });
+      assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part_slot")))
+          .isEqualTo(content.manifest().parts().size());
+      assertThat(world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part_pin"))).isOne();
       assertThatThrownBy(() -> service.apply(application))
           .hasStackTraceContaining("Incomplete world part set");
       assertThat(service.readCommitted(application)).isEmpty();
@@ -5099,7 +5118,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         further.map(value -> new WorldContentFixture.Sample("commit", value)).orElse(null)) {
       further.ifPresent(value ->
           WorldManifest.split(
-              value, (part, bytes) -> service.stage(plan.binding(), part.digest(), bytes)));
+              value, (part, bytes) -> service.stage(Upload.forPart(plan.binding(), part.digest()), part.digest(), bytes)));
       applied = service.apply(application);
     }
     assertThat(applications.readCommitted(application).orElseThrow().canonicalBytes())

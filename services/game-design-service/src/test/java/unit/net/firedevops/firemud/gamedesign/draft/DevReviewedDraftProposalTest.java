@@ -81,7 +81,15 @@ class DevReviewedDraftProposalTest {
           var wire = DevReviewedDraftGrpcCodec.stage(proposal, part.digest(), bytes);
           assertThat(wire.getSerializedSize())
               .isLessThanOrEqualTo(DevReviewedDraftGrpcCodec.MAX_PART_WIRE_BYTES);
-          assertThat(DevReviewedDraftGrpcCodec.stagedBinding(wire)).isEqualTo(proposal);
+          var upload = DevReviewedDraftGrpcCodec.stagedBinding(wire);
+          assertThat(upload.commitId()).isEqualTo(proposal.commitId());
+          assertThat(upload.bindingDigest()).isEqualTo(proposal.digest());
+          if (part.equals(content.manifest().parts().getFirst())) {
+            assertThat(upload.header()).contains(proposal);
+          } else {
+            assertThat(upload.header()).isEmpty();
+            assertThat(wire.getSerializedSize() - bytes.length).isLessThanOrEqualTo(512);
+          }
         });
     System.out.printf("WORLD_HEADER reviewed=%d%n", proposal.canonicalBytes().length);
   }

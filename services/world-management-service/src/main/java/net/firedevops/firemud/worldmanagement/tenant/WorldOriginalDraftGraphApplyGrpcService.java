@@ -56,9 +56,9 @@ public final class WorldOriginalDraftGraphApplyGrpcService
       return;
     }
     try {
-      var binding = DevReviewedDraftGrpcCodec.stagedBinding(wire);
-      applications.stage(binding, wire.getDigest(), wire.getCanonicalPart().toByteArray());
-      observer.onNext(DevReviewedDraftGrpcCodec.receipt(binding, wire.getDigest()));
+      var upload = DevReviewedDraftGrpcCodec.stagedBinding(wire);
+      applications.stage(upload, wire.getDigest(), wire.getCanonicalPart().toByteArray());
+      observer.onNext(DevReviewedDraftGrpcCodec.receipt(upload.commitId(), wire.getDigest()));
       observer.onCompleted();
     } catch (RuntimeException rejected) {
       deny(observer, Status.FAILED_PRECONDITION, "World part could not be staged");

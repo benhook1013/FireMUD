@@ -8,6 +8,7 @@ import java.util.Optional;
 import net.firedevops.firemud.common.authoring.AccountOriginalDraftOrderClient;
 import net.firedevops.firemud.common.authoring.AccountOriginalDraftOrderGrpcCodec;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Upload;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
 import net.firedevops.firemud.common.authoring.WorldOriginalDraftGraphApplyClient;
@@ -67,9 +68,9 @@ public final class GameDesignWorldSourceCommitService {
     read.setReadOnly(true);
   }
 
-  public void stage(StageWorldPartRequest wire, DraftCommitBinding binding) {
+  public void stage(StageWorldPartRequest wire, Upload upload) {
     outsideSql();
-    world.stage(wire, binding);
+    world.stage(wire, upload);
   }
 
   /** Independent read-only terminal; never acquires original authority or dispatches owner work. */

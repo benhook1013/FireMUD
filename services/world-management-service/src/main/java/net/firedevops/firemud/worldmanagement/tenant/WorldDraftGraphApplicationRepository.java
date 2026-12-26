@@ -8,6 +8,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Upload;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.gamedesign.DraftSynchronizedVisibilityEvidence;
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionBinding;
@@ -37,8 +38,8 @@ public class WorldDraftGraphApplicationRepository {
     startLocations = new WorldDraftStartLocationReceiptRepository(dsl);
   }
 
-  void stage(DraftCommitBinding binding, String digest, byte[] bytes) {
-    new WorldDraftParts(dsl).stage(binding, digest, bytes);
+  void stage(Upload upload, String digest, byte[] bytes) {
+    new WorldDraftParts(dsl).stage(upload, digest, bytes);
   }
 
   public Optional<WorldDraftGraphAppliedResult> readCommitted(

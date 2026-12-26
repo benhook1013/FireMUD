@@ -243,8 +243,12 @@ public final class WorldPlayableDevAuthoringManualFactory {
                   case ApplyOriginalDraftGraphRequest r ->
                       target.matches(
                           WorldOriginalDraftGraphApplyGrpcCodec.fromRequest(r).accountBinding());
-                  case StageWorldPartRequest part ->
-                      target.matches(DevReviewedDraftGrpcCodec.stagedBinding(part).target());
+                  case StageWorldPartRequest part -> {
+                    var upload = DevReviewedDraftGrpcCodec.stagedBinding(part);
+                    yield target.matchesIdentity(upload.tenantId(), upload.versionId())
+                        && target.gameDesignVersionRowId() == upload.versionRowId()
+                        && upload.header().map(header -> target.matches(header.target())).orElse(true);
+                  }
                   default -> false;
                 }),
         scoped(

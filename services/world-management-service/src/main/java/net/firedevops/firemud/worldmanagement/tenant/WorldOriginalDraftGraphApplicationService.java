@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Objects;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.Owner;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec.Upload;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceEvidence.OwnerBinding;
@@ -106,8 +107,8 @@ public final class WorldOriginalDraftGraphApplicationService {
     return graphApplications.apply(new WorldDraftGraphApplication(operation, plan));
   }
 
-  void stage(DraftCommitBinding binding, String digest, byte[] bytes) {
-    graphApplications.stage(binding, digest, bytes);
+  void stage(Upload upload, String digest, byte[] bytes) {
+    graphApplications.stage(upload, digest, bytes);
   }
 
   private static void requireSupportedOwnerVectors(

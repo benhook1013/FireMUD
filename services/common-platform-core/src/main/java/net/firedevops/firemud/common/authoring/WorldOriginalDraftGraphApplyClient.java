@@ -75,7 +75,7 @@ public final class WorldOriginalDraftGraphApplyClient
     }
   }
 
-  public void stage(StageWorldPartRequest wire, DraftCommitBinding binding) {
+  public void stage(StageWorldPartRequest wire, DevReviewedDraftGrpcCodec.Upload upload) {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive())
       throw new IllegalStateException("Part dispatch requires no ambient transaction");
@@ -83,7 +83,7 @@ public final class WorldOriginalDraftGraphApplyClient
         requireInitializedStub("World graph client is unavailable")
             .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
             .stageWorldPart(wire);
-    if (!reply.equals(DevReviewedDraftGrpcCodec.receipt(binding, wire.getDigest())))
+    if (!reply.equals(DevReviewedDraftGrpcCodec.receipt(upload.commitId(), wire.getDigest())))
       throw new IllegalStateException("World part receipt differs");
   }
 

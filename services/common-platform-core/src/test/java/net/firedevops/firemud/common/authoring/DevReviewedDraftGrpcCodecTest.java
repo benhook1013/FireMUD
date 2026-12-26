@@ -76,7 +76,10 @@ class DevReviewedDraftGrpcCodecTest {
         content,
         (ref, bytes) -> {
           var wire = DevReviewedDraftGrpcCodec.stage(reviewed, ref.digest(), bytes);
-          assertThat(DevReviewedDraftGrpcCodec.stagedBinding(wire)).isEqualTo(reviewed);
+          assertThat(DevReviewedDraftGrpcCodec.stagedBinding(wire).header()).contains(reviewed);
+          refused(() ->
+              DevReviewedDraftGrpcCodec.stagedBinding(
+                  wire.toBuilder().setCommitId(UUID.randomUUID().toString()).build()));
           refused(() ->
               DevReviewedDraftGrpcCodec.stagedBinding(
                   wire.toBuilder().setUnknownFields(UNKNOWN).build()));
@@ -86,8 +89,10 @@ class DevReviewedDraftGrpcCodecTest {
                   wire.toBuilder().setCanonicalPart(ByteString.copyFrom(bytes)).build()));
           refused(() ->
               DevReviewedDraftGrpcCodec.stagedBinding(
-                  DevReviewedDraftGrpcCodec.stage(
-                      reviewed, DevOperatorAction.sha256(bytes), bytes)));
+                  wire.toBuilder()
+                      .setCanonicalPart(ByteString.copyFrom(bytes))
+                      .setDigest(DevOperatorAction.sha256(bytes))
+                      .build()));
         });
   }
 

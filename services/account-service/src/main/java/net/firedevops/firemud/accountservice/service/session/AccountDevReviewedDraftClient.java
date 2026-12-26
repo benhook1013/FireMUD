@@ -82,7 +82,7 @@ final class AccountDevReviewedDraftClient {
           proposals
               .withDeadlineAfter(PROPOSAL_DEADLINE_SECONDS, TimeUnit.SECONDS)
               .stageWorldPart(DevReviewedDraftGrpcCodec.stage(binding, digest, bytes));
-      if (!reply.equals(DevReviewedDraftGrpcCodec.receipt(binding, digest)))
+      if (!reply.equals(DevReviewedDraftGrpcCodec.receipt(binding.commitId(), digest)))
         throw new IllegalStateException("World part receipt differs");
     } catch (StatusRuntimeException failure) {
       throw sanitized(failure);

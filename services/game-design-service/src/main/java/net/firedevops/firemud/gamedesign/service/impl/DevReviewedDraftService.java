@@ -73,14 +73,16 @@ final class DevReviewedDraftService {
 
   StageWorldPartResponse stage(StageWorldPartRequest wire) {
     outsideSql();
-    var binding = DevReviewedDraftGrpcCodec.stagedBinding(wire);
-    if (binding.world().orElseThrow().topicsDigest().equals(wire.getDigest())) {
+    var upload = DevReviewedDraftGrpcCodec.stagedBinding(wire);
+    if (upload.header().isPresent()
+        && upload.header().orElseThrow().world().orElseThrow().topicsDigest().equals(wire.getDigest())) {
+      var binding = upload.header().orElseThrow();
       write.executeWithoutResult(
           ignored -> coordinator.stageTopics(binding, wire.getCanonicalPart().toByteArray()));
     } else {
-      commits.stage(wire, binding);
+      commits.stage(wire, upload);
     }
-    return DevReviewedDraftGrpcCodec.receipt(binding, wire.getDigest());
+    return DevReviewedDraftGrpcCodec.receipt(upload.commitId(), wire.getDigest());
   }
 
   /** Locks and reads the exact current Draft; retains nothing. */

@@ -7,6 +7,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.gamedesign.v1.DevCommittedDraftPublishRequest;
 import net.firedevops.firemud.gamedesign.v1.DevCommittedDraftPublishResponse;
@@ -24,7 +25,7 @@ import net.firedevops.firemud.worldmanagement.v1.StageWorldPartResponse;
 public final class DevReviewedDraftGrpcCodec {
   public static final int MAX_REVIEW_BYTES = 64 * 1024;
   public static final int MAX_PART_WIRE_BYTES =
-      WorldManifest.MAX_PART_BYTES + MAX_REVIEW_BYTES + 256;
+      WorldManifest.MAX_PART_BYTES + MAX_REVIEW_BYTES + 512;
 
   /** The Account binding embeds the proposal twice, beside bounded Account source evidence. */
   public static final int MAX_ACCOUNT_BINDING_BYTES = 1024 * 1024;
@@ -57,52 +58,96 @@ public final class DevReviewedDraftGrpcCodec {
     }
   }
 
-  public static StageWorldPartRequest stage(
-      DraftCommitBinding binding, String digest, byte[] bytes) {
-    return closed(
-        StageWorldPartRequest.newBuilder()
-            .setCanonicalDraftBinding(ByteString.copyFrom(binding.canonicalBytes()))
-            .setDigest(digest)
-            .setCanonicalPart(ByteString.copyFrom(bytes))
-            .build(),
-        MAX_PART_WIRE_BYTES);
+  /** Later parts use a fixed-size reference to the target and the exact declared set. */
+  public record Upload(
+      UUID commitId,
+      String bindingDigest,
+      UUID tenantId,
+      UUID versionId,
+      long versionRowId,
+      Optional<DraftCommitBinding> header) {
+    public static Upload forPart(DraftCommitBinding binding, String digest) {
+      var target = binding.target();
+      var manifest = binding.world().orElseThrow(DevReviewedDraftGrpcCodec::invalid);
+      boolean first =
+          manifest.topicsDigest().equals(digest)
+              || manifest.parts().getFirst().digest().equals(digest);
+      return new Upload(
+          binding.commitId(),
+          binding.digest(),
+          target.canonicalTenantId(),
+          target.canonicalVersionId(),
+          target.gameDesignVersionRowId(),
+          first ? Optional.of(binding) : Optional.empty());
+    }
   }
 
-  /** Both hops verify the exact reviewed header, membership and bytes before retaining anything. */
-  public static DraftCommitBinding stagedBinding(StageWorldPartRequest wire) {
+  public static StageWorldPartRequest stage(
+      DraftCommitBinding binding, String digest, byte[] bytes) {
+    var upload = Upload.forPart(binding, digest);
+    var request =
+        StageWorldPartRequest.newBuilder()
+            .setCommitId(upload.commitId().toString())
+            .setBindingDigest(upload.bindingDigest())
+            .setTenantId(upload.tenantId().toString())
+            .setVersionId(upload.versionId().toString())
+            .setGameDesignVersionRowId(upload.versionRowId())
+            .setDigest(digest)
+            .setCanonicalPart(ByteString.copyFrom(bytes));
+    upload.header().ifPresent(value ->
+        request.setCanonicalDraftBinding(ByteString.copyFrom(value.canonicalBytes())));
+    return closed(request.build(), MAX_PART_WIRE_BYTES);
+  }
+
+  /** Both hops check the bytes. World checks each continuation against its durable declaration. */
+  public static Upload stagedBinding(StageWorldPartRequest wire) {
     closed(wire, MAX_PART_WIRE_BYTES);
     byte[] header = wire.getCanonicalDraftBinding().toByteArray();
     byte[] bytes = wire.getCanonicalPart().toByteArray();
-    if (header.length == 0
-        || header.length > MAX_REVIEW_BYTES
+    if (header.length > MAX_REVIEW_BYTES
+        || bytes.length == 0
         || bytes.length > WorldManifest.MAX_PART_BYTES
-        || !wire.getDigest().equals(DevOperatorAction.sha256(bytes))) throw invalid();
-    final DraftCommitBinding binding;
+        || !wire.getDigest().equals(DevOperatorAction.sha256(bytes))
+        || !wire.getBindingDigest().matches("sha256:[0-9a-f]{64}")
+        || wire.getGameDesignVersionRowId() <= 0) throw invalid();
     try {
-      binding =
-          DraftCommitBinding.fromStored(
-              new String(header, StandardCharsets.UTF_8), DevOperatorAction.sha256(header));
-    } catch (IllegalStateException malformed) {
+      var upload =
+          new Upload(
+              uploadId(wire.getCommitId()),
+              wire.getBindingDigest(),
+              uploadId(wire.getTenantId()),
+              uploadId(wire.getVersionId()),
+              wire.getGameDesignVersionRowId(),
+              header.length == 0
+                  ? Optional.empty()
+                  : Optional.of(DraftCommitBinding.fromStored(
+                      new String(header, StandardCharsets.UTF_8), wire.getBindingDigest())));
+      if (upload.header().isEmpty()) return upload;
+      var binding = upload.header().orElseThrow();
+      if (!upload.equals(Upload.forPart(binding, wire.getDigest()))) throw invalid();
+      var manifest = binding.world().orElseThrow();
+      if (wire.getDigest().equals(manifest.topicsDigest())) {
+        if (bytes.length != manifest.topicsBytes()) throw invalid();
+        WorldHelpTopics.fromStored(bytes);
+      } else {
+        manifest.parts().getFirst().verify(bytes);
+      }
+      return upload;
+    } catch (RuntimeException malformed) {
       throw invalid();
     }
-    var manifest = binding.world().orElseThrow(DevReviewedDraftGrpcCodec::invalid);
-    if (wire.getDigest().equals(manifest.topicsDigest())) {
-      if (bytes.length != manifest.topicsBytes()) throw invalid();
-      WorldHelpTopics.fromStored(bytes);
-    } else {
-      manifest.parts().stream()
-          .filter(part -> part.digest().equals(wire.getDigest()))
-          .findFirst()
-          .orElseThrow(DevReviewedDraftGrpcCodec::invalid)
-          .verify(bytes);
-    }
-    return binding;
   }
 
-  public static StageWorldPartResponse receipt(DraftCommitBinding binding, String digest) {
+  private static UUID uploadId(String value) {
+    UUID id = UUID.fromString(value);
+    if (!id.toString().equals(value) || id.equals(new UUID(0, 0))) throw invalid();
+    return id;
+  }
+
+  public static StageWorldPartResponse receipt(UUID commitId, String digest) {
     return StageWorldPartResponse.newBuilder()
         .setDigest(digest)
-        .setCommitId(binding.commitId().toString())
+        .setCommitId(commitId.toString())
         .build();
   }
 

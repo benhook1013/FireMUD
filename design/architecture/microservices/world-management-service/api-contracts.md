@@ -86,7 +86,7 @@ Runtime/gameplay-facing requests to this service come from other internal servic
 
 ## Design-Time APIs
 
-For [first-world authoring](../game-design-service/api-contracts.md#world-content-file), the private `WorldOriginalDraftGraphApplyService.StageWorldPart` call accepts one canonical zone part and the reviewed Draft header from Game Design in the same namespace. A receipt acknowledges storage of that digest under the commit ID. It grants no authority to apply, publish or play. `ApplyOriginalDraftGraph` still requires the exact Account order. [Draft synchronization](../game-design-service/version-control.md#design-time-synchronization) defines the storage, epoch and retry rules.
+For [first-world authoring](../game-design-service/api-contracts.md#world-content-file), the private `WorldOriginalDraftGraphApplyService.StageWorldPart` call accepts one canonical zone part from Game Design in the same namespace. The first part includes the reviewed Draft header. Later parts name its exact target, commit ID and digest. A receipt acknowledges storage of that digest under the commit ID. It grants no authority to apply, publish or play. `ApplyOriginalDraftGraph` still requires the exact Account order. [Draft synchronization](../game-design-service/version-control.md#design-time-synchronization) defines the storage, epoch and retry rules.
 
 World Management exposes design-time APIs used by Game Design to write Draft template rows keyed by `(tenantId, versionId)`, such as creating or updating `room_template` rows and version-scoped topology bindings.
 
