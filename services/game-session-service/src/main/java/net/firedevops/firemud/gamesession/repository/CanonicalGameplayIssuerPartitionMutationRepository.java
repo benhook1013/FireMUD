@@ -189,7 +189,8 @@ final class CanonicalGameplayIssuerPartitionMutationRepository {
       return mutation;
     }
     if (nullableUuid(current, "pending_mutation_id") != null) {
-      throw conflict("Another same-partition physical mutation remains unresolved");
+      throw new CanonicalGameplayIssuerPartitionBusyException(
+          "Another same-partition physical mutation remains unresolved");
     }
     UUID expected = uuid(current, "current_revision");
     UUID successor = freshRevision();
