@@ -89,18 +89,23 @@ final class WorldDraftParts {
                 binding.commitId(),
                 binding.digest())
             .get(0, Integer.class);
+    // Compare key sets once. An outer join on a just-created version can choose to scan all
+    // its epochs once per mapping, before PostgreSQL has any statistics for the new rows.
     if (count != binding.world().orElseThrow().parts().size()
         || dsl.fetchOne(
                 """
-                SELECT 1 FROM world_authored_topology_identity m LEFT JOIN world_design_aggregate_epoch e
-                ON e.tenant_id=m.tenant_id AND e.version_id=m.version_id
-                AND e.aggregate_type=m.family AND e.aggregate_id=m.private_row_key
-                WHERE m.tenant_id=? AND m.version_id=? AND m.commit_id=?
-                AND e.draft_revision_epoch IS DISTINCT FROM 1 LIMIT 1
+                SELECT family, private_row_key FROM world_authored_topology_identity
+                WHERE tenant_id=? AND version_id=? AND commit_id=?
+                EXCEPT
+                SELECT aggregate_type, aggregate_id FROM world_design_aggregate_epoch
+                WHERE tenant_id=? AND version_id=? AND draft_revision_epoch=1
+                LIMIT 1
                 """,
                 tenant,
                 version,
-                binding.commitId())
+                binding.commitId(),
+                tenant,
+                version)
             != null) throw new ConflictException("World part coverage or aggregate epoch differs");
   }
 }

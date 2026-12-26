@@ -70,6 +70,7 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.common.authoring.WorldContent;
+import net.firedevops.firemud.common.authoring.WorldManifest;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
@@ -515,11 +516,13 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       assertThat(binding.world()).contains(content.manifest());
       assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("world_draft_part")))
           .isEqualTo(content.manifest().parts().size());
+      launch.work.report("published", rooms);
       verifyRegionRead(launch.world, binding);
       OrdinaryFirstWalkLaunchResult launched;
       try (var sample = new WorldContentFixture.Sample("launch", content)) {
         launched = launch.owner().launch(launch.claim, launch.request);
       }
+      launch.work.verify(content.manifest());
       assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("room_instance")))
           .isEqualTo(rooms);
       assertThat(launch.world.dsl().fetchCount(org.jooq.impl.DSL.table("room_instance_exit")))
@@ -581,6 +584,66 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           assertThat(returning.type("LOOK")).contains(SECOND_ROOM);
         }
       }
+    }
+  }
+
+  /**
+   * Count work inside the real owner transactions, including triggers and index-only scans.
+   * Each size gets the same allowance per place and a fixed allowance for the operation. A
+   * nested scan of every previous row per place will exceed it regardless of machine speed.
+   */
+  private static final class WorldWork
+      implements org.springframework.transaction.TransactionExecutionListener {
+    private final Database database;
+    private final Map<String, Long> reads = new ConcurrentHashMap<>();
+    private final Map<String, Long> writes = new ConcurrentHashMap<>();
+
+    WorldWork(Database database) {
+      this.database = database;
+    }
+
+    @Override
+    public void beforeCommit(org.springframework.transaction.TransactionExecution transaction) {
+      for (var row :
+          database.dsl().fetch(
+              """
+              SELECT relname, n_tup_ins, seq_tup_read + idx_tup_fetch +
+                  (SELECT coalesce(sum(pg_stat_get_xact_tuples_returned(indexrelid)), 0)
+                   FROM pg_index WHERE indrelid = s.relid) AS reads
+              FROM pg_stat_xact_user_tables s
+              WHERE schemaname = current_schema() AND relname IN (
+                  'room', 'room_exit', 'world_design_aggregate_epoch',
+                  'world_authored_topology_identity', 'world_region_draft_execution_manifest',
+                  'world_canonical_frozen_topology', 'room_instance', 'room_instance_exit',
+                  'world_canonical_instance_topology_identity',
+                  'world_canonical_instance_preparation_execution_manifest')
+              """)) {
+        String table = row.get(0, String.class);
+        reads.merge(table, row.get(2, Long.class), Long::sum);
+        writes.merge(table, row.get(1, Long.class), Long::sum);
+      }
+    }
+
+    void report(String phase, int rooms) {
+      System.out.printf(
+          "WORLD_READS %s rooms=%d %s%n", phase, rooms, new java.util.TreeMap<>(reads));
+    }
+
+    void verify(WorldManifest manifest) {
+      database.manager().getTransactionExecutionListeners().remove(this);
+      int rooms = manifest.rooms();
+      report("launched", rooms);
+      assertThat(writes)
+          .containsEntry("room", (long) rooms)
+          .containsEntry("room_exit", (long) manifest.exits())
+          .containsEntry("world_canonical_frozen_topology", 1L)
+          .containsEntry("room_instance", (long) rooms)
+          .containsEntry("room_instance_exit", (long) manifest.exits());
+      long places = (long) rooms + manifest.exits() + manifest.zones();
+      assertThat(reads.get("room")).isGreaterThanOrEqualTo((long) rooms);
+      assertThat(reads.values().stream().mapToLong(Long::longValue).sum())
+          .as("World heap and index rows read for %s places: %s", places, reads)
+          .isLessThanOrEqualTo(5000L + 256L * places);
     }
   }
 
@@ -749,6 +812,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     private final LossyChannels channels;
     private final LoopbackMtlsTestPki.Pki pki;
     private final Database world;
+    private final WorldWork work;
     private final Database gameSession;
     private final AccountControlUiOriginalOrderFixture account;
     private final AccountOriginalStartSessionAuthorizationProofFixture issuer;
@@ -807,6 +871,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                     creation,
                     true));
         world = open(database(WORLD, WORLD_SERVICE, true, true));
+        work = new WorldWork(world);
+        if (further.isPresent()) world.manager().addListener(work);
         gameSession = open(database(GS, GAME_SESSION, true));
         issuer =
             new AccountOriginalStartSessionAuthorizationProofFixture(

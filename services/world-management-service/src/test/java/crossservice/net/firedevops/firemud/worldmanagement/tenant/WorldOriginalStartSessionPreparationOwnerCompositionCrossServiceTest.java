@@ -5025,7 +5025,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         world, publicationActorId, source, characterCreationPolicy, Optional.empty());
   }
 
-  /** Publishes the two rooms and, north of the second one, everything in {@code further}. */
+  /** Publishes a complete content file when supplied, or the two-room typed fixture. */
   static PublishedWorld publishWorld(
       Database world,
       UUID publicationActorId,
