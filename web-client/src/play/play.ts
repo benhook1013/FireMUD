@@ -8,8 +8,6 @@ const MESSAGES: Record<string, string> = {
   ADMISSION_POINTER_UNAVAILABLE: 'That world is not open right now.',
   CONNECT_REPLAY_PROTECTION_UNAVAILABLE:
     'Browser play is closed right now. Try again later.',
-  JOIN_REQUIRED:
-    'You have not joined this world yet, and this page cannot do that yet.',
   CONNECT_SCOPE_MISMATCH: 'That world has just restarted. Try again.',
   PUBLIC_PRODUCTION_ADMISSION_DENIED: 'You cannot play in that world.',
   REALM_UNAVAILABLE: 'That world is not open right now.',
@@ -32,6 +30,7 @@ export function startPlayPage(): void {
   const email = byId<HTMLInputElement>('email');
   const password = byId<HTMLInputElement>('password');
   const realms = byId('realms');
+  const join = byId('join');
   const game = byId('game');
   const reconnect = byId<HTMLButtonElement>('reconnect');
   const signOut = byId<HTMLButtonElement>('sign-out');
@@ -53,7 +52,7 @@ export function startPlayPage(): void {
   );
 
   function show(...visible: HTMLElement[]): void {
-    for (const part of [signIn, realms, game, reconnect]) {
+    for (const part of [signIn, realms, join, game, reconnect]) {
       part.hidden = !visible.includes(part);
     }
     signOut.hidden = session === null;
@@ -102,6 +101,9 @@ export function startPlayPage(): void {
       const code = failure instanceof PlayError ? failure.code : 'UNREACHABLE';
       if (signedIn && SIGN_IN_ENDED[code]) {
         leave(SIGN_IN_ENDED[code]);
+      } else if (code === 'JOIN_REQUIRED') {
+        status.textContent = 'You have not joined this world yet. Join it?';
+        show(join);
       } else {
         status.textContent = MESSAGES[code] ?? `Refused: ${code}`;
         onFailure();
@@ -111,7 +113,7 @@ export function startPlayPage(): void {
     }
   }
 
-  function connect(): Promise<void> {
+  function connect(joinFirst = false): Promise<void> {
     const chosen = realm;
     const current = session;
     if (running || !chosen || !current) return Promise.resolve();
@@ -120,17 +122,22 @@ export function startPlayPage(): void {
     return step(
       'Connecting…',
       async () => {
-        await current.requestConnectCookie(chosen);
-        if (session === current) open(chosen);
+        if (joinFirst) await current.join(chosen);
+        const requestId = await current.requestConnectCookie(chosen);
+        if (session === current) open(chosen, requestId);
       },
       offerAgain
     );
   }
 
-  function open(chosen: Realm): void {
+  function open(chosen: Realm, requestId: string): void {
     disconnect();
     const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const next = new WebSocket(`${scheme}://${window.location.host}/ws/game`);
+    // The request id shows Gateway that the cookie's token is this page's own.
+    const next = new WebSocket(`${scheme}://${window.location.host}/ws/game`, [
+      'firemud.play',
+      requestId,
+    ]);
     socket = next;
     let opened = false;
     next.addEventListener('open', () => {
@@ -200,6 +207,12 @@ export function startPlayPage(): void {
         password.focus();
       }
     ).then(() => connect());
+  });
+  byId('join-yes').addEventListener('click', () => void connect(true));
+  byId('join-no').addEventListener('click', () => {
+    if (running) return;
+    status.textContent = '';
+    offerAgain();
   });
   reconnect.addEventListener('click', () => void connect());
   signOut.addEventListener('click', () => leave('Signed out.'));

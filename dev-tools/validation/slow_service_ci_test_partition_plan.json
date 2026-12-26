@@ -1157,10 +1157,6 @@
               "partition": 2,
               "weight_seconds": 0.439
             },
-            "net.firedevops.firemud.gamesession.service.AccountPublicJwksReadClientTest": {
-              "partition": 3,
-              "weight_seconds": 0.158
-            },
             "net.firedevops.firemud.gamesession.service.CanonicalGameplayRosterReferenceRetentionServiceTest": {
               "partition": 4,
               "weight_seconds": 0.151
@@ -1188,10 +1184,6 @@
             "net.firedevops.firemud.gamesession.service.FirstPartyConnectContextServiceTest": {
               "partition": 4,
               "weight_seconds": 0.44
-            },
-            "net.firedevops.firemud.gamesession.service.GameSessionAccountPublicJwksSourceTest": {
-              "partition": 3,
-              "weight_seconds": 1.079
             },
             "net.firedevops.firemud.gamesession.service.GameSessionCanonicalLaunchPreparationServiceTest": {
               "partition": 2,

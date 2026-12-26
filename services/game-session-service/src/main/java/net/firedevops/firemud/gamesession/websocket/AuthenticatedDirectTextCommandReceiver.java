@@ -5,6 +5,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -23,7 +24,9 @@ import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionS
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.UnknownWorldSelectorException;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
+import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
+import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
@@ -178,6 +181,10 @@ public final class AuthenticatedDirectTextCommandReceiver {
         if (ordinary != null) connection.cancelExpiredUnstartedOrdinary(ordinary);
         return switch (command.type()) {
           case LOGIN -> {
+            if (connection.pendingBrowserJoin != null) yield originalBrowserJoinRequired();
+            if (connection.connectContext().isPresent()) {
+              yield loginWithConnectToken(connection, command, ordinary);
+            }
             var credentials = command.credentialsPayload().orElse(null);
             if (command.args().size() != 2
                 || credentials == null
@@ -197,11 +204,13 @@ public final class AuthenticatedDirectTextCommandReceiver {
             yield connection.withLogin((original, result) -> success("Logged in as " + email));
           }
           case WORLDS -> {
+            if (connection.pendingBrowserJoin != null) yield originalBrowserJoinRequired();
             if (serialize) connection.requireNoOrdinaryAttempt();
             connection.menu = required(selections).browse().orElseThrow();
             yield success(String.join("\n", connection.menu.selectors()));
           }
           case REALMS -> {
+            if (connection.pendingBrowserJoin != null) yield originalBrowserJoinRequired();
             var request = command.realmBrowsePayload().orElse(null);
             if (command.args().size() != 1
                 || request == null
@@ -234,6 +243,15 @@ public final class AuthenticatedDirectTextCommandReceiver {
                 || request.worldSelector().isBlank())
               yield failure("INVALID_ARGUMENT", "Usage: JOIN <world>");
             yield connection.withLogin((original, result) -> {
+              var pending = connection.pendingBrowserJoin;
+              if (pending != null) {
+                if (ordinary == null || !pending.selector().equals(request.worldSelector()))
+                  return originalBrowserJoinRequired();
+                if (!stillSelected(connection, pending)) return reconnectForBrowserJoin();
+                if (serialize) connection.requireNoOrdinaryAttempt();
+                joinSelected(connection, ordinary, original, result, pending.selector());
+                return success("Joined public production realm");
+              }
               if (connection.menu == null || connection.selectedScope == null)
                 return failure(
                     "INVALID_ARGUMENT", "Run WORLDS and REALMS <world> before JOIN <world>");
@@ -248,24 +266,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
                 return failure(
                     "INVALID_ARGUMENT", "Use REALMS <world> before JOIN of a different world");
               if (serialize) connection.requireNoOrdinaryAttempt();
-              connection.joinedFixture = null;
-              connection.admittedFixture = null;
-              connection.joinedOrdinary = null;
-              var observation = required(lobbies).join(original, result, connection);
-              if (observation.status()
-                      != DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING
-                  || observation.currentReply().isEmpty()) throw new IllegalStateException();
-              if (ordinary != null) {
-                if (!connection.isOrdinaryTransport()) {
-                  throw new IllegalStateException("Ordinary gameplay transport unavailable");
-                }
-                if (!observation.scopeRecordId().equals(connection.selectedScope.recordId())) {
-                  throw new IllegalStateException("Current ordinary JOIN scope differs");
-                }
-                connection.joinedOrdinary =
-                    new AuthenticatedDirectTextSessions.JoinedOrdinary(
-                        connection.selectedScope, observation.requestId());
-              } else if (fixturePlacements != null) {
+              joinSelected(connection, ordinary, original, result, request.worldSelector());
+              if (ordinary == null && fixturePlacements != null) {
                 var placement = fixturePlacements.getIfAvailable();
                 if (placement != null) {
                   var scope = connection.selectedScope;
@@ -338,7 +340,13 @@ public final class AuthenticatedDirectTextCommandReceiver {
     } catch (AuthenticatedDirectTextSessions.GameplayLogoutUnavailableException unavailable) {
       return failure("LOGOUT_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
     } catch (AuthenticatedDirectTextSessions.LoginRequiredException missingLogin) {
-      return failure("LOGIN_REQUIRED", "Use LOGIN <email> <password> before REALMS or JOIN");
+      return failure(
+          "LOGIN_REQUIRED",
+          connection.connectContext().isPresent()
+              ? "Use LOGIN before REALMS or JOIN"
+              : "Use LOGIN <email> <password> before REALMS or JOIN");
+    } catch (DirectTextAuthenticatedLobbyOwner.TargetNotPermittedException otherRealm) {
+      return scopeMismatch();
     } catch (ExpiredWorldSelectionException expiredSelection) {
       return failure(
           "INVALID_ARGUMENT", "World menu expired. Run WORLDS and choose a listed selector again.");
@@ -430,6 +438,12 @@ public final class AuthenticatedDirectTextCommandReceiver {
     if (!connection.isOrdinaryTransport()) {
       return failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
     }
+    if (connection.connectContext().isPresent()
+        && connection.joinedOrdinary == null
+        && connection.ordinaryAttempt == null) {
+      var refusal = joinConnectScope(connection, request.worldSelector(), owner);
+      if (refusal.isPresent()) return refusal.orElseThrow();
+    }
     return connection.withLogin((original, login) -> {
       var joined = connection.joinedOrdinary;
       if (joined == null || joined.scope() != connection.selectedScope || connection.menu == null) {
@@ -487,6 +501,126 @@ public final class AuthenticatedDirectTextCommandReceiver {
       connection.admittedOrdinary = admitted;
       return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
     });
+  }
+
+  /** Completes the JOIN of the selected realm and retains it for PLAY. */
+  private void joinSelected(
+      AuthenticatedDirectTextSessions.Connection connection,
+      OrdinaryGameplayAdmissionOwner ordinary,
+      InitialGameplayLoginAttemptCoordinates original,
+      CanonicalGameplayLoginResult result,
+      String worldSelector) {
+    if (ordinary != null
+        && connection.connectContext().isPresent()
+        && connection.pendingBrowserJoin == null) {
+      // Both an explicit browser JOIN and the JOIN inside PLAY may lose their readback.
+      // Keep the selection before the lobby freezes or dispatches the request.
+      connection.pendingBrowserJoin =
+          new AuthenticatedDirectTextSessions.PendingBrowserJoin(
+              worldSelector, connection.menu, connection.selectedScope);
+    }
+    connection.joinedFixture = null;
+    connection.admittedFixture = null;
+    connection.joinedOrdinary = null;
+    var observation =
+        required(lobbies).join(original, result, connection, connection.selectedScope.recordId());
+    if (observation.status()
+            != DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING
+        || observation.currentReply().isEmpty()) throw new IllegalStateException();
+    if (ordinary == null) return;
+    if (!connection.isOrdinaryTransport()) {
+      throw new IllegalStateException("Ordinary gameplay transport unavailable");
+    }
+    if (!observation.scopeRecordId().equals(connection.selectedScope.recordId())) {
+      throw new IllegalStateException("Current ordinary JOIN scope differs");
+    }
+    connection.pendingBrowserJoin = null;
+    connection.joinedOrdinary =
+        new AuthenticatedDirectTextSessions.JoinedOrdinary(
+            connection.selectedScope, observation.requestId());
+  }
+
+  /**
+   * The bare LOGIN of a browser socket. The player signed in to get the connect token, so typing a
+   * password here is refused rather than sent on.
+   */
+  private TextCommandInterpretationResult loginWithConnectToken(
+      AuthenticatedDirectTextSessions.Connection connection,
+      TextCommand command,
+      OrdinaryGameplayAdmissionOwner ordinary) {
+    if (!command.args().isEmpty()) {
+      return failure("INVALID_ARGUMENT", "Usage: LOGIN (this page has already signed you in)");
+    }
+    var context = connection.connectContext().orElseThrow();
+    if (System.currentTimeMillis() >= context.expiresAtMillis()) {
+      return failure("CONNECT_CONTEXT_INVALID", "This connection has expired; connect again");
+    }
+    connection.loginWithConnectToken(required(logins), ordinary);
+    boolean sameAccount =
+        connection.withLogin(
+            (original, result) -> result.evidence().accountId().equals(context.accountId()));
+    if (!sameAccount) {
+      connection.logout();
+      return failure("ACCOUNT_MISMATCH", "This connection belongs to another account");
+    }
+    return success("Logged in");
+  }
+
+  /** A browser already chose its realm, so its first PLAY also does WORLDS, REALMS and JOIN. */
+  private Optional<TextCommandInterpretationResult> joinConnectScope(
+      AuthenticatedDirectTextSessions.Connection connection,
+      String worldSelector,
+      OrdinaryGameplayAdmissionOwner owner) {
+    return connection.withLogin((original, result) -> {
+      var pending = connection.pendingBrowserJoin;
+      if (pending == null) {
+        var menu = required(selections).browse().orElseThrow();
+        var selected = required(lobbies).realms(original, result, connection, menu, worldSelector);
+        connection.menu = menu;
+        connection.selectedScope = selected;
+      } else {
+        if (!pending.selector().equals(worldSelector)) {
+          return Optional.of(failure("INVALID_ARGUMENT", "Use the original joined world for PLAY"));
+        }
+        if (!stillSelected(connection, pending)) return Optional.of(reconnectForBrowserJoin());
+      }
+      joinSelected(connection, owner, original, result, worldSelector);
+      return Optional.empty();
+    });
+  }
+
+  private boolean stillSelected(
+      AuthenticatedDirectTextSessions.Connection connection,
+      AuthenticatedDirectTextSessions.PendingBrowserJoin pending) {
+    try {
+      return connection.menu == pending.menu()
+          && connection.selectedScope == pending.scope()
+          && required(selections)
+              .resolve(pending.menu(), pending.selector())
+              .filter(pending.scope().publicTarget()::equals)
+              .isPresent();
+    } catch (ExpiredWorldSelectionException
+        | StaleWorldSelectionException
+        | UnknownWorldSelectorException invalid) {
+      // WORLDS would replace the selection of an unresolved JOIN on this connection.
+      return false;
+    }
+  }
+
+  private static TextCommandInterpretationResult reconnectForBrowserJoin() {
+    return failure(
+        "CONNECT_SCOPE_MISMATCH",
+        "The pending world selection is no longer current. Reconnect to choose again.");
+  }
+
+  private static TextCommandInterpretationResult scopeMismatch() {
+    return failure(
+        "CONNECT_SCOPE_MISMATCH", "This connection is for another world or an older version of it");
+  }
+
+  private static TextCommandInterpretationResult originalBrowserJoinRequired() {
+    return failure(
+        "ADMISSION_UNAVAILABLE", "Retry the original JOIN or PLAY, or reconnect to choose again.");
   }
 
   private static TextCommandInterpretationResult originalFixturePlayRequired() {

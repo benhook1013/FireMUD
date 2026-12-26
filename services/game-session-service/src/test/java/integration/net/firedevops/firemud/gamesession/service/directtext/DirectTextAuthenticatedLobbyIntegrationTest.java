@@ -68,6 +68,7 @@ import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthentic
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyJoin.State;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
+import net.firedevops.firemud.gamesession.websocket.BrowserPlayFixture;
 import net.firedevops.firemud.shared.v1.ErrorDetail;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -125,6 +126,7 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
   private InitialGameplayLoginCoordinationJournalRepository journal;
   private DirectTextAuthenticatedLobbyRepository repository;
   private DirectTextAuthenticatedLobbyOwner owner;
+  private UUID selected;
   private DirectTextWorldSelectionService selection;
   private AccountClient account;
   private CanonicalGameplayLoginResult verified;
@@ -255,11 +257,11 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
               .isEqualTo(scope.issued().connectScopeExpiresAtInstant());
           return positive();
         });
-    var completed = owner.join(original, verified, custody);
+    var completed = owner.join(original, verified, custody, selected);
     assertThat(completed.status())
         .isEqualTo(DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING);
     assertThat(completed.currentReply()).contains(positive());
-    var continuation = owner(repository, manager).join(original, verified, custody);
+    var continuation = owner(repository, manager).join(original, verified, custody, selected);
     assertThat(continuation.requestId()).isEqualTo(completed.requestId());
     verify(account, times(1)).joinPublicProductionMembership(any(), any(), any(), any());
   }
@@ -277,7 +279,7 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
             .build();
     when(account.joinPublicProductionMembership(any(), any(), any(), any())).thenReturn(response);
 
-    var completed = owner.join(original, verified, custody);
+    var completed = owner.join(original, verified, custody, selected);
     assertThat(completed.status())
         .isEqualTo(DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING);
     assertThat(completed.currentReply()).contains(response);
@@ -287,7 +289,7 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
             "SELECT reply_bytes FROM " + JOIN + " WHERE scope_record_id = ?", scope.recordId());
     assertThat(row.get("reply_bytes", byte[].class)).containsExactly(response.toByteArray());
 
-    var continuation = owner(repository, manager).join(original, verified, custody);
+    var continuation = owner(repository, manager).join(original, verified, custody, selected);
     assertThat(continuation.requestId()).isEqualTo(completed.requestId());
     assertThat(continuation.currentReply()).contains(response);
     verify(account, times(1)).joinPublicProductionMembership(any(), any(), any(), any());
@@ -403,7 +405,7 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
   void freshExplicitRealmsPreservesOlderUnknownAndForbidsStaleDispatch() {
     var older = realms();
     when(account.joinPublicProductionMembership(any(), any(), any(), any())).thenReturn(unknown());
-    var first = owner.join(original, verified, custody);
+    var first = owner.join(original, verified, custody, selected);
     var oldOriginal =
         dsl.fetchSingle(
                 "SELECT request_bytes FROM " + JOIN + " WHERE scope_record_id = ?",
@@ -425,7 +427,11 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
             State.DISPATCH_POSSIBLE,
             Optional.empty());
     assertThatThrownBy(() -> claim(oldJoin)).isInstanceOf(IllegalStateException.class);
-    var second = owner.join(original, verified, custody);
+    // A REALMS whose answer was lost retains another realm than the one the player still has.
+    assertThatThrownBy(() -> owner.join(original, verified, custody, older.recordId()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(dsl.fetchCount(DSL.table(JOIN))).isEqualTo(1);
+    var second = owner.join(original, verified, custody, selected);
     assertThat(second.requestId()).isNotEqualTo(first.requestId());
     assertThat(dsl.fetchCount(DSL.table(SCOPE))).isEqualTo(2);
     assertThat(dsl.fetchCount(DSL.table(JOIN))).isEqualTo(2);
@@ -433,22 +439,79 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
   }
 
   @Test
+  void repeatedBrowserPlayHoldsAnUnansweredJoinAndRefusesAChangedSelector() {
+    var browser = new BrowserPlayFixture(original, verified, custody, selection, owner);
+    when(account.joinPublicProductionMembership(any(), any(), any(), any()))
+        .thenThrow(new IllegalStateException("Controlled lost JOIN answer"));
+    assertThat(browser.play("1").errorCode()).isEqualTo("UNAVAILABLE");
+    var frozen = joinJson();
+
+    assertThat(browser.worlds().errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
+    assertThat(browser.realms("1").errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
+    // Both ordinals would select the same target, but they are different inputs.
+    assertThat(browser.play("01").errorCode()).isEqualTo("INVALID_ARGUMENT");
+    assertThat(browser.play("1").errorCode()).isEqualTo("UNAVAILABLE");
+    clock.now = NOW.plusSeconds(60);
+    assertThat(browser.play("1").accepted()).isFalse();
+    clock.now = NOW.plusSeconds(301);
+    var expired = browser.play("1");
+    assertThat(expired.accepted()).isFalse();
+    assertThat(expired.errorMessage()).contains("Reconnect").doesNotContain("WORLDS");
+    assertThat(joinJson()).isEqualTo(frozen);
+    assertThat(dsl.fetchCount(DSL.table(SCOPE))).isOne();
+    verify(account).issueDirectTextConnectScope(any(), any());
+    verify(account).joinPublicProductionMembership(any(), any(), any(), any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void repeatedBrowserPlayRecoversOnlyTheStillCurrentCompletedJoin(boolean stillCurrent) {
+    var instrumented = spy(repository);
+    var loseReadback = new AtomicBoolean(true);
+    doAnswer(
+            call -> {
+              var joined = (DirectTextAuthenticatedLobbyJoin) call.callRealMethod();
+              if (joined.state() == State.COMPLETED && loseReadback.getAndSet(false))
+                throw new IllegalStateException("Controlled loss after committed JOIN");
+              return joined;
+            })
+        .when(instrumented)
+        .readCommittedJoin(any());
+    when(account.joinPublicProductionMembership(any(), any(), any(), any())).thenReturn(positive());
+    var browser =
+        new BrowserPlayFixture(
+            original, verified, custody, selection, owner(instrumented, manager));
+    assertThat(browser.play("1").errorCode()).isEqualTo("UNAVAILABLE");
+    assertThat(loseReadback).isFalse();
+    var frozen = joinJson();
+    assertThat(browser.worlds().errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
+    assertThat(browser.realms("1").errorCode()).isEqualTo("ADMISSION_UNAVAILABLE");
+    if (!stillCurrent) realms();
+
+    assertThat(browser.play("1").accepted()).isEqualTo(stillCurrent);
+    assertThat(joinJson()).isEqualTo(frozen);
+    assertThat(dsl.fetchCount(DSL.table(SCOPE))).isEqualTo(stillCurrent ? 1 : 2);
+    verify(account, times(stillCurrent ? 1 : 2)).issueDirectTextConnectScope(any(), any());
+    verify(account).joinPublicProductionMembership(any(), any(), any(), any());
+  }
+
+  @Test
   void lostReplyLeavesOriginalUnresolvedAcrossOwnerReplacementAndExpiryOrResetDoesNotEraseIt() {
     realms();
     when(account.joinPublicProductionMembership(any(), any(), any(), any()))
         .thenThrow(new IllegalStateException("Controlled lost reply"));
-    assertThatThrownBy(() -> owner.join(original, verified, custody))
+    assertThatThrownBy(() -> owner.join(original, verified, custody, selected))
         .isInstanceOf(IllegalStateException.class);
-    var continued = owner(repository, manager).join(original, verified, custody);
+    var continued = owner(repository, manager).join(original, verified, custody, selected);
     assertThat(continued.status())
         .isEqualTo(DirectTextAuthenticatedLobbyOwner.Status.RETAINED_UNRESOLVED);
     var before = joinJson();
     clock.now = NOW.plusSeconds(60);
-    assertThatThrownBy(() -> owner.join(original, verified, custody))
+    assertThatThrownBy(() -> owner.join(original, verified, custody, selected))
         .isInstanceOf(IllegalArgumentException.class);
     clock.now = NOW;
     custody.reset();
-    assertThatThrownBy(() -> owner.join(original, verified, custody))
+    assertThatThrownBy(() -> owner.join(original, verified, custody, selected))
         .isInstanceOf(IllegalStateException.class);
     assertThat(joinJson()).isEqualTo(before);
     verify(account, times(1)).joinPublicProductionMembership(any(), any(), any(), any());
@@ -500,12 +563,13 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
             manager.rollback(status);
           }
         };
-    assertThatThrownBy(() -> owner(instrumented, losingManager).join(original, verified, custody))
+    assertThatThrownBy(
+            () -> owner(instrumented, losingManager).join(original, verified, custody, selected))
         .isInstanceOf(IllegalStateException.class);
     UUID retainedId =
         dsl.fetchSingle("SELECT join_request_id FROM " + JOIN).get("join_request_id", UUID.class);
     verify(account, times(0)).joinPublicProductionMembership(any(), any(), any(), any());
-    var continued = owner(repository, manager).join(original, verified, custody);
+    var continued = owner(repository, manager).join(original, verified, custody, selected);
     assertThat(continued.requestId()).isEqualTo(retainedId);
     assertThat(continued.status())
         .isEqualTo(
@@ -552,9 +616,10 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
             manager.rollback(status);
           }
         };
-    assertThatThrownBy(() -> owner(instrumented, losingManager).join(original, verified, custody))
+    assertThatThrownBy(
+            () -> owner(instrumented, losingManager).join(original, verified, custody, selected))
         .isInstanceOf(IllegalStateException.class);
-    var continued = owner(repository, manager).join(original, verified, custody);
+    var continued = owner(repository, manager).join(original, verified, custody, selected);
     assertThat(continued.status())
         .isEqualTo(
             committedBeforeLoss
@@ -573,7 +638,7 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
           custody.resetAfterCurrentCallback();
           return positive();
         });
-    var observed = owner.join(original, verified, custody);
+    var observed = owner.join(original, verified, custody, selected);
     assertThat(observed.status())
         .isEqualTo(DirectTextAuthenticatedLobbyOwner.Status.HISTORICAL_ONLY);
     assertThat(observed.currentReply()).isEmpty();
@@ -593,7 +658,7 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
           assertThat(newer.recordId()).isNotEqualTo(old.recordId());
           return positive();
         });
-    var observed = owner.join(original, verified, custody);
+    var observed = owner.join(original, verified, custody, selected);
     assertThat(observed.status())
         .isEqualTo(DirectTextAuthenticatedLobbyOwner.Status.HISTORICAL_ONLY);
     assertThat(observed.currentReply()).isEmpty();
@@ -642,7 +707,7 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
           .isInstanceOf(IllegalStateException.class);
     }
     verified.close();
-    assertThatThrownBy(() -> owner.join(original, verified, custody))
+    assertThatThrownBy(() -> owner.join(original, verified, custody, selected))
         .isInstanceOf(IllegalStateException.class);
     assertThat(dsl.fetchCount(DSL.table(JOIN))).isZero();
   }
@@ -711,8 +776,11 @@ class DirectTextAuthenticatedLobbyIntegrationTest {
     return new DirectTextAuthenticatedLobbyOwner(repo, selection, account, transactions, clock);
   }
 
+  /** Selects the realm, as the player's connection then remembers it. */
   private DirectTextAuthenticatedLobbyScope realms() {
-    return owner.realms(original, verified, custody, selection.browse().orElseThrow(), "1");
+    var scope = owner.realms(original, verified, custody, selection.browse().orElseThrow(), "1");
+    selected = scope.recordId();
+    return scope;
   }
 
   private DirectTextAuthenticatedLobbyJoin freeze() {

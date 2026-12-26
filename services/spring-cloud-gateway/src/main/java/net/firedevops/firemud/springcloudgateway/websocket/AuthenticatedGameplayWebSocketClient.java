@@ -20,6 +20,9 @@ import reactor.netty.http.client.HttpClient;
 
 /** Dedicated Gateway-to-Game Session mTLS transport using the existing workload TLS material. */
 public final class AuthenticatedGameplayWebSocketClient implements AutoCloseable {
+  /** Game Session's separate ingress for browser players; the same peers as the TCP one. */
+  public static final String FIRST_PARTY_PATH = "/ws/game/web";
+
   public static final String TCP_READINESS_PATH = "/internal/gameplay/tcp/readiness";
   // The installed test owner holds the complete readiness exchange for up to 20 seconds.
   private static final Duration TCP_READINESS_TIMEOUT = Duration.ofSeconds(22);
@@ -28,6 +31,7 @@ public final class AuthenticatedGameplayWebSocketClient implements AutoCloseable
   private final String expectedPeer;
   private final String expectedClient;
   private final URI upstream;
+  private final URI firstPartyUpstream;
   private final URI readinessUpstream;
   private final Object publicationLock = new Object();
   private final Runnable beforePublish;
@@ -62,6 +66,7 @@ public final class AuthenticatedGameplayWebSocketClient implements AutoCloseable
         || upstream.getFragment() != null
         || !"/ws/game/tcp".equals(upstream.getPath()))
       throw new IllegalArgumentException("Dedicated authenticated gameplay wss endpoint required");
+    firstPartyUpstream = URI.create("wss://" + upstream.getRawAuthority() + FIRST_PARTY_PATH);
     readinessUpstream = URI.create("https://" + upstream.getRawAuthority() + TCP_READINESS_PATH);
     expectedPeer = "spiffe://firemud/ns/" + namespace + "/sa/game-session-service";
     expectedClient = "spiffe://firemud/ns/" + namespace + "/sa/spring-cloud-gateway";
@@ -145,12 +150,21 @@ public final class AuthenticatedGameplayWebSocketClient implements AutoCloseable
   }
 
   public Mono<Void> execute(HttpHeaders headers, WebSocketHandler handler) {
+    return execute(upstream, headers, handler);
+  }
+
+  /** One browser connection; its signed connect context is never offered twice. */
+  public Mono<Void> executeFirstParty(HttpHeaders headers, WebSocketHandler handler) {
+    return execute(firstPartyUpstream, headers, handler);
+  }
+
+  private Mono<Void> execute(URI target, HttpHeaders headers, WebSocketHandler handler) {
     return Mono.defer(() -> {
       Clients current = clients;
       if (current == null) {
         return Mono.error(new IllegalStateException("Authenticated gameplay client unavailable"));
       }
-      return current.webSocket().execute(upstream, headers, handler);
+      return current.webSocket().execute(target, headers, handler);
     });
   }
 

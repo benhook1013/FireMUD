@@ -79,21 +79,30 @@ export class PlaySession {
     return open;
   }
 
-  /** Has Account set the connect cookie. The page itself never sees the token. */
-  async requestConnectCookie(realm: Realm): Promise<void> {
-    await this.#onRealm('/connect-token', realm);
+  /**
+   * Has Account set the connect cookie. The page itself never sees the token, and other tabs can
+   * replace the cookie, so the page keeps this request id to show which token is its own.
+   */
+  requestConnectCookie(realm: Realm): Promise<string> {
+    return this.#onRealm('/connect-token', realm);
+  }
+
+  async join(realm: Realm): Promise<void> {
+    await this.#onRealm('/bootstrap/join', realm);
   }
 
   /** Scopes are short-lived, so every action starts from a fresh one. */
-  async #onRealm(path: string, realm: Realm): Promise<void> {
+  async #onRealm(path: string, realm: Realm): Promise<string> {
     const current = (await this.#realmRows(realm)).find(
       (row) => row.realmSlug === realm.realmSlug
     );
     if (!current) throw new PlayError('REALM_UNAVAILABLE');
+    const requestId = crypto.randomUUID();
     await this.#call(path, {
       connectScopeId: current.connectScopeId,
-      requestId: crypto.randomUUID(),
+      requestId,
     });
+    return requestId;
   }
 
   #realmRows(world: {
