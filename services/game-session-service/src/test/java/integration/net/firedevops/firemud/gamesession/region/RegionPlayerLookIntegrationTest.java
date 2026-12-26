@@ -14,6 +14,7 @@ import io.grpc.StatusRuntimeException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -201,6 +202,45 @@ class RegionPlayerLookIntegrationTest {
     db.execute("UPDATE gs_command_session SET front_end_generation = 4");
     assertThat(attempt(0)).isEqualTo(Pending.STOPPED);
     verify(client).look(any(), any());
+  }
+
+  @Test
+  void readsOnlyForTheAdmittedActorAndOriginalConnection() {
+    var target = target(0);
+    var p = target.player();
+    var h = target.holder();
+    var region = target.regionId();
+    var other = UUID.randomUUID();
+    var id = other.toString();
+    for (var player :
+        List.of(
+            p.toBuilder().setAccountId(id).build(),
+            p.toBuilder().setCharacterId(id).build(),
+            p.toBuilder().setGameInstanceId(id).build(),
+            p.toBuilder().setTenantId(id).build(),
+            p.toBuilder().setPlayableStateNamespaceId(id).build())) {
+      stopped(new Target(player, h, "front", region, 1, 0));
+    }
+    stopped(new Target(p, h, "front", other, 1, 0));
+    stopped(new Target(p, h, "front", region, 2, 0));
+    stopped(new Target(p, h, "other", region, 1, 0));
+    stopped(new Target(p, h.toBuilder().setBindingGeneration("3").build(), "front", region, 1, 0));
+    stopped(
+        new Target(
+            p.toBuilder().setSessionId(id).build(),
+            h.toBuilder().setSessionId(id).build(),
+            "front",
+            region,
+            1,
+            0));
+    db.execute("UPDATE gs_command_session SET end_reason = 'LOGOUT'");
+    stopped(target);
+    verifyNoInteractions(client);
+  }
+
+  private void stopped(Target target) {
+    assertThat(look.attempt(target, 101, "", Deadline.after(2, TimeUnit.SECONDS), served::get))
+        .isEqualTo(Pending.STOPPED);
   }
 
   @Test
