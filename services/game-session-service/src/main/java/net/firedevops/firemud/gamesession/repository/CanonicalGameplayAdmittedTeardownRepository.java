@@ -227,6 +227,7 @@ final class CanonicalGameplayAdmittedTeardownRepository {
     noAmbientTransaction();
     return dsl.transactionResult(configuration -> {
       var tx = DSL.using(configuration);
+      boundLockWait(tx);
       tx.execute(
           "SELECT 1 FROM " + INVENTORY + " WHERE transition_id = ? FOR UPDATE", transitionId);
       return Boolean.TRUE.equals(
@@ -244,6 +245,7 @@ final class CanonicalGameplayAdmittedTeardownRepository {
     try {
       dsl.transaction(configuration -> {
         var tx = DSL.using(configuration);
+        boundLockWait(tx);
         BigInteger clock = CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
         if (tx.execute(
                 "INSERT INTO game_session_original_new_admitted_teardown"
@@ -290,6 +292,7 @@ final class CanonicalGameplayAdmittedTeardownRepository {
     var receipt = work.receipt();
     dsl.transaction(configuration -> {
       var tx = DSL.using(configuration);
+      boundLockWait(tx);
       BigInteger clock = CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(tx);
       if (tx.execute(
               "UPDATE game_session_original_new_admitted_teardown SET state = 'TERMINAL',"
@@ -331,10 +334,25 @@ final class CanonicalGameplayAdmittedTeardownRepository {
   /** Only after Account's exact acknowledgement of the retained receipt. */
   void retire(Work work) {
     noAmbientTransaction();
-    dsl.execute(
-        "UPDATE game_session_original_new_admitted_teardown SET state = 'RETIRED'"
-            + " WHERE logout_id = ? AND state = 'TERMINAL'",
-        work.logoutId());
+    dsl.transaction(configuration -> {
+      var tx = DSL.using(configuration);
+      boundLockWait(tx);
+      tx.execute(
+          "UPDATE game_session_original_new_admitted_teardown SET state = 'RETIRED'"
+              + " WHERE logout_id = ? AND state = 'TERMINAL'",
+          work.logoutId());
+    });
+  }
+
+  /**
+   * A held row must fail this admission rather than block the sweep. Limit only the caller's
+   * teardown transaction, preserving any already stricter lock timeout.
+   */
+  static void boundLockWait(DSLContext tx) {
+    tx.fetch(
+        "SELECT set_config('lock_timeout',"
+            + " LEAST(5000, NULLIF(setting::bigint, 0))::text, true)"
+            + " FROM pg_settings WHERE name = 'lock_timeout'");
   }
 
   private static void advance(
