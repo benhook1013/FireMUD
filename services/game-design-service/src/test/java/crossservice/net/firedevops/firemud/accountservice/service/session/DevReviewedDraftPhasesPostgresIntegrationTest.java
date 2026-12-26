@@ -32,6 +32,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
@@ -174,6 +175,9 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
 
   @TempDir Path temporary;
   private final List<AutoCloseable> resources = new ArrayList<>();
+  private final SimpleMeterRegistry ownerTimings = new SimpleMeterRegistry();
+  private final AtomicLong firstUpload = new AtomicLong();
+  private final AtomicLong commitSent = new AtomicLong();
   private final AtomicInteger losePart = new AtomicInteger();
   private final AtomicBoolean loseReply = new AtomicBoolean();
   private final AtomicReference<Runnable> beforePhase = new AtomicReference<>(() -> {});
@@ -240,7 +244,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
             keys(GDS_SERVICE),
             trust(GDS_SERVICE),
             logging(),
-            metrics(),
+            new MetricsInterceptor(ownerTimings),
             tracing(),
             gameDesign.dsl(),
             gameDesign.transactions()));
@@ -253,7 +257,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
             keys(ACCOUNT_SERVICE),
             trust(ACCOUNT_SERVICE),
             logging(),
-            metrics(),
+            new MetricsInterceptor(ownerTimings),
             tracing(),
             signedIn.actors(),
             signedIn.sources().terms,
@@ -268,7 +272,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
             keys(GDS_SERVICE),
             trust(GDS_SERVICE),
             logging(),
-            metrics(),
+            new MetricsInterceptor(ownerTimings),
             tracing(),
             gameDesign.dsl(),
             gameDesign.transactions(),
@@ -323,7 +327,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
             keys(ACCOUNT_SERVICE),
             trust(ACCOUNT_SERVICE),
             logging(),
-            metrics(),
+            new MetricsInterceptor(ownerTimings),
             tracing(),
             signedIn.actors(),
             account.registry(),
@@ -521,13 +525,32 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     var operation = UUID.randomUUID();
     var reviewed = phase.prepare(initial, operation, content);
     assertThat(reviewed.world()).contains(content.manifest());
+    ownerTimings.clear();
+    long started = System.nanoTime();
     try (var sample = new WorldContentFixture.Sample("rpc-commit", content)) {
       assertThat(phase.commit(creator, initial, operation, content, reviewed.digest()).outcome())
           .isEqualTo(Outcome.COMMITTED);
     }
+    long settled = System.nanoTime();
+    System.out.printf(
+        "WORLD_PHASE rooms=%d reserveMs=%d uploadMs=%d commitAndSettleMs=%d%n",
+        rooms,
+        TimeUnit.NANOSECONDS.toMillis(firstUpload.get() - started),
+        TimeUnit.NANOSECONDS.toMillis(commitSent.get() - firstUpload.get()),
+        TimeUnit.NANOSECONDS.toMillis(settled - commitSent.get()));
     try (var sample = new WorldContentFixture.Sample("rpc-publish", content)) {
       assertThat(phase.publish(creator, initial, operation, UUID.randomUUID()).outcome())
           .isEqualTo(PublishOutcome.PUBLISHED);
+    }
+    // Each timer is a server span. Nested calls are included in the caller's duration.
+    for (var timer : ownerTimings.find("grpc.server.requests").timers()) {
+      System.out.printf(
+          "WORLD_RPC rooms=%d method=%s calls=%d totalMs=%.1f maxMs=%.1f%n",
+          rooms,
+          timer.getId().getTag("method"),
+          timer.count(),
+          timer.totalTime(TimeUnit.MILLISECONDS),
+          timer.max(TimeUnit.MILLISECONDS));
     }
     assertPublished();
     assertThat(world.count("room")).isEqualTo(rooms);
@@ -924,7 +947,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
         keys(WORLD_SERVICE),
         trust(WORLD_SERVICE),
         logging(),
-        metrics(),
+        new MetricsInterceptor(ownerTimings),
         tracing());
   }
 
@@ -964,10 +987,14 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
           MethodDescriptor<Q, R> method, CallOptions options, Channel next) {
         var call = next.newCall(method, options);
         if ("StageWorldPart".equals(method.getBareMethodName())) {
+          firstUpload.compareAndSet(0, System.nanoTime());
           if (losePart.get() <= 0 || losePart.decrementAndGet() != 0) return call;
         } else {
           if (!DevReviewedDraftPhaseServiceGrpc.SERVICE_NAME.equals(method.getServiceName()))
             return call;
+          if ("CommitReviewedDraft".equals(method.getBareMethodName())) {
+            commitSent.set(System.nanoTime());
+          }
           beforePhase.getAndSet(() -> {}).run();
           if (!loseReply.compareAndSet(true, false)) return call;
         }

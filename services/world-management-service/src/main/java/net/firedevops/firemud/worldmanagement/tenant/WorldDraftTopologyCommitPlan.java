@@ -154,22 +154,22 @@ public final class WorldDraftTopologyCommitPlan {
     validateClosure(nodes);
     if (binding.world().isPresent()) {
       var world = binding.world().orElseThrow();
-      require(
-          freshGraphDeclaration != null
-              && freshGraphDeclaration.inboundSourceClosure().isPresent()
-              && nodes.size() == world.regions().size(),
-          "World parts require complete region headers");
+      if (freshGraphDeclaration == null
+          || freshGraphDeclaration.inboundSourceClosure().isEmpty()
+          || nodes.size() != world.regions().size()) {
+        throw invalid("World parts require complete region headers");
+      }
       for (var region : world.regions().entrySet()) {
         var id = WorldManifest.placeId(target.canonicalTenantId(), "region", region.getKey());
         var node =
             nodes.get(
                 new ObjectReference(
                     WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_REGION, id));
-        require(
-            node != null
-                && (region.getValue().isEmpty()
-                    || node.mutation().getRegion().getName().equals(region.getValue())),
-            "World part region differs from header");
+        if (node == null
+            || (!region.getValue().isEmpty()
+                && !node.mutation().getRegion().getName().equals(region.getValue()))) {
+          throw invalid("World part region differs from header");
+        }
       }
       require(
           WorldManifest.placeId(target.canonicalTenantId(), "room", world.start())
