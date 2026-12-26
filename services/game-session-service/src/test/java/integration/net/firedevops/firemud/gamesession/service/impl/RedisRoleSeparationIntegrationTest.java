@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import net.firedevops.firemud.common.config.RedisRoleAutoConfiguration;
@@ -87,7 +88,7 @@ class RedisRoleSeparationIntegrationTest {
               .doesNotContain("gamesession:tick:");
           assertThat(context.getBeansOfType(HealthIndicator.class).values())
               .hasSize(2)
-              .allSatisfy(check -> assertThat(check.health().getStatus()).isEqualTo(Status.UP));
+              .allSatisfy(check -> assertThat(status(check)).isEqualTo(Status.UP));
         });
   }
 
@@ -138,7 +139,7 @@ class RedisRoleSeparationIntegrationTest {
           .run(context -> {
             var check = context.getBean("coordinationRedisHealthIndicator", HealthIndicator.class);
             var queue = context.getBean(TickQueueControlService.class);
-            assertThat(check.health().getStatus()).isEqualTo(Status.DOWN);
+            assertThat(status(check)).isEqualTo(Status.DOWN);
 
             // The server is reachable and would now accept the write, but was not yet confirmed as
             // non-evicting: a background writer such as the tick scheduler must still be refused.
@@ -151,18 +152,22 @@ class RedisRoleSeparationIntegrationTest {
                   .isInstanceOf(IllegalStateException.class);
             }
             assertThat(redis(late, "KEYS", "*")).isBlank();
-            assertThat(check.health().getStatus()).isEqualTo(Status.DOWN);
+            assertThat(status(check)).isEqualTo(Status.DOWN);
 
             redis(late, "CONFIG", "SET", "maxmemory-policy", "noeviction");
             for (long end = System.nanoTime() + Duration.ofSeconds(15).toNanos();
-                check.health().getStatus() != Status.UP && System.nanoTime() < end; ) {
+                status(check) != Status.UP && System.nanoTime() < end; ) {
               Thread.sleep(250);
             }
-            assertThat(check.health().getStatus()).isEqualTo(Status.UP);
+            assertThat(status(check)).isEqualTo(Status.UP);
             queue.enqueueCommand(42L, 9001L, "cmd-1", "look", false);
             assertThat(redis(late, "KEYS", "*")).contains("gamesession:tick:queue:42:9001");
           });
     }
+  }
+
+  private static Status status(HealthIndicator check) {
+    return Objects.requireNonNull(check.health()).getStatus();
   }
 
   private static String[] endpoint(String role, GenericContainer<?> server) {
