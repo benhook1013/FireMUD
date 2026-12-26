@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.service.session;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -10,9 +11,13 @@ import static org.mockito.Mockito.when;
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import io.grpc.Status;
 import io.grpc.stub.ServerCallStreamObserver;
+import java.sql.Connection;
+import java.sql.SQLTimeoutException;
+import java.sql.Statement;
 import java.util.UUID;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import javax.sql.DataSource;
 import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
 import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse.Kind;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository;
@@ -20,6 +25,7 @@ import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.postgresql.PGConnection;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -75,6 +81,29 @@ final class AccountAuthorityNoticesPostgresIntegrationTest {
     }
     verify(first.stream).onCompleted();
     verify(second.stream).onCompleted();
+  }
+
+  @Test
+  void aReadTimeoutClosesTheConnectionBeforeListeningAgain() throws Exception {
+    var database = databases.checkout();
+    var source = mock(DataSource.class);
+    var first = mock(Connection.class);
+    var postgres = mock(PGConnection.class);
+    when(first.createStatement()).thenReturn(mock(Statement.class));
+    when(first.unwrap(PGConnection.class)).thenReturn(postgres);
+    when(postgres.getNotifications(1000)).thenThrow(new SQLTimeoutException());
+    when(source.getConnection()).thenReturn(first).thenAnswer(call -> database.getConnection());
+    var watcher = new Watcher(true);
+    try (var notices = new AccountAuthorityNotices(source)) {
+      notices.watch(watcher.stream);
+      notices.start();
+      watcher.ready();
+      watcher.ready();
+      var order = inOrder(source, first);
+      order.verify(first).close();
+      order.verify(source).getConnection();
+    }
+    verify(watcher.stream).onCompleted();
   }
 
   @Test

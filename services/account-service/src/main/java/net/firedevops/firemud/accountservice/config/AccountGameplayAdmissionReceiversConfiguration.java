@@ -45,7 +45,6 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import org.jooq.DSLContext;
-import org.postgresql.ds.PGSimpleDataSource;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
@@ -53,6 +52,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.PlatformTransactionManager;
 
 /**
@@ -99,15 +99,11 @@ public class AccountGameplayAdmissionReceiversConfiguration {
   @Bean(initMethod = "start", destroyMethod = "close")
   @ConditionalOnProperty(name = FirstWalkWorkload.ENABLED, havingValue = "true")
   AccountAuthorityNotices accountAuthorityNotices(PostgresProperties postgres) {
-    var source = new PGSimpleDataSource();
-    source.setServerNames(new String[] {postgres.getHost()});
-    source.setPortNumbers(new int[] {postgres.getPort()});
-    source.setDatabaseName(postgres.getDatabase());
-    source.setUser(postgres.getUsername());
-    source.setPassword(postgres.getPassword());
-    source.setConnectTimeout(5);
-    source.setSocketTimeout(10);
-    return new AccountAuthorityNotices(source);
+    String url =
+        "jdbc:postgresql://%s:%d/%s?connectTimeout=5&socketTimeout=10"
+            .formatted(postgres.getHost(), postgres.getPort(), postgres.getDatabase());
+    return new AccountAuthorityNotices(
+        new DriverManagerDataSource(url, postgres.getUsername(), postgres.getPassword()));
   }
 
   @Bean
