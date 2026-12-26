@@ -34,6 +34,12 @@ public final class FirstWalkWorkload {
   public static final String NAMESPACE = DevOperatorAction.NAMESPACE;
   public static final String PREFIX = "firemud.first-walk";
   public static final String ENABLED = PREFIX + ".enabled";
+
+  /** The type of a DNS name among a certificate's subject alternative names. */
+  private static final Integer DNS_NAME = 2;
+
+  private static final String CLIENT_AUTH = "1.3.6.1.5.5.7.3.2";
+  private static final String ANY_USAGE = "2.5.29.37.0";
   private static final String FIXTURE = "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED";
   private static final int MAX_CERTIFICATE_BYTES = 64 * 1024;
   private final Environment environment;
@@ -117,16 +123,23 @@ public final class FirstWalkWorkload {
 
   /** Another owner's private listener, by the DNS name in its certificate. */
   public static String endpoint(String service, int port) {
-    return service + "." + NAMESPACE + ".svc.cluster.local:" + port;
+    return host(service) + ":" + port;
   }
 
+  private static String host(String service) {
+    return service + "." + NAMESPACE + ".svc.cluster.local";
+  }
+
+  /**
+   * For clients that outlive a certificate: every channel built with these settings, by any
+   * factory, uses the pair mounted at each new connection.
+   */
   public CommonGrpcClientProperties tls() {
-    return tls.copy();
+    return tls.presenting(keys);
   }
 
-  /** Channels that outlive a certificate; each new connection uses the pair mounted then. */
   public GrpcChannelFactory channels() {
-    return GrpcChannelFactory.presenting(keys);
+    return new GrpcChannelFactory();
   }
 
   /** The mounted pair, which follows renewals. */
@@ -273,6 +286,7 @@ public final class FirstWalkWorkload {
     throw refused(what + " is not a canonical UUID");
   }
 
+  /** The same pair serves this workload's listeners and its outgoing channels. */
   private void requireOwnLeaf(X509Certificate leaf) throws GeneralSecurityException {
     leaf.checkValidity();
     leaf.verify(workloadCa.getPublicKey());
@@ -280,6 +294,15 @@ public final class FirstWalkWorkload {
         .filter(peer -> peer.isInNamespace(NAMESPACE) && peer.isService(service))
         .isEmpty()) {
       throw new GeneralSecurityException("Another workload's certificate");
+    }
+    // Other workloads reach the listeners by this name and refuse a certificate without it.
+    var names = leaf.getSubjectAlternativeNames();
+    if (names == null || !names.contains(List.of(DNS_NAME, host(service)))) {
+      throw new GeneralSecurityException("The certificate lacks this workload's DNS name");
+    }
+    var usages = leaf.getExtendedKeyUsage();
+    if (usages != null && !usages.contains(CLIENT_AUTH) && !usages.contains(ANY_USAGE)) {
+      throw new GeneralSecurityException("The certificate cannot be used for outgoing channels");
     }
   }
 
