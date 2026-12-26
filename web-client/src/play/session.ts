@@ -2,6 +2,8 @@
 
 const AUTH = '/api/account/auth';
 const REQUEST_TIMEOUT_MS = 20_000;
+// GameplayConnectToken's maximum lifetime plus Gateway's allowed clock skew.
+const COOKIE_WINDOW_MS = 30_000 + 5_000;
 
 export interface Realm {
   tenantSlug: string;
@@ -36,26 +38,118 @@ interface RealmRow {
 /** Holds the sign-in in memory only, until `end`. */
 export class PlaySession {
   readonly #token: string;
+  readonly #earliestExpiry: number;
+  readonly #cookieDeadline: number;
   readonly #ended = new AbortController();
+  #connectRequestId?: string;
 
-  private constructor(token: string) {
+  private constructor(token: string, sentAt: number, lifetime: number) {
     this.#token = token;
+    // Account issued the sign-in between send and receipt. Stop using it at the
+    // earliest possible expiry, but allow for the latest when waiting out cookies.
+    this.#earliestExpiry = sentAt + lifetime;
+    this.#cookieDeadline = Date.now() + lifetime + COOKIE_WINDOW_MS;
   }
 
   static async signIn(email: string, password: string): Promise<PlaySession> {
-    const answer = await call<{ bootstrapToken: string }>('/player-bootstrap', {
+    const sentAt = Date.now();
+    const answer = await call<{
+      bootstrapToken: string;
+      expiresAt: string;
+      issuedAt: string;
+    }>('/player-bootstrap', {
       method: 'POST',
       body: { accountIdentifier: email, secret: password },
     });
-    if (typeof answer.bootstrapToken !== 'string' || !answer.bootstrapToken) {
+    const lifetime = Date.parse(answer.expiresAt) - Date.parse(answer.issuedAt);
+    if (
+      typeof answer.bootstrapToken !== 'string' ||
+      !answer.bootstrapToken ||
+      !Number.isFinite(lifetime) ||
+      lifetime <= 0
+    ) {
       throw new PlayError('UNREACHABLE');
     }
-    return new PlaySession(answer.bootstrapToken);
+    return new PlaySession(answer.bootstrapToken, sentAt, lifetime);
   }
 
   /** Stops every open call and refuses new ones, so a late answer cannot replace the cookie. */
   end(): void {
     this.#ended.abort();
+  }
+
+  /** Stop all play calls now. Only this in-memory retry can still use the bearer. */
+  beginLogout(): () => Promise<void> {
+    this.end();
+    const requestId = crypto.randomUUID();
+    const proof = this.#connectRequestId ?? requestId;
+    let bearer: string | undefined = this.#token;
+    const expiresAt = this.#earliestExpiry;
+    const cookieDeadline = this.#cookieDeadline;
+    let attempted = false;
+    let waitUntil = 0;
+    let cleared = false;
+    return async () => {
+      // Account fences LOGIN immediately. A late cookie may take 30 s plus skew to expire.
+      const deadline = AbortSignal.timeout(45_000);
+      for (let attempt = 0; attempt < 21; attempt++) {
+        // Expiry is a shortcut only before the first send. Even a lost reply
+        // can leave a recorded logout that requires the exact retry (ADR 0031).
+        if (bearer && !attempted && Date.now() >= expiresAt) {
+          bearer = undefined;
+          waitUntil = cookieDeadline;
+        }
+        let refusal: PlayError | undefined;
+        if (bearer) {
+          attempted = true;
+          try {
+            const reply = await call<{ ended: boolean }>('/logout', {
+              method: 'POST',
+              token: bearer,
+              requestId,
+              ended: deadline,
+            });
+            if (typeof reply.ended !== 'boolean')
+              throw new PlayError('UNREACHABLE');
+            if (reply.ended) bearer = undefined;
+          } catch (error) {
+            if (
+              !(error instanceof PlayError) ||
+              error.code !== 'LOGOUT_REFUSED'
+            )
+              throw error;
+            // A 401 can precede Account's logout fence. Clear the cookie but
+            // keep the request for retry, even after the last token expires.
+            refusal = error;
+          }
+        }
+        if (!cleared) {
+          const response = await fetch('/ws/game/connect-token/revoke', {
+            method: 'POST',
+            credentials: 'same-origin',
+            redirect: 'error',
+            cache: 'no-store',
+            headers: { 'X-CSRF-Token': proof },
+            signal: AbortSignal.any([
+              deadline,
+              AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+            ]),
+          });
+          if (response.status !== 204) throw new PlayError('UNREACHABLE');
+          cleared = true;
+        }
+        if (refusal) throw refusal;
+        if (!bearer) {
+          const remaining = waitUntil - Date.now();
+          if (remaining > 0)
+            await new Promise((resolve) => setTimeout(resolve, remaining));
+          return;
+        }
+        if (deadline.aborted) break;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+      throw new PlayError('UNREACHABLE');
+    };
   }
 
   async realms(): Promise<Realm[]> {
@@ -98,6 +192,8 @@ export class PlaySession {
     );
     if (!current) throw new PlayError('REALM_UNAVAILABLE');
     const requestId = crypto.randomUUID();
+    // Remember the proof before sending. A Set-Cookie can arrive before the JSON reply.
+    if (path === '/connect-token') this.#connectRequestId = requestId;
     await this.#call(path, {
       connectScopeId: current.connectScopeId,
       requestId,
@@ -131,6 +227,7 @@ async function call<T>(
     method: string;
     body?: unknown;
     token?: string;
+    requestId?: string;
     ended?: AbortSignal;
   }
 ): Promise<T> {
@@ -143,6 +240,7 @@ async function call<T>(
         ...(options.body === undefined
           ? {}
           : { 'Content-Type': 'application/json' }),
+        ...(options.requestId ? { 'Idempotency-Key': options.requestId } : {}),
         ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
       },
       body:
@@ -155,12 +253,20 @@ async function call<T>(
         ...(options.ended ? [options.ended] : []),
       ]),
     });
+    if (path === '/logout' && response.status === 401)
+      throw new PlayError('LOGOUT_REFUSED');
     envelope = await response.json();
-  } catch {
+  } catch (error) {
+    if (error instanceof PlayError) throw error;
     throw new PlayError('UNREACHABLE');
   }
   if (
     !response.ok ||
+    (path === '/logout' &&
+      response.status !==
+        ((envelope?.data as { ended?: boolean } | undefined)?.ended
+          ? 200
+          : 202)) ||
     envelope?.status !== 'SUCCESS' ||
     envelope.data === undefined ||
     envelope.data === null

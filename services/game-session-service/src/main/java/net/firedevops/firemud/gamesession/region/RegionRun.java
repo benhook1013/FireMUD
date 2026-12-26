@@ -441,7 +441,8 @@ final class RegionRun {
   private void plan() {
     if (!current()) return;
     // Reuse the immutable pick. The seal still rechecks revisions and cancellations.
-    if (retry.waiting()) deadline = deadline();
+    boolean repeated = retry.waiting();
+    if (repeated) deadline = recoveryDeadline();
     if (deadline.isExpired()) {
       failed(Status.DEADLINE_EXCEEDED.asRuntimeException());
       return;
@@ -456,6 +457,8 @@ final class RegionRun {
       failed(Status.DEADLINE_EXCEEDED.asRuntimeException());
       return;
     }
+    // A slow read must not extend the first World write beyond its usual budget.
+    if (repeated) deadline = deadline.minimum(deadline());
     retry.recovered(now());
     Optional<Sealed> sealed;
     try {

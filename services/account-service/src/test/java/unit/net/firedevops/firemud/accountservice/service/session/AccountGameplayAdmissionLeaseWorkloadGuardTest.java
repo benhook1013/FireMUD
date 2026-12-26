@@ -127,6 +127,7 @@ class AccountGameplayAdmissionLeaseWorkloadGuardTest {
 
   private static List<MethodDescriptor<?, ?>> leaseMethods() {
     return List.of(
+        AccountGameplayAdmissionLeaseServiceGrpc.getWatchAuthorityChangesMethod(),
         AccountGameplayAdmissionLeaseServiceGrpc.getAcquireGameplayAdmissionLeaseMethod(),
         AccountGameplayAdmissionLeaseServiceGrpc.getFinalizeGameplayAdmissionLeaseMethod(),
         AccountGameplayAdmissionLeaseServiceGrpc.getReadGameplayAdmissionLeaseMethod(),

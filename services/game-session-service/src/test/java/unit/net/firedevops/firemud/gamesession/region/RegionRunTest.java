@@ -559,6 +559,39 @@ final class RegionRunTest {
     verify(db, never()).seal(any(), any());
   }
 
+  @Test
+  void hundredMillisecondPlanCanFinishOnRetryWithSamePick() {
+    var settings = new RegionSettings(250, 80, 60000, 4, 1, 2, 2, 3, 256, 64, 4);
+    var run =
+        new RegionRun(
+            new Target(REGION, 1, Optional.empty(), 250),
+            new RegionRun.Services(db, recovery, leases, sessions, calls, settings, time::get),
+            0);
+    run.run();
+    run.run();
+    doAnswer(
+            call -> {
+              Deadline limit = call.getArgument(1);
+              if (limit.timeRemaining(TimeUnit.MILLISECONDS) < 100)
+                throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+              checkRecoveryDeadline(limit);
+              return plan(call.getArgument(0), false);
+            })
+        .when(calls)
+        .plan(any(), any());
+    tick(run);
+    assertThat(run.phase).isEqualTo(Phase.PLAN);
+    verify(db, never()).seal(any(), any());
+    time.set(run.retryAt);
+    run.run();
+    var planned = ArgumentCaptor.forClass(PlanMovesRequest.class);
+    verify(calls, times(2)).plan(planned.capture(), any());
+    assertThat(planned.getAllValues()).containsOnly(planned.getValue());
+    verify(db).pickOrAdvance(any(), any());
+    assertThat(outcome).isEqualTo("applied");
+    assertThat(run.turn().getTickId()).isOne();
+  }
+
   @ParameterizedTest
   @ValueSource(longs = {1750, 30000})
   void latePlanUsesTheSamePickAndFreshDeadline(long outageMs) {

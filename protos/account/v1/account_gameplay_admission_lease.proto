@@ -45,6 +45,24 @@ service AccountGameplayAdmissionLeaseService {
   // single read, it renews, repairs and admits nothing.
   rpc CheckOriginalNewGameplayLineages(CheckOriginalNewGameplayLineagesRequest)
       returns (CheckOriginalNewGameplayLineagesResponse);
+  // READY starts a fresh local check, including after Account reconnects to PostgreSQL.
+  // A change is only a hint to ask CheckOriginalNewGameplayLineages.
+  rpc WatchAuthorityChanges(WatchAuthorityChangesRequest)
+      returns (stream WatchAuthorityChangesResponse);
+}
+
+message WatchAuthorityChangesRequest {}
+
+message WatchAuthorityChangesResponse {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_READY = 1;
+    KIND_CHANGE = 2;
+  }
+  Kind kind = 1;
+  // Present only on a change. The sequence is a positive decimal integer.
+  string outbox_stream_key = 2;
+  string outbox_sequence = 3;
 }
 
 // A new operation selector and expected current values only; Account still resolves and checks

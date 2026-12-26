@@ -30,7 +30,9 @@ class InitialGameplayLoginDisposalResultTest {
             InitialGameplayLoginDisposalDisposition
                 .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_RETIRED,
             InitialGameplayLoginDisposalDisposition
-                .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_NO_TOKEN)) {
+                .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_NO_TOKEN,
+            InitialGameplayLoginDisposalDisposition
+                .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_EXPIRED)) {
       var proof =
           switch (disposition) {
             case INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_PENDING ->
@@ -42,6 +44,9 @@ class InitialGameplayLoginDisposalResultTest {
             case INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_NO_TOKEN ->
                 InitialGameplayLoginDisposalProofKind
                     .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_NO_ISSUANCE_BINDING;
+            case INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_EXPIRED ->
+                InitialGameplayLoginDisposalProofKind
+                    .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_GUARD_WINDOW_ELAPSED;
             default -> throw new AssertionError("Unexpected test disposition");
           };
       var result =
@@ -74,8 +79,8 @@ class InitialGameplayLoginDisposalResultTest {
                 .setDisposalOperationId("abc56b29-78aa-1c18-b684-9763d665e4c8")
                 .build(),
             response().toBuilder().clearDisposition().build(),
-            response().toBuilder().setDispositionValue(4).build(),
-            response().toBuilder().setProofKindValue(3).build(),
+            response().toBuilder().setDispositionValue(5).build(),
+            response().toBuilder().setProofKindValue(4).build(),
             response().toBuilder().setUnknownFields(UNKNOWN).build())) {
       assertThatThrownBy(() ->
               InitialGameplayLoginDisposalResult.fromAuthenticatedResponse(response, request()))
@@ -87,9 +92,26 @@ class InitialGameplayLoginDisposalResultTest {
   }
 
   @Test
-  void rejectsCrossedOwnerNonissuanceAndPhysicalDenialProofs() {
-    for (int disposition = 1; disposition <= 3; disposition++) {
-      for (int proof = 0; proof <= 2; proof++) {
+  void rejectsExpiryForARequestWithAKnownToken() {
+    var expired =
+        response().toBuilder()
+            .setDisposition(
+                InitialGameplayLoginDisposalDisposition
+                    .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_DISPOSITION_EXPIRED)
+            .setProofKind(
+                InitialGameplayLoginDisposalProofKind
+                    .INITIAL_GAMEPLAY_LOGIN_DISPOSAL_PROOF_KIND_GUARD_WINDOW_ELAPSED)
+            .build();
+    var witnessed = request().toBuilder().setTokenWitness(witness()).build();
+    assertThatThrownBy(
+            () -> InitialGameplayLoginDisposalResult.fromAuthenticatedResponse(expired, witnessed))
+        .isInstanceOf(InitialGameplayLoginDisposalResult.InvalidResultException.class);
+  }
+
+  @Test
+  void rejectsCrossedDisposalProofs() {
+    for (int disposition = 1; disposition <= 4; disposition++) {
+      for (int proof = 0; proof <= 3; proof++) {
         if (proof == disposition - 1) continue;
         var crossed =
             response().toBuilder()

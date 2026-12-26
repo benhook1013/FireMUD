@@ -29,6 +29,7 @@ class GatewayAuthRoutesTest {
               HttpMethod.GET),
           new Endpoint("bootstrap-join", "bootstrap/join", HttpMethod.POST),
           new Endpoint("connect-token", "connect-token", HttpMethod.POST),
+          new Endpoint("logout", "logout", HttpMethod.POST),
           new Endpoint("request-password-reset", "request-password-reset", HttpMethod.POST),
           new Endpoint("complete-password-reset", "complete-password-reset", HttpMethod.POST),
           new Endpoint("request-email-verification", "request-email-verification", HttpMethod.POST),

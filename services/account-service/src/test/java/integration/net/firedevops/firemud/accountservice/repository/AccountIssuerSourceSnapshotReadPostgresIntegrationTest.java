@@ -3,10 +3,14 @@ package integration.net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
+import java.net.URI;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -18,6 +22,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.account.v1.AccountIssuerAuthoritySourceSnapshot;
@@ -26,12 +31,14 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerati
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException;
+import net.firedevops.firemud.accountservice.repository.AccountIssuerSourceReadPool;
 import net.firedevops.firemud.accountservice.repository.AccountIssuerSourceSnapshotReadOwner;
 import net.firedevops.firemud.accountservice.service.impl.AccountIssuerAuthoritySourceGrpcService;
 import net.firedevops.firemud.common.account.authority.AccountAuthoritySourceEventV1Codec;
 import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapshotEvidence;
 import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapshotGrpcCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import org.awaitility.Awaitility;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
@@ -42,6 +49,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -388,6 +396,106 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
         .isEqualTo("1");
   }
 
+  @Test
+  void fourSilentIssuerQueriesLoseTheirConnectionsAndReturnTheirSlots() throws Exception {
+    assertSilentReadsRecover("account_authority_generations", 4, false);
+  }
+
+  @Test
+  void silentIssuerQueriesReturnAllSlotsEvenWhenCancellationAlsoGoesSilent() throws Exception {
+    assertSilentReadsRecover("account_authority_generations", 4, true);
+  }
+
+  @Test
+  void silentCommitAlsoLosesItsConnectionAndReturnsItsSlot() throws Exception {
+    assertSilentReadsRecover("COMMIT", 1, false);
+  }
+
+  private void assertSilentReadsRecover(String command, int readers, boolean stallCancel)
+      throws Exception {
+    var context = newTestContext();
+    initializeCanonicalIssuer(context);
+    var source = context.dataSource();
+    var database = URI.create(Objects.requireNonNull(source.getUrl()).substring("jdbc:".length()));
+    var slots =
+        (Semaphore)
+            Objects.requireNonNull(
+                ReflectionTestUtils.getField(
+                    AccountIssuerSourceSnapshotReadOwner.class, "SOURCE_READ_SLOTS"));
+    try (var relay = new IssuerReadRelay(database, command, readers, stallCancel);
+        var main = new HikariDataSource()) {
+      main.setJdbcUrl(relay.jdbcUrl(database));
+      main.setUsername(source.getUsername());
+      main.setPassword(source.getPassword());
+      main.setDataSourceProperties(Objects.requireNonNull(source.getConnectionProperties()));
+      HikariDataSource pool;
+      try (var reads = new AccountIssuerSourceReadPool(main);
+          var callers = Executors.newVirtualThreadPerTaskExecutor()) {
+        var owner = reads.owner(NAMESPACE);
+        pool =
+            (HikariDataSource) Objects.requireNonNull(ReflectionTestUtils.getField(reads, "pool"));
+        var stats = pool.getHikariPoolMXBean();
+        assertThat(stats.getTotalConnections()).isZero();
+        assertThat(pool.getMaximumPoolSize()).isEqualTo(4);
+        assertThat(pool.getMinimumIdle()).isZero();
+        assertThat(pool.getConnectionTimeout()).isLessThanOrEqualTo(5_000);
+        assertThat(pool.getDataSourceProperties())
+            .containsEntry("cancelSignalTimeout", "1")
+            .containsEntry("connectTimeout", "3")
+            .containsEntry("socketTimeout", "6");
+        var results = new ArrayList<Future<Duration>>();
+        for (int i = 0; i < readers; i++) {
+          results.add(
+              callers.submit(() -> {
+                long start = System.nanoTime();
+                assertStatus(
+                    Status.Code.DEADLINE_EXCEEDED,
+                    () -> withPeer(() -> owner.read(request(UUID.randomUUID()))));
+                return Duration.ofNanos(System.nanoTime() - start);
+              }));
+        }
+        assertThat(relay.awaitStalls()).as(command).isTrue();
+        long stalledAt = System.nanoTime();
+        assertThat(stats.getActiveConnections()).isEqualTo(readers);
+        assertThat(slots.availablePermits()).isEqualTo(4 - readers);
+        if (readers == 4) {
+          assertStatus(
+              Status.Code.UNAVAILABLE,
+              () -> withPeer(() -> owner.read(request(UUID.randomUUID()))));
+        }
+        for (var result : results) {
+          // Allow half a second for dispatch of the five-second caller deadline on busy CI.
+          assertThat(result.get(6, TimeUnit.SECONDS)).isLessThan(Duration.ofMillis(5_500));
+        }
+        // Six seconds of read inactivity plus one second of scheduling tolerance. With a
+        // silent cancel socket, a cancellation can start just before the last data socket
+        // times out and hold its connection lock for another second on loopback.
+        // The driver shares one timer. A queued cancellation can be dropped when its
+        // statement ends, but at least one must really have hit the silent socket.
+        var cleanupLimit = Duration.ofSeconds(stallCancel ? 8 : 7);
+        Awaitility.await()
+            .atMost(cleanupLimit.minusNanos(System.nanoTime() - stalledAt))
+            .until(() ->
+                relay.clientsDisconnected()
+                    && (!stallCancel || relay.silentCancelDisconnected())
+                    && stats.getTotalConnections() == 0
+                    && slots.availablePermits() == 4);
+        relay.resume();
+        assertThat(
+                withPeer(() -> owner.read(request(UUID.randomUUID())))
+                    .evidence()
+                    .issuerAuthGeneration())
+            .isEqualTo("1");
+        assertThat(stats.getTotalConnections()).isOne();
+      }
+      assertThat(pool.isClosed()).isTrue();
+      assertThat(main.getHikariPoolMXBean()).isNull();
+      assertThat(main.getDataSourceProperties())
+          .containsEntry("socketTimeout", "60")
+          .doesNotContainKey("cancelSignalTimeout");
+    }
+  }
+
   private static void initializeCanonicalIssuer(TestContext context) {
     context
         .transaction()
@@ -414,7 +522,7 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
     var sources = new BackendPidCapturingSourceRepository(dsl, generations, outbox);
     var owner =
         new AccountIssuerSourceSnapshotReadOwner(sources, dsl, transactionManager, NAMESPACE);
-    return new TestContext(dsl, transaction, sources, owner);
+    return new TestContext(dsl, transaction, sources, owner, dataSource);
   }
 
   private static String awaitBlockedReader(DSLContext dsl, int readerPid, int writerPid)
@@ -546,7 +654,8 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
       DSLContext dsl,
       TransactionTemplate transaction,
       BackendPidCapturingSourceRepository sources,
-      AccountIssuerSourceSnapshotReadOwner owner) {
+      AccountIssuerSourceSnapshotReadOwner owner,
+      DriverManagerDataSource dataSource) {
     private List<String> issuerRowImages() {
       return dsl.fetch(
               "SELECT 'generation:' || to_jsonb(r)::text || ':' || r.xmin::text "
