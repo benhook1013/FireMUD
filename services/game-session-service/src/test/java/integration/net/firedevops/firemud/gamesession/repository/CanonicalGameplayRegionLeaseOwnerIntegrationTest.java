@@ -767,8 +767,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
           statusRepository.findTimelinePreparation(qualifiedSource).orElseThrow();
       assertThat(retainedPreparation.phase())
           .isEqualTo(
-              CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase
-                  .REDIS_INITIALIZED);
+              CanonicalGameplayRegionRuntimeStatusRepository.TimelinePreparationPhase.INSTALLED);
       UUID initialTimelineOperationId = retainedPreparation.operationId();
       String initialTimelineSourceDigest = retainedPreparation.sourceDigest();
       incarnationSource.changeStorageGeneration("changed-before-lost-completion-retry");
@@ -1721,23 +1720,13 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       var inventory = mock(CanonicalGameplayBindingInventoryRepository.class);
       when(inventory.readProvisionalCasEvidence(TRANSITION_ID)).thenReturn(evidence);
       var source = source(world.originalEvidence());
-      var installed = new java.util.concurrent.atomic.AtomicBoolean();
       var expired = new java.util.concurrent.atomic.AtomicBoolean();
       org.mockito.Mockito.doAnswer(
               invocation -> {
                 Object result = invocation.callRealMethod();
-                installed.set(true);
-                return result;
-              })
-          .when(status)
-          .markTimelineInstalled(
-              org.mockito.ArgumentMatchers.any(),
-              org.mockito.ArgumentMatchers.any(),
-              org.mockito.ArgumentMatchers.any());
-      org.mockito.Mockito.doAnswer(
-              invocation -> {
-                Object result = invocation.callRealMethod();
-                if (installed.get() && expired.compareAndSet(false, true)) {
+                // The owner row and the finished start commit together, so a row means installed.
+                if (((java.util.Optional<?>) result).isPresent()
+                    && expired.compareAndSet(false, true)) {
                   // Deterministically model lease expiry while the final blocking SQL read is in
                   // flight.
                   String key =
