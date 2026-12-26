@@ -124,7 +124,11 @@ public final class AdmittedSessions implements AutoCloseable {
   public Session serve(
       OrdinaryGameplayAdmissionOwner.Admitted admitted, Consumer<EndReason> onEnded) {
     return serve(
-        admitted.binding(), admitted.lineage(), admitted.continuityExpiresAtMillis(), onEnded);
+        admitted.binding(),
+        admitted.lineage(),
+        admitted.continuityExpiresAtMillis(),
+        admitted.confirmedAtNanos(),
+        onEnded);
   }
 
   synchronized Session serve(
@@ -132,7 +136,17 @@ public final class AdmittedSessions implements AutoCloseable {
       OriginalNewLineage lineage,
       long continuityExpiresAtMillis,
       Consumer<EndReason> onEnded) {
-    var session = new Session(binding, lineage, continuityExpiresAtMillis, onEnded);
+    return serve(binding, lineage, continuityExpiresAtMillis, nanos.getAsLong(), onEnded);
+  }
+
+  private synchronized Session serve(
+      Binding binding,
+      OriginalNewLineage lineage,
+      long continuityExpiresAtMillis,
+      long confirmedAtNanos,
+      Consumer<EndReason> onEnded) {
+    var session =
+        new Session(binding, lineage, continuityExpiresAtMillis, confirmedAtNanos, onEnded);
     if (sessions.putIfAbsent(session.id, session) != null) {
       throw new IllegalStateException("This admission is already served");
     }
@@ -355,13 +369,15 @@ public final class AdmittedSessions implements AutoCloseable {
     private final AtomicReference<EndReason> over = new AtomicReference<>();
     private long doubt;
     private boolean retry;
-    private volatile long confirmedAt = nanos.getAsLong();
+    private volatile long confirmedAt;
 
     private Session(
         Binding binding,
         OriginalNewLineage lineage,
         long continuityExpiresAtMillis,
+        long confirmedAtNanos,
         Consumer<EndReason> onEnded) {
+      this.confirmedAt = confirmedAtNanos;
       this.id = UUID.fromString(binding.identity().sessionId());
       this.binding = binding;
       this.lineage = Objects.requireNonNull(lineage);
