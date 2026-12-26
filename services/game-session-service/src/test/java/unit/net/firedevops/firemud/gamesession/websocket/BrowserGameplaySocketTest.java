@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -183,6 +184,26 @@ class BrowserGameplaySocketTest {
   }
 
   @Test
+  void playContinuesAnExplicitBrowserJoinAfterItsAnswerIsLost() throws Exception {
+    var player = new Player(ACCOUNT, 30_000L);
+    player.realmIs(INSTANCE);
+    var selected = player.scope.recordId();
+    var target = player.scope.publicTarget();
+    var menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
+    player.connection.menu = menu;
+    when(player.selections.resolve(menu, "world")).thenReturn(Optional.of(target));
+    when(player.lobbies.join(any(), any(), eq(player.connection), eq(selected)))
+        .thenThrow(new IllegalStateException("Lost JOIN answer"));
+
+    assertThat(player.type("REALMS world").accepted()).isTrue();
+    assertThat(player.type("JOIN world").errorCode()).isEqualTo("UNAVAILABLE");
+    assertThat(player.type("PLAY world").errorCode()).isEqualTo("UNAVAILABLE");
+    verify(player.selections, never()).browse();
+    verify(player.lobbies).realms(any(), any(), eq(player.connection), any(), eq("world"));
+    verify(player.lobbies, times(2)).join(any(), any(), eq(player.connection), eq(selected));
+  }
+
+  @Test
   void retryWithAMissingLocalSelectionCannotStartAnotherJoin() throws Exception {
     var player = new Player(ACCOUNT, 30_000L);
     player.realmIs(INSTANCE);
@@ -271,6 +292,7 @@ class BrowserGameplaySocketTest {
       var target = mock(CanonicalPlayableTarget.class);
       when(target.canonicalTenantId()).thenReturn(TENANT);
       when(target.realmId()).thenReturn(REALM);
+      when(target.realmDisplayName()).thenReturn("Production");
       when(target.worldSlug()).thenReturn("world");
       when(target.realmSlug()).thenReturn("production");
       when(target.playableStateNamespaceId()).thenReturn(NAMESPACE);
