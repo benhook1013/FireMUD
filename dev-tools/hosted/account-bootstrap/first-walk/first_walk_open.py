@@ -1,0 +1,180 @@
+"""Keep an installed first walk reachable from this machine, so that a person can log in and walk by hand."""
+
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import time
+from contextlib import contextmanager, redirect_stdout, suppress
+from threading import Event
+
+import first_walk_layout as layout
+from first_walk_proof import TELNET_PORT, WEBSOCKET_PORT
+from kind_native_backing import require, write_private
+
+PAGE_PORT = 5173  # One of the overlay's allowed browser origins.
+_WEB_CLIENT = layout.REPO / "web-client"
+_SIGN_INS = "sign-ins.txt"
+_REOPEN_SECONDS = 180  # A replaced Pod is usually ready within a minute.
+
+
+class LocalPort:
+    """One child program that serves one port on 127.0.0.1. ``keep`` starts it again if it ended by itself.
+
+    It has its own process group, so Ctrl+C reaches only this tool, which then stops it.
+    """
+
+    def __init__(self, name, port, command, log, *, cwd=None):
+        self.name, self.port, self._command, self._log, self._cwd = name, port, command, log, cwd
+        self._process = self._ended = None
+
+    def _answers(self):
+        try:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=2):
+                return True
+        except OSError:
+            return False
+
+    def start(self):
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", self.port))
+            except OSError:
+                raise RuntimeError(f"Port {self.port} is in use; stop that program first ({self.name})") from None
+        with open(os.open(self._log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as log:
+            self._process = subprocess.Popen(
+                self._command(), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                cwd=self._cwd, start_new_session=True)
+        deadline = time.monotonic() + 30
+        while not self._answers():
+            require(self._process.poll() is None and time.monotonic() < deadline,
+                    f"{self.name} did not open port {self.port}; see {self._log}")
+            time.sleep(0.2)
+
+    def keep(self):
+        """One try for each call, so that Ctrl+C is seen between two. Gives up after ``_REOPEN_SECONDS``."""
+        if self._process.poll() is None:
+            self._ended = None
+            return
+        self._ended = self._ended or time.monotonic()
+        try:
+            self.start()
+        except (RuntimeError, subprocess.SubprocessError):
+            self.stop()
+            # The Pod behind the port may just have been replaced and not be ready yet.
+            if time.monotonic() - self._ended >= _REOPEN_SECONDS:
+                raise
+
+    def stop(self):
+        if self._process is None or self._process.poll() is not None:
+            return
+        self._process.terminate()
+        try:
+            self._process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+            self._process.wait(timeout=5)
+
+
+def pod_port(cluster, deployment, name, port):
+    def command():
+        _, pod = cluster.pod_of(deployment)
+        return [*cluster.kube, "port-forward", "--address", "127.0.0.1", f"pod/{pod['metadata']['name']}",
+                f"{port}:{port}"]
+    return LocalPort(name, port, command, cluster.folder / f"port-{port}.log")
+
+
+def play_page(folder, web_client=_WEB_CLIENT):
+    """The web client's own local server. It gives /play, /api and /ws/game one origin."""
+    vite = web_client / "node_modules/.bin/vite"
+    if not vite.exists():
+        return None
+    return LocalPort("The play page", PAGE_PORT, lambda: [
+        str(vite), "--host", "127.0.0.1", "--port", str(PAGE_PORT), "--strictPort"],
+        folder / f"port-{PAGE_PORT}.log", cwd=web_client)
+
+
+def write_sign_ins(folder, keys):
+    """The players' passwords go into one private file and never onto the screen."""
+    path = folder / _SIGN_INS
+    path.unlink(missing_ok=True)
+    write_private(path, "".join(f"LOGIN {layout.PEOPLE[person][1]} {keys.password(person)}\n"
+                                for person in layout.PLAYERS))
+    return path
+
+
+def instructions(keys, sign_ins, page):
+    host = layout.service_dns(layout.TCP_PROXY)
+    browser = (
+        f"Browser: open http://localhost:{PAGE_PORT}/play, sign in with an email address and password from that\n"
+        f"file and choose the world. Then type PLAY {layout.WORLD_CHOICE}, LOOK, MOVE EAST." if page else
+        "Browser: not available, because the web client isn't installed. Stop this, run `npm ci` in\n"
+        f"{_WEB_CLIENT}, and start again.")
+    return f"""
+The game is open on this machine only, until you press Ctrl+C here.
+
+The two players' LOGIN lines, with their passwords:
+  cat {shlex.quote(str(sign_ins))}
+
+Telnet, in a second terminal on this machine:
+  openssl s_client -quiet -crlf -connect localhost:{TELNET_PORT} -servername {host} \\
+      -verify_hostname {host} -verify_return_error \\
+      -CAfile {shlex.quote(str(keys.root / "workload-ca/ca.crt"))}
+Then type, one line at a time:
+  one LOGIN line from that file
+  WORLDS
+  REALMS {layout.WORLD_CHOICE}
+  JOIN {layout.WORLD_CHOICE}
+  PLAY {layout.WORLD_CHOICE}
+  LOOK
+  MOVE EAST     (back: MOVE WEST)
+  LOGOUT
+
+{browser}
+
+PLAY can take 20 seconds. If it is refused, log in again and repeat it after a minute.
+"""
+
+
+@contextmanager
+def stop_signals():
+    """Ctrl+C, a closed terminal and ``kill`` all end the session in order instead of cutting it off."""
+    stop, before = Event(), {}
+    try:
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            before[number] = signal.signal(number, lambda *_: stop.set())
+        yield stop
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+
+
+def keep_open(cluster, keys, attestor, *, out=print, signals=stop_signals, page=play_page):
+    ports = [pod_port(cluster, layout.TCP_PROXY, "Telnet", TELNET_PORT),
+             pod_port(cluster, layout.GATEWAY, "The Gateway", WEBSOCKET_PORT)]
+    web = page(cluster.folder)
+    ports += [web] if web else []
+    sign_ins = cluster.folder / _SIGN_INS
+
+    with signals() as stop:
+        def stopped(seconds):
+            for port in ports:
+                port.keep()
+            return stop.wait(seconds)
+
+        try:
+            for port in ports:
+                port.start()
+            out(instructions(keys, write_sign_ins(cluster.folder, keys), web))
+            # Every answer writes a line, which would soon push the instructions off the screen. Refusals still show.
+            log = os.open(cluster.folder / "play.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with open(log, "w", encoding="utf-8") as answers, redirect_stdout(answers):
+                attestor.keep_answering(stopped)
+        finally:
+            for port in reversed(ports):
+                port.stop()
+            with suppress(FileNotFoundError):
+                sign_ins.unlink()
+    out("Closed. The world, the characters and their positions are kept.")

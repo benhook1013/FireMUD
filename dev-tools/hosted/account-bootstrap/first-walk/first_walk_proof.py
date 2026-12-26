@@ -1,0 +1,255 @@
+"""Join and walk between the two rooms over Telnet and as a browser does, and find the positions after a restart."""
+
+import http.client
+import json
+import re
+import time
+from contextlib import contextmanager, nullcontext
+from urllib.parse import quote
+from uuid import uuid4
+
+import first_walk_layout as layout
+from kind_native_backing import require
+from smoke_common import open_telnet_socket, send_telnet_command_and_expect, send_websocket_command_and_expect
+
+TELNET_PORT, WEBSOCKET_PORT = 2323, 8080
+_ROOMS = (layout.START_ROOM, layout.FAR_ROOM)
+_DIRECTION = {layout.START_ROOM: "EAST", layout.FAR_ROOM: "WEST"}
+_OTHER = {layout.START_ROOM: layout.FAR_ROOM, layout.FAR_ROOM: layout.START_ROOM}
+_ORIGIN = "http://localhost:8080"  # One of the overlay's allowed origins.
+_COOKIE = "Firemud-Connect-Token"
+_COLOUR = re.compile(r"\x1b\[[0-9;]*m")
+_ROOM_LINE = re.compile(r"^Room: (.+?)(?: \(ID: [^)]*\))?$", re.MULTILINE)
+
+
+def shown_room(response):
+    """The room that LOOK names. Its description may well mention the other one."""
+    rooms = _ROOM_LINE.findall(_COLOUR.sub("", response).replace("\r", ""))
+    require(len(rooms) == 1 and rooms[0] in _ROOMS, "LOOK did not show exactly one of the two rooms")
+    return rooms[0]
+
+
+class Player:
+    """One connection. A command is sent once: a timeout ends the walk instead of repeating a MOVE."""
+
+    def __init__(self, transport, send):
+        self.transport, self._send, self.log = transport, send, []
+
+    def say(self, line, expected, label, timeout=30, *more):
+        response = self._send(line, [expected, *more], label, timeout)
+        self.log.append(label)
+        return response
+
+    def join(self, person, password):
+        self.say(f"LOGIN {layout.PEOPLE[person][1]} {password}", "OK LOGIN", "LOGIN", 100)
+        self.say("WORLDS", layout.WORLD_CHOICE, "WORLDS")
+        self.say(f"REALMS {layout.WORLD_CHOICE}", "OK REALMS", "REALMS")
+        self.say(f"JOIN {layout.WORLD_CHOICE}", "OK JOIN", "JOIN", 65)
+
+    def leave(self):
+        """Telnet also prints why the line then closes. A browser is told by the close itself."""
+        goodbye = ["DISCONNECT logout"] if self.transport == "telnet" else []
+        self.say("LOGOUT", "OK LOGOUT", "LOGOUT", 30, *goodbye)
+
+    def enter(self, person, password, playing=nullcontext):
+        """JOIN of a member changes nothing, so every visit types the same lines."""
+        self.join(person, password)
+        with playing():
+            self.say(f"PLAY {layout.WORLD_CHOICE}", "OK PLAY", "PLAY", 110)
+
+    def look(self):
+        return shown_room(self.say("LOOK", "OK LOOK", "LOOK"))
+
+    def walk(self, room, *, seconds=20, pause=1, clock=time.monotonic, sleep=time.sleep):
+        """Send one MOVE, then only LOOK until its result shows."""
+        self.say(f"MOVE {_DIRECTION[room]}", "OK MOVE", "MOVE")
+        deadline = clock() + seconds
+        while self.look() == room:
+            require(clock() < deadline, f"MOVE {_DIRECTION[room]} did not leave {room}")
+            sleep(pause)
+        return _OTHER[room]
+
+
+@contextmanager
+def telnet_player(cluster, keys):
+    with cluster.forward(layout.TCP_PROXY, TELNET_PORT) as forward:
+        connection = open_telnet_socket(
+            "127.0.0.1", forward.port, 20, tls_enabled=True,
+            tls_server_hostname=layout.service_dns(layout.TCP_PROXY), tls_ca_file=keys.root / "workload-ca/ca.crt")
+        responses = []
+        try:
+            yield Player("telnet", lambda line, expected, label, timeout: send_telnet_command_and_expect(
+                connection, responses, line, expected, label, timeout, retry_upstream_failure=False))
+        finally:
+            connection.close()
+
+
+class BrowserPlayer(Player):
+    """Signs in as the /play page does. The socket itself then takes the lines that Telnet takes."""
+
+    def __init__(self, port):
+        super().__init__("websocket", self._line)
+        self._port, self._responses, self._token, self.socket = port, [], None, None
+
+    def _line(self, line, expected, label, timeout):
+        return send_websocket_command_and_expect(
+            self.socket, self._responses, line, expected, label, timeout, retry_upstream_failure=False)
+
+    def _account(self, label, path, body=None):
+        """One Account call through Gateway's public port. Its answer is never printed: it can hold a token."""
+        connection = http.client.HTTPConnection("127.0.0.1", self._port, timeout=30)
+        try:
+            headers = {"Origin": _ORIGIN, "Content-Type": "application/json"}
+            if self._token is not None:
+                headers["Authorization"] = f"Bearer {self._token}"
+            connection.request("GET" if body is None else "POST", f"/api/account/auth{path}",
+                               None if body is None else json.dumps(body), headers)
+            answer = connection.getresponse()
+            raw, cookies = answer.read(), answer.headers.get_all("Set-Cookie") or []
+        finally:
+            connection.close()
+        require(answer.status == 200, f"The browser's {label} was answered with {answer.status}")
+        self.log.append(label)
+        return json.loads(raw)["data"], cookies
+
+    def enter(self, person, password, playing=nullcontext):
+        import websocket
+
+        signed_in, _ = self._account("sign-in", "/player-bootstrap", {
+            "accountIdentifier": layout.PEOPLE[person][1], "secret": password})
+        self._token = signed_in["bootstrapToken"]
+        (world,), _ = self._account("worlds", "/bootstrap/worlds")
+        require(world["worldSlug"] == layout.WORLD_SLUG, "The browser was shown another world")
+        (realm,), _ = self._account(
+            "realms", f"/bootstrap/worlds/{layout.WORLD_SLUG}/realms?tenantSlug={quote(world['tenantSlug'], safe='')}")
+        request_id = str(uuid4())
+        _, cookies = self._account("connect token", "/connect-token", {
+            "connectScopeId": realm["connectScopeId"], "requestId": request_id})
+        (cookie,) = (row.split(";", 1)[0] for row in cookies if row.startswith(_COOKIE + "="))
+        self.socket = websocket.create_connection(
+            f"ws://127.0.0.1:{self._port}/ws/game", timeout=30, origin=_ORIGIN, cookie=cookie,
+            subprotocols=["firemud.play", request_id])
+        self.say("LOGIN", "OK LOGIN", "LOGIN", 100)
+        with playing():
+            self.say(f"PLAY {world['tenantSlug']}/{layout.WORLD_SLUG}", "OK PLAY", "PLAY", 110)
+
+
+@contextmanager
+def browser_player(cluster, _keys):
+    with cluster.forward(layout.GATEWAY, WEBSOCKET_PORT) as forward:
+        player = BrowserPlayer(forward.port)
+        try:
+            yield player
+        finally:
+            if player.socket is not None:
+                player.socket.close()
+
+
+def require_public_websocket_closed(cluster, _keys):
+    """ADR 0029: a public socket needs a single-use connect token."""
+    with cluster.forward(layout.GATEWAY, WEBSOCKET_PORT) as forward:
+        connection = http.client.HTTPConnection("127.0.0.1", forward.port, timeout=20)
+        try:
+            connection.request("GET", "/ws/game", headers={
+                "Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+                "Sec-WebSocket-Key": "Zmlyc3Qtd2Fsay1wcm9vZg=="})
+            answer = connection.getresponse()
+            reason = answer.getheader("X-Firemud-Handshake-Error-Class")
+        finally:
+            connection.close()
+    require(answer.status == 403 and reason == "CONNECT_TOKEN_MISSING",
+            f"The public WebSocket must refuse a socket without a connect token; it answered {answer.status}")
+    return {"transport": "websocket", "refused": "CONNECT_TOKEN_MISSING"}
+
+
+def join_world(cluster, keys, person, *, telnet=telnet_player):
+    """Become a member and leave again. Only a member can be assigned a character."""
+    with telnet(cluster, keys) as player:
+        player.join(person, keys.password(person))
+        player.leave()
+
+
+def round_trip(player, person, password, *, expected=None, playing=nullcontext, checked=lambda _person: None,
+               arrived=lambda: None):
+    """Enter, check where the character is, walk there and back, and stop in the forest.
+
+    ``checked`` is told before the first MOVE, because after that the start can never be checked again.
+    ``arrived`` is told after every MOVE.
+    """
+    player.enter(person, password, playing)
+    room = player.look()
+    require(expected in (None, room), f"The {person} started in {room}, expected {expected}")
+    if expected is not None:
+        checked(person)
+    visited = [room]
+    for _ in range(2):
+        visited.append(player.walk(visited[-1]))
+        arrived()
+    require(visited[0] == visited[2] and visited[1] == _OTHER[room], "The player did not come back")
+    if visited[-1] != layout.FAR_ROOM:
+        visited.append(player.walk(visited[-1]))
+        arrived()
+    return {"transport": player.transport, "player": person, "rooms": visited}
+
+
+def walking_proof(cluster, keys, restart, *, unchecked, checked, telnet=telnet_player, browser=browser_player,
+                  websocket=require_public_websocket_closed, playing=nullcontext):
+    """Two players walk while both are connected, the second also from a browser. A restart moves neither.
+
+    ``unchecked`` are the players whose first room nobody has seen yet: each must start in the school.
+    """
+    first, second = layout.PLAYERS
+
+    def start(connected, person, **options):
+        return round_trip(connected, person, keys.password(person), playing=playing, checked=checked, **options,
+                          expected=layout.START_ROOM if person in unchecked else None)
+
+    with telnet(cluster, keys) as player:
+        sessions = [start(player, first)]
+
+        def stayed():
+            require(player.look() == layout.FAR_ROOM, "The other player's walk moved the first player")
+
+        with telnet(cluster, keys) as other:
+            sessions.append(start(other, second, arrived=stayed))
+            other.leave()
+        with browser(cluster, keys) as other:
+            sessions.append(round_trip(other, second, keys.password(second), expected=layout.FAR_ROOM,
+                                       playing=playing))
+            other.leave()
+        stayed()
+        player.leave()
+    sessions.append(websocket(cluster, keys))
+    restart()  # A stopped Game Session gives its hold on the region back, so the first PLAY must work at once.
+    for person, connect in zip(layout.PLAYERS, (telnet, browser), strict=True):
+        with connect(cluster, keys) as player:
+            player.enter(person, keys.password(person), playing)
+            room = player.look()
+            require(room == layout.FAR_ROOM, f"The position of the {person} did not survive the restart: {room}")
+            player.leave()
+            sessions.append({"transport": player.transport, "player": person, "rooms": [room], "afterRestart": True})
+    return sessions
+
+
+def smoke_proof(cluster, keys, *, playing=nullcontext, telnet=telnet_player, browser=browser_player,
+                websocket=require_public_websocket_closed):
+    """The shortest proof of both connections: each player enters, looks, walks and comes to stand in the forest.
+
+    Both are connected at once, so the browser's walk must leave the Telnet player where it is.
+    """
+    def walk(connected, person):
+        connected.enter(person, keys.password(person), playing)
+        room = connected.look()
+        require(room == layout.START_ROOM, f"The {person} started in {room}, expected {layout.START_ROOM}")
+        return {"transport": connected.transport, "player": person, "rooms": [room, connected.walk(room)]}
+
+    first, second = layout.PLAYERS
+    with telnet(cluster, keys) as player:
+        sessions = [walk(player, first)]
+        with browser(cluster, keys) as other:
+            sessions.append(walk(other, second))
+            require(player.look() == layout.FAR_ROOM, "The other player's walk moved the first player")
+            other.leave()
+        player.leave()
+    sessions.append(websocket(cluster, keys))
+    return sessions

@@ -1,0 +1,145 @@
+# First-walk install tool
+
+Installs FireMUD's ordinary first walk in its own Kind cluster (`firemud-playable-dev`, namespace `playable-dev`) and walks two players between a schoolroom and a forest clearing. The world, the characters and their positions are kept: running the tool again continues where it stopped.
+
+The manifests are in [`k8s/overlays/playable-dev`](../../../../k8s/overlays/playable-dev). Everything there is off (zero replicas) until this tool starts it.
+
+**It has only run on a cloud machine.** See [Proof](#proof) for what is and isn't tested.
+
+## Run it
+
+Use WSL (or Linux) with at least 10 GB of memory, as an ordinary user, not root: Game Session runs as the owner of your install folder, because it must own its private part of it. You need Docker, `kubectl`, `kind-0.33.0` and Python 3.11 or newer with `grpcio`, `cryptography`, `PyYAML` and `websocket-client`. The Python used for the installed PLAY proof (`FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON`) works if it has all four; write its path wherever `python3` stands below.
+
+1. **Give WSL its memory.** In `%UserProfile%\.wslconfig` on Windows, then `wsl --shutdown` once:
+
+   ```ini
+   [wsl2]
+   memory=10GB
+   swap=4GB
+   ```
+
+2. **Put the checkout on the commit to run**, with no uncommitted changes. All commands below start in the checkout.
+3. **Build the images first.** This is the same build as the installed PLAY proof, plus the image that writes Account's signing key. The base-image settings are explained at the top of `play-proof.sh`.
+
+   ```bash
+   export FIREMUD_PLAY_BASE_IMAGE=ghcr.io/benhook1013/firemud-base@sha256:...
+   export FIREMUD_PLAY_BASE_SOURCE=<commit that built that base image>
+   head=$(git rev-parse HEAD)
+   bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build ~/.local/state/firemud-play-build
+   bash dev-tools/validation/run-locked-gradle.sh :account-jwt-materializer:installDist
+   docker buildx build --load --provenance=false --sbom=false --build-arg "BASE_IMAGE=$FIREMUD_PLAY_BASE_IMAGE" \
+       --label "net.firedevops.firemud.play.source=$head" --file k8s/account-jwt-materializer/Dockerfile \
+       --tag "firemud-account-jwt-materializer:$head" .
+   ```
+
+4. **Stop Gradle, and don't start it again while the cluster runs.** Thirteen Pods and a Gradle build don't fit in 10 GB together.
+
+   ```bash
+   ./gradlew --stop
+   ```
+
+5. **Write your creator terms.** Creating a world records that you, as its creator, accepted the operator's terms. The tool never supplies wording. Put the exact text to show in one file and the facts about it in another:
+
+   ```json
+   {"operatorLegalIdentity": "...", "operatorIdentityVersion": 1, "effectiveAt": "2026-01-31T00:00:00Z",
+    "publicationEvidenceReference": "...", "noticeEvidenceReference": "...", "adultStatement": "...",
+    "adultStatementPolicyReference": "...", "adultStatementPolicyVersion": 1}
+   ```
+
+   `effectiveAt` must be in the past. The two evidence references say where you published the text and where you gave notice of it. Account keeps both files for good at its first start, so check them now.
+6. **Install.** The folder holds every key, so keep it private and outside any checkout. Keep its path short: a Unix socket in it may have at most 107 characters.
+
+   ```bash
+   python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py install \
+       --folder ~/.local/state/firemud-first-walk --kind ~/.local/state/firemud-gameplay/installed-smoke/bin/kind-0.33.0 \
+       --creator-terms ~/creator-terms.json --creator-terms-document ~/creator-terms.txt
+   ```
+
+   It stops at `creator-terms` and shows the terms as Account installed them. If you accept them, run it again with `--accept-creator-terms`; the other options are no longer needed:
+
+   ```bash
+   python3 dev-tools/hosted/account-bootstrap/first-walk/first_walk_install.py install \
+       --folder ~/.local/state/firemud-first-walk --accept-creator-terms
+   ```
+
+**Time.** On a cloud machine the installation took about 20 minutes with the images already built. The image build took about 11 minutes on the PC. The running cluster used at most 5 GB of memory in the cloud, also during a restart of all services. The step `signer` alone takes about 6 minutes, of which 5 are a fixed wait. Don't stop the tool or the PC during `signer`: its plan works for only 5 minutes and is made once.
+
+**Stop and resume.** Ctrl+C is safe at any other time. Run the same command again: finished steps are skipped, and a restart of the services that was cut off is run again first. `--until STEP` stops earlier, for example `--until coordination`.
+
+**Afterwards**, each with `--folder ~/.local/state/firemud-first-walk`:
+
+| Command | Use |
+| --- | --- |
+| `status` | Shows each step and World's registration. |
+| `walk` | Repeats the walking proof. |
+| `play` | Keeps the game open so that you can log in and walk by hand; see below. |
+| `restart-services` | Stops and starts all services on the same data. |
+| `reregister` | Run it after a machine, WSL or Docker restart. Every process is new then, so World and Account refuse until they are observed again. If Docker didn't start the node, first run `docker start firemud-playable-dev-control-plane`. |
+| `discard --kind ...` | Gives up an installation that has no tenant yet. |
+
+**Walk by hand.** `play` prints exactly what to type for Telnet and which page to open in a browser, and keeps the game open until you press Ctrl+C. It listens on this machine only, on ports 2323, 8080 and 5173. The page is the web client's own `/play`; run `npm ci` in `web-client` once before the first time. The two players' passwords go into a private file that is deleted when you stop. If a service behind one of these ports restarts, the first connection after that fails and the next one works. Nobody can PLAY while neither `play` nor `walk` runs, because only this tool answers the check that PLAY makes.
+
+**Logs.** The tool prints one line per step and one reason when it stops. For a service's own log:
+
+```bash
+kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind-firemud-playable-dev \
+    --namespace playable-dev logs deployment/account-service --container account-service
+```
+
+Use `get pods` in place of `logs ...` for an overview. Only read this way; don't change anything by hand, except for [stuck moves](#stuck-moves).
+
+## Steps
+
+`keys`, `terms`, `cluster`, `images`, `manifests`, `backing`, `migration`, `databases`, `coordination`, `account-and-design`, `signer`, `creator`, `creator-terms`, `players`, `tenant`, `draft`, `target`, `owners`, `deliver`, `commit`, `publish`, `game-session`, `register`, `launch`, `issuer`, `ingress`, `browser`, `join`, `assignment`, `walk`.
+
+- **Signer.** Account orders its own signing key and [the materializer](../../../../k8s/account-jwt-materializer/README.md) writes it; this tool never has it. Game Session runs once in a mode that only proves it knows the public key, then stops until its own turn. The order is that of [ADR 0014](../../../../design/architecture/decisions/adr-0014-phased-jwt-signing-key-rotation-and-readiness.md).
+- **People.** The tool registers three accounts through Account's own registration code: the world's creator and two players. Each has its own password in the private folder. Their email addresses stay unverified and the tool claims nothing else: only sign-in by emailed code needs a verified address, and this walk signs in with a password. Account allows eight accounts in one installation and refuses more.
+- **Creator and players.** The creator authors the world and orders the characters but never plays: a creator's own membership doesn't allow play, and JOIN leaves an existing membership unchanged ([ADR 0025](../../../../design/architecture/decisions/adr-0025-explicit-open-enrollment-membership.md)).
+- **Coordination binding.** Account trusts one exact Redis process while it creates a tenant. After a Redis restart the tool writes a higher fence, under the database lock that Account holds during such a creation.
+- **Browser.** A browser connects with a single-use token ([ADR 0029](../../../../design/architecture/decisions/adr-0029-single-use-gameplay-connect-token-carriage.md)). A new Coordination Redis can't say which tokens were already spent, so Gateway refuses all browsers until every older token has expired. The tool waits for that and then opens it, here and after `restart-services` and `reregister`. The same wait starts when Gateway loses an answer from Redis while it spends a token, or finds Redis above 90% of its memory limit. If browsers are refused for more than a minute while Telnet works, run `reregister`. Telnet doesn't depend on any of this.
+- **Join.** Gateway and TCP Proxy start first. Then each player joins over Telnet as anyone would: LOGIN, WORLDS, REALMS, JOIN, LOGOUT. Joining needs no INITIAL signer; only PLAY does.
+- **Character.** You choose nothing. The creator signs in and orders one preseeded character for each player, Account records the order and Game Session carries it out. If Account answers that a player hasn't joined or may not play, nothing was ordered: the tool stops, and the next run lets the players join first.
+- **Walk.** Telnet over TLS for the first player: LOGIN, WORLDS, REALMS, JOIN, PLAY, LOOK, MOVE EAST, LOOK, MOVE WEST, LOOK, once more to the forest. While the first is still connected, the second player does the same, and the first must still be in the forest. LOOK never lists other players. The second player then comes back as a browser does and walks on from there. Then all services restart and both players must still be in the forest at their first PLAY, the first over Telnet and the second from the browser connection. A public WebSocket without a connect token must be refused.
+- **Only changer.** One lock per folder. Don't change the namespace by hand while an installation exists.
+- **Revoke first.** Every cluster change first revokes World's current registration and reads that back. If World still serves the old one, nothing is changed. After a registration that was cut off before World answered, the tool first waits 70 seconds: World writes none after its call's 60-second deadline, so its answer is final then. Only a new observation, registered as a new artifact, restores it. Starting Gateway and TCP Proxy counts as a change too.
+- **No blind retries.** Operation IDs are written down before use. A lost reply is read back, or the same operation ID is repeated where its owner defines that as the exact retry. `publish` also keeps its sign-in and repeats it for a minute, because Account lets only that sign-in continue a publication that stopped halfway. A launch claim that was never used is replaced only after its 30 seconds are over and Game Session shows no attempt for it.
+- **Keys.** A private key is mounted only in its own service's Pods; the tool refuses a manifest that says otherwise. The two CA keys, the operator key and the INITIAL signing key stay in the folder. Secrets reach `kubectl`, `psql` and `redis-cli` through standard input.
+- **INITIAL barrier.** The tool signs Game Session's INITIAL reads with this installation's own RSA key while `walk` or `play` runs. It answers for the exact accounts of its two players and for nobody else. When a PLAY starts and when it ends, the tool checks that World's registration is unchanged and that both Coordination Redis processes are still the registered ones. It doesn't compare the other services' Pods; the answers in between reread only their own row. `play` can't know when you type PLAY, so there one such check window follows another, each ending 30 seconds after the last answer. It refuses run-owned fixture trust, the fixture request format and a Redis that restarted after the registration.
+- **Content.** [`school-and-forest.json`](school-and-forest.json) is the reviewed world. The Draft that Game Design prepares must match it exactly before the tool commits it.
+
+## When a step was cut off
+
+- **`migration`** starts over by itself when you repeat the command: the tool removes its two Pods and empties the storage, which no service has used yet.
+- **`keys`, `cluster` or `databases`** can't be repeated safely. If one was cut off and its result can't be proven, the tool stops for good. The same goes for a `signer` plan that expired unused, and for a `tenant` that Account could not confirm in time. No world exists yet, so start over: run `discard`, then use a new, empty folder. `discard` deletes only the cluster this folder created, which it proves by the folder's own marker, the node's mount and its ID. It refuses once `tenant` has finished.
+- **`LAUNCH_AUTHORIZATION_LOST`** means that Game Session recorded a launch, but Account's one-time permission for it never arrived in time. That launch can never run, and nothing was started. Run `install` once with `--new-launch`.
+- **`LAUNCH_ENDED`** means that the launch ran out of time before World started the game. Account settles that by itself. Wait a few minutes and run `install` again.
+- **`LAUNCH_HELD`** means that World's game is running, but the launch ran out of time before players were let in. Run `install` once more in case a service was briefly unavailable. If it appears again, no retry can finish the launch, and it needs [manual reconciliation](../../../../design/architecture/microservices/account-service/runtime-and-data.md). Keep the cluster.
+- **`publish`** that still has no result after a second run can't be continued ([why](../../../../design/architecture/microservices/account-service/runtime-and-data.md)). Nobody can have played yet, but `discard` refuses because the tenant exists. Delete the cluster with the command below, which names the Docker that the tool uses, and use a new, empty folder.
+
+  ```bash
+  env -u DOCKER_CONTEXT -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH DOCKER_HOST=unix:///var/run/docker.sock \
+      KIND_EXPERIMENTAL_PROVIDER=docker /path/to/kind-0.33.0 delete cluster --name firemud-playable-dev
+  ```
+
+- **After `publish`**, never delete the cluster by hand: it holds the world.
+
+## Stuck moves
+
+If World never answers for a batch of moves, that region stops until a person has looked at it. Follow [the runbook](../../../../design/architecture/system-architecture-tick-incident-runbook.md#unanswered-regional-moves-in-playable-dev). The step `game-session` creates the database role that it uses, `firemud_command_operator`, with only the rights it needs and no login. This is the one case in which you change something by hand. Open the database as below, type the password `postgres` from `keys/passwords.json` in the installation's folder, and start with `SET search_path = game_session_service;`.
+
+```bash
+kubectl --kubeconfig ~/.local/state/firemud-first-walk/kubeconfig --context kind-firemud-playable-dev \
+    --namespace playable-dev exec -it deployment/postgres -- psql -U postgres -d game_session_service
+```
+
+## Proof
+
+Run the tests with `python3 dev-tools/hosted/account-bootstrap/test-first-walk-install.py`. They cover the exact order, resume, refusals, key custody, the signer's order and its lost or expired plan, terms, assignment, the rendered overlay and its settings, mounts and ports against the Java sources (needs `kubectl`), real mutual TLS on loopback (needs `grpcio`) and the INITIAL signer's socket. The trust files that the tool writes are also read by the real Java parsers in `AccountFirstWalkSignerTrustFilesTest` and `FirstWalkBindingTest`.
+
+On a cloud machine, an installation went through every step without help in about 20 minutes, with the images already built. The whole walk passed on Telnet and from a browser connection, with all services restarted in the middle. After a restart of the machine `reregister` brought it back in about three minutes. When Game Session was killed in the middle of a MOVE, the move was finished once and the player could go on after about 90 seconds. The same held for two players, both when both were moving and when one was moving while the other was in PLAY. `play` was used by hand over Telnet and on the `/play` page in Chromium.
+
+CI repeats an installation and a walk on both connections with `first_walk_smoke.py`; see [PR Smoke](../../../../design/developer-workflows/validation-and-runtime-proof.md#pr-smoke).
+
+**Not proven:** any other machine, and an installation with less memory or a slower processor. The first PLAY after a restart is the slowest: 16 to 20 seconds on the cloud machine, with its last step at 3.4 to 4.4 of 8 seconds, and let in after 6 of 6 restarts. With two of the four processors kept busy it took 24 seconds and was about 13 seconds into Account's 15-second lease, so a much slower machine would be refused. Logging in again and repeating PLAY then works, because the services have warmed up.
+
+**Known gaps:** only the two players this tool registered can enter, because the INITIAL signer answers for nobody else and only while `walk` or `play` runs. Services connect to PostgreSQL without checking its certificate, because their JDBC settings have no option for it. Each service has its own cache-Redis login, but those logins are not limited to their own keys. The registration records `automation-runtime` and `plugin-store` as unproven gaps with their writer off; that rests on the deployed settings, not on a check of their code.

@@ -2604,7 +2604,7 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
             scope_module = importlib.import_module("kind_smoke_scope")
             runner = runpy.run_path(str(installed_smoke / "run_installed_smoke.py"))
             pod = scope_module.RetainedPod("game-session", "uid", "container")
-            scope = Mock(node="fixture-node")
+            scope = Mock(node="fixture-node", namespace="dev")
             scope.kubectl.return_value = ["fixture-kubectl"]
             current = {
                 "metadata": {"name": pod.name, "namespace": "dev", "uid": pod.uid},

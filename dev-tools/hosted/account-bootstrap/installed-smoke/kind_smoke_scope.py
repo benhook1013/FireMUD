@@ -35,6 +35,7 @@ class InstalledSmokeScope:
     node_uid: str
     namespace_uid: str
     kubeconfig: Path
+    namespace: str = "dev"
 
     def kubectl(self, *args):
         return (
@@ -44,7 +45,7 @@ class InstalledSmokeScope:
             "--context",
             f"kind-{self.name}",
             "--namespace",
-            "dev",
+            self.namespace,
             *args,
         )
 
@@ -321,7 +322,7 @@ class RetainedPod:
         pod = json.loads(result)
         [observed] = pod["status"]["containerStatuses"]
         if (
-            pod["metadata"]["namespace"] != "dev"
+            pod["metadata"]["namespace"] != scope.namespace
             or pod["metadata"]["name"] != name
             or pod["metadata"].get("deletionTimestamp")
             or pod["spec"]["nodeName"] != scope.node

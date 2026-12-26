@@ -96,7 +96,7 @@ Any additional, less common tuning variables should be documented alongside thei
 
 ## Ordinary First Walk
 
-The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) starts Automation's private publication listener. It needs no extra settings.
+The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) starts Automation's private publication listener and turns off the script work-item execution, outbox cleanup, queue health inspection and plugin-policy reconciliation jobs. It needs no extra settings.
 
 ## Proto Files
 

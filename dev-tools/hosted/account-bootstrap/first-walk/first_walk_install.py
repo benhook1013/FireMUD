@@ -1,0 +1,618 @@
+#!/usr/bin/env python3
+"""Install and walk FireMUD's ordinary first walk in its own Kind cluster. See README.md."""
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import first_walk_coordination as coordination
+import first_walk_layout as layout
+import first_walk_manifests as manifests
+import first_walk_migration as migration
+import first_walk_operators as owners
+import first_walk_terms as creator_terms
+from first_walk_attestor import require_no_fixture_owner, serve_initial_account
+from first_walk_cluster import (
+    FirstWalkCluster,
+    _container,
+    create_kind_cluster,
+    delete_own_cluster,
+    require_owner_uid,
+    wait_until,
+)
+from first_walk_keys import InstallKeys, lifecycle_objects
+from first_walk_open import keep_open
+from first_walk_proof import join_world, walking_proof
+from first_walk_registration import Registration, observe
+from first_walk_signer import SignerLifecycle, trust_config
+from first_walk_state import Journal, OutcomeUnknown, install_lock, private_folder
+from first_walk_wire import decode_initial_draft_receipt, digest, launch_request, target_descriptor
+from kind_coordination_tls import REDIS_IMAGE
+from kind_native_backing import require, run
+from kind_smoke_images import install_smoke_image
+from run_installed_smoke import local_backing_image, pinned_postgres_source, runtime_image_tag
+
+_REPOSITORY = "docker.io/library/firemud-playable-dev"
+_SOURCE_LABEL = "net.firedevops.firemud.play.source"  # Written by play-proof.sh build.
+# Account's sign-in limit script accepts exactly this Redis version. Coordination keeps its own.
+_CACHE_IMAGE = "redis:8.10-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3"
+_AUTHORING = (layout.ACCOUNT, layout.GAME_DESIGN)
+_TARGET_OWNERS = (layout.WORLD, layout.ENTITY, layout.AUTOMATION, layout.GAME_LOGIC)
+_HOLD_SECONDS = 35  # Account's 30-second hold plus the two clocks' difference.
+STEPS = (
+    "keys", "terms", "cluster", "images", "manifests", "backing", "migration", "databases", "coordination",
+    "account-and-design", "signer", "creator", "creator-terms", "players", "tenant", "draft", "target", "owners",
+    "deliver", "commit", "publish",
+    "game-session", "register", "launch", "issuer", "ingress", "browser", "join", "assignment", "walk",
+)
+# A started step of these cannot just be repeated. Its own recovery decides, or the tool stops.
+_ONCE = {"keys", "cluster", "migration", "databases"}
+_LOCAL = {"keys", "terms", "cluster"}  # These run before there is a cluster to bind to.
+
+
+class FirstWalkInstall:
+    def __init__(self, folder, options, *, runner=run, sleep=time.sleep, out=print):
+        self.folder, self.options, self._runner, self._sleep, self._out = folder, options, runner, sleep, out
+        self.journal = Journal(folder)
+        self.keys = InstallKeys(folder)
+        self.base_config = (layout.REPO / "config/redis/redis.conf").read_bytes()
+        self.cluster = self.operators = self.registration = None
+
+    # Binding and the revoke-first rule
+
+    def bind(self):
+        if self.cluster is None:
+            require_no_fixture_owner(self.folder)
+            self.cluster = FirstWalkCluster.bind(
+                self.folder, self.journal.receipt("cluster"), runner=self._runner,
+                before_change=lambda: self.registration.revoke_before_change(),
+                administrator=lambda: self.keys.password("postgres"))
+            self.operators = owners.Operators(self.cluster, self.keys, self.journal)
+            self.registration = Registration(self.cluster, self.operators, self.journal, sleep=self._sleep)
+        return self.cluster
+
+    def ensure_registered(self):
+        """Keep the active registration only if a fresh observation gives exactly the same artifact."""
+        self.refresh_coordination()
+        installation = self.journal.operation("installation")
+        latest = self.operators.read_registration()
+        artifact, wanted = observe(self.bind(), self.keys, self.base_config, installation_id=installation,
+                                   artifact_id=self.journal.operation("artifact"))
+        if latest is None or latest["revoked"] or latest["digest"] != wanted:
+            self.registration.revoke_before_change()
+            if latest is not None:
+                artifact, wanted = observe(self.cluster, self.keys, self.base_config, installation_id=installation,
+                                           artifact_id=self.journal.replace_operation("artifact"))
+        return self.registration.register(artifact, wanted)
+
+    def refresh_coordination(self):
+        """After a Redis restart Account may rely on it again only through a newer binding."""
+        return coordination.refresh(self.bind(), self.keys, wait_until)
+
+    # The resumable run
+
+    def install(self, last="walk"):
+        require(last in STEPS, "Unknown step")
+        self._finish_restart()
+        for name in STEPS[:STEPS.index(last) + 1]:
+            if name not in _LOCAL and self.cluster is None:
+                self.bind()
+            if self.journal.state(name) == "DONE" and name != "walk":
+                self._out(f"{name}: already done")
+                continue
+            self._out(f"{name}: running")
+            step = getattr(self, "step_" + name.replace("-", "_"))
+            if self.journal.state(name) == "ATTEMPTED" and name in _ONCE:
+                receipt = self._recover(name)
+            else:
+                self.journal.attempt(name)
+                receipt = step()
+            self.journal.finish(name, receipt)
+            self._out(f"{name}: done")
+
+    def _recover(self, name):
+        """A once-only step was cut off. Accept only a complete result."""
+        if name == "keys" and self.keys.complete:
+            return {"complete": True}
+        if name == "databases":
+            try:
+                migration.require_databases(self.cluster)
+                return {"databases": sorted(layout.DATABASES.values())}
+            except RuntimeError:
+                pass
+        if name == "migration":
+            require(self.journal.state("databases") is None, "The databases exist, so the migration can't start over")
+            self._out("migration: it was cut off; starting it over on empty storage")
+            migration.start_over(self.cluster)
+            return self.step_migration()
+        raise OutcomeUnknown(
+            f"Step {name} was cut off and cannot be proven complete. Nothing was repeated. "
+            "Start over with the discard command; see README, When a step was cut off")
+
+    def step_keys(self):
+        require_owner_uid()
+        self.keys.generate()
+        return {"complete": True}
+
+    def step_terms(self):
+        """The operator's own wording, checked before anything exists."""
+        return creator_terms.retain(self.folder, self.options, self.journal.operation)
+
+    def step_cluster(self):
+        create_kind_cluster(self.folder, self.options.kind, pinned_node_image(),
+                            self.journal.operation("cluster-marker"), runner=self._runner)
+        kube = ["kubectl", "--kubeconfig", str(self.folder / "kubeconfig"), "--context", f"kind-{layout.CLUSTER}"]
+        self._runner([*kube, "create", "namespace", layout.NAMESPACE], None)
+
+        def identity(*names):
+            return self._runner([*kube, "get", *names, "-o", "jsonpath={.metadata.uid}"], None).strip()
+
+        container = _container(layout.NODE)
+        directories = [f"{layout.NODE_DATA}/{name}" for name in layout.BACKING]
+        node = ["docker", "--host", "unix:///var/run/docker.sock", "exec", container["Id"]]
+        self._runner([*node, "install", "-d", "-m", "0700", "-o", str(layout.DATA_UID), "-g", str(layout.DATA_UID),
+                      *directories], None)
+        return {
+            "containerId": container["Id"], "nodeUid": identity("node", layout.NODE),
+            "clusterUid": identity("namespace", "kube-system"),
+            "namespaceUid": identity("namespace", layout.NAMESPACE),
+        }
+
+    def step_images(self):
+        """Import locally built images by digest. Nothing is pulled into the cluster."""
+        head = self._runner(["git", "-C", str(layout.REPO), "rev-parse", "HEAD"], None).strip()
+        dirty = self._runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=no"], None)
+        require(not dirty.strip(), "The checkout has uncommitted changes, so its images have no exact source")
+        local = {name: runtime_image_tag(head, name) for name in layout.SERVICES}
+        local["driver"] = f"firemud-game-session-migration-driver:{head}"
+        local["materializer"] = f"firemud-{layout.MATERIALIZER}:{head}"
+        for reference in local.values():
+            label = self._runner(["docker", "--host", "unix:///var/run/docker.sock", "image", "inspect", reference,
+                                  "--format", f'{{{{index .Config.Labels "{_SOURCE_LABEL}"}}}}'], None).strip()
+            require(label == head, f"{reference} was not built from this checkout")
+        compose = (layout.REPO / "docker/docker-compose.yml").read_text(encoding="utf-8")
+        for name, source in (("postgres", pinned_postgres_source(compose)), ("redis", REDIS_IMAGE),
+                             ("redis-cache", _CACHE_IMAGE)):
+            local[name] = f"firemud-playable-dev-{name}:{head}"
+            local_backing_image(source, local[name])
+        pinned = {
+            name: install_smoke_image(self.cluster.scope, reference, head, repository=_REPOSITORY)["runtimeRef"]
+            for name, reference in local.items()
+        }
+        redis = pinned.pop("redis")
+        return {"head": head, "driver": pinned.pop("driver"), "materializer": pinned.pop("materializer"),
+                "workloads": {**dict.fromkeys(layout.REDIS, redis), **pinned}}
+
+    def _overlay(self):
+        return manifests.pinned_overlay(
+            self.cluster.render_overlay(), self.journal.receipt("images")["workloads"],
+            self.folder.stat().st_uid)
+
+    def step_manifests(self):
+        """Secrets and configuration first, then every workload at zero replicas."""
+        serving_ca = self.cluster.get("configmap", "kube-root-ca.crt")["data"]["ca.crt"]
+        self.cluster.apply([
+            manifests.scope_config(self.cluster), *self.keys.public_config(), *self.keys.secrets(self.base_config),
+            trust_config(self.cluster, self.keys, serving_ca),
+            creator_terms.configuration(self.folder, self.journal.receipt("terms"), self.cluster,
+                                        self.journal.operation)])
+        # From here on only the materializer writes the signer Secret, and only Account the public keys.
+        missing = [row for row in lifecycle_objects() if self.cluster.find(row["kind"], row["metadata"]["name"]) is None]
+        if missing:
+            self.cluster.apply(missing)
+        self.cluster.apply(self._overlay())
+        world = self.cluster.get("deployment", layout.WORLD)
+        self.cluster.change("patch", "deployment", layout.WORLD, "--type=strategic", "--patch-file=/dev/stdin",
+                            body=manifests.world_identity_patch(world))
+        return {"world": world["metadata"]["uid"]}
+
+    def step_backing(self):
+        """Retained volumes, bound and still empty."""
+        for name in layout.BACKING:
+            self.cluster.read("wait", "--for=jsonpath={.status.phase}=Bound", f"pvc/{name}-data", "--timeout=60s",
+                              timeout=75)
+        return migration.storage_pins(self.cluster)
+
+    def step_migration(self):
+        receipt = migration.run_migration(
+            self.cluster, manifests.deployments(self._overlay()), self.keys, self.base_config,
+            self.journal.receipt("images")["driver"], self.journal.operation)
+        return receipt
+
+    def step_databases(self):
+        self.cluster.start("postgres")
+        migration.require_verified(self.cluster, self.journal.receipt("migration"))
+        migration.create_databases(self.cluster, self.keys)
+        return {"databases": sorted(layout.DATABASES.values())}
+
+    def step_coordination(self):
+        """Start Redis with its final Secret; the migration's login no longer exists."""
+        self.cluster.start(*layout.REDIS)
+        return {"storage": migration.storage_pins(self.cluster), **self.refresh_coordination()}
+
+    def step_account_and_design(self):
+        self.cluster.start(*_AUTHORING)
+        return {"started": list(_AUTHORING)}
+
+    def step_signer(self):
+        game_session = manifests.deployments(self._overlay())[layout.GAME_SESSION]
+        return SignerLifecycle(
+            self.cluster, self.keys, owners.call, image=self.journal.receipt("images")["materializer"],
+            game_session=game_session, sleep=self._sleep, out=self._out).establish()
+
+    def step_creator(self):
+        return {"accountId": self.operators.register_person("creator")}
+
+    def _creator(self):
+        return self.journal.receipt("creator")["accountId"]
+
+    def step_creator_terms(self):
+        """Show what Account installed, then record the person's own answer."""
+        terms = self.operators.read_creator_terms(self._creator())
+        require(digest(terms["document"]) == self.journal.receipt("terms")["document"],
+                "Account shows another document than the one you gave")
+        creator_terms.show(terms, self._out)
+        require(self.options.accept_creator_terms,
+                "Read the terms above. If you accept them and the statement is true, repeat with --accept-creator-terms")
+        return self.operators.accept_creator_terms(terms)
+
+    def step_players(self):
+        """People who play. A creator's own membership never allows play (ADR 0025), so each is a separate account."""
+        return {person: self.operators.register_person(person) for person in layout.PLAYERS}
+
+    def step_tenant(self):
+        self.refresh_coordination()
+        party = self.journal.receipt("creator-terms")["creatorPartyId"]
+        return {"draftRequest": self.operators.create_tenant(self._creator(), party).hex()}
+
+    def step_draft(self):
+        raw = self.operators.create_initial_draft(bytes.fromhex(self.journal.receipt("tenant")["draftRequest"]))
+        if raw is None:
+            # The tenant stays. Repeating its step returns a request that carries the new operations.
+            self.journal.attempt("tenant")
+            for name in ("draft-operator", "draft-target", "draft-source-registration"):
+                self.journal.replace_operation(name)
+            raise RuntimeError("The Draft was not created, and that request never will create one. "
+                               "Run the same command again: it uses new operations")
+        initial = decode_initial_draft_receipt(raw)
+        require(initial["tenantSlug"] == layout.TENANT_SLUG and initial["worldSlug"] == layout.WORLD_SLUG
+                and initial["creatorAccountId"] == self._creator(), "The Draft belongs to another tenant")
+        return {"receipt": raw.hex()}
+
+    def _receipt(self):
+        return bytes.fromhex(self.journal.receipt("draft")["receipt"])
+
+    def step_target(self):
+        """Write the descriptor once. World mounts it and refuses any other bytes."""
+        raw = target_descriptor(decode_initial_draft_receipt(self._receipt()), cluster_uid=self.cluster.cluster_uid,
+                                namespace_uid=self.cluster.namespace_uid)
+        wanted = manifests.target_config(raw)
+        found = self.cluster.find("configmap", "playable-dev-target")
+        if found is None:
+            self.cluster.apply([wanted])
+            found = self.cluster.get("configmap", "playable-dev-target")
+        require(found["data"] == wanted["data"] and found.get("immutable") is True,
+                "Another target descriptor is already installed")
+        return {"sha256": wanted["data"]["sha256"]}
+
+    def step_owners(self):
+        self.cluster.start(*_TARGET_OWNERS)
+        return {"started": list(_TARGET_OWNERS)}
+
+    def step_deliver(self):
+        return {"worldIdentityReceipt": digest(self.operators.deliver(self._receipt()))}
+
+    def step_commit(self):
+        """Commit only the world that was reviewed in Git."""
+        draft, draft_digest = self.operators.prepare(self._receipt())
+        require_reviewed_content(draft)
+        return {"commitId": self.operators.commit(self._receipt(), draft_digest), "reviewedDraftDigest": draft_digest}
+
+    def step_publish(self):
+        self.operators.publish(self._receipt())
+        return owners.read_published_release(self.cluster, decode_initial_draft_receipt(self._receipt()),
+                                             self.journal.receipt("commit")["commitId"])
+
+    def step_game_session(self):
+        self.cluster.start(layout.GAME_SESSION)
+        migration.create_command_operator(self.cluster)
+        return {"started": [layout.GAME_SESSION]}
+
+    def step_register(self):
+        return self.ensure_registered()
+
+    def step_launch(self):
+        """One claim, then the launch by operation ID alone. A used ID is only ever repeated."""
+        self.ensure_registered()
+        operation = self.journal.operation("launch")
+        if owners.launch_state(self.cluster, operation) == "LOST":
+            require(self.options.new_launch,
+                    "LAUNCH_AUTHORIZATION_LOST: Game Session recorded the launch, but Account's one-time permission for "
+                    "it never arrived and its five minutes are over. That launch can never run and nothing was started. "
+                    "Repeat the command once with --new-launch to use a new permission")
+            operation = self.journal.replace_operation("launch")
+        if owners.launch_state(self.cluster, operation) == "UNUSED":
+            if self.journal.operation("launch-claimed") == operation:
+                # An earlier claim was cut off. Wait until its hold is over, then look once more.
+                self._sleep(_HOLD_SECONDS)
+                if owners.launch_state(self.cluster, operation) == "UNUSED":
+                    operation = self.journal.replace_operation("launch")
+            if owners.launch_state(self.cluster, operation) == "UNUSED":
+                request = launch_request(operation, decode_initial_draft_receipt(self._receipt()),
+                                         self.journal.receipt("publish"))
+                self.journal.set_operation("launch-claimed", operation)
+                self.operators.claim_launch(self._receipt(), operation, request)
+        try:
+            return self.operators.launch(operation)
+        except OutcomeUnknown:
+            if owners.launch_state(self.cluster, operation) != "ENDED":
+                raise
+            if owners.launch_is_active(self.cluster, operation):
+                raise RuntimeError(
+                    "LAUNCH_HELD: World's game is running, but the launch ran out of time before players were let in. "
+                    "Run the same command once more in case a service was briefly unavailable. If this appears again, "
+                    "no retry can finish the launch and it needs a person to settle it. Keep the cluster") from None
+            raise RuntimeError(
+                "LAUNCH_ENDED: the launch ran out of time before World started the game. Account is settling it. Wait "
+                "a few minutes and run the same command again: once it is settled, a new launch follows by itself") from None
+
+    def step_issuer(self):
+        """The launch call opened the pointer and the issuer. Confirm both from Game Session's own rows."""
+        tenant = decode_initial_draft_receipt(self._receipt())["tenantId"]
+        raw = self.cluster.sql("game_session_service", f"""
+SELECT json_build_object(
+  'pointers', (SELECT json_agg(json_build_array(world_slug, realm_slug, admission_state, visible))
+     FROM gameplay_admission_pointer WHERE target_namespace='{layout.NAMESPACE}' AND canonical_tenant_id='{tenant}'),
+  'issuers', (SELECT count(*) FROM game_session_canonical_issuer_installed_anchor
+     WHERE issuer_id='firemud-account-service'),
+  'realm', (SELECT json_agg(playable_state_namespace_id) FROM game_session_canonical_realm_catalog
+     WHERE target_namespace='{layout.NAMESPACE}' AND canonical_tenant_id='{tenant}' AND world_slug='{layout.WORLD_SLUG}'));""")
+        found = json.loads(raw)
+        require(found["pointers"] == [[layout.WORLD_SLUG, layout.REALM_SLUG, "OPEN", True]], "The realm is not OPEN")
+        require(found["issuers"] == 1, "The issuer bootstrap is not installed")
+        require(found["realm"] is not None and len(found["realm"]) == 1, "Expected exactly one launched realm")
+        return {"playableStateNamespaceId": found["realm"][0]}
+
+    def step_ingress(self):
+        """Starting anything revokes, so the installation is observed and registered again afterwards."""
+        self.cluster.start(*layout.INGRESS)
+        return self.ensure_registered()
+
+    def step_browser(self):
+        return self.open_browser()
+
+    def open_browser(self):
+        """A new Coordination Redis cannot prove which browser tokens were spent, so every old one must expire first."""
+        def opened():
+            found = self.operators.read_browser_admission()
+            if not found["open"] and time.time() * 1000 > found["quarantineUntil"] + 500:
+                found = self.operators.open_browser_admission(found["fence"])
+            return found["open"]
+
+        wait_until(opened, 300, "Gateway to open the browser connection")
+        return {"browser": "OPEN"}
+
+    def step_join(self):
+        """Each player joins as any player would. A second JOIN returns the membership unchanged."""
+        self.ensure_registered()
+        for person in layout.PLAYERS:
+            join_world(self.cluster, self.keys, person)
+        return {"joined": list(layout.PLAYERS)}
+
+    def step_assignment(self):
+        """The creator orders one character for each player; only a joined player can receive one."""
+        self.ensure_registered()
+        players = self.journal.receipt("players")
+        try:
+            return {person: self.operators.assign_character(person, players[person]) for person in layout.PLAYERS}
+        except owners.PlayerNotEligible as refused:
+            # Nothing was ordered for this player, so the retained operation stays usable after another JOIN.
+            self.journal.attempt("join")
+            raise RuntimeError(f"{refused}. Nothing was ordered for them, and any earlier order stands. "
+                               "Run the same command again: the players join first") from None
+
+    def step_walk(self):
+        self.ensure_registered()
+        unchecked = [person for person in layout.PLAYERS if self.journal.state(f"start-room-{person}") is None]
+        with self._answering() as attestor:
+            return {"sessions": walking_proof(
+                self.cluster, self.keys, self.restart_services, unchecked=unchecked, playing=attestor.play,
+                checked=lambda person: self.journal.finish(f"start-room-{person}", {"room": layout.START_ROOM}))}
+
+    def _answering(self):
+        tenant = decode_initial_draft_receipt(self._receipt())["tenantId"]
+        realm = self.journal.receipt("issuer")["playableStateNamespaceId"]
+        grants = [{"accountId": account, "tenantId": tenant, "playableStateNamespaceId": realm}
+                  for account in self.journal.receipt("players").values()]
+        return serve_initial_account(self.cluster, self.keys, self.operators, self.journal, grants)
+
+    # Operator commands
+
+    def play(self):
+        """Let a person on this machine log in and walk by hand until they stop it."""
+        self.bind()
+        if not self._finish_restart():
+            self.ensure_registered()
+        for person in layout.PLAYERS:
+            if self.journal.state(f"start-room-{person}") is None:
+                # Whoever plays now may walk away, so a later proof can't expect the school any more.
+                self._out(f"play: nobody has checked yet that the {person} starts in the school; now it can't be checked")
+                self.journal.attempt(f"start-room-{person}")
+        with self._answering() as attestor:
+            keep_open(self.cluster, self.keys, attestor, out=self._out)
+
+    def restart_services(self):
+        """Stop and start every service on the same volumes, then register the new processes."""
+        self.bind()
+        self.journal.attempt("restart")  # Written first: any later command finishes a restart that was cut off.
+        self.cluster.stop(*reversed(layout.INGRESS))
+        self.cluster.stop(layout.GAME_SESSION, *_TARGET_OWNERS, *_AUTHORING)
+        self.refresh_coordination()
+        self.cluster.start(*_AUTHORING)
+        self._require_listeners(layout.ACCOUNT)
+        self.cluster.start(*_TARGET_OWNERS)
+        self.cluster.start(layout.GAME_SESSION)
+        self.cluster.start(*layout.INGRESS)
+        self.open_browser()
+        registered = self.ensure_registered()
+        self.journal.finish("restart", {})
+        return registered
+
+    def _finish_restart(self):
+        """If an earlier restart was cut off, its services may still be stopped. Start it over."""
+        if self.journal.state("restart") != "ATTEMPTED":
+            return None
+        self._out("restart-services: was cut off, running it again")
+        return self.restart_services()
+
+    def _require_listeners(self, service):
+        wait_until(lambda: self.cluster.first_walk_up(service), 300, f"{service}'s private listeners")
+
+    def reregister(self):
+        """After a PC restart every process is new. Storage first, then the services, then World's registration."""
+        wait_until(self.bind, 300, "the cluster to answer")
+        require(self.journal.state("register") == "DONE", "Nothing was registered yet; run install again")
+
+        def is_up(name):
+            # Just after a machine restart Kubernetes still shows how things were. Only a node that knows the
+            # Pod again can run a command in it, and what it shows after that is about the new process.
+            self.cluster.exec(name, "true")
+            return self.cluster.pod_of(name)
+
+        def ready(names):
+            for name in names:
+                self.cluster.read("rollout", "status", f"deployment/{name}", "--timeout=600s", timeout=615)
+                wait_until(lambda name=name: is_up(name), 600, f"{name} to be ready")
+
+        if self.journal.state("restart") == "ATTEMPTED":
+            # World may be one of the stopped services. If it is not, it must revoke before the first change.
+            ready(layout.BACKING)
+            wait_until(lambda: self.registration.revoke_before_change() or True, 600, "World to revoke")
+            return self._finish_restart()
+        # The refresh changes Account, and before any change World revokes the old registration.
+        ready((*layout.BACKING, layout.WORLD))
+        self.refresh_coordination()
+        ready(layout.DATABASES)
+        self._require_listeners(layout.ACCOUNT)
+        if self.journal.state("browser") == "DONE":
+            ready(layout.INGRESS)
+            self.open_browser()
+        return self.ensure_registered()
+
+    def discard(self):
+        """Give up an installation that has no world yet. Only this folder's own cluster is ever deleted."""
+        # A tenant that Account never confirmed has no Draft, so it cannot hold a world.
+        # The Draft step starts only once it is confirmed, and may send the tenant step round again.
+        require(self.journal.state("tenant") != "DONE" and self.journal.state("draft") is None,
+                "This installation has a tenant, so its cluster may hold a world; nothing was deleted")
+        require(self.options.kind, "Give the kind program with --kind")
+        created = self.journal.receipt("cluster")["containerId"] if self.journal.state("cluster") == "DONE" else None
+        deleted = delete_own_cluster(self.folder, self.options.kind, self.journal.operation("cluster-marker"),
+                                     created=created, runner=self._runner)
+        self._out(("The cluster was deleted. " if deleted else "There was no cluster. ")
+                  + "Start again with a new, empty folder; this one holds only keys of the discarded installation")
+
+    def status(self):
+        for name in STEPS:
+            self._out(f"{name}: {self.journal.state(name) or 'NOT STARTED'}")
+        known = self.journal.registration
+        self._out("registration, as last recorded here: " + ("none" if known is None else f"{known['state']} revision {known['revision']}"))
+
+
+def reviewed_content():
+    return json.loads((Path(__file__).parent / "school-and-forest.json").read_text(encoding="utf-8"))
+
+
+def require_reviewed_content(draft):
+    """The owner's exact Draft must hold the two reviewed rooms and the way between them, nothing else."""
+    found, exits, rooms = {"rooms": [], "exits": []}, [], {}
+
+    def revisions(node):
+        if isinstance(node, dict):
+            if "aggregateType" in node and "logicalRevisionId" in node:
+                yield node
+                return
+            children = node.values()
+        elif isinstance(node, list):
+            children = node
+        elif isinstance(node, str) and node.startswith("{"):
+            children = [json.loads(node)]
+        else:
+            return
+        for child in children:
+            yield from revisions(child)
+
+    names = []
+    for row in revisions(json.loads(draft)):
+        if "room" in row:
+            rooms[row["aggregateId"]] = row["room"]["name"]
+            found["rooms"].append({"name": row["room"]["name"], "description": row["room"]["description"]})
+        elif "roomExit" in row:
+            exits.append(row["roomExit"])
+        else:
+            names.append(next(row[kind]["name"] for kind in ("region", "zone") if kind in row))
+    found["exits"] = [
+        {"from": rooms[row["fromRoomId"]], "direction": row["direction"], "to": rooms[row["toRoomId"]]} for row in exits
+    ]
+    found["region"], found["zone"] = names if len(names) == 2 else (None, None)
+    require(found == reviewed_content(), "The prepared Draft is not the reviewed school and forest")
+
+
+def pinned_node_image():
+    """The repository's own Kind node pin."""
+    pins = dict(line.split("=", 1) for line in (layout.REPO / "config/workflow-tool-versions.env").read_text(
+        encoding="utf-8").splitlines() if "=" in line and not line.startswith("#"))
+    return f"kindest/node:{pins['KIND_NODE_IMAGE_VERSION']}@{pins['KIND_NODE_IMAGE_DIGEST']}"
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=(
+        "install", "walk", "play", "restart-services", "reregister", "status", "discard"))
+    parser.add_argument("--folder", type=Path, required=True, help="owner-only folder outside every checkout")
+    parser.add_argument("--kind", type=Path, help="absolute path of the kind program (first run, discard)")
+    parser.add_argument("--creator-terms", type=Path, help="your creator terms facts, a JSON file (first run)")
+    parser.add_argument("--creator-terms-document", type=Path, help="the exact terms text to show (first run)")
+    parser.add_argument("--until", choices=STEPS, default="walk", help="stop after this step")
+    parser.add_argument("--accept-creator-terms", action="store_true", help="accept the shown terms as the creator")
+    parser.add_argument("--new-launch", action="store_true", help="only after LAUNCH_AUTHORIZATION_LOST")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    options = arguments(argv)
+    try:
+        folder = private_folder(options.folder)
+        with install_lock(folder):
+            tool = FirstWalkInstall(folder, options)
+            if options.command == "status":
+                tool.status()
+            elif options.command == "install":
+                require(tool.journal.state("cluster") == "DONE" or options.kind, "The first run needs --kind")
+                tool.install(options.until)
+            elif options.command == "walk":
+                require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
+                tool.install()
+            elif options.command == "play":
+                require(tool.journal.state("assignment") == "DONE", "Finish the installation first")
+                tool.play()
+            elif options.command == "restart-services":
+                require(tool.journal.state("ingress") == "DONE", "Finish the installation first")
+                tool.restart_services()
+            elif options.command == "discard":
+                tool.discard()
+            else:
+                tool.reregister()
+    except (OutcomeUnknown, RuntimeError, ValueError, subprocess.SubprocessError, OSError) as failure:
+        # Never the command or its output: only what this tool itself wrote.
+        text = str(failure) if isinstance(failure, (RuntimeError, ValueError)) else type(failure).__name__
+        print(f"Stopped: {text}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
