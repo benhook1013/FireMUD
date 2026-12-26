@@ -87,14 +87,17 @@ Qualification must prove a restart after irreversible closure or settlement but 
 
 `AdmittedSessions` holds the ordinary admissions one Game Session process serves, in memory. Without asking anyone, it answers either the binding, its generation and the moment until which the session may act, or that the session ended and why. Only a newer confirmation from Account moves that moment later. It says nothing about region ownership, which the region's owner proves itself.
 
-- Every five seconds a background pass picks the sessions that Account has not confirmed for 25 seconds and asks about them [in batches of up to 500](../account-service/api-contracts.md#background-recheck-of-admitted-lineages), one call at a time, longest unconfirmed first. One process therefore uses at most one Account database connection for this, however many players it serves. A failed call ends the pass, and the next pass asks again.
+- When a session starts being served, Game Session indexes it by issuer, account, tenant and account–tenant membership and asks Account about it immediately. Closing or ending a session removes it from each index and any pending checks.
+- An [Account change notice](../account-service/api-contracts.md#authority-change-notices) immediately marks the matching sessions for another check. An unknown stream kind or unreadable key triggers a check of all local sessions. Game Session logs the first occurrence of each kind. A session keeps its existing deadline while the answer is outstanding. An ACTIVE answer to a question sent before a notice cannot extend that deadline or clear the new check. An ENDED answer still counts.
+- On each READY, Game Session marks all local sessions for checking at once and spreads the requests over a few seconds with a random initial delay. A broken stream reconnects with randomized, increasing delays. A break alone ends no sessions.
+- Game Session combines nearby notices and asks Account [in batches of up to 500](../account-service/api-contracts.md#background-recheck-of-admitted-lineages), one call at a time. Between batches it picks up new changes before reconnect and periodic work. Every five seconds it also retries unanswered questions and checks sessions that have gone 25 seconds without confirmation, longest first. A failed call ends that pass.
 - A session that Account reports ENDED stops being served at once. So does one that Account has not confirmed for 50 seconds, counted from when the last successful check was sent, and one whose session continuity is over. The lookup applies the last two limits itself and does not wait for a pass. Each pass also ends overdue sessions before it asks anything, even while an earlier call is still waiting, so the remaining 10 seconds of the 60 that [ADR 0030](../../decisions/adr-0030-risk-based-active-session-revocation.md) allows are for noticing and closing.
 - The check asks whether the exact lineage still stands, not whether the player is allowed in now. A restriction and its removal each raise a generation, so a ban that was lifted before the check still ends the sessions from before it.
 - Ending a session closes its connection, and that runs the same durable teardown as a lost connection. The player sees that the session ended. LOGOUT and an ordinary close stop serving the session without another teardown.
 
 A process that stops loses only this list. Its admissions are ended by the teardown that an orderly stop runs, or by the durable sweep when their continuity is over.
 
-Current status: PLAY still asks Account for the exact lineage each time it is typed, and no command uses the lookup yet. Account does not yet push an authority change to Game Session, so a ban or logout-all reaches a player who types nothing within about 30 seconds.
+PLAY still asks Account for the exact lineage each time it is typed. Commands do not yet use the in-memory lookup.
 
 ### Normal-handoff future-execution fencing
 

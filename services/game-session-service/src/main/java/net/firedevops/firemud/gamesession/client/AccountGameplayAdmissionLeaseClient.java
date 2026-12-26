@@ -1,6 +1,9 @@
 package net.firedevops.firemud.gamesession.client;
 
 import io.grpc.Deadline;
+import java.util.function.Consumer;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesRequest;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -384,6 +387,15 @@ public final class AccountGameplayAdmissionLeaseClient
     } catch (IllegalArgumentException malformed) {
       throw invalidEvidence("Account returned invalid original-new lineage evidence", malformed);
     }
+  }
+
+  /** One stream on the same pinned workload channel as the checks. */
+  public void watchAuthorityChanges(Consumer<WatchAuthorityChangesResponse> receive) {
+    requireNoAmbientSql("Authority watch requires no ambient SQL");
+    requireInitializedStub("Account lease service is not initialized")
+        .withMaxInboundMessageSize(8192)
+        .watchAuthorityChanges(WatchAuthorityChangesRequest.getDefaultInstance())
+        .forEachRemaining(receive);
   }
 
   /**

@@ -16,6 +16,11 @@ import com.google.protobuf.ByteString;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import io.grpc.stub.ServerCallStreamObserver;
+import javax.sql.DataSource;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesRequest;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
+import org.mockito.ArgumentCaptor;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -322,8 +327,47 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
             "account.v1.AccountGameplayAdmissionLeaseService/ConfirmOriginalNewGameplayAdmission",
             "account.v1.AccountGameplayAdmissionLeaseService/ReadActiveOriginalNewGameplayLineage",
             "account.v1.AccountGameplayAdmissionLeaseService/CheckOriginalNewGameplayLineages",
+            "account.v1.AccountGameplayAdmissionLeaseService/WatchAuthorityChanges",
             "account.v1.AccountGameplayAdmissionLeaseService/AbortNeverAdmittedGameplayAdmissionLease",
             "account.v1.AccountGameplayAdmissionLeaseService/SettleExpiredGameplayAdmissionLease");
+  }
+
+  @Test
+  void onlyGameSessionCanOpenTheWatchAndItRequiresTheFirstWalkListener() {
+    var watch = WatchAuthorityChangesRequest.getDefaultInstance();
+    var refused = new Capture<WatchAuthorityChangesResponse>();
+    withPeer(peer(NAMESPACE, "world-management-service"), () -> service.watchAuthorityChanges(watch, refused));
+    assertThat(refused.code()).isEqualTo(Status.Code.PERMISSION_DENIED);
+    var inactive = new Capture<WatchAuthorityChangesResponse>();
+    withPeer(peer(NAMESPACE, "game-session-service"), () -> service.watchAuthorityChanges(watch, inactive));
+    assertThat(inactive.code()).isEqualTo(Status.Code.UNAVAILABLE);
+    verifyNoInteractions(owner, credentialOwner);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void cancellationFreesAWatchSlotAndShutdownCompletesTheOthers() {
+    var source = mock(DataSource.class);
+    var first = (ServerCallStreamObserver<WatchAuthorityChangesResponse>) mock(ServerCallStreamObserver.class);
+    var last = (ServerCallStreamObserver<WatchAuthorityChangesResponse>) mock(ServerCallStreamObserver.class);
+    var excess = (ServerCallStreamObserver<WatchAuthorityChangesResponse>) mock(ServerCallStreamObserver.class);
+    try (var notices = new AccountAuthorityNotices(source)) {
+      notices.watch(first);
+      for (int i = 1; i < AccountAuthorityNotices.MAX_WATCHERS; i++) {
+        notices.watch(mock(ServerCallStreamObserver.class));
+      }
+      notices.watch(excess);
+      var error = ArgumentCaptor.forClass(Throwable.class);
+      verify(excess).onError(error.capture());
+      assertThat(Status.fromThrowable(error.getValue()).getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+      var cancel = ArgumentCaptor.forClass(Runnable.class);
+      verify(first).setOnCancelHandler(cancel.capture());
+      cancel.getValue().run();
+      org.awaitility.Awaitility.await().until(() -> notices.watcherCount() < AccountAuthorityNotices.MAX_WATCHERS);
+      notices.watch(last);
+    }
+    verify(last).onCompleted();
+    verifyNoInteractions(source);
   }
 
   @Test

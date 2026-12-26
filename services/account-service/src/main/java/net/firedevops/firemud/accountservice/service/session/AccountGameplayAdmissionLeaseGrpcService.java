@@ -3,7 +3,10 @@ package net.firedevops.firemud.accountservice.service.session;
 import com.google.protobuf.MessageLite;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesRequest;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
 import java.sql.SQLException;
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -43,6 +46,7 @@ public final class AccountGameplayAdmissionLeaseGrpcService
   private final AccountGameplayAdmissionLeaseOwner owner;
   private final AccountOriginalNewBoundGameplayCredentialOwner originalNewCredentialOwner;
   private final AccountGameplayAdmissionLeaseWorkloadGuard workloadGuard;
+  private final AccountAuthorityNotices notices;
 
   AccountGameplayAdmissionLeaseGrpcService(
       AccountGameplayAdmissionLeaseOwner owner,
@@ -54,6 +58,15 @@ public final class AccountGameplayAdmissionLeaseGrpcService
       AccountGameplayAdmissionLeaseOwner owner,
       AccountOriginalNewBoundGameplayCredentialOwner originalNewCredentialOwner,
       AccountGameplayAdmissionLeaseWorkloadGuard workloadGuard) {
+    this(owner, originalNewCredentialOwner, workloadGuard, null);
+  }
+
+  AccountGameplayAdmissionLeaseGrpcService(
+      AccountGameplayAdmissionLeaseOwner owner,
+      AccountOriginalNewBoundGameplayCredentialOwner originalNewCredentialOwner,
+      AccountGameplayAdmissionLeaseWorkloadGuard workloadGuard,
+      AccountAuthorityNotices notices) {
+    this.notices = notices;
     this.owner = Objects.requireNonNull(owner, "Account gameplay admission lease owner required");
     this.originalNewCredentialOwner = originalNewCredentialOwner;
     this.workloadGuard =
@@ -287,6 +300,25 @@ public final class AccountGameplayAdmissionLeaseGrpcService
                 lineage);
           };
         });
+  }
+
+  @Override
+  public void watchAuthorityChanges(
+      WatchAuthorityChangesRequest request, StreamObserver<WatchAuthorityChangesResponse> observer) {
+    try {
+      workloadGuard.requireGameSessionCaller();
+    } catch (StatusRuntimeException denied) {
+      fail(observer, denied.getStatus());
+      return;
+    }
+    if (request == null || request.getSerializedSize() != 0) {
+      fail(observer, Status.INVALID_ARGUMENT);
+    } else if (notices == null
+        || !(observer instanceof ServerCallStreamObserver<WatchAuthorityChangesResponse> stream)) {
+      fail(observer, Status.UNAVAILABLE);
+    } else {
+      notices.watch(stream);
+    }
   }
 
   @Override

@@ -3,6 +3,12 @@ package net.firedevops.firemud.accountservice.config;
 import io.grpc.BindableService;
 import io.grpc.ServerInterceptors;
 import java.time.Clock;
+import net.firedevops.firemud.accountservice.service.session.AccountAuthorityNotices;
+import net.firedevops.firemud.common.config.PostgresProperties;
+import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
+import org.postgresql.ds.PGSimpleDataSource;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewCapacityExecutionReadClient;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionGrpcReadClient;
@@ -89,8 +95,24 @@ public class AccountGameplayAdmissionReceiversConfiguration {
     return new AccountGameplayAdmissionCallerVerifier(jwks, committed, Clock.systemUTC());
   }
 
+  /** LISTEN needs one private, persistent connection outside the application pool. */
+  @Bean(initMethod = "start", destroyMethod = "close")
+  @ConditionalOnProperty(name = FirstWalkWorkload.ENABLED, havingValue = "true")
+  AccountAuthorityNotices accountAuthorityNotices(PostgresProperties postgres) {
+    var source = new PGSimpleDataSource();
+    source.setServerNames(new String[] {postgres.getHost()});
+    source.setPortNumbers(new int[] {postgres.getPort()});
+    source.setDatabaseName(postgres.getDatabase());
+    source.setUser(postgres.getUsername());
+    source.setPassword(postgres.getPassword());
+    source.setConnectTimeout(5);
+    source.setSocketTimeout(10);
+    return new AccountAuthorityNotices(source);
+  }
+
   @Bean
   BindableService accountGameplayAdmissionLeaseReceiver(
+      ObjectProvider<AccountAuthorityNotices> notices,
       AccountGameplayAdmissionCallerVerifier verifier,
       CanonicalGameplayAdmissionDecisionReadClient decisions,
       DataSource dataSource,
@@ -112,7 +134,7 @@ public class AccountGameplayAdmissionReceiversConfiguration {
             finalReads);
     var receiver =
         AccountGameplayAdmissionLeaseManualFactory.createUnregisteredReceiver(
-            leases, credentials, namespace);
+            leases, credentials, namespace, notices.getIfAvailable());
     var guard = new AccountGameplayAdmissionLeaseWorkloadGuard(namespace);
     return () ->
         ServerInterceptors.interceptForward(receiver, new GrpcPeerIdentityInterceptor(), guard);

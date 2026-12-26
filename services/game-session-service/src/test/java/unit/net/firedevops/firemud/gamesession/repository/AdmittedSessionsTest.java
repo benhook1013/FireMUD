@@ -5,6 +5,10 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse;
+import net.firedevops.firemud.account.v1.WatchAuthorityChangesResponse.Kind;
+import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
+import org.junit.jupiter.api.AfterEach;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -44,10 +48,178 @@ class AdmittedSessionsTest {
           Clock.fixed(NOW, ZoneOffset.UTC),
           nanos::get);
 
+  @AfterEach
+  void stop() {
+    sessions.close();
+  }
+
+  private static WatchAuthorityChangesResponse change(String key) {
+    return WatchAuthorityChangesResponse.newBuilder()
+        .setKind(Kind.KIND_CHANGE)
+        .setOutboxStreamKey("account:auth-authority:v1:" + key)
+        .setOutboxSequence("1")
+        .build();
+  }
+
+  @Test
+  void noticesSelectOnlyTheirScopeAndNearbyChangesShareOneQuestion() {
+    var account = UUID.randomUUID();
+    var tenant = UUID.randomUUID();
+    var both = new Player(account, tenant, CONTINUITY);
+    var sameAccount = new Player(account, UUID.randomUUID(), CONTINUITY);
+    var sameTenant = new Player(UUID.randomUUID(), tenant, CONTINUITY);
+    var other = new Player();
+    var all = List.of(both.lineage, sameAccount.lineage, sameTenant.lineage, other.lineage);
+    sessions.recheck();
+    assertThat(asked).singleElement().satisfies(batch -> assertThat(batch).containsExactlyInAnyOrderElementsOf(all));
+    asked.clear();
+    checkScope(change("account/" + account), List.of(both.lineage, sameAccount.lineage));
+    checkScope(change("tenant/" + tenant), List.of(both.lineage, sameTenant.lineage));
+    checkScope(change("membership/" + account + "/" + tenant), List.of(both.lineage));
+    checkScope(change("issuer/" + GameSessionAccountDelegationProfile.ISSUER), all);
+    checkScope(change("grant/unknown"), all);
+    checkScope(change("membership/" + account), all);
+    checkScope(change("account/not-a-uuid"), all);
+    checkScope(WatchAuthorityChangesResponse.getDefaultInstance(), all);
+    sessions.notice(change("tenant/" + tenant));
+    sessions.notice(change("tenant/" + tenant));
+    checkScope(change("account/" + account), List.of(both.lineage, sameAccount.lineage, sameTenant.lineage));
+    sessions.notice(change("issuer/" + GameSessionAccountDelegationProfile.ISSUER));
+    for (var player : List.of(both, sameAccount, sameTenant, other)) player.served.close();
+    assertThat(sessions.indexEmpty()).isTrue();
+    sessions.recheck();
+    assertThat(asked).isEmpty();
+  }
+
+  private void checkScope(WatchAuthorityChangesResponse notice, List<OriginalNewLineage> expected) {
+    sessions.notice(notice);
+    sessions.recheck();
+    assertThat(asked).singleElement().satisfies(batch -> assertThat(batch).containsExactlyInAnyOrderElementsOf(expected));
+    asked.clear();
+  }
+
+  @Test
+  void aPreNoticeConfirmationDoesNotRenewAndTheSecondQuestionIsImmediate() {
+    var player = new Player();
+    pass(Duration.ofSeconds(10));
+    var original = until(player);
+    answer = lineages -> {
+      if (asked.size() == 1) {
+        sessions.notice(change("account/" + player.account));
+        return new LineageCheck(Set.of(player.lineage), Set.of());
+      }
+      return new LineageCheck(Set.of(), Set.of());
+    };
+    sessions.recheck();
+    assertThat(asked).containsExactly(List.of(player.lineage), List.of(player.lineage));
+    assertThat(until(player)).isEqualTo(original);
+    pass(Duration.ofSeconds(40));
+    assertThat(sessions.current(player.session)).isEqualTo(new Ended(EndReason.UNCONFIRMED));
+  }
+
+  @Test
+  void anEarlierEndedAnswerStillEndsTheSessionAndDropsTheNewQuestion() throws Exception {
+    var player = new Player();
+    answer = lineages -> {
+      sessions.notice(change("account/" + player.account));
+      return new LineageCheck(Set.of(), Set.of(player.lineage));
+    };
+    sessions.recheck();
+    assertThat(asked).hasSize(1);
+    assertThat(player.ended.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(player.reason).isEqualTo(EndReason.ENDED_BY_ACCOUNT);
+    assertThat(sessions.indexEmpty()).isTrue();
+  }
+
+  @Test
+  void readyDoubtsInFlightQuestionsAtOnceAndSpreadsWorkBehindChanges() {
+    var target = new Player();
+    for (int i = 0; i < 99; i++) new Player();
+    var ready = WatchAuthorityChangesResponse.newBuilder().setKind(Kind.KIND_READY).build();
+    pass(Duration.ofSeconds(5));
+    var original = until(target);
+    answer = lineages -> {
+      sessions.notice(ready);
+      return new LineageCheck(new HashSet<>(lineages), Set.of());
+    };
+    sessions.recheck();
+    assertThat(until(target)).isEqualTo(original);
+    asked.clear();
+    answer = lineages -> new LineageCheck(new HashSet<>(lineages), Set.of());
+    checkScope(change("account/" + target.account), List.of(target.lineage));
+    pass(Duration.ofSeconds(1));
+    for (int group = 0; group < 10; group++) {
+      sessions.recheck();
+      pass(Duration.ofMillis(250));
+    }
+    assertThat(asked).hasSize(10);
+    assertThat(asked.stream().flatMap(List::stream)).hasSize(99).doesNotHaveDuplicates().doesNotContain(target.lineage);
+  }
+
+  @Test
+  void anUnansweredNoticePreservesTheOriginalLimit() {
+    var player = new Player();
+    sessions.recheck();
+    pass(Duration.ofSeconds(1));
+    sessions.notice(change("account/" + player.account));
+    answer = lineages -> { throw new IllegalStateException("Controlled outage"); };
+    sessions.recheck();
+    assertThat(asked).hasSize(2);
+    pass(Duration.ofSeconds(48));
+    player.assertServed();
+    pass(Duration.ofSeconds(1));
+    sessions.recheck();
+    assertThat(sessions.indexEmpty()).isTrue();
+  }
+
+  @Test
+  void reconnectDoesNotEndAPlayerAndNoticesWakeTheCheckerWithoutATimerPass() throws Exception {
+    var player = new Player();
+    var attempts = new AtomicInteger();
+    var initial = new CountDownLatch(1);
+    var reconnected = new CountDownLatch(1);
+    var send = new CountDownLatch(1);
+    var stop = new CountDownLatch(1);
+    answer = lineages -> {
+      if (send.getCount() == 0) return new LineageCheck(Set.of(), Set.of(player.lineage));
+      initial.countDown();
+      return new LineageCheck(Set.of(player.lineage), Set.of());
+    };
+    sessions.watch(receive -> {
+      try {
+        if (attempts.incrementAndGet() == 1) {
+          initial.await();
+          throw new IllegalStateException("Controlled stream loss");
+        }
+        receive.accept(WatchAuthorityChangesResponse.newBuilder().setKind(Kind.KIND_READY).build());
+        reconnected.countDown();
+        send.await();
+        receive.accept(change("account/" + player.account));
+        stop.await();
+      } catch (InterruptedException stopped) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    try {
+      assertThat(reconnected.await(5, TimeUnit.SECONDS)).isTrue();
+      player.assertServed();
+      send.countDown();
+      assertThat(player.ended.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(player.reason).isEqualTo(EndReason.ENDED_BY_ACCOUNT);
+      assertThat(attempts.get()).isEqualTo(2);
+    } finally {
+      sessions.close();
+      stop.countDown();
+    }
+  }
+
   @Test
   void aConfirmedSessionStaysServedWithoutAskingForEachLookup() {
     var player = new Player();
     player.assertServed();
+    sessions.recheck();
+    assertThat(asked).containsExactly(List.of(player.lineage));
+    asked.clear();
     assertThat(sessions.current(UUID.randomUUID())).isEqualTo(new Ended(EndReason.NOT_SERVED));
 
     pass(AdmittedSessions.RECHECK_AFTER.minusSeconds(1));
@@ -212,6 +384,7 @@ class AdmittedSessionsTest {
   }
 
   private final class Player {
+    private final UUID account;
     private final UUID session = UUID.randomUUID();
     private final OriginalNewLineage lineage =
         new OriginalNewLineage(
@@ -227,7 +400,15 @@ class AdmittedSessionsTest {
     }
 
     private Player(long continuityExpiresAtMillis) {
+      this(UUID.randomUUID(), UUID.randomUUID(), continuityExpiresAtMillis);
+    }
+
+    private Player(UUID account, UUID tenant, long continuityExpiresAtMillis) {
+      this.account = account;
       var identity = mock(CanonicalGameplayBindingIdentity.class);
+      when(identity.accountId()).thenReturn(account);
+      when(identity.tenantId()).thenReturn(tenant);
+      when(identity.issuerId()).thenReturn(GameSessionAccountDelegationProfile.ISSUER);
       when(identity.sessionId()).thenReturn(session.toString());
       binding = new AdmittedSessions.Binding(identity, BigInteger.ONE);
       served =

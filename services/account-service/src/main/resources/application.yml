@@ -134,6 +134,7 @@ firemud:
         - account.v1.AccountGameplayAdmissionLeaseService/ConfirmOriginalNewGameplayAdmission
         - account.v1.AccountGameplayAdmissionLeaseService/ReadActiveOriginalNewGameplayLineage
         - account.v1.AccountGameplayAdmissionLeaseService/CheckOriginalNewGameplayLineages
+        - account.v1.AccountGameplayAdmissionLeaseService/WatchAuthorityChanges
         - account.v1.RuntimeAccountIdentityService/ResolveRuntimeAccountIdentity
         - account.v1.AccountActorStagingEligibilityService/ResolvePreseededActorStagingEligibility
         - account.v1.StartSessionOperatorAuthorizationService/IssueHumanOperatorAuthorizationReference
