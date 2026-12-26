@@ -30,6 +30,7 @@ _TERMS = {2: ("accountId", str), 3: ("creatorPartyId", str), 4: ("termsVersionId
 # written down here. A repeat that comes too late is only refused.
 _SAME_SIGN_IN_SECONDS = 90
 _DRAFT_NOT_APPLIED = 1
+REGISTER_SECONDS = 60  # The deadline World itself enforces before it writes a registration.
 _PLAYER_NOT_ELIGIBLE = 1
 
 
@@ -88,8 +89,8 @@ class Operators:
 
     # World: the installation registration
 
-    def _world(self, method, request):
-        state = fields(self._call(layout.WORLD, f"{_WORLD}/{method}", request), _STATE)
+    def _world(self, method, request, timeout=60):
+        state = fields(self._call(layout.WORLD, f"{_WORLD}/{method}", request, timeout=timeout), _STATE)
         if not state.get("present"):
             return None
         identity = state["registration"]
@@ -105,7 +106,7 @@ class Operators:
         return self._world("ReadFirstWalkInstallation", message((1, artifact_digest)) if artifact_digest else b"")
 
     def register(self, artifact):
-        return self._world("RegisterFirstWalkInstallation", message((1, artifact)))
+        return self._world("RegisterFirstWalkInstallation", message((1, artifact)), timeout=REGISTER_SECONDS)
 
     def revoke(self, revision, artifact_digest):
         return self._world("RevokeFirstWalkInstallation", message((1, revision), (2, artifact_digest)))
