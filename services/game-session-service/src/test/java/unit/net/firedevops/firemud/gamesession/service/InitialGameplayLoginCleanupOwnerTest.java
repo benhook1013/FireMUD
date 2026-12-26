@@ -349,18 +349,23 @@ class InitialGameplayLoginCleanupOwnerTest {
     var retentionStarted = new CountDownLatch(1);
     var finished = new CountDownLatch(1);
     var owner = mock(InitialGameplayLoginCleanupOwner.class);
-    when(owner.resumeUnfinished()).thenAnswer(invocation -> {
-      entered.countDown();
-      if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("Blocked scheduler");
-      finished.countDown();
-      return 0;
-    });
+    when(owner.resumeUnfinished())
+        .thenAnswer(invocation -> {
+          entered.countDown();
+          if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("Blocked scheduler");
+          finished.countDown();
+          return 0;
+        });
     var sweep = new InitialGameplayLoginCleanupSweep(owner::resumeUnfinished);
     try {
-      var retention = new LoginAttemptCleanup(new SimpleMeterRegistry(), "game.session", (time, id) -> {
-        retentionStarted.countDown();
-        return new LoginAttemptCleanup.Page(0, 0, null, null);
-      });
+      var retention =
+          new LoginAttemptCleanup(
+              new SimpleMeterRegistry(),
+              "game.session",
+              (time, id) -> {
+                retentionStarted.countDown();
+                return new LoginAttemptCleanup.Page(0, 0, null, null);
+              });
       sweep.start();
       assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
       sweep.start();

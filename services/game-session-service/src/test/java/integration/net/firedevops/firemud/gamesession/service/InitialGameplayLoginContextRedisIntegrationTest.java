@@ -763,12 +763,16 @@ class InitialGameplayLoginContextRedisIntegrationTest {
     var calls = new AtomicInteger();
     when(account.retireInitialGameplayLogin(any()))
         .thenAnswer(invocation -> {
-          var original = coordinates(invocation.getArgument(0, RetireInitialGameplayLoginRequest.class));
+          var original =
+              coordinates(invocation.getArgument(0, RetireInitialGameplayLoginRequest.class));
           // A new arrival during the second, short batch must not extend this run.
           if (calls.incrementAndGet() == 65) seedDueAbandonments(1);
           return new InitialGameplayLoginDisposalResult(
-              original.requestId(), original.callerContextId(), UUID.randomUUID(),
-              Disposition.PENDING, ProofKind.NONE);
+              original.requestId(),
+              original.callerContextId(),
+              UUID.randomUUID(),
+              Disposition.PENDING,
+              ProofKind.NONE);
         });
 
     // Drive the monotonic clock independently of physical AOF and PostgreSQL latency.
@@ -803,7 +807,8 @@ class InitialGameplayLoginContextRedisIntegrationTest {
     when(account.retireInitialGameplayLogin(any()))
         .thenAnswer(invocation -> {
           assertThat(Context.current().getDeadline().timeRemaining(TimeUnit.NANOSECONDS))
-              .isPositive().isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(5));
+              .isPositive()
+              .isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(5));
           throw io.grpc.Status.UNAVAILABLE.asRuntimeException();
         });
 
@@ -815,22 +820,34 @@ class InitialGameplayLoginContextRedisIntegrationTest {
   }
 
   private static InitialGameplayLoginContextRedisClient sweepContexts(TracedProvider provider) {
-    return client(provider, new ControlledAuthority(), new AcknowledgementPolicy(Profile.REPLICATED, 1, 1, 3_000));
+    return client(
+        provider,
+        new ControlledAuthority(),
+        new AcknowledgementPolicy(Profile.REPLICATED, 1, 1, 3_000));
   }
 
   private void seedDueAbandonments(int count) {
     var dsl = DSL.using(journalDataSource, SQLDialect.POSTGRES);
     String table = "game_session_initial_gameplay_login_journal";
-    var rows = dsl.fetch("INSERT INTO " + table
-        + " (request_id, caller_context_id, expected_attempt_fence)"
-        + " SELECT gen_random_uuid(), gen_random_uuid(), 1 FROM generate_series(1, ?)"
-        + " RETURNING request_id, caller_context_id", count);
+    var rows =
+        dsl.fetch(
+            "INSERT INTO "
+                + table
+                + " (request_id, caller_context_id, expected_attempt_fence)"
+                + " SELECT gen_random_uuid(), gen_random_uuid(), 1 FROM generate_series(1, ?)"
+                + " RETURNING request_id, caller_context_id",
+            count);
     for (var row : rows) {
-      seed(new InitialGameplayLoginAttemptCoordinates(
-          row.get(0, UUID.class), row.get(1, UUID.class), 1));
+      seed(
+          new InitialGameplayLoginAttemptCoordinates(
+              row.get(0, UUID.class), row.get(1, UUID.class), 1));
     }
     dsl.execute("UPDATE " + table + " SET abandoned=true, abandoned_at=now() WHERE NOT abandoned");
-    assertThat(dsl.execute("UPDATE " + table + " SET next_try_at=now() WHERE retirement_request_bytes IS NULL"))
+    assertThat(
+            dsl.execute(
+                "UPDATE "
+                    + table
+                    + " SET next_try_at=now() WHERE retirement_request_bytes IS NULL"))
         .isEqualTo(count);
   }
 
