@@ -27,6 +27,18 @@ The region-scoped `RegionStatus.executorFence` installation described by this AD
 - Human review disposition: Revised
 - Review source: `TICK-02`
 
+## Revision of 26 December 2026
+
+The human product and architecture owner approved this change on 2026-12-26. It is recorded under [Post-Archive Revisions](../../project-management/design-alignment/consequential-decision-inventory.md#post-archive-revisions-of-existing-decisions) and is not built yet. Where it differs from the text below, this section applies.
+
+- Redis holds the region's lease and wake-up hints. The waiting queue, the pending tick, tick metadata and gameplay entity locks are not kept in Redis for region execution. Their place is taken by the region's PostgreSQL row, its saved commands and its one open batch.
+- The two-part ownership protocol stays: acquire the lease, install the durable fence, check the lease again, and only then work. The lease is checked again before every dispatch to a domain owner, and its loss still stops the region at once.
+- Steps 5 and 7 compare the region epoch with the durable region row, because no Redis tick metadata exists to compare it with. Lease renewal still compares the exact Redis token.
+- A new owner settles and finishes the one open batch before it starts new work. There is no Redis pending state to reconcile or clear.
+- A reset advances the epoch and sets the tick baseline in PostgreSQL. The Redis staging baseline and its `-1` to `0` compare-and-set no longer exist. A lost lease key is simply acquired again.
+
+The [regional command contract](../system-architecture-ticks.md#proposed-regional-command-contract) holds the exact transitions.
+
 ## Context
 
 Redis is already required for region queues, locks, timers, pending state, and low-latency liveness, while PostgreSQL is required for durable batches, effects, commit watermarks, and recovery. A Redis lease alone cannot stop SQL work from a paused stale executor. A loosely sequenced Redis lease plus PostgreSQL fence also permits an acquire/loss race in which a claimant installs a durable fence after losing the lease.
