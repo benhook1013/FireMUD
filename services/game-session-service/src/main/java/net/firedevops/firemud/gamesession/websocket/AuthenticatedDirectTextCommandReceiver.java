@@ -317,6 +317,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
       } finally {
         if (serialize) connection.endCommand();
       }
+    } catch (OrdinaryGameplayAdmissionOwner.RegionStartingException starting) {
+      return failure("UNAVAILABLE", "The region is still starting. Try PLAY again shortly.");
     } catch (OrdinaryGameplayAdmissionOwner.DurableCapacityDeniedException denied) {
       LOG.warn(
           "Gameplay admission unresolved command={} causes={}",
@@ -495,7 +497,10 @@ public final class AuthenticatedDirectTextCommandReceiver {
                   joined.scope().recordId(),
                   joined.joinRequestId(),
                   currentJoin -> {
-                    if (connection.ordinaryAttempt == null) {
+                    // An unanswered preparation can have been settled by its durable owner.
+                    // Keep its exact IDs until then. A fresh PLAY still requires this live JOIN
+                    // and must pass every durable character and capacity fence again.
+                    if (pending == null || owner.mayReplaceExpiredLocalAttempt(pending)) {
                       connection.ordinaryAttempt = owner.begin(currentJoin);
                       connection.ordinaryPlaySelector = request.worldSelector();
                     }

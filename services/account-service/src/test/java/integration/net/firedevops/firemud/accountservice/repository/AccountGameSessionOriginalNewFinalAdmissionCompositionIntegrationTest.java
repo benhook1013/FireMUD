@@ -91,6 +91,7 @@ import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture;
+import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
 import net.firedevops.firemud.shared.v1.ErrorDetail;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.jooq.DSLContext;
@@ -1211,22 +1212,62 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
   }
 
-  @Test
-  void returningPlayUsesTheGrantTheSchedulerAlreadyAcquiredAfterRestart() throws Exception {
-    try (Session session = new Session(CLOCK, 2, 4, true)) {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void returningPlayUsesTheGrantTheSchedulerAlreadyAcquiredAfterRestart(
+      boolean playBeforeSettlement) throws Exception {
+    try (Session session = playableDevSession()) {
       var first = session.complete();
       session.restartCapacityServerWithRetirement();
       session.gs.teardown(session.accountRetirement(), CLOCK, true).end(first.transitionId());
       assertThat(session.gs.servingIndexImage()).isEmpty();
 
-      session.gs.withSchedulerFirstAfterRestart(() -> {
-        var next = session.gs.prepareReturningAdmission("after-restart");
-        assertThat(next.candidate().characterId()).isEqualTo(session.gs.candidate().characterId());
-        assertThat(next.candidate().sessionId()).isNotEqualTo(session.gs.candidate().sessionId());
-        var returned = completeSecond(session, next, session.prepareSecondCapacityRequest(next));
-        assertPhysicalSession(next.physicalSession(), returned);
-        return null;
-      });
+      session.gs.withSchedulerFirstAfterRestart(
+          () -> {
+            var transitions = org.jooq.impl.DSL.table("game_session_canonical_binding_transition");
+            int prior = session.gs.dsl().fetchCount(transitions);
+            assertThatThrownBy(() -> session.gs.awaitRestart(100))
+                .isInstanceOf(OrdinaryGameplayAdmissionOwner.RegionStartingException.class);
+            assertThat(session.gs.dsl().fetchCount(transitions)).isEqualTo(prior);
+            if (!playBeforeSettlement) return null;
+            // Also lose readiness after a candidate has already been installed. Its obligations
+            // must be settled before the next PLAY can take this character.
+            var refused = session.gs.prepareReturningAdmission("before-settlement");
+            var pending =
+                session
+                    .client
+                    .acquire(
+                        refused.requestId(),
+                        session.jwt,
+                        refused.candidate(),
+                        session.gs.target(),
+                        refused.generation())
+                    .originalLeaseEvidence();
+            assertThatThrownBy(() -> refused.install(pending))
+                .isInstanceOf(OrdinaryGameplayAdmissionOwner.RegionStartingException.class);
+            assertThatThrownBy(() -> session.gs.prepareReturningAdmission("still-fenced"))
+                .isInstanceOf(RuntimeException.class);
+            session.awaitLeaseExpiry(pending);
+            session.awaitPreparationExpiry(refused.decisionId());
+            var cleanup = session.gs.expiredSettlement(session.client);
+            cleanup.settleExpired(refused.candidate());
+            assertThat(cleanup.isSettled(refused.decisionId())).isTrue();
+            assertThat(session.leaseState(refused.requestId())).isEqualTo("ABORTED");
+            assertThat(session.gs.servingIndexImage()).isEmpty();
+            return null;
+          },
+          () -> {
+            session.gs.awaitRestart(2_000);
+            var next = session.gs.prepareReturningAdmission("after-restart");
+            assertThat(next.candidate().characterId())
+                .isEqualTo(session.gs.candidate().characterId());
+            assertThat(next.candidate().sessionId())
+                .isNotEqualTo(session.gs.candidate().sessionId());
+            var returned =
+                completeSecond(session, next, session.prepareSecondCapacityRequest(next));
+            assertPhysicalSession(next.physicalSession(), returned);
+            return null;
+          });
     }
   }
 

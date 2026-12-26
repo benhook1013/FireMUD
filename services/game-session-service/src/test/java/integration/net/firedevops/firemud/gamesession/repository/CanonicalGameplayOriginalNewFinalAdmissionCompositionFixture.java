@@ -1639,8 +1639,18 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     return binding.candidate();
   }
 
+  /** Runs the readiness check that precedes issuer preparation on a returning PLAY. */
+  public void awaitRestart(long millis) {
+    restartedCustody.awaitRestart(
+        regionInstallation.source,
+        regionInstallation.status.regionEpoch(),
+        io.grpc.Deadline.after(millis, TimeUnit.MILLISECONDS));
+  }
+
   /** A fresh process has no PLAY installation. Its scheduler can win the lease before PLAY. */
-  public void withSchedulerFirstAfterRestart(java.util.concurrent.Callable<Void> play)
+  public void withSchedulerFirstAfterRestart(
+      java.util.concurrent.Callable<Void> beforeActivation,
+      java.util.concurrent.Callable<Void> play)
       throws Exception {
     var prior = regionInstallation;
     var source = prior.source;
@@ -1666,7 +1676,6 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       org.mockito.Mockito.when(
               recovery.active(installedOwner, lease.correlation(), "after-restart"))
           .thenReturn(true);
-      lease.activated(installedOwner);
       var repository =
           new CanonicalGameplayRegionOwnerTransferRepository(binding.dsl(), CLOCK, tags);
       var receiver =
@@ -1682,6 +1691,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       region = new CanonicalGameplayRegionBindingBridgeOwner(regionLeases, sources.entity);
       try (var custody = new OrdinaryGameplayRegionCustody(regionLeases, transfers, CLOCK)) {
         restartedCustody = custody;
+        beforeActivation.call();
+        lease.activated(installedOwner);
         play.call();
         var installed =
             custody

@@ -14,9 +14,11 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.time.Clock;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingProvisionalCasEvidence;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.FrozenTransferUnconfirmed;
@@ -55,6 +57,37 @@ class OrdinaryGameplayRegionCustodyTest {
   @AfterEach
   void close() {
     if (custody != null) custody.close();
+  }
+
+  @Test
+  void playWaitsForASlowRestartWithinItsOriginalDeadline() {
+    var installed = mock(CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant.class);
+    long start = System.nanoTime();
+    assertThat(
+            CanonicalGameplayRegionLeaseOwner.awaitScheduledGrant(
+                CLOCK,
+                OperationDeadline.start(CLOCK, deadline),
+                () ->
+                    System.nanoTime() - start < TimeUnit.MILLISECONDS.toNanos(300)
+                        ? Optional.empty()
+                        : Optional.of(installed)))
+        .isSameAs(installed);
+  }
+
+  @Test
+  void restartDoesNotExtendPlayOrAcceptALateGrant() {
+    var limit = OperationDeadline.start(CLOCK, CLOCK.millis() + 50);
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionLeaseOwner.awaitScheduledGrant(CLOCK, limit, Optional::empty))
+        .isInstanceOf(OrdinaryGameplayAdmissionOwner.RegionStartingException.class);
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionLeaseOwner.awaitScheduledGrant(
+                CLOCK,
+                limit,
+                () -> {
+                  throw new AssertionError("Expired PLAY asked again");
+                }))
+        .isInstanceOf(OrdinaryGameplayAdmissionOwner.RegionStartingException.class);
   }
 
   @Test
