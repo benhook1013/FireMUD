@@ -1,17 +1,24 @@
 """Save the world to a folder on this machine, and put a saved world back into the same installation."""
 
+import io
 import json
 import os
+import tarfile
 from datetime import UTC, datetime
 from hashlib import sha256
 
 import first_walk_layout as layout
 import first_walk_update as updates
+from first_walk_keys import lifecycle_objects
 from first_walk_release import applied_migrations, conflicts, image_migrations
 from kind_native_backing import require, write_private
 
 _SCHEMA = "firemud-playable-backup/v1"
 _DATA, _FACTS = "data.tar.gz", "backup.json"
+# The rest of an installation: its keys, passwords, terms and record, and the two objects that only the cluster has,
+# Account's signing key and its public half. ``restore`` needs none of it, because it stays
+# where that is still there. Without it the data of a lost machine could never be used again.
+_INSTALLATION, _FILES = "installation.tar.gz", ("keys", "terms", "journal.json", "public.json")
 
 
 def backup(tool, target):
@@ -26,6 +33,7 @@ def backup(tool, target):
         "migrations": {service: _written(applied_migrations(tool.cluster, database))
                        for service, database in layout.DATABASES.items()},
     }
+    _save_installation(tool, target / _INSTALLATION)
     updates.write_before(tool)
     tool.journal.attempt(updates.STEP)  # If this is cut off, the next command puts the untouched copy back.
     tool.out("backup: stopping the game to copy its data")
@@ -41,7 +49,8 @@ def backup(tool, target):
     finally:
         tool.cluster.forget_copy()
     # Written last: a folder without it is not a backup.
-    write_private(target / _FACTS, json.dumps({**facts, "sha256": _digest(target / _DATA)}, indent=2) + "\n")
+    write_private(target / _FACTS, json.dumps({**facts, "sha256": _digest(target / _DATA),
+                                               "installationSha256": _digest(target / _INSTALLATION)}, indent=2) + "\n")
     tool.open_browser()
     tool.ensure_registered()
     tool.out(f"backup: finished in {target}")
@@ -70,6 +79,21 @@ def restore(tool, source):
     updates.put_back(tool)
     tool.reregister()
     tool.out("restore: finished")
+
+
+def _save_installation(tool, path):
+    signer = json.dumps([tool.cluster.get(row["kind"].lower(), row["metadata"]["name"])
+                         for row in lifecycle_objects()]).encode()
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as target:
+        with tarfile.open(fileobj=target, mode="w:gz") as archive:
+            for name in _FILES:
+                if (tool.folder / name).exists():
+                    archive.add(tool.folder / name, name)
+            entry = tarfile.TarInfo("signer.json")
+            entry.size, entry.mode = len(signer), 0o600
+            archive.addfile(entry, io.BytesIO(signer))
+        target.flush()
+        os.fsync(target.fileno())
 
 
 def _written(migrations):

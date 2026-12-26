@@ -7,6 +7,7 @@ import os
 import signal
 import socket
 import sys
+import tarfile
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -212,10 +213,12 @@ class BackupTest(unittest.TestCase):
             self.copy = None
 
         self.cluster = SimpleNamespace(
-            data_can_be_copied=lambda: True, copy_data=copy_data, forget_copy=forget,
+            get=lambda kind, name: {"kind": kind, "metadata": {"name": name}}, data_can_be_copied=lambda: True, copy_data=copy_data, forget_copy=forget,
             stop=lambda *names: events.append(f"stop {names[0]}"), start=lambda *names: events.append(f"start {names[0]}"),
             save_copy=lambda path: path.write_bytes(self.copy),
             load_copy=lambda path: setattr(self, "copy", path.read_bytes()))
+        (self.folder / "keys").mkdir()
+        (self.folder / "keys/passwords.json").write_text("{}", encoding="ascii")
         journal = state.Journal(self.folder)
         journal.finish("cluster", {"clusterUid": "c"})
         journal.finish("images", {"head": "a", "local": dict.fromkeys(layout.SERVICES, "image")})
@@ -242,7 +245,12 @@ class BackupTest(unittest.TestCase):
         backups.backup(self.tool, target)
         self.assertEqual(self.events, ["stop services", "stop postgres", "start postgres", "start services", "register"])
         self.assertEqual((self.copy, self.tool.journal.state("update")), (None, "DONE"))
-        self.assertEqual({path.stat().st_mode & 0o077 for path in target.glob("*.json")}, {0})
+        self.assertEqual({path.stat().st_mode & 0o077 for path in target.iterdir() if path.name != "data.tar.gz"}, {0})
+        with tarfile.open(target / "installation.tar.gz") as archive:
+            self.assertEqual(archive.extractfile("keys/passwords.json").read(), b"{}")
+            self.assertNotIn("update", json.load(archive.extractfile("journal.json"))["steps"])
+            self.assertEqual([row["metadata"]["name"] for row in json.load(archive.extractfile("signer.json"))],
+                             ["jwt-signing-keys", "jwt-jwks"])
         self.data = b"later"
         # A newer version may still take the backup, as long as it only adds migrations.
         self.tool.journal.finish("images", {**self.tool.journal.receipt("images"), "head": "b"})
