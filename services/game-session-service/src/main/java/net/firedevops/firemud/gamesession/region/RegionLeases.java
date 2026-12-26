@@ -7,6 +7,9 @@ import net.firedevops.firemud.gamesession.v1.RegionOwner;
 public interface RegionLeases {
   Optional<Lease> acquire(CommandRegion region, long epoch, long ttlMs);
 
+  /** Stop accepting grants and drain token-checked releases while coordination is still live. */
+  void releaseAll();
+
   interface Lease {
     String correlation();
 

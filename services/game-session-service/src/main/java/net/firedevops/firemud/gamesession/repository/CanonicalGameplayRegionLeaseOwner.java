@@ -12,6 +12,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayActorOrigins;
@@ -828,24 +829,43 @@ final class CanonicalGameplayRegionLeaseOwner {
     }
   }
 
+  /** A readiness check only. No player binding or authority survives this call. */
+  void awaitRestart(
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source, long epoch, Deadline deadline) {
+    var limit = OperationDeadline.start(clock, Long.MAX_VALUE).withLimit(deadline);
+    if (scheduler != null) awaitScheduledGrant(source, epoch, limit);
+  }
+
   private CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant awaitScheduledGrant(
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
       long epoch,
       OperationDeadline limit) {
-    long start = System.nanoTime();
+    if (limit.isExpiredIncludingWallCutoff(clock) || Context.current().isCancelled())
+      throw new OrdinaryGameplayAdmissionOwner.RegionStartingException();
+    scheduler.requestTransfer(source, epoch);
+    return awaitScheduledGrant(
+        clock, limit, () -> scheduler.forTransfer(source, epoch, runtimeIdentity));
+  }
+
+  /** Discovery and settlement can take several ticks. Never extend the original PLAY deadline. */
+  static CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant awaitScheduledGrant(
+      Clock clock,
+      OperationDeadline limit,
+      Supplier<Optional<CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant>> lookup) {
     while (!limit.isExpiredIncludingWallCutoff(clock) && !Context.current().isCancelled()) {
-      var grant = scheduler.forTransfer(source, epoch, runtimeIdentity);
+      var grant = lookup.get();
+      if (limit.isExpiredIncludingWallCutoff(clock) || Context.current().isCancelled()) break;
       if (grant.isPresent()) return grant.orElseThrow();
-      if (System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(200)
-          || limit.remainingNanos() <= TimeUnit.MILLISECONDS.toNanos(10)) break;
+      long remaining = limit.remainingNanos();
+      if (remaining <= 0) break;
       try {
-        Thread.sleep(10);
+        TimeUnit.NANOSECONDS.sleep(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(25)));
       } catch (InterruptedException interrupted) {
         Thread.currentThread().interrupt();
         throw unavailable();
       }
     }
-    throw unavailable();
+    throw new OrdinaryGameplayAdmissionOwner.RegionStartingException();
   }
 
   private PendingTransfer refreshPendingPredecessor(

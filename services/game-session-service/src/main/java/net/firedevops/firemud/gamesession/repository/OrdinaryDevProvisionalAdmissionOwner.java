@@ -109,8 +109,9 @@ final class OrdinaryDevProvisionalAdmissionOwner {
             assignment.captureId(),
             assignment.graphSha256(),
             assignment.preparationInputDigest());
-    var epoch = regionEpoch(source);
     account.requireInitialOpen(join, login, registration);
+    requireCurrent(join, login, current, target, registration, deadline);
+    var epoch = regionEpoch(source, deadline);
     requireCurrent(join, login, current, target, registration, deadline);
 
     var issuer = issuers.currentSource(registration);
@@ -204,13 +205,15 @@ final class OrdinaryDevProvisionalAdmissionOwner {
           return acknowledgements.acknowledge(localRedis.projectAndRead(progressed));
         });
     requireCurrent(join, login, current, target, registration, deadline);
-    // Custody owns the region grant for all players here and renews it while the region serves.
+    // The scheduler may still be settling the region after a restart. Neither the Account
+    // lease nor the current login and JOIN budget can be extended by that wait.
     var installation =
-        regions.install(
+        regions.installForPlay(
             identity,
             attempt.transitionId(),
             placement,
-            decision.leaseExpiresAtEpochMillis().longValueExact());
+            decision.leaseExpiresAtEpochMillis().longValueExact(),
+            deadline);
     if (!source.equals(installation.source)
         || installation.status.regionEpoch() != epoch.longValueExact()) throw unavailable();
     requireCurrent(join, login, current, target, registration, deadline);
@@ -227,11 +230,15 @@ final class OrdinaryDevProvisionalAdmissionOwner {
   }
 
   /** An unknown region starts at 1. The region owner checks the epoch again when it installs. */
-  private BigInteger regionEpoch(CanonicalGameplayRegionRuntimeStatusRepository.Source source) {
+  private BigInteger regionEpoch(
+      CanonicalGameplayRegionRuntimeStatusRepository.Source source, Deadline deadline) {
     return new CanonicalGameplayRegionRuntimeStatusRepository(sql)
         .find(source)
         .map(status -> {
           if (status.paused()) throw unavailable();
+          // A restart may still be acquiring and settling the grant. Wait before preparing a
+          // candidate, so an unavailable grant cannot fence a later PLAY until lease expiry.
+          regions.awaitRestart(source, status.regionEpoch(), deadline);
           return BigInteger.valueOf(status.regionEpoch());
         })
         .orElse(BigInteger.ONE);

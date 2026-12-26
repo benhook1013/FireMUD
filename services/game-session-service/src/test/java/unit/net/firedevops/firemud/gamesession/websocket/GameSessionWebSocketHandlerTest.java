@@ -34,6 +34,7 @@ import net.firedevops.firemud.gamesession.presentation.LookViewOutput;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.presentation.PromptBurstCoordinator;
 import net.firedevops.firemud.gamesession.presentation.PromptComposer;
+import net.firedevops.firemud.gamesession.presentation.TextPlayerOutputRenderer;
 import net.firedevops.firemud.gamesession.service.ActiveTransportSessionRegistry;
 import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextRegistry;
 import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextService;
@@ -132,6 +133,46 @@ class GameSessionWebSocketHandlerTest {
         runtimeIdentity,
         parser,
         textCommandMetadataResolver);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"trusted_tcp", "first_party_web"})
+  void slowMoveProgressIsNotACommandResponse(String mode) throws Exception {
+    var sessions = Mockito.mock(AuthenticatedDirectTextSessions.class);
+    var receiver = Mockito.mock(AuthenticatedDirectTextCommandReceiver.class);
+    handler.authenticatedDirectTextReceiving(sessions, receiver);
+    when(session.getAttributes())
+        .thenReturn(
+            Map.of(
+                AuthenticatedDirectTextIngress.ATTRIBUTE,
+                Mockito.mock(AuthenticatedDirectTextIngress.class),
+                GameSessionWebSocketHandshakeInterceptor.CONNECTION_MODE_ATTR,
+                mode,
+                GameSessionWebSocketHandshakeInterceptor.LOCALE_ATTR,
+                "en"));
+    var move = new TextCommand(TextCommandType.MOVE, List.of("west"), "west");
+    when(parser.parse("west")).thenReturn(move);
+    var renderer =
+        new WebSocketOutputProjector(new TextPlayerOutputRenderer(new PresentationProperties()));
+    when(outputProjector.projectPlayerOutput(eq(session), any(), eq("en"), any()))
+        .thenAnswer(call ->
+            renderer.projectPlayerOutput(session, call.getArgument(1), "en", call.getArgument(3)));
+    when(sessions.receiveRegional(eq(session), eq(move), eq("en"), any(), any()))
+        .thenAnswer(call -> call.<java.util.function.BooleanSupplier>getArgument(4).getAsBoolean());
+
+    handler.handleMessage(session, new TextMessage("west"));
+
+    verify(session)
+        .sendMessage(
+            argThat(message -> {
+              String payload = message.getPayload().toString();
+              return payload.contains("The world is slow. Your move is still waiting.")
+                  && !payload.startsWith("OK")
+                  && !payload.startsWith("ERROR")
+                  && !payload.contains("command_response")
+                  && payload.contains("player_output") == mode.equals("first_party_web");
+            }));
+    Mockito.verifyNoInteractions(receiver, interpreter);
   }
 
   @Test

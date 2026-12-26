@@ -48,6 +48,7 @@ import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.region.RegionCommands;
+import net.firedevops.firemud.gamesession.region.RegionLeases;
 import net.firedevops.firemud.gamesession.security.CanonicalGameplayAdmissionDecisionReadWorkloadGuard;
 import net.firedevops.firemud.gamesession.security.CanonicalGameplayOriginalNewFinalAdmissionReadWorkloadGuard;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayAccountInitialBarrierRedisScriptContribution;
@@ -104,6 +105,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   private RedisURI coordinationUri;
   private RedisStandaloneConfiguration schedulerRedis;
   private OrdinaryGameplayRegionCustody restartedCustody;
+  private RegionLeases.Lease schedulerLease;
   private CanonicalGameplayAdmissionAbortCompositionFixture binding;
   private CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources sources;
   private CanonicalGameplayTenantGameplayTagRepository tags;
@@ -740,6 +742,12 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
 
   /** The region executor outlives a lost PLAY attempt, as ordinary region custody keeps it. */
   public void renewRegion() {
+    // During a simulated restart the prior installation has already lost its grant.
+    if (schedulerLease != null) {
+      if (!schedulerLease.renew())
+        throw new IllegalStateException("Scheduler lease lost during expiry wait");
+      return;
+    }
     regionLeases.renewRegionGrant(regionInstallation);
   }
 
@@ -1639,8 +1647,18 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     return binding.candidate();
   }
 
+  /** Runs the readiness check that precedes issuer preparation on a returning PLAY. */
+  public void awaitRestart(long millis) {
+    restartedCustody.awaitRestart(
+        regionInstallation.source,
+        regionInstallation.status.regionEpoch(),
+        io.grpc.Deadline.after(millis, TimeUnit.MILLISECONDS));
+  }
+
   /** A fresh process has no PLAY installation. Its scheduler can win the lease before PLAY. */
-  public void withSchedulerFirstAfterRestart(java.util.concurrent.Callable<Void> play)
+  public void withSchedulerFirstAfterRestart(
+      java.util.concurrent.Callable<Void> beforeActivation,
+      java.util.concurrent.Callable<Void> play)
       throws Exception {
     var prior = regionInstallation;
     var source = prior.source;
@@ -1666,7 +1684,6 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       org.mockito.Mockito.when(
               recovery.active(installedOwner, lease.correlation(), "after-restart"))
           .thenReturn(true);
-      lease.activated(installedOwner);
       var repository =
           new CanonicalGameplayRegionOwnerTransferRepository(binding.dsl(), CLOCK, tags);
       var receiver =
@@ -1682,6 +1699,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       region = new CanonicalGameplayRegionBindingBridgeOwner(regionLeases, sources.entity);
       try (var custody = new OrdinaryGameplayRegionCustody(regionLeases, transfers, CLOCK)) {
         restartedCustody = custody;
+        schedulerLease = lease;
+        beforeActivation.call();
+        lease.activated(installedOwner);
         play.call();
         var installed =
             custody
@@ -1695,6 +1715,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
         }
       } finally {
         restartedCustody = null;
+        schedulerLease = null;
         lease.retire();
       }
     } finally {

@@ -76,6 +76,7 @@ public final class RegionMovePostgresProof {
           "World 200 receipt inserts and location updates including destination checks: V1080 %.2f"
               + " ms, typed %.2f ms%n",
           old / 1e6, current / 1e6);
+      checkRouteJoinBudget();
       proof.guardColumns();
       proof.firstUse();
       proof.allOrders();
@@ -83,6 +84,22 @@ public final class RegionMovePostgresProof {
       proof.invalidAndMixed();
       proof.measure();
       proof.endedWorld();
+    }
+  }
+
+  // The planner can flatten ordinary CTEs. Bound the search between materialization points
+  // instead of asserting a time that varies with database load and connection history.
+  private static void checkRouteJoinBudget() {
+    for (boolean locked : List.of(false, true)) {
+      var query = RegionMoveLocations.routeQuery(locked).toUpperCase(java.util.Locale.ROOT);
+      assertThat(query.split("\\bAS\\s+MATERIALIZED\\s*\\(").length - 1).isEqualTo(3);
+      // Each CTE body and the outer SELECT has its own join search.
+      String[] selects = query.split("\\bSELECT\\b");
+      assertThat(selects).hasSize(5); // WITH prefix, world, actors, sources and exits.
+      for (int i = 1; i < selects.length; i++) {
+        String group = selects[i];
+        assertThat(group.split("\\bJOIN\\b").length - 1).as(group).isLessThanOrEqualTo(2);
+      }
     }
   }
 
@@ -405,6 +422,16 @@ public final class RegionMovePostgresProof {
                 one.getMove().getPlayer().toBuilder().setAccountId(UUID.randomUUID().toString()))
             .build();
     assertThat(moves.routes(read(epoch, 0, List.of(wrong))).getAnswers(0).hasRefusalReason())
+        .isTrue();
+    var otherRegion =
+        epoch.toBuilder()
+            .setRegion(epoch.getRegion().toBuilder().setRegionId(UUID.randomUUID().toString()))
+            .build();
+    assertThat(
+            moves
+                .routes(read(otherRegion, 0, List.of(one.getMove())))
+                .getAnswers(0)
+                .hasRefusalReason())
         .isTrue();
     var mixed = b.toBuilder();
     mixed.getMembersBuilder(1).getRouteBuilder().setFromLocationVersion(10);

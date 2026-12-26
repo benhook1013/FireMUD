@@ -72,6 +72,7 @@ final class RegionRun {
   boolean finished;
   private final RegionBackoff retry;
   private String stallReason;
+  private int sendAttempt;
   private final LeaseControl control;
   Phase phase = Phase.INSTALL;
   long due;
@@ -292,7 +293,7 @@ final class RegionRun {
         case SETTLE -> settle();
         case HOLDERS -> holders();
         case PLAN -> plan();
-        case APPLY -> apply(recoveryDeadline(), true);
+        case APPLY -> apply(true);
         case FINISH -> finish(true);
         case STALL -> {
           services.recovery.stall(owner, stallReason);
@@ -361,7 +362,9 @@ final class RegionRun {
       return;
     }
     if (!current()) return;
+    if (message.hasOpenBatch() && !reserveRetry()) return;
     var result = services.calls.settle(message, recoveryDeadline());
+    sendAttempt = 0;
     if (result.hasStaleOwner()) {
       retire();
       return;
@@ -480,15 +483,37 @@ final class RegionRun {
       finish(false);
     } else {
       phase = Phase.APPLY;
-      if (!deadline.isExpired()) apply(deadline, false);
+      if (!deadline.isExpired()) apply(false);
     }
   }
 
-  private void apply(Deadline limit, boolean recovering) {
+  private boolean reserveRetry() {
+    var retryPermit = services.recovery.reserveRetry(owner, batch.id());
+    if (retryPermit.stalled()) {
+      LOG.error(
+          "Region {} stalled with unresolved batch {} after {} reserved sends",
+          target.region().getRegionId(),
+          batch.id(),
+          retryPermit.attempts());
+      retire();
+      return false;
+    }
+    if (retryPermit.waitMs() > 0) {
+      retryAt = now() + TimeUnit.MILLISECONDS.toNanos(retryPermit.waitMs());
+      return false;
+    }
+    sendAttempt = retryPermit.attempts();
+    return permitted();
+  }
+
+  private void apply(boolean recovering) {
     var world = batch.world().orElseThrow();
     var request = ApplyMoveBatchRequest.newBuilder().setBatch(world).build();
     if (!current()) return;
-    var result = services.calls.apply(request, limit, recovering);
+    if (recovering && !reserveRetry()) return;
+    var result =
+        services.calls.apply(request, recovering ? recoveryDeadline() : deadline, recovering);
+    sendAttempt = 0;
     if (result.hasNotOwner()) {
       retire();
       return;
@@ -544,7 +569,8 @@ final class RegionRun {
       stall(phase.name() + " " + code.name());
       return;
     }
-    retryAt = retry.failed(now(), phase.name(), code);
+    retryAt = retry.failed(now(), phase.name(), code, sendAttempt);
+    sendAttempt = 0;
   }
 
   private void stall(String reason) {
