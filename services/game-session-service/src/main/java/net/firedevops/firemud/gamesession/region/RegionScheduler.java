@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -141,15 +142,23 @@ public final class RegionScheduler implements SmartLifecycle, AutoCloseable {
 
   void deliver() {
     try {
-      var confirmed = new ArrayList<String>();
-      for (var notice : services.recovery().pending(GROUP_SIZE)) {
-        try {
-          if (services.sessions().deliver(notice)) confirmed.add(notice.id());
-        } catch (RuntimeException unavailable) {
-          LOG.warn("Will retry delivery of committed results");
+      // Hints coalesce. Take one extra page after a full page, skipping unconfirmed notices
+      // returned again when the store's cursor wraps around.
+      var seen = new HashSet<String>();
+      for (int page = 0; page < 2; page++) {
+        var pending = services.recovery().pending(GROUP_SIZE);
+        var confirmed = new ArrayList<String>();
+        for (var notice : pending) {
+          if (!seen.add(notice.id())) continue;
+          try {
+            if (services.sessions().deliver(notice)) confirmed.add(notice.id());
+          } catch (RuntimeException unavailable) {
+            LOG.warn("Will retry delivery of committed results");
+          }
         }
+        if (!confirmed.isEmpty()) services.recovery().acknowledgeNotices(List.copyOf(confirmed));
+        if (pending.size() < GROUP_SIZE) break;
       }
-      if (!confirmed.isEmpty()) services.recovery().acknowledgeNotices(List.copyOf(confirmed));
     } catch (RuntimeException unavailable) {
       LOG.warn("Will retry pending notice lookup or acknowledgement");
     }

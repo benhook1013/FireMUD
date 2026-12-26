@@ -14,6 +14,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -27,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.stream.IntStream;
 import net.firedevops.firemud.common.command.CommandTransitions.EndReason;
 import net.firedevops.firemud.common.command.CommandTransitions.State;
 import net.firedevops.firemud.gamelogic.v1.PlanMovesRequest;
@@ -342,6 +344,37 @@ class RegionSchedulerTest {
       scheduler.drain();
       verify(recovery).acknowledgeTeardown(first);
       verify(recovery).acknowledgeTeardown(second);
+    }
+  }
+
+  @Test
+  void fullPageReadsTheNextImmediatelyWithoutRetryingWrappedNotices() {
+    var result =
+        new Result(
+            Optional.empty(),
+            NORTH.getCommandId(),
+            State.NEVER,
+            Optional.empty(),
+            "",
+            Optional.empty(),
+            Optional.empty());
+    var notices =
+        IntStream.range(0, 129)
+            .mapToObj(
+                i -> new Notice("notice" + i, RecipientKind.SERVICE, "producer", List.of(result)))
+            .toList();
+    when(recovery.pending(128))
+        .thenReturn(notices.subList(0, 128))
+        .thenReturn(List.of(notices.getLast(), notices.getFirst()));
+    when(sessions.deliver(any())).thenReturn(true);
+    when(sessions.deliver(notices.getFirst())).thenReturn(false);
+    try (var scheduler = clock(250)) {
+      scheduler.deliver();
+      verify(recovery, times(2)).pending(128);
+      verify(sessions, times(129)).deliver(any());
+      verify(recovery)
+          .acknowledgeNotices(notices.subList(1, 128).stream().map(Notice::id).toList());
+      verify(recovery).acknowledgeNotices(List.of("notice128"));
     }
   }
 
