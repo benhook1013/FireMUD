@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionReadClient;
 import net.firedevops.firemud.accountservice.client.AccountOriginalNewFinalAdmissionReadClient.AuthenticatedFinalAdmissionReadback;
@@ -45,6 +46,7 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.CommittedCapacityRequest;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
@@ -72,6 +74,7 @@ import tools.jackson.databind.json.JsonMapper;
  * This owner does not install a Game Session admission, activate a session, or implement REBIND.
  */
 public final class AccountOriginalNewBoundGameplayCredentialOwner {
+  private static final long MAX_LINEAGE_READ_MILLIS = 2_000L;
   private static final String GAME_SESSION_SERVICE = "game-session-service";
   private static final String ENVELOPE_OPERATION = "original-new-bound-gameplay-credential";
   private static final JsonMapper JSON = JsonMapper.builder().build();
@@ -576,6 +579,85 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     }
     requireCurrentPaidSource(confirmed.source());
     return new OriginalAdmissionConfirmation(confirmed);
+  }
+
+  /**
+   * Requires one confirmed original lineage to be ACTIVE now. This is a read: it confirms, renews
+   * and repairs nothing, and returning grants no admission.
+   *
+   * <p>The certificate-verified Game Session workload is the caller. The initial LOGIN is not
+   * presented because it may expire before the admitted session does.
+   *
+   * @throws LineageNotActiveException when the lineage is definitely revoked, superseded, expired
+   *     or not the exact confirmed one; any other failure is unknown state
+   */
+  public void requireActiveLineage(OriginalNewLineage lineage) {
+    GrpcPeerIdentity peer = requireGameSessionCaller();
+    requireNoAmbientSql();
+    Objects.requireNonNull(lineage, "Original lineage is required");
+    Genesis active =
+        inWritableSerializableTransaction(dsl -> {
+          stopWithCaller(dsl);
+          Genesis exact =
+              new AccountOriginalNewBoundGameplayIssuanceRepository(dsl)
+                  .readByLease(lineage.originalLeaseId());
+          requireConfirmedLineage(exact, lineage, peer);
+          UUID tenantId = uuid(stringObjectMap(exact.bindingScopeCanonicalBytes()).get("tenantId"));
+          if (!AccountGameplayAdmissionCurrentSources.bind(dsl, workloadNamespace)
+              .currentAuthorityMatches(exact, tenantId)) throw new LineageNotActiveException();
+          try {
+            new AccountGameplayTokenIdentityFenceRepository(dsl)
+                .requireActiveReadback(originalNewIdentity(exact));
+          } catch (AccountGameplayTokenIdentityFenceRepository.TokenRevokedException revoked) {
+            throw new LineageNotActiveException();
+          }
+          return exact;
+        });
+    tokenRegistry.requireExactOriginalNewActiveRecord(active);
+    requireContinuity(active);
+  }
+
+  private void requireConfirmedLineage(
+      Genesis exact, OriginalNewLineage lineage, GrpcPeerIdentity peer) {
+    if (exact == null
+        || exact.status() != AccountOriginalNewBoundGameplayIssuanceRepository.Status.COMMITTED
+        || exact.confirmedAdmissionAtMillis() == null
+        || exact.confirmedContinuityExpiresAtMillis() == null
+        || exact.confirmationReadbackSha256() == null
+        || !peer.uri().equals(exact.callerWorkload())
+        || !lineage.equals(
+            new OriginalNewLineage(
+                exact.lineageId(),
+                exact.leaseId(),
+                exact.leaseFence(),
+                exact.originalLeaseEvidenceSha256(),
+                exact.tokenHash(),
+                exact.tokenGeneration(),
+                exact.issuanceFence()))) {
+      throw new LineageNotActiveException();
+    }
+    requireContinuity(exact);
+  }
+
+  private void requireContinuity(Genesis exact) {
+    long nowMillis = clock.millis();
+    if (nowMillis <= 0L) throw unavailable();
+    // No refresh replaces the bound token, so its own expiry ends the lineage too. The registry
+    // keeps the record past that expiry only for cleanup.
+    if (nowMillis >= exact.confirmedContinuityExpiresAtMillis()
+        || Math.floorDiv(nowMillis, 1_000L) >= exact.expiresAtEpochSecond())
+      throw new LineageNotActiveException();
+  }
+
+  /** A caller that stopped waiting must not leave this read holding a connection on a lock. */
+  private static void stopWithCaller(DSLContext dsl) {
+    var deadline = Context.current().getDeadline();
+    long remainingMillis =
+        deadline == null
+            ? MAX_LINEAGE_READ_MILLIS
+            : Math.min(MAX_LINEAGE_READ_MILLIS, deadline.timeRemaining(TimeUnit.MILLISECONDS));
+    if (remainingMillis <= 0L) throw unavailable();
+    dsl.fetch("SELECT set_config('statement_timeout', ?, true)", remainingMillis + "ms");
   }
 
   private void requireCurrentCaller(VerifiedCaller caller) {
@@ -1316,6 +1398,13 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
 
   private static IllegalStateException unavailable() {
     return new IllegalStateException("Original-new bound gameplay credential is unavailable");
+  }
+
+  /** The exact lineage is definitely not a currently ACTIVE confirmed one. */
+  public static final class LineageNotActiveException extends IllegalStateException {
+    LineageNotActiveException() {
+      super("Original-new gameplay lineage is not active");
+    }
   }
 
   private record SourceRead(

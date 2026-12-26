@@ -875,22 +875,10 @@ final class CanonicalGameplayIssuerBindingLocalRetirementOperationRepository {
     if (!expected.transition().equals(actual.transition())
         || !expected.candidate().equals(actual.candidate())
         || !expected.reservation().equals(actual.reservation())
-        || !expected.originalDecision().requestId().equals(actual.originalDecision().requestId())
-        || !expected.originalDecision().leaseId().equals(actual.originalDecision().leaseId())
-        || !expected
-            .originalDecision()
-            .leaseEvidenceJson()
-            .equals(actual.originalDecision().leaseEvidenceJson())
-        || !expected
-            .originalDecision()
-            .targetEvidence()
-            .equals(actual.originalDecision().targetEvidence())
-        || !expected.isAccountAborted()
-        || !actual.isAccountAborted()
+        || !expected.sameOriginalDecision(actual)
+        || !expected.hasTerminalDecision()
+        || !actual.hasTerminalDecision()
         || !expected.transition().transitionId().equals(actual.transition().transitionId())
-        || actual.transition().status()
-            != net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot
-                .Status.ABORTED
         || !actual.transition().inventoryRevision().equals(release.completionInventoryRevision())
         || !actual.transition().bindingRef().equals(expected.transition().bindingRef())
         || !actual

@@ -39,6 +39,7 @@ import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginConti
 import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginResolution;
 import net.firedevops.firemud.common.account.capacity.AccountCapacityOriginResolution.Status;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
+import net.firedevops.firemud.common.account.capacity.FinalizedCapacityTerminalReceipt;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Evidence;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Owner;
@@ -445,6 +446,30 @@ public final class AccountTenantCapacityOwner {
       if (request.capacityRearmFence() != 1) throw conflict();
       // No exact denial was retained. Independent origin retirement is not authorized here.
       return new AccountCapacityOriginResolution(request, Status.UNKNOWN, null, null);
+    });
+  }
+
+  /**
+   * Retains the unique receipt and subtracts exactly its units from used capacity in one
+   * transaction. Replay returns without a second decrement; the FINALIZED row is never changed.
+   */
+  void retireFinalized(FinalizedCapacityTerminalReceipt receipt, String authenticatedCaller) {
+    var execution = receipt.execution();
+    var request = execution.request();
+    requireCaller(request, authenticatedCaller);
+    request.requireStructurallyValid();
+    requireSupportedShape(request);
+    commitWithFreshSnapshot(() -> {
+      lockPlayerAccount(request);
+      Record row = capacity.find(request.identity());
+      if (row == null) throw unavailable();
+      Result reservation = capacity.exact(request, row);
+      if (reservation.state() != TenantCapacityAdmission.State.FINALIZED) throw unavailable();
+      if (!reservation.reservationId().equals(execution.reservation().reservationId())
+          || reservation.reservationFence() != execution.reservation().reservationFence()
+          || !receipt.isNamedBy(row.get("owner_readback", byte[].class))) throw conflict();
+      if (!capacity.isRetired(receipt)) capacity.retire(receipt);
+      return true;
     });
   }
 

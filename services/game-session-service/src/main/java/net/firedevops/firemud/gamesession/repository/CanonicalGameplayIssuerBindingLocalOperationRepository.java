@@ -108,7 +108,7 @@ final class CanonicalGameplayIssuerBindingLocalOperationRepository {
       CanonicalGameplayIssuerCleanupSource abortSource) {
     Objects.requireNonNull(abortSource, "Actual Account-aborted source required");
     requireNoAmbientTransaction();
-    if (!abortSource.isAccountAborted()
+    if (!abortSource.hasTerminalDecision()
         || (abortSource.reservation().lifecycle()
                 != CanonicalIssuerPartitionReservation.Lifecycle.RELEASE_PENDING
             && abortSource.reservation().lifecycle()

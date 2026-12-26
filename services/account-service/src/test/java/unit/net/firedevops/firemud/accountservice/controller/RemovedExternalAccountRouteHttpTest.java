@@ -10,6 +10,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.Map;
 import net.firedevops.firemud.accountservice.service.AccountService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.common.security.JwtUtil;
 import net.firedevops.firemud.test.WithFiremudHttpAuthTestProperties;
 import org.junit.jupiter.api.Test;
@@ -95,6 +96,11 @@ class RemovedExternalAccountRouteHttpTest {
     @Bean
     AccountService accountService() {
       return mock(AccountService.class);
+    }
+
+    @Bean
+    AccountPlayerSignInLimits signInLimits() {
+      return mock(AccountPlayerSignInLimits.class);
     }
   }
 }

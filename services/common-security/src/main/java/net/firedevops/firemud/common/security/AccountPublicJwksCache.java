@@ -272,6 +272,18 @@ public final class AccountPublicJwksCache {
     return expectedSource;
   }
 
+  /** Whether a published key would be answered now, without reading the source. */
+  public boolean isUsable() {
+    synchronized (monitor) {
+      try {
+        rejectSource();
+      } catch (InvalidJwksException | SourcePreparedDenyException refused) {
+        return false;
+      }
+      return !hardCutoverQuarantined && !keys.isEmpty() && isFresh(clock.instant());
+    }
+  }
+
   private boolean isFresh(Instant now) {
     if (loadedAt == null || now.isBefore(loadedAt)) {
       return false;

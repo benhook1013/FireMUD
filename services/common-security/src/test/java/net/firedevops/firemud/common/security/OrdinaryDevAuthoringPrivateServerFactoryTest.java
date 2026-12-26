@@ -2,8 +2,10 @@ package net.firedevops.firemud.common.security;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -47,6 +49,7 @@ import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpc
 import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftPhaseCredentials;
 import net.firedevops.firemud.common.authoring.DraftTerminalReadGrpcLimits;
+import net.firedevops.firemud.common.authoring.OrdinaryDevPreseededAssignmentWire;
 import net.firedevops.firemud.common.automation.sourceintake.AutomationSelectedSourceIntakeCommandGrpcCodec;
 import net.firedevops.firemud.common.entity.sourceintake.EntitySelectedSourceIntakeCommandGrpcCodec;
 import net.firedevops.firemud.common.gamelogic.GameLogicIntakeRetainProtoCodec;
@@ -58,10 +61,14 @@ import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.publication.AccountSelectedPublicationSettlementGrpcCodec;
 import net.firedevops.firemud.common.publication.SelectedOwnerWorldInventoryReadEvidence;
+import net.firedevops.firemud.common.world.CanonicalGameplayRosterReferenceEvidence;
 import net.firedevops.firemud.common.world.WorldOriginalStartSessionActivationTerminalReadGrpcCodec;
+import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignmentServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.EntityManagementServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.EntitySelectedSourceIntakeCommandServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.EntitySelectedSourceIntakeTerminalReadServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.OrdinaryDevPreseededActorAssignmentServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldVersionStateServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftSourceDeliveryServiceGrpc;
@@ -83,10 +90,13 @@ import net.firedevops.firemud.gamelogic.v1.GameLogicGameplayRuleIntakeServiceGrp
 import net.firedevops.firemud.gamelogic.v1.GameLogicGameplayRuleIntakeTerminalReadServiceGrpc;
 import net.firedevops.firemud.gamelogic.v1.GameLogicServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.AccountInitialAdmissionSettlementReadServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.CanonicalGameplayAdmissionDecisionReadServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.CanonicalGameplayRosterOwnerReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalInitialAdmissionOwnerProofReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.HistoricalOriginalStartSessionOwnerEvidenceReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.OriginalStartSessionCurrentAttemptReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredSourceIntakeServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredVersionIdentityServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
@@ -134,7 +144,9 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                       case GDS_TENANT_CREATION -> 4096;
                       case GDS_DRAFT_SOURCE_DELIVERY ->
                           DevInitialDraftSourceDeliveryGrpcCodec.MAX_REQUEST_WIRE_BYTES;
-                      case WORLD_FIRST_WALK_READ, GDS_FIRST_WALK_LAUNCH_READ ->
+                      case WORLD_FIRST_WALK_READ,
+                          WORLD_FIRST_WALK_PLAYER,
+                          GDS_FIRST_WALK_LAUNCH_READ ->
                           GrpcRequestBytePolicy.ORDINARY_MAXIMUM_BYTES;
                       case GAME_SESSION_FIRST_WALK_LAUNCH_READ ->
                           AccountInitialAdmissionSettlementReadGrpcCodec.MAX_REQUEST_WIRE_BYTES;
@@ -156,25 +168,29 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                           EntitySelectedSourceIntakeCommandGrpcCodec.MAX_REQUEST_WIRE_BYTES;
                       case AUTOMATION_PUBLICATION ->
                           AutomationSelectedSourceIntakeCommandGrpcCodec.MAX_REQUEST_WIRE_BYTES;
+                      case ENTITY_PRESEEDED_ASSIGNMENT ->
+                          OrdinaryDevPreseededAssignmentWire.MAX_WIRE_BYTES;
+                      case GAME_SESSION_PRESEEDED_ROSTER_READ ->
+                          CanonicalGameplayRosterReferenceEvidence.MAX_REQUEST_BYTES;
+                      case GAME_SESSION_ASSIGNMENT_SOURCE_READ -> 16 * 1024;
                     };
                 assertThat(actual.transportMaximumBytes()).isEqualTo(maximum);
                 assertThat(arguments.get(6)).isEqualTo(maximum);
-                // Only the creator-credential listeners widen the transport's metadata bound.
+                // Every listener permits the clients' pings. Only the creator-credential ones also
+                // widen the transport's metadata bound.
                 @SuppressWarnings("unchecked")
                 var customizers =
                     (List<ServerBuilderCustomizer<NettyServerBuilder>>) arguments.get(1);
-                assertThat(customizers)
-                    .hasSize(
-                        switch (purpose) {
-                          case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION -> 1;
-                          default -> 0;
-                        });
-                for (var customizer : customizers) {
-                  var builder = mock(NettyServerBuilder.class);
-                  customizer.customize(builder);
-                  verify(builder)
-                      .maxInboundMetadataSize(DevReviewedDraftPhaseCredentials.MAX_METADATA_BYTES);
-                }
+                var builder = mock(NettyServerBuilder.class, RETURNS_SELF);
+                customizers.forEach(customizer -> customizer.customize(builder));
+                verify(builder).permitKeepAliveWithoutCalls(true);
+                boolean credentials =
+                    switch (purpose) {
+                      case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION -> true;
+                      default -> false;
+                    };
+                verify(builder, times(credentials ? 1 : 0))
+                    .maxInboundMetadataSize(DevReviewedDraftPhaseCredentials.MAX_METADATA_BYTES);
                 when(factory.createServer()).thenReturn(server);
               })) {
         assertThat(create(purpose, definitions(exact))).isSameAs(server);
@@ -232,6 +248,12 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               WorldFirstWalkInstanceReadServiceGrpc.getReadCurrentFirstWalkInstanceMethod(),
               WorldFirstWalkIssuerCohortReadServiceGrpc
                   .getReadCurrentFirstWalkIssuerCohortMethod());
+      case WORLD_FIRST_WALK_PLAYER ->
+          List.of(
+              CanonicalInitialPlayerLocationServiceGrpc.getPlaceInitialPlayerMethod(),
+              CanonicalInitialPlayerLocationServiceGrpc.getReadInitialPlayerLocationMethod(),
+              CanonicalInitialPlayerLocationServiceGrpc.getReadInitialPlayerLocationRegionMethod(),
+              CanonicalInitialPlayerLocationServiceGrpc.getReadCurrentPlacedPlayerLocationMethod());
       case WORLD_FIRST_WALK_LAUNCH ->
           List.of(
               WorldCanonicalInstancePreparationServiceGrpc.getPrepareCanonicalWorldInstanceMethod(),
@@ -301,6 +323,32 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                   .getAcquireStartSessionAdmissionProtectionMethod(),
               AccountStartSessionAdmissionProtectionSettlementServiceGrpc
                   .getSettleOriginalStartSessionAdmissionProtectionMethod());
+      case ENTITY_PRESEEDED_ASSIGNMENT ->
+          List.of(
+              OrdinaryDevPreseededActorAssignmentServiceGrpc.getAssignPreseededActorMethod(),
+              OrdinaryDevPreseededActorAssignmentServiceGrpc.getReadAssignmentReceiptMethod(),
+              OrdinaryDevPreseededActorAssignmentServiceGrpc.getResolveExpiredAssignmentMethod(),
+              OrdinaryDevPreseededActorAssignmentServiceGrpc.getReadAssignmentOutcomeMethod(),
+              CanonicalPreseededActorAssignmentServiceGrpc
+                  .getReadPreseededActorRuntimeReferenceMethod(),
+              CanonicalPreseededActorAssignmentServiceGrpc
+                  .getReadPreseededActorAssignmentReceiptMethod(),
+              CanonicalGameplayRosterServiceGrpc.getListPreseededRosterMethod(),
+              CanonicalGameplayRosterServiceGrpc.getReadSelectedPreseededAssignmentMethod());
+      case GAME_SESSION_PRESEEDED_ROSTER_READ ->
+          List.of(
+              CanonicalGameplayRosterOwnerReadServiceGrpc
+                  .getGetCanonicalGameplayRosterOwnerReadMethod(),
+              CanonicalGameplayRosterOwnerReadServiceGrpc
+                  .getGetPreseededActorAssignmentOwnerReadMethod(),
+              CanonicalGameplayRosterOwnerReadServiceGrpc
+                  .getGetCanonicalGameplayRosterReferenceMethod());
+      case GAME_SESSION_ASSIGNMENT_SOURCE_READ ->
+          List.of(
+              CanonicalGameplayAdmissionDecisionReadServiceGrpc
+                  .getListVisiblePublicProductionAdmissionTargetsMethod(),
+              CanonicalGameplayAdmissionDecisionReadServiceGrpc
+                  .getGetPublishedRealmAdmissionOwnerReadMethod());
       case GDS_REVIEWED_DRAFT ->
           List.of(
               DevReviewedDraftProposalServiceGrpc.getPrepareReviewedDraftMethod(),

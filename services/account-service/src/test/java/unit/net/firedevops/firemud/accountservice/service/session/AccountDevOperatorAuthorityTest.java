@@ -78,6 +78,11 @@ class AccountDevOperatorAuthorityTest {
     assertThatThrownBy(() -> owner.requireCurrent(action, null))
         .isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> owner.settle(action)).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> owner.readPreseededOperation(action.operatorOperationId()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(owner::firstWalkBirth).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> owner.findFirstWalkAssignment(action.operatorOperationId()))
+        .isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(dsl, actors, fences, readback, manager);
   }
 }

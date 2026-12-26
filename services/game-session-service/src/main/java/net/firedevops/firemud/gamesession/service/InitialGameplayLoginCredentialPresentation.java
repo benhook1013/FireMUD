@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.service;
 import java.util.Arrays;
 import java.util.Objects;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
+import net.firedevops.firemud.account.v1.FirstPartyConnectLogin;
 import net.firedevops.firemud.account.v1.GameplayLoginSourceContext;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
@@ -18,6 +19,7 @@ public final class InitialGameplayLoginCredentialPresentation implements AutoClo
   private final String canonicalClientAddress;
   private final GameplayLoginTransportClass transport;
   private final char[] ownedSecret;
+  private final FirstPartyConnectLogin connectLogin;
   private final Object custodyMutex = new Object();
   private boolean current = true;
   private boolean requestCreated;
@@ -30,6 +32,30 @@ public final class InitialGameplayLoginCredentialPresentation implements AutoClo
     Objects.requireNonNull(ingress, "Authenticated gameplay ingress required");
     return new InitialGameplayLoginCredentialPresentation(
         normalizedEmail, ingress.clientAddress(), ownedSecret, ingress.loginTransport());
+  }
+
+  /** The bare LOGIN of a browser socket: its consumed connect token, never a password. */
+  public static InitialGameplayLoginCredentialPresentation fromConnectToken(
+      net.firedevops.firemud.gamesession.websocket.AuthenticatedDirectTextIngress ingress) {
+    return new InitialGameplayLoginCredentialPresentation(
+        Objects.requireNonNull(ingress, "Authenticated gameplay ingress required"));
+  }
+
+  private InitialGameplayLoginCredentialPresentation(
+      net.firedevops.firemud.gamesession.websocket.AuthenticatedDirectTextIngress ingress) {
+    var context =
+        ingress
+            .connectContext()
+            .orElseThrow(() -> new IllegalArgumentException("Browser connect context required"));
+    ownedSecret = new char[0];
+    normalizedEmail = "";
+    canonicalClientAddress = requireAddress(ingress.clientAddress());
+    transport = ingress.loginTransport();
+    connectLogin =
+        FirstPartyConnectLogin.newBuilder()
+            .setConnectTokenJti(context.connectTokenJti())
+            .setAccountId(context.accountId().toString())
+            .build();
   }
 
   /** Ownership of {@code ownedSecret} transfers to this presentation. */
@@ -48,6 +74,7 @@ public final class InitialGameplayLoginCredentialPresentation implements AutoClo
       char[] ownedSecret,
       GameplayLoginTransportClass transport) {
     this.ownedSecret = Objects.requireNonNull(ownedSecret, "Owned credential buffer required");
+    this.connectLogin = null;
     try {
       this.normalizedEmail = requireEmail(normalizedEmail);
       this.canonicalClientAddress = requireAddress(canonicalClientAddress);
@@ -80,10 +107,11 @@ public final class InitialGameplayLoginCredentialPresentation implements AutoClo
                   GameplayLoginSourceContext.newBuilder()
                       .setCallerContextId(coordinates.callerContextId().toString())
                       .setCanonicalClientAddress(canonicalClientAddress)
-                      .setTransportClass(transport))
-              .build();
-      CanonicalGameplayLoginResult.requireOriginalRequest(request);
-      return request;
+                      .setTransportClass(transport));
+      if (connectLogin != null) request.setConnectLogin(connectLogin);
+      var original = request.build();
+      CanonicalGameplayLoginResult.requireOriginalRequest(original);
+      return original;
     }
   }
 

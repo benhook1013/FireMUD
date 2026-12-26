@@ -1,15 +1,22 @@
 package net.firedevops.firemud.accountservice.dto;
 
-/** Result of issuing a short-lived gameplay connect token. */
+import java.util.UUID;
+
+/** One issued gameplay connect token. The token leaves Account only in its HttpOnly cookie. */
 public record ConnectTokenResult(
-    long accountId,
-    long tenantId,
-    long gameInstanceId,
+    UUID accountId,
+    UUID tenantId,
+    UUID gameInstanceId,
     String realmSlug,
     String connectScopeId,
     String connectToken,
-    String jti,
     String requestId,
     String issuedAt,
     String expiresAt,
-    boolean replayed) {}
+    boolean replayed) {
+
+  @Override
+  public String toString() {
+    return "ConnectTokenResult[redacted]";
+  }
+}

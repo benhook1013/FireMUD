@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
@@ -34,6 +35,8 @@ import net.firedevops.firemud.account.v1.ConfirmOriginalNewGameplayAdmissionRequ
 import net.firedevops.firemud.account.v1.FinalizeGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.IssueOriginalNewGameplayCredentialRequest;
 import net.firedevops.firemud.account.v1.OriginalNewAdmissionConfirmationResponse;
+import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageRequest;
+import net.firedevops.firemud.account.v1.ReadActiveOriginalNewGameplayLineageResponse;
 import net.firedevops.firemud.account.v1.ReadGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionLeaseOwner;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwner;
@@ -304,7 +307,7 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
   }
 
   @Test
-  void manualFactoryExposesExactlyTheSevenPurposeSpecificMethodsWithoutSpringRegistration() {
+  void manualFactoryExposesExactlyTheNinePurposeSpecificMethodsWithoutSpringRegistration() {
     assertThat(service.bindService().getServiceDescriptor().getMethods())
         .extracting(method -> method.getFullMethodName())
         .containsExactlyInAnyOrder(
@@ -314,7 +317,73 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
             "account.v1.AccountGameplayAdmissionLeaseService/AbortGameplayAdmissionLease",
             "account.v1.AccountGameplayAdmissionLeaseService/IssueOriginalNewGameplayCredential",
             "account.v1.AccountGameplayAdmissionLeaseService/ConfirmOriginalNewGameplayAdmission",
-            "account.v1.AccountGameplayAdmissionLeaseService/AbortNeverAdmittedGameplayAdmissionLease");
+            "account.v1.AccountGameplayAdmissionLeaseService/ReadActiveOriginalNewGameplayLineage",
+            "account.v1.AccountGameplayAdmissionLeaseService/AbortNeverAdmittedGameplayAdmissionLease",
+            "account.v1.AccountGameplayAdmissionLeaseService/SettleExpiredGameplayAdmissionLease");
+  }
+
+  @Test
+  void lineageReadChecksPeerAndShapeThenAnswersOnlyFromTheOwner() {
+    var lineage =
+        new AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage(
+            REQUEST_ID, OTHER_ID, 7L, "a".repeat(64), "b".repeat(64), 1L, 9L);
+    var request =
+        AccountGameplayAdmissionLeaseGrpcCodec.toReadActiveOriginalNewLineageRequest(lineage);
+    var gameSession = peer(NAMESPACE, "game-session-service");
+    assertThat(readLineage(request, null).code()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(readLineage(request, peer(NAMESPACE, "world-management-service")).code())
+        .isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(readLineage(request, peer("other", "game-session-service")).code())
+        .isEqualTo(Status.Code.PERMISSION_DENIED);
+    for (var malformed :
+        new ReadActiveOriginalNewGameplayLineageRequest[] {
+          null,
+          ReadActiveOriginalNewGameplayLineageRequest.getDefaultInstance(),
+          request.toBuilder().addSchemaVersion(1).build(),
+          request.toBuilder().addLineage(request.getLineage(0)).build(),
+          request.toBuilder()
+              .setLineage(0, request.getLineage(0).toBuilder().clearIssuanceFence())
+              .build(),
+          request.toBuilder()
+              .setLineage(0, request.getLineage(0).toBuilder().setTokenGeneration(0, "01"))
+              .build()
+        }) {
+      assertThat(readLineage(malformed, gameSession).code())
+          .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+    verifyNoInteractions(owner, credentialOwner);
+
+    var active = readLineage(request, gameSession);
+    assertThat(active.responses).isEqualTo(1);
+    assertThat(active.completed).isTrue();
+    AccountGameplayAdmissionLeaseGrpcCodec.requireActiveOriginalNewLineageResponse(
+        lineage, active.response);
+    verify(credentialOwner).requireActiveLineage(lineage);
+
+    // Unknown state is UNAVAILABLE, a definite inactive lineage FAILED_PRECONDITION; neither
+    // returns an ACTIVE answer or owner detail.
+    for (var refusal :
+        Map.of(
+                mock(
+                    AccountOriginalNewBoundGameplayCredentialOwner.LineageNotActiveException.class),
+                Status.Code.FAILED_PRECONDITION,
+                new IllegalStateException("private owner detail"),
+                Status.Code.UNAVAILABLE)
+            .entrySet()) {
+      doThrow(refusal.getKey()).when(credentialOwner).requireActiveLineage(lineage);
+      var refused = readLineage(request, gameSession);
+      assertThat(refused.code()).isEqualTo(refusal.getValue());
+      assertThat(refused.responses).isZero();
+      assertThat(refused.description).doesNotContain("private owner detail");
+    }
+    verifyNoInteractions(owner);
+  }
+
+  private Capture<ReadActiveOriginalNewGameplayLineageResponse> readLineage(
+      ReadActiveOriginalNewGameplayLineageRequest request, GrpcPeerIdentity peer) {
+    var observer = new Capture<ReadActiveOriginalNewGameplayLineageResponse>();
+    withPeer(peer, () -> service.readActiveOriginalNewGameplayLineage(request, observer));
+    return observer;
   }
 
   @Test
@@ -733,11 +802,13 @@ class AccountGameplayAdmissionLeaseGrpcServiceTest {
     private boolean failureHadCause;
     private int errors;
     private int responses;
+    private T response;
     private boolean completed;
 
     @Override
     public void onNext(T value) {
       responses++;
+      response = value;
     }
 
     @Override

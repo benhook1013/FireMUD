@@ -73,6 +73,7 @@ import net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeGrpcCodec;
 import net.firedevops.firemud.entitymanagement.sourceintake.OrdinaryDevEntityPublicationRegistration;
 import net.firedevops.firemud.gamedesign.model.VersionLifecycleState;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
+import net.firedevops.firemud.gamedesign.publication.TemplateReferenceRepository;
 import net.firedevops.firemud.gamedesign.repository.AccountAuthorizedTenantCreationRepository;
 import net.firedevops.firemud.gamedesign.repository.DevInitialDraftCreationRepository;
 import net.firedevops.firemud.gamedesign.repository.GameRepository;
@@ -148,9 +149,9 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   private static final Network NETWORK = Network.newNetwork();
 
   // Each owner is migrated once per test JVM; every case then works in its own copy.
-  private static final ForkPostgresDatabaseTemplate ACCOUNTS =
+  static final ForkPostgresDatabaseTemplate ACCOUNTS =
       new ForkPostgresDatabaseTemplate(AccountControlUiOwnerSourcesFixture::migrateCurrentTemplate);
-  private static final ForkPostgresDatabaseTemplate GAME_DESIGNS = owners("game-design");
+  static final ForkPostgresDatabaseTemplate GAME_DESIGNS = owners("game-design");
   private static final ForkPostgresDatabaseTemplate WORLDS = owners("world-management");
 
   /** Game Logic, Entity and Automation keep separate schemas here. */
@@ -614,6 +615,28 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
                 initial.target().canonicalTenantId(), initial.target().canonicalVersionId())
             .orElseThrow();
     assertThat(version.getVersionState()).isEqualTo(VersionLifecycleState.PUBLISHED);
+    assertOneTemplateWithItsBaseReference();
+  }
+
+  /** A launch names a template, and reads it only once the tenant's references are enforced. */
+  private void assertOneTemplateWithItsBaseReference() {
+    var tenant = initial.target().canonicalTenantId();
+    var references = new TemplateReferenceRepository(gameDesign.dsl());
+    var phase = references.requireEnforced(tenant);
+    assertThat(phase.inventoryTemplateCount()).isEqualTo(1);
+    var published =
+        gameDesign
+            .dsl()
+            .fetchSingle(
+                "SELECT template_id, commit_id "
+                    + "FROM game_design_selected_template_world_source_association "
+                    + "WHERE canonical_tenant_id = ?",
+                tenant);
+    assertThat(references.readExactBaseReference(tenant, published.get("template_id", Long.class)))
+        .hasValueSatisfying(base -> {
+          assertThat(base.canonicalVersionId()).isEqualTo(initial.target().canonicalVersionId());
+          assertThat(base.sourceCommitId()).isEqualTo(published.get("commit_id", UUID.class));
+        });
   }
 
   private int accountCount(String table) {
@@ -859,7 +882,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     };
   }
 
-  private SslManagerBundle managers(String service) {
+  static SslManagerBundle managers(GenuineWorldSourceProofPki pki, String service) {
     var identity = pki.server(service);
     return SslManagerBundle.from(
         new PemSslStoreBundle(
@@ -870,28 +893,28 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   }
 
   private KeyManagerFactory keys(String service) {
-    return managers(service).getKeyManagerFactory();
+    return managers(pki, service).getKeyManagerFactory();
   }
 
   private TrustManagerFactory trust(String service) {
-    return managers(service).getTrustManagerFactory();
+    return managers(pki, service).getTrustManagerFactory();
   }
 
-  private static LoggingInterceptor logging() {
+  static LoggingInterceptor logging() {
     return new LoggingInterceptor(
         new RuntimeIdentity(
             "dev-reviewed-draft", "fixture", "localhost", Instant.EPOCH, "test", "test", "test"));
   }
 
-  private static MetricsInterceptor metrics() {
+  static MetricsInterceptor metrics() {
     return new MetricsInterceptor(new SimpleMeterRegistry());
   }
 
-  private static TracingInterceptor tracing() {
+  static TracingInterceptor tracing() {
     return new TracingInterceptor(OpenTelemetry.noop().getTracer("dev-reviewed-draft"));
   }
 
-  private static String freeAddress() throws Exception {
+  static String freeAddress() throws Exception {
     // Below the usual ephemeral range, so no client connection takes the port before the server.
     while (true) {
       int port = NEXT_PORT.getAndIncrement();
@@ -903,7 +926,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     }
   }
 
-  private static GenericContainer<?> redis(String... extra) {
+  static GenericContainer<?> redis(String... extra) {
     var command =
         new ArrayList<>(
             List.of(
@@ -960,7 +983,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     return data;
   }
 
-  private static Store store(Database database, String service) {
+  static Store store(Database database, String service) {
     var data = dataSource(database.connectionSettings(), service);
     // As Spring Boot configures it: a jOOQ transaction joins the owner's current transaction.
     var transactions = new DataSourceTransactionManager(data);
@@ -981,7 +1004,7 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     throw new IllegalStateException("Owner migration directory unavailable");
   }
 
-  private record Store(DSLContext dsl, DataSourceTransactionManager transactions) {
+  record Store(DSLContext dsl, DataSourceTransactionManager transactions) {
     int count(String table) {
       return dsl.fetchCount(DSL.table(table));
     }
@@ -996,6 +1019,35 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   /** Actual Game Design owners; only Account's operator grant and the tenant ID are controlled. */
   private static DevInitialDraftCreationReceipt createInitialDraft(
       Store store, UUID canonicalTenant, UUID actor) {
+    return draftOwner(
+            store,
+            action ->
+                new DevOperatorGrant(
+                    action, UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L))
+        .create(authorizedDraftRequest(store, canonicalTenant, actor, DIGEST));
+  }
+
+  static DevInitialDraftCreationService draftOwner(
+      Store store, DevInitialDraftCreationService.ProtectedCurrentOrderReader account) {
+    var games = new GameRepository(store.dsl());
+    var versions = new VersionRepository(store.dsl());
+    return new DevInitialDraftCreationService(
+        true,
+        NAMESPACE,
+        new GameTenantCreationOriginalOutcomeRepository(store.dsl()),
+        new GameTenantCreationRepository(store.dsl(), games),
+        new AccountAuthorizedTenantCreationRepository(store.dsl()),
+        games,
+        versions,
+        new DevInitialDraftCreationRepository(
+            store.dsl(), versions, new GameDesignSourceRepository(store.dsl())),
+        account,
+        store.transactions());
+  }
+
+  /** Creates the genuine tenant, then returns the request for its first Draft. */
+  static DevInitialDraftCreationRequest authorizedDraftRequest(
+      Store store, UUID canonicalTenant, UUID actor, String accountCompletionDigest) {
     // Game Design normally generates this ID before Account learns it. The Account fixture needs a
     // tenant before it has an actor, so pin the generated value to the fixture's.
     store
@@ -1012,7 +1064,6 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
     var tenants = new GameTenantCreationRepository(store.dsl(), games);
     var originals = new GameTenantCreationOriginalOutcomeRepository(store.dsl());
     var dispatches = new AccountAuthorizedTenantCreationRepository(store.dsl());
-    var versions = new VersionRepository(store.dsl());
     var requestId = UUID.randomUUID();
     var key = "dev-" + UUID.randomUUID().toString().substring(0, 20);
     var binding =
@@ -1038,31 +1089,16 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
                   return created;
                 }));
     assertThat(tenant.canonicalTenantId()).isEqualTo(canonicalTenant);
-    return new DevInitialDraftCreationService(
-            true,
-            NAMESPACE,
-            originals,
-            tenants,
-            dispatches,
-            games,
-            versions,
-            new DevInitialDraftCreationRepository(
-                store.dsl(), versions, new GameDesignSourceRepository(store.dsl())),
-            action ->
-                new DevOperatorGrant(
-                    action, UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L),
-            store.transactions())
-        .create(
-            new DevInitialDraftCreationRequest(
-                UUID.randomUUID(),
-                UUID.randomUUID(),
-                binding,
-                tenant,
-                DIGEST,
-                "Initial Draft",
-                UUID.randomUUID(),
-                key,
-                "two-room",
-                "Two Room"));
+    return new DevInitialDraftCreationRequest(
+        UUID.randomUUID(),
+        UUID.randomUUID(),
+        binding,
+        tenant,
+        accountCompletionDigest,
+        "Initial Draft",
+        UUID.randomUUID(),
+        key,
+        "two-room",
+        "Two Room");
   }
 }

@@ -32,6 +32,7 @@ import net.firedevops.firemud.accountservice.repository.AccountPasswordResetOper
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.repository.AccountSecurityStateOperationRepository;
 import net.firedevops.firemud.accountservice.repository.RetainedSubscriptionEvidenceRepository;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCanonicalLoginOwner;
@@ -351,7 +352,14 @@ class AccountGameplayPrimaryCredentialVerifierPostgresIntegrationTest {
         .commitPendingCandidate(any(UUID.class));
     var login =
         new AccountGameplayCanonicalLoginOwner(
-            accounts, issuance, keys, commit, response, manager, Clock.systemUTC());
+            accounts,
+            issuance,
+            keys,
+            commit,
+            response,
+            manager,
+            AccountPlayerSignInLimits.concurrencyOnly(),
+            Clock.systemUTC());
     return new Harness(dsl, tx, account, challenges, issuance, verifier, commit, response, login);
   }
 

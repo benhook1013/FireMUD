@@ -34,20 +34,29 @@ public class AuthenticationExceptionHandler {
           "JOIN_REQUIRED",
           "TENANT_BILLING_BLOCKED");
   private static final java.util.Set<String> CONFLICT_CODES =
-      java.util.Set.of("ADMISSION_POINTER_UNAVAILABLE", "CONNECT_SCOPE_MISMATCH");
+      java.util.Set.of(
+          "ADMISSION_POINTER_UNAVAILABLE", "CONNECT_SCOPE_MISMATCH", "RESPONSE_RECOVERY_EXPIRED");
+  private static final java.util.Set<String> UNAVAILABLE_CODES =
+      java.util.Set.of(
+          "AUTH_UNAVAILABLE",
+          "AUTH_ABUSE_CONTROL_UNAVAILABLE",
+          "ENTITLEMENT_UNAVAILABLE",
+          "CONNECT_REPLAY_PROTECTION_UNAVAILABLE");
 
   @ExceptionHandler(AuthenticationException.class)
   public ResponseEntity<ApiResponse<ErrorDetail>> handleAuthenticationException(
       AuthenticationException ex) {
     ErrorDetail detail = new ErrorDetail(ex.getCode(), ex.getMessage());
     HttpStatus status =
-        "AUTH_UNAVAILABLE".equals(ex.getCode()) || "ENTITLEMENT_UNAVAILABLE".equals(ex.getCode())
+        UNAVAILABLE_CODES.contains(ex.getCode())
             ? HttpStatus.SERVICE_UNAVAILABLE
             : FORBIDDEN_CODES.contains(ex.getCode())
                 ? HttpStatus.FORBIDDEN
                 : CONFLICT_CODES.contains(ex.getCode())
                     ? HttpStatus.CONFLICT
-                    : HttpStatus.UNAUTHORIZED;
+                    : "AUTH_RETRY_LATER".equals(ex.getCode())
+                        ? HttpStatus.TOO_MANY_REQUESTS
+                        : HttpStatus.UNAUTHORIZED;
     return new ResponseEntity<>(ApiResponse.error(detail), status);
   }
 }

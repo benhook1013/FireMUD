@@ -1,0 +1,104 @@
+syntax = "proto3";
+
+package game_session.v1;
+
+import "shared/v1/player_execution_context.proto";
+
+option java_package = "net.firedevops.firemud.gamesession.v1";
+option java_multiple_files = true;
+option java_outer_classname = "RegionCommandProto";
+
+// Game Session owns these messages. The IDs here are canonical non-nil UUIDs.
+// The count spans epochs. The fence is opaque and supports equality only.
+message CommandRegion {
+  string tenant_id = 1;
+  string game_instance_id = 2;
+  string region_id = 3;
+}
+
+message RegionOwner {
+  CommandRegion region = 1;
+  int64 region_epoch = 2;
+  string executor_fence = 3;
+  int64 owner_count = 4;
+}
+
+// Forwarded by the connection holder. Validate context against the binding and
+// owner. The connection sequence and actor order advance separately.
+// Command IDs are canonical UUIDv7. Binding generations are positive decimal strings.
+message ForwardedCommand {
+  RegionOwner expected_owner = 1;
+  shared.v1.PlayerExecutionContext player = 2;
+  string binding_generation = 3;
+  int64 front_end_generation = 4;
+  int64 session_sequence = 5;
+  string command_id = 6;
+  bytes normalized_request = 7;
+  // 32 raw SHA-256 bytes over the versioned normalized command.
+  bytes content_fingerprint = 8;
+  int64 path_number = 9;
+}
+
+// One outstanding group per connection generation. Commands have consecutive
+// sequences. On a skipped lock or a lost reply, keep this group intact.
+message ForwardedCommandGroup {
+  repeated ForwardedCommand commands = 1;
+}
+
+// Route notices to the original connection. Advance to max(current, broken + 1).
+message BrokenPathNotice {
+  CommandHolder holder = 1;
+  int64 broken_path = 2;
+}
+
+// Capture before asking the holder. Check again under the actor lock.
+message CommandHolder {
+  string session_id = 1;
+  string binding_generation = 2;
+  int64 front_end_generation = 3;
+}
+
+// Immutable correlation through pick, planning, and seal. A new pick cannot
+// use an answer from a different command revision, owner or tick.
+message CommandTurn {
+  RegionOwner owner = 1;
+  optional int64 tick_id = 2;
+}
+
+message PickedMove {
+  shared.v1.PlayerExecutionContext player = 1;
+  string command_id = 2;
+  int64 command_revision = 3;
+  // 32 raw SHA-256 bytes over the versioned normalized command.
+  bytes content_fingerprint = 4;
+  string binding_generation = 5;
+  int64 actor_order = 6;
+  string direction = 7;
+}
+
+// Game Session allocates both spans from one read. The participant must
+// prove its own work through last_work_tick, then attest the common floor.
+message LookFloor {
+  CommandRegion region = 1;
+  int64 region_epoch = 2;
+  int64 room_instance_id = 3;
+  optional int64 committed_tick = 4;
+}
+
+message LookWorkSpan {
+  optional int64 last_work_tick = 1;
+  optional int64 no_later_work_through_tick = 2;
+}
+
+message LookRead {
+  shared.v1.PlayerExecutionContext player = 1;
+  LookFloor floor = 2;
+  LookWorkSpan work = 3;
+}
+
+message LookProof {
+  LookFloor floor = 1;
+  optional int64 applied_work_tick = 2;
+  optional int64 served_through_tick = 3;
+  string component_version = 4;
+}

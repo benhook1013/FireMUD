@@ -227,6 +227,8 @@ dependencies {
     testImplementation(libs.grpc.inprocess)
     testImplementation(testFixtures(project(":common-platform-core")))
     testImplementation(testFixtures(project(":game-session-service")))
+    testImplementation(testFixtures(project(":common-test-support")))
+    testImplementation(libs.bouncycastle.pkix)
     testImplementation(project(":game-logic-service"))
 }
 
@@ -386,6 +388,10 @@ val gameSessionClassesProofJar by tasks.registering(Jar::class) {
         include("redis/lua/game-session-original-new-capacity-origin-custody.lua")
         include("redis/scripts/game-session-original-new-capacity-origin-custody.json")
         include("redis/scripts/game-session-original-new-origin-final-admission.json")
+        include("redis/lua/game-session-original-new-admitted-logout.lua")
+        include("redis/scripts/game-session-original-new-admitted-logout.json")
+        include("redis/lua/game-session-admitted-region-binding-retire.lua")
+        include("redis/scripts/game-session-admitted-region-binding-retire.json")
         include("redis/lua/game-session-region-transfer-receipt.lua")
         include("redis/scripts/game-session-region-transfer-receipt.json")
     }

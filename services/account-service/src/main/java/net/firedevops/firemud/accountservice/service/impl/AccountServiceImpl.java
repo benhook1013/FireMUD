@@ -83,6 +83,8 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRe
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
 import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.repository.AccountEmailLoginChallengeRepository;
+import net.firedevops.firemud.accountservice.repository.AccountFreshEnrollmentRepository;
+import net.firedevops.firemud.accountservice.repository.AccountFreshEnrollmentRequest;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionCurrentReceipt;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ReadFence;
@@ -117,6 +119,7 @@ import net.firedevops.firemud.accountservice.service.NotificationService;
 import net.firedevops.firemud.accountservice.service.exception.AccountAlreadyExistsException;
 import net.firedevops.firemud.accountservice.service.exception.AccountLifecycleException;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
+import net.firedevops.firemud.accountservice.service.session.AccountConnectTokenIssuanceOwner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCanonicalLoginOwner.CredentialVerification;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.common.LoggingUtil;
@@ -125,6 +128,7 @@ import net.firedevops.firemud.common.account.authority.PasswordResetAuthorityEve
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.RetainedTargetSelector;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.common.security.JwtAuthProperties;
 import net.firedevops.firemud.common.security.JwtClaims;
 import net.firedevops.firemud.common.security.JwtUtil;
@@ -138,6 +142,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -169,6 +174,7 @@ public class AccountServiceImpl implements AccountService {
   private volatile AccountCanonicalPublicRealmScopeOwner canonicalPublicRealmScopeOwner;
   private volatile CanonicalScopeConsumers canonicalScopeConsumers;
   private volatile AccountBootstrapRosterReadClient accountBootstrapRosterReadClient;
+  private volatile AccountConnectTokenIssuanceOwner connectTokenIssuanceOwner;
 
   private final AccountRepository accountRepository;
   private final AccountAuthorityGenerationRepository accountAuthorityGenerationRepository;
@@ -294,13 +300,69 @@ public class AccountServiceImpl implements AccountService {
       throw new AccountAlreadyExistsException(ex);
     }
     AccountDto accountDto = accountMapper.toDto(saved);
+    auditRegistration(accountDto.id());
+    return accountDto;
+  }
+
+  private void auditRegistration(String accountUuid) {
     accountAuditOutboxRepository.append(
         UUID.randomUUID(),
         "platform",
         null,
         "ACCOUNT_REGISTERED",
-        "{\"accountId\":\"" + accountDto.id() + "\"}");
-    return accountDto;
+        "{\"accountId\":\"" + accountUuid + "\"}");
+  }
+
+  /**
+   * {@link #createAccount} for a caller that owns an enrollment ID: the same verifier, uniqueness,
+   * unverified email and audit, plus the certified restriction results that every protected sign-in
+   * reads. A repeat must present the original details and returns the original account. The
+   * password is one of those details only until it is replaced: the original verifier is not kept,
+   * so a repeat after a password reset returns the original account without checking the password.
+   */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public UUID registerFreshEnrollment(
+      UUID enrollmentId,
+      CreateAccountRequest request,
+      AccountFreshEnrollmentRepository enrollments) {
+    Optional<UUID> original = enrollments.originalAccount(enrollmentId);
+    Optional<String> retained =
+        original.map(accountUuid ->
+            accountRepository
+                .findByAccountUuid(accountUuid)
+                .filter(account -> request.username().equals(account.getUsername()))
+                .filter(account ->
+                    EmailCanonicalization.normalize(request.email()).equals(account.getEmail()))
+                .map(Account::getPasswordHash)
+                .orElseThrow(AccountServiceImpl::registrationInputChanged));
+    var enrollment =
+        new AccountFreshEnrollmentRequest(
+            enrollmentId,
+            request.username(),
+            request.email(),
+            retained.orElseGet(() -> hashPassword(request.password())),
+            false,
+            AccountLoginAuthModes.DEFAULT_SERIALIZED);
+    if (original.isPresent()) {
+      if (!enrollments.isOriginalRequest(enrollment)) return original.get();
+      if (!verifyPassword(request.password(), retained.orElseThrow())) {
+        throw registrationInputChanged();
+      }
+    }
+    final UUID accountUuid;
+    try {
+      accountUuid = enrollments.enroll(enrollment).accountUuid();
+    } catch (IntegrityConstraintViolationException | DataIntegrityViolationException ex) {
+      throw new AccountAlreadyExistsException(ex);
+    }
+    if (original.isEmpty()) auditRegistration(accountUuid.toString());
+    return accountUuid;
+  }
+
+  private static AccountAuthorityOutboxRepository.IdempotencyConflictException
+      registrationInputChanged() {
+    return new AccountAuthorityOutboxRepository.IdempotencyConflictException(
+        "Registration input changed");
   }
 
   @Override
@@ -574,6 +636,7 @@ public class AccountServiceImpl implements AccountService {
     } catch (AuthenticationException failure) {
       throw failure;
     } catch (RuntimeException failure) {
+      logger.warn("Gameplay target read refused causes={}", FailureCauses.of(failure));
       throw new AuthenticationException(
           "ADMISSION_POINTER_UNAVAILABLE",
           "Gameplay target authority is unavailable; retry the same request",
@@ -808,6 +871,11 @@ public class AccountServiceImpl implements AccountService {
   /** Explicit non-admitting Entity projection; no default runtime client is registered here. */
   public void setAccountBootstrapRosterReadClient(AccountBootstrapRosterReadClient client) {
     accountBootstrapRosterReadClient = Objects.requireNonNull(client);
+  }
+
+  /** Installed only where browser connections are switched on; without it no token is issued. */
+  public void setConnectTokenIssuanceOwner(AccountConnectTokenIssuanceOwner owner) {
+    connectTokenIssuanceOwner = Objects.requireNonNull(owner);
   }
 
   private BootstrapCharacterAuthority prepareBootstrapCharacterAuthority(
@@ -1286,9 +1354,32 @@ public class AccountServiceImpl implements AccountService {
   public ConnectTokenResult issueConnectToken(String bootstrapToken, ConnectTokenRequest request) {
     CanonicalScopeConsumers consumers = requireCanonicalScopeConsumers();
     BootstrapContext bootstrapContext = requireBootstrapContext(bootstrapToken);
-    consumers.reader().read(bootstrapContext.accountUuid(), request.connectScopeId());
-    throw new AuthenticationException(
-        "AUTH_UNAVAILABLE", "Canonical gameplay connect-token authority is unavailable");
+    CanonicalJoinScopeV2 scope =
+        consumers.reader().read(bootstrapContext.accountUuid(), request.connectScopeId());
+    AccountConnectTokenIssuanceOwner issuer = connectTokenIssuanceOwner;
+    if (issuer == null) {
+      throw new AuthenticationException(
+          "AUTH_UNAVAILABLE", "Canonical gameplay connect-token authority is unavailable");
+    }
+    PublishedRealmEvidence published = readCanonicalScopePublishedTarget(consumers, scope);
+    if (published.isRunOwnedFixture()) {
+      throw new AuthenticationException(
+          "REALM_UNAVAILABLE", "Browser connections do not support this realm");
+    }
+    BootstrapCharacterAuthority prepared = prepareBootstrapCharacterAuthority(consumers, scope);
+    requireBootstrapCharacterAuthority(
+        consumers, scope, prepared, observeBootstrapCharacterSource(consumers, prepared));
+    requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+    ConnectTokenResult issued = issuer.issue(scope, request.requestId());
+    // A token whose realm, scope or sign-in ended while it was made is never handed over.
+    if (!published
+        .currentTarget()
+        .equals(readCanonicalScopePublishedTarget(consumers, scope).currentTarget())) {
+      throw new AuthenticationException("CONNECT_SCOPE_MISMATCH", STALE_CONNECT_SCOPE_MESSAGE);
+    }
+    requireCanonicalScopeFresh(consumers, scope);
+    requireSameBootstrapCaller(bootstrapContext, bootstrapToken);
+    return issued;
   }
 
   @Override
@@ -1676,6 +1767,16 @@ public class AccountServiceImpl implements AccountService {
     }
   }
 
+  /** The same locked, verified and active checks as a password LOGIN, without a password. */
+  @Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
+      noRollbackFor = AuthenticationException.class)
+  public void requireGameplayLoginEligible(Account lockedAccount) {
+    requireWritableGameplayCredentialTransaction();
+    requireAuthenticationPersistedIdentity(lockedAccount);
+    requireAuthenticationEligible(lockedAccount);
+  }
+
   /** Internal primary-credential hook for the unregistered canonical gameplay LOGIN owner. */
   @Transactional(
       propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
@@ -1798,12 +1899,15 @@ public class AccountServiceImpl implements AccountService {
 
   private PrimaryAuthentication authenticateAccountIdentity(
       String username, String password, boolean allowEmailLoginOtp) {
-    Optional<Account> accountOpt = findAccountForAuthentication(username);
-    Account account =
-        accountOpt.orElseThrow(() ->
-            new AuthenticationException(
-                AuthenticationErrorCodes.INVALID_CREDENTIALS, "Invalid credentials"));
-    return authenticateAccountIdentity(account, password, allowEmailLoginOtp);
+    var work = new GameplayCredentialVerificationWork(password);
+    try {
+      Account account =
+          findAccountForAuthentication(username).orElseThrow(this::invalidCredentials);
+      return authenticateAccountIdentity(account, password, allowEmailLoginOtp, work);
+    } finally {
+      // An unknown name costs exactly what a wrong password does.
+      work.complete();
+    }
   }
 
   private PrimaryAuthentication authenticateAccountIdentity(

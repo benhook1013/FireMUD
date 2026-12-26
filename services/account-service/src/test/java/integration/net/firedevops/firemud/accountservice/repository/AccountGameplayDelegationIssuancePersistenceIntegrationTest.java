@@ -85,6 +85,7 @@ import net.firedevops.firemud.accountservice.repository.AccountGameplayTokenIden
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.repository.AccountSecurityStateOperationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountSecurityStateOperationRepository.Capture;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider.AcknowledgementRequirements;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCanonicalLoginOwner;
@@ -469,6 +470,7 @@ class AccountGameplayDelegationIssuancePersistenceIntegrationTest {
             commitOwner,
             responseOwner,
             context.manager(),
+            AccountPlayerSignInLimits.concurrencyOnly(),
             Clock.systemUTC());
     AtomicInteger replayVerifierCalls = new AtomicInteger();
     var replayVerifier = verifierMustNotRun(replayVerifierCalls);
@@ -1754,6 +1756,7 @@ class AccountGameplayDelegationIssuancePersistenceIntegrationTest {
             service,
             responseOwner,
             context.manager(),
+            AccountPlayerSignInLimits.concurrencyOnly(),
             Clock.systemUTC());
     return new CommitHarness(
         context,

@@ -55,6 +55,10 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
     prefix = "firemud.canonical-gameplay-roster-owner-read",
     name = "enabled",
     havingValue = "true")
+@ConditionalOnProperty(
+    name = "firemud.first-walk.enabled",
+    havingValue = "false",
+    matchIfMissing = true)
 public final class CanonicalGameplayRosterClient
     extends AbstractReloadingBlockingGrpcClient<
         CanonicalGameplayRosterServiceGrpc.CanonicalGameplayRosterServiceBlockingStub> {
@@ -88,7 +92,7 @@ public final class CanonicalGameplayRosterClient
   }
 
   @PostConstruct
-  void init() throws SSLException, IOException {
+  public void init() throws SSLException, IOException {
     initReloadingClient();
   }
 

@@ -11,6 +11,7 @@ import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthori
 import net.firedevops.firemud.accountservice.authordraft.AccountDraftSourceCompositionService;
 import net.firedevops.firemud.accountservice.authordraft.AccountDraftTerminalReconciliationService;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
+import net.firedevops.firemud.accountservice.client.CanonicalGameplayAdmissionDecisionReadClient;
 import net.firedevops.firemud.accountservice.client.GameDesignOriginalTenantCreationOutcomeClient;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
@@ -25,6 +26,7 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.FileBackedGrpcMtlsPolicy;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
+import net.firedevops.firemud.common.security.OrdinaryDevPrivateListener;
 import org.jooq.DSLContext;
 import org.springframework.transaction.PlatformTransactionManager;
 
@@ -70,7 +72,7 @@ final class AccountDevHumanIssuerManualFactory {
     }
     var authority = new AccountControlUiAuthority(sources, accounts, upstream, restrictions, dsl);
     var actors =
-        new AccountControlUiActorService(
+        AccountControlUiActorService.beforeSignerPublication(
             operations, authority, signers, registry, jwks, fences, transactions, clock);
     var issuer =
         new AccountControlUiIssuanceService(
@@ -91,7 +93,16 @@ final class AccountDevHumanIssuerManualFactory {
     issuer.requireDevOperatorComposition();
     var reauthentication =
         new AccountRecentReauthenticationService(
-            primary, accounts, generations, evidence, policy, transactions, clock, cryptography);
+            primary,
+            accounts,
+            generations,
+            evidence,
+            policy,
+            transactions,
+            clock,
+            cryptography,
+            abuse,
+            custody);
     return new Owners(actors, issuer, reauthentication);
   }
 
@@ -117,7 +128,8 @@ final class AccountDevHumanIssuerManualFactory {
 
   /**
    * Actual human authoring phases; explicit unstarted listener and file-backed owner channels. The
-   * supplied reconciliation service owns the Game Design and World terminal readbacks.
+   * supplied reconciliation service owns the Game Design and World terminal readbacks. The
+   * first-character methods register only when the caller supplies the published-realm source.
    */
   static HumanListener openUnstarted(
       boolean enabled,
@@ -126,6 +138,7 @@ final class AccountDevHumanIssuerManualFactory {
       KeyManagerFactory keys,
       TrustManagerFactory dedicatedOperatorOnlyTrust,
       Owners owners,
+      AccountDevHumanRegistrationOwner registrations,
       AccountDevCreatorTermsInstallation creatorTerms,
       AccountTenantCreationCoordinator tenants,
       AccountDevNonpaidCompletionPolicy policy,
@@ -139,16 +152,14 @@ final class AccountDevHumanIssuerManualFactory {
       String initialDraftEndpoint,
       String deliveryEndpoint,
       String reviewedDraftEndpoint,
-      AccountDraftTerminalReconciliationService reconciliation)
+      AccountDraftTerminalReconciliationService reconciliation,
+      CanonicalGameplayAdmissionDecisionReadClient assignmentSource)
       throws SSLException {
     OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
         enabled, namespace, privateAddress);
-    OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
-        enabled, namespace, initialDraftEndpoint);
-    OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
-        enabled, namespace, deliveryEndpoint);
-    OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
-        enabled, namespace, reviewedDraftEndpoint);
+    OrdinaryDevPrivateListener.requireOwnerEndpoint("game-design-service", initialDraftEndpoint);
+    OrdinaryDevPrivateListener.requireOwnerEndpoint("game-design-service", deliveryEndpoint);
+    OrdinaryDevPrivateListener.requireOwnerEndpoint("game-design-service", reviewedDraftEndpoint);
     Objects.requireNonNull(reconciliation);
     AccountHostedTermsService terms = Objects.requireNonNull(creatorTerms).hostedTerms();
     var mtls =
@@ -191,7 +202,17 @@ final class AccountDevHumanIssuerManualFactory {
               transactions);
       var runner =
           new AccountDevHumanAuthoringPhaseRunner(
-              enabled, namespace, owners.issuer(), owners.reauthentication(), creatorTerms, driver);
+              enabled,
+              namespace,
+              owners.issuer(),
+              owners.reauthentication(),
+              creatorTerms,
+              driver,
+              assignmentSource == null
+                  ? null
+                  : new AccountDevFirstWalkAssignmentOwner(
+                      enabled, namespace, operator, terms, assignmentSource),
+              registrations);
       var server =
           AccountDevHumanOperatorRpcRegistration.createUnstarted(
               enabled, namespace, privateAddress, keys, dedicatedOperatorOnlyTrust, runner);

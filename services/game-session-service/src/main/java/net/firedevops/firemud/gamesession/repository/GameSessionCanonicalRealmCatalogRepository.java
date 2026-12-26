@@ -20,6 +20,7 @@ import net.firedevops.firemud.common.gamedesign.RealmPolicyPublishedEvidenceCode
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.publication.GameDesignPublicationOperationBinding;
 import net.firedevops.firemud.common.publication.RealmEntryPolicy;
+import net.firedevops.firemud.common.publication.RecentlyDecoded;
 import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
@@ -50,6 +51,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  * establish World lifecycle, membership, entitlement, or creator authorization.
  */
 public class GameSessionCanonicalRealmCatalogRepository {
+  private static final RecentlyDecoded<RecentlyDecoded.Bytes, String> RECENT_REQUEST_DIGESTS =
+      RecentlyDecoded.ofBytes();
   private static final int SCHEMA_VERSION = 1;
   private static final long INITIAL_CATALOG_REVISION = 1L;
   private static final UUID NIL_UUID = new UUID(0L, 0L);
@@ -1591,11 +1594,19 @@ public class GameSessionCanonicalRealmCatalogRepository {
     }
   }
 
+  /** Every catalog read proves this digest, and the policy of a small world is megabytes. */
   private static String completeCatalogRequestDigest(String requestDigest, byte[] policyBytes) {
-    return digest(
-        "game-session-complete-catalog-request/v1",
-        requestDigest,
-        HexFormat.of().formatHex(policyBytes));
+    byte[] request = strictUtf8(requestDigest + "\n");
+    byte[] input = Arrays.copyOf(request, request.length + policyBytes.length);
+    System.arraycopy(policyBytes, 0, input, request.length, policyBytes.length);
+    return RecentlyDecoded.bytes(
+        RECENT_REQUEST_DIGESTS,
+        input,
+        () ->
+            digest(
+                "game-session-complete-catalog-request/v1",
+                requestDigest,
+                HexFormat.of().formatHex(policyBytes)));
   }
 
   private final String workloadNamespace;

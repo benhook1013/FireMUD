@@ -17,6 +17,7 @@ import net.firedevops.firemud.gamedesign.draft.GameDesignReviewedBaseEvidence;
 import net.firedevops.firemud.gamedesign.draft.GameDesignReviewedBaseRepository;
 import net.firedevops.firemud.gamedesign.draft.GameDesignWorldSourceCommitService;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
+import net.firedevops.firemud.gamedesign.publication.TemplateReferenceRepository;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -34,6 +35,7 @@ final class DevReviewedDraftService {
   private final GameDesignReviewedBaseRepository reviewedBases;
   private final DraftCommitCoordinatorRepository coordinator;
   private final GameDesignWorldSourceCommitService commits;
+  private final TemplateReferenceRepository templateReferences;
   private final OrdinaryDevOneShotPublication publication;
   private final TransactionTemplate write;
 
@@ -46,6 +48,7 @@ final class DevReviewedDraftService {
       GameDesignReviewedBaseRepository reviewedBases,
       DraftCommitCoordinatorRepository coordinator,
       GameDesignWorldSourceCommitService commits,
+      TemplateReferenceRepository templateReferences,
       OrdinaryDevOneShotPublication publication,
       PlatformTransactionManager transactions) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) {
@@ -57,6 +60,7 @@ final class DevReviewedDraftService {
     this.reviewedBases = Objects.requireNonNull(reviewedBases);
     this.coordinator = Objects.requireNonNull(coordinator);
     this.commits = Objects.requireNonNull(commits);
+    this.templateReferences = Objects.requireNonNull(templateReferences);
     this.publication = Objects.requireNonNull(publication);
     write = new TransactionTemplate(Objects.requireNonNull(transactions));
     write.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -103,6 +107,11 @@ final class DevReviewedDraftService {
         .isEmpty()) {
       throw new IllegalStateException("Committed reviewed Draft unavailable");
     }
+    // The commit is this new tenant's complete template inventory, and launch reads only an
+    // enforced one. Repeating a publish leaves an enforced tenant as it is.
+    write.executeWithoutResult(ignored ->
+        templateReferences.validateAndEnforce(
+            request.committed().initial().target().canonicalTenantId()));
     publication.publish(request, creatorCredential);
   }
 

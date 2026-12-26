@@ -1,0 +1,280 @@
+package net.firedevops.firemud.common.config;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import io.lettuce.core.SslVerifyMode;
+import io.lettuce.core.metrics.MicrometerCommandLatencyRecorder;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.util.Map;
+import net.firedevops.firemud.common.redis.CacheRedis;
+import net.firedevops.firemud.common.redis.CoordinationRedis;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.beans.factory.NoSuchBeanDefinitionException;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.health.contributor.HealthIndicator;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
+import org.springframework.core.env.SystemEnvironmentPropertySource;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.mock.env.MockEnvironment;
+
+@ExtendWith(OutputCaptureExtension.class)
+class RedisRoleAutoConfigurationTest {
+  private static final String BOOT_REDIS =
+      "org.springframework.boot.data.redis.autoconfigure.DataRedisAutoConfiguration";
+
+  private final ApplicationContextRunner service =
+      new ApplicationContextRunner()
+          .withConfiguration(AutoConfigurations.of(RedisRoleAutoConfiguration.class))
+          .withBean(MeterRegistry.class, SimpleMeterRegistry::new);
+
+  private final ApplicationContextRunner bothRoles =
+      service
+          .withUserConfiguration(BothRoles.class)
+          .withPropertyValues(
+              "firemud.redis.coord.host=coord.invalid", "firemud.redis.cache.host=cache.invalid");
+
+  @Test
+  void eachRoleGetsItsOwnClientEndpointAndCredentials() {
+    bothRoles
+        .withPropertyValues(
+            "firemud.redis.coord.port=6380",
+            "firemud.redis.coord.username=coord-user",
+            "firemud.redis.coord.password=coord-password",
+            "firemud.redis.coord.use-ssl=true",
+            "firemud.redis.cache.database=3")
+        .run(context -> {
+          var clients = context.getBean(RoleClients.class);
+          var coordination = (LettuceConnectionFactory) clients.coordination();
+          var cache = (LettuceConnectionFactory) clients.cache();
+
+          assertThat(coordination.getStandaloneConfiguration())
+              .returns("coord.invalid", server -> server.getHostName())
+              .returns(6380, server -> server.getPort())
+              .returns("coord-user", server -> server.getUsername());
+          assertThat(coordination.getStandaloneConfiguration().getPassword().get())
+              .isEqualTo("coord-password".toCharArray());
+          assertThat(coordination.getClientConfiguration().isUseSsl()).isTrue();
+          assertThat(coordination.getClientConfiguration().getVerifyMode())
+              .isEqualTo(SslVerifyMode.FULL);
+          assertThat(
+                  coordination
+                      .getClientConfiguration()
+                      .getClientResources()
+                      .orElseThrow()
+                      .commandLatencyRecorder())
+              .isInstanceOf(MicrometerCommandLatencyRecorder.class);
+
+          assertThat(cache.getStandaloneConfiguration())
+              .returns("cache.invalid", server -> server.getHostName())
+              .returns(6379, server -> server.getPort())
+              .returns(3, server -> server.getDatabase())
+              .returns(null, server -> server.getUsername());
+          assertThat(cache.getStandaloneConfiguration().getPassword().isPresent()).isFalse();
+          assertThat(cache.getClientConfiguration().isUseSsl()).isFalse();
+
+          assertThat(clients.coordinationObjects().getConnectionFactory()).isSameAs(coordination);
+          assertThat(clients.coordinationStrings().getConnectionFactory()).isSameAs(coordination);
+          assertThat(clients.cacheObjects().getConnectionFactory()).isSameAs(cache);
+          assertThat(clients.cacheStrings().getConnectionFactory()).isSameAs(cache);
+        });
+  }
+
+  @Test
+  void aUrlReplacesTheOtherEndpointSettings() {
+    bothRoles
+        .withPropertyValues(
+            "firemud.redis.coord.url=rediss://url-user:url-password@url.invalid:6390/2")
+        .run(context -> {
+          var coordination =
+              (LettuceConnectionFactory) context.getBean(RoleClients.class).coordination();
+          assertThat(coordination.getStandaloneConfiguration())
+              .returns("url.invalid", server -> server.getHostName())
+              .returns(6390, server -> server.getPort())
+              .returns(2, server -> server.getDatabase())
+              .returns("url-user", server -> server.getUsername());
+          assertThat(coordination.getStandaloneConfiguration().getPassword().get())
+              .isEqualTo("url-password".toCharArray());
+          assertThat(coordination.getClientConfiguration().isUseSsl()).isTrue();
+          assertThat(coordination.getClientConfiguration().getVerifyMode())
+              .isEqualTo(SslVerifyMode.FULL);
+        });
+  }
+
+  @Test
+  void eachRoleHasItsOwnGaugeAndHealthCheck() {
+    bothRoles.run(context -> {
+      assertThat(context.getBeansOfType(HealthIndicator.class))
+          .containsOnlyKeys("coordinationRedisHealthIndicator", "cacheRedisHealthIndicator");
+      var registry = context.getBean(MeterRegistry.class);
+      assertThat(registry.get("redis.up").tag("redis_role", "coordination").gauge()).isNotNull();
+      assertThat(registry.get("redis.up").tag("redis_role", "cache").gauge()).isNotNull();
+    });
+  }
+
+  @Test
+  void aServiceGetsOnlyTheRolesItImports() {
+    service
+        .withUserConfiguration(CacheRedisConfiguration.class)
+        .withPropertyValues("firemud.redis.cache.host=cache.invalid")
+        .run(context ->
+            assertThat(context.getBeansOfType(RedisConnectionFactory.class))
+                .containsOnlyKeys("cacheRedisConnectionFactory"));
+    service.run(context ->
+        assertThat(context).hasNotFailed().doesNotHaveBean(RedisConnectionFactory.class));
+  }
+
+  @Test
+  void anInjectionPointThatNamesNoRoleStopsStartup() {
+    service
+        .withUserConfiguration(CacheRedisConfiguration.class, NamesNoRole.class)
+        .withPropertyValues("firemud.redis.cache.host=cache.invalid")
+        .run(context ->
+            assertThat(context)
+                .getFailure()
+                .hasRootCauseInstanceOf(NoSuchBeanDefinitionException.class));
+  }
+
+  @Test
+  void anImportedRoleNeedsAnEndpoint() {
+    service
+        .withUserConfiguration(CoordinationRedisConfiguration.class)
+        .run(context ->
+            assertThat(context)
+                .getFailure()
+                .rootCause()
+                .hasMessageContaining("FIREMUD_REDIS_COORD_HOST"));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "firemud.redis.coord.host=redis, firemud.redis.cache.host=redis",
+    "firemud.redis.coord.host=redis.internal, firemud.redis.cache.host=REDIS.internal.",
+    "firemud.redis.coord.host=127.0.0.1, firemud.redis.cache.host=localhost",
+    "firemud.redis.coord.host=redis, firemud.redis.cache.url=redis://user:secret@redis:6379/5"
+  })
+  void oneEndpointForBothRolesStopsStartupEvenWhenTheServiceUsesNeither(
+      String coordination, String cache) {
+    service
+        .withPropertyValues(
+            coordination, cache, "firemud.redis.coord.database=1", "firemud.redis.cache.database=2")
+        .run(context ->
+            assertThat(context)
+                .getFailure()
+                .rootCause()
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("are the same endpoint")
+                .hasMessageNotContaining("secret"));
+  }
+
+  @Test
+  void twoPortsOnOneHostAreSeparateProcesses() {
+    service
+        .withPropertyValues(
+            "firemud.redis.coord.host=localhost",
+            "firemud.redis.cache.host=localhost",
+            "firemud.redis.cache.port=6380")
+        .run(context -> assertThat(context).hasNotFailed());
+  }
+
+  @Test
+  void aLabelledTestEnvironmentMayShareOneEndpointAndSaysSo(CapturedOutput output) {
+    service
+        .withUserConfiguration(BothRoles.class)
+        .withPropertyValues(
+            "firemud.redis.coord.host=localhost",
+            "firemud.redis.cache.host=localhost",
+            "firemud.redis.ephemeral-test-shared-endpoint=true")
+        .run(context -> {
+          assertThat(context).hasNotFailed();
+          assertThat(output)
+              .contains("Redis share localhost:6379")
+              .contains("proves nothing about Redis role isolation");
+        });
+  }
+
+  @Test
+  void bootsOwnRedisClientStaysOutUnlessTheApplicationConfiguresIt() {
+    var candidates = new String[] {BOOT_REDIS, null, "org.example.OtherAutoConfiguration"};
+    var filter = new BootRedisAutoConfigurationFilter();
+
+    filter.setEnvironment(new MockEnvironment());
+    assertThat(filter.match(candidates, null)).containsExactly(false, true, true);
+
+    filter.setEnvironment(new MockEnvironment().withProperty("spring.data.redis.host", "cache"));
+    assertThat(filter.match(candidates, null)).containsExactly(true, true, true);
+  }
+
+  @Test
+  void environmentVariablesReachTheirRole() {
+    var environment =
+        Map.<String, Object>of(
+            "FIREMUD_REDIS_COORD_HOST", "coord.invalid",
+            "FIREMUD_REDIS_COORD_USE_SSL", "true",
+            "FIREMUD_REDIS_CACHE_HOST", "cache.invalid",
+            "FIREMUD_REDIS_CACHE_VERIFY_PEER", "false");
+    service
+        .withInitializer(context ->
+            context
+                .getEnvironment()
+                .getPropertySources()
+                .addFirst(
+                    new SystemEnvironmentPropertySource("test-systemEnvironment", environment)))
+        .run(context -> {
+          var properties = context.getBean(RedisProperties.class);
+          assertThat(properties.getCoord().getHost()).isEqualTo("coord.invalid");
+          assertThat(properties.getCoord().isUseSsl()).isTrue();
+          assertThat(properties.getCache().getHost()).isEqualTo("cache.invalid");
+          assertThat(properties.getCache().isUseSsl()).isFalse();
+          assertThat(properties.getCache().isVerifyPeer()).isFalse();
+        });
+  }
+
+  record RoleClients(
+      RedisConnectionFactory coordination,
+      RedisTemplate<String, Object> coordinationObjects,
+      StringRedisTemplate coordinationStrings,
+      RedisConnectionFactory cache,
+      RedisTemplate<String, Object> cacheObjects,
+      StringRedisTemplate cacheStrings) {}
+
+  @Configuration(proxyBeanMethods = false)
+  @Import({CoordinationRedisConfiguration.class, CacheRedisConfiguration.class})
+  static class BothRoles {
+    @Bean
+    RoleClients roleClients(
+        @CoordinationRedis RedisConnectionFactory coordination,
+        @CoordinationRedis RedisTemplate<String, Object> coordinationObjects,
+        @CoordinationRedis StringRedisTemplate coordinationStrings,
+        @CacheRedis RedisConnectionFactory cache,
+        @CacheRedis RedisTemplate<String, Object> cacheObjects,
+        @CacheRedis StringRedisTemplate cacheStrings) {
+      return new RoleClients(
+          coordination,
+          coordinationObjects,
+          coordinationStrings,
+          cache,
+          cacheObjects,
+          cacheStrings);
+    }
+  }
+
+  @Configuration(proxyBeanMethods = false)
+  static class NamesNoRole {
+    @Bean
+    String ambient(StringRedisTemplate redisTemplate) {
+      return redisTemplate.toString();
+    }
+  }
+}

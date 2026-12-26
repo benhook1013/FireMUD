@@ -70,6 +70,8 @@ Coordination Redis (ticks, locks, timers, sessions):
 | `FIREMUD_REDIS_COORD_HOST` | Coordination Redis host |
 | `FIREMUD_REDIS_COORD_PORT` | Coordination Redis port |
 | `FIREMUD_REDIS_COORD_URL` | Coordination Redis URL (for example `redis://redis-coord:6379`) |
+| `FIREMUD_REDIS_COORD_USERNAME` / `FIREMUD_REDIS_COORD_PASSWORD` | Coordination Redis login, when the server requires one |
+| `FIREMUD_REDIS_COORD_USE_SSL` / `FIREMUD_REDIS_COORD_START_TLS` / `FIREMUD_REDIS_COORD_VERIFY_PEER` | Coordination Redis TLS settings |
 | `FIREMUD_GATEWAY_REPLAY_DOMAIN` | Target non-secret Gateway replay-domain pin; the only accepted value is `gateway-connect-token-replay-v1`, rendered in target keys as the fixed `{gateway-connect-token-replay-v1}` hash tag. |
 
 Cache/Rate‑Limit Redis (gateway rate limiting, caches):
@@ -79,6 +81,8 @@ Cache/Rate‑Limit Redis (gateway rate limiting, caches):
 | `FIREMUD_REDIS_CACHE_HOST` | Cache/Rate‑Limit Redis host |
 | `FIREMUD_REDIS_CACHE_PORT` | Cache/Rate‑Limit Redis port |
 | `FIREMUD_REDIS_CACHE_URL` | Cache/Rate‑Limit Redis URL (for example `redis://redis-cache:6379`) |
+| `FIREMUD_REDIS_CACHE_USERNAME` / `FIREMUD_REDIS_CACHE_PASSWORD` | Cache/Rate‑Limit Redis login, when the server requires one |
+| `FIREMUD_REDIS_CACHE_USE_SSL` / `FIREMUD_REDIS_CACHE_START_TLS` / `FIREMUD_REDIS_CACHE_VERIFY_PEER` | Cache/Rate‑Limit Redis TLS settings |
 
 Precedence rule:
 
@@ -92,7 +96,8 @@ Precedence and safety rules:
 - Services **fail fast at startup** if:
   - They require Coordination Redis but lack either `FIREMUD_REDIS_COORD_URL` or `FIREMUD_REDIS_COORD_HOST` / `FIREMUD_REDIS_COORD_PORT`, or
   - They require Cache/Rate‑Limit Redis but lack either `FIREMUD_REDIS_CACHE_URL` or `FIREMUD_REDIS_CACHE_HOST` / `FIREMUD_REDIS_CACHE_PORT`.
-- It is **not supported** to point Coordination and Cache/Rate‑Limit roles at the same resolved endpoint in any **non-ephemeral or player-facing** environment, including local development, staging, production, and hosted `pr-preview`. This prohibition applies regardless of whether configuration uses `*_URL` or `*_HOST`/`*_PORT`. Coordination and cache/rate‑limit roles run on separate Redis deployments (for example, two containers on the same developer machine).
+- It is **not supported** to point Coordination and Cache/Rate‑Limit roles at the same resolved endpoint in any **non-ephemeral or player-facing** environment, including local development, staging, production, and hosted `pr-preview`. This prohibition applies regardless of whether configuration uses `*_URL` or `*_HOST`/`*_PORT`. Coordination and cache/rate‑limit roles run on separate Redis deployments (for example, two containers on the same developer machine). The [role clients](../system-architecture-redis-usage-and-profiles.md#redis-role-clients) enforce this.
+- `FIREMUD_REDIS_EPHEMERAL_TEST_SHARED_ENDPOINT=true` labels a one-shot ephemeral test/CI stack that runs one Redis server for both roles. Never set it anywhere else.
 
 Player-facing and production-like environments (`hobby-self-hosted`, staging, production, hosted `pr-preview`, and any environment whose results claim coordination-isolation, replay, or SLO evidence) **must** configure Coordination Redis and Cache/Rate‑Limit Redis as **distinct Redis processes and endpoints**. Reusing the same host/port for both is considered non‑compliant with the Redis architecture because it reintroduces eviction and latency coupling between coordination keys and cache/rate-limit traffic. Any ad-hoc “single Redis for all roles” topology is treated as an unsupported experiment and must not be used for shared or player-facing environments or for any cluster that runs coordination reset tooling.
 
@@ -182,6 +187,7 @@ Target state delivers the public JWKS to Account and every JWT validator through
 | -------- | ------- | ------- |
 | `FIREMUD_AUTH_JWT_SECRET` | Inline JWT signing key material for local/dev and ephemeral stacks only (legacy compatibility mode) | *(none)* |
 | `FIREMUD_AUTH_JWT_SECRET_PATH` | Current legacy shared-HMAC Secret/path mode and interim Account-only mounted asymmetric fallback bundle; private-file validation applies only in the interim mode, and target non-exportable signer mode leaves it unset. Current code still treats this as one HMAC secret. | *(none)* |
+| `FIREMUD_AUTH_JWT_PROCESS_LOCAL` | `true` gives the legacy HMAC mode a random key that exists only in this process, for a service that needs no token from or for another one (the ordinary first walk). Startup refuses it together with `FIREMUD_AUTH_JWT_SECRET` or `FIREMUD_AUTH_JWT_SECRET_PATH`. | `false` |
 | `FIREMUD_AUTH_JWKS_PATH` | Required filesystem path for Account Service and each JWT validator to consume the published public `jwks.json`; in player-facing environments it must point into that workload's read-only public `jwt-jwks` mount. It is a public-key delivery selector, not a publication or private-signing path. | *(required for Account/validators; explicit local/test classpath fixture only outside player-facing modes)* |
 | `FIREMUD_AUTH_JWT_EXPIRATION_MS` | Lifetime of newly issued `control-ui` and receiver-specific private player-delegation JWTs (target profile scope) | `3600000` |
 | `FIREMUD_ACCOUNT_TOKENS_SESSION_EXPIRATION_MS` | Current legacy Account authentication-session record TTL for `session:auth:account:*` and `session:auth:tenant:*`; it is not target gameplay-continuity retention or issued-token-registry retention. | `3600000` |

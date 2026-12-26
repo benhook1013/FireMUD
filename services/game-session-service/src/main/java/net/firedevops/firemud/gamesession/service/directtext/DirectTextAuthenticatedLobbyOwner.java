@@ -68,6 +68,7 @@ public final class DirectTextAuthenticatedLobbyOwner {
               selections
                   .resolve(menu, selector)
                   .orElseThrow(DirectTextAuthenticatedLobbyOwner::unavailable);
+          if (!custody.permits(target)) throw new TargetNotPermittedException();
           var accountTarget = DirectTextAuthenticatedLobbyScope.targetFor(target);
           UUID scopeRecordId = distinctId(original, verified, transport, null);
           UUID scopeRequestId = distinctId(original, verified, transport, scopeRecordId);
@@ -104,15 +105,18 @@ public final class DirectTextAuthenticatedLobbyOwner {
   }
 
   /**
-   * Explicit JOIN of the retained CURRENT scope only. Concurrent or interrupted continuations use
-   * the same committed request. Only the single dispatch-claim winner calls Account; neither this
-   * owner nor a replacement owner re-arms a dispatch-possible original. AccountClient's bounded
-   * same-invocation retry uses the identical frozen request, not another logical attempt.
+   * Explicit JOIN of the retained CURRENT scope only, and only if that is still the scope the
+   * player selected: a REALMS whose answer was lost may have retained another one. Concurrent or
+   * interrupted continuations use the same committed request. Only the single dispatch-claim winner
+   * calls Account; neither this owner nor a replacement owner re-arms a dispatch-possible original.
+   * AccountClient's bounded same-invocation retry uses the identical frozen request, not another
+   * logical attempt.
    */
   public Observation join(
       InitialGameplayLoginAttemptCoordinates original,
       CanonicalGameplayLoginResult verified,
-      DirectTextAuthenticatedLobbyCustody custody) {
+      DirectTextAuthenticatedLobbyCustody custody,
+      UUID selectedScopeRecordId) {
     requireNoTransaction();
     var frozen =
         current(
@@ -120,8 +124,11 @@ public final class DirectTextAuthenticatedLobbyOwner {
             verified,
             custody,
             transport ->
-                transaction.execute(
-                    status -> repository.freezeCurrentJoin(original, verified, transport, clock)));
+                transaction.execute(status -> {
+                  var join = repository.freezeCurrentJoin(original, verified, transport, clock);
+                  if (!join.scope().recordId().equals(selectedScopeRecordId)) throw unavailable();
+                  return join;
+                }));
     var committed = repository.readCommittedJoin(Objects.requireNonNull(frozen));
     boolean claimed =
         current(
@@ -316,6 +323,13 @@ public final class DirectTextAuthenticatedLobbyOwner {
   private static IllegalStateException unavailable() {
     return new IllegalStateException(
         "Current authenticated direct-text lobby custody is unavailable");
+  }
+
+  /** The resolved realm is not one this connection may select. Nothing was issued or retained. */
+  public static final class TargetNotPermittedException extends RuntimeException {
+    public TargetNotPermittedException() {
+      super("This connection may not select that realm");
+    }
   }
 
   public enum Status {

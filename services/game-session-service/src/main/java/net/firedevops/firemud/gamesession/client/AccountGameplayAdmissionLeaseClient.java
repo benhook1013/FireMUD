@@ -11,6 +11,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.account.v1.AccountGameplayAdmissionLeaseServiceGrpc;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionExpirySettlementGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.AcquireRequest;
@@ -21,6 +22,7 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalLeaseRequest;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredentialRequest;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewLineage;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionNeverAdmittedGrpcCodec;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamesession.CanonicalGameplayAdmissionDecisionReadGrpcCodec.Candidate;
@@ -39,6 +41,8 @@ public final class AccountGameplayAdmissionLeaseClient
     extends AbstractReloadingBlockingGrpcClient<
         AccountGameplayAdmissionLeaseServiceGrpc.AccountGameplayAdmissionLeaseServiceBlockingStub> {
   private static final long CALL_DEADLINE_SECONDS = 5L;
+  // Every live gameplay use waits on this read, so it is shorter than the admission calls.
+  private static final long LINEAGE_DEADLINE_SECONDS = 2L;
 
   private final String workloadNamespace;
 
@@ -204,6 +208,32 @@ public final class AccountGameplayAdmissionLeaseClient
     }
   }
 
+  /**
+   * Has Account settle this exact expired attempt. Only this workload's identity authorizes it. A
+   * return means Account durably excludes the attempt; any failure leaves the outcome unknown and
+   * the same settlement is asked again.
+   */
+  public void settleExpired(
+      AccountGameplayAdmissionLeaseEvidence originalLease, UUID transitionId, UUID settlementId) {
+    requireNoAmbientSql("Expired admission settlement requires no ambient SQL");
+    requireLeaseCorrelation(originalLease);
+    var settlement =
+        new AccountGameplayAdmissionExpirySettlementGrpcCodec.Settlement(
+            originalLease, transitionId, settlementId);
+    var wireRequest = AccountGameplayAdmissionExpirySettlementGrpcCodec.toRequest(settlement);
+    try {
+      AccountGameplayAdmissionExpirySettlementGrpcCodec.requireResponse(
+          settlement,
+          requireInitializedStub("Account lease service is not initialized")
+              .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+              .settleExpiredGameplayAdmissionLease(wireRequest));
+    } catch (StatusRuntimeException failure) {
+      throw statusFailure("Account expired admission settlement failed", failure);
+    } catch (IllegalArgumentException malformed) {
+      throw invalidEvidence("Account returned invalid settlement evidence", malformed);
+    }
+  }
+
   /** Aborts the exact lease; a null decision UUID retains the protocol's UNKNOWN meaning. */
   public OperationEvidence abort(
       String presentedInitialGsACompactJwt,
@@ -329,6 +359,27 @@ public final class AccountGameplayAdmissionLeaseClient
     } catch (IllegalArgumentException malformed) {
       throw invalidEvidence(
           "Account returned invalid original-new admission confirmation", malformed);
+    }
+  }
+
+  /**
+   * Requires Account to report this exact confirmed lineage ACTIVE now. A revoked, superseded,
+   * expired, unknown or unreadable lineage throws; callers must refuse the live effect.
+   */
+  public void requireActiveOriginalNewLineage(OriginalNewLineage lineage) {
+    requireNoAmbientSql("Original-new lineage read requires no ambient SQL");
+    var wireRequest =
+        AccountGameplayAdmissionLeaseGrpcCodec.toReadActiveOriginalNewLineageRequest(lineage);
+    try {
+      AccountGameplayAdmissionLeaseGrpcCodec.requireActiveOriginalNewLineageResponse(
+          lineage,
+          requireInitializedStub("Account lease service is not initialized")
+              .withDeadlineAfter(LINEAGE_DEADLINE_SECONDS, TimeUnit.SECONDS)
+              .readActiveOriginalNewGameplayLineage(wireRequest));
+    } catch (StatusRuntimeException failure) {
+      throw statusFailure("Account original-new lineage is not active", failure);
+    } catch (IllegalArgumentException malformed) {
+      throw invalidEvidence("Account returned invalid original-new lineage evidence", malformed);
     }
   }
 

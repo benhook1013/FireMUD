@@ -4,7 +4,9 @@ import java.time.Clock;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository;
 import net.firedevops.firemud.accountservice.repository.AccountInitialGameplayLoginDisposalRepository;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
+import net.firedevops.firemud.accountservice.service.session.AccountConnectTokenLoginVerifier;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAuthenticateReceiver;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCanonicalLoginOwner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationIssuanceCommitService;
@@ -38,7 +40,9 @@ public class CanonicalGameplayRuntimeConfiguration {
       AccountGameplayDelegationResponseRecoveryOwner recovery,
       AccountGameplayDelegationTokenRegistry registry,
       AccountServiceImpl primary,
+      AccountPlayerSignInLimits signInLimits,
       ObjectProvider<AccountInstalledFixtureScope> installedFixture,
+      ObjectProvider<AccountConnectTokenLoginVerifier> connectLogins,
       DSLContext dsl,
       @Qualifier("transactionManager") PlatformTransactionManager transactions,
       @Value("${firemud.account.gameplay-login.request-digest-keyring-path:}") String digestKeyring,
@@ -49,7 +53,7 @@ public class CanonicalGameplayRuntimeConfiguration {
             AccountGameplayLoginProtectedSourcesConfiguration.requiredMount(digestKeyring), clock);
     var owner =
         new AccountGameplayCanonicalLoginOwner(
-            accounts, issuance, digestKeys, commits, recovery, transactions, clock);
+            accounts, issuance, digestKeys, commits, recovery, transactions, signInLimits, clock);
     var disposal =
         new AccountInitialGameplayLoginDisposalOwner(
             new AccountInitialGameplayLoginDisposalRepository(dsl), registry, transactions);
@@ -58,6 +62,7 @@ public class CanonicalGameplayRuntimeConfiguration {
         new AccountGameplayPrimaryCredentialVerifier(primary),
         namespace,
         disposal,
-        installedFixture.getIfAvailable());
+        installedFixture.getIfAvailable(),
+        connectLogins.getIfAvailable());
   }
 }

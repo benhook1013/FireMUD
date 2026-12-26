@@ -1449,7 +1449,7 @@ class VersionPublishCommandServiceImplTest {
             any(VersionDto.class),
             org.mockito.ArgumentMatchers.eq(workflowId),
             org.mockito.ArgumentMatchers.eq(candidate),
-            any(String.class),
+            org.mockito.ArgumentMatchers.matches("^genrev:[0-9a-f]{64}$"),
             org.mockito.ArgumentMatchers.eq(participantDigests),
             same(capturedWorldPublicationEvidence)))
         .thenReturn(bundle);
@@ -1477,7 +1477,7 @@ class VersionPublishCommandServiceImplTest {
             any(VersionDto.class),
             org.mockito.ArgumentMatchers.eq(workflowId),
             org.mockito.ArgumentMatchers.eq(candidate),
-            any(String.class),
+            org.mockito.ArgumentMatchers.matches("^genrev:[0-9a-f]{64}$"),
             org.mockito.ArgumentMatchers.eq(participantDigests),
             same(capturedWorldPublicationEvidence));
     verify(publishAttemptService).markFullVersionSucceeded(workflowId);

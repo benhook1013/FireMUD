@@ -11,7 +11,10 @@ import net.firedevops.firemud.accountservice.service.session.AccountTenantCreati
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
+import net.firedevops.firemud.common.authoring.PreseededAssignmentOperationCodec;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 
@@ -28,6 +31,8 @@ final class AccountDevHumanAuthoringPhaseRunner {
   private final AccountHostedTermsService terms;
   private final AccountDevCreatorTermsInstallation creatorTerms;
   private final AccountDevAuthoringPhaseDriver phases;
+  private final AccountDevFirstWalkAssignmentOwner assignment;
+  private final AccountDevHumanRegistrationOwner registrations;
 
   AccountDevHumanAuthoringPhaseRunner(
       boolean enabled,
@@ -36,12 +41,36 @@ final class AccountDevHumanAuthoringPhaseRunner {
       AccountRecentReauthenticationService reauthentication,
       AccountDevCreatorTermsInstallation creatorTerms,
       AccountDevAuthoringPhaseDriver phases) {
+    this(enabled, namespace, issuer, reauthentication, creatorTerms, phases, null, null);
+  }
+
+  /** A null assignment or registration owner keeps its own methods unregistered. */
+  AccountDevHumanAuthoringPhaseRunner(
+      boolean enabled,
+      String namespace,
+      AccountControlUiIssuanceService issuer,
+      AccountRecentReauthenticationService reauthentication,
+      AccountDevCreatorTermsInstallation creatorTerms,
+      AccountDevAuthoringPhaseDriver phases,
+      AccountDevFirstWalkAssignmentOwner assignment,
+      AccountDevHumanRegistrationOwner registrations) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) throw unavailable();
     this.issuer = Objects.requireNonNull(issuer);
     this.reauthentication = Objects.requireNonNull(reauthentication);
     this.creatorTerms = Objects.requireNonNull(creatorTerms);
     this.terms = Objects.requireNonNull(creatorTerms.hostedTerms());
     this.phases = Objects.requireNonNull(phases);
+    this.assignment = assignment;
+    this.registrations = registrations;
+  }
+
+  boolean registrationAvailable() {
+    return registrations != null;
+  }
+
+  UUID registerHuman(AccountDevHumanRegistrationOwner.Registration registration) {
+    if (registrations == null) throw unavailable();
+    return registrations.register(registration);
   }
 
   /** Caller retains these original nonsecret inputs across an incomplete creation. */
@@ -125,7 +154,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
       UUID account = credential.accountId();
       if (!account.equals(original.expectedCreatorAccountId())) throw unavailable();
       var recent =
-          reauthentication.reauthenticate(
+          reauthentication.reauthenticateDevOperator(
               new AccountRecentReauthenticationService.Request(
                   original.reauthenticationRequestId(),
                   account,
@@ -243,6 +272,14 @@ final class AccountDevHumanAuthoringPhaseRunner {
             phases.publishCommittedDraft(token, initial, commitOperationId, publishOperationId));
   }
 
+  DevOperatorCustody claimFirstWalkLaunch(
+      AccountControlUiIssuanceService.Request selectedSignIn,
+      DevInitialDraftCreationReceipt initial,
+      OrdinaryFirstWalkLaunchRequest launch) {
+    return selectedInitial(
+        selectedSignIn, initial, token -> phases.claimFirstWalkLaunch(token, initial, launch));
+  }
+
   private <T> T selectedInitial(
       AccountControlUiIssuanceService.Request selectedSignIn,
       DevInitialDraftCreationReceipt initial,
@@ -254,6 +291,36 @@ final class AccountDevHumanAuthoringPhaseRunner {
         initial.target().canonicalTenantId(),
         initial.request().action().actorAccountId(),
         localPhase);
+  }
+
+  boolean assignmentAvailable() {
+    return assignment != null;
+  }
+
+  /**
+   * The creator signs in and orders the character for {@code player}. Every call signs in afresh,
+   * so a sign-in that led to no order never blocks the operation. An existing order is only read,
+   * never renewed: once it expires, Entity first confirms or permanently refuses it.
+   */
+  PreseededAssignmentOperationCodec.Result assignPreseeded(
+      UUID operation, UUID player, String choice, String email, String secret) {
+    AccountDevOperatorInvocation.requireCurrent();
+    if (assignment == null) throw unavailable();
+    var prepared = assignment.settleExpired(assignment.prepare(operation, player, choice));
+    var signIn =
+        new AccountControlUiIssuanceService.Request(
+            UUID.randomUUID(), email, secret, prepared.action().tenantId(), UUID.randomUUID());
+    return selected(
+        signIn,
+        prepared.action().tenantId(),
+        prepared.action().actorAccountId(),
+        token -> assignment.claimOrRead(token, prepared));
+  }
+
+  PreseededAssignmentOperationCodec.Result readPreseededReceipt(UUID operation) {
+    AccountDevOperatorInvocation.requireCurrent();
+    if (assignment == null) throw unavailable();
+    return assignment.readCommitted(operation);
   }
 
   private <T> T selected(

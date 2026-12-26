@@ -16,7 +16,28 @@ import org.jooq.Record;
 import org.jooq.exception.DataAccessException;
 
 final class CanonicalGameplayCapacityEvidenceBudget {
+  /** Closes the charge of an attempt that both owners settled after expiry; not a denial. */
+  static final String SETTLED = "ADMISSION_SETTLED";
+
+  /**
+   * Every finished admission keeps its charge, so this is how many times players can enter the
+   * disposable first-walk world in all. A budget can't be changed later.
+   */
+  private static final int FIRST_WALK_ADMISSIONS = 4096;
+
   private CanonicalGameplayCapacityEvidenceBudget() {}
+
+  /** Gives the first-walk tenant its one budget, once its gameplay tag has been allocated. */
+  static void establishFirstWalk(DSLContext sql, UUID tenantId) {
+    sql.execute(
+        "INSERT INTO game_session_capacity_evidence_budget"
+            + " (tenant_id, maximum_records, maximum_binding_bytes, maximum_retained_records)"
+            + " VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id) DO NOTHING",
+        tenantId,
+        FIRST_WALK_ADMISSIONS,
+        FIRST_WALK_ADMISSIONS * 1024L * 1024L,
+        FIRST_WALK_ADMISSIONS);
+  }
 
   /**
    * Retires only exact-admission charges whose Account send permission is still provably unclaimed
@@ -311,7 +332,8 @@ final class CanonicalGameplayCapacityEvidenceBudget {
     UUID denialId = charge.get("account_denial_id", UUID.class);
     if (denialId == null) return null;
     String kind = charge.get("account_denial_kind", String.class);
-    if (kind == null) throw unavailable();
+    // A settled attempt closed its charge without any Account capacity decision to report.
+    if (kind == null || SETTLED.equals(kind)) throw unavailable();
     return new Refusal(Failure.valueOf(kind), denialId);
   }
 

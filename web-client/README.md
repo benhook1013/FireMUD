@@ -55,7 +55,7 @@ The accessibility audit depends on Google Chrome. See [Developer Setup](../DEVEL
 
 `/play` is a plain text window for the game: sign in, one scrolling text area, one input line. It is a separate Vite page (`play.html`, `src/play/`) in plain TypeScript, without React or Material UI, and carries no design worth keeping. The sign-in stays in the page's memory, the connect token is a cookie that the page cannot read, and every reply is shown as text.
 
-It needs Account, Gateway and Game Session to serve the [ADR 0029](../design/architecture/decisions/adr-0029-single-use-gameplay-connect-token-carriage.md) browser connection, which they do not do yet: until then every connection is refused. The page, `/api` and `/ws/game` must share one origin. Locally `npm run dev` provides that at `http://localhost:5173/play`, forwarding to Gateway on port 8080. Run `npm run test:play` for its tests.
+It works only where the [browser connection](../design/architecture/microservices/spring-cloud-gateway/configuration.md#browser-connection) is switched on. The page, `/api` and `/ws/game` must share one origin. Locally `npm run dev` provides that at `http://localhost:5173/play`, forwarding to Gateway on port 8080; add `http://localhost:5173` to `firemud.first-walk.browser.origins`. Run `npm run test:play` for its tests.
 
 ## Account email links
 

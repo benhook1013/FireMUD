@@ -3464,15 +3464,41 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         String completed = proof.transferImage(id);
         String receipt = proof.itemImage(id);
         String original = proof.originalImage();
+        // The player logs out: the retained marker, then the replaced session and indexes.
+        UUID logoutId = UUID.randomUUID();
+        byte[] serving;
+        var binding = proof.admission.candidate().bindingIdentity().bindingRef();
+        try (var connection = proof.redis.connect(ByteArrayCodec.INSTANCE)) {
+          serving =
+              connection
+                  .sync()
+                  .get(
+                      CanonicalGameplaySessionRedisKeys.session(item.assignment(), binding)
+                          .getBytes(StandardCharsets.UTF_8));
+        }
+        new CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository(proof.sql)
+            .prepare(
+                logoutId,
+                proof.admission.candidate(),
+                OriginalNewCapacityExecution.sha256(serving),
+                proof.execution,
+                serving);
+        proof
+            .capacity(proof.sql)
+            .installAdmittedLogoutFence(logoutId, proof.execution, transferDeadline());
         for (String lifecycle : List.of("TERMINAL_UNRESOLVED", "TERMINAL")) {
-          // Model only the inventory state left by a future admitted teardown owner.
-          assertThat(
-                  proof.sql.execute(
-                      "UPDATE game_session_canonical_gameplay_binding_inventory"
-                          + " SET lifecycle=? WHERE transition_id=?",
-                      lifecycle,
-                      proof.execution.transitionId()))
-              .isEqualTo(1);
+          // Model only the inventory state that the rest of the teardown leaves.
+          proof.sql.transaction(configuration -> {
+            var tx = org.jooq.impl.DSL.using(configuration);
+            tx.execute("SET LOCAL session_replication_role = 'replica'");
+            assertThat(
+                    tx.execute(
+                        "UPDATE game_session_canonical_gameplay_binding_inventory"
+                            + " SET lifecycle=? WHERE transition_id=?",
+                        lifecycle,
+                        proof.execution.transitionId()))
+                .isEqualTo(1);
+          });
           assertThatThrownBy(
                   () -> proof.tags.assignmentForTransition(proof.execution.transitionId()))
               .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class);

@@ -6,6 +6,7 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence.LeaseKind;
@@ -15,6 +16,7 @@ import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEnt
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayActorOrigins;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
@@ -23,6 +25,7 @@ import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.Cap
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayRuntimeActorReference.AssignmentOrigin;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
@@ -32,26 +35,36 @@ import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationR
  * owner must provide the real current Account, Entity, World, issuer and provisional custody.
  */
 public final class OrdinaryGameplayAdmissionOwner {
+  // Bounds one read-only issuer check, so an unanswered owner refuses rather than stalls a command.
+  private static final long ISSUER_READ_MILLIS = 2_000L;
+
   private final PreparationOwner preparation;
   private final CanonicalGameplayRegionBindingBridgeOwner bridge;
   private final AccountGameplayAdmissionLeaseClient leases;
-  private final CanonicalGameplayOriginalNewFinalAdmissionCoordinator finalAdmission;
+  private final FinalOwners owners;
   private final CanonicalGameplayOriginalNewFinalAdmissionReadRepository reader;
   private final Clock clock;
   private final long sessionDurationMillis;
+  private final BiConsumer<Installation, CanonicalPlayableTarget> admittedRegion;
 
+  /**
+   * @param admittedRegion told after every verified admission which committed installation and
+   *     target it belongs to, so region execution can begin; it must not throw
+   */
   OrdinaryGameplayAdmissionOwner(
       PreparationOwner preparation,
       CanonicalGameplayRegionBindingBridgeOwner bridge,
       AccountGameplayAdmissionLeaseClient leases,
-      CanonicalGameplayOriginalNewFinalAdmissionCoordinator finalAdmission,
+      FinalOwners owners,
       CanonicalGameplayOriginalNewFinalAdmissionReadRepository reader,
       Clock clock,
-      long sessionDurationMillis) {
+      long sessionDurationMillis,
+      BiConsumer<Installation, CanonicalPlayableTarget> admittedRegion) {
+    this.admittedRegion = Objects.requireNonNull(admittedRegion);
     this.preparation = Objects.requireNonNull(preparation);
     this.bridge = Objects.requireNonNull(bridge);
     this.leases = Objects.requireNonNull(leases);
-    this.finalAdmission = Objects.requireNonNull(finalAdmission);
+    this.owners = Objects.requireNonNull(owners);
     this.reader = Objects.requireNonNull(reader);
     this.clock = Objects.requireNonNull(clock);
     if (sessionDurationMillis <= 0
@@ -74,6 +87,19 @@ public final class OrdinaryGameplayAdmissionOwner {
         CurrentJoin join,
         CanonicalGameplayLoginResult login,
         BooleanSupplier current);
+
+    /** Whether the durable owner excluded this attempt from ever being admitted. */
+    default boolean settledWithoutAdmission(UUID transitionId) {
+      return false;
+    }
+  }
+
+  /** The FINAL coordinator and issuer barrier that currently serve one exact public target. */
+  interface FinalOwners {
+    CanonicalGameplayOriginalNewFinalAdmissionCoordinator finalAdmission(
+        CanonicalPlayableTarget target);
+
+    CanonicalGameplayIssuerAdmissionBarrierRedisOwner issuerBarrier(CanonicalPlayableTarget target);
   }
 
   record PreparedOriginal(
@@ -98,13 +124,14 @@ public final class OrdinaryGameplayAdmissionOwner {
       if (attempt.result != null) {
         var retained = new Admitted(attempt, attempt.result);
         requireAdmitted(retained, join.scope(), join.requestId(), login, current);
+        reportRegion(attempt);
         return retained;
       }
       requireSupportedOrdinaryTarget(attempt.target);
       if (attempt.prepared == null) {
         // Set before calling the owner: a thrown or lost preparation reply
         // is not evidence that no upstream effect was attempted.
-        attempt.preparationDispatchStarted = true;
+        attempt.startPreparationDispatch();
         var prepared = preparation.prepare(attempt, join, login, current);
         requirePrepared(attempt, prepared);
         attempt.prepared = prepared;
@@ -134,18 +161,11 @@ public final class OrdinaryGameplayAdmissionOwner {
           attempt.capacity = capacity;
         }
         requireCurrent(attempt, join, login, current);
-        var result =
-            attempt.completeOnce(() ->
-                finalAdmission.completeOriginalNew(
-                    decision,
-                    jwt,
-                    prepared.regionInstallation(),
-                    sessionDurationMillis,
-                    decision.leaseExpiresAtEpochMillis().longValueExact(),
-                    attempt.capacity));
+        var result = attempt.completeOnce(() -> completeOriginal(attempt, jwt));
         // completeOnce retained the exact owner result before a possibly failed transport read.
         var admitted = new Admitted(attempt, result);
         requireAdmitted(admitted, join.scope(), join.requestId(), login, current);
+        reportRegion(attempt);
         return admitted;
       } finally {
         Arrays.fill(credential, (byte) 0);
@@ -186,12 +206,17 @@ public final class OrdinaryGameplayAdmissionOwner {
   /**
    * Permits replacing only the local transport latch after its original session cannot still be
    * current. This neither closes the durable original nor grants a new gameplay admission; the
-   * fresh preparation owner must independently resolve all existing owner fences.
+   * fresh preparation owner must independently resolve all existing owner fences. An attempt whose
+   * durable settlement already excludes FINAL can be replaced at once.
    */
   public boolean mayReplaceExpiredLocalAttempt(Attempt attempt) {
     Objects.requireNonNull(attempt);
     synchronized (attempt) {
-      if (attempt.owner != this || !attempt.leaseObserved) return false;
+      if (attempt.owner != this) return false;
+      if (attempt.result == null && preparation.settledWithoutAdmission(attempt.transitionId)) {
+        return true;
+      }
+      if (!attempt.leaseObserved) return false;
       long now = clock.millis();
       if (now <= 0) return false;
       long upperBound = attempt.latestPossibleContinuityExpiry;
@@ -209,7 +234,35 @@ public final class OrdinaryGameplayAdmissionOwner {
     }
   }
 
-  /** Recover only an already returned final result under the same live receiving connection. */
+  /** One exact invocation. Recovery repeats it with the same retained original inputs. */
+  private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult
+      completeOriginal(Attempt attempt, String jwt) {
+    var decision = attempt.prepared.decision();
+    return owners
+        .finalAdmission(attempt.target)
+        .completeOriginalNew(
+            decision,
+            jwt,
+            attempt.prepared.regionInstallation(),
+            sessionDurationMillis,
+            decision.leaseExpiresAtEpochMillis().longValueExact(),
+            attempt.capacity);
+  }
+
+  /**
+   * Returns the retained final result, or finishes this connection's own unresolved FINAL.
+   *
+   * <p>An unresolved FINAL is finished by repeating the exact original invocation while its Account
+   * lease lives. The coordinator, not this caller, decides what remains to be done: a PROVISIONAL
+   * original reuses its retained capacity outcome and dispatch and observes an already applied
+   * FINAL unchanged; a COMMITTED one confirms at Account first and then only reads the final
+   * session back. A SQL receipt alone is never treated as success. After the lease this always
+   * refuses: only the durable owners may settle the original, and the local latch waits for {@link
+   * #mayReplaceExpiredLocalAttempt}.
+   *
+   * <p>The short JOIN scope is not required again. It was current when this FINAL was dispatched,
+   * and the original lease now bounds the operation.
+   */
   public Optional<Admitted> recoverAdmitted(
       Attempt attempt,
       DirectTextAuthenticatedLobbyScope scope,
@@ -218,17 +271,41 @@ public final class OrdinaryGameplayAdmissionOwner {
       BooleanSupplier current) {
     synchronized (attempt) {
       requireBound(attempt, scope, joinRequestId, login, current);
-      attempt.requireNoUnknownFinalDispatch();
+      if (attempt.hasUnknownFinalDispatch()) finishUnresolvedFinal(attempt, login);
       if (attempt.result == null) return Optional.empty();
       var admitted = new Admitted(attempt, attempt.result);
       requireAdmitted(admitted, scope, joinRequestId, login, current);
+      reportRegion(attempt);
       return Optional.of(admitted);
     }
   }
 
+  private void reportRegion(Attempt attempt) {
+    admittedRegion.accept(attempt.prepared.regionInstallation(), attempt.target);
+  }
+
+  private void finishUnresolvedFinal(Attempt attempt, CanonicalGameplayLoginResult login) {
+    if (attempt.prepared == null
+        || attempt.capacity == null
+        || !attempt.leaseObserved
+        || clock.millis()
+            >= attempt.prepared.decision().leaseExpiresAtEpochMillis().longValueExact()) {
+      throw new RecoveryRequiredException();
+    }
+    byte[] credential = login.compactJwtBytes();
+    try {
+      String jwt = new String(credential, StandardCharsets.US_ASCII);
+      attempt.finishUnknownFinal(() -> completeOriginal(attempt, jwt));
+    } finally {
+      Arrays.fill(credential, (byte) 0);
+    }
+  }
+
   /**
-   * A fresh final owner read is required on every use. Once admitted, final canonical-session
-   * continuity (not the initial LOGIN or short JOIN scope expiry) is the authority.
+   * A fresh final owner read, a still OPEN issuer and an ACTIVE Account lineage are required on
+   * every use. Once admitted, final canonical-session continuity (not the initial LOGIN or short
+   * JOIN scope expiry) bounds the session; a started, finished or unreadable issuer cutoff and a
+   * revoked, stale or unreadable lineage refuse even on the same socket.
    */
   public VerifiedAdmission requireAdmitted(
       Admitted admitted,
@@ -250,8 +327,34 @@ public final class OrdinaryGameplayAdmissionOwner {
         || !actual.identity().equals(attempt.prepared.decision().candidate())) {
       throw unavailable();
     }
+    requireIssuerOpen(attempt.target, actual, original.continuityExpiresAtMillis());
+    // Retained Game Session state cannot show an Account revocation, so ask Account every time.
+    leases.requireActiveOriginalNewLineage(original.lineage());
+    if (clock.millis() >= original.continuityExpiresAtMillis()) throw unavailable();
     requireBound(attempt, scope, joinRequestId, login, current);
     return new VerifiedAdmission(actual.identity(), original);
+  }
+
+  /**
+   * The retained acknowledgement is history: an issuer cutoff moves the issuer-wide control first
+   * and closes each barrier later, and changes neither the binding nor its final session. An issuer
+   * epoch never reopens, so OPEN observed after the final read also held during it.
+   */
+  private void requireIssuerOpen(
+      CanonicalPlayableTarget target,
+      CanonicalGameplayOriginalNewFinalAdmissionReadRepository.OrdinaryAdmissionRead actual,
+      long continuityExpiresAtMillis) {
+    long cutoff =
+        Math.min(Math.addExact(clock.millis(), ISSUER_READ_MILLIS), continuityExpiresAtMillis);
+    var open =
+        owners
+            .issuerBarrier(target)
+            .readExistingOpen(
+                actual.issuerOperationId(), clock, OperationDeadline.start(clock, cutoff));
+    if (!open.tenantId().equals(actual.identity().tenantId())
+        || !open.playableStateNamespaceId().equals(actual.identity().playableStateNamespaceId())) {
+      throw unavailable();
+    }
   }
 
   private void requireCurrent(
@@ -367,13 +470,27 @@ public final class OrdinaryGameplayAdmissionOwner {
     private PreparedOriginal prepared;
     private TenantCapacityAdmission.Request capacity;
     private boolean preparationDispatchStarted;
-    private boolean cancelled;
+    private boolean firstPreparationDispatch;
+    private volatile boolean cancelled;
     // These avoid reissuing an already observed step, never authorize final admission. The
     // coordinator independently rechecks the actual Account/issuer/region owners.
     private boolean bridgeObserved;
     private boolean leaseObserved;
     private long latestPossibleContinuityExpiry;
     private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result;
+
+    private synchronized void startPreparationDispatch() {
+      firstPreparationDispatch = !preparationDispatchStarted;
+      preparationDispatchStarted = true;
+    }
+
+    /**
+     * The preparation owner reports that this call failed before it asked any owner for anything
+     * but a read. An earlier call may still have had effects, so only the first one is taken back.
+     */
+    synchronized void preparationHadNoEffects() {
+      if (firstPreparationDispatch) preparationDispatchStarted = false;
+    }
 
     // Only an exact actually committed original lease supplies this temporal upper bound.
     // It proves expiration, not durable cleanup, lack of admission or an Account rollback.
@@ -413,18 +530,36 @@ public final class OrdinaryGameplayAdmissionOwner {
     // A SQL/Redis FINAL receipt may precede Account confirmation. Until the actual
     // coordinator returns, this connection cannot independently prove the latter.
     // Do not start another final operation or infer success from that partial receipt.
-    void requireNoUnknownFinalDispatch() {
-      if (cancelled) throw unavailable();
-      if (terminalDenial != null) throw terminalDenial;
-      if (finalDispatchStarted && result == null) throw new RecoveryRequiredException();
+    synchronized void requireNoUnknownFinalDispatch() {
+      if (hasUnknownFinalDispatch()) throw new RecoveryRequiredException();
     }
 
-    CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult completeOnce(
-        Supplier<CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult>
-            operation) {
+    private synchronized boolean hasUnknownFinalDispatch() {
+      if (cancelled) throw unavailable();
+      if (terminalDenial != null) throw terminalDenial;
+      return finalDispatchStarted && result == null;
+    }
+
+    synchronized CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult
+        completeOnce(
+            Supplier<CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult>
+                operation) {
       requireNoUnknownFinalDispatch();
       if (result != null) return result;
       finalDispatchStarted = true;
+      return retainResult(operation);
+    }
+
+    private synchronized void finishUnknownFinal(
+        Supplier<CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult>
+            sameOperation) {
+      if (!hasUnknownFinalDispatch()) throw unavailable();
+      retainResult(sameOperation);
+    }
+
+    private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult retainResult(
+        Supplier<CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult>
+            operation) {
       try {
         result = Objects.requireNonNull(operation.get());
         return result;
@@ -448,6 +583,21 @@ public final class OrdinaryGameplayAdmissionOwner {
       joinRequestId = join.requestId();
       accountId = join.scope().evidence().accountId();
       target = join.scope().publicTarget();
+    }
+
+    /**
+     * The transition that may hold a committed admission, once a FINAL was dispatched for it. Its
+     * durable owner, not this value, decides whether there is an admission to end.
+     */
+    public synchronized Optional<UUID> possiblyAdmittedTransition() {
+      return finalDispatchStarted ? Optional.of(transitionId) : Optional.empty();
+    }
+
+    void requireJoin(CurrentJoin join) {
+      if (originalScope != join.scope() && !scopeRecordId.equals(join.scope().recordId())
+          || !joinRequestId.equals(join.requestId())
+          || !target.equals(join.scope().publicTarget())
+          || !accountId.equals(join.scope().evidence().accountId())) throw unavailable();
     }
 
     UUID requestId() {

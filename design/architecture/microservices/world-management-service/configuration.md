@@ -28,3 +28,7 @@ Additional variables configure world-data caching and housekeeping:
 - Override the World Management endpoint locally via `FIREMUD_SERVICES_WORLD_MANAGEMENT_SERVICE` when running Gateway or Game Session against custom world servers.
 - Some developer helpers refer to the same value as `WORLD_SERVICE_ENDPOINT`; the canonical environment variable remains `FIREMUD_SERVICES_WORLD_MANAGEMENT_SERVICE`.
 - The same override is wired into the `LOOK` cross-service tests so the sample world and entity fixtures stay consistent when running against custom world servers.
+
+## Ordinary First Walk
+
+The [ordinary first walk](../../infrastructure/deployment-environments.md#ordinary-first-walk-in-playable-dev) also needs `firemud.first-walk.cluster-uid`, `namespace-uid`, `generation`, `world-deployment-uid`, `world-image` and `target-sha256`, and the mounted `target/target.json`, which must belong to the same installation. `preparation-timeout` is optional (default two minutes, at most five). World's registration still decides every launch and placement; starting the listeners grants nothing.

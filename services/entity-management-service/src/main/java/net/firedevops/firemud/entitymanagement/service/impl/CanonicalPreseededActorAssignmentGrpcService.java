@@ -263,7 +263,7 @@ public final class CanonicalPreseededActorAssignmentGrpcService
     return Status.INTERNAL;
   }
 
-  private static StatusRuntimeException toAssignmentFailureStatus(RuntimeException failure) {
+  static StatusRuntimeException toAssignmentFailureStatus(RuntimeException failure) {
     if (failure instanceof StatusRuntimeException statusFailure) {
       Status.Code code = statusFailure.getStatus().getCode();
       if (code == Status.Code.FAILED_PRECONDITION || code == Status.Code.NOT_FOUND) {

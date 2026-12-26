@@ -6,14 +6,18 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.util.ReferenceCountUtil;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -28,6 +32,7 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import javax.net.ssl.SSLContext;
@@ -35,12 +40,14 @@ import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
+import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.TlsCertificateWatcher;
 import net.firedevops.firemud.common.grpc.TlsServerCredentialCheck;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.tcpproxy.health.GatewayGameplayReadinessProbe;
 import net.firedevops.firemud.tcpproxy.service.TcpProxyEventService;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
+import net.firedevops.firemud.test.TestAsyncAssertions;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -63,7 +70,29 @@ class TelnetServerTest {
           + "Type PLAY <world> after LOGIN to enter a world.\n"
           + "Type HELP for commands.\n";
 
+  private static final String EDGE_ID = "spiffe://firemud/ns/playable-dev/sa/telnet-edge";
+  private static final LoopbackMtlsTestPki.Pki EDGE_PKI =
+      pki(
+          new LoopbackMtlsTestPki.IdentitySpec(
+              "telnet", "spiffe://firemud/ns/playable-dev/sa/tcp-proxy-service", true),
+          new LoopbackMtlsTestPki.IdentitySpec("edge", EDGE_ID, false),
+          new LoopbackMtlsTestPki.IdentitySpec(
+              "otherService", "spiffe://firemud/ns/playable-dev/sa/account-service", false),
+          new LoopbackMtlsTestPki.IdentitySpec(
+              "otherNamespace", "spiffe://firemud/ns/other/sa/telnet-edge", false));
+  private static final LoopbackMtlsTestPki.Pki STRANGER_PKI =
+      pki(new LoopbackMtlsTestPki.IdentitySpec("stranger", EDGE_ID, false));
+
+  @TempDir private Path edgeFiles;
   private TelnetServer server;
+
+  private static LoopbackMtlsTestPki.Pki pki(LoopbackMtlsTestPki.IdentitySpec... identities) {
+    try {
+      return LoopbackMtlsTestPki.createInProcess("telnet-edge-test-ca", identities);
+    } catch (Exception failure) {
+      throw new IllegalStateException(failure);
+    }
+  }
 
   @AfterEach
   void cleanup() {
@@ -171,6 +200,156 @@ class TelnetServerTest {
 
     assertTrue(ex.getMessage().contains("TLS"));
     assertEquals(1.0, registry.counter("tcpproxy.tls.misconfig").count());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"203.0.113.7", "2001:db8:0:0:0:0:0:7"})
+  void theEdgeNamesTheClientForLimitsAndForTheGateway(String client) throws Exception {
+    GatewayWebSocketClient gateway = gatewayClient();
+    server = newServerWithEdgeListener(gateway, new SimpleMeterRegistry());
+    server.start();
+
+    try (Socket first = connectEdge(client, "edge")) {
+      send(first, "WORLDS\r\n");
+      assertGuidance(first.getInputStream());
+      Mockito.verify(gateway, Mockito.timeout(5_000))
+          .connect(
+              Mockito.eq(client),
+              Mockito.anyString(),
+              Mockito.any(),
+              Mockito.any(),
+              Mockito.any(),
+              Mockito.any(),
+              Mockito.any(),
+              Mockito.any());
+
+      try (Socket same = connectEdge(client, "edge")) {
+        assertClosed(same);
+      }
+      try (Socket other = connectEdge("203.0.113.8", "edge")) {
+        assertGuidance(other.getInputStream());
+        assertEquals(2, server.getActiveConnectionCount());
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"WORLDS WORLDS WORLDS\r\n", "PROXY UNKNOWN\r\n", "PROXY TCP4 nowhere\r\n"})
+  void anEdgeConnectionWithoutAClientAddressIsClosed(String opening) throws Exception {
+    var registry = new SimpleMeterRegistry();
+    server = newServerWithEdgeListener(gatewayClient(), registry);
+    server.start();
+
+    try (Socket socket = connectEdgePort()) {
+      send(socket, opening);
+      assertClosed(socket);
+    }
+    assertRefusedOnce(registry);
+  }
+
+  @Test
+  void anAddressWithoutTheEdgesTlsIsClosed() throws Exception {
+    var registry = new SimpleMeterRegistry();
+    var gateway = gatewayClient();
+    server = newServerWithEdgeListener(gateway, registry);
+    server.start();
+
+    try (Socket socket = connectEdgePort()) {
+      send(socket, proxyHeader("203.0.113.7") + "WORLDS\r\n");
+      while (socket.getInputStream().read() != -1) {
+        // The TLS alert may arrive before the close.
+      }
+    }
+    assertRefusedOnce(registry);
+    Mockito.verify(gateway, Mockito.never())
+        .connect(any(), any(), any(), any(), any(), any(), any(), any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"nobody", "otherService", "otherNamespace", "stranger"})
+  void onlyTheEdgesOwnCertificateMayNameAnAddress(String caller) throws Exception {
+    var registry = new SimpleMeterRegistry();
+    var gateway = gatewayClient();
+    server = newServerWithEdgeListener(gateway, registry);
+    server.start();
+
+    // With TLS 1.3 the client learns of the refusal only when it reads.
+    assertThrows(
+        IOException.class,
+        () -> {
+          try (Socket socket = connectEdge("203.0.113.7", caller)) {
+            send(socket, "WORLDS\r\n");
+            if (socket.getInputStream().read() == -1) throw new IOException("closed");
+          }
+        });
+    assertRefusedOnce(registry);
+    Mockito.verify(gateway, Mockito.never())
+        .connect(any(), any(), any(), any(), any(), any(), any(), any());
+  }
+
+  @Test
+  void anEdgeListenerThatCannotCheckItsCallerDoesNotStart() throws Exception {
+    var registry = new SimpleMeterRegistry();
+    var files = EDGE_PKI.clientProperties(edgeFiles, EDGE_PKI.identity("telnet"));
+    assertThrows(
+        IllegalStateException.class,
+        () -> newServerWithEdgeListener(gatewayClient(), registry, files, ""));
+    files.setCaCert("");
+    assertThrows(
+        IllegalStateException.class,
+        () -> newServerWithEdgeListener(gatewayClient(), registry, files, EDGE_ID));
+    assertEquals(2.0, registry.counter("tcpproxy.tls.misconfig").count());
+  }
+
+  @Test
+  void theOrdinaryListenerReadsNoEdgeHeader() throws Exception {
+    server = newServerWithEdgeListener(gatewayClient(), new SimpleMeterRegistry());
+    server.start();
+
+    try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), server.getPort())) {
+      send(socket, proxyHeader("203.0.113.7"));
+      assertThrows(IOException.class, () -> overTls(socket, "edge"));
+    }
+  }
+
+  @Test
+  void aClientThatNeverReadsItsAnswersIsClosed() throws Exception {
+    var registry = new SimpleMeterRegistry();
+    server =
+        new TelnetServer(
+            0,
+            false,
+            "",
+            "",
+            false,
+            0,
+            0,
+            4096,
+            registry,
+            Mockito.mock(TcpProxyEventService.class),
+            readyProbe(),
+            gatewayClient());
+    server.start();
+    byte[] flood = "HELP\n".repeat(20_000).getBytes(StandardCharsets.US_ASCII);
+
+    try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), server.getPort())) {
+      // The writer blocks once the server stops reading, and fails once it closes.
+      assertTimeoutPreemptively(
+          Duration.ofMinutes(1),
+          () ->
+              assertThrows(
+                  IOException.class,
+                  () -> {
+                    for (int sent = 0; sent < 2_000; sent++) socket.getOutputStream().write(flood);
+                  }));
+    }
+    assertEquals(
+        1.0, registry.counter("tcpproxy.telnet.discarded", "reason", "output_unread").count());
+    TestAsyncAssertions.assertEventually(
+        "the connection's place is free again",
+        Duration.ofSeconds(5),
+        () -> server.getActiveConnectionCount() == 0);
   }
 
   @Test
@@ -525,6 +704,111 @@ class TelnetServerTest {
         gatewayClient(),
         new RuntimeIdentity(
             "tcp-proxy-service", "tcp-proxy-test", null, Instant.EPOCH, null, null, null));
+  }
+
+  private TelnetServer newServerWithEdgeListener(
+      GatewayWebSocketClient gateway, SimpleMeterRegistry registry) throws Exception {
+    return newServerWithEdgeListener(
+        gateway,
+        registry,
+        EDGE_PKI.clientProperties(edgeFiles, EDGE_PKI.identity("telnet")),
+        EDGE_ID);
+  }
+
+  private TelnetServer newServerWithEdgeListener(
+      GatewayWebSocketClient gateway,
+      SimpleMeterRegistry registry,
+      CommonGrpcClientProperties files,
+      String edgeIdentity) {
+    Mockito.when(
+            gateway.connect(
+                Mockito.any(),
+                Mockito.any(),
+                Mockito.any(),
+                Mockito.any(),
+                Mockito.any(),
+                Mockito.any(),
+                Mockito.any(),
+                Mockito.any()))
+        .thenReturn(new CompletableFuture<>());
+    return new TelnetServer(
+        0,
+        0,
+        files.getCaCert(),
+        edgeIdentity,
+        true,
+        files.getCertChain(),
+        files.getPrivateKey(),
+        false,
+        0,
+        1,
+        4096,
+        64,
+        null,
+        null,
+        null,
+        null,
+        null,
+        registry,
+        Mockito.mock(TcpProxyEventService.class),
+        readyProbe(),
+        gateway,
+        new RuntimeIdentity(
+            "tcp-proxy-service", "tcp-proxy-test", null, Instant.EPOCH, null, null, null));
+  }
+
+  private Socket connectEdgePort() throws IOException {
+    Socket socket = new Socket(InetAddress.getLoopbackAddress(), server.getProxyProtocolPort());
+    socket.setSoTimeout(TLS_READ_TIMEOUT_MILLIS);
+    return socket;
+  }
+
+  /** What the edge does: the plain header, then TLS on the same connection. */
+  private Socket connectEdge(String client, String caller) throws Exception {
+    Socket socket = connectEdgePort();
+    try {
+      send(socket, proxyHeader(client));
+      return overTls(socket, caller);
+    } catch (Exception failure) {
+      socket.close();
+      throw failure;
+    }
+  }
+
+  private static Socket overTls(Socket socket, String caller) throws Exception {
+    var context = SSLContext.getInstance("TLS");
+    var signer = "stranger".equals(caller) ? STRANGER_PKI : EDGE_PKI;
+    context.init(
+        "nobody".equals(caller)
+            ? null
+            : signer.keyManagerFactory(signer.identity(caller)).getKeyManagers(),
+        EDGE_PKI.trustManagerFactory().getTrustManagers(),
+        null);
+    var tls = (SSLSocket) context.getSocketFactory().createSocket(socket, "localhost", 0, true);
+    tls.startHandshake();
+    return tls;
+  }
+
+  private void assertRefusedOnce(SimpleMeterRegistry registry) throws Exception {
+    TestAsyncAssertions.assertEventually(
+        "the closed connection is counted",
+        Duration.ofSeconds(5),
+        () -> registry.counter("tcpproxy.telnet.discarded").count() == 1.0);
+    assertEquals(0, server.getActiveConnectionCount());
+  }
+
+  private static String proxyHeader(String client) {
+    boolean ipv6 = client.contains(":");
+    String addresses = ipv6 ? "TCP6 " + client + " ::1" : "TCP4 " + client + " 127.0.0.1";
+    return "PROXY " + addresses + " 40000 32016\r\n";
+  }
+
+  private static void send(Socket socket, String text) throws IOException {
+    socket.getOutputStream().write(text.getBytes(StandardCharsets.US_ASCII));
+  }
+
+  private static void assertClosed(Socket socket) throws IOException {
+    assertEquals(-1, socket.getInputStream().read());
   }
 
   private static void createProjectedGeneration(

@@ -119,11 +119,8 @@ class AccountCredentialAbuseRedisIntegrationTest {
     long window = Math.floorDiv(seedSample.toEpochMilli(), windowMillis);
     var seedSource = source("192.0.2.1");
     String seedCandidate = "seed@example.test";
-    assertThat(
-            atSample(policy, key, connection, seedSample)
-                .admit(seedSource, seedCandidate)
-                .outcome())
-        .isEqualTo(Outcome.ADMITTED);
+    assertThat(failOnce(atSample(policy, key, connection, seedSample), seedSource, seedCandidate))
+        .isEqualTo(Outcome.FAILURE_RECORDED);
     var seedSubjects =
         inspector.sync().keys(AccountCredentialAbuseSubjectKeys.PREFIX + "subject:*");
     assertThat(seedSubjects).hasSize(2);
@@ -152,11 +149,11 @@ class AccountCredentialAbuseRedisIntegrationTest {
       var service = atSample(policy, key, connection, sample);
       if (i < 24) {
         var outcome =
-            service.admit(source("192.0.2." + (i + 1)), "candidate" + i + "@example.test");
+            failOnce(service, source("192.0.2." + (i + 1)), "candidate" + i + "@example.test");
         if (!replicaProbeIsCurrent(sample, inspector, policy)) return false;
         // First new candidate reuses the seed's source (four keys); the next two each
         // need both source and candidate (six and eight keys).
-        assertThat(outcome.outcome()).isEqualTo(i < 3 ? Outcome.ADMITTED : Outcome.UNAVAILABLE);
+        assertThat(outcome).isEqualTo(i < 3 ? Outcome.FAILURE_RECORDED : Outcome.UNAVAILABLE);
         assertThat(inspector.sync().dbsize())
             .isEqualTo(i < 3 ? 4L + 2L * i : policy.maximumActiveSubjects());
       } else {
@@ -181,9 +178,12 @@ class AccountCredentialAbuseRedisIntegrationTest {
       var service = inActiveWindow(policy, key, connection, inspector);
       var first = service.admit(source("192.0.2.1"), "player@example.test");
       assertThat(first.outcome()).isEqualTo(Outcome.ADMITTED);
+      var second = service.admit(source("192.0.2.1"), "player@example.test");
+      assertThat(service.recordFailure(first.permit()).outcome())
+          .isEqualTo(Outcome.FAILURE_RECORDED);
       byte[] candidate = onlyCandidateKey(inspector);
       Long expiry = inspector.sync().pexpiretime(candidate);
-      assertThat(service.recordFailure(first.permit()).outcome())
+      assertThat(service.recordFailure(second.permit()).outcome())
           .isEqualTo(Outcome.FAILURE_RECORDED);
       assertThat(inspector.sync().pexpiretime(candidate)).isEqualTo(expiry);
       assertEnvelope(inspector, policy);
@@ -249,7 +249,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
               window,
               subject.redisKey(),
               subject.collisionWitness(),
-              "READ");
+              "FAIL");
       assertThat(new String((byte[]) cleaned.getFirst(), StandardCharsets.US_ASCII))
           .isEqualTo("CLEANED_UNAVAILABLE");
       assertThat(cleaned.subList(1, cleaned.size())).containsExactly(0L, 0L);
@@ -269,8 +269,8 @@ class AccountCredentialAbuseRedisIntegrationTest {
               AccountCredentialAbusePolicySource.controlled(policy, key),
               connection,
               Clock.fixed(sample, ZoneOffset.UTC));
-      assertThat(collisionService.admit(source("192.0.2.1"), "player@example.test").outcome())
-          .isEqualTo(Outcome.ADMITTED);
+      assertThat(failOnce(collisionService, source("192.0.2.1"), "player@example.test"))
+          .isEqualTo(Outcome.FAILURE_RECORDED);
       byte[] candidate = onlyCandidateKey(inspector);
       Long expiry = inspector.sync().pexpiretime(candidate);
       String original = new String(inspector.sync().get(candidate), StandardCharsets.US_ASCII);
@@ -360,10 +360,11 @@ class AccountCredentialAbuseRedisIntegrationTest {
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
       Instant seedSample = freshWindowSample(inspector, policy);
       assertThat(
-              atSample(policy, key, connection, seedSample)
-                  .admit(source("192.0.2.1"), "player@example.test")
-                  .outcome())
-          .isEqualTo(Outcome.ADMITTED);
+              failOnce(
+                  atSample(policy, key, connection, seedSample),
+                  source("192.0.2.1"),
+                  "player@example.test"))
+          .isEqualTo(Outcome.FAILURE_RECORDED);
       var seededKeys = inspector.sync().keys(AccountCredentialAbuseSubjectKeys.PREFIX + "*");
       assertThat(seededKeys).hasSize(3);
       long earliestExpiry = Long.MAX_VALUE;
@@ -546,6 +547,70 @@ class AccountCredentialAbuseRedisIntegrationTest {
           return Math.addExact(invoked, rejected);
         })
         .sum();
+  }
+
+  @Test
+  void onlyFailuresTakeRoomSoOneAddressCannotUseUpTheStore() throws Exception {
+    var policy = candidateBudgetPolicy(4_096);
+    try (var key = key();
+        var connection = application.connect(ByteArrayCodec.INSTANCE);
+        var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
+      var service = atSample(policy, key, connection, freshWindowSample(inspector, policy));
+      for (int i = 0; i < 3; i++) {
+        assertThat(failOnce(service, source("192.0.2.1"), "wrong" + i + "@example.test"))
+            .isEqualTo(Outcome.FAILURE_RECORDED);
+      }
+      long keys = inspector.sync().dbsize();
+      assertThat(keys).isEqualTo(5).isLessThan(policy.maximumActiveSubjects());
+      for (int i = 0; i < 4 * policy.maximumActiveSubjects(); i++) {
+        assertThat(service.admit(source("192.0.2.1"), "refused" + i + "@example.test").outcome())
+            .isEqualTo(Outcome.RETRY_LATER);
+      }
+      assertThat(service.admit(source("198.51.100.1"), "player@example.test").outcome())
+          .isEqualTo(Outcome.ADMITTED);
+      assertThat(inspector.sync().dbsize()).isEqualTo(keys);
+    }
+  }
+
+  @Test
+  void aFailureMayOpenItsOwnEndedWindowButNeverAFutureOne() throws Exception {
+    var policy = policy(4_096);
+    try (var key = key();
+        var connection = application.connect(ByteArrayCodec.INSTANCE);
+        var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
+      Instant now = freshWindowSample(inspector, policy);
+      long current = now.toEpochMilli() / policy.window().toMillis();
+      var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
+      String script =
+          new AccountCredentialAbuseRedisScriptContribution()
+              .descriptors().stream()
+                  .filter(descriptor ->
+                      descriptor
+                          .scriptId()
+                          .equals(AccountCredentialAbuseRedisScriptContribution.BUCKET_ID))
+                  .findFirst()
+                  .orElseThrow()
+                  .resourcePath();
+      for (long window : new long[] {current - 1, current + 1}) {
+        var subject = keys.source("192.0.2.1", window);
+        for (String operation : List.of("READ", "FAIL")) {
+          var result =
+              invokeOwnedScript(
+                  connection,
+                  script,
+                  policy,
+                  now,
+                  window,
+                  subject.redisKey(),
+                  subject.collisionWitness(),
+                  operation);
+          assertThat(new String((byte[]) result.getFirst(), StandardCharsets.US_ASCII))
+              .isEqualTo(window < current && "FAIL".equals(operation) ? "APPLIED" : "UNAVAILABLE");
+        }
+      }
+      assertProbeStayedCurrent(now, inspector, policy);
+      assertThat(inspector.sync().dbsize()).isEqualTo(1);
+    }
   }
 
   @Test
@@ -832,6 +897,17 @@ class AccountCredentialAbuseRedisIntegrationTest {
         AccountCredentialAbusePolicySource.controlled(policy, key),
         connection,
         Clock.fixed(sample, ZoneOffset.UTC));
+  }
+
+  /** One attempt with a wrong password; its refusal, or what became of counting it. */
+  private static Outcome failOnce(
+      AccountCredentialAbuseService service,
+      AccountCredentialAbuseService.CredentialSourceContext source,
+      String candidate) {
+    var admission = service.admit(source, candidate);
+    return admission.outcome() == Outcome.ADMITTED
+        ? service.recordFailure(admission.permit()).outcome()
+        : admission.outcome();
   }
 
   private static void assertSameWindow(

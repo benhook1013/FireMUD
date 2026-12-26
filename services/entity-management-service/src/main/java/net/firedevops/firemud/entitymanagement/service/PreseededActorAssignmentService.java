@@ -25,8 +25,7 @@ public final class PreseededActorAssignmentService {
   private final PreseededActorAccountIdentityPort accountIdentityPort;
   private final PreseededActorStagingEligibilityPort stagingEligibilityPort;
   private final PreseededActorAssignmentOwnerEvidencePort ownerEvidencePort;
-  private final CharacterRepository characterRepository;
-  private final TransactionOperations ownerTransaction;
+  private final AssignmentWriter writer;
 
   public PreseededActorAssignmentService(
       RunOwnedPreseededAssignmentAuthority runAuthority,
@@ -50,13 +49,50 @@ public final class PreseededActorAssignmentService {
       PreseededActorAssignmentOwnerEvidencePort ownerEvidencePort,
       CharacterRepository characterRepository,
       TransactionOperations ownerTransaction) {
+    this(
+        runAuthority,
+        accountIdentityPort,
+        stagingEligibilityPort,
+        ownerEvidencePort,
+        inTransaction(
+            Objects.requireNonNull(characterRepository, "characterRepository")
+                ::assignPreseededActor,
+            ownerTransaction));
+  }
+
+  /** The one atomic owner write, reached only after every current-evidence check. */
+  @FunctionalInterface
+  interface AssignmentWriter {
+    PreseededActorAssignmentResult assign(
+        PreseededActorAssignmentRequest request,
+        PreseededActorAssignmentOwnerEvidence target,
+        RuntimeAccountIdentityEvidence accountIdentity,
+        String intentDigest);
+  }
+
+  /** A null transaction leaves the boundary to the repository's own proxy. */
+  static AssignmentWriter inTransaction(
+      AssignmentWriter writer, TransactionOperations ownerTransaction) {
+    return ownerTransaction == null
+        ? writer
+        : (request, target, accountIdentity, intentDigest) ->
+            Objects.requireNonNull(
+                ownerTransaction.execute(
+                    status -> writer.assign(request, target, accountIdentity, intentDigest)));
+  }
+
+  PreseededActorAssignmentService(
+      RunOwnedPreseededAssignmentAuthority runAuthority,
+      PreseededActorAccountIdentityPort accountIdentityPort,
+      PreseededActorStagingEligibilityPort stagingEligibilityPort,
+      PreseededActorAssignmentOwnerEvidencePort ownerEvidencePort,
+      AssignmentWriter writer) {
     this.runAuthority = Objects.requireNonNull(runAuthority, "runAuthority");
     this.accountIdentityPort = Objects.requireNonNull(accountIdentityPort, "accountIdentityPort");
     this.stagingEligibilityPort =
         Objects.requireNonNull(stagingEligibilityPort, "stagingEligibilityPort");
     this.ownerEvidencePort = Objects.requireNonNull(ownerEvidencePort, "ownerEvidencePort");
-    this.characterRepository = Objects.requireNonNull(characterRepository, "characterRepository");
-    this.ownerTransaction = ownerTransaction;
+    this.writer = Objects.requireNonNull(writer, "writer");
   }
 
   public PreseededActorAssignmentResult assign(PreseededActorAssignmentRequest request) {
@@ -93,13 +129,7 @@ public final class PreseededActorAssignmentService {
     // Re-read the run-owned capability against the independently resolved target immediately
     // before entering the atomic owner repository operation.
     runAuthority.requireTargetBoundAuthorized(request, target, action);
-    if (ownerTransaction != null) {
-      return Objects.requireNonNull(
-          ownerTransaction.execute(status ->
-              characterRepository.assignPreseededActor(
-                  request, target, accountIdentity, intentDigest)));
-    }
-    return characterRepository.assignPreseededActor(request, target, accountIdentity, intentDigest);
+    return writer.assign(request, target, accountIdentity, intentDigest);
   }
 
   private static void requireExactAccountProof(

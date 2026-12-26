@@ -86,7 +86,7 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
           var source =
               CanonicalGameplayBindingInventoryRepository.readIssuerCleanupSourceInTransaction(
                   transaction, target.request().transitionId(), true);
-          if (!source.neverAdmitted())
+          if (!source.neverAdmitted() && !source.isSettledExpiry())
             throw unavailable("Capacity cleanup requires a negative terminal");
           Record release =
               transaction.fetchOne(
@@ -102,16 +102,18 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
                 CanonicalGameplayIssuerOriginalMemberSource.ordinary(target));
             return false;
           }
-          Record existing =
-              transaction.fetchOne(
-                  "SELECT mutation_kind FROM game_session_canonical_issuer_partition_mutation"
-                      + " WHERE owner_operation_id = ? AND mutation_kind IN ('ADD_CAPACITY', 'ADD_BINDING')",
-                  target.operationId());
-          if (existing == null) return false;
-          if (!"ADD_CAPACITY".equals(existing.get("mutation_kind", String.class))) {
+          var issued =
+              transaction
+                  .fetch(
+                      "SELECT mutation_kind FROM game_session_canonical_issuer_partition_mutation"
+                          + " WHERE owner_operation_id = ? AND mutation_kind IN ('ADD_CAPACITY', 'ADD_BINDING')",
+                      target.operationId())
+                  .getValues("mutation_kind", String.class);
+          // A settled attempt finishes whichever ADD it last issued; it can never issue another.
+          if (source.neverAdmitted() && issued.contains("ADD_BINDING")) {
             throw unavailable("Never-admitted cleanup cannot adopt an issued binding mutation");
           }
-          return true;
+          return !issued.isEmpty();
         });
     if (!reconcileAdd) return java.util.Optional.empty();
     return java.util.Optional.of(
@@ -926,7 +928,20 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
           "The issuer operation's frozen candidate differs from the current V29 source");
     }
 
-    boolean negative = transitionRow.get("original_new_abandonment_id", UUID.class) != null;
+    boolean negative =
+        transitionRow.get("original_new_abandonment_id", UUID.class) != null
+            || Boolean.TRUE.equals(
+                transaction.fetchValue(
+                    "SELECT gs_settled_admission_unbound(?)",
+                    uuid(transitionRow, "transition_id")));
+    boolean admittedTeardown =
+        "COMMITTED".equals(transitionStatus)
+            && transaction
+                    .fetchSingle(
+                        "SELECT gs_admitted_teardown_id(?) AS logout_id",
+                        uuid(transitionRow, "transition_id"))
+                    .get("logout_id", UUID.class)
+                != null;
     boolean bindingPresent;
     boolean counted;
     UUID projectedOperationId = uuid(operationRow, "operation_id");
@@ -974,10 +989,10 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
       if (!cleanup.neverAdmitted()) throw unavailable("Exact negative terminal is unavailable");
       bindingPresent = false;
       counted = true;
-    } else if ("ABORTED".equals(transitionStatus)
+    } else if ((("ABORTED".equals(transitionStatus) && "REQUIRED".equals(issuerStatus))
+            || (admittedTeardown && "ACKNOWLEDGED".equals(issuerStatus)))
         && "TERMINAL_UNRESOLVED".equals(candidateLifecycle)
         && "RELEASE_PENDING".equals(reservationLifecycle)
-        && "REQUIRED".equals(issuerStatus)
         && releaseOperationId == null) {
       CanonicalGameplayIssuerBindingLocalReleaseOperationRepository.readProjection(
           transaction,
@@ -991,7 +1006,7 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
           null);
       bindingPresent = true;
       counted = true;
-    } else if ("ABORTED".equals(transitionStatus)
+    } else if (("ABORTED".equals(transitionStatus) || admittedTeardown)
         && "TERMINAL_UNRESOLVED".equals(candidateLifecycle)
         && "RELEASED".equals(reservationLifecycle)
         && "RELEASED".equals(issuerStatus)
@@ -1288,7 +1303,8 @@ final class CanonicalGameplayIssuerBindingLocalProjectionRepository {
                 + " OR inventory.binding_ref IS NULL OR inventory.lifecycle <> 'TERMINAL_UNRESOLVED'"
                 + " OR inventory.inventory_revision <> retirement.release_completion_inventory_revision"
                 + " OR inventory.transition_id <> retirement.transition_id"
-                + " OR transition.transition_id IS NULL OR transition.status <> 'ABORTED'"
+                + " OR transition.transition_id IS NULL OR (transition.status <> 'ABORTED'"
+                + " AND gs_admitted_teardown_id(transition.transition_id) IS NULL)"
                 + " OR transition.inventory_revision <> retirement.release_completion_inventory_revision"
                 + " OR transition.candidate_binding_ref <> retirement.binding_ref"
                 + " OR transition.issuer_reservation_id <> retirement.reservation_id"

@@ -18,6 +18,7 @@ import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevReviewedDraftPhaseCredentials;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
+import net.firedevops.firemud.common.grpc.GrpcKeepAlivePolicy;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
@@ -36,6 +37,7 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     GDS_SOURCE_READ,
     GDS_REVIEWED_DRAFT,
     WORLD_FIRST_WALK_READ,
+    WORLD_FIRST_WALK_PLAYER,
     WORLD_FIRST_WALK_LAUNCH,
     GDS_FIRST_WALK_LAUNCH_READ,
     GAME_SESSION_FIRST_WALK_LAUNCH_READ,
@@ -45,7 +47,10 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     GDS_PUBLICATION,
     GAME_LOGIC_PUBLICATION,
     ENTITY_PUBLICATION,
-    AUTOMATION_PUBLICATION
+    AUTOMATION_PUBLICATION,
+    ENTITY_PRESEEDED_ASSIGNMENT,
+    GAME_SESSION_PRESEEDED_ROSTER_READ,
+    GAME_SESSION_ASSIGNMENT_SOURCE_READ
   }
 
   private static final Pattern ADDRESS =
@@ -101,6 +106,7 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     var policy =
         switch (Objects.requireNonNull(purpose)) {
           case WORLD_FIRST_WALK_READ -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldReads();
+          case WORLD_FIRST_WALK_PLAYER -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldPlayer();
           case WORLD_FIRST_WALK_LAUNCH -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldLaunch();
           case GDS_FIRST_WALK_LAUNCH_READ ->
               GrpcRequestBytePolicy.ordinaryFirstWalkGameDesignLaunchReads();
@@ -120,16 +126,26 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
           case GAME_LOGIC_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.gameLogic();
           case ENTITY_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.entity();
           case AUTOMATION_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.automation();
+          case ENTITY_PRESEEDED_ASSIGNMENT ->
+              GrpcRequestBytePolicy.ordinaryDevEntityPreseededAssignment();
+          case GAME_SESSION_PRESEEDED_ROSTER_READ ->
+              GrpcRequestBytePolicy.ordinaryDevGameSessionPreseededRosterReads();
+          case GAME_SESSION_ASSIGNMENT_SOURCE_READ ->
+              GrpcRequestBytePolicy.ordinaryDevGameSessionAssignmentSource();
         };
     // Only these purposes carry a creator credential in protected metadata; every other
     // private listener keeps the transport's smaller default.
     List<ServerBuilderCustomizer<NettyServerBuilder>> customizers =
         switch (purpose) {
           case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION ->
-              List.of(builder ->
-                  builder.maxInboundMetadataSize(
-                      DevReviewedDraftPhaseCredentials.MAX_METADATA_BYTES));
-          default -> List.of();
+              List.of(
+                  GrpcKeepAlivePolicy::configureServer,
+                  builder ->
+                      builder.maxInboundMetadataSize(
+                          DevReviewedDraftPhaseCredentials.MAX_METADATA_BYTES));
+          // The shared clients ping idle connections; a listener that does not permit it drops
+          // them.
+          default -> List.of(GrpcKeepAlivePolicy::configureServer);
         };
     policy.requireExactlyRegistered(exactMethods);
     var factory =

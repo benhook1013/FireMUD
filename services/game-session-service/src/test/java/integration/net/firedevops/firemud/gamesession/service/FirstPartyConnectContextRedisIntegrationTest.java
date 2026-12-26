@@ -14,9 +14,6 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import net.firedevops.firemud.common.config.DatabaseAutoConfiguration;
-import net.firedevops.firemud.common.config.PostgresProperties;
-import net.firedevops.firemud.common.config.RedisProperties;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.AccountSecurityCutoff;
 import net.firedevops.firemud.common.security.GatewayFirstPartyConnectContextEnvelope.AuthorityTuple;
@@ -73,9 +70,8 @@ class FirstPartyConnectContextRedisIntegrationTest {
         new LettuceConnectionFactory(
             new RedisStandaloneConfiguration(REDIS.getHost(), REDIS.getMappedPort(6379)));
     connectionFactory.afterPropertiesSet();
-    template =
-        new DatabaseAutoConfiguration(new PostgresProperties(), new RedisProperties())
-            .redisTemplate(connectionFactory);
+    template = new RedisTemplate<String, Object>();
+    template.setConnectionFactory(connectionFactory);
     template.afterPropertiesSet();
     template.execute(
         (RedisCallback<Void>)

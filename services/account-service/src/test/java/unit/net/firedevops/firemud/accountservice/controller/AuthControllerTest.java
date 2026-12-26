@@ -31,10 +31,13 @@ import net.firedevops.firemud.accountservice.dto.PasswordResetRequest;
 import net.firedevops.firemud.accountservice.dto.PlayerBootstrapRequest;
 import net.firedevops.firemud.accountservice.dto.PlayerBootstrapResult;
 import net.firedevops.firemud.accountservice.service.AccountService;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
 import net.firedevops.firemud.common.config.CommonSecurityServletAutoConfiguration;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
@@ -46,7 +49,11 @@ import org.yaml.snakeyaml.Yaml;
 import tools.jackson.databind.ObjectMapper;
 
 @WebMvcTest(AuthController.class)
-@Import({CommonSecurityAutoConfiguration.class, CommonSecurityServletAutoConfiguration.class})
+@Import({
+  CommonSecurityAutoConfiguration.class,
+  CommonSecurityServletAutoConfiguration.class,
+  AccountPlayerSignInLimits.class
+})
 class AuthControllerTest {
 
   @Autowired private MockMvc mockMvc;
@@ -208,19 +215,46 @@ class AuthControllerTest {
         .andExpect(jsonPath("$.data.bootstrapToken").value("boot123"));
   }
 
+  @ParameterizedTest
+  @CsvSource({
+    "AUTH_INVALID_CREDENTIALS, 401",
+    "AUTH_RETRY_LATER, 429",
+    "AUTH_ABUSE_CONTROL_UNAVAILABLE, 503"
+  })
+  void refusedSignInsKeepTheirCodeAndStatus(String code, int status) throws Exception {
+    var denial = new AuthenticationException(code, "Denied");
+    when(accountService.issuePlayerBootstrap("demo", "password")).thenThrow(denial);
+    when(accountService.authenticate("demo", "password")).thenThrow(denial);
+
+    for (var signIn :
+        Map.of(
+                "/auth/player-bootstrap",
+                new PlayerBootstrapRequest("demo", "password"),
+                "/auth/login",
+                new LoginRequest("demo", "password"))
+            .entrySet()) {
+      mockMvc
+          .perform(
+              post(signIn.getKey())
+                  .contentType(MediaType.APPLICATION_JSON)
+                  .content(objectMapper.writeValueAsString(signIn.getValue())))
+          .andExpect(status().is(status))
+          .andExpect(jsonPath("$.error.code").value(code));
+    }
+  }
+
   @Test
   void connectTokenSetsCookieAndReturnsMetadataOnly() throws Exception {
     ConnectTokenRequest request = new ConnectTokenRequest("scope-1", "req-7");
     when(accountService.issueConnectToken("boot123", new ConnectTokenRequest("scope-1", "req-7")))
         .thenReturn(
             new ConnectTokenResult(
-                1L,
-                1L,
-                42L,
+                UUID.fromString("4cae05e8-7a6b-4b14-9d44-665e3eec450b"),
+                UUID.fromString("5dbf16f9-8b7c-4c25-8e55-776f4ffd561c"),
+                UUID.fromString("6ec027fa-9c8d-4d36-9f66-88705a0e672d"),
                 "production",
                 "scope-1",
                 "conn123",
-                "jti-1",
                 "req-7",
                 "2026-03-30T00:00:00Z",
                 "2026-03-30T00:00:30Z",
@@ -236,13 +270,12 @@ class AuthControllerTest {
         .andExpect(jsonPath("$.status").value("SUCCESS"))
         .andExpect(jsonPath("$.data.connectToken").doesNotHaveJsonPath())
         .andExpect(content().string(not(containsString("conn123"))))
-        .andExpect(jsonPath("$.data.accountId").value(1))
-        .andExpect(jsonPath("$.data.tenantId").value(1))
-        .andExpect(jsonPath("$.data.gameInstanceId").value(42))
+        .andExpect(jsonPath("$.data.accountId").value("4cae05e8-7a6b-4b14-9d44-665e3eec450b"))
+        .andExpect(jsonPath("$.data.tenantId").value("5dbf16f9-8b7c-4c25-8e55-776f4ffd561c"))
+        .andExpect(jsonPath("$.data.gameInstanceId").value("6ec027fa-9c8d-4d36-9f66-88705a0e672d"))
         .andExpect(jsonPath("$.data.realmSlug").value("production"))
         .andExpect(jsonPath("$.data.connectScopeId").value("scope-1"))
         .andExpect(jsonPath("$.data.jti").doesNotHaveJsonPath())
-        .andExpect(content().string(not(containsString("jti-1"))))
         .andExpect(jsonPath("$.data.requestId").value("req-7"))
         .andExpect(jsonPath("$.data.issuedAt").value("2026-03-30T00:00:00Z"))
         .andExpect(jsonPath("$.data.expiresAt").value("2026-03-30T00:00:30Z"))

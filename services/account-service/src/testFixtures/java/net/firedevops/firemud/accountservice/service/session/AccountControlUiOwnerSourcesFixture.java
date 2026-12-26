@@ -53,7 +53,9 @@ import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAut
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionBirthRepository;
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantCreationBootstrapOperationRepository;
+import net.firedevops.firemud.accountservice.repository.AccountTenantEntitlementOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRoleSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
@@ -366,7 +368,13 @@ final class AccountControlUiOwnerSourcesFixture {
               generations,
               outbox,
               sourceEvidence,
-              bootstrapOperations);
+              bootstrapOperations,
+              new AccountTenantAuthorityEventRepository(
+                  dsl,
+                  outbox,
+                  new AccountTenantEntitlementOutboxRepository(dsl),
+                  fresh,
+                  generations));
       var beans = new StaticListableBeanFactory();
       AccountTenantCreationBootstrapAuthorizationSource externalBootstrap =
           (actual, mutation) -> {

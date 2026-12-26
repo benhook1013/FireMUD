@@ -30,6 +30,7 @@ import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.repository.AdmittedGameplayTeardown;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
@@ -738,6 +739,110 @@ class AuthenticatedDirectTextSessionsTest {
     sessions.close(socket, CloseStatus.NORMAL);
     verify(next.cleanup()).abandonAndRetire(next.original());
     verify(first.cleanup()).abandonAndRetire(first.original());
+  }
+
+  @Test
+  void ordinaryLogoutAndClosedConnectionEndTheDurableAdmission() throws Exception {
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    var beans = new StaticListableBeanFactory(Map.of("teardown", teardown));
+    var ending =
+        new AuthenticatedDirectTextSessions(beans.getBeanProvider(AdmittedGameplayTeardown.class));
+    var receiver =
+        new AuthenticatedDirectTextCommandReceiver(
+            ending,
+            beans.getBeanProvider(InitialGameplayLoginOwner.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class),
+            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class));
+    var logout = new TextCommand(TextCommandType.LOGOUT, List.of(), "LOGOUT");
+    var socket = socket();
+    ending.open(socket);
+    var connection = ending.require(socket);
+    var fixture = fixture();
+    connection.login(fixture.owner(), "player@example.test", "secret".toCharArray());
+    var transition = UUID.randomUUID();
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.empty());
+    connection.ordinaryAttempt = attempt;
+
+    // Nothing was dispatched, so there is no admission this owner could end.
+    assertThat(receiver.receive(socket, logout).commandResult().errorCode())
+        .isEqualTo("ADMISSION_UNAVAILABLE");
+    when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(transition));
+    when(teardown.end(transition))
+        .thenReturn(AdmittedGameplayTeardown.Outcome.NOT_ADMITTED)
+        .thenThrow(new IllegalStateException("Controlled lost reply"))
+        .thenReturn(AdmittedGameplayTeardown.Outcome.CLOSING);
+    assertThat(receiver.receive(socket, logout).commandResult().errorCode())
+        .isEqualTo("ADMISSION_UNAVAILABLE");
+    assertThat(receiver.receive(socket, logout).commandResult().accepted()).isFalse();
+    assertThat(connection.ordinaryAttempt).isSameAs(attempt);
+    verify(fixture.cleanup(), never()).abandonAndRetire(fixture.original());
+    assertThat(receiver.receive(socket, logout).commandResult().accepted()).isTrue();
+    assertThat(connection.ordinaryAttempt).isNull();
+    verify(fixture.cleanup()).abandonAndRetire(fixture.original());
+    ending.close(socket, CloseStatus.NORMAL);
+    verify(teardown, org.mockito.Mockito.after(100).times(3)).end(transition);
+
+    var dropped = socket();
+    ending.open(dropped);
+    var droppedTransition = UUID.randomUUID();
+    var droppedAttempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    when(droppedAttempt.possiblyAdmittedTransition()).thenReturn(Optional.of(droppedTransition));
+    ending.require(dropped).ordinaryAttempt = droppedAttempt;
+    ending.close(dropped, CloseStatus.GOING_AWAY);
+    verify(teardown, org.mockito.Mockito.timeout(5_000)).end(droppedTransition);
+  }
+
+  @Test
+  void stopWaitsForAnAdmissionWhoseConnectionIsAlreadyClosing() throws Exception {
+    var teardown = mock(AdmittedGameplayTeardown.class);
+    var beans = new StaticListableBeanFactory(Map.of("teardown", teardown));
+    var ending =
+        new AuthenticatedDirectTextSessions(beans.getBeanProvider(AdmittedGameplayTeardown.class));
+    var socket = socket();
+    ending.open(socket);
+    var transition = UUID.randomUUID();
+    var attempt = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    when(attempt.possiblyAdmittedTransition()).thenReturn(Optional.of(transition));
+    ending.require(socket).ordinaryAttempt = attempt;
+    var closing = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    org.mockito.Mockito.doAnswer(
+            ignored -> {
+              closing.countDown();
+              assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+              return null;
+            })
+        .when(socket)
+        .close(CloseStatus.GOING_AWAY);
+    var tearingDown = new CountDownLatch(1);
+    var releaseTeardown = new CountDownLatch(1);
+    org.mockito.Mockito.doAnswer(
+            ignored -> {
+              tearingDown.countDown();
+              assertThat(releaseTeardown.await(5, TimeUnit.SECONDS)).isTrue();
+              return null;
+            })
+        .when(teardown)
+        .end(transition);
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      var closer = executor.submit(() -> ending.close(socket, CloseStatus.GOING_AWAY));
+      assertThat(closing.await(5, TimeUnit.SECONDS)).isTrue();
+      var stop = executor.submit(() -> ending.stop());
+      assertThatThrownBy(() -> stop.get(200, TimeUnit.MILLISECONDS))
+          .isInstanceOf(java.util.concurrent.TimeoutException.class);
+      release.countDown();
+      assertThat(tearingDown.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThatThrownBy(() -> stop.get(200, TimeUnit.MILLISECONDS))
+          .isInstanceOf(java.util.concurrent.TimeoutException.class);
+      releaseTeardown.countDown();
+      stop.get(5, TimeUnit.SECONDS);
+      verify(teardown).end(transition);
+      closer.get(5, TimeUnit.SECONDS);
+    } finally {
+      release.countDown();
+      releaseTeardown.countDown();
+    }
   }
 
   @Test

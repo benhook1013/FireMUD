@@ -6,6 +6,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
@@ -15,7 +16,7 @@ import org.jooq.impl.DSL;
 import org.jspecify.annotations.Nullable;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-/** Unregistered durable preparation for logout of one exact admitted original NEW binding. */
+/** Durable preparation for logout of one exact admitted original NEW binding. */
 final class CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository {
   private final DSLContext dsl;
 
@@ -38,14 +39,24 @@ final class CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository {
             .finalReceipt()
             .orElseThrow(CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository::conflict);
     var candidate = source.candidate();
+    if (!source.candidateDigest().equals(execution.candidateDigest())) throw conflict();
+    return prepare(
+        logoutId, candidate, receipt.finalSessionSha256(), execution, observedFinalSession);
+  }
+
+  /** The insert guard independently requires the exact ACTIVE binding and its retained FINAL. */
+  Intent prepare(
+      UUID logoutId,
+      CanonicalGameplayOriginalNewCandidate candidate,
+      String finalSessionSha256,
+      OriginalNewCapacityExecution execution,
+      byte[] observedFinalSession) {
+    requireNoAmbientTransaction();
     if (!candidate.transition().transitionId().equals(execution.transitionId())
-        || !source.candidateDigest().equals(execution.candidateDigest())
         || observedFinalSession.length == 0
         || observedFinalSession.length
             > CanonicalGameplayOriginalNewAuthenticatedSession.MAX_SESSION_BYTES
-        || !receipt
-            .finalSessionSha256()
-            .equals(OriginalNewCapacityExecution.sha256(observedFinalSession))) {
+        || !finalSessionSha256.equals(OriginalNewCapacityExecution.sha256(observedFinalSession))) {
       throw conflict();
     }
     var expected =
@@ -54,7 +65,7 @@ final class CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository {
             execution.digest(),
             execution.transitionId(),
             candidate.transition().bindingGeneration(),
-            receipt.finalSessionSha256(),
+            finalSessionSha256,
             sha1(observedFinalSession));
     dsl.transaction(configuration -> {
       DSLContext transaction = DSL.using(configuration);
@@ -89,6 +100,12 @@ final class CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository {
     var retained = read(dsl, executionDigest);
     if (retained == null || !retained.logoutId().equals(logoutId)) throw conflict();
     return retained;
+  }
+
+  /** Finds the closing marker of one committed execution, whoever retained it. */
+  Optional<Intent> find(String executionDigest) {
+    requireNoAmbientTransaction();
+    return Optional.ofNullable(read(dsl, executionDigest));
   }
 
   private static @Nullable Intent read(DSLContext db, String executionDigest) {

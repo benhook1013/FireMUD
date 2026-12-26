@@ -21,6 +21,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
+import net.firedevops.firemud.common.logging.FailureCauses;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 import net.firedevops.firemud.gamesession.OperationDeadline;
@@ -112,8 +113,14 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       requireNoAmbientTransaction();
       snapshot = repository.beginOrRead(original, accountLogin, tenantId, playableStateNamespaceId);
     } catch (RuntimeException unavailable) {
-      return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
+      return refused(
+          CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
+    return createOnceOrVerify(snapshot);
+  }
+
+  private CanonicalGameplayAccountInitialOpenProof createOnceOrVerify(
+      CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot snapshot) {
     if (snapshot.state()
         != CanonicalGameplayAccountInitialBarrierInitializerRepository.State.NEVER_DISPATCHED) {
       return verifyCurrentOpen(snapshot.originalRequestId());
@@ -152,11 +159,12 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
   }
 
   /**
-   * Installed fixture ingress may resume its own still-current pending INITIAL. The target lookup
-   * explicitly selects the unique current target; an unavailable target read is not evidence of
-   * absence or pending work.
+   * Proves the account's INITIAL OPEN, creating it for an account that has none. A LOGIN may resume
+   * its own still-current pending INITIAL; in the first walk also one that an earlier LOGIN of the
+   * same account left. The target lookup explicitly selects the unique current target; an
+   * unavailable target read is not evidence of absence or pending work.
    */
-  CanonicalGameplayAccountInitialOpenProof verifyOrInitializeInstalledFixture(
+  CanonicalGameplayAccountInitialOpenProof verifyOrInitialize(
       InitialGameplayLoginAttemptCoordinates original,
       CanonicalGameplayLoginResult login,
       UUID tenantId,
@@ -168,14 +176,15 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot selected;
     try {
       requireNoAmbientTransaction();
-      var target =
-          repository.readInstalledFixtureTarget(accountId, tenantId, playableStateNamespaceId);
+      var target = repository.readTargetWithPending(accountId, tenantId, playableStateNamespaceId);
       selected = target.orElse(null);
     } catch (RuntimeException unavailable) {
-      return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
+      return refused(
+          CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
     if (selected == null)
       return initializeOnce(original, login, tenantId, playableStateNamespaceId);
+    boolean ownTarget;
     try {
       if (!accountId.equals(selected.accountId())
           || !tenantId.equals(selected.tenantId())
@@ -186,8 +195,11 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
           == CanonicalGameplayAccountInitialBarrierInitializerRepository.State.OPEN_INSTALLED) {
         return verifyCurrentOpen(selected.originalRequestId());
       }
-      // Only a positively selected pending target for this exact original can resume.
-      // Re-read the original's live source before allowing beginOrRead to recheck it again.
+      ownTarget =
+          original.requestId().equals(selected.originalRequestId())
+              && original.callerContextId().equals(selected.originalCallerContextId())
+              && original.expectedAttemptFence() == selected.originalAttemptFence();
+      // Only a positively selected pending target can resume. Re-read its live source first.
       boolean resumable =
           selected.state()
                   == CanonicalGameplayAccountInitialBarrierInitializerRepository.State
@@ -196,18 +208,19 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
                   == CanonicalGameplayAccountInitialBarrierInitializerRepository.State
                       .DISPATCH_POSSIBLE;
       if (!resumable
-          || !original.requestId().equals(selected.originalRequestId())
-          || !original.callerContextId().equals(selected.originalCallerContextId())
-          || original.expectedAttemptFence() != selected.originalAttemptFence()
-          || !selected.equals(repository.readCurrent(original.requestId()))) {
+          || (!ownTarget && !repository.laterLoginMayFinishPending())
+          || !selected.equals(repository.readCurrent(selected.originalRequestId()))) {
         return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
       }
     } catch (RuntimeException unavailable) {
-      return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
+      return refused(
+          CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
     // Retention excludes replacement between read and beginOrRead. NEVER_DISPATCHED can claim
     // once; DISPATCH_POSSIBLE is verified by physical readback only.
-    return initializeOnce(original, login, tenantId, playableStateNamespaceId);
+    return ownTarget
+        ? initializeOnce(original, login, tenantId, playableStateNamespaceId)
+        : createOnceOrVerify(selected);
   }
 
   /** Typed read-only current-OPEN proof or refusal; it cannot authorize final admission. */
@@ -226,7 +239,8 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       checkBudget(budget);
       snapshot = initializer(budget).readCurrent(originalRequestId);
     } catch (RuntimeException unavailable) {
-      return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
+      return refused(
+          CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
     if (budget != null
         && snapshot.state()
@@ -311,7 +325,7 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       }
       return currentProof(accepted, key, value.fields(), before, after);
     } catch (RuntimeException unavailable) {
-      return refused(classifyRefusal(snapshot));
+      return refused(classifyRefusal(snapshot), unavailable);
     }
   }
 
@@ -361,7 +375,8 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
       }
       snapshot = target.orElseThrow();
     } catch (RuntimeException unavailable) {
-      return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
+      return refused(
+          CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE, unavailable);
     }
     if (!accountId.equals(snapshot.accountId())
         || !tenantId.equals(snapshot.tenantId())
@@ -612,6 +627,13 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
         observationExpiry,
         observationDeadline,
         fields);
+  }
+
+  private static CanonicalGameplayAccountInitialOpenProof refused(
+      CanonicalGameplayAccountInitialOpenProof.Reason reason, RuntimeException cause) {
+    logger.warn(
+        "INITIAL Account barrier unavailable reason={} causes={}", reason, FailureCauses.of(cause));
+    return refused(reason);
   }
 
   private static CanonicalGameplayAccountInitialOpenProof refused(

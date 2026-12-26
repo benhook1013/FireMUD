@@ -12,10 +12,13 @@ import net.firedevops.firemud.account.v1.DevOperatorCustodyRequest;
 import net.firedevops.firemud.account.v1.DevOperatorCustodyResponse;
 import net.firedevops.firemud.account.v1.DevOperatorCustodyServiceGrpc;
 import net.firedevops.firemud.account.v1.FirstWalkLaunchAuthorizationServiceGrpc;
+import net.firedevops.firemud.account.v1.ReadPreseededOperationRequest;
+import net.firedevops.firemud.account.v1.ReadPreseededOperationResponse;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
 import net.firedevops.firemud.common.authoring.DevOperatorAction.Kind;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorCustodyGrpcCodec;
+import net.firedevops.firemud.common.authoring.PreseededAssignmentOperationCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 
@@ -71,6 +74,45 @@ final class AccountDevOperatorCustodyGrpcService
   public void settlePreseeded(
       DevOperatorCustodyRequest req, StreamObserver<DevOperatorCustodyResponse> out) {
     call(Kind.ASSIGN_PRESEEDED, Operation.SETTLE, req, out);
+  }
+
+  @Override
+  public void readPreseededOperation(
+      ReadPreseededOperationRequest req, StreamObserver<ReadPreseededOperationResponse> out) {
+    if (!allowedAssignmentRead()) {
+      out.onError(Status.PERMISSION_DENIED.asRuntimeException());
+      return;
+    }
+    final UUID operation;
+    try {
+      operation = PreseededAssignmentOperationCodec.fromRequest(req);
+    } catch (RuntimeException invalid) {
+      out.onError(
+          Status.INVALID_ARGUMENT
+              .withDescription("Invalid assignment operation")
+              .asRuntimeException());
+      return;
+    }
+    try {
+      out.onNext(
+          PreseededAssignmentOperationCodec.toResponse(owner.readPreseededOperation(operation)));
+      out.onCompleted();
+    } catch (RuntimeException unavailable) {
+      out.onError(
+          Status.UNAVAILABLE
+              .withDescription("Exact assignment operation unavailable")
+              .asRuntimeException());
+    }
+  }
+
+  static boolean allowedAssignmentRead() {
+    var peer = GrpcPeerIdentity.current();
+    return peer != null
+        && "spiffe://firemud/ns/playable-dev/sa/game-session-service".equals(peer.uri())
+        && !SessionContext.hasAuthenticatedCallerContext()
+        && !SessionContext.isInternalService()
+        && SessionContext.getServiceName() == null
+        && SessionContext.getServiceInstanceId() == null;
   }
 
   private void call(
@@ -163,8 +205,13 @@ final class AccountDevOperatorCustodyGrpcService
     @Override
     public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
         ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+      String method = call.getMethodDescriptor().getFullMethodName();
+      boolean assignmentRead =
+          DevOperatorCustodyServiceGrpc.getReadPreseededOperationMethod()
+              .getFullMethodName()
+              .equals(method);
       if (headers.containsKey(AUTH)
-          || !allowed(kind(call.getMethodDescriptor().getFullMethodName()))) {
+          || !(assignmentRead ? allowedAssignmentRead() : allowed(kind(method)))) {
         call.close(Status.PERMISSION_DENIED, new Metadata());
         return new ServerCall.Listener<>() {};
       }

@@ -39,6 +39,7 @@ import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipR
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRoleSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
 import net.firedevops.firemud.accountservice.service.AccountGenerationProjectionRedisScriptContribution;
+import net.firedevops.firemud.accountservice.service.auth.AccountPlayerSignInLimits;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider.AcknowledgementRequirements;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayCredentialRequestDigestKeySource.CredentialDigestKey;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
@@ -218,6 +219,7 @@ public final class AccountPlayerAdmissionSharedOwnerFixture {
                 commit,
                 recovery,
                 sources.manager,
+                AccountPlayerSignInLimits.concurrencyOnly(),
                 clock));
     // Control-UI consumed the original challenge. Never resurrect or reuse that consumed row.
     sources.installGlobalOtp(account, otp);
@@ -296,6 +298,13 @@ public final class AccountPlayerAdmissionSharedOwnerFixture {
       throw new IllegalArgumentException("Receiver namespace must match the shared tenant source");
     }
     return new AccountGameplayAuthenticateReceiver(login, verifier, namespace, disposal);
+  }
+
+  /** The same receiver with browser connections switched on. */
+  AccountGameplayAuthenticateReceiver browserReceiver(
+      String namespace, AccountConnectTokenLoginVerifier connectLogins) {
+    return new AccountGameplayAuthenticateReceiver(
+        login, verifier, namespace, disposal, null, connectLogins);
   }
 
   /** Binds the receiver as the Authenticate/Retire surface of AccountService for test servers. */

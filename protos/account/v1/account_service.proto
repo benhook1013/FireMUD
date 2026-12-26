@@ -17,6 +17,8 @@ service AccountService {
   rpc ReadTenantCapacityAdmissionOutcome(CommitTenantCapacityAdmissionRequest) returns (CommitTenantCapacityAdmissionResponse);
   // Private Game Session read of the exact retained reservation.
   rpc ReadTenantCapacityAdmissionReservation(CommitTenantCapacityAdmissionRequest) returns (CommitTenantCapacityAdmissionResponse);
+  // Private Game Session delivery of one terminal receipt; retires its finalized used units once.
+  rpc RetireFinalizedTenantCapacity(RetireFinalizedTenantCapacityRequest) returns (RetireFinalizedTenantCapacityResponse);
   rpc Ping(PingRequest) returns (PingResponse);
   rpc CreateAccount(CreateAccountRequest) returns (CreateAccountResponse);
   rpc Authenticate(AuthenticateRequest) returns (AuthenticateResponse);
@@ -169,6 +171,14 @@ message AuthenticateRequest {
   string email = 4;
   string request_id = 5;
   GameplayLoginSourceContext source_context = 6;
+  // Present only for FIRST_PARTY_WEB, with empty email and password: the bare LOGIN of a browser
+  // socket that Gateway admitted with this already consumed connect token.
+  FirstPartyConnectLogin connect_login = 7;
+}
+
+message FirstPartyConnectLogin {
+  string connect_token_jti = 1;
+  string account_id = 2;
 }
 
 // Credential-bearing LOGIN accepts the authenticated TCP Proxy branch and the
