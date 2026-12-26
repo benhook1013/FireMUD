@@ -61,7 +61,11 @@ beforeEach(() => {
   calls = [];
   held = {};
   answers = {
-    '/player-bootstrap': { bootstrapToken: 'signed-in' },
+    '/player-bootstrap': {
+      bootstrapToken: 'signed-in',
+      issuedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    },
     '/bootstrap/worlds': [WORLD],
     '/bootstrap/worlds/small/realms?tenantSlug=t': [REALM],
     '/connect-token': { requestId: 'r' },
@@ -75,13 +79,17 @@ beforeEach(() => {
     calls.push({ path, init });
     await held[path];
     init.signal?.throwIfAborted();
-    const answer = answers[path] as { refuse?: string; ended?: boolean };
+    const answer = answers[path] as {
+      refuse?: string;
+      ended?: boolean;
+      status?: number;
+    };
     if (path === '/ws/game/connect-token/revoke' && !answer.refuse)
       return new Response(null, { status: 204 });
     return answer.refuse
       ? Response.json(
           { status: 'ERROR', error: { code: answer.refuse, message: '' } },
-          { status: 403 }
+          { status: answer.status ?? 403 }
         )
       : Response.json(
           { status: 'SUCCESS', data: answer },
@@ -349,7 +357,11 @@ it('stops the old connect call on sign-out, so it cannot reach the next sign-in'
   release();
 
   await vi.waitFor(() => expect(status()).toBe('Logged out.'));
-  answers['/player-bootstrap'] = { bootstrapToken: 'second' };
+  answers['/player-bootstrap'] = {
+    bootstrapToken: 'second',
+    issuedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 300_000).toISOString(),
+  };
   signIn();
   await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(1));
   expect(connectCalls()).toHaveLength(2);
@@ -485,3 +497,70 @@ it.each(['/logout', '/ws/game/connect-token/revoke'])(
     expect(ids).toHaveLength(path === '/logout' ? 2 : 1);
   }
 );
+
+it('clears only the cookie after playing long past sign-in expiry', async () => {
+  const socket = await play();
+  vi.useFakeTimers();
+  try {
+    await vi.advanceTimersByTimeAsync(600_000);
+    find('sign-out').click();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(socket.readyState).toBe(3);
+    expect(calls.some((c) => c.path === '/logout')).toBe(false);
+    expect(calls.at(-1)!.path).toBe('/ws/game/connect-token/revoke');
+    expect(status()).toBe('Logged out.');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('waits for a late cookie after a recent expiry, including the clock skew', async () => {
+  await play();
+  vi.useFakeTimers();
+  try {
+    await vi.advanceTimersByTimeAsync(305_000);
+    find('sign-out').click();
+    await vi.advanceTimersByTimeAsync(28_000);
+    expect(calls.some((c) => c.path === '/logout')).toBe(false);
+    expect(calls.at(-1)!.path).toBe('/ws/game/connect-token/revoke');
+    expect(status()).toBe('Logging out…');
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(status()).toBe('Logged out.');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('handles a 401 when the sign-in expires during logout', async () => {
+  await play();
+  const release = hold('/logout');
+  answers['/logout'] = { refuse: 'CONNECT_CONTEXT_INVALID', status: 401 };
+  vi.useFakeTimers();
+  try {
+    await vi.advanceTimersByTimeAsync(295_000);
+    find('sign-out').click();
+    expect(calls.at(-1)!.path).toBe('/logout');
+    await vi.advanceTimersByTimeAsync(6000);
+    release();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(calls.at(-1)!.path).toBe('/ws/game/connect-token/revoke');
+    expect(status()).toBe('Logging out…');
+    await vi.advanceTimersByTimeAsync(4100);
+    expect(status()).toBe('Logged out.');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('offers a fresh sign-in instead of retrying an unrelated 401 forever', async () => {
+  await play();
+  answers['/logout'] = { refuse: 'CONNECT_CONTEXT_INVALID', status: 401 };
+  find('sign-out').click();
+  await vi.waitFor(() =>
+    expect(status()).toBe('Could not confirm logout. Sign in again.')
+  );
+  expect(find('sign-out').hidden).toBe(true);
+  expect(find('sign-in').hidden).toBe(false);
+  signIn();
+  await vi.waitFor(() => expect(FakeSocket.all).toHaveLength(2));
+});

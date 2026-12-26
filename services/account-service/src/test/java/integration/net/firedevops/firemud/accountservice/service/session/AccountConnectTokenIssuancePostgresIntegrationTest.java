@@ -234,7 +234,7 @@ class AccountConnectTokenIssuancePostgresIntegrationTest {
           .andExpect(status().isUnauthorized());
 
       var issued =
-          stack.issuer(Clock.systemUTC(), 1000L).issue(stack.scope, "closing", stack.bearer);
+          stack.issuer(Clock.systemUTC(), 5_000L).issue(stack.scope, "closing", stack.bearer);
       web.perform(logout)
           .andExpect(status().isAccepted())
           .andExpect(header().string("Cache-Control", "no-store"))

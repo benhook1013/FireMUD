@@ -1,6 +1,6 @@
 -- The immutable operation belongs to one page's sign-in, including on response recovery.
 ALTER TABLE connect_token_issuance_operation
-    ADD COLUMN bootstrap_token_hash TEXT CHECK (bootstrap_token_hash ~ '^[0-9a-f]{64}$'),
+    ADD COLUMN bootstrap_token_hash VARCHAR(64) CHECK (bootstrap_token_hash ~ '^[0-9a-f]{64}$'),
     ADD COLUMN browser_accept_until TIMESTAMPTZ;
 
 CREATE INDEX connect_token_by_bootstrap
@@ -10,7 +10,7 @@ CREATE INDEX connect_token_by_bootstrap
 -- One row fences all unspent LOGINs for this sign-in. Keep the exact retry and audit
 -- evidence without retaining either the bootstrap bearer or a connect cookie.
 CREATE TABLE browser_bootstrap_logout (
-    token_hash TEXT PRIMARY KEY CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+    token_hash VARCHAR(64) PRIMARY KEY CHECK (token_hash ~ '^[0-9a-f]{64}$'),
     account_uuid UUID NOT NULL REFERENCES accounts(account_uuid) ON DELETE RESTRICT,
     bootstrap_jti UUID NOT NULL,
     request_id UUID NOT NULL,

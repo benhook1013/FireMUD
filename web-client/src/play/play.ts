@@ -105,7 +105,12 @@ export function startPlayPage(): void {
       await logout();
       logout = null;
       leave('Logged out.');
-    } catch {
+    } catch (failure) {
+      if (failure instanceof PlayError && failure.code === 'LOGOUT_REFUSED') {
+        logout = null;
+        leave('Could not confirm logout. Sign in again.');
+        return;
+      }
       status.textContent = 'Could not confirm logout. Try again.';
       signOut.textContent = 'Retry logout';
     } finally {

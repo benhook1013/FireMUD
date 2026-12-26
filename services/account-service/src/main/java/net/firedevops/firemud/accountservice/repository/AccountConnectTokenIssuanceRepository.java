@@ -96,8 +96,9 @@ public class AccountConnectTokenIssuanceRepository {
     int committed =
         dsl.execute(
             "UPDATE connect_token_issuance_operation SET"
-                + " status='COMMITTED',token_jti=?,token_hash=?,browser_accept_until=?,replay_admission_fence=?,issuance_evidence=?"
-                + " WHERE operation_id=? AND status='PENDING'",
+                + " status='COMMITTED',token_jti=?,token_hash=?,browser_accept_until=CAST(? AS"
+                + " TIMESTAMPTZ),replay_admission_fence=?,issuance_evidence=? WHERE operation_id=?"
+                + " AND status='PENDING'",
             tokenJti,
             tokenHash,
             acceptUntil.atOffset(java.time.ZoneOffset.UTC),

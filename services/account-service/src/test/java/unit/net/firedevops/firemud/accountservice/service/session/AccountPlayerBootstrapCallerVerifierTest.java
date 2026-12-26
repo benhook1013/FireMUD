@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.matches;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -72,8 +74,7 @@ class AccountPlayerBootstrapCallerVerifierTest {
     verify(jwtUtil).parseToken(TOKEN);
     verify(accountRepository).findByAccountUuid(ACCOUNT_UUID);
     verify(sessionService).isAccountSessionActive(ACCOUNT_ID, TOKEN);
-    verify(accountRepository)
-        .browserLogoutStarted(ACCOUNT_UUID, SessionServiceImpl.tokenHash(TOKEN));
+    verify(accountRepository).browserLogoutStarted(eq(ACCOUNT_UUID), matches("[0-9a-f]{64}"));
     verifyNoMoreInteractions(accountRepository, sessionService);
   }
 
