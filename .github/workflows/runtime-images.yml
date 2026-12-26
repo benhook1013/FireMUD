@@ -2871,14 +2871,16 @@ jobs:
             echo 'If another run published a fixed SHA tag after selection, use Re-run all jobs to reselect and smoke-test the entire set before promotion.' >&2
             exit "$preflight_status"
           }
+          # Finish the whole SHA-tagged set first, so trouble with a branch tag
+          # cannot leave it incomplete.
+          for service in "${services[@]}"; do
+            read_branch_position branch_position # Refuses a commit outside the branch.
+            promote_alias "${smoke_sources[$service]}" "ghcr.io/benhook1013/${service}:${HEAD_SHA}" true "${retained_fixed[$service]}"
+          done
           for service in "${services[@]}"; do
             candidate="${smoke_sources[$service]}"
-            sha_tag="ghcr.io/benhook1013/${service}:${HEAD_SHA}"
-            branch_tag="ghcr.io/benhook1013/${service}:${HEAD_BRANCH}"
-
-            read_branch_position branch_position # Refuses a commit outside the branch.
-            promote_alias "$candidate" "$sha_tag" true "${retained_fixed[$service]}"
-            promote_alias "$candidate" "$branch_tag" false
+            may_move_branch_tag "the remaining branch tags" || break
+            promote_alias "$candidate" "ghcr.io/benhook1013/${service}:${HEAD_BRANCH}" false
             if [[ "$HEAD_BRANCH" == develop ]]; then
               promote_alias "$candidate" "ghcr.io/benhook1013/${service}:latest" false
             fi

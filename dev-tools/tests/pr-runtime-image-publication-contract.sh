@@ -1498,8 +1498,10 @@ fi
 [[ "$*" == "api repos/benhook1013/FireMUD/git/ref/heads/$HEAD_BRANCH --jq .object.sha" ]] || exit 2
 current_sha="$HEAD_SHA"
 prior_reads="$(wc -l < "$RUNTIME_HEAD_READ_LOG")"
-if [[ "$RUNTIME_HEAD_MODE" == advance && "$prior_reads" -ge 1 ]] ||
-   [[ "$RUNTIME_HEAD_MODE" == advance-before-latest && "$prior_reads" -ge 2 ]]; then
+# One read per SHA tag (11), one before the first service's branch tags, then one
+# right before each branch tag write.
+if [[ "$RUNTIME_HEAD_MODE" == advance && "$prior_reads" -ge 12 ]] ||
+   [[ "$RUNTIME_HEAD_MODE" == advance-before-latest && "$prior_reads" -ge 13 ]]; then
   alias_name=develop
   [[ "$RUNTIME_HEAD_MODE" != advance-before-latest ]] || alias_name=latest
   grep -Fxq "benhook1013/account-service/manifests/$alias_name" "$RUNTIME_MANIFEST_LOG"
@@ -1544,6 +1546,13 @@ fi
 case "${RUNTIME_TARGET_MODE:-}" in
   missing|denied-package|candidate-moved|source-digest-mismatch|target-digest-mismatch|partial-retained-missing) printf '404\n' ;;
   matching|different|fixed-reuse|inspect-failure) printf '200\n' ;;
+  alias-unreadable)
+    if [[ "$image_url" == */manifests/"$HEAD_SHA" ]]; then
+      printf '404\n'
+    else
+      printf '503\n'
+    fi
+    ;;
   alias-different)
     if [[ "$image_url" == */manifests/develop ]]; then
       printf '200\n'
@@ -1710,15 +1719,14 @@ from pathlib import Path
 import sys
 
 writes, head, digests, retained, branch = sys.argv[1:]
-expected = []
 retained = json.loads(retained)
-for service, digest in json.loads(digests).items():
-    repository = f"ghcr.io/benhook1013/{service}"
-    tags = [] if service in retained else [head]
-    tags.append(branch)
-    if branch == "develop":
-        tags.append("latest")
-    expected += [f"buildx imagetools create --prefer-index=false --tag {repository}:{tag} {repository}@{digest}" for tag in tags]
+digests = json.loads(digests)
+targets = [(service, head) for service in digests if service not in retained]
+targets += [(service, tag) for service in digests for tag in ([branch, "latest"] if branch == "develop" else [branch])]
+expected = [
+    f"buildx imagetools create --prefer-index=false --tag ghcr.io/benhook1013/{service}:{tag} ghcr.io/benhook1013/{service}@{digests[service]}"
+    for service, tag in targets
+]
 if Path(writes).read_text().splitlines() != expected:
     raise SystemExit("promotion write trace differs from the expected alias writes")
 PY_ALIASES
@@ -1795,11 +1803,12 @@ import sys
 
 root, head, moved, digests, first_tags, reads_at_head = sys.argv[1:]
 root = Path(root)
-expected = []
-for service, digest in json.loads(digests).items():
-    repository = f"ghcr.io/benhook1013/{service}"
-    tags = [head] + (first_tags.split() if service == "account-service" else [])
-    expected += [f"buildx imagetools create --prefer-index=false --tag {repository}:{tag} {repository}@{digest}" for tag in tags]
+digests = json.loads(digests)
+targets = [(service, head) for service in digests] + [("account-service", tag) for tag in first_tags.split()]
+expected = [
+    f"buildx imagetools create --prefer-index=false --tag ghcr.io/benhook1013/{service}:{tag} ghcr.io/benhook1013/{service}@{digests[service]}"
+    for service, tag in targets
+]
 if (root / "runtime-registry-marker").read_text().splitlines() != expected:
     raise SystemExit("superseded promotion must write every SHA tag and no branch tag after the move")
 reads = (root / "runtime-head-reads").read_text().splitlines()
@@ -1809,10 +1818,22 @@ if reads[:at_head] != [head] * at_head or set(reads[at_head:]) != {moved}:
 PY_SUPERSEDED
 }
 assert_superseded_publication missing superseded '' 0
-assert_superseded_publication missing advance '' 1
-assert_superseded_publication alias-different advance '' 1
+# A run that is already superseded doesn't depend on the branch tags at all.
+assert_superseded_publication alias-unreadable superseded '' 0
+assert_superseded_publication missing advance '' 12
+assert_superseded_publication alias-different advance '' 12
 # A later move must independently fence the latest tag.
-assert_superseded_publication missing advance-before-latest develop 2
+assert_superseded_publication missing advance-before-latest develop 13
+
+# An unreadable branch tag fails a current run, but only after its SHA set is complete.
+rm -f "$fixture_dir/runtime-registry-marker"
+if run_runtime alias-unreadable 2>"$fixture_dir/alias-unreadable.error"; then
+  echo "runtime publisher accepted an unreadable branch tag" >&2
+  exit 1
+fi
+grep -Fq 'Immutable target preflight failed for ghcr.io/benhook1013/account-service:develop' "$fixture_dir/alias-unreadable.error"
+[[ "$(grep -Fc -- ":$head_sha ghcr.io/" "$fixture_dir/runtime-registry-marker")" == 11 ]]
+[[ "$(wc -l < "$fixture_dir/runtime-registry-marker")" == 11 ]]
 
 # A commit that is not in the branch's history, or whose position cannot be read,
 # publishes nothing at all.
