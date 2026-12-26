@@ -22,6 +22,12 @@ In player-facing environments, the interim `jwt-signing-keys` private bundle is 
 
 The configurable cleanup margin controls issued-token registry retention only. Gameplay continuity is a separate Game Session policy documented in [Reconnection](../../system-architecture-reconnection.md); Account configuration does not derive or widen that lifetime.
 
+### Issuer source reads
+
+The [current and exact issuer reads](api-contracts.md#canonical-issuer-authority-source-read) share a private pool when gameplay login and canonical realm admission are enabled. Budget up to four additional PostgreSQL connections per Account instance. This pool starts empty, keeps no minimum idle connections and closes on shutdown. It uses the main Account pool’s database URL, schema and credentials. Flyway and other Account work stay on the main pool with their existing timeouts.
+
+The caller waits for at most five seconds, or less if its deadline is earlier. The private pool allows up to five seconds to borrow a connection and three seconds to establish the TCP connection. Its PostgreSQL driver allows six seconds of socket read inactivity, including during commit and rollback. Each of the four read slots stays occupied until the transaction and connection cleanup finish. A timed-out connection is discarded and the next read can open a new one.
+
 ### Kubernetes Workload Namespace
 
 The Account Helm Deployment supplies `FIREMUD_GRPC_WORKLOAD_NAMESPACE` from the pod's `metadata.namespace` through the Kubernetes downward API. The chart reserves this variable and rejects an `extraEnv` entry with the same name; other `extraEnv` entries remain available. Account uses this configured namespace for the workload-peer checks described in the [Account API contract](./api-contracts.md).
