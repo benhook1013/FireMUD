@@ -111,10 +111,6 @@ public final class RegionPlayerCommands {
     return !stopped && served.getAsBoolean();
   }
 
-  boolean stopped() {
-    return stopped;
-  }
-
   boolean serves(ForwardedCommand command) {
     return binding.player().equals(command.getPlayer()) && served();
   }
@@ -304,7 +300,8 @@ public final class RegionPlayerCommands {
       Step step;
       String id = result.commandId();
       synchronized (this) {
-        if (stopped) return true;
+        // Output can stop between the connection lookup and this delivery. Retry for proof.
+        if (stopped) return false;
         result
             .brokenPath()
             .ifPresent(broken -> path = CommandTransitions.resumedPath(path, broken));
@@ -326,7 +323,7 @@ public final class RegionPlayerCommands {
         } else if (result.state() == State.WAITING || result.state() == State.IN_BATCH)
           return false;
       }
-      if (!served()) return stopped;
+      if (!served()) return false;
       var response =
           result.state() == State.APPLIED
               ? success(

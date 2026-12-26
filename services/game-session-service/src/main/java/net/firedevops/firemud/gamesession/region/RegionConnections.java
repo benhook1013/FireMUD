@@ -75,7 +75,7 @@ public final class RegionConnections implements RegionSessions {
       return superseded(address) ? HolderEvidence.CRASHED : HolderEvidence.NO_REPLY;
     var player = live.get(address);
     if (player != null && player.served()) return HolderEvidence.SERVED;
-    if (player != null && player.stopped()) return HolderEvidence.GONE;
+    // Output stops before the end or transfer commits. Only the committed binding can prove it.
     return missing.apply(address);
   }
 

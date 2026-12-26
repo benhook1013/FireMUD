@@ -184,18 +184,34 @@ class RegionPlayerCommandsTest {
             Optional.empty(),
             Optional.empty());
     var change = notice(failed, path);
+    assertThat(connections.probe(FIRST_SOCKET)).isEqualTo(HolderEvidence.NOT_SERVED);
+    assertThat(one.result(failed)).isFalse();
     assertThat(connections.deliver(change)).isFalse();
-    missing.set(HolderEvidence.REPLACED);
-    assertThat(connections.deliver(change)).isTrue();
     assertThat(replies).isEmpty();
     next.receive(step("east"), replies::add);
     var second = take().command();
     assertThat(second.getPathNumber()).isEqualTo(2);
     assertThat(second.getBindingGeneration()).isEqualTo(HOLDER_B.getBindingGeneration());
     assertThat(second.getSessionSequence()).isOne();
+    missing.set(HolderEvidence.REPLACED);
     assertThat(connections.deliver(change)).isTrue();
+    assertThat(replies).isEmpty();
     next.receive(step("south"), replies::add);
     assertThat(take().command().getPathNumber()).isEqualTo(2);
+  }
+
+  @Test
+  void aStoppedSocketNeedsProofThatTheSessionEnded() throws Exception {
+    var player = open(FIRST_SOCKET, this::save);
+    player.receive(step("north"), replies::add);
+    var result = notice(applied(take(), 102));
+    connections.stopOutput(FIRST_SOCKET);
+    assertThat(connections.deliver(result)).isFalse();
+    missing.set(HolderEvidence.NO_REPLY);
+    assertThat(connections.deliver(result)).isFalse();
+    missing.set(HolderEvidence.GONE);
+    assertThat(connections.deliver(result)).isTrue();
+    assertThat(replies).isEmpty();
   }
 
   @Test
