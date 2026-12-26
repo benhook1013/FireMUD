@@ -145,8 +145,6 @@ public final class AccountBootstrapRosterFixture {
         Map.of(
             "schema",
             PublishedRealmEntryPolicySetEvidence.SNAPSHOT_SCHEMA,
-            "bindingJson",
-            draft.canonicalJson(),
             "bindingDigest",
             draft.digest(),
             "sourceEpoch",
