@@ -71,7 +71,9 @@ public final class CommandIntake {
   public enum Admission {
     RETURN_EXISTING,
     REFUSED_ID,
-    OUT_OF_ORDER,
+    GAP,
+    REPEATED,
+    INVALID_INPUT,
     NO_PLACE,
     STALE_BINDING,
     NOT_OWNER,
@@ -81,7 +83,7 @@ public final class CommandIntake {
     public boolean settlesSequence() {
       return switch (this) {
         case ACCEPT, RETURN_EXISTING, REFUSED_ID, NO_PLACE, EARLIER_STEP_FAILED -> true;
-        case NOT_OWNER, STALE_BINDING, OUT_OF_ORDER -> false;
+        case NOT_OWNER, STALE_BINDING, GAP, REPEATED, INVALID_INPUT -> false;
       };
     }
 
@@ -138,14 +140,17 @@ public final class CommandIntake {
         || row.frontEndGeneration() != command.getFrontEndGeneration()) {
       return Admission.STALE_BINDING;
     }
-    if (command.getSessionSequence() <= 0
-        || command.getSessionSequence() != row.lastSettledSequence() + 1
-        || command.getPathNumber() <= 0) {
-      return Admission.OUT_OF_ORDER;
+    long sequence = command.getSessionSequence();
+    if (sequence <= 0 || command.getPathNumber() <= 0) {
+      return Admission.INVALID_INPUT;
     }
-    if (!window.accepts(command.getCommandId())
-        || command.getNormalizedRequest().isEmpty()
-        || !command.getContentFingerprint().equals(fingerprint(command.getNormalizedRequest()))) {
+    if (sequence <= row.lastSettledSequence()) {
+      return Admission.REPEATED;
+    }
+    if (sequence != row.lastSettledSequence() + 1) {
+      return Admission.GAP;
+    }
+    if (!validRequest(window, command)) {
       return Admission.REFUSED_ID;
     }
     if (known.isPresent()) {
@@ -157,5 +162,64 @@ public final class CommandIntake {
       return Admission.EARLIER_STEP_FAILED;
     }
     return row.free() > 0 ? Admission.ACCEPT : Admission.NO_PLACE;
+  }
+
+  public enum RepeatAnswer {
+    RETURN_EXISTING,
+    REFUSED_NEVER_SAVED,
+    EXPIRED_UNKNOWN,
+    REFUSED_ID
+  }
+
+  /** Use the same locked sequence and scoped working/history lookup as admission. No writes. */
+  public static RepeatAnswer repeatedAnswer(
+      IdWindow window, ForwardedCommand command, Optional<Binding> known, Locked row) {
+    if (admission(window, command, false, known, row) != Admission.REPEATED) {
+      throw new IllegalArgumentException(
+          "Only the governing binding can replay a settled sequence");
+    }
+    boolean expired = window.pastCutoff(command.getCommandId());
+    if ((!expired && !window.accepts(command.getCommandId())) || !validContent(command)) {
+      return RepeatAnswer.REFUSED_ID;
+    }
+    if (known.isPresent()) {
+      return known.get().equals(Binding.of(command))
+          ? RepeatAnswer.RETURN_EXISTING
+          : RepeatAnswer.REFUSED_ID;
+    }
+    return expired ? RepeatAnswer.EXPIRED_UNKNOWN : RepeatAnswer.REFUSED_NEVER_SAVED;
+  }
+
+  /** After the cutoff commits, read the whole range and its references in one consistent view. */
+  public record HistoryPiece(
+      Instant exclusiveEnd,
+      Optional<Instant> newestFinish,
+      boolean working,
+      boolean notice,
+      boolean recovery,
+      boolean hold) {
+    public boolean canDrop(IdWindow committed, Duration keepResults, boolean reconciled) {
+      if (!reconciled
+          || !keepResults.isPositive()
+          || exclusiveEnd.isAfter(committed.refuseBefore())
+          || working
+          || notice
+          || recovery
+          || hold) {
+        return false;
+      }
+      return newestFinish
+          .map(finish -> !finish.isAfter(committed.databaseNow().minus(keepResults)))
+          .orElse(true);
+    }
+  }
+
+  private static boolean validRequest(IdWindow window, ForwardedCommand command) {
+    return window.accepts(command.getCommandId()) && validContent(command);
+  }
+
+  private static boolean validContent(ForwardedCommand command) {
+    return !command.getNormalizedRequest().isEmpty()
+        && command.getContentFingerprint().equals(fingerprint(command.getNormalizedRequest()));
   }
 }

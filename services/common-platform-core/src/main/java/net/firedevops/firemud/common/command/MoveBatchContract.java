@@ -42,7 +42,7 @@ public final class MoveBatchContract {
     }
   }
 
-  static boolean validPick(RegionOwner owner, PickedMove move) {
+  public static boolean validPick(RegionOwner owner, PickedMove move) {
     var player = move.getPlayer();
     return move.getUnknownFields().asMap().isEmpty()
         && player.getUnknownFields().asMap().isEmpty()
