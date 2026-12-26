@@ -20,9 +20,13 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.config.RedisRoleAutoConfiguration;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.config.RedisRoles;
@@ -105,7 +109,7 @@ class RedisRoleSeparationIntegrationTest {
     try (var listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         var forwarding = Executors.newVirtualThreadPerTaskExecutor()) {
       try {
-        forwarding.execute(() -> acceptRedis(listener, forwarding));
+        forwarding.execute(() -> acceptRedis(listener, forwarding, () -> COORDINATION));
         String host = listener.getInetAddress().getHostAddress();
         int port = listener.getLocalPort();
         assertThat(
@@ -128,23 +132,24 @@ class RedisRoleSeparationIntegrationTest {
     }
   }
 
-  private static void acceptRedis(ServerSocket listener, ExecutorService forwarding) {
+  private static void acceptRedis(
+      ServerSocket listener, ExecutorService forwarding, Supplier<GenericContainer<?>> server) {
     try {
       while (!listener.isClosed()) {
         var incoming = listener.accept();
-        forwarding.execute(() -> relayRedis(incoming, forwarding));
+        forwarding.execute(() -> relayRedis(incoming, forwarding, server.get()));
       }
     } catch (IOException ignored) {
       // Closing the listener ends the accept loop.
     }
   }
 
-  private static void relayRedis(Socket incoming, ExecutorService forwarding) {
+  private static void relayRedis(
+      Socket incoming, ExecutorService forwarding, GenericContainer<?> server) {
     try (incoming;
         var upstream = new Socket()) {
       upstream.connect(
-          new InetSocketAddress(COORDINATION.getHost(), COORDINATION.getMappedPort(REDIS_PORT)),
-          5000);
+          new InetSocketAddress(server.getHost(), server.getMappedPort(REDIS_PORT)), 5000);
       forwarding.execute(() -> forwardRedis(upstream, incoming));
       forwardRedis(incoming, upstream);
     } catch (IOException ignored) {
@@ -214,6 +219,77 @@ class RedisRoleSeparationIntegrationTest {
             assertThat(redis(late, "KEYS", "*")).contains("gamesession:tick:queue:42:9001");
           });
     }
+  }
+
+  /**
+   * The address stays the same while the server behind it is replaced, as when a pod is. Until a
+   * safe server is back, whether it is new or only restarted, nothing may be written.
+   */
+  @Test
+  void aServerReplacedAfterItsCheckReceivesNothing() throws Exception {
+    try (var replacement =
+            new GenericContainer<>(TestContainerImages.redis()).withExposedPorts(REDIS_PORT);
+        var listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        var forwarding = Executors.newVirtualThreadPerTaskExecutor()) {
+      replacement.start();
+      var server = new AtomicReference<GenericContainer<?>>(COORDINATION);
+      forwarding.execute(() -> acceptRedis(listener, forwarding, server::get));
+      try {
+        gameSession
+            .withUserConfiguration(Consumers.class)
+            .withPropertyValues(
+                "firemud.redis.coord.host=" + listener.getInetAddress().getHostAddress(),
+                "firemud.redis.coord.port=" + listener.getLocalPort())
+            .withPropertyValues(endpoint("cache", CACHE))
+            .run(context -> {
+              var check =
+                  context.getBean("coordinationRedisHealthIndicator", HealthIndicator.class);
+              var queue = context.getBean(TickQueueControlService.class);
+
+              // Startup has checked COORDINATION, but the client has not connected yet.
+              server.set(CACHE);
+              assertThatThrownBy(() -> enqueue(queue, "before-the-first-write"))
+                  .hasStackTraceContaining("may evict keys");
+              assertThat(status(check)).isEqualTo(Status.DOWN);
+
+              server.set(COORDINATION);
+              enqueue(queue, "first");
+              assertThat(status(check)).isEqualTo(Status.UP);
+
+              // The client reconnects by itself, and holds this write until it has a safe server.
+              server.set(CACHE);
+              redis(COORDINATION, "CLIENT", "KILL", "TYPE", "normal");
+              awaitStatus(check, Status.DOWN);
+              var held =
+                  CompletableFuture.runAsync(() -> enqueue(queue, "while-replaced"), forwarding);
+              Thread.sleep(1500);
+              assertThat(held).isNotDone();
+              assertThat(redis(CACHE, "KEYS", "*")).isBlank();
+
+              // A new, empty and safe server needs nobody's help.
+              server.set(replacement);
+              held.get(45, TimeUnit.SECONDS);
+              awaitStatus(check, Status.UP);
+              assertThat(redis(replacement, "KEYS", "*")).contains("gamesession:tick:queue:42");
+              assertThat(redis(CACHE, "KEYS", "*")).isBlank();
+            });
+      } finally {
+        listener.close();
+        forwarding.shutdownNow();
+      }
+    }
+  }
+
+  private static void enqueue(TickQueueControlService queue, String commandId) {
+    queue.enqueueCommand(42L, 9001L, commandId, "look", false);
+  }
+
+  private static void awaitStatus(HealthIndicator check, Status expected) throws Exception {
+    for (long end = System.nanoTime() + Duration.ofSeconds(45).toNanos();
+        status(check) != expected && System.nanoTime() < end; ) {
+      Thread.sleep(250);
+    }
+    assertThat(status(check)).isEqualTo(expected);
   }
 
   private static Status status(HealthIndicator check) {

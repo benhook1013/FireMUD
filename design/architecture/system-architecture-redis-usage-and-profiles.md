@@ -333,7 +333,9 @@ For an existing non-ephemeral installation, switching a correctness-bearing pref
   - A service refuses to start when its Coordination and Cache settings resolve to the same endpoint.
   - A service that uses Coordination Redis also asks the servers themselves. It refuses to start when Coordination Redis may evict keys (`maxmemory-policy` is not `noeviction`), or when both roles report the same server `run_id`, which catches one server behind two names.
   - If a server cannot be asked at startup, the Coordination client stays closed: request handlers, the tick scheduler, and every other background writer are refused, and `coordinationRedis` health is down. The service keeps asking and opens the client once the servers have answered correctly.
-  - The checks run when the client opens. They add no work to individual commands.
+  - Every Coordination connection repeats these checks against its own server as the last step of connecting, before it carries any command. This covers reconnects and dedicated connections, so a server that was replaced after startup is refused if it may evict keys or is the cache's process, and `coordinationRedis` health is down until a safe server answers. Individual commands do no extra work.
+  - The checks accept any safe process, not one pinned `run_id`, so the client recovers from an ordinary Redis restart by itself. A process it has not seen before is compared with the cache, so a Coordination Redis that restarts while the cache is down stays closed until the cache answers.
+  - The checks do not show that the server still holds its data. A replaced or emptied Coordination Redis falls under the [Redis Reset & Recovery contract](./system-architecture-redis-reset-and-recovery.md), whose fence these checks do not implement.
   - Only an explicitly labelled one-shot ephemeral CI/test stack may share one endpoint, by setting `FIREMUD_REDIS_EPHEMERAL_TEST_SHARED_ENDPOINT=true`. The service then logs the shared endpoint, and its results are not evidence of role isolation, replay, or SLOs.
   - Dashboards should include a simple “Redis role endpoints” view showing both roles per environment.
 
