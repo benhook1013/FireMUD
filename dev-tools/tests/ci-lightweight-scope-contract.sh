@@ -2644,7 +2644,8 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const publish = new AsyncFunction("github", "context", "core", "process", step.with.script);
 const head = "a".repeat(40);
 const url = "https://github.com/example/FireMUD/actions/runs/";
-async function run({runId = 200, attempt = "1", live = {}, statuses = [], pullError = false, quick = "false"} = {}) {
+async function run({runId = 200, attempt = "1", live = {}, statuses = [], pages = [statuses], pullError = false, statusError = false,
+    reads = [], quick = "false"} = {}) {
   const written = [];
   const github = {rest: {
     pulls: {async get() {
@@ -2652,7 +2653,12 @@ async function run({runId = 200, attempt = "1", live = {}, statuses = [], pullEr
       return {data: {state: "open", head: {sha: head, repo: {full_name: "example/FireMUD"}}, base: {ref: "claude/parent"}, ...live}};
     }},
     repos: {
-      async listCommitStatusesForRef() { return {data: statuses}; },
+      async listCommitStatusesForRef({page, per_page}) {
+        reads.push(page);
+        assert.equal(per_page, 100);
+        if (statusError) throw new Error("refused");
+        return {data: page <= pages.length ? pages[page - 1] : []};
+      },
       async createCommitStatus(options) { written.push(options); },
     },
   }};
@@ -2664,6 +2670,7 @@ async function run({runId = 200, attempt = "1", live = {}, statuses = [], pullEr
   return written;
 }
 const status = (run, attempt) => ({context: "Full CI", target_url: `${url}${run}${attempt ? `/attempts/${attempt}` : ""}`});
+const other = count => Array.from({length: count}, (_, i) => ({context: `check ${i}`, target_url: `${url}999`}));
 (async () => {
   // A valid new result writes, naming its run and attempt.
   let written = await run();
@@ -2684,6 +2691,25 @@ const status = (run, attempt) => ({context: "Full CI", target_url: `${url}${run}
   assert.equal((await run({pullError: true})).length, 0);
   assert.equal((await run({attempt: ""})).length, 0);
   assert.equal((await run({statuses: [{context: "Full CI", target_url: "https://example.invalid/x"}]})).length, 0);
+  // Statuses are read page by page, stopping at the first Full CI status.
+  let reads = [];
+  assert.equal((await run({pages: [[status(150), ...other(99)], [status(250)]], reads})).length, 1);
+  assert.deepEqual(reads, [1]);
+  reads = [];
+  assert.equal((await run({pages: [other(100), [status(250, 1)]], reads})).length, 0, "a newer run on page 2 is kept");
+  assert.deepEqual(reads, [1, 2]);
+  assert.equal((await run({pages: [other(100), [status(200, 2)]]})).length, 0, "a later attempt on page 2 is kept");
+  assert.equal((await run({pages: [other(100), [...other(5), status(150)]]})).length, 1, "an older run on page 2 is replaced");
+  assert.equal((await run({pages: [other(100), other(30)]})).length, 1, "a short last page proves there is none");
+  assert.equal((await run({pages: [other(100)]})).length, 1, "an empty page after a full one proves there is none");
+  // An error, a malformed page or reaching the page limit writes nothing.
+  assert.equal((await run({statusError: true})).length, 0);
+  assert.equal((await run({pages: [{}]})).length, 0);
+  assert.equal((await run({pages: [other(100), null]})).length, 0);
+  assert.equal((await run({pages: [other(101)]})).length, 0);
+  reads = [];
+  assert.equal((await run({pages: Array.from({length: 12}, () => other(100)), reads})).length, 0);
+  assert.equal(reads.length, 10, "stops at the page limit");
 })().catch(error => { console.error(error); process.exit(1); });
 JS_FULL_CI
 echo "CI lightweight scope contract passed"

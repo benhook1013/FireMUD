@@ -1871,25 +1871,36 @@ jobs:
             // and base branch, and never over a result from a later run or a
             // later attempt of this run; a run that cannot tell writes nothing.
             const decision = await (async () => {
-              let live, statuses;
+              let live;
               try {
                 ({ data: live } = await github.rest.pulls.get({ ...context.repo, pull_number: pr.number }));
-                ({ data: statuses } = await github.rest.repos.listCommitStatusesForRef({
-                  ...context.repo, ref: pr.head.sha, per_page: 100 }));
               } catch (error) {
-                return `PR or status lookup failed: ${error.message}`;
+                return `PR lookup failed: ${error.message}`;
               }
               if (live?.state !== "open" || live?.head?.sha !== pr.head.sha ||
                   live?.head?.repo?.full_name !== context.payload.repository?.full_name ||
                   live?.base?.ref !== pr.base.ref) {
                 return "the PR's live head or base branch is no longer this run's";
               }
-              if (!Array.isArray(statuses) || !Number.isSafeInteger(attempt) || attempt < 1) {
-                return "run metadata is unknown";
+              if (!Number.isSafeInteger(attempt) || attempt < 1) return "run metadata is unknown";
+              // The newest Full CI status decides; the API lists newest first. Read page
+              // by page up to a fixed limit: only a short last page proves there is none.
+              const perPage = 100;
+              const maxPages = 10;
+              let current;
+              for (let page = 1; !current; page++) {
+                if (page > maxPages) return `no Full CI status in the first ${maxPages * perPage} statuses`;
+                let statuses;
+                try {
+                  ({ data: statuses } = await github.rest.repos.listCommitStatusesForRef({
+                    ...context.repo, ref: pr.head.sha, per_page: perPage, page }));
+                } catch (error) {
+                  return `status lookup failed: ${error.message}`;
+                }
+                if (!Array.isArray(statuses) || statuses.length > perPage) return "the status list is malformed";
+                current = statuses.find(status => status?.context === "Full CI");
+                if (!current && statuses.length < perPage) return null;
               }
-              // The newest Full CI status from this workflow decides; the API lists newest first.
-              const current = statuses.find(status => status?.context === "Full CI");
-              if (!current) return null;
               const match = /\/actions\/runs\/([1-9][0-9]*)(?:\/attempts\/([1-9][0-9]*))?$/.exec(current.target_url ?? "");
               if (!match) return "the current Full CI status has unknown run metadata";
               const [currentRun, currentAttempt] = [Number(match[1]), Number(match[2] ?? 1)];
