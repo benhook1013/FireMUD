@@ -641,7 +641,7 @@ public final class AuthenticatedDirectTextSessions implements SmartLifecycle {
         try {
           if (socket.isOpen()) socket.close(status);
         } catch (IOException ignored) {
-          // Custody was already revoked and drained before the best-effort transport close.
+          // The transport close is best effort; admission and custody are still cleaned up below.
         }
       } finally {
         try {

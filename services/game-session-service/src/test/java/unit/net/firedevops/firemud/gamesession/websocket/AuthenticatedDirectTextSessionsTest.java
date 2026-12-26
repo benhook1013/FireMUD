@@ -1192,7 +1192,7 @@ class AuthenticatedDirectTextSessionsTest {
 
   @ParameterizedTest
   @CsvSource({"1000, logout", "1011, internal_error"})
-  void callerCloseStatusIsRetainedAfterExactOriginalCleanup(int code, String reason)
+  void callerCloseStatusIsRetainedBeforeExactOriginalCleanup(int code, String reason)
       throws Exception {
     var socket = socket();
     sessions.open(socket);
@@ -1204,9 +1204,10 @@ class AuthenticatedDirectTextSessionsTest {
     sessions.close(socket, status);
     sessions.close(socket, new CloseStatus(1012, "backend_generation_closed"));
 
+    // The transport closes first, so a slow retirement cannot keep the player connected.
     var order = inOrder(fixture.cleanup(), socket);
-    order.verify(fixture.cleanup()).abandonAndRetire(fixture.original());
     order.verify(socket).close(status);
+    order.verify(fixture.cleanup()).abandonAndRetire(fixture.original());
     verify(socket, org.mockito.Mockito.times(1)).close(any());
     assertThat(connection.isCurrent()).isFalse();
     assertThatThrownBy(fixture.result()::compactJwtBytes).isInstanceOf(IllegalStateException.class);

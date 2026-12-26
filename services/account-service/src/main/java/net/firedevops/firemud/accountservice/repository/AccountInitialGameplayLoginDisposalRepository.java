@@ -10,6 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 import net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalRequest;
 import net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult;
 import net.firedevops.firemud.accountservice.dto.InitialGameplayLoginDisposalResult.Disposition;
@@ -18,6 +19,7 @@ import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -33,7 +35,9 @@ public final class AccountInitialGameplayLoginDisposalRepository {
       guardSeconds(
           GameSessionAccountDelegationProfile.MAX_TOKEN_LIFETIME_SECONDS,
           GameSessionAccountDelegationProfile.ALLOWED_CLOCK_SKEW_SECONDS);
+  private static final int WITNESSED_GUARDS = 10_000;
   private final DSLContext dsl;
+  private final AccountLoginGuardWitness witness;
 
   private static long guardSeconds(long lifetime, long skew) {
     long seconds = Math.addExact(lifetime, Math.addExact(Math.multiplyExact(skew, 2L), 50L));
@@ -44,12 +48,20 @@ public final class AccountInitialGameplayLoginDisposalRepository {
     return seconds;
   }
 
+  public AccountInitialGameplayLoginDisposalRepository(DSLContext dsl) {
+    this(dsl, System::nanoTime);
+  }
+
+  /** The ticker must be monotonic and count from one origin for the life of this owner. */
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification =
           "Retain the caller-owned transactional DSLContext; copying it would lose the Account transaction boundary.")
-  public AccountInitialGameplayLoginDisposalRepository(DSLContext dsl) {
+  public AccountInitialGameplayLoginDisposalRepository(DSLContext dsl, LongSupplier ticker) {
     this.dsl = Objects.requireNonNull(dsl);
+    witness =
+        new AccountLoginGuardWitness(
+            GUARD_SECONDS, WITNESSED_GUARDS, Objects.requireNonNull(ticker));
   }
 
   /** Must commit before the first Redis disposal mutation. Caller provenance is receiver-owned. */
@@ -343,6 +355,18 @@ public final class AccountInitialGameplayLoginDisposalRepository {
         ON CONFLICT (request_id) DO NOTHING
         """,
         intent.requestId());
+    var retained = expiredReceipt(intent, false);
+    if (retained.disposition() == Disposition.EXPIRED) return retained;
+    var guard =
+        new AccountLoginGuardWitness.Guard(
+            intent.requestId(), intent.operationId(), intent.digest());
+    // Read in this transaction, after its locks, together with the guard that it re-read above.
+    String incarnation = databaseIncarnation();
+    if (incarnation == null) return retained;
+    if (!witness.windowElapsed(guard, incarnation)) {
+      afterCommit(() -> witness.start(guard, incarnation));
+      return retained;
+    }
     dsl.execute(
         """
         UPDATE account_login_expiry_fence SET finished_at = clock_timestamp()
@@ -351,7 +375,48 @@ public final class AccountInitialGameplayLoginDisposalRepository {
         """,
         intent.requestId(),
         GUARD_SECONDS);
-    return expiredReceipt(intent, false);
+    var result = expiredReceipt(intent, false);
+    if (result.disposition() == Disposition.EXPIRED) {
+      afterCommit(() -> witness.forget(intent.requestId()));
+    }
+    return result;
+  }
+
+  private static void afterCommit(Runnable action) {
+    TransactionSynchronizationManager.registerSynchronization(
+        new TransactionSynchronization() {
+          @Override
+          public void afterCommit() {
+            action.run();
+          }
+        });
+  }
+
+  /**
+   * Changes whenever PostgreSQL restarts, which every restore includes. Null when this role may not
+   * read it. Whenever it cannot be read, no earlier wait can be trusted.
+   */
+  private String databaseIncarnation() {
+    String incarnation = null;
+    try {
+      // A refused call would abort the transaction, so ask for the permission first.
+      Record allowed =
+          dsl.fetchOne(
+              "SELECT has_function_privilege('pg_catalog.pg_control_system()', 'EXECUTE')"
+                  + " AND has_function_privilege('pg_catalog.pg_postmaster_start_time()', 'EXECUTE')"
+                  + " AS allowed");
+      if (allowed != null && Boolean.TRUE.equals(allowed.get("allowed", Boolean.class))) {
+        Record running =
+            dsl.fetchOne(
+                "SELECT system_identifier::text || '/'"
+                    + " || extract(epoch FROM pg_catalog.pg_postmaster_start_time())::text"
+                    + " AS incarnation FROM pg_catalog.pg_control_system()");
+        incarnation = running == null ? null : running.get("incarnation", String.class);
+      }
+      return incarnation;
+    } finally {
+      if (incarnation == null) witness.forgetAll();
+    }
   }
 
   private InitialGameplayLoginDisposalResult expiredReceipt(Intent intent, boolean compacted) {

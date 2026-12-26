@@ -686,14 +686,14 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
     for (OriginalNewLineage lineage : result.undecided()) {
       if (caller.isCancelled() || cutoff.isExpired() || Thread.currentThread().isInterrupted())
         break;
-      Boolean answer;
+      Optional<Boolean> answer;
       try {
         answer = readLineageFallback(caller, cutoff, lineage, fallback);
       } catch (TimeoutException timeout) {
         break; // The answer margin is now reserved for returning the existing results.
       }
-      if (answer == null) continue;
-      if (answer) active.add(lineage);
+      if (answer.isEmpty()) continue;
+      if (answer.get()) active.add(lineage);
       else ended.add(lineage);
     }
     return new LineageCheck(active, ended);
@@ -704,7 +704,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
    * Waiting is bounded independently; a cancelled worker retains its admission slot until its
    * resources are actually released. This is read-only work and no late answer is adopted.
    */
-  private static Boolean readLineageFallback(
+  private static Optional<Boolean> readLineageFallback(
       Context caller,
       Deadline cutoff,
       OriginalNewLineage lineage,
@@ -716,7 +716,7 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
           ignored -> result.completeExceptionally(unavailable());
       work.addListener(onCancel, Runnable::run);
       try {
-        if (!LINEAGE_FALLBACK_SLOTS.tryAcquire()) return null;
+        if (!LINEAGE_FALLBACK_SLOTS.tryAcquire()) return Optional.empty();
         try {
           Thread.ofPlatform()
               .daemon(true)
@@ -748,21 +748,21 @@ public final class AccountOriginalNewBoundGameplayCredentialOwner {
         } catch (RuntimeException unavailable) {
           LINEAGE_FALLBACK_SLOTS.release();
           LOGGER.debug("Lineage fallback unavailable", unavailable);
-          return null;
+          return Optional.empty();
         } catch (Error failure) {
           LINEAGE_FALLBACK_SLOTS.release();
           throw failure;
         }
         Boolean answer =
             result.get(cutoff.timeRemaining(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS);
-        return caller.isCancelled() || cutoff.isExpired() ? null : answer;
+        return caller.isCancelled() || cutoff.isExpired() ? Optional.empty() : Optional.of(answer);
       } catch (InterruptedException interrupted) {
         Thread.currentThread().interrupt();
-        return null;
+        return Optional.empty();
       } catch (ExecutionException failure) {
         if (failure.getCause() instanceof Error error) throw error;
         LOGGER.debug("Lineage left undecided", failure.getCause());
-        return null;
+        return Optional.empty();
       } finally {
         work.removeListener(onCancel);
       }
