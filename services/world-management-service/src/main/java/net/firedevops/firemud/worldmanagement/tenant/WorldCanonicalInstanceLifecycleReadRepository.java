@@ -63,9 +63,10 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
               INPUT_FIELDS_WITHOUT_START_LOCATION.stream(),
               java.util.stream.Stream.of("worldStartLocationEvidenceBase64"))
           .collect(java.util.stream.Collectors.toUnmodifiableSet());
-  private static final RecentlyDecoded<String, JsonNode> RECENT_INPUTS = new RecentlyDecoded<>();
+  private static final RecentlyDecoded<String, JsonNode> RECENT_INPUTS =
+      new RecentlyDecoded<>((json, input) -> json.length());
   private static final RecentlyDecoded<java.lang.Record, String> RECENT_EVIDENCE_JSON =
-      new RecentlyDecoded<>();
+      new RecentlyDecoded<>((evidence, json) -> json.length());
   private static final JsonMapper CLOSED_JSON =
       JsonMapper.builder()
           .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)

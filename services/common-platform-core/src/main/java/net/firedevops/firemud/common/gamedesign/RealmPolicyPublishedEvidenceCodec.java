@@ -46,7 +46,7 @@ public final class RealmPolicyPublishedEvidenceCodec {
 
   private static final RecentlyDecoded<
           RecentlyDecoded.Bytes, RealmPolicyPublishedEvidence.PublishedSet>
-      RECENT = new RecentlyDecoded<>();
+      RECENT = RecentlyDecoded.ofBytes();
 
   private RealmPolicyPublishedEvidenceCodec() {}
 

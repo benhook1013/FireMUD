@@ -8,7 +8,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class RecentlyDecodedTest {
-  private final RecentlyDecoded<RecentlyDecoded.Bytes, String> recent = new RecentlyDecoded<>();
+  private final RecentlyDecoded<RecentlyDecoded.Bytes, String> recent = RecentlyDecoded.ofBytes();
   private final AtomicInteger decoded = new AtomicInteger();
 
   @Test
@@ -70,6 +70,42 @@ class RecentlyDecodedTest {
     decode(beyond);
     assertThat(decoded).hasValue(6);
     decode(first);
+    assertThat(decoded).hasValue(6);
+  }
+
+  @Test
+  void keysOfAnyTypeCountAgainstTheBudgetByTheirGivenSize() {
+    record Evidence(String name, int size) {}
+    var sized = new RecentlyDecoded<Evidence, String>((evidence, name) -> evidence.size());
+    int half = RecentlyDecoded.MAX_REMEMBERED_BYTES / 2;
+    var first = new Evidence("first", half);
+    var second = new Evidence("second", half);
+    var small = new Evidence("small", 1);
+    var beyond = new Evidence("beyond", RecentlyDecoded.MAX_REMEMBERED_BYTES + 1);
+    java.util.function.Consumer<Evidence> read =
+        evidence ->
+            assertThat(
+                    sized.get(
+                        evidence,
+                        () -> {
+                          decoded.incrementAndGet();
+                          return evidence.name();
+                        }))
+                .isEqualTo(evidence.name());
+
+    for (var evidence : java.util.List.of(first, second, first, second)) read.accept(evidence);
+    assertThat(decoded).hasValue(2);
+
+    read.accept(small);
+    read.accept(second);
+    assertThat(decoded).hasValue(3);
+    read.accept(first);
+    assertThat(decoded).hasValue(4);
+
+    read.accept(beyond);
+    read.accept(beyond);
+    assertThat(decoded).hasValue(6);
+    read.accept(first);
     assertThat(decoded).hasValue(6);
   }
 
