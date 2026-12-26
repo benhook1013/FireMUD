@@ -46,7 +46,7 @@ public class RegionalSchedulingConfiguration {
         endpoints, workload.tls(), workload.channels(), FirstWalkWorkload.NAMESPACE);
   }
 
-  @Bean(initMethod = "start", destroyMethod = "close")
+  @Bean(destroyMethod = "close")
   RegionScheduler regionScheduler(
       @Qualifier("regionCommands") RegionCommands commands,
       @Qualifier("regionRecovery") RegionCommands.Recovery recovery,

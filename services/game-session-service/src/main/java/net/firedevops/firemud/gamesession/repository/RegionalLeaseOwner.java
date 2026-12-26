@@ -86,6 +86,15 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
 
   @Override
   public void close() {
+    releaseAll();
+    regular.detach();
+    renewal.detach();
+    renewalFactory.destroy();
+  }
+
+  @Override
+  public void releaseAll() {
+    if (releases.isShutdown()) return;
     held.forEach(Grant::retire);
     pending.values().forEach(Grant::retire);
     pending.clear();
@@ -95,10 +104,6 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
     } catch (InterruptedException interrupted) {
       releases.shutdownNow();
       Thread.currentThread().interrupt();
-    } finally {
-      regular.detach();
-      renewal.detach();
-      renewalFactory.destroy();
     }
   }
 
@@ -126,6 +131,7 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
 
   /** Receives only a relinquished, physically verified PLAY grant. Never export its token. */
   void accept(UUID tenant, UUID instance, UUID region, long epoch, String token) {
+    if (releases.isShutdown()) throw unavailable();
     var scope = scope(tenant, instance, region);
     var grant = new Grant(scope, epoch, 1, token, false);
     if (!grant.current() || pending.putIfAbsent(scope, grant) != null) throw unavailable();
@@ -135,6 +141,7 @@ public final class RegionalLeaseOwner implements RegionLeases, AutoCloseable {
   public Optional<Lease> acquire(CommandRegion region, long epoch, long ttlMs) {
     if (ttlMs < 1 || ttlMs > Integer.MAX_VALUE || epoch < 1)
       throw new IllegalArgumentException("Invalid lease timing or epoch");
+    if (releases.isShutdown()) return Optional.empty();
     var retained = pending.remove(region);
     if (retained != null && retained.epoch != epoch) {
       retained.retire();
