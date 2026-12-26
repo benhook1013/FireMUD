@@ -39,6 +39,7 @@ export function startPlayPage(): void {
   let realm: Realm | null = null;
   let socket: WebSocket | null = null;
   let running: object | null = null;
+  let logout: (() => Promise<void>) | null = null;
 
   const terminal = new Terminal(
     byId('output'),
@@ -55,7 +56,7 @@ export function startPlayPage(): void {
     for (const part of [signIn, realms, join, game, reconnect]) {
       part.hidden = !visible.includes(part);
     }
-    signOut.hidden = session === null;
+    signOut.hidden = session === null && logout === null;
   }
 
   /** The same world again, or another one when there was a choice. */
@@ -81,6 +82,40 @@ export function startPlayPage(): void {
     status.textContent = message;
     show(signIn);
     email.focus();
+  }
+
+  async function logOut(): Promise<void> {
+    if (signOut.disabled) return;
+    if (session) {
+      logout = session.beginLogout();
+      session = null;
+      running = null;
+      realm = null;
+      if (socket?.readyState === WebSocket.OPEN) socket.send('LOGOUT');
+      disconnect();
+      terminal.clear();
+      realms.replaceChildren();
+      show();
+    }
+    if (!logout) return;
+    signOut.disabled = true;
+    signOut.textContent = 'Log out';
+    status.textContent = 'Logging out…';
+    try {
+      await logout();
+      logout = null;
+      leave('Logged out.');
+    } catch (failure) {
+      if (failure instanceof PlayError && failure.code === 'LOGOUT_REFUSED') {
+        logout = null;
+        leave('Could not confirm logout. Sign in again.');
+        return;
+      }
+      status.textContent = 'Could not confirm logout. Try again.';
+      signOut.textContent = 'Retry logout';
+    } finally {
+      signOut.disabled = false;
+    }
   }
 
   /** One step at a time; an answer that arrives after signing out is dropped. */
@@ -191,20 +226,24 @@ export function startPlayPage(): void {
 
   signIn.addEventListener('submit', (event) => {
     event.preventDefault();
-    if (running) return;
+    if (running || session || logout) return;
     const secret = password.value;
     password.value = '';
     void step(
       'Signing in…',
       async () => {
         const signedIn = await PlaySession.signIn(email.value.trim(), secret);
-        const choices = await signedIn.realms();
         session = signedIn;
-        choose(choices);
+        show();
+        const choices = await signedIn.realms();
+        if (session === signedIn) choose(choices);
       },
       () => {
-        show(signIn);
-        password.focus();
+        if (session) show();
+        else {
+          show(signIn);
+          password.focus();
+        }
       }
     ).then(() => connect());
   });
@@ -215,7 +254,7 @@ export function startPlayPage(): void {
     offerAgain();
   });
   reconnect.addEventListener('click', () => void connect());
-  signOut.addEventListener('click', () => leave('Signed out.'));
+  signOut.addEventListener('click', () => void logOut());
 
   show(signIn);
 }
